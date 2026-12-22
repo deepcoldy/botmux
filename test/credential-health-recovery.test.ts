@@ -206,6 +206,60 @@ describe('credential health metadata', () => {
   });
 });
 
+describe('tool login notices', () => {
+  const HOUR = 60 * 60_000;
+  it('repeats an unresolved cause after 4 hours, then at most once a day, across restarts', () => {
+    const f = fixture();
+    const claim = () => new ModelCredentialHealthStore(f.root, () => now).claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    let now = f.event.at; const told: number[] = [];
+    for (let minute = 0; minute <= 54 * 60; minute += 10) {
+      now = f.event.at + minute * 60_000;
+      if (claim()) told.push(minute / 60);
+    }
+    expect(told).toEqual([0, 4, 28, 52]);
+  });
+  it('keeps people, tools and causes apart', () => {
+    const f = fixture();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
+  });
+  it('throttles each cause from its own slot, even when the other cause was never told', () => {
+    // A wrong read that consults the other cause's slot would make a lone
+    // `expiring` cause lose its dedup and re-claim on every turn.
+    const f = fixture();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(false);
+    // The other cause still has its own first claim, and its later cadence is
+    // driven by its own timestamp, not by the first cause's.
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'needs-login')).toBe(true);
+    f.tick(4 * HOUR);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+  });
+  it('tells a new logout after a login, but neither a flapping login nor a routine token rollover', () => {
+    const f = fixture();
+    f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring');
+    f.store.resolveToolLogin('app', 'ou_a', 'lark-cli');
+    f.tick(HOUR - 1);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(false);
+    f.tick(1);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
+  });
+  it('does not stay silent after the clock moves back', () => {
+    const f = fixture();
+    f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    f.tick(-HOUR);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(false);
+  });
+});
+
 describe('native-login recovery of an unexecuted request', () => {
   it('coalesces the same successful event and retains the original caller in the failure snapshot', async () => {
     const f = fixture(); await Promise.all([f.service.authenticated(f.event), f.service.authenticated(f.event)]);

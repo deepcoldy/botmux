@@ -509,6 +509,7 @@ import {
   ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
   ensureQoderGatewayForEnv,
+  removeOwnedClaudeGateway,
   shouldEnsureAntigravityGatewayOnSpawn,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
@@ -5026,6 +5027,7 @@ function provisionIsolatedBotHome(
         workingDir,
         log,
         claudeProfileDir ? join(claudeProfileDir, '.claude.json') : undefined,
+        cliId,
       );
     } else if (cliId === 'atomcode') {
       seedIsolatedAtomcodeHome({
@@ -5154,6 +5156,7 @@ function seedAndTrustClaudeState(
   log: (m: string) => void,
   /** Seed source; defaults to the global `~/.claude.json` (a config profile passes its own). */
   seedFrom: string = join(homedir(), '.claude.json'),
+  cliId: string,
 ): void {
   try {
     const canonical = realpathSync(workingDir);
@@ -5182,6 +5185,8 @@ function seedAndTrustClaudeState(
       // in place rather than left to trap Claude on its theme/error screens.
       // A missing map is normal first-seed initialization, not a repair.
       let repaired = rebuilt;
+      // 宿主文件锁忙时旧条目仍可能被复制，已有隔离副本也可能自带旧条目。
+      if (cliId === 'claude-code' && removeOwnedClaudeGateway(data.mcpServers)) repaired = true;
       if (data.projects === undefined) {
         data.projects = {};
       } else if (!data.projects || typeof data.projects !== 'object' || Array.isArray(data.projects)) {
@@ -34735,7 +34740,11 @@ function stopRemoteRunnerTurn(
   });
 }
 
-async function handleStopActiveTurn(requestId: string, deadline: number, issuedAt?: number): Promise<void> {
+async function handleStopActiveTurn({ requestId, deadline, issuedAt, target }: Extract<DaemonToWorker, { type: 'stop_active_turn' }>): Promise<void> {
+  if (target && (target.turnId !== currentBotmuxTurnId || target.dispatchAttempt !== currentBotmuxDispatchAttempt)) {
+    send({ type: 'stop_active_turn_result', requestId, outcome: 'no_active_turn' });
+    return;
+  }
   const stopping = effectiveBackendType === 'remote-runner' && backend
     ? stopRemoteRunnerTurn(backend, deadline, issuedAt)
     : null;
@@ -53482,6 +53491,7 @@ async function spawnCliBody(
     promptInjection: cfg.promptInjection,
     promptCacheTtl: cfg.promptCacheTtl,
     claudeCodeIsolation: cfg.claudeCodeIsolation,
+    mcpGatewayActive: !!sessionMcpGatewayHost && !cfg.adoptMode,
     solo: cfg.solo,
     substituteReadOnly: !!cfg.substituteReadOnly,
     leadOnly: cfg.leadOnly,
@@ -59260,6 +59270,21 @@ async function spawnCliBody(
   backend.onExternalAuthorizationRequested?.(bindSessionRuntimeCallback((turnId) => {
     if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
     send({ type: 'external_authorization_requested', turnId });
+  }));
+  backend.onTurnCot?.(bindSessionRuntimeCallback((turnId, snapshot, dispatchAttempt) => {
+    if (backend !== observedBackend || turnId !== currentBotmuxTurnId || dispatchAttempt !== currentBotmuxDispatchAttempt) return;
+    const entries = snapshot.map((entry): CotEntry => {
+      switch (entry.kind) {
+        case 'thinking': return { kind: 'thinking', text: entry.text };
+        case 'tool_call': return { ...entry, args: '' };
+        case 'tool_result': return { ...entry, result: entry.result ?? '' };
+      }
+    });
+    send({
+      type: 'thinking_update', turnId, entries,
+      ...(sessionId ? { sessionId } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    });
   }));
   backend.onTurnActivity?.(bindSessionRuntimeCallback((kind) => {
     if (backend !== observedBackend) return;
@@ -69238,7 +69263,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'stop_active_turn': {
-      await handleStopActiveTurn(msg.requestId, msg.deadline, msg.issuedAt);
+      await handleStopActiveTurn(msg);
       break;
     }
 

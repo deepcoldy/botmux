@@ -7,6 +7,7 @@ import {
   DEFAULT_PLUGIN_TEMPLATE_PACKAGE,
   initPlugin,
   normalizePluginInitName,
+  planPluginSelfTest,
   resolveOfficialPluginPackageSpec,
 } from '../src/core/plugins/init.js';
 import { upsertInstalledPlugin } from '../src/services/plugin-registry-store.js';
@@ -125,6 +126,18 @@ describe('plugin init', () => {
     expect(() => normalizePluginInitName('Bad Plugin')).toThrow(/invalid_plugin_init_id/);
   });
 
+  it('plans Bun self-tests only for Bun templates and preserves the legacy no-Bun path', () => {
+    expect(planPluginSelfTest({ packageManager: 'bun@1.5.0' }, true)).toEqual({
+      command: 'bun', installArgs: ['install'], testArgs: ['run', 'test'],
+    });
+    expect(planPluginSelfTest({ packageManager: 'npm@10.0.0' }, true).command).toBe('npm');
+    expect(planPluginSelfTest({ scripts: { test: 'node ./validate.mjs' } }, false)).toEqual({
+      command: 'npm', installArgs: ['install'], testArgs: ['test'],
+    });
+    expect(() => planPluginSelfTest({ packageManager: 'bun@1.5.0' }, false))
+      .toThrow('plugin_self_test_bun_unavailable');
+  });
+
   it('uses the official npm template package by default', () => {
     expect(DEFAULT_PLUGIN_TEMPLATE_PACKAGE).toBe('@botmux-ai/plugin-template');
   });
@@ -153,6 +166,23 @@ describe('plugin init', () => {
     expect(existsSync(join(result.targetDir, 'skills', 'agent-chrome', 'SKILL.md'))).toBe(true);
     expect(readFileSync(join(result.targetDir, 'src', 'mcp', 'index.js'), 'utf-8')).toContain('./mcp/server.js');
     expect(readFileSync(join(result.targetDir, 'assets', 'logo.bin'))).toEqual(Buffer.from([0x00, 0xff, 0xfe, 0x80, 0x41, 0x42]));
+  });
+
+  it('runs a declared Bun template through bun install and its package test script', () => {
+    try { execFileSync('bun', ['--version'], { stdio: 'ignore' }); } catch { return; }
+    const template = createTemplateFixture(workspace);
+    const definitionPath = join(template, 'template.json');
+    const definition = JSON.parse(readFileSync(definitionPath, 'utf-8'));
+    definition.package.packageManager = 'bun@1.5.0';
+    definition.package.devDependencies = { '@types/bun': '1.5.0' };
+    definition.package.scripts.test = 'bun run ./scripts/validate.mjs';
+    writeJson(definitionPath, definition);
+
+    const result = initPlugin('bun-template-test', { cwd: workspace, templateSource: template });
+
+    expect(result.selfTestRan).toBe(true);
+    expect(existsSync(join(result.targetDir, 'bun.lock'))).toBe(true);
+    expect(existsSync(join(result.targetDir, 'package-lock.json'))).toBe(false);
   });
 
   it('creates a plugin repository from an npm template tarball without running its lifecycle scripts', () => {

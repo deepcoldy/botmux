@@ -52,7 +52,7 @@ Frequently used buttons sit on the card's main row. The low-frequency buttons ma
 |--------|--------------|
 | 📖 Show Output / 📕 Hide Output | More Actions. Expand or collapse the terminal screenshot; when expanded the panel also has 📝 Export Text and 🔃 Refresh |
 | ⌨️ Terminal Keys ▾ / ▴ | Appears when output is shown; shows or hides the terminal keys at the bottom of the card (see [Interrupting or correcting a turn](#interrupting-or-correcting-a-turn) below) |
-| 🖥️ Open Web Terminal | **Read-only** terminal view |
+| 🖥️ Terminal (standalone cards such as the session card still show "🖥️ Open Web Terminal") | The **first** primary-row button on the streaming status card; **read-only** terminal view. The label is shortened to "Terminal" to fit narrow cards |
 | 🔑 Get Write Link | More Actions. Get a **writable** terminal link. Flat groups first try a "visible only to you" card; topics, private chats, or a failed send fall back to a DM |
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
 | ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
@@ -279,11 +279,11 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
-| `replyFooterSession` | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available | Off |
+| `replyFooterSession` | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID | Off |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
 
-When `replyFooterSession` is on, the short ID appears before the recipients. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID. Public reports and reports posted after a failed relay use the publishing session's ID.
+When `replyFooterSession` is on, the session name appears before the recipients. The name is a manual title (`/rename`, `botmux session rename`, Dashboard), otherwise the title the CLI generated for the current native conversation; the default title taken from the first message does not count as a name. Names longer than 40 characters are truncated and Markdown symbols are shown as full-width characters. A named session shows only its name in its own chat/thread; an unnamed session shows its short ID instead. When the name equals the short ID it is shown once, and without a usable short ID the whole segment is omitted (the compact footer included). A reply delivered outside the session's own chat and thread replaces the session name with the short ID: `botmux send` with `--top-level`, `--into`, `--quote`, `--reply-to`, or `--chat-id` pointing at another chat or thread; a scheduled task sending its result to selected chats or users; a group role that replies privately to the asker. If no usable short ID exists, the whole segment is omitted. Note that features which copy a whole card into another chat, such as oncall handover and collaboration groups, keep the original footer, including the session name. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID (report cards carry no session name). Public reports and reports posted after a failed relay use the publishing session's ID.
 
 Listener prechecks have no session and omit the footer. Custom cards sent as non-final replies only add recipient mentions when needed. In unified mode (`replyCardMode: "unified"`), a failed or empty turn has no reply footer if it produces no final reply card.
 

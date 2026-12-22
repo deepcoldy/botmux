@@ -691,7 +691,7 @@ describe('Card integration: full event flow', () => {
       sessions.set(sKey, ds);
       const deps = makeDeps(sessions);
 
-      await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId), deps, APP_ID);
+      await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }), deps, APP_ID);
 
       expect(sessionStore.closeSession).toHaveBeenCalledWith(
         ds.session.sessionId,
@@ -722,7 +722,7 @@ describe('Card integration: full event flow', () => {
         .mockImplementationOnce(() => { throw new Error('ownership probe unavailable'); });
 
       try {
-        const result = await handleCardAction(makeCloseEvent(ROOT_ID), deps, APP_ID);
+        const result = await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, undefined, { confirm_busy: '1' }), deps, APP_ID);
 
         expect(kill).toHaveBeenCalledWith('bmx-uuid-int', ds.session.sessionId);
         expect(result?.toast).toEqual(expect.objectContaining({
@@ -759,7 +759,7 @@ describe('Card integration: full event flow', () => {
       } as never);
 
       const result = await handleCardAction(
-        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId),
+        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }),
         deps,
         APP_ID,
       );
@@ -788,7 +788,7 @@ describe('Card integration: full event flow', () => {
       } as never);
 
       const result = await handleCardAction(
-        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId),
+        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }),
         deps,
         APP_ID,
       );
@@ -814,7 +814,7 @@ describe('Card integration: full event flow', () => {
       } as never);
 
       const result = await handleCardAction(
-        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId),
+        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }),
         deps,
         APP_ID,
       );
@@ -848,7 +848,7 @@ describe('Card integration: full event flow', () => {
         const deps = makeDeps(sessions);
 
         await handleCardAction(
-          makeCloseEvent(ROOT_ID, 'ou_owner', undefined, ds.session.sessionId),
+          makeCloseEvent(ROOT_ID, 'ou_owner', undefined, ds.session.sessionId, { confirm_busy: '1' }),
           deps,
           APP_ID,
         );
@@ -901,7 +901,7 @@ describe('Card integration: full event flow', () => {
         const deps = makeDeps(sessions);
 
         await handleCardAction(
-          makeCloseEvent(ROOT_ID, 'ou_owner', 'private', ds.session.sessionId),
+          makeCloseEvent(ROOT_ID, 'ou_owner', 'private', ds.session.sessionId, { confirm_busy: '1' }),
           deps,
           APP_ID,
         );
@@ -1152,7 +1152,7 @@ describe('Card integration: full event flow', () => {
       sessions.set(sKey, ds);
       const deps = makeDeps(sessions);
 
-      await handleCardAction(makeCloseEvent(ROOT_ID), deps, APP_ID);
+      await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, undefined, { confirm_busy: '1' }), deps, APP_ID);
 
       expect(sessionStore.closeSession).toHaveBeenCalledWith(
         ds.session.sessionId,
@@ -1197,7 +1197,7 @@ describe('Card integration: full event flow', () => {
         return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
       });
 
-      const closeAction = handleCardAction(makeCloseEvent(ROOT_ID), deps, APP_ID);
+      const closeAction = handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, undefined, { confirm_busy: '1' }), deps, APP_ID);
       await closeStarted;
       sessions.set(sKey, replacement);
       releaseClose();

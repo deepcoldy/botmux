@@ -22,6 +22,18 @@ export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPlu
 export const PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE = 'external-env-inheritance-v1';
 /** Hosts that re-resolve spec.external.runtime before every actual spawn. */
 export const PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION = 'external-runtime-resolution-v1';
+/** Hosts that understand jsRuntime without treating it as a direct executable.
+ * v3.83.1 and earlier interpret EVERY truthy external.runtime as a shebang
+ * record, so JavaScript metadata must never use that field on the wire. */
+export const PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME = 'external-javascript-runtime-v1';
+
+export interface PluginJavaScriptRuntime {
+  resolveOnSpawn: 'javascript';
+  pluginId: string;
+  script: string;
+  args: string[];
+  baseConfigHash: string;
+}
 
 /** Bun reads BUN_BE_BUN before loading the entry. Remove that bootstrap-only
  * switch before plugin code runs, or nested botmux commands enter Bun's CLI.
@@ -50,8 +62,27 @@ export function readPluginSupervisorState() {
 }
 
 export interface PluginServiceSpec extends FleetBotSpec {
-  external: NonNullable<FleetBotSpec['external']>;
+  external: NonNullable<FleetBotSpec['external']> & {
+    /** Stable JavaScript launch inputs, ignored by legacy supervisors. */
+    jsRuntime?: PluginJavaScriptRuntime;
+  };
   watch?: { path: string; delayMs: number };
+}
+
+/** Normalize the short-lived v3.84.0 JavaScript wire record before republishing.
+ * Older supervisors safely ignore jsRuntime and execute the already-resolved
+ * command/args; new supervisors re-resolve those stable inputs at every spawn. */
+export function normalizePluginServiceSpec(spec: PluginServiceSpec): PluginServiceSpec {
+  const runtime = spec.external.runtime;
+  const historical = runtime?.resolveOnSpawn === 'javascript'
+    ? { ...runtime, resolveOnSpawn: 'javascript' as const }
+    : undefined;
+  if (!historical) return spec;
+  const { runtime: _legacy, ...external } = spec.external;
+  return {
+    ...spec,
+    external: { ...external, jsRuntime: spec.external.jsRuntime ?? historical },
+  };
 }
 
 export interface PluginSupervisorDesired {

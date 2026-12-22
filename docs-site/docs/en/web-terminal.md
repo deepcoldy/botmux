@@ -12,7 +12,7 @@ The one exception is the ZMX backend, which has no Web Terminal. Run `botmux lis
 
 | You want to | Do this | You get |
 |------|------|------|
-| See what the CLI is doing | Click "🖥️ Open Web Terminal" on the terminal status card | Read-only terminal |
+| See what the CLI is doing | Click "🖥️ Terminal", the first primary button on the streaming status card (standalone cards such as the session card still show the full "🖥️ Open Web Terminal") | Read-only terminal |
 | Operate the CLI yourself | Click "🔑 Get Write Link" on the card | Writable terminal, sent to you privately |
 | The card isn't handy | Send `/term` in the topic | Writable terminal, sent to you privately |
 | Look from the Dashboard | "Open read-only terminal" / "Take over terminal" on the Sessions page | See [Dashboard](/en/dashboard) |

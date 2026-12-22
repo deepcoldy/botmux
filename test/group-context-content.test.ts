@@ -28,6 +28,35 @@ describe('group context content hygiene', () => {
     expect(isGroupContextNoise({ ...card, text: `[卡片: 行程答复]\n${action}是管理按钮，旅行预算为三千元。` })).toBe(false);
   });
 
+  // The streaming status card shortened its terminal label to card.btn.terminal
+  // (🖥️ 终端 / 🖥️ Terminal). Its flattened URL button is a markdown link; the
+  // label-based noise anchor must follow that rename or an unknown-status
+  // desktop header loses its process-card evidence.
+  it.each(['🖥️ 终端', '终端', '🖥️ Terminal', 'Terminal'])('still recognizes the compact terminal LINK %s as process noise', (action) => {
+    const card = record({
+      msgType: 'interactive',
+      text: `[卡片: 🖥️ Codex · Task — 工作中]\n[${action}](https://terminal.example/s/session)`,
+    });
+    expect(isGroupContextNoise(card)).toBe(true);
+  });
+
+  // Regression: the compact words are common prose. Matching them as bare
+  // substrings of the whole card (even under a desktop 🖥️ prefix) would swallow
+  // ordinary bot cards whose title/body merely mention a terminal. The anchor
+  // must stay on the exact flattened control/link label.
+  it.each([
+    ['[卡片: 🖥️ 服务器巡检]\n请在终端核对日志，预算为三千元。'],
+    ['[卡片: 🖥️ 终端采购审批]\n这是普通预算正文。'],
+    ['[卡片: 🖥️ Server inspection]\nOpen the Terminal and verify the budget.'],
+    ['[卡片: 🖥️ 运维提醒]\n终端会话已超时，请重新连接。'],
+  ])('does not treat ordinary desktop-prefixed prose as noise: %s', (text) => {
+    expect(isGroupContextNoise(record({ msgType: 'interactive', text }))).toBe(false);
+  });
+
+  it('still classifies an unrelated non-desktop card mentioning the word as content', () => {
+    expect(isGroupContextNoise(record({ msgType: 'interactive', text: '[卡片: 行程答复]\n请在终端里核对这段日志。' }))).toBe(false);
+  });
+
   it('classifies empty bot and unknown tombstones as presentation noise unless they reference resources', () => {
     expect(isGroupContextNoise(record({ senderType: 'unknown', deleted: true, text: '  ' }))).toBe(true);
     expect(isGroupContextNoise(record({ senderType: 'bot', deleted: true, text: '' }))).toBe(true);

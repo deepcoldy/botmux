@@ -383,9 +383,7 @@ function gatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
   };
 }
 
-/** The `botmux` MCP server definition, identical to the one `ensureClaudeEntry`
- *  writes into the CLI config file. Callers building a strict `--mcp-config`
- *  payload use it so the gateway survives when no other config is loaded. */
+/** Claude 会话参数和同族 CLI 的全局配置共用同一份网关定义。 */
 export function botmuxGatewayServerConfig(entry: GatewayEntry = defaultGatewayEntry()): Record<string, unknown> {
   return gatewayJsonValue(entry);
 }
@@ -832,6 +830,15 @@ function isOwnedJsonEntry(value: unknown): boolean {
     && (env as Record<string, unknown>)[MCP_GATEWAY_OWNER_ENV] === '1';
 }
 
+/** 仅移除带安装标记的旧网关，保留用户同名 server 和其他配置。 */
+export function removeOwnedClaudeGateway(servers: unknown): boolean {
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return false;
+  const entries = servers as Record<string, unknown>;
+  if (!isOwnedJsonEntry(entries.botmux)) return false;
+  delete entries.botmux;
+  return true;
+}
+
 function isOwnedEnabledJsonEntry(value: unknown): boolean {
   return isOwnedJsonEntry(value) && (value as Record<string, unknown>).disabled !== true;
 }
@@ -850,6 +857,7 @@ export function ensureGatewayEntry(
 ): GatewayEntryReport {
   const spec = adapter.mcpGateway;
   if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
+  if (spec.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
   const path = configPath(spec);
   try {
     let changed: boolean;
@@ -893,6 +901,7 @@ export function inspectGatewayEntry(
 ): GatewayEntryReport {
   const spec = adapter.mcpGateway;
   if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
+  if (spec.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
   const path = configPath(spec);
   try {
     let configured: boolean;

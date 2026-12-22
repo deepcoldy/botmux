@@ -172,7 +172,7 @@ export type TurnReplyCardEvent =
   | { kind: 'start' }
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
   | { kind: 'ask'; entry: ReplyCardAsk }
-  | { kind: 'progress'; text: string }
+  | { kind: 'progress'; text: string; requireMessageId?: boolean }
   | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string; /** The final is a failure diagnostic (e.g. a turnFailed card that precedes its failed terminal). It must not eagerly settle the phase to completed; the authoritative terminal owns the outcome. */ failure?: boolean }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping'; existingOnly?: boolean }
   | { kind: 'stage'; stage: ReplyCardStage }
@@ -785,7 +785,8 @@ export class TurnReplyCardStore {
       if (record.phase === 'superseded' && !record.messageId && !record.pendingCreate && !record.finalCard) {
         return { delivered: false, record };
       }
-      const visible = record.mode === 'unified' || io.forceVisible || !!record.finalCard || terminal || event.kind === 'terminal';
+      const requireMessageId = event.kind === 'progress' && event.requireMessageId;
+      const visible = record.mode === 'unified' || io.forceVisible || requireMessageId || !!record.finalCard || terminal || event.kind === 'terminal';
       if (!visible) return { delivered: false, record };
 
       if (!record.messageId && record.nativeCot && !record.nativeCotReady) {
@@ -820,7 +821,10 @@ export class TurnReplyCardStore {
       // Persist the hand-back so CLI senders, which cannot see the daemon's
       // display state, publish progress on the card again. Once the turn has
       // ended there is no progress left to hand back.
-      if (record.nativeCotVisible && !replyCardIsTerminal(record) && io.nativeThinkingLive && !io.nativeThinkingLive()) {
+      // An explicit provider receipt also transfers subsequent progress to
+      // this card. Unlike /cot show, it must not keep both surfaces active.
+      if (record.nativeCotVisible && !replyCardIsTerminal(record)
+          && (requireMessageId || (io.nativeThinkingLive && !io.nativeThinkingLive()))) {
         delete record.nativeCotVisible;
         record.nativeCotHandedBack = true;
         this.write(key, record);

@@ -20,6 +20,8 @@ import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { forgetProvenIdentityContent, recallProvenIdentityContent, rememberProvenIdentityContent } from '../src/core/cli-identity.js';
+import { bumpCliAuthEpoch, readCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
 import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
 import { buildDocCommentTurnInput } from '../src/core/doc-comment-prompt.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
@@ -1226,6 +1228,188 @@ describe('platform-issued user credentials in a bound session', () => {
       credential: 'platform-user-token', issuer: 'platform' });
     expect(grants[0]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound', sessionId: 'tool-session', turnId: 'om_turn' });
   });
+  function setupMixedBotTurn() {
+    const bot = platformBot('platform');
+    bot.triggerUserAuth.tools.push('bytedcli');
+    vi.mocked(bots.getBot).mockReturnValue({ config: bot, resolvedAllowedUsers: ['ou_sender'] } as any);
+    session.session.larkAppId = session.larkAppId;
+    session.session.replyTargets.om_turn.participants = [{ openId: 'ou_sender', isBot: false }];
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_card');
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined);
+    vi.spyOn(workerPool, 'prepareFailedTurnRecoveryIdentity').mockResolvedValue(undefined);
+    const send = vi.spyOn(workerPool, 'sendWorkerInput').mockReturnValue(true);
+    return { bot, dm, send };
+  }
+
+  it('replaces a wide wait with the ByteCloud split from a second scoped auth request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    const { dm } = setupMixedBotTurn();
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_wide', deduped: false })
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_split', deduped: false });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: 'pending', expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wide = await scopedAuthRequest(['search:docs:read']);
+      const split = await scopedAuthRequest([required]);
+      expect([wide.status, split.status]).toEqual([409, 409]);
+      expect(platformRequest.mock.calls.map(([arg]) => arg.tools)).toEqual([
+        ['lark-cli', 'bytedcli'], ['lark-cli', 'bytedcli'], ['bytedcli'],
+      ]);
+      expect(register.mock.results.map(result => result.value)).toEqual([true, true]);
+      expect(dm.mock.calls[1][2]).toContain(t('card.platform_authorization.pending_hint'));
+      expect(await split.json()).toMatchObject({
+        error: 'platform_scope_not_enabled', message: expect.stringContaining(t('provider_auth.platform_in_place')),
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_split', 'cr_split']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['group', 'p2p'])('keeps the wide wait and sends a non-promising second card (%s)', async chatType => {
+    session.chatType = chatType;
+    const { dm, send } = setupMixedBotTurn();
+    dm.mockResolvedValueOnce('om_wide').mockResolvedValueOnce('om_lark');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_card');
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }),
+    });
+    platformRequest.mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_wide', deduped: false })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_lark', deduped: false });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    let wideReady = false;
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: requestId === 'cr_wide' && !wideReady ? 'pending' : 'ready',
+      expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wide = await scopedAuthRequest(['search:docs:read']);
+      const narrow = await request('user');
+      expect([wide.status, narrow.status]).toEqual([409, 403]);
+      expect(await wide.json()).toMatchObject({ message: expect.stringContaining(t('provider_auth.platform_in_place')) });
+      expect(await narrow.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place_manual')) });
+      expect(platformRequest.mock.calls.map(([arg]) => arg.tools)).toEqual([['lark-cli', 'bytedcli'], ['lark-cli']]);
+      expect(register.mock.results.map(result => result.value)).toEqual([true, false]);
+      const cards = chatType === 'group' ? ephemeral.mock.calls.map(call => call[3]) : dm.mock.calls.map(call => call[2]);
+      expect(cards).toHaveLength(2);
+      const hints = cards.map(card => JSON.parse(card as string).elements.at(-1).text.content);
+      expect(hints[0]).toBe(t('card.platform_authorization.pending_hint'));
+      expect(hints[1]).toBe(t('card.platform_authorization.manual_hint'));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide']);
+      expect(send).not.toHaveBeenCalled();
+      expect(platformAuthorizationContinuation.size()).toBe(1);
+
+      // 宽请求仍须两份 proven 证据。模拟两项身份都已恢复，再让平台返回 ready。
+      for (const tool of ['lark-cli', 'bytedcli'] as const) {
+        rememberProvenIdentityContent(dir, 'tool-session', 'om_turn', tool, "BOTMUX_IDENTITY_MODE='user'");
+      }
+      wideReady = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide', 'cr_wide']);
+      expect(send).toHaveBeenCalledOnce();
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+      if (chatType === 'group') {
+        expect(ephemeral).toHaveBeenCalledTimes(3);
+        expect(ephemeral.mock.calls[2][3]).toContain(t('card.platform_authorization.done_body'));
+      } else {
+        expect(larkClient.updateMessage).toHaveBeenCalledOnce();
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][1]).toBe('om_wide');
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][2]).toContain(t('card.platform_authorization.done_body'));
+      }
+    } finally {
+      vi.useRealTimers();
+      forgetProvenIdentityContent(dir, 'tool-session', 'om_turn');
+    }
+  });
+
+  it('stops an in-flight bound Lark request when only the union epoch changes', async () => {
+    const { dm, send } = setupMixedBotTurn();
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }),
+    });
+    const openEpoch = readCliAuthEpoch('ou_sender');
+    platformRequest.mockImplementationOnce(async () => {
+      bumpCliAuthEpoch('on_sender');
+      return { ok: true, status: 'sent', requestId: 'cr_revoked', deduped: false };
+    });
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: 'ready', expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await request('user');
+      expect(response.status).toBe(403);
+      expect(readCliAuthEpoch('ou_sender')).toBe(openEpoch);
+      expect(platformRequest).toHaveBeenCalledOnce();
+      expect(dm).not.toHaveBeenCalled();
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_unavailable')) });
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(status).not.toHaveBeenCalled();
+      expect(larkClient.updateMessage).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    'granted', 'reauthorized', 'not_authorized', 'revoked', 'person_revoked', 'binding_disabled',
+  ] as const)('requests and rechecks only bound Lark on a mixed bot (%s)', async result => {
+    const { bot, dm, send } = setupMixedBotTurn();
+    if (result === 'reauthorized') bumpCliAuthEpoch('on_sender');
+    let ready = false;
+    vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => {
+      ready = true;
+      return { ok: true, requestId, status: 'ready', expiresAt: Date.now() + 60_000 };
+    });
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async req => {
+        grants.push(req);
+        if (!ready || result === 'not_authorized' || req.tool !== 'lark-cli') {
+          return { ok: false, reason: 'not_authorized', error: 'credential_not_found' };
+        }
+        if (result === 'revoked') bumpCliAuthEpoch('ou_sender');
+        if (result === 'person_revoked') bumpCliAuthEpoch('on_sender');
+        if (result === 'binding_disabled') {
+          vi.mocked(bots.getBot).mockReturnValue({ config: { ...bot, larkToolBinding: false },
+            resolvedAllowedUsers: ['ou_sender'] } as any);
+        }
+        return { ok: true, value: { tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 60_000,
+          variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture' } } };
+      },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await request('user');
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place')) });
+      expect(dm.mock.calls[0][2]).toContain(t('card.platform_authorization.pending_hint'));
+      expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ready).toBe(true);
+      const resumed = result === 'granted' || result === 'reauthorized';
+      expect(send).toHaveBeenCalledTimes(resumed ? 1 : 0);
+      if (resumed) {
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][2]).toContain(t('card.platform_authorization.done_body'));
+      }
+      expect(platformRequest.mock.calls[0][0].tools).toEqual(['lark-cli']);
+      expect(grants).toHaveLength(2);
+      expect(grants[1]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound',
+        sessionId: 'tool-session', turnId: 'om_turn' });
+      expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
   it('uses a selected steered speaker\'s own turn for the platform credential grant', async () => {
     session.managedTurnOrigin.speakers = [
       { openId: 'ou_sender', turnId: 'om_turn' },
@@ -1429,7 +1613,7 @@ describe('platform-issued user credentials in a bound session', () => {
     const expectedMessage = t(autoContinue ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual');
     expect(result.message ?? result.error).toContain(expectedMessage);
     expect(ephemeral.mock.calls[0][3]).toContain(t(autoContinue
-      ? 'card.platform_authorization.hint' : 'card.platform_authorization.manual_hint'));
+      ? 'card.platform_authorization.pending_hint' : 'card.platform_authorization.manual_hint'));
   });
   it('releases a pre-write cancelled legacy-platform delivery so a current retry can send it', async () => {
     __resetProviderAuthForTest();

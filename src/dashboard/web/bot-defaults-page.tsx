@@ -10502,6 +10502,9 @@ type CodexConfigInfo = {
   agentsPath?: string;
   hostAgentsPath?: string;
   hostAgentsExists?: boolean;
+  agentsOverridePath?: string;
+  hostAgentsOverridePath?: string;
+  hostAgentsOverrideExists?: boolean;
 };
 
 /**
@@ -10534,10 +10537,15 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
   async function resync(): Promise<void> {
     if (!info) return;
     const withAgents = !!(info.hostAgentsExists && info.agentsPath && info.hostAgentsPath);
+    const withOverride = !!(info.hostAgentsOverrideExists && info.agentsOverridePath && info.hostAgentsOverridePath);
+    const instructions = [
+      ...(withAgents ? [`${info.hostAgentsPath} → ${info.agentsPath}`] : []),
+      ...(withOverride ? [`${info.hostAgentsOverridePath} → ${info.agentsOverridePath}`] : []),
+    ].join('\n');
     const ok = await confirm({
-      title: tr(withAgents ? 'botDefaults.codexConfigResyncWithAgentsConfirmTitle' : 'botDefaults.codexConfigResyncConfirmTitle'),
-      message: withAgents
-        ? tr('botDefaults.codexConfigResyncWithAgentsConfirmMessage', { host: info.hostPath, path: info.path, hostAgents: info.hostAgentsPath!, agents: info.agentsPath! })
+      title: tr(withAgents || withOverride ? 'botDefaults.codexConfigResyncWithAgentsConfirmTitle' : 'botDefaults.codexConfigResyncConfirmTitle'),
+      message: withAgents || withOverride
+        ? tr('botDefaults.codexConfigResyncWithAgentsConfirmMessage', { host: info.hostPath, path: info.path, instructions })
         : tr('botDefaults.codexConfigResyncConfirmMessage', { host: info.hostPath, path: info.path }),
       confirmLabel: tr('botDefaults.codexConfigResync'),
     });
@@ -10545,11 +10553,11 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
     setBusy(true);
     setStatus(null);
     try {
-      const res = await sendJson<{ ok?: boolean; backupPath?: string | null; agentsBackupPath?: string | null; error?: string; message?: string }>(
-        'POST', `${url}/resync`, { expectedHostAgents: withAgents },
+      const res = await sendJson<{ ok?: boolean; backupPath?: string | null; agentsBackupPath?: string | null; agentsOverrideBackupPath?: string | null; error?: string; message?: string }>(
+        'POST', `${url}/resync`, { expectedHostAgents: withAgents, expectedHostAgentsOverride: withOverride },
       );
       if (res.ok && res.body?.ok === true) {
-        const backups = [res.body.backupPath, res.body.agentsBackupPath].filter(Boolean).join(', ');
+        const backups = [res.body.backupPath, res.body.agentsBackupPath, res.body.agentsOverrideBackupPath].filter(Boolean).join(', ');
         setStatus({
           text: backups
             ? tr('botDefaults.codexConfigResynced', { backup: backups })
@@ -10563,8 +10571,12 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
         if (error === 'host_config_missing') text = tr('botDefaults.codexConfigHostMissing', { host: info.hostPath });
         if (error === 'host_agents_not_file' || error === 'host_agents_unreadable') text = tr('botDefaults.codexConfigAgentsUnreadable');
         if (error === 'agents_resync_unconfirmed') {
-          text = res.body.backupPath
-            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: res.body.backupPath })
+          // The server may already have replaced earlier files (config and/or
+          // AGENTS.md) and backed them up; list every completed backup so the
+          // operator can recover the mixed state.
+          const partialBackups = [res.body.backupPath, res.body.agentsBackupPath, res.body.agentsOverrideBackupPath].filter(Boolean).join(', ');
+          text = partialBackups
+            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: partialBackups })
             : tr('botDefaults.codexConfigAgentsPartial');
         }
         if (error === 'host_agents_changed') {

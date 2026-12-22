@@ -11,8 +11,11 @@ const control = vi.hoisted(() => ({
   state: undefined as any,
   alive: false,
   runningMode: 'aot' as 'aot' | 'jit' | null,
+  targetAot: true,
+  activationOwnerStatus: 'active' as 'active' | 'dead' | 'unknown',
   pluginDir: `/tmp/pr5800-handoff-unit-${process.pid}`,
   withLock: vi.fn(),
+  write: vi.fn(),
   shutdown: vi.fn(),
   change: vi.fn(),
 }));
@@ -20,7 +23,8 @@ const control = vi.hoisted(() => ({
 vi.mock('../src/core/plugins/service-manager.js', () => ({
   withPluginServiceLock: control.withLock,
 }));
-vi.mock('../src/core/plugins/supervisor-store.js', () => ({
+vi.mock('../src/core/plugins/supervisor-store.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/plugins/supervisor-store.js')>(),
   readPluginSupervisorDesired: () => control.desired,
   readPluginSupervisorResult: () => control.result,
   readPluginSupervisorState: () => control.state,
@@ -33,11 +37,12 @@ vi.mock('../src/core/plugins/supervisor-client.js', () => ({
 }));
 vi.mock('../src/core/plugins/standalone-update-journal.js', () => ({
   readStandalonePluginSupervisorSwapJournal: () => control.journal,
-  writeStandalonePluginSupervisorSwapJournal: (journal: unknown) => { control.journal = journal; },
+  writeStandalonePluginSupervisorSwapJournal: control.write,
   clearStandalonePluginSupervisorSwapJournal: () => { control.journal = undefined; },
+  standalonePluginSupervisorSwapOwnerStatus: () => control.activationOwnerStatus,
 }));
 vi.mock('../src/core/self-spawn.js', () => ({
-  isAotBinary: () => true,
+  isAotBinary: () => control.targetAot,
   isStandaloneBinary: () => true,
   resolveEntrySpawn: vi.fn(),
 }));
@@ -53,6 +58,7 @@ import {
   runStandalonePluginSupervisorSwapWorker,
 } from '../src/core/plugins/standalone-update-handoff.js';
 import { resolveEntrySpawn } from '../src/core/self-spawn.js';
+import { PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME } from '../src/core/plugins/supervisor-store.js';
 
 const spec = {
   name: 'botmux-plugin-one', appId: '', botIndex: -1,
@@ -82,7 +88,10 @@ describe('standalone plugin supervisor swap revision boundary', () => {
     control.state = null;
     control.alive = false;
     control.runningMode = 'aot';
+    control.targetAot = true;
+    control.activationOwnerStatus = 'active';
     setDesired('initial', true);
+    control.write.mockReset().mockImplementation((journal: unknown) => { control.journal = journal; });
     control.change.mockReset().mockResolvedValue(undefined);
     control.withLock.mockReset().mockImplementation(async (fn: () => Promise<unknown>) => {
       const firstCriticalSection = control.withLock.mock.calls.length === 1;
@@ -124,6 +133,66 @@ describe('standalone plugin supervisor swap revision boundary', () => {
     expect(control.change).not.toHaveBeenCalled();
   });
 
+  it('refuses to consume an activation journal while its updater owner is live', async () => {
+    control.journal = {
+      revision: 'activation', target: '', phase: 'activation',
+      owner: { pid: 456, processStart: 'updater-birth' },
+      services: { one: { spec, running: true } },
+    };
+    await expect(prepareStandalonePluginSupervisorSwap()).rejects.toThrow('plugin_supervisor_update_active');
+    expect(control.shutdown).not.toHaveBeenCalled();
+    expect(control.change).not.toHaveBeenCalled();
+    expect(control.journal?.phase).toBe('activation');
+  });
+
+  it('adopts an activation journal after its updater owner is confirmed dead', async () => {
+    control.activationOwnerStatus = 'dead';
+    control.journal = {
+      revision: 'activation', target: '', phase: 'activation',
+      owner: { pid: 456, processStart: 'updater-birth' },
+      services: { one: { spec, running: true } },
+    };
+    const resume = await prepareStandalonePluginSupervisorSwap();
+    await resume();
+    expect(control.shutdown).toHaveBeenCalledTimes(1);
+    expect(control.change).toHaveBeenCalledWith('one', 'start', spec, { source: 'swap' });
+    expect(control.journal).toBeUndefined();
+  });
+
+  it('blocks an ordinary resume closure when an updater marks activation before it runs', async () => {
+    const resume = await prepareStandalonePluginSupervisorSwap();
+    control.journal = {
+      ...control.journal, phase: 'activation',
+      owner: { pid: 456, processStart: 'updater-birth' },
+    };
+    await expect(resume()).rejects.toThrow('plugin_supervisor_update_active');
+    expect(control.change).not.toHaveBeenCalled();
+    expect(control.journal?.phase).toBe('activation');
+  });
+
+  it('retries the same owner closure after activation-clear journal write fails once', async () => {
+    const resume = await prepareStandalonePluginSupervisorSwap({ activation: true });
+    control.write.mockImplementationOnce(() => { throw new Error('synthetic activation-clear write failure'); });
+    await expect(resume()).rejects.toThrow('synthetic activation-clear write failure');
+    expect(control.journal?.phase).toBe('activation');
+
+    await resume();
+    expect(control.change).toHaveBeenCalledTimes(1);
+    expect(control.journal).toBeUndefined();
+  });
+
+  it('leaves a failed activation resume adoptable by a later recovery attempt', async () => {
+    control.change.mockRejectedValueOnce(new Error('synthetic resume failure'));
+    const resume = await prepareStandalonePluginSupervisorSwap({ activation: true });
+    await expect(resume()).rejects.toThrow('plugin_supervisor_resume_failed');
+    expect(control.journal?.phase).toBeUndefined();
+
+    const retry = await prepareStandalonePluginSupervisorSwap();
+    await retry();
+    expect(control.change).toHaveBeenCalledTimes(2);
+    expect(control.journal).toBeUndefined();
+  });
+
   it('lets a late duplicate worker skip an already-replaced same-mode host', async () => {
     control.state = {
       supervisorEntry: process.execPath, supervisorPid: 123,
@@ -131,9 +200,29 @@ describe('standalone plugin supervisor swap revision boundary', () => {
     };
     control.alive = true;
     control.runningMode = 'aot';
+    control.result.capabilities = [PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME];
     await runStandalonePluginSupervisorSwapWorker();
     expect(control.shutdown).not.toHaveBeenCalled();
     expect(control.change).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { runningMode: 'aot' as const, targetAot: true },
+    { runningMode: 'jit' as const, targetAot: false },
+  ])('replaces a same-$runningMode legacy host that lacks JavaScript runtime capability', async ({ runningMode, targetAot }) => {
+    // Legacy state.json has no capability field; its old result.json is the
+    // identity-bound protocol evidence used for the upgrade decision.
+    control.state = {
+      supervisorEntry: process.execPath, supervisorPid: 123,
+      supervisorProcessStart: 'birth', procs: [],
+    };
+    control.alive = true;
+    control.runningMode = runningMode;
+    control.targetAot = targetAot;
+    await runStandalonePluginSupervisorSwapWorker();
+    expect(control.shutdown).toHaveBeenCalledTimes(1);
+    expect(control.change).toHaveBeenCalledWith('one', 'start', spec, { source: 'swap' });
+    expect(control.journal).toBeUndefined();
   });
 
   it('continues a pending resume on the same-mode host without stopping it again', async () => {
@@ -148,6 +237,7 @@ describe('standalone plugin supervisor swap revision boundary', () => {
     };
     control.alive = true;
     control.runningMode = 'aot';
+    control.result.capabilities = [PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME];
     await runStandalonePluginSupervisorSwapWorker();
     expect(control.shutdown).not.toHaveBeenCalled();
     expect(control.change).toHaveBeenCalledWith('one', 'start', spec, { source: 'swap' });
@@ -165,6 +255,38 @@ describe('standalone plugin supervisor swap revision boundary', () => {
     await resume();
     expect(control.change).toHaveBeenCalledWith('one', 'start', spec, { source: 'swap' });
     expect(control.journal).toBeUndefined();
+  });
+
+  it('rebuilds a captured AOT JavaScript launch for an unmarked JIT rollback target', async () => {
+    vi.stubEnv('HOME', control.pluginDir);
+    const script = '/plugins/one/service.js';
+    const aotSpec = {
+      ...spec,
+      external: {
+        ...spec.external,
+        command: '/installed/botmux', args: ['__external-service', '--dotenv', script], env: {},
+        jsRuntime: {
+          resolveOnSpawn: 'javascript' as const, pluginId: 'one', script,
+          args: [], baseConfigHash: 'stable',
+        },
+      },
+    };
+    control.journal = {
+      revision: 'original', target: '',
+      services: { one: { spec: aotSpec, running: true } },
+    };
+    setDesired('partial-stop', false);
+    control.runningMode = null;
+    const resume = await prepareStandalonePluginSupervisorSwap({ activation: true });
+    await resume({ targetCompileMode: 'jit' });
+    expect(control.change).toHaveBeenCalledTimes(1);
+    const resumed = control.change.mock.calls[0]![2];
+    expect(resumed.external.command).toBe(process.execPath);
+    expect(resumed.external.args).toEqual([
+      '--preload', `${control.pluginDir}/.botmux/plugin-supervisor/service-preload.cjs`, script,
+    ]);
+    expect(resumed.external.env.BUN_BE_BUN).toBe('1');
+    expect(resumed.external.runtime).toBeUndefined();
   });
 
   it('merges one member operator action without stranding an unrelated member', async () => {

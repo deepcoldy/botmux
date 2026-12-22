@@ -542,7 +542,9 @@ describe('Web Terminal link on a restored session', () => {
   // next fork's preferred listen port), so a restored session still carries it.
   const PERSISTED_PORT = 31219;
   const VIEW_TOKEN = 'view_cap'.padEnd(43, '0');
-  const OPEN = label('card.btn.open_terminal');
+  // The streaming card pins its terminal entry to the primary row with the
+  // compact label (card.btn.terminal); other card surfaces keep the long label.
+  const OPEN = label('card.btn.terminal');
   const terminalLinkOf = (card: any): string | undefined =>
     buttonsOf(card).find(b => b.text?.content === OPEN)?.multi_url?.url;
   const restored = (overrides?: Partial<DaemonSession>): DaemonSession => {

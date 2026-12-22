@@ -1,6 +1,9 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
 import { normalizeReplyFooter } from '../../src/services/reply-footer.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
+import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
+import { privateReplyEnabled } from '../../src/core/private-reply.js';
+import { fallbackTurnId } from '../../src/core/reply-target.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
@@ -193,6 +196,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
   if (key === 'normalizeReplyFooter') return normalizeReplyFooter;
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
+  if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
+  if (key === 'privateReplyEnabled') return privateReplyEnabled;
+  if (key === 'fallbackTurnId') return fallbackTurnId;
+  if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'auxiliaryReplyPresentation') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;

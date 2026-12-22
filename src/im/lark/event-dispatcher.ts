@@ -1833,6 +1833,10 @@ function cardActionMessageId(data: any): string | undefined {
 }
 
 const PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS = new Set([
+  // Busy-close confirmation AND its cancellation both intentionally use
+  // action:'close'. The durable resolver re-checks confirm_busy before any
+  // close effect, while busy_close_cancel becomes an authorized no-op that
+  // restores the live card on the same owner-routed control lane.
   'close',
   'restart',
   'resume',
@@ -11828,9 +11832,17 @@ export function createLarkEventDispatcherRuntime(
       logCardActionDiagnostics('dispatcher', data, normalized);
       data = normalized;
       const actionType = cardActionType(data);
+      // A separate operator-only busy-close card cannot join the public
+      // canonical-card durable lane. Only its explicit second-step decisions
+      // use the direct private handler; an UNCONFIRMED private lifecycle click
+      // keeps the existing fail-closed durable-primary behavior.
+      const privateBusyCloseDecision = actionType === 'close'
+        && data?.action?.value?.visibility === 'private'
+        && (data?.action?.value?.confirm_busy === '1' || data?.action?.value?.busy_close_cancel === '1');
       if (
         runtimeOptions.enqueuePrimary
         && actionType
+        && !privateBusyCloseDecision
         && PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS.has(actionType)
         && (actionType !== 'toggle_display'
           || (data?.action?.value?.visibility !== 'private'

@@ -2,7 +2,16 @@ import { readFileSync, readlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { collectSessionLineagePids } from '../core/preview-port-owner.js';
 import {
-  darwinListLiveProcessParents, darwinReadExecutableImage, darwinReadProcessArgsAndEnv, type DarwinExecutableImage,
+  DARWIN_SZOMB,
+  darwinListLiveProcessParents,
+  darwinReadExecutableImage,
+  darwinReadLiveProcessBsdInfo,
+  darwinReadProcessPath,
+  darwinReadProcessArgsAndEnv,
+  darwinReadProcessStartIdentity,
+  darwinReadProcessStdioIdentity,
+  formatDarwinProcessStartIdentity,
+  type DarwinExecutableImage,
 } from '../utils/darwin-libproc.js';
 import { procStatFieldsAfterComm, procStatStartTimeDigits } from '../utils/proc-stat.js';
 
@@ -16,7 +25,19 @@ export interface CodexAppProcessIdentity {
 /** An idle replacement may supersede an exited (including unreaped zombie)
  * engine, never a live engine. Unreadable/invalid metadata is not exit proof. */
 export function codexAppEngineHasExited(identity: CodexAppProcessIdentity, procRoot = '/proc'): boolean {
-  if (procRoot === '/proc' && process.platform !== 'linux') return false;
+  if (darwin(procRoot)) {
+    // Read the BSD row once, retaining zombies: an unreaped SZOMB engine is an
+    // exited episode even though its birth token is still readable. A matching
+    // birth token on a live process means the same episode is still running.
+    const info = darwinReadLiveProcessBsdInfo(identity.enginePid, { includeZombie: true });
+    if (info) {
+      if (info.status === DARWIN_SZOMB) return true;
+      return formatDarwinProcessStartIdentity(info) !== identity.engineProcStart;
+    }
+    try { process.kill(identity.enginePid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+  }
+  if (procRoot === '/proc' && !['linux', 'darwin'].includes(process.platform)) return false;
   try {
     const raw = readFileSync(join(procRoot, String(identity.enginePid), 'stat'), 'utf8');
     const token = procStatStartTimeDigits(raw);
@@ -27,7 +48,24 @@ export function codexAppEngineHasExited(identity: CodexAppProcessIdentity, procR
   }
 }
 
+function darwin(procRoot: string): boolean { return procRoot === '/proc' && process.platform === 'darwin'; }
+function executable(pid: number, procRoot: string): string | undefined {
+  return darwin(procRoot) ? darwinReadProcessPath(pid) : readlinkSync(join(procRoot, String(pid), 'exe'));
+}
+function argv(pid: number, procRoot: string): string[] | undefined {
+  if (darwin(procRoot)) return darwinReadProcessArgsAndEnv(pid)?.argv;
+  const raw = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
+  return raw.endsWith('\0') ? raw.slice(0, -1).split('\0') : undefined;
+}
+function stdio(pid: number, fd: number, procRoot: string): string | undefined {
+  return darwin(procRoot) ? darwinReadProcessStdioIdentity(pid, fd) : readlinkSync(join(procRoot, String(pid), 'fd', String(fd)));
+}
+function parent(pid: number, procRoot: string): number | undefined {
+  return darwin(procRoot) ? darwinReadLiveProcessBsdInfo(pid)?.ppid
+    : Number(procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'))?.[1]);
+}
 function start(pid: number, procRoot: string): string | undefined {
+  if (darwin(procRoot)) return darwinReadProcessStartIdentity(pid);
   try { return procStatStartTimeDigits(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8')); }
   catch { return undefined; }
 }
@@ -39,24 +77,23 @@ function start(pid: number, procRoot: string): string | undefined {
 export function captureCodexAppProcessIdentity(
   launcherPid: number, procRoot = '/proc',
 ): CodexAppProcessIdentity | undefined {
-  if ((procRoot === '/proc' && process.platform !== 'linux')
+  if ((procRoot === '/proc' && !['linux', 'darwin'].includes(process.platform))
     || !Number.isSafeInteger(launcherPid) || launcherPid <= 1) return undefined;
   const launcherProcStart = start(launcherPid, procRoot);
   if (!launcherProcStart) return undefined;
   try {
-    const stdio = [0, 1].map(fd => readlinkSync(join(procRoot, String(launcherPid), 'fd', String(fd))));
-    if (stdio.some(fd => !/^(pipe|socket):\[\d+\]$/.test(fd))) return undefined;
-    const pids = collectSessionLineagePids(procRoot, [launcherPid]);
+    const endpoints = [0, 1].map(fd => stdio(launcherPid, fd, procRoot));
+    if (endpoints.some(fd => !fd || (!darwin(procRoot) && !/^(pipe|socket):\[\d+\]$/.test(fd)))) return undefined;
+    const pids = collectSessionLineagePids(procRoot, [launcherPid], { strict: true });
     if (!pids) return undefined;
     const candidates: CodexAppProcessIdentity[] = [];
     for (const enginePid of pids) {
       try {
         const engineProcStart = start(enginePid, procRoot);
-        if (!engineProcStart || basename(readlinkSync(join(procRoot, String(enginePid), 'exe'))) !== 'codex') continue;
-        const raw = readFileSync(join(procRoot, String(enginePid), 'cmdline'), 'utf8');
-        const argv = raw.endsWith('\0') ? raw.slice(0, -1).split('\0') : [];
-        if (argv.length !== 4 || argv[1] !== 'app-server' || argv[2] !== '--listen' || argv[3] !== 'stdio://') continue;
-        if (!stdio.every((fd, index) => readlinkSync(join(procRoot, String(enginePid), 'fd', String(index))) === fd)) continue;
+        if (!engineProcStart || basename(executable(enginePid, procRoot) ?? '') !== 'codex') continue;
+        const args = argv(enginePid, procRoot);
+        if (args?.length !== 4 || args[1] !== 'app-server' || args[2] !== '--listen' || args[3] !== 'stdio://') continue;
+        if (!endpoints.every((fd, index) => stdio(enginePid, index, procRoot) === fd)) continue;
         if (start(enginePid, procRoot) !== engineProcStart) return undefined;
         candidates.push({ launcherPid, launcherProcStart, enginePid, engineProcStart });
       } catch { /* an unrelated descendant may exit during enumeration */ }
@@ -77,10 +114,10 @@ export function verifyCodexAppProcessIdentity(
   if (Object.keys(v).sort().join(',') !== 'enginePid,engineProcStart,launcherPid,launcherProcStart'
     || !Number.isSafeInteger(v.launcherPid) || (v.launcherPid as number) <= 1
     || !Number.isSafeInteger(v.enginePid) || (v.enginePid as number) <= 1
-    || typeof v.launcherProcStart !== 'string' || !/^\d+$/.test(v.launcherProcStart)
-    || typeof v.engineProcStart !== 'string' || !/^\d+$/.test(v.engineProcStart)) return undefined;
+    || typeof v.launcherProcStart !== 'string' || !(darwin(procRoot) ? /^\d+\.\d{6}$/ : /^\d+$/).test(v.launcherProcStart)
+    || typeof v.engineProcStart !== 'string' || !(darwin(procRoot) ? /^\d+\.\d{6}$/ : /^\d+$/).test(v.engineProcStart)) return undefined;
   const rootStart = start(backendPid, procRoot);
-  const pids = collectSessionLineagePids(procRoot, [backendPid]);
+  const pids = collectSessionLineagePids(procRoot, [backendPid], { strict: true });
   if (!rootStart || !pids?.has(v.launcherPid as number)) return undefined;
   const captured = captureCodexAppProcessIdentity(v.launcherPid as number, procRoot);
   return captured && captured.launcherProcStart === v.launcherProcStart
@@ -154,20 +191,21 @@ export function readDarwinCodexChildThread(
 export function captureAttachedCodexAppProcessIdentity(
   backendPid: number | undefined, sessionId: string, runnerExecutable: string, procRoot = '/proc',
 ): CodexAppProcessIdentity | undefined {
-  if (!backendPid || !sessionId || (procRoot === '/proc' && process.platform !== 'linux')) return undefined;
+  if (!backendPid || !sessionId || (procRoot === '/proc' && !['linux', 'darwin'].includes(process.platform))) return undefined;
   const rootStart = start(backendPid, procRoot);
-  const pids = collectSessionLineagePids(procRoot, [backendPid]);
+  const pids = collectSessionLineagePids(procRoot, [backendPid], { strict: true });
   if (!rootStart || !pids) return undefined;
   const runners: number[] = [];
   for (const pid of pids) {
     try {
-      const exe = readlinkSync(join(procRoot, String(pid), 'exe')).replace(/ \(deleted\)$/, '');
+      const exe = executable(pid, procRoot)?.replace(/ \(deleted\)$/, '');
       if (exe !== runnerExecutable.replace(/ \(deleted\)$/, '')) continue;
-      const argv = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8').split('\0');
+      const args = argv(pid, procRoot);
+      if (!args) continue;
       // Compiled runner and source runner respectively. The kernel executable
       // check above is independent of this argv/session-shape check.
-      const index = argv.indexOf('__codex-app-runner');
-      if ((index !== 1 && index !== 2) || argv[index + 1] !== '--session-id' || argv[index + 2] !== sessionId) continue;
+      const index = args.indexOf('__codex-app-runner');
+      if ((index !== 1 && index !== 2) || args[index + 1] !== '--session-id' || args[index + 2] !== sessionId) continue;
       runners.push(pid);
     } catch { /* disappeared candidate */ }
   }
@@ -175,8 +213,7 @@ export function captureAttachedCodexAppProcessIdentity(
   const candidates: CodexAppProcessIdentity[] = [];
   for (const pid of pids) {
     try {
-      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
-      if (Number(fields?.[1]) !== runners[0]) continue;
+      if (parent(pid, procRoot) !== runners[0]) continue;
       const identity = captureCodexAppProcessIdentity(pid, procRoot);
       if (identity) candidates.push(identity);
     } catch { /* disappeared child */ }

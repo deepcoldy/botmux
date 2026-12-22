@@ -8,7 +8,7 @@ import type { AskCardShell, AskResult, CreateAskInput, PendingAsk } from './ask-
 import { NATIVE_STANDALONE_ASK_ORIGIN, hasAskCardShell } from './ask-types.js';
 import { isHookPermissionAskWithAutoApprove } from './ask-hook/types.js';
 import type { DaemonSession } from './types.js';
-import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked } from './turn-reply-card.js';
+import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked, replyFooterHomeAnchorForRecord, stripReplyFooterSessionNameForRecord } from './turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import { getSession } from '../services/session-store.js';
@@ -95,16 +95,29 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
     : typeof ask.rootMessageId === 'string' && ask.rootMessageId.startsWith('om_')
       ? ask.rootMessageId
       : undefined;
+  const initialRecord = store.read(key);
+  if (!initialRecord) throw new Error('Ask reply-card destination unavailable');
+  const footerHomeAnchor = replyFooterHomeAnchorForRecord(initialRecord);
+  const deliveredTarget = replyRoot
+    ? { mode: 'thread' as const, rootMessageId: replyRoot, chatId: ask.chatId }
+    : { mode: 'plain' as const, chatId: ask.chatId };
   const transport: TurnReplyCardTransport = {
     forcePatch,
     beforeEffect,
-    send: (body, uuid) => replyRoot
-      ? replyMessage(ask.larkAppId, replyRoot, body, 'interactive', true, uuid, undefined,
-          groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined)
-      : sendMessage(ask.larkAppId, ask.chatId, body, 'interactive', uuid, undefined,
-          groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined),
-    patch: (messageId, body) => patchReplyCardWithAuditRedaction(ask.larkAppId, body, `ask turn=${ask.replyCardTarget!.turnId.substring(0, 8)}`,
-      card => patchPublishedGroupCard(ask.larkAppId, ask.chatId, messageId, card, replyRoot, groupContextAuthorOrigin)),
+    deliveredTarget: () => deliveredTarget,
+    send: (body, uuid) => {
+      const safeBody = stripReplyFooterSessionNameForRecord(store.read(key), footerHomeAnchor, body, deliveredTarget);
+      return replyRoot
+        ? replyMessage(ask.larkAppId, replyRoot, safeBody, 'interactive', true, uuid, undefined,
+            groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined)
+        : sendMessage(ask.larkAppId, ask.chatId, safeBody, 'interactive', uuid, undefined,
+            groupContextAuthorOrigin ? { groupContextAuthorOrigin } : undefined);
+    },
+    patch: (messageId, body) => {
+      const safeBody = stripReplyFooterSessionNameForRecord(store.read(key), footerHomeAnchor, body, deliveredTarget);
+      return patchReplyCardWithAuditRedaction(ask.larkAppId, safeBody, `ask turn=${ask.replyCardTarget!.turnId.substring(0, 8)}`,
+        card => patchPublishedGroupCard(ask.larkAppId, ask.chatId, messageId, card, replyRoot, groupContextAuthorOrigin));
+    },
     isWithdrawn: error => error instanceof MessageWithdrawnError,
     sendOverflow: async (text, uuid) => {
       const path = join(store.directory, `${store.id(key)}-reply.md`);
@@ -131,7 +144,8 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
       });
       return buildTurnReplyCard(record, {
         ...replyCardPresentation(cfg, ask.chatId), locale: localeForBot(ask.larkAppId),
-        canStop: replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
+        // Ask publication has no live worker capability snapshot.
+        canStop: cliId !== 'remote-runner' && replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(ask.larkAppId),
         ...(taskProgress ? { taskProgress } : {}),
