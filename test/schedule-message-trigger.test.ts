@@ -18,6 +18,7 @@ import {
   buildMessageTriggerRunPrompt,
   decideMessageTrigger,
   handleScheduleMessageTrigger,
+  matchMessageTriggerSenderTasks,
   matchMessageTriggerTasks,
   messageTriggerContentMatches,
   normalizeMessageTrigger,
@@ -170,6 +171,9 @@ describe('message trigger shape', () => {
     expect(messageTriggerContentMatches(trigger, undefined)).toBe(false);
     expect(messageTriggerContentMatches({ chatId: CHAT, senderIds: [MAIL_BOT], excludeKeywords: ['测试'] }, undefined)).toBe(true);
     const task = { messageTrigger: trigger } as ScheduledTask;
+    // 卡片详情前只能做 sender/chat 可能性预匹配；正文到达后仍必须过内容门。
+    expect(matchMessageTriggerSenderTasks([task], { chatId: CHAT, chatType: 'group', sender: { openId: MAIL_BOT } }))
+      .toHaveLength(1);
     expect(matchMessageTriggerTasks([task], { chatId: CHAT, chatType: 'group', sender: { openId: MAIL_BOT }, content: '取数' }))
       .toHaveLength(1);
     expect(matchMessageTriggerTasks([task], { chatId: CHAT, chatType: 'group', sender: { openId: MAIL_BOT }, content: '测试取数' }))

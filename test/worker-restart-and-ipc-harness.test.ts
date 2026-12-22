@@ -18,7 +18,8 @@ import {
 } from '../src/services/restart-interruption.js';
 import { applyRespawnConfigPatch, respawnConfigPatchFromMessage } from '../src/core/respawn-config-patch.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from '../src/core/worker-launch-model.js';
-import { classifyMergedRestart, restartLaunchSettings } from '../src/core/restart-followup-policy.js';
+import { classifyMergedRestart, restartLaunchSettings, settleDurableTurnForRestart } from '../src/core/restart-followup-policy.js';
+import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 import { withFileLockSync } from '../src/utils/file-lock.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
@@ -256,6 +257,10 @@ describe('statusline generation across folded restarts', () => {
       applyRespawnConfigPatch,
       classifyMergedRestart,
       restartLaunchSettings,
+      settleDurableTurnForRestart,
+      isRemoteBackendType,
+      durableTurnInFlight: false,
+      inflightInputs: { onTurnComplete: vi.fn() },
       configureTraexAutoModel: vi.fn(),
       restartCliProcess: vi.fn(async () => {}),
       log: vi.fn(),
@@ -267,6 +272,72 @@ describe('statusline generation across folded restarts', () => {
     scope.restartWindowLaunch = restartLaunchSettings(scope.lastInitConfig);
     scope.foldRestartIntoWindow = loadWorkerFunction('foldRestartIntoWindow', scope);
     scope.publishLocalProcessAttestation = loadWorkerFunction('publishLocalProcessAttestation', scope);
+  });
+
+  it('refuses an unverified shared restart before changing settings or taking over the active attempt', async () => {
+    Object.assign(scope.lastInitConfig, { existingAppServerEndpoint: 'unix:///tmp/server' });
+    scope.activeRestartAttemptId = 'prior';
+    await loadWorkerMessageHandler('restart', scope)({ type: 'restart', attemptId: 'blocked', model: 'other' });
+    expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'restart_result', attemptId: 'blocked', status: 'failed', untouched: true,
+    }));
+    expect(scope.activeRestartAttemptId).toBe('prior');
+    expect(scope.lastInitConfig.model).toBe('opus');
+    expect(scope.restartCliProcess).not.toHaveBeenCalled();
+  });
+
+  it('preserves the legacy adopt config merge before the downstream physical-restart refusal', async () => {
+    Object.assign(scope.lastInitConfig, { adoptMode: true });
+    scope.cliRestartInProgress = false;
+    await loadWorkerMessageHandler('restart', scope)({
+      type: 'restart', attemptId: 'adopt-config', model: 'other', startupCommands: ['/effort high'],
+    });
+    expect(scope.lastInitConfig.model).toBe('other');
+    expect(scope.lastInitConfig.startupCommands).toEqual(['/effort high']);
+    expect(scope.activeRestartAttemptId).toBe('adopt-config');
+    expect(scope.restartCliProcess).toHaveBeenCalledWith('daemon request', expect.objectContaining({
+      restartSharedClient: false,
+    }));
+    expect(scope.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'restart_result', attemptId: 'adopt-config', status: 'failed', untouched: true,
+    }));
+  });
+
+  it('dispatches a valid shared operator restart with the frozen native binding', async () => {
+    Object.assign(scope.lastInitConfig, {
+      existingAppServerEndpoint: 'unix:///tmp/server', cliSessionId: 'thread-1',
+    });
+    scope.cliRestartInProgress = false;
+    await loadWorkerMessageHandler('restart', scope)({ type: 'restart', attemptId: 'shared-operator', reason: 'operator' });
+    expect(scope.activeRestartAttemptId).toBe('shared-operator');
+    expect(scope.restartCliProcess).toHaveBeenCalledWith('daemon request', expect.objectContaining({
+      restartSharedClient: true,
+    }));
+    expect(scope.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: 'restart_result', attemptId: 'shared-operator', status: 'failed',
+    }));
+  });
+
+  it('requires an operator reason for a verified shared client even with a bound session', async () => {
+    Object.assign(scope.lastInitConfig, {
+      existingAppServerEndpoint: 'unix:///tmp/server', cliSessionId: 'thread-1',
+    });
+    scope.activeRestartAttemptId = 'prior';
+    scope.cliRestartInProgress = false;
+    for (const message of [
+      { type: 'restart', attemptId: 'missing-reason' },
+      { type: 'restart', attemptId: 'crash-reason', reason: 'cli_crash' },
+    ]) {
+      await loadWorkerMessageHandler('restart', scope)(message as any);
+    }
+    expect(scope.send).toHaveBeenCalledTimes(2);
+    for (const attemptId of ['missing-reason', 'crash-reason']) {
+      expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'restart_result', attemptId, status: 'failed', untouched: true,
+      }));
+    }
+    expect(scope.activeRestartAttemptId).toBe('prior');
+    expect(scope.restartCliProcess).not.toHaveBeenCalled();
   });
 
   it('re-attests the current generation and drops an adopted token when no second spawn occurs', async () => {

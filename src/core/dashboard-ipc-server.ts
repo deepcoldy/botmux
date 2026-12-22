@@ -118,7 +118,7 @@ import {
   parseByteRange,
 } from './decision-board/files.js';
 import type { CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
-import { botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
+import { CODEX_AGENTS_OVERRIDE_FILE, botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
 import { readTurnRegistration } from './trigger-registration.js';
 import { lookupTurnResultRequest } from './turn-result-routes.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, previewTaskCalendar } from '../services/work-calendar.js';
@@ -220,7 +220,7 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
 import { queryScheduleRunLogs } from '../services/schedule-run-log-store.js';
-import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey } from '../services/schedule-run-sessions.js';
+import { buildScheduleRunSessionIndex, refreshScheduleRunSession, scheduleRunKey, withDeferredTopicBinding } from '../services/schedule-run-sessions.js';
 import {
   resolveSchedulePrecondition,
   schedulePreconditionTrustedFilesRoot,
@@ -313,16 +313,21 @@ import {
 } from '../cli/current-execution.js';
 import { isBytedcliIdentityRegion, isBytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { GRANT_WAIT_CAP_MS, PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS, GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
-import { resolveDaemonCurrentExecution } from './current-execution.js';
+import { resolveDaemonCurrentExecution, resolveDaemonCurrentExecutionWithProof } from './current-execution.js';
 import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execution-mode.js';
 import { getDashboardAdminOpenIds, effectiveBotDisplayName } from '../bot-registry.js';
 import {
   attestCurrentExecutionLoopbackPeer,
   attestPreDispatchGitPeer,
   attestSessionProcessLoopbackPeer,
+  captureExecutionRuntimeIdentity,
+  currentExecutionPeerAttestationStableAfterOriginRotation,
   currentTurnPeerAttestationStable,
+  executionRuntimeIdentityMatches,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
+  type CurrentExecutionPeerAttestation,
+  type CurrentTurnPeerAttestationInput,
   type LoopbackPeerResolution,
 } from './current-actor-attestation.js';
 import {
@@ -427,6 +432,7 @@ import { groupContextSettingsStorePath } from '../services/group-context-setting
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
+import { readLocalSessionHistory } from '../dashboard/session-history-local.js';
 import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry, currentBotConfigInvariantContext } from '../services/config-store.js';
 import {
   findQuotaFallbackCycle,
@@ -460,7 +466,7 @@ import {
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
 import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
-import { isSharedAdoptSession } from './shared-adopt.js';
+import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
@@ -2593,6 +2599,13 @@ function describeLoopbackPeerRefusal(input: {
   return { reason: 'peer_lineage_unproven', detail };
 }
 
+/** Public wire reasons never expose procfs paths, PIDs, FD counts or host load.
+ * Only the exact monotonic scan deadline detail gets the transient variant. */
+function peerUnresolvedResponseReason(detail: string | undefined): 'peer_unresolved' | 'peer_scan_timeout' {
+  return detail === 'scan_budget_exceeded' || detail === 'peer_unresolved: scan_budget_exceeded'
+    ? 'peer_scan_timeout' : 'peer_unresolved';
+}
+
 /** Bounded, rate-limited diagnostic logging for managed-origin / --as user 403
  *  refusals. Never prints unknown caller-supplied sessionIds or capability
  *  tokens, mirroring {@link logIdentityRouteRefusal}. */
@@ -2738,18 +2751,20 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       : peerResolveDetail && peerResolveDetail !== peer.reason
         ? `${peer.reason}: ${peerResolveDetail}`
         : peer.reason;
-    if (requestedAs === undefined) return sessionFallback('peer_unresolved', detail);
-    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
-    return jsonRes(res, 403, blocked('peer_unresolved'));
+    const responseReason = peerUnresolvedResponseReason(detail);
+    if (requestedAs === undefined) return sessionFallback(responseReason, detail);
+    logIdentityRouteRefusal(sessionId, tool, responseReason, detail);
+    return jsonRes(res, 403, blocked(responseReason));
   }
   let proofRefusal: string | undefined;
-  const document = resolveDaemonCurrentExecution({
+  const executionInput: CurrentTurnPeerAttestationInput = {
     sessionId, peer: peer.peer, findSession: findActiveBySessionId,
     onRefusal: reason => { proofRefusal = reason; },
-  });
+  };
+  const { document, proof: executionProof } = resolveDaemonCurrentExecutionWithProof(executionInput);
   // Without a live-turn speaker proof, `as` cannot select another principal.
   if (!document && requestedAs !== undefined) return jsonRes(res, 403, blocked('as_unavailable'));
-  if (document) {
+  if (document && executionProof) {
     const ds = findActiveBySessionId(sessionId);
     if (!ds) return jsonRes(res, 403, blocked('lineage_unproven'));
     if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true || document.turnId.startsWith('trg_runas_internal_')) {
@@ -2832,8 +2847,15 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const dataDir = config.session.dataDir;
     const currentPolicy = () => getBot(liveAppId).config.triggerUserAuth;
     const worker = ds.worker;
-    const originCapability = ds.managedTurnOrigin?.capability;
     const callerOpenId = initialOrigin?.callerOpenId;
+    const relayEpisode = peer.current ? ds.protectedLoopbackProxyAttestation : undefined;
+    // The origin's capability token is not compared: the worker republishes
+    // the same turn's origin with a new token (for example when the CLI prompt
+    // becomes ready or input is written to the CLI), and that is still this
+    // execution. Re-run the peer proof instead so a runtime rebind cannot
+    // inherit the old request's authority. A relay's HMAC is a 10-second
+    // request proof, already checked at entry; long grant waits instead retain
+    // its exact episode key.
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -2841,8 +2863,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || worker.killed || worker.connected === false || ds.workerGeneration !== document.workerGeneration
         || !origin || origin.turnId !== document.turnId
         || (origin.identityTurnId ?? origin.turnId) !== identityTurnId
-        || origin.capability !== originCapability || origin.callerOpenId !== callerOpenId
+        || origin.callerOpenId !== callerOpenId
         || origin.dispatchAttempt !== document.dispatchAttempt) return false;
+      if ((peer.current && (!relayEpisode || ds.protectedLoopbackProxyAttestation !== relayEpisode))
+        || !currentExecutionPeerAttestationStableAfterOriginRotation(executionProof, executionInput, attestCurrentExecutionLoopbackPeer)) return false;
       if (botActorOwnerRequired && (currentLarkToolDelegation(dataDir, sessionId, identityTurnId)
         || !hasConfiguredBotOwnerAttestation(origin.trustedCaller)
         || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, origin), botActorOwner))) return false;
@@ -2861,7 +2885,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
       const exchangeUrl = policy?.gitTokenExchangeUrl;
       const webhookExecutionStillCurrent = (): boolean => {
-        if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
+        // executionStillCurrent already retains the relay episode. Re-checking
+        // peer.current() here would incorrectly expire long exchanges at the
+        // HMAC request proof's 10-second age boundary.
+        if (!executionStillCurrent() || !callerOpenId) return false;
         try {
           const livePolicy = currentPolicy();
           if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)) return false;
@@ -4377,6 +4404,7 @@ const deferredTopicClaims = new DeferredTopicClaimRegistry({
   writeBinding: binding => writeDeferredTopicBinding(config.session.dataDir, binding),
   lookupRoot: async (larkAppId, rootMessageId) => deferredTopicRootFactsFromDetail(
     await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false, timeoutMs: 10_000 }),
+    rootMessageId,
   ),
 });
 
@@ -5454,7 +5482,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/restart', async (_req, res, params) =
   }
   // Adopt/observed sessions: botmux never owned the CLI — restarting would kill
   // the user's real tmux/zellij pane. Hard-reject (the worker self-guards too).
-  if (ds.adoptedFrom || ds.initConfig?.adoptMode) {
+  if (blocksAdoptRestart(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'adopt_restart_unsupported' });
   }
   // Every REMOTE backend owns a remote lineage that destroy + respawn would
@@ -7288,10 +7316,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const fallback = await sessionPrincipalLarkUser();
     if (fallback) return jsonRes(res, ...fallback);
     const peerUnverified = requirePeerProof && (!!ds?.managedTurnOrigin?.turnId || !!ephemeralWorkflow) && !execution;
+    const peerDiag = peerUnverified
+      ? describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal }) : undefined;
+    const transientPeerReason = peerDiag?.reason === 'peer_unresolved'
+      && peerUnresolvedResponseReason(peerDiag.detail) === 'peer_scan_timeout' ? 'peer_scan_timeout' : undefined;
     if (typeof logOriginAuthRefusal === 'function') {
-      if (peerUnverified) {
-        const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal });
-        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', diag.reason, ds, diag.detail);
+      if (peerDiag) {
+        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', peerDiag.reason, ds, peerDiag.detail);
       } else {
         logOriginAuthRefusal(params.sessionId, 'lark_tool_user', 'no_live_origin', ds);
       }
@@ -7301,6 +7332,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       error: peerUnverified
         ? 'current_execution_unverified'
         : 'No current requesting user; --as user requires their authorization',
+      ...(transientPeerReason ? { reason: transientPeerReason } : {}),
     });
   }
   const identityTurnId = liveOrigin?.identityTurnId;
@@ -7665,6 +7697,11 @@ function trackSessionAuthorization(
   timer = setTimeout(tick, 2_000).unref();
 }
 
+interface ExecutionPeerProof {
+  frozen: CurrentExecutionPeerAttestation;
+  input: CurrentTurnPeerAttestationInput;
+}
+
 /**
  * `botmux auth request --provider`, sent by the bytedcli wrapper when a
  * command needs the requester's own Meego or ByteCloud login. The caller has
@@ -7673,7 +7710,8 @@ function trackSessionAuthorization(
  * privately and answers with a message that does not carry it.
  */
 async function handleProviderAuthRequest(
-  res: ServerResponse, ds: DaemonSession, sessionId: string, provider: unknown, tenant: unknown, unattended?: unknown, as?: unknown, internal?:{cfg:BotConfig;openId:string;current:()=>boolean},
+  res: ServerResponse, ds: DaemonSession, sessionId: string, provider: unknown, tenant: unknown, unattended?: unknown, as?: unknown,
+  internal?: { cfg: BotConfig; openId: string; current: () => boolean }, executionPeer?: ExecutionPeerProof,
 ): Promise<void> {
   if (!(AUTH_PROVIDERS.includes(provider as AuthProvider) || provider === 'lark-cli')
     || tenant !== undefined && (provider !== 'meego' || !MEEGO_TENANTS.includes(tenant as MeegoTenant))) {
@@ -7767,16 +7805,29 @@ async function handleProviderAuthRequest(
   const worker = ds.worker;
   const generation = ds.workerGeneration;
   const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
+  const runtimeIdentity = captureExecutionRuntimeIdentity(ds);
+  const executionRuntimeStillCurrent = () => executionPeer
+    ? currentExecutionPeerAttestationStableAfterOriginRotation(executionPeer.frozen, executionPeer.input, attestCurrentExecutionLoopbackPeer)
+    : runtimeIdentity
+      ? executionRuntimeIdentityMatches(ds, runtimeIdentity)
+      // Legacy isolated sessions without any runtime-root proof cannot tell a
+      // benign rotation from a rebind. Keep the old exact-token fence there.
+      : ds.managedTurnOrigin?.capability === capability;
   const dataDir = config.session.dataDir;
   const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
+  // Neither check below compares the origin's capability token when a runtime
+  // proof exists: the worker republishes the same turn's origin with a new
+  // token (for example when the CLI prompt becomes ready or input is written
+  // to the CLI), while a runtime rebind changes the proof instead.
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
+    if (!executionRuntimeStillCurrent()) return false;
     if (!botActorOwner) return true;
     const live = ds.managedTurnOrigin;
     return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
       && !!worker && !worker.killed && worker.connected !== false && ds.workerGeneration === generation
       && !!live && live.turnId === executionTurnId && (live.identityTurnId ?? live.turnId) === turnId
-      && live.capability === capability && live.dispatchAttempt === dispatchAttempt
+      && live.dispatchAttempt === dispatchAttempt
       && live.callerOpenId === originCallerOpenId
       && !getLarkToolDelegation(dataDir, sessionId, turnId)
       && sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner);
@@ -7784,11 +7835,12 @@ async function handleProviderAuthRequest(
   if (bound) {
     const executionStillCurrent = () => {
       if(internal&&!internal.current())return false;
+      if (!executionRuntimeStillCurrent()) return false;
       const live = ds.managedTurnOrigin;
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
         || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
-        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
+        || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
         || (!!botActorOwner && (!!getLarkToolDelegation(dataDir, sessionId, turnId)
           || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner)))
         || identityStorageModelForDaemonSession(ds) !== 'proven') return false;
@@ -8183,6 +8235,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     //    let a partial/stale tuple fall through to the host path.
     const presentsOriginTuple = 'originCapability' in body || 'originTurnId' in body
       || 'originDispatchAttempt' in body;
+    let providerExecutionPeer: ExecutionPeerProof | undefined;
     if (presentsOriginTuple) {
       if (body.originCapability !== origin.capability || body.originTurnId !== origin.turnId
         || body.originDispatchAttempt !== origin.dispatchAttempt) {
@@ -8197,16 +8250,16 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         onRefusal: detail => { peerResolveDetail = detail; },
       });
       let proofRefusal: string | undefined;
-      const attested = peer.ok
-        ? attestCurrentExecutionLoopbackPeer({
-            sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
-            onRefusal: reason => { proofRefusal = reason; },
-          })
-        : null;
-      if (!peer.ok || !attested) {
+      const executionInput: CurrentTurnPeerAttestationInput | undefined = peer.ok ? {
+        sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+        onRefusal: reason => { proofRefusal = reason; },
+      } : undefined;
+      const attested = executionInput ? attestCurrentExecutionLoopbackPeer(executionInput) : null;
+      if (!peer.ok || !attested || !executionInput) {
         const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal });
         return denyCurrentActor(`execution_${diag.reason}`, diag.detail);
       }
+      providerExecutionPeer = { frozen: attested, input: executionInput };
     }
     const executor = {appId:ds.larkAppId,sessionId:params.sessionId,turnId:origin.turnId,workerGeneration:ds.workerGeneration!};
     const internalAuthority = resolveRegisteredInternalTaskAuthority(executor);
@@ -8234,7 +8287,8 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const sourceCfg=getBot(ds.larkAppId).config;
     const cfg=internalOrigin?{...sourceCfg,triggerUserAuth:internalToolCredentialPolicy(sourceCfg,body.provider==='lark-cli'||body.provider===undefined?'lark-cli':'bytedcli')}:sourceCfg;
     if (action === 'auth-request' && 'provider' in body) {
-      return await handleProviderAuthRequest(res, ds, params.sessionId, body.provider, body.tenant, body.unattended, body.as,internalOrigin?{cfg,openId:internalOrigin.userOpenId,current:internalCurrent}:undefined);
+      return await handleProviderAuthRequest(res, ds, params.sessionId, body.provider, body.tenant, body.unattended, body.as,
+        internalOrigin ? { cfg, openId: internalOrigin.userOpenId, current: internalCurrent } : undefined, providerExecutionPeer);
     }
     // Only the daemon's verified, turn-bound dispatch can supply a delegated
     // human. The CLI still cannot choose a user or an application.
@@ -10342,7 +10396,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/cd', async (req, res, params) => {
   }
   // Adopt/observed 会话是收编的用户自有 pane——注入或冷重启都会打断用户自己的
   // 终端会话。与 /suspend、/restart、/slash 同款排除。
-  if (ds.adoptedFrom || ds.initConfig?.adoptMode) {
+  if (isSharedAdoptSession(ds) || blocksAdoptRestart(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'adopt_cd_unsupported' });
   }
   // Remote retirement (Riff AND Mojo) is intentionally refused without
@@ -11382,6 +11436,7 @@ setSessionHistoryLiveObserver(observation => {
 });
 
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
+  readLocalHistory: (session, params) => readLocalSessionHistory(session, params, config.session.dataDir),
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
   isTransportEnabled: (session, appId) => {
@@ -13044,12 +13099,11 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
       // Materialized deferred-topic bindings outlive in-memory session eviction;
       // cache one read per session and compare the exact root.
       const bindingCache = new Map<string, ReturnType<typeof readDeferredTopicBinding>>();
-      const bindingMatchesRoot = (sessionId: string, rootMessageId?: string): boolean => {
-        if (!rootMessageId) return false;
+      const bindingFor = (sessionId: string) => {
         if (!bindingCache.has(sessionId)) {
           bindingCache.set(sessionId, readDeferredTopicBinding(config.session.dataDir, sessionId));
         }
-        return bindingCache.get(sessionId)?.rootMessageId === rootMessageId;
+        return bindingCache.get(sessionId);
       };
       result.logs = result.logs.map(entry => {
         const locations = entry.sessions
@@ -13059,11 +13113,9 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
           const refreshed = refreshScheduleRunSession(location, byId.get(location.sessionId), appId);
           // Alias evidence is computed in refresh; the sidecar binding covers
           // sessions no longer held in the in-memory store.
-          const topicBound = refreshed.topicBound === true
-            || bindingMatchesRoot(location.sessionId, refreshed.rootMessageId);
+          const binding = refreshed.rootMessageId ? bindingFor(location.sessionId) : undefined;
           return {
-            ...refreshed,
-            ...(topicBound ? { topicBound: true as const } : {}),
+            ...withDeferredTopicBinding(refreshed, binding, appId),
             brand: getBotBrand(appId),
           };
         }) };
@@ -13086,7 +13138,7 @@ ipcRoute('GET', '/api/schedules/:id/logs', (req, res, p) => {
 // schedule. This route deliberately has no task id: it only reads the selected
 // file (if any) and invokes the existing bounded Bash runner. Consequently it
 // cannot dispatch a model, advance repeat/once accounting, or write task logs.
-ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
+ipcRoute('POST', '/api/schedules/precondition/test', requireBoundBot(async (req, res) => {
   let body: unknown;
   try {
     body = await readJsonBody(req);
@@ -13114,9 +13166,24 @@ ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
   let workingDir = draft.workingDir;
   if (workingDir === undefined) {
     // An unsaved task has no directory yet: test where POST /api/schedules will put it.
+    // Use the create route's parser so the primary target and its oncall directory
+    // resolve identically. A present-but-invalid target is rejected as creation
+    // rejects it; only "no target supplied at all" keeps the Bot-default fallback.
+    const targets = parseScheduleChatTargets(draft, false);
+    if (targets && !targets.ok) {
+      return jsonRes(res, 400, {
+        ok: false,
+        result: 'error',
+        errorCode: 'invalid_field',
+        error: `Invalid chat target: ${targets.field}`,
+        field: targets.field,
+        durationMs: 0,
+        additionalPrompt: false,
+      });
+    }
     const resolved = resolveDashboardScheduleWorkingDir(
       cachedLarkAppId,
-      typeof draft.chatId === 'string' && draft.chatId.trim() ? draft.chatId.trim() : undefined,
+      targets ? targets.chatId : undefined,
     );
     if (!resolved.ok) {
       return jsonRes(res, 400, {
@@ -13195,7 +13262,7 @@ ipcRoute('POST', '/api/schedules/precondition/test', async (req, res) => {
       additionalPrompt: false,
     });
   }
-});
+}, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('POST', '/api/schedules/:id/run',    (_req, res, p) => jsonRes(res, 200, scheduler.runNow(p.id)));
 ipcRoute('POST', '/api/schedules/:id/pause',  (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, false)));
@@ -19284,6 +19351,8 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
   const hostPath = hostCodexConfigPath();
   const agentsPath = isolatedCodexAgentsPath(config.session.dataDir, cachedLarkAppId);
   const hostAgentsPath = hostCodexAgentsPath();
+  const agentsOverridePath = isolatedCodexAgentsPath(config.session.dataDir, cachedLarkAppId, CODEX_AGENTS_OVERRIDE_FILE);
+  const hostAgentsOverridePath = hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE);
   jsonRes(res, 200, {
     ok: true,
     isolated: botUsesIsolatedCodexHome(cfg),
@@ -19295,22 +19364,31 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
     agentsExists: existsSync(agentsPath),
     hostAgentsPath,
     hostAgentsExists: hasReadableHostCodexAgents(hostAgentsPath),
+    agentsOverridePath,
+    agentsOverrideExists: existsSync(agentsOverridePath),
+    hostAgentsOverridePath,
+    hostAgentsOverrideExists: hasReadableHostCodexAgents(hostAgentsOverridePath),
   });
 }));
 
 // POST /api/bot-codex-config/resync — back the per-bot config.toml up to
 // `config.toml.bak-<timestamp>` and replace it with the host copy (both 0600);
-// AGENTS.md likewise when the host has one.
+// Both instruction files likewise when present on the host.
 // Only for bots whose new sessions use the isolated CODEX_HOME; running
 // sessions keep the config their Codex already loaded.
 ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res) => {
   const appId = cachedLarkAppId;
   let expectedHostAgents: boolean | undefined;
+  let expectedHostAgentsOverride: boolean | undefined;
   try {
-    const body = await readJsonBody<{ expectedHostAgents?: unknown }>(req, 4096);
+    const body = await readJsonBody<{ expectedHostAgents?: unknown; expectedHostAgentsOverride?: unknown }>(req, 4096);
     if (body?.expectedHostAgents !== undefined) {
       if (typeof body.expectedHostAgents !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents' });
       expectedHostAgents = body.expectedHostAgents;
+    }
+    if (body?.expectedHostAgentsOverride !== undefined) {
+      if (typeof body.expectedHostAgentsOverride !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents_override' });
+      expectedHostAgentsOverride = body.expectedHostAgentsOverride;
     }
   } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
   if (cachedLarkAppId !== appId) return jsonRes(res, 409, { ok: false, error: 'bot_binding_changed' });
@@ -19329,6 +19407,7 @@ ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res
     const result = resyncIsolatedCodexConfig({
       botHome: botHomeForSessionDataDir(config.session.dataDir, appId),
       expectedHostAgents,
+      expectedHostAgentsOverride,
       stripHostExtensions,
     });
     if (!result.ok) {

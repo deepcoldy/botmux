@@ -201,7 +201,7 @@ describe('independent real worker-pool plus native SQLite probes', () => {
     native = new DatabaseSync(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
     const beforeFault = structuredClone(record(a));
     vi.mocked(logger.error).mockClear();
-    native.exec("CREATE TRIGGER reject_terminal_journal BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'independent-terminal-durable-failure'); END");
+    native.exec("CREATE TRIGGER reject_terminal_journal BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'independent-terminal-durable-failure'); END");
     terminal(w, a, 'first'); await vi.advanceTimersByTimeAsync(0);
     expect(vi.mocked(logger.error).mock.calls.some(args => args.some(arg => String(arg).includes('independent-terminal-durable-failure'))),
       'the real journal fault must be observed before enabling recovery').toBe(true);

@@ -618,6 +618,9 @@ export interface DecisionCardDeps {
 /** 发卡 / 更新失败（且卡片没失效）后的重试间隔；用完就等下次写入或 daemon 重启时的对账。 */
 const RETRY_DELAYS_MS = [30_000, 120_000, 600_000];
 
+/** 旧卡退休 PATCH 在途状态再变时，用最新原因纠正的最大轮数（覆盖单次在途漂移，防止极端连续写入下无限重试）。 */
+const RETIRE_RECONCILE_ATTEMPTS = 3;
+
 export class DecisionCards {
   private readonly chains = new Map<number, Promise<void>>();
   private readonly retries = new Map<number, { attempt: number; timer: ReturnType<typeof setTimeout> }>();
@@ -629,7 +632,7 @@ export class DecisionCards {
   }
 
   /** 这一项此刻该显示的卡片；事项不存在返回 undefined。开关关着时给只有链接的版本。 */
-  render(seq: number, retired?: DecisionCardInput['retired']): { card: Record<string, unknown>; hash: string } | undefined {
+  render(seq: number, retired?: DecisionCardInput['retired']): { card: Record<string, unknown>; hash: string; round: string } | undefined {
     const store = this.deps.store();
     const app = this.deps.appId();
     const item = store.getItem(app, seq);
@@ -645,7 +648,7 @@ export class DecisionCards {
       ...(explainers ? { explainers } : {}),
       ...(effectiveRetired ? { retired: effectiveRetired } : {}),
     });
-    return { card, hash: decisionCardHash(card) };
+    return { card, hash: decisionCardHash(card), round };
   }
 
   /**
@@ -848,8 +851,13 @@ export class DecisionCards {
     // 或因换群配置直接返回。待拍板但 owner 暂缺时不抢先补发（可能从未受理），保留句柄等 owner 恢复。
     if (rec?.sendUuid && (item.state !== 'decide' || !stewardDecisionCardsOn(steward) || this.deps.hasOwner())) {
       const target = rec.pendingChatId ?? rec.chatId;
+      const retirePrevious = rec.chatId !== target
+        ? 'moved'
+        : item.state === 'decide' && stewardDecisionCardsOn(steward)
+          ? 'superseded'
+          : 'replaced';
       await this.post(seq, target, rec.messageId
-        ? { previous: rec, retirePrevious: rec.chatId === target ? 'superseded' : 'moved' }
+        ? { previous: rec, retirePrevious }
         : { placeholder: rec });
       await this.syncOnce(seq, { create: false });
       return;
@@ -961,7 +969,7 @@ export class DecisionCards {
   private async post(
     seq: number,
     chatId: string,
-    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'superseded'; fresh?: boolean },
+    opts?: { placeholder?: BoardCardRecord; previous?: BoardCardRecord; retirePrevious?: 'moved' | 'superseded' | 'replaced'; fresh?: boolean },
   ): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
@@ -999,37 +1007,119 @@ export class DecisionCards {
     }
     let messageId: string;
     let aligned = rendered;
+    let alignedToLatest = false;
+    // 落库 round 必须与 aligned 卡片实际嵌入的轮次同快照：PATCH 在途若又跨轮，
+    // 不能用 PATCH 返回后读到的更新 round，否则 rec.round 领先于实体卡，后续同步漏判跨轮重发。
+    let alignedRound = round;
+    let alignmentGone = false;
     try {
       messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
       const latestChatId = this.deps.steward()?.chatId;
-      aligned = attemptedUuid
-        ? this.render(seq, !this.enabled() ? 'disabled' : latestChatId && latestChatId !== chatId ? 'moved' : undefined) ?? rendered
-        : rendered;
-      if (attemptedUuid) await this.deps.updateCard(messageId, JSON.stringify(aligned.card));
+      const latestRendered = this.render(
+        seq,
+        !this.enabled() ? 'disabled' : latestChatId && latestChatId !== chatId ? 'moved' : undefined,
+      );
+      if (attemptedUuid) {
+        aligned = latestRendered ?? rendered;
+        alignedToLatest = true;
+        alignedRound = latestRendered?.round ?? round;
+        await this.deps.updateCard(messageId, JSON.stringify(aligned.card));
+      } else if (latestRendered && latestRendered.hash !== rendered.hash) {
+        // 普通首发在途期间状态/开关/目标群可能已变化：仅在内容 hash 漂移时立即对齐新卡，
+        // 正常未漂移的首发不多发一次 PATCH。对齐 PATCH 瞬断不阻断 messageId 落盘，留待下次同步收敛；
+        // 永久失效（isCardGone）则不能把死 messageId 落为当前卡，交 replaceGoneCard 补发/删记录。
+        try {
+          await this.deps.updateCard(messageId, JSON.stringify(latestRendered.card));
+          aligned = latestRendered;
+          alignedToLatest = true;
+          alignedRound = latestRendered.round;
+        } catch (patchError) {
+          if (this.deps.isCardGone(patchError)) {
+            alignmentGone = true;
+          } else {
+            this.deps.log('warn', `[decision-board] cannot align newly posted decision card for #${seq} (${messageId}): ${patchError instanceof Error ? patchError.message : String(patchError)}`);
+          }
+        }
+      }
     } catch (error) {
       if (!attemptedUuid || !this.deps.isCardGone(error)) throw error;
       const latestItem = store.getItem(app, seq) ?? item;
       await this.replaceGoneCard(seq, this.deps.steward()?.chatId ?? chatId, latestItem);
       return;
     }
-    // await 期间管家群可能再次变更：不能用发送前快照清掉 pending；以最新目标留给下一次同步 / 重启对账续发。
+    // await 期间状态或管家群可能再次变更：所有路径均重读最新 item，避免沿用发送前快照误判退休原因或覆盖 pending。
     const currentChatId = this.deps.steward()?.chatId;
-    const storedItem = attemptedUuid ? store.getItem(app, seq) ?? item : item;
+    const storedItem = store.getItem(app, seq) ?? item;
+    if (alignmentGone) {
+      // 对齐 PATCH 确认刚发的新卡已永久不可编辑：先尽力退休上一张旧卡（内部会在 PATCH 在途状态再变时纠正文案），
+      // 再按退休结束后的最新事项与目标群决定补发/删记录；绝不登记失效 messageId，也不用退休前的旧群。
+      await this.retirePreviousCard(seq, previous, messageId, opts?.retirePrevious);
+      const latestForReplace = store.getItem(app, seq) ?? storedItem;
+      const latestChatId = this.deps.steward()?.chatId ?? chatId;
+      await this.replaceGoneCard(seq, latestChatId, latestForReplace);
+      return;
+    }
     store.putCard(app, {
       seq, chatId, messageId, hash: aligned.hash,
-      round: attemptedUuid ? store.stateRound(app, seq, storedItem) : round,
+      round: alignedToLatest ? alignedRound : round,
       ...(currentChatId && currentChatId !== chatId ? { pendingChatId: currentChatId } : {}),
     }, Math.max(Date.now(), storedItem.stateAt));
     this.deps.log('info', `[decision-board] posted decision card for #${seq} in ${chatId} (${messageId})`);
-    if (previous?.messageId && previous.messageId !== messageId && opts?.retirePrevious) {
-      const retired = this.render(seq, opts.retirePrevious);
-      if (retired) {
-        try { await this.deps.updateCard(previous.messageId, JSON.stringify(retired.card)); }
-        catch (error) {
-          this.deps.log('warn', `[decision-board] cannot retire old decision card for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
-        }
+    await this.retirePreviousCard(seq, previous, messageId, opts?.retirePrevious);
+  }
+
+  /**
+   * 新卡落库后把上一张旧卡按最新状态退休：跨轮且已离开 decide/关开关时用中性 replaced，其余按原退休原因。
+   * 旧卡是不再被记录跟踪的孤立句柄，退休 PATCH 在途状态可能再变：每次 PATCH 返回后按最新状态复核原因，
+   * 文案漂移就用新原因再纠正，最多 RETIRE_RECONCILE_ATTEMPTS 轮。耗尽仍漂移时补一次不声称任何后续轮次/群的
+   * 中性 replaced（对任意后续状态都安全），避免旧卡永久留下与当前状态矛盾的文案。退休 PATCH 失败只告警（不重试）。
+   */
+  private async retirePreviousCard(
+    seq: number,
+    previous: BoardCardRecord | undefined,
+    newMessageId: string,
+    retirePrevious: 'moved' | 'superseded' | 'replaced' | undefined,
+  ): Promise<void> {
+    if (!previous?.messageId || previous.messageId === newMessageId || !retirePrevious) return;
+    const app = this.deps.appId();
+    type RetireReason = 'moved' | 'superseded' | 'replaced';
+    const reasonFor = (): RetireReason => {
+      const latest = this.deps.store().getItem(app, seq);
+      // 最高优先：已离开待拍板或关闭卡片时，「新一轮见下方」「已移到新群」都没有活卡支撑，统一中性 replaced，
+      // 压过群漂移的 moved（组合漂移时不能让 moved 留下指向空新群的文案）。
+      if (latest?.state !== 'decide' || !this.enabled()) return 'replaced';
+      const currentChat = this.deps.steward()?.chatId;
+      // 仍在待拍板：退休 PATCH 在途换群则收口 moved（新群会有/已有卡）。
+      if (currentChat && previous.chatId && currentChat !== previous.chatId) return 'moved';
+      return retirePrevious;
+    };
+    let reason: RetireReason = reasonFor();
+    let lastApplied: RetireReason | undefined;
+    for (let attempt = 0; attempt < RETIRE_RECONCILE_ATTEMPTS; attempt++) {
+      const retired = this.render(seq, reason);
+      if (!retired) return;
+      try {
+        await this.deps.updateCard(previous.messageId, JSON.stringify(retired.card));
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] cannot retire old decision card for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      lastApplied = reason;
+      const nextReason = reasonFor();
+      if (nextReason === reason) return; // PATCH 在途原因未再漂移，已收敛
+      reason = nextReason;
+    }
+    // 上限耗尽且最后一次 PATCH 后仍观察到漂移：不再逐帧追赶，补一次始终安全的中性 replaced 作为终态。
+    const safeRetired = this.render(seq, 'replaced');
+    if (safeRetired) {
+      try {
+        await this.deps.updateCard(previous.messageId, JSON.stringify(safeRetired.card));
+        lastApplied = 'replaced';
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] final neutral retire fallback failed for #${seq} (${previous.messageId}): ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    this.deps.log('warn', `[decision-board] retire reason did not converge for #${seq} after ${RETIRE_RECONCILE_ATTEMPTS} attempts; lastApplied=${lastApplied}`);
   }
 }
 

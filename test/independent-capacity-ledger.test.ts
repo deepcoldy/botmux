@@ -111,7 +111,7 @@ describe('independent native durable adversarial probes', () => {
     native = new DatabaseSync(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
     console.log('NATIVE_SQLITE', native.prepare('SELECT sqlite_version() AS version').get());
     const before = state();
-    native.exec("CREATE TRIGGER reject_capacity_commit BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'independent-last-write'); END");
+    native.exec("CREATE TRIGGER reject_capacity_commit BEFORE INSERT ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'independent-last-write'); END");
     expect(() => admit(b, 'waiting')).toThrow('independent-last-write');
     expect(state()).toEqual(before);
     expect(store.getSessionFresh(b.sessionId)?.executionCapacity).toBeUndefined();

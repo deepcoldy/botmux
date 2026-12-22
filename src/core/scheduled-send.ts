@@ -241,6 +241,42 @@ export function recordScheduledProtectedHandoffUnknown(
   });
 }
 
+/** Current durable private-fanout evidence used to recompute stale sidecar
+ * uncertainty. An unresolved provider call always has an in-flight per-target
+ * publication; completed/rejected-only evidence must not keep an old timeout sticky. */
+function privatePublicationProgress(
+  dataDir: string,
+  session: ScheduleSession,
+  turnId: string,
+): 'not_private' | 'in_flight' | 'settled' | 'unavailable' {
+  try {
+    const run = scheduledSessionRun(session, turnId);
+    if (!run || !session.larkAppId) return 'not_private';
+    let route = readScheduleResultRoute(dataDir, {
+      larkAppId: session.larkAppId, sessionId: session.sessionId, turnId,
+    });
+    const frozen = normalizeScheduleResultDelivery(run.resultDelivery);
+    if (frozen) {
+      if (route !== undefined && JSON.stringify(route) !== JSON.stringify(frozen)) return 'unavailable';
+      route = frozen;
+    }
+    if (!route) return 'not_private';
+    const targets: ScheduleResultTarget[] = [
+      ...route.users.map(id => ({ kind: 'user' as const, id })),
+      ...route.chats.map(id => ({ kind: 'chat' as const, id })),
+    ];
+    if (!targets.length) return 'not_private';
+    const receipts = new TurnSendLedger(dataDir).inspect({ larkAppId: session.larkAppId, sessionId: session.sessionId });
+    return targets.some(target => {
+      const prefix = `${scheduleResultTargetKeyPrefix(turnId, target, 'final')}:`;
+      return receipts.some(record => record.turnId.startsWith(prefix)
+        && (record.state === 'in_flight' || record.state === 'incomplete'));
+    }) ? 'in_flight' : 'settled';
+  } catch {
+    return 'unavailable';
+  }
+}
+
 /** Observability only. This sidecar never grants identity or authorizes retry. */
 export class ScheduleSendAttempt {
   private providerStarted = false;
@@ -262,10 +298,13 @@ export class ScheduleSendAttempt {
     withFileLockSync(path, () => {
       const prior = readFailure(this.dataDir, this.session, this.turnId);
       const receipt = ledger.read({ larkAppId: this.session.larkAppId!, sessionId: this.session.sessionId, turnId: this.turnId });
-      const unknown = this.providerStarted || prior?.unknown === true || !!receipt?.publication
-        || receipt?.nonIdempotentSequence?.inFlightStep !== undefined;
+      const privateProgress = privatePublicationProgress(this.dataDir, this.session, this.turnId);
+      const carryPriorUnknown = prior?.unknown === true && (prior.protectedHandoff === true
+        || privateProgress === 'not_private' || privateProgress === 'unavailable' || privateProgress === 'in_flight');
+      const unknown = this.providerStarted || carryPriorUnknown || !!receipt?.publication
+        || receipt?.nonIdempotentSequence?.inFlightStep !== undefined || privateProgress === 'in_flight';
       const failure: SendFailure = { ...run, unknown,
-        error: (prior && (prior.unknown || !unknown) ? prior.error
+        error: (prior && prior.unknown === unknown ? prior.error
           : error instanceof Error ? error.message : String(error)).slice(0, 2048) };
       atomicWriteFileSync(path, JSON.stringify(failure), { mode: 0o600, durable: true, followTargetSymlink: false });
     });
@@ -335,10 +374,18 @@ function settlePrivateResultDelivery(
     if (targetRecords.some(record => record.state === 'in_flight' || record.state === 'incomplete')) {
       return unknown(`scheduled result delivery for ${target.kind}:${target.id} has an unconfirmed final publication`);
     }
-    const completed = targetRecords.find(record => record.state === 'completed');
+    const completed = targetRecords.filter(record => record.state === 'completed')
+      .sort((a, b) => b.deliveredAtMs - a.deliveredAtMs)[0];
+    const latestRejectedAtMs = targetRecords.reduce((latest, record) =>
+      record.state === 'rejected' ? Math.max(latest, record.rejectedAtMs) : latest, 0);
+    // A completed body only settles the target if no later content key records
+    // a definite rejection. Ties stay unconfirmed; new writes receive a strictly
+    // increasing per-target event time under their serialization lock.
     if (completed?.state === 'completed') {
+      // Capacity replay must fail closed on ANY confirmed external effect,
+      // even when a newer rejection controls the ordinary settlement below.
       messageId ??= completed.messageId;
-      continue;
+      if (latestRejectedAtMs < completed.deliveredAtMs) continue;
     }
     missingFinal = true;
   }
@@ -438,8 +485,10 @@ export function settleScheduledSend(
     }
     const failure = readFailure(dataDir, session, turnId);
     if (failure) {
+      const stillUnknown = failure.unknown && (failure.protectedHandoff === true
+        || privatePublicationProgress(dataDir, session, turnId) !== 'settled');
       return { state: 'failed', taskId: run.taskId, runId: run.runId,
-        errorCode: failure.unknown ? 'schedule_send_unknown' : 'schedule_send_rejected', error: failure.error };
+        errorCode: stillUnknown ? 'schedule_send_unknown' : 'schedule_send_rejected', error: failure.error };
     }
     // A hard kill (OOM/SIGKILL/lost response) after the provider request started
     // leaves a fenced publication or in-flight chunk marker without a final receipt

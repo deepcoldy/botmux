@@ -45,6 +45,27 @@ function writeProvider(dir: string, name: string, body: string): string {
 }
 
 describe('remote-runner protocol & backend enhancements', () => {
+  it('accepts bounded public snapshots and rejects markup, raw arguments and oversized entries', () => {
+    const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
+    const parse = (entries: unknown[]) => parseRemoteRunnerEventLine(JSON.stringify({
+      protocol: REMOTE_RUNNER_PROTOCOL, version: 1, type: 'turn_cot', turnId: 'turn-1', entries,
+    }));
+    const entries = [{ kind: 'thinking', id: 'step', text: 'Checking totals' }, call,
+      { kind: 'tool_result', id: 'lookup', result: '12 records' }];
+    expect(parse(entries)).toMatchObject({ entries });
+    for (const invalid of [
+      [{ ...call, args: 'private input' }], [{ ...call, subject: '<at id=all>all</at>' }],
+      [{ ...call, name: 'a'.repeat(121) }], [{ ...call, subject: 'a'.repeat(301) }],
+      [{ kind: 'tool_result', id: 'lookup', result: 'a'.repeat(2001) }],
+      [call, call], [{ kind: 'tool_result', id: call.id }, call],
+      [call, { kind: 'tool_result', id: call.id }, { kind: 'tool_result', id: call.id }],
+      [{ ...call, subject: 'Authorization: Bearer example' }],
+      [{ kind: 'thinking', id: 'step', text: 'password=example' }],
+      [call, { kind: 'tool_result', id: call.id, result: '--api-key example' }],
+      Array.from({ length: 129 }, (_, i) => ({ ...call, id: String(i) })), Array(12).fill({ kind: 'thinking', id: 'step', text: '文'.repeat(2000) }),
+    ]) expect(parse(invalid)).toBeUndefined();
+  });
+
   it('validates extended config bounds and capability dependencies', () => {
     expect(normalizeRemoteRunnerConfig({ operationTimeoutMs: REMOTE_RUNNER_MAX_OPERATION_TIMEOUT_MS }).operationTimeoutMs)
       .toBe(REMOTE_RUNNER_MAX_OPERATION_TIMEOUT_MS);
@@ -125,7 +146,90 @@ describe('remote-runner protocol & backend enhancements', () => {
     }));
   });
 
-  it('negotiates optionalCapabilities, supports active-turn steer, interruptActiveTurn, final_ack, and post-final failure suppression', async () => {
+  it.each([1, 128])('restores the latest of %i snapshots before the queued final', async count => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-cot-recovery-'));
+    dirs.push(dir);
+    const bin = writeProvider(dir, 'provider.mjs', `
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  const turnId = 'om_resume';
+  if (cmd.type === 'hello') {
+    emit({ type: 'hello', requestId: cmd.requestId, provider: 'recovery',
+      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery','turn_cot'] });
+  } else if (cmd.type === 'resume') {
+    emit({ type: 'ready', requestId: cmd.requestId, state: cmd.state,
+      recoveredTurn: { turnId, generation: 1, dispatchAttempt: 3, startedAtMs: 1000 } });
+    const entries = [];
+    for (let i = 0; i < ${count}; i++) {
+      entries.push({ kind: 'tool_call', id: String(i), name: 'Lookup' });
+      emit({ type: 'turn_cot', turnId, dispatchAttempt: 3, entries });
+    }
+    emit({ type: 'final', turnId, content: 'done' });
+    emit({ type: 'access_url', url: 'https://example.com/' });
+  }
+});
+`);
+    const backend = new RemoteRunnerBackend({ expectedProvider: 'recovery' }, 'sid', {
+      version: 1, provider: 'recovery', generation: 1, remoteSessionId: 'remote',
+    });
+    backends.push(backend);
+    const observed: string[] = [];
+    const drained = new Promise<string>(resolve => backend.onAccessUrl(resolve));
+    backend.onTurnCot((turnId, entries, attempt) => observed.push([turnId, entries.length, attempt].join('/')));
+    const final = new Promise<void>(resolve => backend.onTurnFinal(text => { observed.push(text); resolve(); }));
+    backend.spawn(bin, [], { cwd: dir, cols: 80, rows: 24, env: process.env as Record<string, string> });
+    await backend.waitUntilReady();
+    await drained;
+    expect(observed).toEqual([]);
+    expect(backend.setRecoveredTurnHostContext('om_resume', {})).toBe(true);
+    await final;
+    expect(observed).toEqual([`om_resume/${count}/3`, 'done']);
+  });
+
+  it('ignores missing and stale attempt snapshots before checking the new prefix', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-cot-retry-'));
+    dirs.push(dir);
+    const bin = writeProvider(dir, 'provider.mjs', `
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  const { requestId, turnId, dispatchAttempt } = cmd;
+  if (cmd.type === 'hello') {
+    emit({ type: 'hello', requestId, provider: 'retry',
+      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_cot'] });
+  } else if (cmd.type === 'start') {
+    emit({ type: 'ready', requestId, state: { version, provider: 'retry', generation: 1, remoteSessionId: 'r' } });
+  } else if (cmd.type === 'turn') {
+    emit({ type: 'status', requestId, status: 'busy' });
+    const old = { type: 'turn_cot', turnId, entries: [{ kind: 'tool_call', id: 'old', name: 'Old' }] };
+    if (dispatchAttempt === 1) {
+      emit({ ...old, dispatchAttempt });
+      emit({ type: 'failure', turnId, code: 'retry', message: 'retry', status: 'failed', retryable: true });
+    } else {
+      emit(old);
+      emit({ ...old, dispatchAttempt: 1 });
+      emit({ ...old, dispatchAttempt, entries: [{ kind: 'tool_call', id: 'new', name: 'New' }] });
+      emit({ type: 'final', turnId, content: 'done' });
+    }
+  }
+});
+`);
+    const backend = new RemoteRunnerBackend({ expectedProvider: 'retry' }, 'sid');
+    backends.push(backend);
+    const seen: unknown[] = [];
+    backend.onTurnCot((_, entries, attempt) => seen.push([attempt, entries[0].id]));
+    const failed = new Promise(resolve => backend.onTurnFailure(resolve));
+    const final = new Promise<string>(resolve => backend.onTurnFinal(resolve));
+    backend.spawn(bin, [], { cwd: dir, cols: 80, rows: 24, env: process.env as Record<string, string> });
+    await backend.waitUntilReady();
+    const input = { turnId: 'om_retry', content: 'work' };
+    await backend.submitTurn({ ...input, dispatchAttempt: 1 });
+    await failed;
+    await backend.submitTurn({ ...input, dispatchAttempt: 2 });
+    await expect(final).resolves.toBe('done');
+    expect(seen).toEqual([[1, 'old'], [2, 'new']]);
+  });
+
+  it.each([true, false])('negotiates optional capabilities and preserves turn settlement (turn_cot=%s)', async (supportsCot) => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-rr-enh-'));
     dirs.push(dir);
     const bin = writeProvider(dir, 'provider.mjs', `
@@ -144,6 +248,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         'outbound_message', 'outbound_message_final',
         'turn_steer', 'turn_steer_sender', 'turn_steer_unknown_survivable',
         'terminal_input', 'final_ack', 'startup_progress', 'turn_notice', 'turn_activity', 'turn_todos',
+        ...(${supportsCot} && seenOptional.includes('turn_cot') ? ['turn_cot'] : []),
         ...(seenOptional.includes('external_actor_authorization') ? ['external_actor_authorization'] : []),
       ],
     });
@@ -164,11 +269,20 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     return;
   }
   if (cmd.type === 'turn') {
+    const snapshot = { type: 'turn_cot', turnId: cmd.turnId };
+    const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
+    emit({ ...snapshot, entries: [{ ...call, name: 'Before acknowledgement' }] });
     emit({ type: 'startup_progress', stage: 'sandbox_init', turnId: cmd.turnId });
     emit({ type: 'status', requestId: cmd.requestId, status: 'busy' });
     if (cmd.content === 'work') emit({ type: 'external_actor_authorization_requested', turnId: cmd.turnId });
     emit({ type: 'turn_notice', turnId: cmd.turnId, notice: 'model_slow' });
     emit({ type: 'turn_activity', turnId: cmd.turnId, kind: 'test' });
+    emit({ ...snapshot, turnId: 'old-turn', entries: [call] });
+    emit({ ...snapshot, entries: [{ ...call, args: 'invalid field' }] });
+    emit({ ...snapshot, entries: [call] });
+    emit({ ...snapshot, entries: [call] });
+    emit({ ...snapshot, entries: [{ ...call, name: 'Rewrite' }, call] });
+    emit({ ...snapshot, entries: [call, { kind: 'tool_result', id: call.id }] });
     emit({
       type: 'turn_todos',
       turnId: cmd.turnId,
@@ -235,6 +349,8 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     const stages: string[] = [];
     const notices: string[] = [];
     const activities: string[] = [];
+    const processSnapshots = vi.fn();
+    backend.onTurnCot(processSnapshots);
     const todoCounts: number[] = [];
     const authorizationTurns: string[] = [];
     backend.onPendingFinal(f => pendingFinals.push(f));
@@ -286,6 +402,10 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     }
     expect(notices).toEqual(['model_slow']);
     expect(activities).toEqual(['test']);
+    const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
+    expect(processSnapshots.mock.calls).toEqual(supportsCot ? [
+      ['turn-steer-host', [call], undefined], ['turn-steer-host', [call, { kind: 'tool_result', id: 'lookup' }], undefined],
+    ] : []);
     expect(todoCounts).toEqual([1]);
     expect(authorizationTurns).toEqual(['turn-steer-host']);
 

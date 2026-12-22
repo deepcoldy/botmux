@@ -148,8 +148,8 @@ describe('live persistent execution observation after restart', () => {
     };
     await send({ type: 'runtime_binding_started', bindingId: 'observer-runtime' });
     const db = failFirstCommit ? openDatabaseSyncOrThrow(join(dataDir, 'session-stores', APP, 'sessions.db')) : undefined;
-    db?.exec(`CREATE TRIGGER fail_observer_capacity BEFORE UPDATE ON executing_session_capacity
-      WHEN json_extract(NEW.value, '$.records."${ds.session.sessionId}".workerGeneration') = 2
+    db?.exec(`CREATE TRIGGER fail_observer_capacity BEFORE UPDATE ON execution_capacity_records
+      WHEN NEW.session_id = '${ds.session.sessionId}' AND json_extract(NEW.row, '$.workerGeneration') = 2
       BEGIN SELECT RAISE(ABORT, 'injected observer capacity failure'); END;`);
     await send({ type: 'runtime_binding', bindingId: 'observer-runtime', identity: cliIdentity });
     if (db) {
@@ -191,6 +191,35 @@ describe('live persistent execution observation after restart', () => {
     expect(waiting.worker).not.toBeNull();
     expect(spawned).toHaveBeenCalledTimes(2);
     expect(record(waiting).pending).toHaveLength(0);
+  });
+  it('completes legacy migration before hashing the first recovery receipt', () => {
+    configure({ enabled: true, totalPerBot: 1 });
+    const ds = make(90);
+    ds.session.creatorBirth = store.freezeLegacySessionCreatorBirth(ds.session.sessionId);
+    const originalInput = 'prepared-original-' + 'p'.repeat(20_000);
+    const legacy: capacity.ExecutionCapacityState = { version: 1, botId: APP, nextOrder: 2, records: {
+      [ds.session.sessionId]: { sessionId: ds.session.sessionId, initiator: 'legacy-initiator', phase: 'reserved',
+        token: 'legacy-token', ownerEpoch: 'legacy-owner', order: 1, revision: 1, pending: [],
+        inFlight: [{ id: 'legacy-prepared', kind: 'fork', turnId: 'legacy-prepared', payload: { content: originalInput },
+          state: 'prepared', admittedAt: Date.now() }],
+        history: [{ id: 'legacy-settled', kind: 'input', turnId: 'legacy-settled', payload: { content: 'h'.repeat(20_000) },
+          state: 'terminal', admittedAt: Date.now() }],
+        workerGeneration: 1, spawnAttempted: false, reservedAt: Date.now(), lastProgressAt: Date.now(), bootId: 'old-daemon' },
+    } };
+    const db = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
+    try {
+      db.exec('CREATE TABLE executing_session_capacity (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL)');
+      db.prepare('INSERT INTO executing_session_capacity (id, value) VALUES (1, ?)').run(JSON.stringify(legacy));
+    } finally { db.close(); }
+
+    reconcileExecutionCapacityBeforeRestore(store.listSessions());
+    const after = record(ds);
+    expect(after.history[0]!.payload).toEqual({ content: '' });
+    expect(after.phase).toBe('waiting_for_capacity');
+    expect(after.token).toBeUndefined();
+    expect(after.inFlight).toEqual([]);
+    expect(after.pending).toHaveLength(1);
+    expect(after.pending[0]!.payload.content).toBe(originalInput);
   });
 });
 

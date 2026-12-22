@@ -1332,6 +1332,298 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
   });
 
+  it.each([
+    ['7+6 (13-char message carrier)', [7, 6]],
+    ['4+9 (13-char message carrier)', [4, 9]],
+    ['9+4 (13-char message carrier)', [9, 4]],
+    ['8+9 (17-char media carrier)', [8, 9]],
+    ['6+4+4 (14-char turn-message carrier)', [6, 4, 4]],
+  ])('preserves final paragraph body when a Format A purpose carrier is split into >=4-char chunks: %s (#5724)', (_label, chunks) => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [
+          { tag: 'text', text: `末段正文${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文\n末段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `Acme ·${REPLY_CARD_FOOTER_MARKER} 发送给：` },
+          { tag: 'at', user_name: 'Owner' },
+          { tag: 'text', text: '\u2063'.repeat(7) },
+          { tag: 'text', text: '\u2063'.repeat(6) },
+        ],
+      ],
+    };
+
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+    expect(isFooterOnlyBotCardMention({
+      message_type: 'interactive',
+      content: JSON.stringify(card),
+      mentions: [{ key: '@_user_1' }],
+    })).toBe(true);
+  });
+
+  it.each([
+    ['unsplit (13)', [13]],
+    ['7+6', [7, 6]],
+    ['4+9', [4, 9]],
+    ['6+4+3', [6, 4, 3]],
+  ])('keeps stripping real default-brand footer whose purpose carrier is split (%s) (#5724)', (_label, chunks) => {
+    const marked = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容' }),
+      'message',
+    ));
+    const footerEl = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const rawFooter = (footerEl.content as string).replace(/<\/?font[^>]*>/g, '');
+    const prefix = rawFooter.replace(/\u2063+$/, '');
+    const carrierLen = rawFooter.length - prefix.length;
+    expect(carrierLen).toBe(13);
+
+    // Both B→A simplified Markdown text shape and structured Format A link node shape.
+    const simplifiedCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `${prefix}${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(simplifiedCard))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', simplifiedCard)).content).toBe('正文内容');
+
+    const linkCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'a', text: 'botmux', href: 'https://github.com/deepcoldy/botmux' },
+          ...chunks.map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(linkCard))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', linkCard)).content).toBe('正文内容');
+  });
+
+  it.each([
+    ['unsplit (13)', [13]],
+    ['7+6', [7, 6]],
+    ['4+3+3+3', [4, 3, 3, 3]],
+  ])('keeps stripping brand-empty recipient-only footer whose purpose carrier is split (%s) (#5724)', (_label, chunks) => {
+    const marked = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', brand: '', recipientOpenId: 'ou_owner', locale: 'zh' }),
+      'message',
+    ));
+    const footerEl = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const rawFooter = (footerEl.content as string).replace(/<\/?font[^>]*>/g, '');
+    const prefix = rawFooter.replace(/\u2063+$/, '');
+    expect(rawFooter.length - prefix.length).toBe(13);
+
+    // B→A simplified text shape (`发送给：<at id=ou_owner></at>` + split carrier)
+    const simplifiedCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: `${prefix}${'\u2063'.repeat(chunks[0]!)}` },
+          ...chunks.slice(1).map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(simplifiedCard))).toBe('正文内容');
+
+    // Structured Format A `at` node shape (`发送给：` + `{tag:'at'}` + split carrier)
+    const structuredCard = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: '发送给：' },
+          { tag: 'at', user_id: 'ou_owner', user_name: 'Owner' },
+          ...chunks.map(n => ({ tag: 'text', text: '\u2063'.repeat(n) })),
+        ],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(structuredCard))).toBe('正文内容');
+    expect(parseApiMessage(makeMsg('interactive', structuredCard)).content).toBe('正文内容');
+    expect(isFooterOnlyBotCardMention({
+      message_type: 'interactive',
+      content: JSON.stringify(structuredCard),
+      mentions: [{ key: '@_user_1' }],
+    })).toBe(true);
+  });
+
+  it.each(['Acme', '自定义品牌'])('strips a custom-brand purpose footer without exposing the brand: %s', brand => {
+    const marked = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', brand, locale: 'zh' }), 'message',
+    ));
+    const footer = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const plain = (footer.content as string).replace(/<\/?font[^>]*>/g, '');
+    const prefix = plain.replace(/\u2063+$/, '');
+    for (const chunks of [[13], [7, 6], [4, 9], [6, 4, 3], Array(13).fill(1)]) {
+      const card = { elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [
+          { tag: 'text', text: prefix + '\u2063'.repeat(chunks[0]) },
+          ...chunks.slice(1).map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+        ],
+      ] };
+      expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+      expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+    }
+  });
+
+  it('preserves ordinary body ending with a separator dot when a purpose carrier is split (#5724)', () => {
+    // A bare trailing `·` is not a footer signature: body prose and list items
+    // can end with it. The legacy separator heuristic must not drop the whole
+    // paragraph just because a carrier is present.
+    for (const prefix of ['末段正文 ·', '列表项 ·', 'Acme ·']) {
+      for (const chunks of [[13], [7, 6], [4, 9], [1, 12], [12, 1], Array(13).fill(1)]) {
+        for (const attachFirst of [false, true]) {
+          const first = attachFirst ? chunks[0] : 0;
+          const rest = attachFirst ? chunks.slice(1) : chunks;
+          const card = { elements: [
+            [{ tag: 'text', text: '第一段正文' }],
+            [
+              { tag: 'text', text: `${prefix}${'\u2063'.repeat(first)}` },
+              ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            ],
+          ] };
+          expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${prefix}`);
+          expect(parseApiMessage(makeMsg('interactive', card)).content).toBe(`第一段正文\n${prefix}`);
+        }
+      }
+    }
+  });
+
+  it('still strips a legacy custom-brand recipient footer with a split middle carrier', () => {
+    // The safe separator case keeps the recipient label + mention markup, which
+    // distinguishes a real footer from body prose ending in `·`. Carrier pieces
+    // stay contiguous across node boundaries, with the recipient suffix last.
+    for (const chunks of [[13], [7, 6], [1, 12], [12, 1], Array(13).fill(1)]) {
+      for (const attachFirst of [false, true]) {
+        const first = attachFirst ? chunks[0] : 0;
+        const rest = attachFirst ? chunks.slice(1) : chunks;
+        const card = { elements: [
+          [{ tag: 'text', text: '正文内容' }],
+          [
+            { tag: 'text', text: `Acme ·${'\u2063'.repeat(first)}` },
+            ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            { tag: 'text', text: ' 发送给：<at id=ou_owner></at>' },
+          ],
+        ] };
+        expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+      }
+    }
+  });
+
+  it('strips legacy default-brand recipient footers with a split middle purpose carrier', () => {
+    const original = buildReplyCardFooter({ recipientOpenIds: ['ou_owner'], locale: 'zh' })!.content
+      .replace(/<\/?font[^>]*>/g, '');
+    const legacy = original.replace(REPLY_CARD_FOOTER_MARKER, '\u2063'.repeat(13));
+    expect(legacy).toBe('[botmux](https://github.com/deepcoldy/botmux) ·\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063\u2063 发送给：<at id=ou_owner></at>');
+    const partitions = [[13], [7, 6], [4, 9], [1, 12], [12, 1], [2, 11], [11, 2], Array(13).fill(1)];
+    for (const chunks of partitions) {
+      for (const attachFirst of [false, true]) {
+        const first = attachFirst ? chunks[0] : 0;
+        const rest = attachFirst ? chunks.slice(1) : chunks;
+        const card = { elements: [
+          [{ tag: 'text', text: '正文内容' }],
+          [
+            { tag: 'a', text: 'botmux', href: 'https://github.com/deepcoldy/botmux' },
+            { tag: 'text', text: ` ·${'\u2063'.repeat(first)}` },
+            ...rest.map(length => ({ tag: 'text', text: '\u2063'.repeat(length) })),
+            { tag: 'text', text: ' 发送给：' },
+            { tag: 'at', user_id: 'ou_owner', user_name: 'Owner' },
+          ],
+        ] };
+        expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+        expect(isFooterOnlyBotCardMention({
+          message_type: 'interactive', content: JSON.stringify(card), mentions: [{ key: '@_user_1' }],
+        })).toBe(true);
+      }
+    }
+  });
+
+  it.each([
+    ['default brand', {}],
+    ['empty brand', { brand: '' }],
+    ['custom brand', { brand: 'Acme' }],
+  ])('keeps footer-only mention routing for a real stamped %s recipient footer, unsplit and split carrier', (_label, brandOpts) => {
+    // Derive the footer markdown from the REAL producer, then convert it to
+    // structured Format A nodes the way B→A flattening does (link/at become
+    // nodes; the purpose carrier is split into the requested chunks). The
+    // unsplit [13] carrier is a single node and previously inflated markerCount
+    // past the multi-marker fail-open threshold.
+    const stamped = JSON.parse(markGroupContextCardPurpose(
+      buildCanonicalFinalReplyCard({ markdown: '正文内容', recipientOpenId: 'ou_owner', locale: 'zh', ...brandOpts }),
+      'message',
+    ));
+    const footer = stamped.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    const markdown = String(footer.content).replace(/<\/?font[^>]*>/g, '');
+    const tokenRe = /(\[([^\]]+)\]\(([^)]+)\))|(<at\b[^>]*>(?:<\/at>)?)|(\u2063{12,17})/g;
+    const tokenize = (chunks: number[]): any[] => {
+      tokenRe.lastIndex = 0;
+      const nodes: any[] = [];
+      let last = 0;
+      let m: RegExpExecArray | null;
+      while ((m = tokenRe.exec(markdown))) {
+        if (m.index > last) nodes.push({ tag: 'text', text: markdown.slice(last, m.index) });
+        if (m[1]) nodes.push({ tag: 'a', text: m[2], href: m[3] });
+        else if (m[4]) nodes.push({ tag: 'at', user_id: 'ou_owner', user_name: 'Owner' });
+        else if (m[5]) for (const n of chunks) nodes.push({ tag: 'text', text: '\u2063'.repeat(n) });
+        last = tokenRe.lastIndex;
+      }
+      if (last < markdown.length) nodes.push({ tag: 'text', text: markdown.slice(last) });
+      return nodes;
+    };
+    for (const chunks of [[13], [7, 6], [4, 9], [1, 12], Array(13).fill(1)]) {
+      const card = { elements: [[{ tag: 'text', text: '正文内容' }], tokenize(chunks)] };
+      const json = JSON.stringify(card);
+      expect(extractCardContent(json)).toBe('正文内容');
+      expect(isFooterOnlyBotCardMention({
+        message_type: 'interactive', content: json, mentions: [{ key: '@_user_1' }],
+      })).toBe(true);
+    }
+  });
+
+  it('preserves final paragraph body when an unsplit single-node purpose carrier lands on a no-footer multi-paragraph card (#5724)', () => {
+    const card = {
+      elements: [
+        [{ tag: 'text', text: '第一段正文' }],
+        [{ tag: 'text', text: `末段正文${'\u2063'.repeat(13)}` }],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文\n末段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  it('keeps multi-marker fail-open when a paragraph contains two genuine 4-char signatures (#5724)', () => {
+    const card = {
+      elements: [
+        [
+          { tag: 'text', text: `段首${REPLY_CARD_FOOTER_MARKER}中段` },
+          { tag: 'text', text: `${REPLY_CARD_FOOTER_MARKER}尾部` },
+          { tag: 'at', user_id: 'ou_bot_scoped', user_name: 'Bot' },
+        ],
+      ],
+    };
+    expect(isFooterOnlyBotCardMention({
+      message_type: 'interactive',
+      content: JSON.stringify(card),
+      mentions: [{ key: '@_user_1' }],
+    })).toBe(false);
+  });
+
   it('keeps stripping a signed Format A footer after guarding trailing purpose carriers', () => {
     const card = {
       elements: [
@@ -1741,7 +2033,8 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(card).toContain('"pin_more_actions"');
     expect(card).toContain('为所有人固定展开');
     const result = parseApiMessage(makeMsg('interactive', card));
-    expect(result.content).toContain('[🖥️ 打开 Web 终端](https://term.example/t)');
+    // 流式状态卡的终端按钮使用精简文案 card.btn.terminal（🖥️ 终端），链接仍保留。
+    expect(result.content).toContain('[🖥️ 终端](https://term.example/t)');
     expect(result.content).not.toContain('终端按键');
     for (const key of ['×', '^C', '⇥', '␣', '↵', '←', '↑', '↓', '→', '▲', '▼']) {
       expect(result.content).not.toContain(`[${key}]`);

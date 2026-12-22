@@ -36,7 +36,7 @@ import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-re
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
-import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
+import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
@@ -151,7 +151,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
@@ -213,7 +213,7 @@ import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
-import { isSharedAdoptSession } from '../../core/shared-adopt.js';
+import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
@@ -1783,7 +1783,7 @@ async function deliverMenuTerminalLink(
         ds.session.title || getCliDisplayName(effectiveCliId),
         effectiveCliId,
         false, // read-only shape: primary "open terminal" + "get write link" fallback
-        isSharedAdoptSession(ds),
+        cardAdoptMode(ds),
         loc,
         isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
         sessionRuntimeDisplayName(ds),
@@ -1806,7 +1806,7 @@ async function deliverMenuTerminalLink(
       ds.session.title || getCliDisplayName(effectiveCliId),
       effectiveCliId,
       true,
-      isSharedAdoptSession(ds),
+      cardAdoptMode(ds),
       loc,
       isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
       sessionRuntimeDisplayName(ds),
@@ -1995,6 +1995,7 @@ export function noteCardStopBeforeAdmission(
         return false;
       }
       if (cliId !== 'codex-app' && ds.replyCardRunningTurnId !== replyKey.turnId) return false;
+      if (cliId === 'remote-runner' && !remoteReplyCardCanStop(ds)) return false;
     }
     if (cliId === 'codex-app') {
       const target = ds.codexAppInterruptTarget;
@@ -4904,14 +4905,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     if (actionType === 'restart' && ds) {
-      // Adopt sessions: hard-reject. botmux never owned the user's CLI;
-      // restarting would mean killing their tmux pane / Claude process,
-      // which violates the bridge invariant. Defense in depth — buildSessionCard
-      // already omits the restart button when adoptMode=true, but a stale
-      // pre-fix card or a malformed action payload could still arrive.
+      // Recheck ownership even for stale or forged card callbacks.
       const locDs = localeForBot(ds.larkAppId);
-      if (isSharedAdoptSession(ds)) {
-        logger.warn(`[${tag(ds)}] Rejected restart on shared adopt — would replace the source conversation client`);
+      if (blocksAdoptRestart(ds)) {
+        logger.warn(`[${tag(ds)}] Rejected restart on protected adopt session`);
         await sessionReply(rootId, t('card.action.adopt_no_restart', undefined, locDs));
         return;
       }
@@ -5409,7 +5406,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'hidden',
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           locDs,
           undefined,
@@ -6023,7 +6020,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session.title || getCliDisplayName(effectiveCliId),
           effectiveCliId,
           true, // showManageButtons — write-link card includes restart & close
-          isSharedAdoptSession(ds), // shared adopt — disconnect, never close the source conversation
+          cardAdoptMode(ds), // shared adopt — disconnect, never close the source conversation
           locDs,
           isLocalCliOpenReady(ds, { cliId: effectiveCliId }),
           sessionRuntimeDisplayName(ds),
@@ -6191,7 +6188,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           mode,
           ds.streamCardNonce,
           imageKey,
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           locToggle,
           // The limit the status came from: cardUsageLimit keys on
@@ -6472,7 +6469,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'screenshot',
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           localeForBot(ds.larkAppId),
           status === 'limited' ? ds.usageLimit : undefined,
@@ -6546,6 +6543,26 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           },
         };
       }
+      if (replyKey && sessionCliId(ds) === 'remote-runner') {
+        if (ds.replyCardRunningTurnId !== replyKey.turnId) return staleTurn();
+        if (!remoteReplyCardCanStop(ds)) {
+          return { toast: { type: 'warning', content: t('card.action.stop_unsupported', undefined, locDs) } };
+        }
+        // A sent Ctrl-C can race normal completion. Let the provider terminal
+        // decide the card phase, as /stop does, instead of predicting cancellation.
+        const stopped = await stopActiveWorkerTurn(ds, 15_000, Date.now(), {
+          turnId: replyKey.turnId, dispatchAttempt: replyKey.dispatchAttempt,
+        });
+        const content = stopped.outcome === 'unconfirmed'
+          ? t('cmd.stop.unconfirmed', { seconds: 15 }, locDs)
+          : t(`cmd.stop.${stopped.outcome}`, undefined, locDs);
+        return {
+          toast: { type: stopped.outcome === 'stopped' ? 'success' : 'warning', content },
+          afterAck: async (timedOut?: boolean) => {
+            if (timedOut && operatorOpenId) await sendUserMessage(ds.larkAppId, operatorOpenId, content, 'text');
+          },
+        };
+      }
       const compactStopTurnId = replyKey?.turnId ?? ds.currentTurnId;
       if (ds.currentTurnTitle === '/compact' && compactStopTurnId && compactStopTurnId === ds.currentTurnId) {
         // A wake can still hold /compact before its first PTY write. Ctrl+C
@@ -6591,7 +6608,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'screenshot',
           ds.streamCardNonce,
           ds.currentImageKey,
-          !!ds.adoptedFrom,
+          cardAdoptMode(ds),
           false,
           localeForBot(ds.larkAppId),
           cardUsageLimit(ds),
@@ -7097,7 +7114,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.displayMode ?? 'screenshot',
           ds.streamCardNonce,
           streamingCardPresentationImageKey(ds),
-          isSharedAdoptSession(ds),
+          cardAdoptMode(ds),
           false,
           localeForBot(ds.larkAppId),
           status === 'limited' ? ds.usageLimit : undefined,

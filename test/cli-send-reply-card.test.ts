@@ -28,6 +28,47 @@ const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' }
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 
 describe('real CLI send into a running reply card', () => {
+  it.each([true, false])('returns one remote progress and final receipt with cotEnabled=%s', async cotEnabled => {
+    const root = mkdtempSync(join(tmpdir(), 'remote-reply-'));
+    const dataDir = join(root, 'data');
+    const cliId = 'remote-runner';
+    try {
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId, replyCardMode: 'unified', replyCardNativeCot: true, cotEnabled,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId, pid: process.pid, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      store.prepareSync(key, { mode: 'unified', nativeCot: true, chatId: 'oc_test', rootId: 'om_root' });
+      const send = async (kind: string, text: string) => {
+        const result = await runCaptureCli([
+          'send', '--remote-runner-outbound', '--session-id', key.sessionId, '--no-mention', '--response-kind', kind, text,
+        ], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+            BOTMUX_HOST_RELAY_AUTHORIZED: '1', BOTMUX_DAEMON_IPC_PORT: '49501',
+            BOTMUX_TEST_NATIVE_COT_BARRIER: cotEnabled ? 'ready' : 'ready-hidden' },
+          timeout: 45_000,
+        });
+        expect(result.status, String(result.stderr)).toBe(0);
+        return String(result.stdout);
+      };
+      const progress = await send('progress', 'Checking totals');
+      const record = store.read(key)!;
+      expect(record.messageId).toBeTruthy();
+      expect(progress).toContain(JSON.stringify(record.messageId));
+      expect(record.nativeCotVisible).toBeFalsy();
+      if (cotEnabled) expect(record.nativeCotHandedBack).toBe(true);
+      expect(record.lastCard).not.toContain('"stop_turn"');
+      const final = await send('final', '12 records');
+      expect(final).toContain(JSON.stringify(record.messageId));
+      expect(store.read(key)).toMatchObject({ messageId: record.messageId, finalDelivered: true });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 100_000);
+
   it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
     const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
     const dataDir = join(root, 'data');

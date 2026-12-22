@@ -44,7 +44,7 @@ export function buildPlatformAuthorizationCard(input: PlatformAuthorizationCardI
       tag: 'div',
       text: { tag: 'plain_text', content: t(input.schedule
         ? 'card.platform_authorization.schedule_hint' : input.autoContinue
-          ? 'card.platform_authorization.hint' : 'card.platform_authorization.manual_hint', undefined, locale) },
+          ? 'card.platform_authorization.pending_hint' : 'card.platform_authorization.manual_hint', undefined, locale) },
     });
   }
   return JSON.stringify({

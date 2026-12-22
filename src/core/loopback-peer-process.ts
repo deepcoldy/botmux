@@ -118,7 +118,9 @@ function peerSocketInodes(
  *  - fail closed past {@link PEER_SCAN_BUDGET_MS}.
  */
 export const PEER_SCAN_SLICE_MS = 4;
-export const PEER_SCAN_BUDGET_MS = 5_000;
+/** Bounded work allowance for multi-million-fd hosts; still well inside the
+ * identity route's 40s client deadline. Expiry always refuses the request. */
+export const PEER_SCAN_BUDGET_MS = 15_000;
 
 interface PeerScanJob {
   needle: string;
@@ -210,8 +212,8 @@ async function runPeerScanPassInline(
   };
 
   let entries: string[];
-  try { entries = readdirSync(procRoot); } catch { return finish('scan_failed'); }
-  for (const entry of entries) if (/^\d+$/.test(entry)) metrics.totalPids += 1;
+  try { entries = readdirSync(procRoot).filter(entry => /^\d+$/.test(entry)); } catch { return finish('scan_failed'); }
+  metrics.totalPids = entries.length;
   if (budgetMs <= 0) return finish('budget_exceeded');
   let sliceStart = performance.now();
   let sinceCheck = 0;
@@ -244,15 +246,15 @@ async function runPeerScanPassInline(
   };
   for (const entry of entries) {
     if (!await keepGoing()) { finishPid(); return finish('budget_exceeded'); }
-    if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     metrics.scannedPids += 1;
     currentPidStarted = performance.now();
     currentPidActive = true;
     currentPidDenied = false;
+    const fdDir = join(procRoot, entry, 'fd');
     let fds: string[];
     try {
-      fds = readdirSync(join(procRoot, entry, 'fd'));
+      fds = readdirSync(fdDir);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'EACCES' || code === 'EPERM') metrics.fdAccessDenied += 1;
@@ -266,7 +268,7 @@ async function runPeerScanPassInline(
       metrics.scannedFds += 1;
       let link = '';
       try {
-        link = readlinkSync(join(procRoot, entry, 'fd', fd));
+        link = readlinkSync(`${fdDir}/${fd}`);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
         if ((code === 'EACCES' || code === 'EPERM') && !currentPidDenied) {

@@ -62,7 +62,10 @@ describe('claude-code —— hook 注入策略（adopt 兼容 + SessionStart 真
     const modDir = join(adapter.pluginDir!, 'native-wake');
     const args = adapter.buildArgs({ ...launch, cliVersion: '2.1.333 (Claude Code)' });
     expect(args[args.indexOf('--plugin-dir') + 1]).toBe(modDir);
+    expect(adapter.buildArgs({ ...launch, cliVersion: '2.1.353 (Claude Code)' })).toContain(modDir);
+    expect(adapter.buildArgs({ ...launch, cliVersion: '2.1.354' })).toContain(modDir);
     expect(adapter.buildArgs({ ...launch, cliVersion: '2.1.331 (Claude Code)' })).not.toContain(modDir);
+    expect(adapter.buildArgs({ ...launch, cliVersion: '2.2.0' })).not.toContain(modDir);
     expect(adapter.buildArgs({ ...launch, cliVersion: '2.1.332', reattach: true })).toContain(modDir);
   });
 

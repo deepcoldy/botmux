@@ -759,16 +759,23 @@ it('a pin already stored when a shared adopt begins stays on the row but is susp
   const cfg = __testOnly_sessionAgentConfig(ds, bot);
   expect(cfg.model).toBe(bot.model); expect(cfg.reasoningEffort).toBe('high');
   expect(latestPinEffortForRespawn(ds)).toEqual({ reasoningEffort: 'high' });
-  // A restart while adopted explicitly carries the bot-default launch, never the
-  // suspended pin (the --remote argv ignores it, but the wire must not pretend it applies).
+  // An incomplete binding cannot restart. A verified viewer resumes without any launch overrides.
+  expect(requestSessionRestart(ds, { source: 'slash', notify: async () => {} })?.startFailure).toBeDefined();
+  expect(ds.worker.send).not.toHaveBeenCalled();
+  ds.session.cliSessionId = 'thread-id';
+  Object.assign(ds.initConfig, { cliSessionId: ds.session.cliSessionId, existingAppServerEndpoint: ds.session.existingAppServerEndpoint });
   requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
-  expect(ds.worker.send.mock.calls.at(-1)[0]).toMatchObject({ type: 'restart', model: bot.model, reasoningEffort: 'high' });
+  const restart = ds.worker.send.mock.calls.at(-1)[0];
+  expect(restart).toMatchObject({ type: 'restart', reason: 'operator' });
+  expect(restart).not.toHaveProperty('model');
+  expect(restart).not.toHaveProperty('reasoningEffort');
   const view = resolveSessionModelPinView(ds, bot);
   expect(view).toMatchObject({ active: false, launchModel: bot.model, launchEffort: 'high' });
   expect(view?.inactiveReason).toContain('接管');
   // The durable pin is untouched; ending the adopt reactivates it without a rewrite.
   store.init(app); expect(store.getOwnedSession(ds.session.sessionId)?.modelPin).toMatchObject({ model, effort: 'medium' });
   delete ds.session.existingAppServerEndpoint;
+  delete ds.initConfig.existingAppServerEndpoint;
   expect(__testOnly_sessionAgentConfig(ds, bot)).toMatchObject({ model, reasoningEffort: 'medium' });
   expect(resolveSessionModelPinView(ds, bot)?.active).toBe(true);
 });
