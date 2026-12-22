@@ -2116,6 +2116,9 @@ describe('independent turn terminal receipt', () => {
     const root = 'om_exact_root_footer_write_boundary_5937';
     bindMention(ds, turnId, true);
     ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    ds.streamCardId = 'om_stream_footer_write_boundary_repaint';
+    ds.lastScreenStatus = 'idle';
+    ds.workerReady = true;
     const releaseDrain = beginFinalOutputDelivery(ds, turnId);
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);
 
@@ -2128,6 +2131,7 @@ describe('independent turn terminal receipt', () => {
 
     const ledger = new TurnSendLedger(dataDir);
     vi.mocked(resolveCardKitId).mockImplementationOnce(async () => {
+      vi.mocked(updateMessage).mockClear();
       await ledger.execute({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
@@ -2153,6 +2157,12 @@ describe('independent turn terminal receipt', () => {
     const contents = vi.mocked(patchCardStreamElement).mock.calls.map(call => (call[3] as { content?: string })?.content);
     expect(contents).not.toContain('brand terminal:silent');
     expect(ds.silentIdleTurnId).toBeUndefined();
+    expect(updateMessage).toHaveBeenCalledWith(
+      'app_test',
+      'om_stream_footer_write_boundary_repaint',
+      '{}',
+      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+    );
   });
 
   it('clears the silent idle label when a sibling final answers the position during the drain', async () => {
@@ -2193,6 +2203,89 @@ describe('independent turn terminal receipt', () => {
     await settle(ds);
 
     expect(ds.silentIdleTurnId).toBeUndefined();
+  });
+
+  it('clears and repaints a stale silent idle label when an answered terminal is replayed', async () => {
+    const ds = makeDs();
+    ds.workerReady = true;
+    ds.streamCardId = 'om_stream_idle_sibling_replay_probe';
+    ds.lastScreenStatus = 'idle';
+    const turnId = 'om_idle_sibling_replay_probe_5937';
+    const root = 'om_exact_root_idle_replay_5937';
+    const arrivedAt = Date.now() - 60_000;
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    const terminal = terminalMsg(turnId, { outputDisposition: 'nothing_to_send' });
+    await deliver(ds, terminal);
+    await settle(ds);
+    expect(ds.silentIdleTurnId).toBe(turnId);
+
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_other_turn_idle_replay',
+    }, 'final', 'sibling answered before terminal replay', async () => 'om_idle_replay_final', {
+      sentAtMs: arrivedAt + 1_000,
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetRootMessageId: root,
+        targetSessionId: ds.session.sessionId,
+        content: 'sibling answered before terminal replay',
+      },
+    });
+    vi.mocked(updateMessage).mockClear();
+    await deliver(ds, terminal);
+    await settle(ds);
+
+    expect(ds.silentIdleTurnId).toBeUndefined();
+    expect(updateMessage).toHaveBeenCalledWith(
+      'app_test',
+      'om_stream_idle_sibling_replay_probe',
+      '{}',
+      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+    );
+  });
+
+  it('clears and repaints a stale silent idle label when an own-final terminal is replayed', async () => {
+    const ds = makeDs();
+    ds.workerReady = true;
+    ds.streamCardId = 'om_stream_idle_own_replay_probe';
+    ds.lastScreenStatus = 'idle';
+    const turnId = 'om_idle_own_replay_probe_5937';
+    bindMention(ds, turnId, true);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    const terminal = terminalMsg(turnId, { outputDisposition: 'nothing_to_send' });
+    await deliver(ds, terminal);
+    await settle(ds);
+    expect(ds.silentIdleTurnId).toBe(turnId);
+
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId,
+    }, 'final', 'own final before terminal replay', async () => 'om_idle_own_replay_final');
+    vi.mocked(updateMessage).mockClear();
+    await deliver(ds, terminal);
+    await settle(ds);
+
+    expect(ds.silentIdleTurnId).toBeUndefined();
+    expect(updateMessage).toHaveBeenCalledWith(
+      'app_test',
+      'om_stream_idle_own_replay_probe',
+      '{}',
+      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+    );
   });
 
   it('fences a silent strip when the final lands inside the write boundary', async () => {

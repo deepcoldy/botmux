@@ -1311,15 +1311,26 @@ export interface Session {
    */
   replyTargets?: Record<string, ReplyTargetEntry>;
   /**
-   * High-water mark for `replyTargets` bounded-map eviction. Historically a plain
-   * ISO string = newest `updatedAt` of any pruned entry. Newer prunes may store a
-   * record `{ through, evictedAt }`: `through` is that same newest-evicted time
-   * (the --mention-back window gate uses it), while `evictedAt` preserves the
-   * exact admission (`updatedAt`) of pruned turns so late terminal receipts can
-   * still bound a same-position final to the turn's own admission. Plain strings
-   * remain readable from older persisted sessions.
+   * High-water mark: the latest `updatedAt` of any `replyTargets` entry ever
+   * pruned by the bounded-map eviction. `botmux send`'s --mention-back
+   * ambiguity gate treats a turn window as incomplete (→ force an explicit
+   * --mention) when this watermark reaches into the turn's window, since a
+   * pruned sibling could have carried an unseen counterpart. Lets a busy
+   * message flood stay bounded without silently under-counting participants.
+   *
+   * This stays a plain ISO string so older daemon/CLI readers keep parsing it
+   * (a persisted object would make their `Date.parse` fail and disable the
+   * fail-closed window guard). Exact admission times of pruned turns live in
+   * the separate {@link Session.replyTargetsEvictedAt} map.
    */
-  replyTargetsPrunedThrough?: string | ReplyTargetsPrunedRecord;
+  replyTargetsPrunedThrough?: string;
+  /**
+   * Exact admission time (`replyTargets` `updatedAt`, ISO) of turns evicted by
+   * bounded pruning, turnId -> time. New code uses this to bound a late terminal
+   * receipt's same-position final to the turn's own admission after its
+   * `replyTargets` entry is gone. Older readers ignore the unknown field.
+   */
+  replyTargetsEvictedAt?: Record<string, string>;
   /**
    * Daemon-side mirror of the worker's live built-in CronCreate
    * taskId → create-time Lark turnId map (synced from the worker, which

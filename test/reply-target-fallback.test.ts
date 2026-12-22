@@ -27,6 +27,9 @@ import {
   isSubstituteTurn,
   pickTurnReplyRequester,
   pickTurnReplyTarget,
+  pruneReplyTargets,
+  prunedEvictedAdmittedAtMs,
+  parsePrunedThroughMs,
   reconcileCronTaskReplyAnchors,
   registryEntryProvesHumanSender,
   registryTurnMayAuthenticateHuman,
@@ -483,12 +486,30 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     const keys = Object.keys(ds.session.replyTargets ?? {});
     expect(keys.length).toBe(32);
     expect(keys).not.toContain('turn-0');       // oldest evicted
-    // Watermark = newest evicted entry (turn-7 = index 7, since 40-32=8 evicted: 0..7).
-    const pruned = ds.session.replyTargetsPrunedThrough as { through: string; evictedAt?: Record<string, string> };
-    expect(pruned.through).toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
-    // Exact admission times of evicted turns are preserved for late receipts.
-    expect(pruned.evictedAt?.['turn-0']).toBe(new Date(Date.parse(NOW)).toISOString());
-    expect(pruned.evictedAt?.['turn-7']).toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
+    // Watermark stays the original ISO string (old daemon/CLI readers parse it).
+    expect(ds.session.replyTargetsPrunedThrough)
+      .toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
+    // Exact admission times of evicted turns live in the separate evicted-at map.
+    expect(ds.session.replyTargetsEvictedAt?.['turn-0']).toBe(new Date(Date.parse(NOW)).toISOString());
+    expect(ds.session.replyTargetsEvictedAt?.['turn-7']).toBe(new Date(Date.parse(NOW) + 7 * 1000).toISOString());
+  });
+
+  it('bounds exact evicted admissions while keeping legacy and structured watermarks readable', () => {
+    const base = Date.parse(NOW);
+    const targets: Record<string, { updatedAt: string }> = {};
+    for (let i = 0; i < 545; i += 1) {
+      targets[`turn-${i}`] = { updatedAt: new Date(base + i * 1000).toISOString() };
+    }
+    const pruned = pruneReplyTargets(targets, new Date(base - 1000).toISOString());
+    if (!pruned || typeof pruned === 'string') throw new Error('expected a structured prune record');
+
+    expect(Object.keys(targets)).toHaveLength(32);
+    expect(Object.keys(pruned.evictedAt ?? {})).toHaveLength(512);
+    expect(prunedEvictedAdmittedAtMs(pruned, 'turn-0')).toBeUndefined();
+    expect(prunedEvictedAdmittedAtMs(pruned, 'turn-1')).toBe(base + 1000);
+    expect(prunedEvictedAdmittedAtMs(pruned, 'turn-512')).toBe(base + 512_000);
+    expect(parsePrunedThroughMs(pruned)).toBe(base + 512_000);
+    expect(parsePrunedThroughMs(new Date(base - 1000).toISOString())).toBe(base - 1000);
   });
 
   it('keeps rootless chat sender A separate from topic sender/root B', () => {
@@ -641,8 +662,8 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     }
     // 8 unpinned evicted: turn-1..turn-8 → watermark at turn-8 (same math as
     // the unpinned case, the pinned record simply is not a candidate).
-    const pinnedPruned = ds.session.replyTargetsPrunedThrough as { through: string };
-    expect(pinnedPruned.through).toBe(new Date(t0 + 8 * 1000).toISOString());
+    expect(ds.session.replyTargetsPrunedThrough).toBe(new Date(t0 + 8 * 1000).toISOString());
+    expect(ds.session.replyTargetsEvictedAt?.['turn-8']).toBe(new Date(t0 + 8 * 1000).toISOString());
   });
 });
 
