@@ -88,6 +88,19 @@ describe('personalSubstitute config', () => {
     }, { strict: true })).toThrow('invalid_personalSubstitute_customPrompt');
   });
 
+  it('keeps the legacy plugin default and validates the explicit transport fail-closed', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .toEqual({ enabled: false });
+    expect(normalizePersonalSubstituteConfig({ enabled: false, transport: 'platform' }, { strict: true }))
+      .toEqual({ enabled: false, transport: 'platform' });
+    expect(normalizePersonalSubstituteConfig({ enabled: false, transport: 'plugin' }, { strict: true }))
+      .toEqual({ enabled: false, transport: 'plugin' });
+    for (const transport of [null, '', 'auto', 'both', 1]) {
+      expect(() => normalizePersonalSubstituteConfig({ enabled: false, transport }))
+        .toThrow('invalid_personalSubstitute_transport');
+    }
+  });
+
   it('refuses a malformed authority block instead of treating it as absent', () => {
     expect(() => normalizePersonalSubstituteConfig({ enabled: true, targetBotAppId: 'cli_target', allowExternal: 'yes' }))
       .toThrow('invalid_personalSubstitute_allowExternal');

@@ -14,6 +14,8 @@ export interface DashboardRoute {
    * 页面通过自己的 hashchange 监听完成同步；未标记的路由保持「任何 hashchange 都重挂」。
    */
   syncQueryInPlace?: boolean;
+  /** Begin the dynamic import without mounting or invoking its renderer. */
+  preload?(): Promise<void>;
   load(): DashboardRouteLoadResult;
 }
 
@@ -66,13 +68,24 @@ function pageRoute<T extends Record<K, DashboardRouteRenderer>, K extends keyof 
   rerenderOnUiChange = false,
   extra: Partial<Pick<DashboardRoute, 'syncQueryInPlace'>> = {},
 ): DashboardRoute {
+  let modulePromise: Promise<T> | null = null;
+  const loadModule = (): Promise<T> => {
+    modulePromise ??= importer().catch(error => {
+      // A later navigation (or the lifecycle's single retry) must be able to
+      // recover from a transient preload/import failure.
+      modulePromise = null;
+      throw error;
+    });
+    return modulePromise;
+  };
   return {
     id,
     routePrefix,
     rerenderOnUiChange,
     ...extra,
+    preload: async () => { await loadModule(); },
     load: async () => {
-      const mod = await importer();
+      const mod = await loadModule();
       return mod[renderName];
     },
   };
@@ -91,15 +104,7 @@ export const dashboardRoutes: DashboardRoute[] = [
     () => import('./agent-workbench-page.js'),
     'renderAgentWorkbenchPage',
   ),
-  {
-    id: 'plugins',
-    routePrefix: '#/plugins',
-    rerenderOnUiChange: false,
-    load: async () => {
-      const mod = await import('./plugin-page.js');
-      return root => mod.renderPluginPage(root);
-    },
-  },
+  pageRoute('plugins', '#/plugins', () => import('./plugin-page.js'), 'renderPluginPage'),
   pageRoute('workflows', '#/workflows', () => import('./v3-page.js'), 'renderV3RunsPage'),
   pageRoute('groups', '#/groups', () => import('./groups-page.js'), 'renderGroupsPage'),
   pageRoute('federation', '#/federation', () => import('./federation-page.js'), 'renderFederationPage'),
@@ -139,7 +144,32 @@ export function findDashboardRoute(hash: string): DashboardRoute | undefined {
   return dashboardRoutes.find(route => route.exact ? hash === route.routePrefix : hash.startsWith(route.routePrefix));
 }
 
+let overviewModule: Promise<typeof import('./overview-page.js')> | null = null;
+
+function importOverviewPage(): Promise<typeof import('./overview-page.js')> {
+  overviewModule ??= import('./overview-page.js').catch(error => {
+    overviewModule = null;
+    throw error;
+  });
+  return overviewModule;
+}
+
 export async function loadOverviewPage(): Promise<DashboardRouteRenderer> {
-  const mod = await import('./overview-page.js');
+  const mod = await importOverviewPage();
   return root => mod.renderOverviewPage(root);
+}
+
+/** Warm the matched route without mounting it. Unknown plugin-owned hashes are
+ * ignored rather than accidentally prefetching Overview as a fallback. */
+export async function preloadDashboardRoute(hash: string): Promise<boolean> {
+  const route = findDashboardRoute(hash);
+  try {
+    if (route?.preload) await route.preload();
+    else if (!route && (!hash || hash === '#/' || hash.startsWith('#/?'))) await importOverviewPage();
+    else return false;
+    return true;
+  } catch {
+    // The real navigation owns error reporting, stale-chunk recovery and retry.
+    return false;
+  }
 }

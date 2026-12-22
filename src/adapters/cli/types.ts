@@ -88,6 +88,10 @@ export type SubmitRecheckResult = boolean | {
   /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** With `submitted: false`: the CLI may still hold this input in its own
+   *  queue. Weak evidence, only good for postponing the verdict: it neither
+   *  confirms this submit nor says anything about resending it. */
+  maybeQueued?: boolean;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -1671,6 +1675,9 @@ export interface StructuredBridgeDrainContext {
   /** Antigravity shared Server: multiple external writers require exact input
    *  matching, native user-turn identity, and fail-closed overlap handling. */
   sharedServerMode?: boolean;
+  /** Optional lower timestamp bound (ms) for arming shared-server overlap
+   *  blocking during `split-live` history replay. */
+  sharedTurnOverlapSinceMs?: number;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */

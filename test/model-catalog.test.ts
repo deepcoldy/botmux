@@ -871,6 +871,32 @@ describe('buildModelChoicesResponse（端点 200 响应体构造）', () => {
     expect(body).not.toHaveProperty('modelCapabilities');
   });
 
+  it('refreshes the TraeX catalogue within its TTL when that bot’s config changes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-traex-catalog-'));
+    try {
+      const legacy = { slug: 'native-model', serviceTiers: [] };
+      const flux = { slug: 'flux-route-id', displayName: 'AgentPlan · Seed Evolving', serviceTiers: [] };
+      const detect = vi.fn().mockResolvedValueOnce([legacy]).mockResolvedValueOnce([legacy, flux]);
+      const opts = {
+        probeEnv: { TRAE_HOME: dir }, now: () => 10_000,
+        adapterFactory: () => fakeAdapter(undefined, detect),
+        resolveExecutable: async () => '/bin/true',
+      };
+
+      expect((await buildModelChoicesResponse('traex', opts)).models).toEqual([legacy.slug]);
+      expect((await buildModelChoicesResponse('traex', opts)).models).toEqual([legacy.slug]);
+      expect(detect).toHaveBeenCalledTimes(1);
+      writeFileSync(join(dir, 'traecli.toml'), 'models = []');
+
+      const updated = await buildModelChoicesResponse('traex', opts);
+      expect(updated.models).toEqual([legacy.slug, flux.slug]);
+      expect(updated.modelCapabilities).toEqual([legacy, flux]);
+      expect(detect).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('atomcode 透出能力目录与推理档位，且编辑 config.toml 在缓存 TTL 内立即刷新', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-catalog-'));
     try {

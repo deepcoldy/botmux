@@ -19,8 +19,18 @@ export interface PersonalSubstituteDutyMode {
 
 /** Machine-wide owner-identity substitute policy. Missing fields deliberately
  * stay missing on disk; runtime defaults live in personal-substitute-runtime. */
+export type PersonalSubstituteTransport = 'plugin' | 'platform';
+
+export function personalSubstituteTransport(
+  config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
+): PersonalSubstituteTransport {
+  return config?.transport ?? 'plugin';
+}
+
 export interface PersonalSubstituteGlobalConfig {
   enabled: boolean;
+  /** Owner-message transport. Missing is the legacy plugin bridge. */
+  transport?: PersonalSubstituteTransport;
   targetBotAppId?: string;
   enableGroup?: boolean;
   enableDm?: boolean;
@@ -52,7 +62,7 @@ export interface PersonalSubstituteGlobalConfig {
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
+  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
   'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
@@ -136,6 +146,8 @@ export function normalizePersonalSubstituteConfig(
   };
 
   read('enabled', typeof input.enabled === 'boolean' ? input.enabled : undefined, value => { out.enabled = value; });
+  read<'plugin' | 'platform'>('transport', input.transport === 'plugin' || input.transport === 'platform'
+    ? input.transport : undefined, value => { out.transport = value; });
   if (!('enabled' in input) && !strict) out.enabled = false;
   read('targetBotAppId', typeof input.targetBotAppId === 'string' && /^cli_[a-z0-9]+$/.test(input.targetBotAppId.trim())
     ? input.targetBotAppId.trim() : undefined, value => { out.targetBotAppId = value; });

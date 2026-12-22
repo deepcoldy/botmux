@@ -226,6 +226,58 @@ describe('AI Twin settings visual evidence', () => {
   });
 });
 
+describe('AI Twin dual-transport visual evidence', () => {
+  it.each([
+    { scenario: 'platform-ready', state: 'ready', follow: true, supported: true, authorized: true, image: 'ai-twin-platform-ready.png' },
+    { scenario: 'platform-follow-off', state: 'ready', follow: false, supported: true, authorized: true, image: 'ai-twin-platform-follow-off.png' },
+    { scenario: 'platform-unauthorized', state: 'degraded', follow: false, supported: true, authorized: false, image: 'ai-twin-platform-unauthorized.png' },
+    { scenario: 'platform-unsupported', state: 'degraded', follow: false, supported: false, authorized: false, image: 'ai-twin-platform-unsupported.png' },
+  ])('renders $scenario with live probe and follow state', async ({ scenario, state, follow, supported, authorized, image }) => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1200 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.goto(`${origin}/?scenario=${scenario}`);
+      await forceAllContentVisible(page);
+      const card = page.locator('#settings-personal-substitute');
+      const platform = page.locator(`[data-testid="personal-substitute-platform"][data-platform-state="${state}"]`);
+      await platform.waitFor({ state: 'visible' });
+      expect(await platform.getAttribute('data-platform-bound')).toBe('true');
+      expect(await platform.getAttribute('data-platform-deployed')).toBe('true');
+      expect(await platform.getAttribute('data-send-as-user')).toBe(String(supported));
+      expect(await platform.getAttribute('data-user-authorized')).toBe(String(authorized));
+      expect(await platform.textContent()).toContain('不覆盖无 Bot 群和个人私聊');
+      expect(await page.locator('[data-testid="personal-substitute-bridge"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
+      if (!follow) expect(await page.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
+      if (!authorized) expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(true);
+      if (scenario === 'platform-unauthorized') {
+        expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').getAttribute('href'))
+          .toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
+      }
+      if (scenario === 'platform-unsupported') {
+        expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').count()).toBe(0);
+      }
+      const geometry = await card.evaluate(element => ({
+        width: element.clientWidth,
+        scrollWidth: element.scrollWidth,
+        pageWidth: document.documentElement.clientWidth,
+        pageScrollWidth: document.documentElement.scrollWidth,
+      }));
+      expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.width + 1);
+      expect(geometry.pageScrollWidth).toBeLessThanOrEqual(geometry.pageWidth + 1);
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await card.screenshot({ path: join(output, image) });
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe('AI Twin owner defaults and identity editing', () => {
   it('fills the selected Bot owner with zero typing and retargets the automatic identity', async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });

@@ -93,6 +93,7 @@ import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
   findAuthenticatedAncestorSessionContext,
+  findLiveAntigravitySharedSessionMarkerContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
@@ -8099,6 +8100,23 @@ async function readDeferredTopicBindingForSend(
   return post ? peekRemoteDeferredTopicBinding(session, post) : undefined;
 }
 
+function resolveSessionLarkAppIdFallback(
+  sessionId: string | undefined,
+  explicitAppId?: string,
+): string | undefined {
+  const explicit = explicitAppId?.trim();
+  if (explicit) return explicit;
+  if (sessionId) {
+    try {
+      const sessionAppId = loadSessions().get(sessionId)?.larkAppId?.trim();
+      if (sessionAppId) return sessionAppId;
+    } catch {
+      // Isolated or unreadable store — fall back to ambient env.
+    }
+  }
+  return process.env.BOTMUX_LARK_APP_ID?.trim() || undefined;
+}
+
 export async function resolveLinkRefsThroughSessionHost(
   input: import('./services/link-ref-resolver.js').OutboundLinkRefPayload,
   options: {
@@ -8122,7 +8140,7 @@ export async function resolveLinkRefsThroughSessionHost(
   const sessionId = options.sessionId ?? context?.sessionId;
   if (!sessionId) throw new Error('link_ref_identity_mismatch');
   const discovered = (() => {
-    try { return findDaemon(options.appId ?? process.env.BOTMUX_LARK_APP_ID)?.ipcPort; }
+    try { return findDaemon(resolveSessionLarkAppIdFallback(sessionId, options.appId))?.ipcPort; }
     catch { return undefined; }
   })();
   const ipcPort = resolveDaemonIpcPort(
@@ -8261,7 +8279,7 @@ async function cmdContinuation(argv: string[]): Promise<void> {
     return;
   }
   let discoveredPort: number | undefined;
-  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
   const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!ipcPort) {
     console.error('✗ 无法定位当前会话的 daemon');
@@ -8311,7 +8329,7 @@ async function cmdSelfContinue(argv: string[]): Promise<void> {
     return;
   }
   let discoveredPort: number | undefined;
-  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
   const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!ipcPort) {
     console.error('✗ 无法定位当前会话的 daemon');
@@ -8368,7 +8386,7 @@ async function cmdPreview(rest: string[]): Promise<void> {
 
   let discoveredPort: number | undefined;
   try {
-    discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort;
+    discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort;
   } catch {
     // Sandboxed/read-isolated sessions cannot enumerate daemon descriptors.
   }
@@ -14043,6 +14061,33 @@ async function cmdSend(
   )
     ? trustedRelayCandidate
     : undefined;
+  // Shared Antigravity Server tool subprocesses run under antigravity-cli-daemon
+  // outside BotMux's tmux pane ancestry. Only when no ancestor marker exists AND
+  // no sandbox/relay/read-isolation gate or parent-verified host relay applies,
+  // resolve the unique live thin-client marker for the conversation's sole
+  // active `agy-connect` session so `originTurnId` / `originDispatchAttempt`
+  // and the turn-send ledger stay authoritative (never exposing `capability`,
+  // bypassing isolation, or letting an unverified `BOTMUX_HOST_RELAY_AUTHORIZED`
+  // env var skip ledger enforcement).
+  const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
+    const ancestor = findLiveAncestorSessionContext(sendDataDir);
+    if (ancestor) return ancestor;
+    if (relayDir || isolatedSendRequired || relayIsolationDetected || isolatedCapabilityCtx || trustedRelayCtx) {
+      return ancestor;
+    }
+    return findLiveAntigravitySharedSessionMarkerContext(
+      sendDataDir,
+      inheritedSessionId,
+      process.env,
+    );
+  };
+  if (!liveMarkerCtx && !relayDir && !isolatedSendRequired && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx) {
+    liveMarkerCtx = findLiveAntigravitySharedSessionMarkerContext(
+      sendDataDir,
+      inheritedSessionId,
+      process.env,
+    );
+  }
   // Keep origin authority independent from the requested destination.  In
   // particular, `--session-id <other>` may select where an ordinary Lark turn
   // is sent, but it must never replace the session whose durable delivery sink
@@ -14605,6 +14650,10 @@ async function cmdSend(
   const turnSendLedger = new TurnSendLedger(resolveDataDir());
   const preCatchupTurnId = originTurnId ?? currentTurnId;
   const preCatchupDispatchAttempt = originDispatchAttempt;
+  // Catch-up reassigns liveMarkerCtx as it promotes queued turns. Preserve the
+  // original snapshot so an exact replay can reconstruct the host's complete
+  // destination/quote identity rather than borrowing the successor's target.
+  const preCatchupMarkerCtx = liveMarkerCtx;
   const preCatchupKey = preCatchupTurnId ? {
     larkAppId: originSession?.larkAppId ?? s.larkAppId!,
     sessionId: originSessionId ?? sid,
@@ -14720,14 +14769,14 @@ async function cmdSend(
         },
       );
       if (advResult.advanced && advResult.turnId) {
-        liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+        liveMarkerCtx = readSendLiveMarker();
         originTurnId = advResult.turnId;
         currentTurnId = advResult.turnId;
         originDispatchAttempt = liveMarkerCtx?.dispatchAttempt;
         continue;
       }
       if (advResult.settledAbsorbedTurnIds && advResult.settledAbsorbedTurnIds.length > 0) {
-        liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+        liveMarkerCtx = readSendLiveMarker();
         break;
       }
     }
@@ -15274,7 +15323,7 @@ async function cmdSend(
       beforeWrite: async () => {
         await revalidateIsolatedOrigin();
         const current = await resolveSessionById(sid, { dataDir: resolveDataDir() });
-        const marker = liveMarkerCtx && findLiveAncestorSessionContext(sendDataDir);
+        const marker = liveMarkerCtx && readSendLiveMarker();
         if (!hasDutyPublishPermission(originTurnId)
           || (liveMarkerCtx && (marker?.turnId !== originTurnId || marker?.dispatchAttempt !== originDispatchAttempt))
           || !current.ok || current.session.status !== 'active'
@@ -16169,7 +16218,44 @@ async function cmdSend(
           };
         })();
   };
-  const turnRequestIdentityForReplayHost = (hostTurnId: string, legacy = false): string => {
+  const turnRequestIdentityForReplayHost = (
+    hostTurnId: string,
+    legacy = false,
+    rewriteDestination = true,
+  ): string => {
+    const hostReplyMessageId = selectReplyMessageId(
+      s,
+      hostTurnId,
+      !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined
+        && !dutyTurn && !vcMeetingManagedSendOrigin && originSessionId === sid
+        ? preCatchupMarkerCtx
+        : undefined,
+      explicitReplyTo,
+    );
+    const hostTurnReplyTarget = pickTurnReplyTarget(s, hostReplyMessageId);
+    const hostReplyContextForQuote = s.turnReplyContexts?.[hostReplyMessageId ?? ''];
+    const hostSelectedReplyContext = hostReplyMessageId !== hostTurnId || explicitReplyTo
+      ? hostReplyContextForQuote
+      : undefined;
+    const hostFrozenTurnReplyTarget = parseReplyMessageTarget(hostSelectedReplyContext?.target)
+      ?? frozenTurnDispatch?.replyTarget
+      ?? (hostReplyMessageId === hostTurnId && originSessionId === sid
+        ? parseReplyMessageTarget(s.turnReplyContexts?.[hostTurnId]?.target)
+        : undefined);
+    const hostIsCrossChatOriginTurn = !!crossChatOriginForSend({
+      replyContext: hostReplyContextForQuote,
+      replyTarget: s.replyTargets?.[hostReplyMessageId ?? ''],
+      frozenTurnDispatch,
+    });
+    const hostTurnBoundQuoteTarget = hostIsCrossChatOriginTurn
+      ? ((!overrideChatId || overrideChatId === s.chatId) ? s.quoteTargetId : undefined)
+      : (hostTurnReplyTarget?.rootMessageId
+        ?? hostReplyContextForQuote?.quoteTargetId
+        ?? (hostTurnReplyTarget?.turnId?.startsWith('om_') ? hostTurnReplyTarget.turnId : undefined)
+        ?? (hostReplyMessageId?.startsWith('om_') ? hostReplyMessageId : undefined));
+    const hostQuoteTargetId = explicitQuote
+      ?? (hostSelectedReplyContext ? hostTurnBoundQuoteTarget : frozenTurnDispatch?.quoteTargetId)
+      ?? hostTurnBoundQuoteTarget;
     const crossOrigin = crossChatOriginForSend({
       replyContext: s.turnReplyContexts?.[hostTurnId],
       replyTarget: s.replyTargets?.[hostTurnId],
@@ -16188,8 +16274,25 @@ async function cmdSend(
     // Legacy host replays must derive from the v1 (pre-plugin-dimension)
     // serialization so upgrade-era catch-up/promoted finals match the bridge.
     const identity = JSON.parse(legacy ? legacyTurnRequestIdentity : turnRequestIdentity) as any;
+    const destination = identity.destination && typeof identity.destination === 'object'
+      ? identity.destination as Record<string, unknown>
+      : undefined;
     return canonicalJson({
       ...identity,
+      ...(rewriteDestination && destination?.mode === 'lark-im' ? {
+        destination: {
+          ...destination,
+          quoteTargetId: hostQuoteTargetId,
+          frozenReplyTarget: hostFrozenTurnReplyTarget,
+          turnReplyTarget: hostTurnReplyTarget
+            ? {
+                rootMessageId: hostTurnReplyTarget.rootMessageId,
+                turnId: hostTurnReplyTarget.turnId,
+                quoteOnly: hostTurnReplyTarget.quoteOnly,
+              }
+            : undefined,
+        },
+      } : {}),
       addressing: { ...identity.addressing, replyTargetSenderOpenId: sender },
     });
   };
@@ -16291,15 +16394,25 @@ async function cmdSend(
   };
 
   let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean } | undefined;
+  // Set once the provider has produced a primary message ID. Post-delivery
+  // journal/index failures must never be reported as an ordinary send failure.
+  let deliveredPrimaryMessageId: string | undefined;
   try {
     // Catch-up may have moved the active turn before request identity was
     // computed. Try the original host first so an exact replay can never turn
     // into "new turn B's final delivered to old host A".
     if (catchupAdvanced && preCatchupKey && effectiveResponseKind === 'final') {
       try {
+        // An absorbed successor has already consumed new input and may legitimately
+        // send its own identical final. Full-destination host replay requires a
+        // lineage-backed ordinary promotion whose successor has not consumed input.
+        const rewriteHostDestination = !!liveMarkerCtx?.promotedFromTurnId
+          && !liveMarkerCtx.promotedAbsorbedTurn;
         const originalReplay = await turnSendLedger.replayOrThrow(
-          preCatchupKey, effectiveResponseKind, turnRequestIdentityForReplayHost(preCatchupTurnId!),
-          turnRequestIdentityForReplayHost(preCatchupTurnId!, true),
+          preCatchupKey,
+          effectiveResponseKind,
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, false, rewriteHostDestination),
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, true, rewriteHostDestination),
         );
         if (originalReplay) {
           existingTurnPrimary = originalReplay;
@@ -16317,8 +16430,12 @@ async function cmdSend(
         // A different reply target or ordinary new B reply remains legitimate.
       }
     }
+    // Ordinary queue promotion and absorbed-turn promotion both retain the
+    // immediate previous host. Try that ledger before treating this invocation
+    // as the successor's new final; a lost result after promotion must not
+    // publish the same answer again into the successor topic.
     if (!existingTurnPrimary && !catchupAdvanced && effectiveResponseKind === 'final'
-      && liveMarkerCtx?.promotedAbsorbedTurn && liveMarkerCtx.promotedFromTurnId) {
+      && liveMarkerCtx?.promotedFromTurnId) {
       const previousTurnId = liveMarkerCtx.promotedFromTurnId;
       const previousKey: TurnSendLedgerKey = {
         larkAppId: originSession?.larkAppId ?? s.larkAppId!,
@@ -16328,9 +16445,12 @@ async function cmdSend(
           ? { dispatchAttempt: liveMarkerCtx.promotedFromDispatchAttempt } : {}),
       };
       try {
+        const rewritePreviousDestination = !liveMarkerCtx.promotedAbsorbedTurn;
         const previousReplay = await turnSendLedger.replayOrThrow(
-          previousKey, effectiveResponseKind, turnRequestIdentityForReplayHost(previousTurnId),
-          turnRequestIdentityForReplayHost(previousTurnId, true),
+          previousKey,
+          effectiveResponseKind,
+          turnRequestIdentityForReplayHost(previousTurnId, false, rewritePreviousDestination),
+          turnRequestIdentityForReplayHost(previousTurnId, true, rewritePreviousDestination),
         );
         if (previousReplay) {
           existingTurnPrimary = previousReplay;
@@ -18754,6 +18874,7 @@ async function cmdSend(
         );
       }
 
+    deliveredPrimaryMessageId = messageId;
     if (completionProposalRecord && completionProposalStore) {
       try {
         completionProposalRecord = completionProposalStore.bindMessage(
@@ -18992,7 +19113,7 @@ async function cmdSend(
       // only for a snapshotted absorbed turn carrying fresh promotion proof.
       let freshMarker: ReturnType<typeof findLiveAncestorSessionContext> | undefined;
       if (!advResult.advanced && advResult.turnId && preSendAbsorbedTurnIds.has(advResult.turnId)) {
-        try { freshMarker = findLiveAncestorSessionContext(sendDataDir); } catch { /* guidance is best-effort */ }
+        try { freshMarker = readSendLiveMarker(); } catch { /* guidance is best-effort */ }
       }
       advancedNextTurnId = resolvePromotedAbsorbedTurnForCompletion(
         advResult, preSendAbsorbedTurnIds, freshMarker,
@@ -19251,7 +19372,13 @@ async function cmdSend(
   } catch (err: any) {
     if (err instanceof TopicSendError) throw err;
     try { if (effectiveResponseKind === 'final') scheduledSendAttempt?.fail(err); } catch { /* best-effort */ }
-    console.error(`发送失败: ${describeSendFailure(err)}`);
+    if (deliveredPrimaryMessageId && effectiveResponseKind === 'final') {
+      console.error(`botmux send: 最终答复已投递 ${deliveredPrimaryMessageId}，但投递后恢复未完成（${describeSendFailure(err)}）；请原样重试以补做恢复，不会重复发送 final`);
+    } else if (deliveredPrimaryMessageId) {
+      console.error(`botmux send: 消息已投递 ${deliveredPrimaryMessageId}，但投递后处理失败（${describeSendFailure(err)}）；请勿盲目重发`);
+    } else {
+      console.error(`发送失败: ${describeSendFailure(err)}`);
+    }
     process.exit(1);
   }
 }

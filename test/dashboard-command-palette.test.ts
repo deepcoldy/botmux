@@ -528,7 +528,17 @@ describe('CommandPalette interaction', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(CLOSED_HISTORY_SEARCH_DEBOUNCE_MS - 50); });
       expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'))).toEqual([]);
       await act(async () => { await vi.advanceTimersByTimeAsync(50); });
-      expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'))).toEqual([['/api/sessions?view=closed&q=ledger'], ['/api/sessions?view=content&q=ledger']]);
+      const sessionCalls = fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'));
+      // Closed-history and full-content searches are independent; call order is
+      // not contractual. The closed page negotiates the packed representation.
+      expect(sessionCalls.map(([url]) => String(url)).sort()).toEqual([
+        '/api/sessions?view=closed&q=ledger',
+        '/api/sessions?view=content&q=ledger',
+      ]);
+      const closedCall = sessionCalls.find(([url]) => String(url).includes('view=closed'));
+      expect(closedCall?.[1]).toMatchObject({
+        headers: { accept: 'application/vnd.botmux.sessions-packed+json' },
+      });
       expect(titles()).toContain('Archived ledger migration');
     } finally {
       vi.useRealTimers();
