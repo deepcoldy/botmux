@@ -156,6 +156,7 @@ describe('agent profile normalization', () => {
         { id: 'ag_mira', name: 'mira old pty', exec: { cliId: 'mira' }, backend: { backendType: 'pty' } },
         { id: 'ag_antig', name: 'antigravity old pty', exec: { cliId: 'antigravity' }, backend: { backendType: 'pty' } },
         { id: 'ag_doubao', name: 'doubao old pty', exec: { cliId: 'doubao' }, backend: { backendType: 'pty' } },
+        { id: 'ag_alias41', name: 'numeric alias 41', exec: { cliId: '41' }, backend: { backendType: 'pty' } },
         { id: 'ag_backend_only', name: 'backend only', backend: { backendType: 'pty' } },
       ],
     });
@@ -167,8 +168,12 @@ describe('agent profile normalization', () => {
       body: { backendType: 'tmux' },
     }));
     // A backend-only profile syncs tmux too (the linked linbo Bot would otherwise break).
-    const onlyReq = agentPushRequests(doc.agents[4]!, 'cli_linbo', ['backend']);
+    const backendOnly = doc.agents.find(a => a.id === 'ag_backend_only')!;
+    const onlyReq = agentPushRequests(backendOnly, 'cli_linbo', ['backend']);
     expect(onlyReq).toContainEqual(expect.objectContaining({ body: { backendType: 'tmux' } }));
+    // The numeric alias resolves to linbo and also migrates to tmux.
+    const aliasAgent = doc.agents.find(a => a.id === 'ag_alias41')!;
+    expect(aliasAgent.backend).toMatchObject({ backendType: 'tmux' });
   });
 
   it('rejects pty on NEW agent writes while allowing it only in historical decode', () => {

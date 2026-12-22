@@ -190,9 +190,13 @@ const CONDITIONAL_OSC_CLI_IDS = new Set(['antigravity', 'doubao']);
  */
 function legacyPtyTargetBackend(cliId: string | undefined): 'tmux' | 'hc' {
   if (!cliId) return 'tmux';
-  if (APP_RUNNER_OSC_CLI_IDS.has(cliId) || CONDITIONAL_OSC_CLI_IDS.has(cliId)) return 'tmux';
-  // An unrecognized CLI may be OSC-capable in a newer/unknown adapter; be conservative.
-  if (!lookupCliSelection(cliId)) return 'tmux';
+  // Resolve numeric/alias keys FIRST (e.g. setup key '41' → canonical linbo),
+  // then classify the canonical id. Checking the raw key against the OSC set would
+  // miss alias-form OSC CLIs and wrongly migrate them to hc.
+  const selection = lookupCliSelection(cliId);
+  if (!selection) return 'tmux'; // unknown CLI may be OSC-capable → conservative
+  const resolvedCliId = selection.cliId;
+  if (APP_RUNNER_OSC_CLI_IDS.has(resolvedCliId) || CONDITIONAL_OSC_CLI_IDS.has(resolvedCliId)) return 'tmux';
   return 'hc';
 }
 

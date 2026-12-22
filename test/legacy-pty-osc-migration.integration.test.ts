@@ -74,10 +74,13 @@ async function spawnInitAndCollect(opts: {
     cleanup: () => {
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
       // The successful worker publishes socketName='botmux'; a bare kill-server
-      // only signals the default socket. Kill both managed sockets (settled) and
-      // only then remove the private root.
+      // only signals the default socket. Kill both managed sockets (settled).
+      // If any server is not proven dead, the helper keeps tmuxRoot and we must
+      // NOT delete the parent root either, so the socket/diagnostic tree survives.
       const failures = cleanupPrivateTmuxRoot(tmuxTmp, privateTmuxEnv(tmuxTmp), ['default', 'botmux']);
-      if (failures.length) process.stderr.write(`[legacy-pty test] tmux cleanup: ${failures.join('; ')}\n`);
+      if (failures.length) {
+        throw new Error(`private tmux server not proven dead; root preserved at ${root}: ${failures.join('; ')}`);
+      }
       rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     },
   };
