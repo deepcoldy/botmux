@@ -2,12 +2,9 @@
  * Per-bot CLI config profile (`cliConfigDir`): launch the CLI against a config
  * dir other than its default, e.g. Claude Code with `CLAUDE_CONFIG_DIR=~/.claude-api`.
  *
- * Why a first-class field instead of a wrapper script via `cliPathOverride`:
- * botmux derives its hook install target, transcript / pid-state paths,
- * `.claude.json` folder trust and MCP gateway entry from the CLI's data root.
- * A wrapper that swaps the dir behind botmux's back leaves all of those pointing
- * at `~/.claude`. Declaring the dir lets the adapter (see
- * `claudeConfigProfileVariant`) move every derived path with it.
+ * 仅用 cliPathOverride 包装脚本切换目录会让 Botmux 仍然使用默认路径。
+ * 显式声明后，claudeConfigProfileVariant 会同步调整 hook、transcript、PID 状态、
+ * .claude.json 目录信任和旧 MCP 网关清理的路径。
  *
  * Claude is compatible with the file sandbox: a sandboxed bot still gets its own
  * BOT_HOME data root, provisioned FROM this profile instead of `~/.claude`.

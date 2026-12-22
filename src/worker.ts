@@ -509,6 +509,7 @@ import {
   ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
   ensureQoderGatewayForEnv,
+  removeOwnedClaudeGateway,
   shouldEnsureAntigravityGatewayOnSpawn,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
@@ -5027,6 +5028,7 @@ function provisionIsolatedBotHome(
         workingDir,
         log,
         claudeProfileDir ? join(claudeProfileDir, '.claude.json') : undefined,
+        cliId,
       );
     } else if (cliId === 'atomcode') {
       seedIsolatedAtomcodeHome({
@@ -5155,6 +5157,7 @@ function seedAndTrustClaudeState(
   log: (m: string) => void,
   /** Seed source; defaults to the global `~/.claude.json` (a config profile passes its own). */
   seedFrom: string = join(homedir(), '.claude.json'),
+  cliId: string,
 ): void {
   try {
     const canonical = realpathSync(workingDir);
@@ -5183,6 +5186,8 @@ function seedAndTrustClaudeState(
       // in place rather than left to trap Claude on its theme/error screens.
       // A missing map is normal first-seed initialization, not a repair.
       let repaired = rebuilt;
+      // 宿主文件锁忙时旧条目仍可能被复制，已有隔离副本也可能自带旧条目。
+      if (cliId === 'claude-code' && removeOwnedClaudeGateway(data.mcpServers)) repaired = true;
       if (data.projects === undefined) {
         data.projects = {};
       } else if (!data.projects || typeof data.projects !== 'object' || Array.isArray(data.projects)) {
@@ -53324,6 +53329,7 @@ async function spawnCliBody(
     promptInjection: cfg.promptInjection,
     promptCacheTtl: cfg.promptCacheTtl,
     claudeCodeIsolation: cfg.claudeCodeIsolation,
+    mcpGatewayActive: !!sessionMcpGatewayHost && !cfg.adoptMode,
     solo: cfg.solo,
     substituteReadOnly: !!cfg.substituteReadOnly,
     leadOnly: cfg.leadOnly,

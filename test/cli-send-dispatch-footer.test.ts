@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,12 @@ import { describe, expect, it } from 'vitest';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
+import { config } from '../src/config.js';
+import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 
 /**
  * A dispatched sub-topic (opened by `botmux dispatch`) whose binding verifies
@@ -48,6 +54,8 @@ function runSend(input: {
   /** Attach an image and flip the dispatcher's in-topic session to this status
    *  while the upload is in flight. */
   dispatcherSessionDuringUpload?: 'active' | 'closed';
+  /** Manual session title, rendered as the footer session name. */
+  sessionTitle?: string;
 }): FooterRun {
   const root = mkdtempSync(join(tmpdir(), 'botmux-dispatch-footer-'));
   const dataDir = join(root, 'data');
@@ -92,6 +100,7 @@ function runSend(input: {
         sessionId: SESSION, larkAppId: APP, chatId: 'oc_test',
         scope: 'thread', rootMessageId: ROOT, status: 'active', cliId: 'dsh',
         chatType: 'group', workingDir: root, ownerOpenId: input.ownerOpenId,
+        ...(input.sessionTitle ? { title: input.sessionTitle, titleSource: 'user' } : {}),
         turnReplyContexts: {
           om_turn_1: {
             target: { mode: 'thread', rootMessageId: ROOT },
@@ -381,4 +390,300 @@ describe('explicit-only addressing keeps prose literal', () => {
     expect(footerText(card)).toContain(`<at id=${HUMAN}>`);
     expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
   });
+});
+
+describe('footer session name stays inside the session thread', () => {
+  const sid = SESSION.slice(0, 8);
+  const cases: Array<[string, string[], boolean]> = [
+    ['reply in the session thread', [], true],
+    ['--chat-id to the session chat', ['--chat-id', 'oc_test'], true],
+    ['--chat-id to another chat', ['--chat-id', 'oc_public'], false],
+    ['--top-level', ['--top-level'], false],
+    ['--top-level to another chat', ['--top-level', '--chat-id', 'oc_public'], false],
+    ['--into another topic', ['--into', 'om_other_root'], false],
+  ];
+  for (const [label, extra, keepsName] of cases) {
+    it(`${label}: ${keepsName ? 'name only' : 'short ID only'}`, () => {
+      const { card } = runSend({ args: [...extra, '--no-mention', '公告正文'], binding: 'absent',
+        replyFooterSession: true, sessionTitle: '接口改造' });
+      const footer = footerText(card).replaceAll('\u2063', '');
+      if (keepsName) {
+        expect(footer).toContain('接口改造');
+        expect(footer).not.toContain('sid:');
+      } else {
+        expect(footer).toContain(`sid: ${sid}`);
+        expect(footer).not.toContain('接口改造');
+      }
+    }, 60_000);
+  }
+});
+
+// Sends whose destination is decided outside the flags above: a scheduled
+// result target, or a chat-scope --quote that lands in the quoted message's chat.
+function runSessionSend(session: Record<string, unknown>, turn: string, args: string[]) {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-footer-name-'));
+  const dataDir = join(root, 'data');
+  try {
+    mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+    writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: session.sessionId, turnId: turn }));
+    const bots = join(root, 'bots.json');
+    writeFileSync(bots, JSON.stringify([{ larkAppId: session.larkAppId, larkAppSecret: 'x', cliId: session.cliId,
+      replyCardMode: 'legacy', replyFooterSession: true }]));
+    seedPersistedSessionRows(dataDir, String(session.larkAppId), { [String(session.sessionId)]: { ...session, workingDir: root } });
+    const result = spawnSyncTsScript(fixture, ['send', '--response-kind', 'final', ...args], {
+      cwd: repoRoot, encoding: 'utf8', timeout: 60_000,
+      env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: bots,
+        BOTMUX_SESSION_ID: String(session.sessionId), BOTMUX_TURN_ID: turn, BOTMUX_LARK_APP_ID: String(session.larkAppId),
+        BOTMUX_TEST_CAPTURE_HTTP: '1' },
+    });
+    expect(result.status, String(result.stderr)).toBe(0);
+    return String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+      .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)) as { path: string; body: Record<string, unknown> });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe('footer session name stays out of scheduled result targets and quoted chats', () => {
+  const NAME = '接口改造';
+  const createdAt = '2026-10-18T00:00:00.000Z';
+
+  it('a scheduled result sent to another chat carries only the short ID', () => {
+    const turn = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    const requests = runSessionSend({ sessionId: 'sched_results', larkAppId: 'cli_review', cliId: 'claude-code', pid: process.pid,
+      chatId: 'oc_execution', chatType: 'group', scope: 'thread', rootMessageId: 'om_execution',
+      title: NAME, titleSource: 'user', status: 'active', createdAt,
+      scheduledRun: { taskId: 'abcdef12', runId: 'run_results', turnId: turn,
+        resultDelivery: { users: [], chats: ['oc_public_other'] } } }, turn, ['--no-mention', '定时结果']);
+    const toTarget = requests.filter(request => request.body.receive_id === 'oc_public_other');
+    expect(toTarget.length).toBeGreaterThan(0);
+    expect(JSON.stringify(toTarget)).toContain('sid: sched_re');
+    expect(JSON.stringify(requests)).not.toContain(NAME);
+  }, 90_000);
+
+  it('a chat-scope --quote of another message carries only the short ID', () => {
+    const turn = 'om_turn_1';
+    const session = { sessionId: 'sid_chat', larkAppId: 'cli_test', cliId: 'dsh',
+      chatId: 'oc_test', chatType: 'group', scope: 'chat', rootMessageId: 'om_root',
+      title: NAME, titleSource: 'user', status: 'active', createdAt,
+      turnReplyContexts: { [turn]: { target: { mode: 'plain' }, sourceMessageId: turn, quoteTargetId: turn } } };
+    const quoted = runSessionSend(session, turn, ['--quote', 'om_foreign_chat_msg', '--no-mention', 'hello'])
+      .filter(request => request.path.includes('om_foreign_chat_msg'));
+    expect(quoted.length).toBeGreaterThan(0);
+    expect(JSON.stringify(quoted)).toContain('sid: sid_chat');
+    expect(JSON.stringify(quoted)).not.toContain(NAME);
+    // 同一会话不带 --quote 时照常显示名字，确认上面的断言不是因为名字本来就没有。
+    const plain = runSessionSend(session, turn, ['--no-mention', 'hello']);
+    expect(JSON.stringify(plain)).toContain(`\u2063\u2063${NAME}\u2063\u2063`);
+    expect(JSON.stringify(plain)).not.toContain('sid_chat');
+  }, 90_000);
+});
+
+describe('footer session name stays out of an explicit --reply-to destination', () => {
+  const NAME = '接口改造';
+  const createdAt = '2026-10-18T00:00:00.000Z';
+  it('an explicit --reply-to that lands in another topic carries only the short ID', () => {
+    // 本轮引用的是别的话题里的消息（quoteTargetId 会被出口登记为已知消息），
+    // 但显式 --reply-to 把回复落到那条消息所在的话题；名字不能跟着跨话题。
+    const turn = 'om_turn_1';
+    const session = { sessionId: 'sid_rt01', larkAppId: 'cli_test', cliId: 'dsh',
+      chatId: 'oc_test', chatType: 'group', scope: 'thread', rootMessageId: 'om_root',
+      title: NAME, titleSource: 'user', status: 'active', createdAt,
+      turnReplyContexts: {
+        [turn]: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: turn,
+          quoteTargetId: 'om_other_topic_msg' },
+        om_other_topic_msg: { target: { mode: 'quote', rootMessageId: 'om_other_topic_msg' } },
+      } };
+    const requests = runSessionSend(session, turn, ['--reply-to', 'om_other_topic_msg', '--no-mention', 'hello']);
+    const target = requests.filter(request => request.path.includes('om_other_topic_msg'));
+    expect(target.length).toBeGreaterThan(0);
+    expect(JSON.stringify(target)).toContain('sid: sid_rt01');
+    expect(JSON.stringify(target)).not.toContain(NAME);
+  }, 90_000);
+});
+
+describe("unified reply card keeps the session name across progress and final", () => {
+  function unifiedEnv() {
+    const root = mkdtempSync(join(tmpdir(), "botmux-footer-unified-"));
+    const dataDir = join(root, "data");
+    const turn = "om_turn";
+    mkdirSync(join(dataDir, ".botmux-cli-pids"), { recursive: true });
+    writeFileSync(join(dataDir, ".botmux-cli-pids", String(process.pid)), JSON.stringify({ sessionId: "sid_u", turnId: turn }));
+    const bots = join(root, "bots.json");
+    writeFileSync(bots, JSON.stringify([{ larkAppId: "cli_test", larkAppSecret: "x", cliId: "codex",
+      replyFooterSession: true, replyCardMode: "unified", cotEnabled: false }]));
+    seedPersistedSessionRows(dataDir, "cli_test", { sid_u: {
+      sessionId: "sid_u", larkAppId: "cli_test", cliId: "codex", chatType: "group", status: "active",
+      createdAt: "2026-10-18T00:00:00.000Z", pid: process.pid, workingDir: root,
+      chatId: "oc_home", scope: "thread", rootMessageId: "om_root", title: "接口改造", titleSource: "user",
+      turnReplyContexts: { [turn]: { target: { mode: "thread", rootMessageId: "om_root" }, sourceMessageId: turn } },
+    } } as never);
+    const run = (args: string[]) => {
+      const result = spawnSyncTsScript(fixture, ["send", "--no-mention", ...args], {
+        cwd: repoRoot, encoding: "utf8", timeout: 60_000,
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: bots,
+          BOTMUX_SESSION_ID: "sid_u", BOTMUX_TURN_ID: turn, BOTMUX_LARK_APP_ID: "cli_test", BOTMUX_TEST_CAPTURE_HTTP: "1",
+          BOTMUX_DAEMON_IPC_PORT: "49501", BOTMUX_TEST_NATIVE_COT_BARRIER: "ready" },
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      return String(result.stdout).split("\n").filter(line => line.startsWith("CAPTURE_REPLY="))
+        .map(line => JSON.parse(line.slice("CAPTURE_REPLY=".length)) as { method?: string; path: string; body: unknown });
+    };
+    return { root, dataDir, turn, run };
+  }
+  const named = (request: { body: unknown }) => JSON.stringify(request.body).includes("\u2063\u2063接口改造\u2063\u2063");
+
+  it("a final PATCH of the turn card created by an earlier progress send keeps the name", async () => {
+    const env = unifiedEnv();
+    try {
+      await new TurnReplyCardStore(env.dataDir).prepare({ larkAppId: "cli_test", sessionId: "sid_u", turnId: env.turn },
+        { mode: "unified", chatId: "oc_home", rootId: "om_root" });
+      const progress = env.run(["--response-kind", "progress", "step one"]);
+      expect(progress.map(request => request.path)).toEqual(["/open-apis/im/v1/messages/om_root/reply"]);
+      const final = env.run(["--response-kind", "final", "final answer"]);
+      const patch = final.filter(request => request.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(named(patch[0])).toBe(true);
+      // 同一轮改发到别的话题：新建消息，不带名字。
+      const elsewhere = env.run(["--response-kind", "auxiliary", "--into", "om_other_root", "follow-up"]);
+      expect(elsewhere.length).toBeGreaterThan(0);
+      for (const request of elsewhere) {
+        expect(request.path).toContain("om_other_root");
+        expect(JSON.stringify(request.body)).not.toContain("接口改造");
+      }
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("a final PATCH of a daemon-created home card keeps the name and persists its delivered target", async () => {
+    const env = unifiedEnv();
+    const previousDataDir = config.session.dataDir;
+    try {
+      config.session.dataDir = env.dataDir;
+      registerBot({ larkAppId: "cli_test", larkAppSecret: "x", cliId: "codex",
+        replyFooterSession: true, replyCardMode: "unified", cotEnabled: false,
+        oncallGroup: { enabled: true, chatIds: ["oc_home"] } } as never);
+      const ds = {
+        larkAppId: "cli_test", chatId: "oc_home", chatType: "group", scope: "thread",
+        currentTurnId: env.turn,
+        session: {
+          sessionId: "sid_u", larkAppId: "cli_test", cliId: "codex", chatId: "oc_home", chatType: "group",
+          scope: "thread", rootMessageId: "om_root", title: "接口改造", titleSource: "user",
+          status: "active", createdAt: "2026-10-18T00:00:00.000Z", workingDir: env.root,
+        },
+      } as DaemonSession;
+      // The daemon creates the card before the independent CLI final process.
+      await updateTurnReplyCard(ds, env.turn, { kind: "start" }, async () => "om_daemon_home_card");
+      const created = new TurnReplyCardStore(env.dataDir).read({ larkAppId: "cli_test", sessionId: "sid_u", turnId: env.turn });
+      expect(created?.messageId).toBe("om_daemon_home_card");
+      expect(created?.deliveredTarget).toEqual({ mode: "thread", rootMessageId: "om_root" });
+      expect(new OncallGroupStore(env.dataDir).findSource("cli_test", "om_daemon_home_card")?.deliveredTarget)
+        .toEqual({ mode: "thread", rootMessageId: "om_root" });
+      config.session.dataDir = previousDataDir;
+      __testOnly_resetBotRegistry();
+
+      const final = env.run(["--response-kind", "final", "final answer"]);
+      const patch = final.filter(request => request.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(patch[0].path).toContain("om_daemon_home_card");
+      expect(named(patch[0])).toBe(true);
+    } finally {
+      config.session.dataDir = previousDataDir;
+      __testOnly_resetBotRegistry();
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
+describe("cross-topic unified card PATCH keeps the name out", () => {
+  const NAME = "跨话题会话名";
+  const createdAt = "2026-10-18T00:00:00.000Z";
+
+  function crossTopicEnv() {
+    const root = mkdtempSync(join(tmpdir(), "botmux-footer-unified-cross-"));
+    const dataDir = join(root, "data");
+    const turn = "om_turn";
+    mkdirSync(join(dataDir, ".botmux-cli-pids"), { recursive: true });
+    writeFileSync(join(dataDir, ".botmux-cli-pids", String(process.pid)),
+      JSON.stringify({ sessionId: "sid_cross", turnId: turn }));
+    const bots = join(root, "bots.json");
+    writeFileSync(bots, JSON.stringify([{ larkAppId: "cli_test", larkAppSecret: "x", cliId: "codex",
+      replyFooterSession: true, replyCardMode: "unified", cotEnabled: false }]));
+    seedPersistedSessionRows(dataDir, "cli_test", { sid_cross: {
+      sessionId: "sid_cross", larkAppId: "cli_test", cliId: "codex", chatType: "group", status: "active",
+      createdAt, pid: process.pid, workingDir: root,
+      chatId: "oc_home", scope: "thread", rootMessageId: "om_root",
+      title: NAME, titleSource: "user",
+      turnReplyContexts: {
+        [turn]: { target: { mode: "thread", rootMessageId: "om_root" }, sourceMessageId: turn,
+          quoteTargetId: "om_other_topic_msg" },
+        om_other_topic_msg: { target: { mode: "quote", rootMessageId: "om_other_topic_msg" } },
+      },
+    } } as never);
+    const run = (args: string[]) => {
+      const result = spawnSyncTsScript(fixture, ["send", "--no-mention", ...args], {
+        cwd: repoRoot, encoding: "utf8", timeout: 90_000,
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: bots,
+          BOTMUX_SESSION_ID: "sid_cross", BOTMUX_TURN_ID: turn, BOTMUX_LARK_APP_ID: "cli_test",
+          BOTMUX_TEST_CAPTURE_HTTP: "1", BOTMUX_DAEMON_IPC_PORT: "49501", BOTMUX_TEST_NATIVE_COT_BARRIER: "ready" },
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      return String(result.stdout).split("\n").filter(line => line.startsWith("CAPTURE_REPLY="))
+        .map(line => JSON.parse(line.slice("CAPTURE_REPLY=".length)) as { method?: string; path: string; body: unknown });
+    };
+    return { root, dataDir, turn, run };
+  }
+
+  it("a progress detoured to another topic then a plain final PATCH never re-adds the name", async () => {
+    const e = crossTopicEnv();
+    try {
+      await new TurnReplyCardStore(e.dataDir).prepare(
+        { larkAppId: "cli_test", sessionId: "sid_cross", turnId: e.turn },
+        { mode: "unified", chatId: "oc_home", rootId: "om_root" });
+      // Process 1: explicit --reply-to creates the unified card in the other topic.
+      const progress = e.run(["--response-kind", "progress", "--reply-to", "om_other_topic_msg", "step"]);
+      expect(progress.some(r => r.path.includes("om_other_topic_msg"))).toBe(true);
+      expect(JSON.stringify(progress)).not.toContain(NAME);
+      // Process 2: plain final (no routing flags) PATCHes the persisted card.
+      const final = e.run(["--response-kind", "final", "answer"]);
+      const patch = final.filter(r => r.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(JSON.stringify(patch)).toContain("sid: sid_cros");
+      expect(JSON.stringify(patch)).not.toContain(NAME);
+    } finally {
+      rmSync(e.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("a legacy record without deliveredTarget must not trust prepared rootId for a detoured card", async () => {
+    // --reply-to shipped (2026-11-11) before deliveredTarget persistence
+    // (2026-11-27). An upgraded install can hold a record with the home
+    // prepared rootId + a cross-topic messageId and no deliveredTarget.
+    const e = crossTopicEnv();
+    try {
+      await new TurnReplyCardStore(e.dataDir).prepare(
+        { larkAppId: "cli_test", sessionId: "sid_cross", turnId: e.turn },
+        { mode: "unified", chatId: "oc_home", rootId: "om_root" });
+      const progress = e.run(["--response-kind", "progress", "--reply-to", "om_other_topic_msg", "step"]);
+      expect(progress.some(r => r.path.includes("om_other_topic_msg"))).toBe(true);
+
+      // Rewrite the persisted record to the pre-deliveredTarget shape.
+      const dir = join(e.dataDir, "turn-reply-cards");
+      const file = readdirSync(dir).find(name => name.endsWith(".json"));
+      expect(file).toBeDefined();
+      const recordPath = join(dir, file!);
+      const record = JSON.parse(readFileSync(recordPath, "utf8"));
+      delete record.deliveredTarget;
+      writeFileSync(recordPath, JSON.stringify(record));
+
+      const final = e.run(["--response-kind", "final", "answer"]);
+      const patch = final.filter(r => r.method === "PATCH");
+      expect(patch).toHaveLength(1);
+      expect(JSON.stringify(patch)).toContain("sid: sid_cros");
+      expect(JSON.stringify(patch)).not.toContain(NAME);
+    } finally {
+      rmSync(e.root, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
