@@ -315,7 +315,13 @@ import type { WorkspaceMetadata } from './core/workspace-metadata.js';
 import { deleteWhiteboard, listWhiteboards, readWhiteboard, whiteboardEnabled } from './services/whiteboard-store.js';
 import { isLocalDevInstall, botmuxVersionAt, diskVersionAt, botmuxCliEntryAt, botmuxInstallRoot, bakedBinaryVersion } from './utils/install-info.js';
 import { formatRunningDaemonsRestartSummary } from './utils/daemon-version-display.js';
-import { checkNode, detectBotmuxInstalls, resolveCurrentVersion, resolveCurrentVersionAt } from './utils/install-diagnostics.js';
+import {
+  checkNode,
+  detectBotmuxInstalls,
+  resolveCurrentVersion,
+  resolveCurrentVersionAt,
+  invalidateResolveCurrentVersionCache,
+} from './utils/install-diagnostics.js';
 import {
   fetchLatestVersion,
   fetchReleaseLatestVersion,
@@ -3205,6 +3211,9 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
     throw e;
   }
   const after = gitHeadSha(dir);
+  // The update rewrites HEAD/refs in this same process; drop the cached
+  // describe result for this checkout before reading the post-update version.
+  invalidateResolveCurrentVersionCache(dir);
   const newVersion = resolveCurrentVersionAt(dir);
   return { dir, changed: before === '' || after === '' ? true : before !== after, oldVersion, newVersion, head: after, backupRef };
 }
@@ -6073,7 +6082,10 @@ const server = createServer(async (req, res) => {
       ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6121,7 +6133,10 @@ const server = createServer(async (req, res) => {
         : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
