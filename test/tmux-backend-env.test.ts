@@ -28,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as tmuxBackend from '../src/adapters/backend/tmux-backend.js';
-import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { BunTerminalBackend } from './helpers/bun-terminal-backend.js';
 import { isBunRuntime } from './helpers/ts-runner.js';
 import { buildWrappedLaunch } from '../src/setup/cli-selection.js';
 import { installAidenCodexShim } from '../src/services/aiden-codex-shim.js';
@@ -816,12 +816,12 @@ describe('shellLaunchArgv()', () => {
   });
 });
 
-describe('PtyBackend launchShell boundary', () => {
+describe('BunTerminalBackend launchShell boundary', () => {
   // bun 进程内 node-pty 对短命 `sh -c printf` 经常不回调 onData、立刻 onExit，
   // buffer 为空（CI bun-test：Expected "DIRECT:cli-zero:arg-one", Received ""）。
   // 同一断言的 bun 覆盖在 pty-backend-launch-shell.test.ts（mock spawn 参数）。
-  it.runIf(!isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
-    const backend = new PtyBackend();
+  it.runIf(isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
+    const backend = new BunTerminalBackend();
     try {
       const output = await new Promise<string>((resolve) => {
         let buffer = '';

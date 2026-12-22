@@ -56,6 +56,44 @@ export interface TmuxFence {
   denyLog: string;
 }
 
+/** Give a real strict-worker fixture a private stand-in for the pre-PR /tmp
+ * socket root. The worker intentionally probes that legacy root after its
+ * current private root reports missing; without this adapter the repository
+ * fence correctly rejects the probe as a host-socket access.
+ *
+ * The wrapper changes ONLY an exact TMUX_TMPDIR=/tmp, then executes the real
+ * tmux resolved BEFORE the wrapper was prepended. A per-wrapper environment
+ * tombstone makes any accidental re-entry exit 97 instead of forking forever.
+ * Every target remains inside this fixture's private roots. */
+export function envWithPrivateLegacyTmuxProbe(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const legacyRoot = join(root, 'legacy-tmux-root');
+  const binDir = join(root, 'legacy-tmux-bin');
+  mkdirSync(legacyRoot, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  const originalPath = env.PATH ?? '';
+  const realTmux = realTmuxBinary({ ...env, PATH: originalPath });
+  if (!realTmux) throw new Error('real tmux is required for the private legacy probe');
+  const wrapper = join(binDir, 'tmux');
+  writeFileSync(wrapper, `#!/bin/sh
+if [ "$TMUX_TMPDIR" = /tmp ]; then
+  TMUX_TMPDIR=${shellSingleQuote(legacyRoot)}
+  export TMUX_TMPDIR
+fi
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = ${shellSingleQuote(wrapper)} ]; then
+  echo 'recursive legacy tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE=${shellSingleQuote(wrapper)}
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${shellSingleQuote(realTmux)} "$@"
+`);
+  chmodSync(join(binDir, 'tmux'), 0o755);
+  return { ...env, PATH: [binDir, originalPath].filter(Boolean).join(delimiter) };
+}
+
 const FENCE_ROOT_PREFIX = '/tmp/bmxt-';
 
 function shellSingleQuote(value: string): string {
@@ -138,6 +176,12 @@ REAL=${shellSingleQuote(realTmux)}
 DENY_LOG=${shellSingleQuote(denyLog)}
 SERVER_LOG=${shellSingleQuote(serverLog)}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
+# Per-namespace fixtures must not register namespace-local pids in the host
+# reaper's log. Honour the override ONLY with the explicit namespace marker;
+# an ambient custom path in a same-namespace process keeps the legacy behavior.
+if [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" = 1 ] && [ -n "\${BOTMUX_TMUX_SERVER_LOG:-}" ]; then
+  SERVER_LOG=$BOTMUX_TMUX_SERVER_LOG
+fi
 label=''
 socket=''
 expect=''
@@ -199,6 +243,10 @@ register_server() {
   printf '%s\t%s\t%s\n' "$pid" "$started|$comm" "$socket" >> "$SERVER_LOG"
 }
 record_server_intent() {
+  # Only an explicit private-PID-namespace fixture may suppress this record:
+  # its local client pid is not a valid host-side liveness token. Merely using
+  # a custom registry is NOT enough — same-namespace reaper tests rely on it.
+  [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" != 1 ] || return 0
   # Synchronous before exec: no background writer can lose a scheduling race.
   # $$ stays the real client's pid across exec: while it lives, the server it
   # starts may still be on its way.

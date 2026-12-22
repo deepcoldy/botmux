@@ -127,8 +127,8 @@ bun run build
 
 显式设置 `BOTMUX_MCODE_LONG_E2E=1` 后，缺少 `BOTMUX_MCODE_E2E_BIN` 或原生 CLI 无法执行均会失败；未开启时仍跳过长测。Bun 原生测试入口为 `BOTMUX_MCODE_LONG_E2E=1 BOTMUX_MCODE_E2E_BIN=/absolute/path/to/mcode bun test ./test/minimax-exec-long.e2e.ts --timeout=750000`。
 
-原生测试使用隔离 HOME/数据目录及本地合成 OpenAI 服务，实际执行 Bash 写文件，检查 Shell owner 身份和第二轮原生历史。Linux 文件沙盒场景用真实 PTY 拉起 mcode，保持运行超过 90 秒，再验证同一会话恢复；Node 和 Bun 直接驱动均已通过。tmux 测试通过 daemon 使用的 `TmuxPipeBackend` 验证工具、owner、用量回传以及销毁并重建 runner 后按精确 ID 恢复历史，Node 和 Bun 均已通过。该测试仅销毁自己创建的唯一命名会话，不操作共享 tmux server 或其它会话。
+原生测试使用隔离 HOME/数据目录及本地合成 OpenAI 服务，实际执行 Bash 写文件，检查 Shell owner 身份和第二轮原生历史。Linux 文件沙盒场景用 Bun.Terminal 拉起 mcode，保持运行超过 90 秒，再验证同一会话恢复。tmux 测试通过 daemon 使用的 `TmuxPipeBackend` 验证工具、owner、用量回传以及销毁并重建 runner 后按精确 ID 恢复历史，Node 和 Bun 均已通过。该测试仅销毁自己创建的唯一命名会话，不操作共享 tmux server 或其它会话。
 
-Bun 的 `tty.ReadStream` 会将非阻塞 PTY 暂时无数据产生的 `EAGAIN` 当作读失败，关闭 master 并导致子进程收到 SIGHUP。公共 `utils/pty.ts` 仅为 Bun Unix 的单个 reader 重试 `EAGAIN`/`EWOULDBLOCK`/`EINTR`，保留 node-pty 的编码、输入、resize、暂停/恢复与退出逻辑；Node 和 Windows 沿用原始 reader。回归测试在 Node/Bun 下覆盖空闲间隔、跨块 UTF-8、交互输入、resize、主动中断和大块输出暂停/恢复。
+公共 `utils/pty.ts` 直接使用 Bun 原生 `Bun.Terminal`，保留 UTF-8/原始字节、输入、resize、暂停/恢复、退出状态及退出前输出尾包语义；纯 Node 直接调用会得到明确的运行时错误。回归测试在 Bun 下覆盖空闲间隔、跨块 UTF-8、交互输入、resize、主动中断、大块输出暂停/恢复与退出尾包，并单独覆盖纯 Node 的报错边界。
 
 Linux 上已使用登录的真实 MiniMax OAuth 账号验证服务端 `MiniMax-M3.1-Flash-Preview`：两轮 Shell 文件工具执行、原生精确 ID 恢复和用量回传通过。真实服务的 tmux 完整流程也已通过：首轮工具写文件及 owner 透传，销毁旧 runner 并确认新 runner 的 PID 改变，再指定同一原生 ID 恢复；第二轮不读取验证文件，仅从会话历史回忆首轮随机标识并写出相同结果，两轮 final 的 turnId 和用量回传均正确。macOS 未作实机运行验收。

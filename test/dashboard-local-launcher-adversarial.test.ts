@@ -16,6 +16,7 @@ import { validateCliLaunchModeConfig } from '../src/core/cli-launch-mode.js';
 import { resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
 import { antigravityTransport } from '../src/services/antigravity-transport.js';
 import { botInjectedEnv } from '../src/core/env-policy.js';
+import { normalizeBackendType } from '../src/core/backend-type.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
@@ -226,9 +227,9 @@ describe('local launcher adversarial persistence', () => {
       DEVICE_AUTHORITY_DIRECTORY: 'device', DEVICE_CREDENTIAL_FILE: 'credential',
       protectedMcpHomePaths: () => [], credentialIsolationRequired: () => false,
       inflightInputs: { takeCarryOver: () => [] },
-      validateCliLaunchModeConfig, resolveEffectiveCliId, antigravityTransport, botInjectedEnv,
+      validateCliLaunchModeConfig, resolveEffectiveCliId, antigravityTransport, botInjectedEnv, normalizeBackendType,
     });
-    const cfg = { ...live(), sessionId: 'transport-refusal', backendType: 'pty', wrapperCli: command };
+    const cfg = { ...live(), sessionId: 'transport-refusal', backendType: 'tmux', wrapperCli: command };
     await expect(body(cfg))
       .rejects.toThrow('Antigravity ACP does not support wrapperCli');
     await expect(body({ ...cfg, triggerEnv: { PROVIDER_API_KEY: 'request-key' } }))

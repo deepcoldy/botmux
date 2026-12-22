@@ -1,4 +1,6 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { normalizeBackendType } from '../../src/core/backend-type.js';
+import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
@@ -383,6 +385,27 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'assertExecutionCapacityObservationInit') return assertExecutionCapacityObservationInit;
   if (key === 'assertExecutionCapacityObservationIdentity') return assertExecutionCapacityObservationIdentity;
   if (key === 'assertExecutionCapacityObservationMutationAllowed') return assertExecutionCapacityObservationMutationAllowed;
+  if (key === 'normalizeBackendType') return normalizeBackendType;
+  if (key === 'submitFailureChains') return (scope.submitFailureChains ??= createSubmitFailureChainController());
+  if (key === 'argvDurableInitialPromptCompletion') return (scope.argvDurableInitialPromptCompletion ??= undefined);
+  if (key === 'spawnArgvTurnStartCancelled') return (scope.spawnArgvTurnStartCancelled ??= false);
+  // Extracted spawn bodies cross the real tmux gate before their intended stop.
+  // Keep that boundary deterministic and I/O-free unless a fixture supplies its
+  // own backend implementation; real worker integration tests never use these.
+  if (key === 'TmuxBackend') return (scope.TmuxBackend ??= {
+    sessionName: () => 'bmx-harness',
+    probeSessionForReadIsolation: () => 'missing',
+  });
+  if (key === 'recordedTmuxSocket') return (scope.recordedTmuxSocket ??= () => undefined);
+  if (key === 'resolveManagedTmuxPlacement') return (scope.resolveManagedTmuxPlacement ??= () => ({ socketName: undefined, probe: 'missing' }));
+  if (key === 'resolveTmuxBackendGate') return (scope.resolveTmuxBackendGate ??= () => ({
+    probe: 'missing', available: true, reason: '', hasExistingSession: false, existingSessionUnknown: false,
+  }));
+  if (key === 'resolveTmuxWithHcFallback') return (scope.resolveTmuxWithHcFallback ??= async () => ({ action: 'tmux' }));
+  if (key === 'reconcileBiasedReattachProbe') return (scope.reconcileBiasedReattachProbe ??= (frozen: unknown) => frozen);
+  if (key === 'resolveTmuxVersionAtSessionBoundary') return (scope.resolveTmuxVersionAtSessionBoundary ??= () => null);
+  if (key === 'resolveTmuxStartupServerVersion') return (scope.resolveTmuxStartupServerVersion ??= () => null);
+  if (key === 'tmuxSupportsRemainOnExitFailed') return (scope.tmuxSupportsRemainOnExitFailed ??= () => true);
   if (key === 'observationAttachmentAttempted') return (scope.observationAttachmentAttempted ??= false);
   if (key === 'verifyExecutionCapacityObservationAttachment') return loadWorkerFunction(key, scope);
   if (key === 'bridgeNativeAttributionScope' || key === 'reportUnconsumedBridgeAttribution') return loadWorkerFunction(key, scope);

@@ -9,7 +9,7 @@ let tempDir: string;
 vi.mock('../src/config.js', () => ({
   config: {
     session: { get dataDir() { return tempDir; } },
-    daemon: { backendType: 'pty', workingDir: '~', workingDirs: ['~'] },
+    daemon: { backendType: 'tmux', workingDir: '~', workingDirs: ['~'] },
   },
 }));
 
@@ -32,6 +32,7 @@ vi.mock('../src/core/worker-pool.js', async importOriginal => ({
   }),
   isRelayableRealSession: (ds: any) => !!ds?.worker,
   isDisposableCommandScratch: () => false,
+  codexAppCleanInputAcceptedForSession: () => false,
   getActiveSessionsRegistry: vi.fn(() => undefined),
   closeSession: vi.fn(async () => ({ ok: true })),
 }));

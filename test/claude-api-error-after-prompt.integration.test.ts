@@ -220,7 +220,7 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
-    backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    backendType: 'tmux', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
     // A workflow draft's clarify session (session.headless.failureDiagnostics):
     // the only kind whose failed turns carry the provider error and screen.
     ...(opts.draftClarify ? { captureTurnFailureDiagnostics: true as const } : {}),

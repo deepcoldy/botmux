@@ -54,7 +54,7 @@ if (!process.env.ISOLATE_LAB_HOME_OVERLAY || !labHomeIsOverlay()) {
 const argv = process.argv.slice(2);
 const arg = (name: string): string | undefined => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
 const onlyClis = arg('--cli')?.split(',');
-const backends = (arg('--backend')?.split(',') ?? ['tmux', 'pty']) as Backend[];
+const backends = (arg('--backend')?.split(',') ?? ['tmux', 'hc']) as Backend[];
 const outFile = arg('--out') ?? '/tmp/oncall-cli-matrix.json';
 const turnTimeoutMs = Number(arg('--turn-timeout') ?? 240_000);
 // `off` is the baseline: the same checks without the sandbox, so the table can

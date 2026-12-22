@@ -10,9 +10,9 @@
 | CLI 常驻、daemon 重启不丢，浏览器里用 Web 终端 | 适合，和 tmux 一样 |
 | 开文件沙盒（`sandbox`） | 可以，和 tmux 一样 |
 | 用 `/adopt` 接入已有的终端会话 | 不行，用 tmux / Herdr / Zellij |
-| daemon 跑在 macOS 上 | 可以，需自备 herdr-core |
+| daemon 跑在 macOS 上 | 可以，使用官方签名的 herdr-core 归档 |
 
-hc 需要**显式开启**：默认后端仍然是 tmux，botmux 不会帮你安装 hc，机器上有 `hc` 也不会被自动选用。
+默认后端仍是 tmux，但 **tmux 缺失、探针失败或运行环境拒绝时，botmux 会自动准备并兜底到 hc**。hc 已内置集成，不再需要手工安装；也可以继续显式选择 hc。只有 tmux 和 hc 都不可用时才会拒绝启动会话。
 
 ## 为什么要换
 
@@ -22,25 +22,24 @@ hc 把输出主动推给 botmux，botmux 在本地维护一份屏幕镜像，读
 
 ## 1. 准备 herdr-core
 
-支持 **Linux 和 macOS**，需要 **herdr-core 0.1.19 或更新**。
+支持 **Linux 和 macOS**，最低可用版本为 **herdr-core 0.1.19**，内置固定版本为 **0.1.23**。
 
 botmux 按下面的顺序找可执行文件，用第一个找到的：
 
-1. 环境变量 `BOTMUX_HC_BIN` 指定的绝对路径。设置了它就只认它，不再往下找。
-2. `~/.botmux/bin/herdr-core`（botmux 数据根下的 `bin/herdr-core`；改过数据目录时跟着变）。
+1. 环境变量 `BOTMUX_HC_BIN` 指定的绝对路径。设置了它就只认它，不再往下找，也不会因为这个路径不可用而触发下载。
+2. 内嵌释放或托管在 botmux 数据根的 `bin/herdr-core`（默认 `~/.botmux/bin/herdr-core`；改过数据目录时跟着变）。
 3. `PATH` 里的 `herdr-core`。
 4. `PATH` 里的 `hc`。
 
-找到的文件必须能执行 `--version`，输出 `hc X.Y.Z` 且版本不低于 0.1.19，否则视为不可用。推荐把二进制放到第 2 个位置，这样不会和你自己用的 `hc` 混在一起：
+如果前一步没有可用二进制，botmux 会释放编译版内嵌的 0.1.23，或从固定地址下载对应平台的 0.1.23 归档。归档与二进制都经过精确 SHA256 校验，验证 `--version` 后原子安装到第 2 个位置；Linux 为全静态二进制，glibc 与 musl 共用，macOS 使用官方签名版本。已有来源不明的二进制不会被覆盖，用户自己的 `~/.local/bin/hc` 也不会被修改。
+
+若要显式指定自己的版本，只需把 `BOTMUX_HC_BIN` 设为绝对路径。也可用运行 botmux daemon 的**同一个系统用户**检查：
 
 ```bash
-mkdir -p ~/.botmux/bin
-cp /path/to/herdr-core ~/.botmux/bin/herdr-core
-chmod +x ~/.botmux/bin/herdr-core
-~/.botmux/bin/herdr-core --version   # 要输出 hc 0.1.19 或更高
+/path/to/herdr-core --version   # 要输出 hc 0.1.19 或更高
 ```
 
-用运行 botmux daemon 的**同一个系统用户**操作。只查版本不会启动任何 core；不要用这个二进制随手跑别的子命令，原因见下面的「botmux 的私有 core」。
+只查版本不会启动任何 core；不要用这个二进制随手跑别的子命令，原因见下面的「botmux 的私有 core」。
 
 ## 2. 开启 hc
 
@@ -67,9 +66,16 @@ BACKEND_TYPE=hc
 
 单个 bot 的 `backendType` 优先于这个全局默认。
 
-每次新建 hc 会话前，botmux 都会检查 herdr-core 能不能执行、版本够不够。不通过时直接拒绝启动，并在话题里说明原因和该把二进制放在哪里，**不会悄悄换成别的后端**。
+每次新建 hc 会话前，botmux 都会检查 herdr-core 能不能执行、版本够不够。默认 tmux 的会话会先检查 tmux；只有 tmux 不可用且没有可重连的 tmux 会话时才自动兜底 hc，并记录日志、冻结实际后端与终端地址。两者都不可用时直接拒绝启动，并在话题里说明双方原因。
 
-daemon 启动时也会检查一次：只要有 bot 用 hc，就会打印找到的版本，找不到时给出警告。只有在 herdr-core 完全找不到、而且所有 bot 和所有活跃会话都用 hc 时，daemon 才会拒绝启动；还有别的后端在用时只警告，不影响它们。
+daemon 启动时也会准备并检查 hc：tmux 不可用但 hc 可用时不再中止启动，而是提示已自动兜底；只有 tmux 与 hc 都不可用，或所有 bot 与活跃会话都明确只使用不可用的 hc 时，才会硬失败。
+
+历史配置里的 `backendType: "pty"` / `BACKEND_TYPE=pty` 会在读取时自动映射为 hc 并告警一次。新增或编辑配置不再提供 pty。
+
+Dashboard 的后端选择在浅色与深色主题下均只列有效后端：
+
+![浅色主题下的会话后端选择](/img/hc-backend-dashboard-light.png)
+![深色主题下的会话后端选择](/img/hc-backend-dashboard-dark.png)
 
 :::warning 切换前确认旧会话
 每个会话记住自己创建时用的后端，改 bot 的 `backendType` 不会搬动已有会话。例外是很早期版本创建、没有记录后端的会话：它们会跟随 bot 的新设置，原来的 tmux 会话就接不回来了，下一条消息会冷启动。

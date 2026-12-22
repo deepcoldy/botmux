@@ -16,7 +16,7 @@ import { isNativeGatewayReservedEnvKey } from './native-gateway-contract.js';
 
 /** Transport-neutral configuration only. Identity, credentials, fleet authority,
  * grants and IM-specific settings must never enter a synthetic core-only bot. */
-export const CORE_ONLY_BACKENDS = ['pty','tmux','herdr','zellij','zmx','riff','mojo','remote-runner','orca'] as const;
+export const CORE_ONLY_BACKENDS = ['tmux','hc','herdr','zellij','zmx','riff','mojo','remote-runner','orca'] as const;
 
 export const CORE_ONLY_BOT_PROFILE_KEYS = [
   'herdr', 'riff', 'mojo', 'remoteRunner', 'credentialsSourceDir',

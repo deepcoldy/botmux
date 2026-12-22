@@ -177,7 +177,7 @@ function spawnWorker(root: string, fakeCli: string, opts: {
     workingDir: dataDir,
     cliId: 'antigravity',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     promptInjection: 'none',
     resume: opts.resume ?? false,
     ...(opts.cliSessionId ? { cliSessionId: opts.cliSessionId } : {}),

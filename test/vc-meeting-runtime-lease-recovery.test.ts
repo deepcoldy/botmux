@@ -504,7 +504,7 @@ describe('VC meeting persistent scope of a receiver without a live ds', () => {
       backendType: sessionId === 'hc_row' ? 'hc' : sessionId === 'pty_row' ? 'pty' : undefined,
     }) as any);
     expect(persistentScope.resolveMissing('hc_row')).toBe('hc');
-    expect(persistentScope.resolveMissing('pty_row')).toBe('none');
+    expect(persistentScope.resolveMissing('pty_row')).toBe('hc');
     expect(persistentScope.resolveMissing('legacy_row')).toBe('unknown');
   });
 

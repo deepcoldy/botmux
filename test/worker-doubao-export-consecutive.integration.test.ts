@@ -4,7 +4,7 @@ import { pause, startScenario, tmuxAvailable } from './helpers/worker-doubao-sce
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export consecutive answers', () => {
 
-  it.each(['tmux', 'pty'] as const)('bypasses asynchronous clipboard work and automatically collects consecutive answers on %s', async backend => {
+  it.each(['tmux'] as const)('bypasses asynchronous clipboard work and automatically collects consecutive answers on %s', async backend => {
     const s = startScenario({ fresh: true, exportOnly: true, backend, pasteDelayMs: 1600 });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'delayed paste first submit', 30_000);
     s.control('finish-1', 'FIRST_DELAYED_PASTE');
@@ -33,7 +33,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export c
     expect(s.pastes('large input ends here')).toBe(1);
   }, 90_000);
 
-  it.each(['tmux', 'pty'] as const)('export recovery collects a fresh tool-less first answer once on %s, including consecutive turns and late logs', async backend => {
+  it.each(['tmux'] as const)('export recovery collects a fresh tool-less first answer once on %s, including consecutive turns and late logs', async backend => {
     const s = startScenario({ fresh: true, exportOnly: true, backend });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first assignment proof', 30_000);
     expect(readFileSync(s.trajectory, 'utf8')).toBe('');

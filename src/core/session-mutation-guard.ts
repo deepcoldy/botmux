@@ -6,6 +6,11 @@ type ProtectedSessionMutationState = Pick<
   | 'codexAppDispatchLedger'
   | 'queued'
   | 'queuedActivationPending'
+  | 'queuedActivationInput'
+  | 'queuedActivationTurnId'
+  | 'queuedActivationToken'
+  | 'cliSessionId'
+  | 'cliId'
   | 'queuedActivationTail'
   | 'principalLaneQueuedTurns'
   | 'pendingRepoSetup'
@@ -14,6 +19,10 @@ type ProtectedSessionMutationState = Pick<
 type ProtectedRuntimeMutationState = {
   session: ProtectedSessionMutationState;
   initialStartPending?: boolean;
+  cliStartupFailureReason?: string;
+  crashDiagnosticParked?: boolean;
+  workerReady?: boolean;
+  cliReady?: boolean;
 };
 
 export type ProtectedSessionMutationReason =
@@ -75,5 +84,16 @@ export function hasNonActivationSessionMutationOwnership(
   // A bare start reservation or an unpromoted tail has no live proof observer to
   // replay. Only a real activation head may use the operator replay exemption.
   if (session.queuedActivationPending !== true) return true;
-  return reasons.some(reason => !ACTIVATION_REPLAY_OWNERSHIP.has(reason));
+  // After a failed first launch, the picker journal can still describe the
+  // exact opening already owned by the activation head. Only an explicit
+  // restart of that parked head may reuse it. Never release a second owner.
+  const setup = session.pendingRepoSetup;
+  const parkedPicker = 'session' in value && value.crashDiagnosticParked === true
+    && !!value.cliStartupFailureReason && value.workerReady === false && !value.cliReady
+    && session.cliId === 'codex' && !session.cliSessionId
+    && !!session.queuedActivationToken?.trim() && !!session.queuedActivationInput?.content.trim()
+    && !!session.queuedActivationTurnId?.trim() && setup?.mode === 'picker'
+    && setup.turnId === session.queuedActivationTurnId && !setup.rawInput;
+  return reasons.some(reason => !ACTIVATION_REPLAY_OWNERSHIP.has(reason)
+    && !(reason === 'repository_setup' && parkedPicker));
 }

@@ -120,7 +120,7 @@ setInterval(() => {}, 1000);
     worker.stderr?.on('data', chunk => logs.push(chunk.toString()));
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: workDir,
-      cliId: 'antigravity', cliPathOverride: fake, backendType: 'pty', promptInjection: 'none',
+      cliId: 'antigravity', cliPathOverride: fake, backendType: 'tmux', promptInjection: 'none',
       pluginBindings: [pluginId], env: { HOME: relocatedHome }, sandbox: false,
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);

@@ -375,6 +375,12 @@ export class SessionController {
     }); this.refresh(); return execution.ref;
   }
   currentRuntime(): RuntimeRef | undefined { return this.store.read(this.ref)?.activeRuntime; }
+  /** Runtime owned by the current worker even before activeRuntime is assigned
+   * (e.g. an opening turn is closed before its first execution starts). */
+  currentWorkerRuntime(): RuntimeRef | undefined {
+    const state = this.store.read(this.ref);
+    return state?.worker ? this.store.latestUsableBindingForWorker(this.ref, state.worker)?.ref : undefined;
+  }
   command(message: { type: string; turnId?: string; dispatchAttempt?: number; attemptId?: string; sessionCommand?: import('../services/session-contract.js').SessionCommandContext }): import('../services/session-contract.js').SessionCommandContext {
     const execution = message.sessionCommand?.execution ?? (message.turnId ? this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0]?.ref : undefined);
     const operation = message.attemptId ? this.operation(message.attemptId) : this.operation();
@@ -577,7 +583,7 @@ export class SessionController {
         // is worker-scoped and must outlive the released reservation.
         const failureReport = message.type === 'error' || message.type === 'worker_error' || (message.type === 'restart_result' && message.status !== 'succeeded');
         if (!runtime.identity && !failureReport && ['stopped', 'retiring'].includes(runtime.phase)) return { kind: 'reject', reason: 'runtime_reservation_abandoned' };
-        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'queued_activation_submitted'].includes(message.type))) {
+        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'persistent_backend_target_ack', 'queued_activation_submitted'].includes(message.type))) {
           this.store.deferEvent(this.ref, context.bindingId, context.eventId, context.sequence, message);
           return { kind: 'defer', bindingId: context.bindingId };
         }

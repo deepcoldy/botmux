@@ -59,7 +59,7 @@ export function sessionEnvLockContextForBot(bot: SessionEnvBotInput, facts: Sess
   if (facts.unwrapped) return {};
   const trigger = bot.triggerUserAuth?.enabled === true;
   const larkBinding = !facts.larkBindingOff && bot.larkToolBinding !== false && bot.apiOnly !== true
-    && !isRemoteBackendId(bot.backendType ?? 'pty');
+    && !isRemoteBackendId(bot.backendType ?? 'tmux');
   return { identityShell: trigger || larkBinding, identityGit: capabilityOn(bot.triggerUserAuth, 'bytecloud') };
 }
 
@@ -149,7 +149,7 @@ export function botOneShotProbeEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotIn
   fingerprint: string;
 } {
   // A one-shot is launched directly, never behind the identity wrappers.
-  const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'pty', facts: { unwrapped: true } });
+  const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'tmux', facts: { unwrapped: true } });
   const inherited = buildSessionChildEnv(base, bot.envPolicy, resolved.envUnset);
   const settingsEnv = botInjectedEnv(resolved.env, bot.envPolicy);
   const codexHome = validateCodexConfigHome(bot);
@@ -183,7 +183,7 @@ export function resolveAtomcodeAdoptEnv(
     if (!skipBotSet) return botOneShotEnv(base, bot);
     const resolved = resolveSessionEnv({
       bot,
-      backendType: session?.backendType ?? bot.backendType ?? 'pty',
+      backendType: session?.backendType ?? bot.backendType ?? 'tmux',
       skipBotSet: true,
       facts: { unwrapped: true },
     });

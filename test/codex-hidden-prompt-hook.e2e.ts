@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
 const HIDDEN = '<botmux_steward chat_id="oc_real_probe">hidden-only-steward-marker</botmux_steward>';

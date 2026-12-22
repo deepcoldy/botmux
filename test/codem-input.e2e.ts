@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createCodemAdapter } from '../src/adapters/cli/codem.js';
 import { resolveCommandReal } from '../src/adapters/cli/registry.js';
-import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { BunTerminalBackend } from './helpers/bun-terminal-backend.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
 import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
@@ -89,7 +89,7 @@ async function launch(f: ReturnType<typeof fixture>, id: string, opts: { tmux?: 
     backend = new TmuxPipeBackend(`codem-${randomUUID().slice(0, 8)}`, {
       createSession: true, ownsSession: true, socketName: 'codem-native-e2e',
     });
-  } else backend = new PtyBackend();
+  } else backend = new BunTerminalBackend();
   let bin = adapter.resolvedBin;
   let spawnArgs = args;
   let env = { ...f.env, BOTMUX_SESSION_ID: id };

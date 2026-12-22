@@ -409,7 +409,7 @@ describe('eligibility', () => {
   });
 
   it('refuses a non-persistent executor (no target to prove gone)', () => {
-    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ backendType: 'pty' }) });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ backendType: 'riff' }) });
     expect(enable()).toMatchObject({ reasons: expect.arrayContaining(['row_executor_not_locatable']) });
   });
 

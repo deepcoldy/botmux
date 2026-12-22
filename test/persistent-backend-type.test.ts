@@ -71,9 +71,9 @@ describe('getSessionPersistentBackendType', () => {
     expect(getSessionPersistentBackendType(ds({}))).toBeUndefined();
   });
 
-  it('a stamped pty session is not a persistent backend', () => {
-    expect(getSessionPersistentBackendType(ds({ sessionBackend: 'pty' }))).toBeUndefined();
-    expect(getSessionPersistentBackendType(ds({ initBackend: 'pty' }))).toBeUndefined();
+  it('maps a stamped legacy pty session to hc', () => {
+    expect(getSessionPersistentBackendType(ds({ sessionBackend: 'pty' }))).toBe('hc');
+    expect(getSessionPersistentBackendType(ds({ initBackend: 'pty' }))).toBe('hc');
   });
 });
 
@@ -183,7 +183,7 @@ describe('shared Herdr persistent target', () => {
 describe('resolveSpawnBackendType (forkWorker freeze-once)', () => {
   it('an existing session keeps its spawn-time stamp even when the bot backend was switched since', () => {
     expect(resolveSpawnBackendType('herdr', 'tmux', 'tmux')).toBe('herdr'); // stamped herdr, bot now tmux
-    expect(resolveSpawnBackendType('pty', 'herdr', 'tmux')).toBe('pty');    // stamped pty, bot now herdr
+    expect(resolveSpawnBackendType('pty', 'herdr', 'tmux')).toBe('hc');    // stamped legacy pty, bot now herdr
   });
   it('a brand-new session (no stamp) resolves from live bot config, then the daemon default', () => {
     expect(resolveSpawnBackendType(undefined, 'herdr', 'tmux')).toBe('herdr');
@@ -194,7 +194,7 @@ describe('resolveSpawnBackendType (forkWorker freeze-once)', () => {
 describe('resolvePairedSpawnBackendType (Riff pairing at every spawn decision)', () => {
   it('falls back from a stale riff backend for non-Riff CLIs', () => {
     expect(resolvePairedSpawnBackendType('codex-app', undefined, 'riff', 'tmux')).toBe('tmux');
-    expect(resolvePairedSpawnBackendType('codex-app', 'riff', undefined, 'pty')).toBe('pty');
+    expect(resolvePairedSpawnBackendType('codex-app', 'riff', undefined, 'pty')).toBe('hc');
   });
 
   it('forces the Riff backend for a Riff CLI even when config or a session stamp is local', () => {
@@ -209,9 +209,9 @@ describe('shutdownBackendDisposition (shutdown freeze-once)', () => {
     bot.backendType = 'pty'; // operator switched the bot to a non-persistent backend post-spawn
     expect(shutdownBackendDisposition(ds({ sessionBackend: 'herdr' }))).toBe('detach');
   });
-  it('closes a frozen pty session even after the bot flips to herdr (never detaches a pane it never had)', () => {
+  it('detaches a legacy pty row normalized to hc after the bot flips to herdr', () => {
     bot.backendType = 'herdr';
-    expect(shutdownBackendDisposition(ds({ sessionBackend: 'pty' }))).toBe('close');
+    expect(shutdownBackendDisposition(ds({ sessionBackend: 'pty' }))).toBe('detach');
   });
   it('routes a frozen Riff worker through drain + durable lineage ACK, never direct SIGTERM', () => {
     bot.backendType = 'pty';
@@ -395,7 +395,7 @@ describe('resolvePairedBackendId (browser-safe spawn pairing)', () => {
     ] as const) {
       expect(reconcilePairedBackendId(cli, resolved, fallback)).toBe(reconcileRiffBackendType(cli, resolved as any, fallback as any));
     }
-    expect(resolvePairedBackendId('claude-code', null, 'riff')).toBe('pty');
+    expect(resolvePairedBackendId('claude-code', null, 'riff')).toBe('tmux');
     expect(resolvePairedBackendId('claude-code', 'tmux', 'zmx')).toBe('tmux');
     expect(resolvePairedBackendId('claude-code', '', 'zmx')).toBe('zmx');
     expect(resolvePairedBackendId('riff', 'tmux', 'zmx')).toBe('riff');

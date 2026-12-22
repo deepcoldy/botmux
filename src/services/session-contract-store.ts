@@ -761,6 +761,17 @@ export class SessionContractStore {
     const row = this.db.prepare('SELECT runtime_id FROM runtime_bindings WHERE session_key=? AND binding_id=?').get(sessionKey(ref), bindingId) as { runtime_id: string } | undefined;
     return row ? this.runtime(ref, row.runtime_id) : undefined;
   }
+  /** Latest usable runtime binding owned by the current worker. Opening turns
+   * can close before activeRuntime exists, but the starting binding still
+   * identifies the exact process that must be retired. */
+  latestUsableBindingForWorker(ref: ContractSessionRef, worker: WorkerRef): RuntimeContract | undefined {
+    const rows = this.db.prepare('SELECT binding_id FROM runtime_bindings WHERE session_key=? AND worker_id=? AND generation=? ORDER BY rowid DESC').all(sessionKey(ref), worker.workerId, worker.generation) as Array<{ binding_id: string }>;
+    for (const row of rows) {
+      const runtime = this.binding(ref, row.binding_id);
+      if (runtime && runtime.phase !== 'unresolved') return runtime;
+    }
+    return undefined;
+  }
   bindingProducer(ref: ContractSessionRef, bindingId: string, worker: WorkerRef): boolean {
     return !!this.db.prepare('SELECT binding_id FROM runtime_bindings WHERE session_key=? AND binding_id=? AND worker_id=? AND generation=?').get(sessionKey(ref), bindingId, worker.workerId, worker.generation);
   }

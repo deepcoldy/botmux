@@ -157,8 +157,9 @@ export const SETUP_CLI_USAGE = `botmux setup — 脚本化（非 TUI）用法
                              displayName、executable、update，传 - 清空
   --wrapper-cli <prefix>     通用启动前缀（如 "aiden x claude"），覆盖 --cli 推导值
   --model <m>                CLI 模型名
-  --backend <b>              会话后端 pty | tmux | herdr | zellij | zmx | hc
-                             hc 需显式选用，且本机要有 herdr-core >= 0.1.19（Linux / macOS）
+  --backend <b>              会话后端 tmux | hc | herdr | zellij | zmx（pty 已移除；
+                             旧 bots.json 里的 pty 读取时自动迁移为 hc）
+                             hc 需 herdr-core >= 0.1.19；botmux 会自动准备固定版本（Linux / macOS）
   --working-dir <dirs>       仓库选择卡片的扫描根目录（逗号分隔多个）
   --default-working-dir <d>  固定默认目录：新话题直接在此目录启动、不弹仓库
                              选择卡片；传 - 清空、回到弹卡模式

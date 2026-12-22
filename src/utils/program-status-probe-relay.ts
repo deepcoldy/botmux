@@ -90,7 +90,7 @@ export class ProgramStatusProbeRelay {
 
 /**
  * Put the probe reply into the inner PTY BEFORE the bytes after the probe (the
- * DA1 query) are forwarded. node-pty's `write()` only enqueues — the actual
+ * DA1 query) are forwarded. Bun.Terminal's `write()` only enqueues — the actual
  * write happens later on the libuv thread pool — so it gives no ordering
  * guarantee against a DA1 answer tmux produces as soon as we forward the query.
  * Write the master fd synchronously instead; the reply is a few bytes, so it
@@ -116,4 +116,17 @@ export function writeProbeReplySync(term: { fd?: number; write(data: string): vo
     }
   }
   term.write(PROGRAM_STATUS_PROBE_REPLY);
+}
+
+/** Ordered variant for Bun.Terminal: resolve only after its drain callback. */
+export function writeProbeReplyOrdered(term: {
+  fd?: number;
+  write(data: string): void;
+  writeAndDrain?(data: string, cb: () => void): void;
+}): Promise<void> {
+  if (term.writeAndDrain) {
+    return new Promise(resolve => term.writeAndDrain!(PROGRAM_STATUS_PROBE_REPLY, resolve));
+  }
+  writeProbeReplySync(term);
+  return Promise.resolve();
 }

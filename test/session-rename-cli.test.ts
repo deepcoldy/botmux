@@ -115,6 +115,13 @@ async function startFakeDaemon(): Promise<{ port: number; daemon: FakeDaemon }> 
     body: { ok: true, title: '排障｜支付链路超时', titleSource: 'agent', agentSync: 'requested' },
   };
   server = createServer((req, res) => {
+    // A host health probe can race the rename POST. It is not a CLI business
+    // request and must not consume requests[0] or receive the rename receipt.
+    if (req.method === 'GET' && req.url === '/' && !req.headers['x-botmux-cli-auth']) {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {

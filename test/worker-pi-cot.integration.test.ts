@@ -83,9 +83,9 @@ async function waitUntil(check: () => boolean, logs: string[]): Promise<void> {
 
 describe('Pi worker activity bubble', () => {
   for (const { backendType, singleBatch } of [
-    { backendType: 'pty', singleBatch: false },
     { backendType: 'tmux', singleBatch: false },
-    { backendType: 'pty', singleBatch: true },
+    { backendType: 'tmux', singleBatch: false },
+    { backendType: 'tmux', singleBatch: true },
   ] as const) {
     it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`streams tools before completion and settles the bubble (${backendType}, singleBatch=${singleBatch})`, async () => {
       root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-cot-'));
@@ -218,11 +218,11 @@ setInterval(() => {
   }
 
   for (const { backendType, stopReason, status, activity } of [
-    { backendType: 'pty', stopReason: 'stop', status: 'completed', activity: true },
     { backendType: 'tmux', stopReason: 'stop', status: 'completed', activity: true },
-    { backendType: 'pty', stopReason: 'error', status: 'failed', activity: true },
-    { backendType: 'pty', stopReason: 'aborted', status: 'ambiguous', activity: true },
-    { backendType: 'pty', stopReason: 'stop', status: 'completed', activity: false },
+    { backendType: 'tmux', stopReason: 'stop', status: 'completed', activity: true },
+    { backendType: 'tmux', stopReason: 'error', status: 'failed', activity: true },
+    { backendType: 'tmux', stopReason: 'aborted', status: 'ambiguous', activity: true },
+    { backendType: 'tmux', stopReason: 'stop', status: 'completed', activity: false },
   ] as const) {
     it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`closes a steered-away timeline even when the successor has no CoT (${backendType}, ${stopReason}, activity=${activity})`, async () => {
       root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-cot-steer-'));

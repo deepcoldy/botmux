@@ -138,7 +138,7 @@ describe('botmux list — active Riff session', () => {
     expect(stored[session.sessionId].persistentBackendTarget).toBeUndefined();
   });
 
-  it('lists a mix of riff, pty and legacy (backendType-less) tmux rows without regressing the shared path', async () => {
+  it('lists a mix of riff, tmux and legacy (backendType-less) tmux rows without regressing the shared path', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-mix-data-'));
     const homeDir = mkdtempSync(join(tmpdir(), 'botmux-list-mix-home-'));
     tempDirs.push(dataDir, homeDir);
@@ -150,7 +150,7 @@ describe('botmux list — active Riff session', () => {
     const pty = makeSession('bbbb0002-0000-0000-0000-000000000002', {
       title: 'row-beta',
       cliId: 'claude-code',
-      backendType: 'pty',
+      backendType: 'tmux',
     });
     // No backendType: the legacy compatibility path (deterministic tmux target).
     const legacy = makeSession('cccc0003-0000-0000-0000-000000000003', {
@@ -167,10 +167,10 @@ describe('botmux list — active Riff session', () => {
     expect(result.stdout).toContain('row-beta');
     expect(result.stdout).toContain('row-gamma');
     // Neither substring appears in any id/title/dir column, so matches can only
-    // come from the riff and pty target labels the shared list path renders —
+    // come from the riff and tmux target labels the shared list path renders —
     // proving the legacy tmux row (row-gamma) flows through without crashing it.
     expect(result.stdout).toContain('riff');
-    expect(result.stdout).toContain('pty');
+    expect(result.stdout).toContain('tmux');
 
     // None of the three real managed sessions may be pruned or mutated by list.
     const stored = readSessions(dataDir);

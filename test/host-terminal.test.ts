@@ -6,6 +6,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from './helpers/node-ws.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
+import { realTmuxBinary } from './helpers/tmux-fence.js';
 
 // 平台绑定读的是 ~/.botmux/platform.json；测试要能自由开关「已绑定/未绑定」，所以
 // 把底层 secure-host-file 打桩。默认返回 null = 未绑定。
@@ -26,7 +28,9 @@ import { parseCookie } from '../src/dashboard/auth.js';
 import { localPeerRequestAllowed } from '../src/dashboard/local-peer.js';
 
 // 宿主网页终端（管理 → 终端）：owner-only 可写 shell 的鉴权、干净登录环境、二进制线协议、
-// 背压与 tmux attach。node-pty 起真实 shell，Node（vitest）与 Bun（bun test）两条腿都跑。
+// 背压与 tmux attach。真实终端由 Bun.Terminal 提供，因此在 Bun 腿执行。
+
+const describeBun = describe.runIf(isBunRuntime());
 
 const TOKEN = 'test-admin-token';
 const MACHINE_ID = 'ff27a1b1e45b4504';
@@ -197,7 +201,7 @@ afterEach(() => {
   unbindPlatform();
 });
 
-describe('host-terminal HTTP', () => {
+describeBun('host-terminal HTTP', () => {
   it('creates, lists and closes a login shell', async () => {
     harness = await startHarness();
     const id = await createShell(harness, { cols: 100, rows: 30 });
@@ -237,7 +241,7 @@ describe('host-terminal HTTP', () => {
   });
 });
 
-describe('host-terminal WebSocket auth', () => {
+describeBun('host-terminal WebSocket auth', () => {
   it('rejects WS without the management cookie, accepts with it', async () => {
     harness = await startHarness();
     const id = await createShell(harness);
@@ -293,7 +297,7 @@ describe('host-terminal WebSocket auth', () => {
  * 与机器主人等能力），那里进来的人在本机就是 legacy 管理身份——终端页提示文案按这个现状写，
  * 下面最后一条用例把它钉住。
  */
-describe('host-terminal WS 独立安全边界（不吃 t- 子域、不吃平台注入身份）', () => {
+describeBun('host-terminal WS 独立安全边界（不吃 t- 子域、不吃平台注入身份）', () => {
   it('t- Origin + 注入的活跃 cookie + platform owner role → 拒绝', async () => {
     harness = await startHarness();
     const id = await createShell(harness);
@@ -356,7 +360,7 @@ describe('host-terminal WS 独立安全边界（不吃 t- 子域、不吃平台�
   });
 });
 
-describe('host-terminal login environment', () => {
+describeBun('host-terminal login environment', () => {
   it('builds an sshd-style env: identity + TERM + locale passthrough, nothing else', () => {
     const env = hostLoginEnv('/bin/zsh', {
       PATH: '/opt/daemon/bin:/usr/bin',
@@ -448,7 +452,7 @@ describe('host-terminal login environment', () => {
   });
 });
 
-describe('host-terminal wire protocol', () => {
+describeBun('host-terminal wire protocol', () => {
   it('sends hello as a text frame, then output as binary frames; input is binary', async () => {
     harness = await startHarness();
     const id = await createShell(harness, { cols: 90, rows: 20 });
@@ -577,7 +581,7 @@ describe('host-terminal wire protocol', () => {
   });
 });
 
-describe('host-terminal backpressure', () => {
+describeBun('host-terminal backpressure', () => {
   // 结束标记用算术展开：命令行回显里是 `$((6*7))`，只有真跑完才会出现 FLOOD-42-DONE。
   const FLOOD = 'head -c 6000000 /dev/zero | tr "\\0" x; echo; echo FLOOD-$((6*7))-DONE\r';
 
@@ -627,7 +631,7 @@ const hasTmux = (() => {
   try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; }
 })();
 
-describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
+describe.runIf(isBunRuntime() && hasTmux)('host-terminal tmux attach', () => {
   const socket = `botmux-host-terminal-test-${process.pid}`;
   const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, ...args], {
     env: { ...process.env, TMUX: '' },
@@ -668,6 +672,11 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     const started = join(dir, 'started');
     const hold = join(dir, 'hold');
     const wrapper = join(dir, 'tmux');
+    // Resolve the real binary before prepending the wrapper. Never strip one
+    // PATH component and re-resolve `tmux`: a session identity dir can make that
+    // resolve back to this script and fork recursively until the host wedges.
+    const realTmux = realTmuxBinary();
+    if (!realTmux) throw new Error('real tmux is required for host-terminal fault injection');
     const command = mode.endsWith('-resize') ? 'resize-window' : 'display-message';
     const holding = mode.startsWith('hold');
     writeFileSync(wrapper, `#!/bin/sh
@@ -681,9 +690,13 @@ if [ -f '${gate}' ]; then
       ;;
   esac
 fi
-PATH="\${PATH#*:}"
-export PATH
-exec tmux "$@"
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = '${wrapper}' ]; then
+  echo 'recursive host-terminal tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE='${wrapper}'
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${JSON.stringify(realTmux)} "$@"
 `);
     chmodSync(wrapper, 0o755);
     const oldPath = process.env.PATH;
@@ -1045,7 +1058,7 @@ exec tmux "$@"
   });
 });
 
-describe('host-terminal JSON text frame mode', () => {
+describeBun('host-terminal JSON text frame mode', () => {
   it('sends only text JSON frames when ?enc=json is negotiated and executes base64 input', async () => {
     harness = await startHarness();
     const id = await createShell(harness);

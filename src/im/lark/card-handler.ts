@@ -40,7 +40,11 @@ import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../..
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
-import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_PROMPT_FIELD } from './next-step-card.js';
+import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, submittedNextStepElement } from './next-step-card.js';
+import { serializeCardWrite } from '../../core/card-element-writes.js';
+import { holdNextStepSubmission } from '../../core/next-step-suggestion.js';
+import { nextStepIo } from '../../core/next-step-io.js';
+import { messageCardContent } from './message-card-content.js';
 import { noteReplyCardTurnStarted } from '../../core/reply-card-turn-start.js';
 import { observeAutoWorktreeOpeningReaction } from '../../core/turn-reaction-receipt.js';
 import {
@@ -59,7 +63,7 @@ import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand, isK
 import { isBotAdmin } from './grant-owner.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
-import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
+import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId, resolveCardKitId, replaceCardElement } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
 import type { GrantCardDelivery, GrantTargetEntry } from './card-builder.js';
 import { normalizeGrantTargetIdentity, normalizeGrantTargetName, type GrantTargetIdentity } from './grant-target.js';
@@ -278,7 +282,7 @@ export interface CardHandlerDeps {
     payload?: string;
     sig?: string;
     editedPrompt?: unknown;
-  }) => Promise<{ ok: true; chatId: string; anchorId?: string; prompt?: string; run: () => Promise<unknown> } | { ok: false; reason: string }>;
+  }) => Promise<{ ok: true; chatId: string; sessionId?: string; anchorId?: string; prompt?: string; run: () => Promise<unknown> } | { ok: false; reason: string }>;
 }
 
 /**
@@ -2707,12 +2711,50 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!accepted.ok) {
       return { toast: { type: 'error', content: t(cardClickTurnToastKey(accepted.reason), undefined, loc) } };
     }
+    const nextStepSession = nextStep && cardMessageId && accepted.sessionId
+      ? [...activeSessions.values()].find(ds => ds.larkAppId === larkAppId
+        && ds.session.sessionId === accepted.sessionId && ds.chatId === accepted.chatId) : undefined;
     return {
       toast: { type: 'info', content: t('card.click_turn.pending', undefined, loc) },
-      afterAck: () => accepted.run().then(async result => {
+      afterAck: async () => {
+        const release = nextStepSession && holdNextStepSubmission(nextStepSession, cardMessageId!, nextStepIo);
+        let result;
+        try { result = await accepted.run(); } catch (err) { release?.(false); throw err; }
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
-        const failureKey = failed && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
+        let frozen = false;
+        const failureKey = failed && result && typeof result === 'object' && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
           ? cardClickTurnToastKey(result.reason) : 'card.click_turn.delivery_failed';
+        if (nextStep && !failed && cardMessageId) {
+          try {
+            const store = new TurnReplyCardStore(config.session.dataDir);
+            const record = store.findByMessageId(larkAppId, cardMessageId);
+            if (record && record.chatId === accepted.chatId) {
+              if (!nextStepSession || record.sessionId !== accepted.sessionId) throw new Error('Submitted next-step session is no longer active');
+              try {
+                await updateTurnReplyCard(nextStepSession, record.turnId, { kind: 'next_step_sent', messageId: cardMessageId,
+                  payload: value.payload, sig: value.sig, prompt: accepted.prompt ?? '' },
+                  async () => { throw new Error('Submitted next step must not create a card'); },
+                  { dispatchAttempt: record.dispatchAttempt });
+              } finally {
+                const next = store.read(record)?.nextStep;
+                frozen = next?.sent === true && next.payload === value.payload && next.sig === value.sig;
+              }
+            } else await serializeCardWrite(cardMessageId, Date.now, async sequence => {
+              const json = messageCardContent(await getMessageDetail(larkAppId, cardMessageId, { userCardContent: true }), accepted.chatId);
+              const element = json && submittedNextStepElement(json, value.payload, value.sig, accepted.prompt ?? '', loc);
+              if (!element) return;
+              const cardId = await resolveCardKitId(larkAppId, cardMessageId);
+              await replaceCardElement(larkAppId, cardId, NEXT_STEP_ELEMENT_ID, element, sequence,
+                `nxs_sent_${sequence}`, cardMessageId);
+              frozen = true;
+            });
+          } catch (err) {
+            logger.warn(`[card-click-turn] submitted next-step update failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        // Only forget cleanup after a matching row was actually frozen (or its
+        // sent state persisted for PATCH recovery), never after a guard no-op.
+        release?.(frozen);
         try {
           if (nextStep && accepted.anchorId) {
             // Stays in the session's own thread, like the reply it came from.
@@ -2727,7 +2769,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         } catch (err) {
           logger.warn(`[card-click-turn] ${failed ? 'failure' : 'started'} notice failed: ${err instanceof Error ? err.message : String(err)}`);
         }
-      }),
+      },
     };
   }
 

@@ -351,21 +351,41 @@ describe('spawnUpgradeCommand', () => {
   it.runIf(process.platform === 'linux')('cancels the delayed KILL once TERM has already emptied the original process group', async () => {
     let pgid: number | undefined;
     const killSpy = vi.spyOn(process, 'kill');
+    const realSetTimeout = globalThis.setTimeout;
+    // Keep the child and its process group real, but control the TERM/KILL
+    // timers so host load cannot run the KILL callback before the child's exit
+    // event gets a chance to cancel it.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
-      const r = await spawnUpgradeCommand(['/bin/sleep', '30'], {
+      const running = spawnUpgradeCommand(['/bin/sleep', '30'], {
         timeoutMs: 50,
-        killGraceMs: 50,
+        killGraceMs: 1_000,
         env: { PATH: '/usr/bin:/bin' },
         onLine: () => {},
         onSpawn: pid => { pgid = pid; },
       });
+      await vi.advanceTimersByTimeAsync(50);
+      const r = await running;
       expect(r.timedOut).toBe(true);
-      await new Promise(resolve => setTimeout(resolve, 200));
+
+      // Wait with real timers for the kernel/Node to reap the real child. Then
+      // advance beyond the grace period: any group watcher gets to observe the
+      // empty group before the KILL deadline, which must not fire.
+      for (let attempt = 0; attempt < 100; attempt++) {
+        let alive = true;
+        try { process.kill(-pgid!, 0); } catch { alive = false; }
+        if (!alive) break;
+        await new Promise<void>(resolve => { realSetTimeout(resolve, 10); });
+      }
+      expect(() => process.kill(-pgid!, 0)).toThrow();
+      await vi.advanceTimersByTimeAsync(1_000);
+
       const escalationSignals = killSpy.mock.calls
         .filter(([pid, signal]) => pid === -pgid! && (signal === 'SIGTERM' || signal === 'SIGKILL'))
         .map(([, signal]) => signal);
       expect(escalationSignals).toEqual(['SIGTERM']);
     } finally {
+      vi.useRealTimers();
       killSpy.mockRestore();
       if (pgid !== undefined) {
         try { process.kill(-pgid, 'SIGKILL'); } catch { /* already gone */ }
