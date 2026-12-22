@@ -9,9 +9,16 @@
 // written before any per-app attribution existed) and never carries stale
 // off/on attribution.
 //
-// When the membership query is inconclusive (rate limit / network / token), fall
-// back to app-bound session evidence: the session store is bound to this app, so
-// legacy rows missing `larkAppId` are normalized to the current app.
+// For each enabled chat the tri-state membership answer is handled per chat:
+//   - true      -> reconcile, provided the chat is still enabled after the await;
+//   - false     -> this app is explicitly not in the chat; any stale session for
+//                  that chat must NOT count (mixed tri-state leak guard);
+//   - undefined -> membership unknown (rate limit/network/permission); count
+//                  only app-bound local evidence FOR THAT SAME CHAT, normalizing
+//                  legacy rows missing `larkAppId` to this app.
+//
+// The enabled state is re-read after each asynchronous membership query so a
+// toggle (e.g. admin `off` during the query) cancels a stale decision.
 
 export interface RecallGateSession {
   larkAppId?: string | null;
@@ -25,41 +32,42 @@ export interface ResolveRecallInput {
   enabledChatIds: readonly string[];
   /** Sessions visible in this app's own session store. */
   sessions: readonly RecallGateSession[];
-  /** Whether a session chat currently has group context enabled. */
+  /** Current enabled state for a chat (read after async awaits). */
   isChatEnabled: (chatId: string) => boolean;
   /** Tri-state membership: true/false from Feishu, undefined when unknown. */
   isMember: (chatId: string) => Promise<boolean | undefined>;
 }
 
-/** Local, network-free evidence used when membership lookup is inconclusive. */
-export function shouldReconcileRecallFromSessions(input: {
+function hasLocalEvidenceForChat(input: {
   appId: string;
+  chatId: string;
   sessions: readonly RecallGateSession[];
-  isChatEnabled: (chatId: string) => boolean;
 }): boolean {
   return input.sessions.some(session => {
-    if (!session.chatId || session.chatType === 'p2p') return false;
+    if (session.chatId !== input.chatId || session.chatType === 'p2p') return false;
     // An explicit, different app attribution excludes the row; an empty/missing
     // attribution is normalized to this app because the store is app-bound.
     if (session.larkAppId && session.larkAppId !== input.appId) return false;
-    return input.isChatEnabled(session.chatId);
+    return true;
   });
 }
 
 export async function resolveRecallReconcile(input: ResolveRecallInput): Promise<boolean> {
   if (input.enabledChatIds.length === 0) return false;
 
-  let membershipUnknown = false;
   for (const chatId of input.enabledChatIds) {
     const member = await input.isMember(chatId);
+    // Re-read after the await: a concurrent off/on must invalidate the snapshot.
+    if (!input.isChatEnabled(chatId)) continue;
+
     if (member === true) return true;
-    if (member === undefined) membershipUnknown = true;
-    // member === false: Feishu explicitly says this app is not in the chat.
+
+    if (member === undefined
+      && hasLocalEvidenceForChat({ appId: input.appId, chatId, sessions: input.sessions })) {
+      return true;
+    }
+    // member === false: explicit non-membership; ignore stale sessions.
   }
 
-  // Every enabled chat was answered definitively (and this app is in none).
-  if (!membershipUnknown) return false;
-
-  // Some membership queries were inconclusive; use local app-bound evidence.
-  return shouldReconcileRecallFromSessions(input);
+  return false;
 }
