@@ -4,10 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readPluginProcesses, changePluginService, shouldLaunchPluginSupervisor } from '../src/core/plugins/supervisor-client.js';
 import { assertPluginServiceStopped } from '../src/core/plugins/service-manager.js';
+import {
+  readStandalonePluginSupervisorSwapJournal,
+  standalonePluginSupervisorSwapOwnerStatus,
+} from '../src/core/plugins/standalone-update-journal.js';
 import { readDurableProcessIdentity } from '../src/utils/process-identity.js';
 import {
   pluginSupervisorDir, pluginSupervisorDesiredPath, pluginSupervisorResultPath,
   pluginSupervisorStatePath, readPluginSupervisorDesired, readPluginSupervisorResult,
+  pluginSupervisorSwapJournalPath,
 } from '../src/core/plugins/supervisor-store.js';
 
 const legacy = vi.hoisted(() => ({ alive: false }));
@@ -62,6 +67,32 @@ describe('plugin supervisor lifecycle evidence', () => {
     expect(readPluginSupervisorResult()?.capabilities).toBeUndefined();
     write(pluginSupervisorResultPath(), { revision: '', pid: process.pid, capabilities: 'external-env-inheritance-v1' });
     expect(() => readPluginSupervisorResult()).toThrow('plugin_supervisor_invalid_result');
+  });
+
+  it.each([
+    { phase: 'activation' },
+    { owner: { pid: process.pid, processStart: 'birth' } },
+    { phase: 'activation', owner: { pid: process.pid, processStart: '' } },
+    { phase: 'unknown', owner: { pid: process.pid, processStart: 'birth' } },
+  ])('rejects malformed activation ownership: %j', value => {
+    write(pluginSupervisorSwapJournalPath(), { revision: '', target: '', services: {}, ...value });
+    expect(() => readStandalonePluginSupervisorSwapJournal()).toThrow('plugin_supervisor_invalid_swap_journal');
+  });
+
+  it('distinguishes live, recycled, unreadable and exited activation owners', () => {
+    write(pluginSupervisorSwapJournalPath(), {
+      revision: '', target: '', services: {}, phase: 'activation',
+      owner: { pid: process.pid, processStart: 'birth' },
+    });
+    const journal = readStandalonePluginSupervisorSwapJournal()!;
+    identityOverride.value = 'birth';
+    expect(standalonePluginSupervisorSwapOwnerStatus(journal)).toBe('active');
+    identityOverride.value = 'recycled-pid-birth';
+    expect(standalonePluginSupervisorSwapOwnerStatus(journal)).toBe('dead');
+    identityOverride.value = undefined;
+    expect(standalonePluginSupervisorSwapOwnerStatus(journal)).toBe('unknown');
+    zombiePids.add(process.pid);
+    expect(standalonePluginSupervisorSwapOwnerStatus(journal)).toBe('dead');
   });
 
   it('launches a new host only when no current or proven-live owner exists', () => {
