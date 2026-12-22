@@ -30,7 +30,7 @@ To configure who can trigger direct edits via comments, open **Dashboard → Bot
 
 - `owner` (**Owner**, default): only the bot owner mentioning this bot.
 - `allowed-users` (**Allowed Users**): members of this bot's `allowedUsers` list (including owner) mentioning this bot.
-- `doc-editors` (**Doc Editors**): commenters verified to hold Feishu edit permission on the document when mentioning this bot (fails closed when locked or unverifiable).
+- `doc-editors` (**Doc Editors**): commenters verified to hold Feishu edit permission on the document when mentioning this bot (fails closed when verification is unavailable or the commenter lacks edit access).
 - `always` (**Always Allow**): any commenter mentioning this bot (even with comment-only document access; use only in trusted environments).
 
 The bot makes local changes only in the requested part of this document, without deleting or resolving comments. Mention it again in the same comment thread to retain context, or bind the document to a topic with `/watch-comment` to share one session across the whole document.

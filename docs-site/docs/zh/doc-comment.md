@@ -30,7 +30,7 @@
 
 - `owner`（**Owner**，默认）：仅 bot owner 在评论里 `@bot` 时允许修改。
 - `allowed-users`（**Allowed Users**）：本 bot 的 `allowedUsers` 允许名单成员（含 owner）在评论里 `@bot` 时允许修改。
-- `doc-editors`（**Doc Editors**）：核实评论人拥有该文档的飞书编辑权限且 `@bot` 时允许修改（文档锁定或无法核实时默认拒绝）。
+- `doc-editors`（**Doc Editors**）：核实评论人拥有该文档的飞书编辑权限且 `@bot` 时允许修改（无法核实或确认无编辑权限时默认拒绝）。
 - `always`（**Always Allow**）：任何人在评论里 `@bot` 时均允许修改（即使其本人仅有评论权限，仅建议在受控团队环境使用）。
 
 bot 只修改当前文档中要求的位置，使用局部修改，不删除或解决评论。在同一评论串里接着 @ 它会保留上下文；如果希望整篇文档共用一个会话，可以用 `/watch-comment` 将文档绑到话题。
