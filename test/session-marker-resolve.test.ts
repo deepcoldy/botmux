@@ -4,18 +4,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   advanceAncestorSessionTurn,
+  extractAntigravityConversationIdFromEnv,
   findAncestorSessionMarkerContext,
   findAuthenticatedAncestorSessionContext,
+  findLiveAntigravitySharedSessionMarkerContext,
+  isLiveSessionMarkerProcessZombie,
   markerBelongsToLiveProcess,
   readProcessStartIdentity,
   resolveSessionContext,
 } from '../src/core/session-marker.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import {
   managedOriginCapabilityPath,
   replaceManagedOriginCapabilityFile,
 } from '../src/core/managed-origin-capability.js';
 import {
   __setDarwinLibprocProviderForTest,
+  DARWIN_SZOMB,
   darwinReadParentPid,
   darwinReadProcessLstart,
   formatDarwinProcessLstart,
@@ -563,5 +568,369 @@ describe('Darwin libproc lstart formatting and ancestor walk (#5290)', () => {
     expect(darwinReadProcessLstart(2_000_000_001)).toBeUndefined();
     expect(() => darwinReadParentPid(2_000_000_001)).not.toThrow();
     expect(darwinReadParentPid(2_000_000_001)).toBeUndefined();
+  });
+});
+
+describe('resolveSessionContext() Antigravity shared-server fallback', () => {
+  const CONV_ID = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+  const SUBAGENT_CONV_ID = 'f7425129-8cdf-4cd2-952a-abed5ec354fe';
+  const SHARED = {
+    transport: 'agy-connect',
+    serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+    home: '/home/test',
+  };
+  let dir: string;
+
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'bmx-agy-marker-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  function writeMarker(pid: number, body: Record<string, unknown>): void {
+    const markersDir = join(dir, '.botmux-cli-pids');
+    mkdirSync(markersDir, { recursive: true });
+    writeFileSync(join(markersDir, String(pid)), JSON.stringify(body));
+  }
+
+  it('resolves the unique active agy-connect session and adopts its live thin-client marker turn context', () => {
+    const liveStart = readProcessStartIdentity(process.pid);
+    expect(liveStart).toBeTruthy();
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-shared': {
+        sessionId: 'sid-shared',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    const caller = {
+      requestUserOpenId: 'ou_user_1',
+      requestUserUnionId: 'on_user_1',
+      requestLarkAppId: 'cli_agy_a',
+      senderType: 'user' as const,
+    };
+    writeMarker(process.pid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_turn_live',
+      dispatchAttempt: 2,
+      linkRefMode: 'enabled',
+      trustedCaller: caller,
+      trustedController: caller,
+      procStart: liveStart,
+      capability: 'ab'.repeat(32),
+    });
+
+    // Broken ancestry (startPid=1) + no BOTMUX_SESSION_ID simulates a tool
+    // shell spawned under antigravity-cli-daemon.
+    const ctx = resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    });
+    expect(ctx).toEqual({
+      sessionId: 'sid-shared',
+      turnId: 'om_turn_live',
+      dispatchAttempt: 2,
+      linkRefMode: 'enabled',
+      trustedCaller: caller,
+      trustedController: caller,
+    });
+    expect(ctx).not.toHaveProperty('capability');
+  });
+
+  it('prefers ANTIGRAVITY_ROOT_CONVERSATION_ID over a subagent ANTIGRAVITY_CONVERSATION_ID and fails closed on empty/blank/malformed ROOT', () => {
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-parent': {
+        sessionId: 'sid-parent',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    expect(extractAntigravityConversationIdFromEnv({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: CONV_ID,
+      ANTIGRAVITY_CONVERSATION_ID: SUBAGENT_CONV_ID,
+    })).toBe(CONV_ID);
+
+    // P1-3: ROOT present as empty, whitespace-only, or malformed MUST fail closed
+    // instead of falling back to ANTIGRAVITY_CONVERSATION_ID.
+    for (const badRoot of ['', '   ', 'not-a-uuid']) {
+      expect(extractAntigravityConversationIdFromEnv({
+        ANTIGRAVITY_ROOT_CONVERSATION_ID: badRoot,
+        ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+      })).toBeUndefined();
+      expect(resolveSessionContext(dir, undefined, 1, undefined, {
+        ANTIGRAVITY_ROOT_CONVERSATION_ID: badRoot,
+        ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+      })).toBeNull();
+    }
+
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: CONV_ID,
+      ANTIGRAVITY_CONVERSATION_ID: SUBAGENT_CONV_ID,
+    })).toEqual({ sessionId: 'sid-parent' });
+  });
+
+  it('normalizes uppercase Antigravity UUIDs to match lowercase persisted cliSessionId', () => {
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-upper': {
+        sessionId: 'sid-upper',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID.toLowerCase(),
+        sharedServer: SHARED,
+      },
+    });
+    expect(extractAntigravityConversationIdFromEnv({
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID.toUpperCase(),
+    })).toBe(CONV_ID.toLowerCase());
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID.toUpperCase(),
+    })).toEqual({ sessionId: 'sid-upper' });
+  });
+
+  it('rejects ambiguous multiple live markers for the same session and returns sessionId only', () => {
+    const selfStart = readProcessStartIdentity(process.pid);
+    const parentStart = readProcessStartIdentity(process.ppid);
+    if (!selfStart || !parentStart || process.ppid <= 1 || process.pid === process.ppid) return;
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-shared': {
+        sessionId: 'sid-shared',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    writeMarker(process.pid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_turn_a',
+      procStart: selfStart,
+    });
+    writeMarker(process.ppid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_turn_b',
+      procStart: parentStart,
+    });
+    // Both markers are live with valid birth stamps -> fail closed on turn fields.
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toEqual({ sessionId: 'sid-shared' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('rejects a Linux zombie thin-client marker even when procStart matches', async () => {
+    const { spawn } = await import('node:child_process');
+    const { isLinuxZombie } = await import('../src/utils/process-identity.js');
+    // Spawn a tiny Python holder that forks an immediate-exit child without
+    // reaping it until stdin closes, producing a real Linux 'Z' zombie PID.
+    const holder = spawn('python3', [
+      '-c',
+      'import os, sys\npid = os.fork()\nif pid == 0:\n  os._exit(0)\nprint(pid, flush=True)\nsys.stdin.read()\nos.waitpid(pid, 0)\n',
+    ], { stdio: ['pipe', 'pipe', 'ignore'] });
+    try {
+      const zpidText = await new Promise<string>((resolve, reject) => {
+        let buf = '';
+        holder.stdout.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('\n')) resolve(buf.trim());
+        });
+        holder.on('error', reject);
+      });
+      const zpid = Number(zpidText);
+      expect(Number.isSafeInteger(zpid) && zpid > 1).toBe(true);
+      // Wait briefly for child to transition to Z state.
+      const deadline = Date.now() + 2_000;
+      while (!isLinuxZombie(zpid) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 10));
+      }
+      expect(isLinuxZombie(zpid)).toBe(true);
+      const zombieStart = readProcessStartIdentity(zpid);
+      expect(zombieStart).toBeTruthy();
+
+      seedPersistedSessionRows(dir, 'cli_agy_a', {
+        'sid-shared': {
+          sessionId: 'sid-shared',
+          status: 'active',
+          cliId: 'antigravity',
+          cliSessionId: CONV_ID,
+          sharedServer: SHARED,
+        },
+      });
+      writeMarker(zpid, {
+        sessionId: 'sid-shared',
+        turnId: 'om_zombie_turn',
+        dispatchAttempt: 3,
+        procStart: zombieStart,
+      });
+
+      // Zombie PID has matching procStart, yet MUST be rejected for turn fields.
+      expect(resolveSessionContext(dir, undefined, 1, undefined, {
+        ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+      })).toEqual({ sessionId: 'sid-shared' });
+    } finally {
+      holder.stdin.end();
+      await new Promise<void>(resolve => holder.once('close', () => resolve()));
+    }
+  });
+
+  it('rejects a standalone Antigravity session without agy-connect sharedServer binding', () => {
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-standalone': {
+        sessionId: 'sid-standalone',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+      },
+    });
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toBeNull();
+  });
+
+  it('fails closed when multiple active sessions match the same cliSessionId', () => {
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-1': {
+        sessionId: 'sid-1',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    seedPersistedSessionRows(dir, 'cli_agy_b', {
+      'sid-2': {
+        sessionId: 'sid-2',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+      },
+    });
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toBeNull();
+  });
+
+  it('ignores dead, recycled, or unstamped thin-client markers and returns sessionId only', () => {
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-shared': {
+        sessionId: 'sid-shared',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    // Dead PID
+    writeMarker(999_999_999, {
+      sessionId: 'sid-shared',
+      turnId: 'om_dead',
+      procStart: '12345',
+    });
+    // Recycled PID (live process.pid, wrong procStart)
+    writeMarker(process.pid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_recycled',
+      procStart: '1',
+    });
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toEqual({ sessionId: 'sid-shared' });
+
+    // Unstamped marker on live PID must also be ignored
+    writeMarker(process.pid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_unstamped',
+    });
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toEqual({ sessionId: 'sid-shared' });
+  });
+
+  it('keeps BOTMUX_SESSION_ID authoritative when both env vars are present and recovers turnId only when they name the same session', () => {
+    const liveStart = readProcessStartIdentity(process.pid);
+    expect(liveStart).toBeTruthy();
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-shared': {
+        sessionId: 'sid-shared',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    writeMarker(process.pid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_same_session',
+      procStart: liveStart,
+    });
+    // Different explicit sessionId: stays authoritative and never borrows sid-shared's marker.
+    expect(resolveSessionContext(dir, 'sid-explicit', 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toEqual({ sessionId: 'sid-explicit' });
+
+    // Same sessionId (e.g. second-stage turnId lookup): recovers live thin-client turnId.
+    expect(resolveSessionContext(dir, 'sid-shared', 1, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toEqual({ sessionId: 'sid-shared', turnId: 'om_same_session' });
+  });
+
+  it('findLiveAntigravitySharedSessionMarkerContext returns markerPid and turn tuple without capability', () => {
+    const liveStart = readProcessStartIdentity(process.pid);
+    expect(liveStart).toBeTruthy();
+    seedPersistedSessionRows(dir, 'cli_agy_a', {
+      'sid-shared': {
+        sessionId: 'sid-shared',
+        status: 'active',
+        cliId: 'antigravity',
+        cliSessionId: CONV_ID,
+        sharedServer: SHARED,
+      },
+    });
+    writeMarker(process.pid, {
+      sessionId: 'sid-shared',
+      turnId: 'om_turn_77',
+      dispatchAttempt: 3,
+      linkRefMode: 'enabled',
+      capability: 'must-never-leak',
+      procStart: liveStart,
+    });
+
+    const resolved = findLiveAntigravitySharedSessionMarkerContext(dir, undefined, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    });
+    expect(resolved).toEqual({
+      sessionId: 'sid-shared',
+      turnId: 'om_turn_77',
+      dispatchAttempt: 3,
+      linkRefMode: 'enabled',
+      markerPid: process.pid,
+    });
+    expect((resolved as Record<string, unknown>)?.capability).toBeUndefined();
+
+    // Conflicting explicit envSessionId fails closed.
+    expect(findLiveAntigravitySharedSessionMarkerContext(dir, 'sid-other', {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
+    })).toBeNull();
+  });
+
+  it('classifies Darwin SZOMB and missing BSD info as zombie/exited in isLiveSessionMarkerProcessZombie', () => {
+    expect(isLiveSessionMarkerProcessZombie(4242, {
+      platform: 'darwin',
+      darwinReadBsdInfoFn: () => ({ status: DARWIN_SZOMB }),
+    })).toBe(true);
+    expect(isLiveSessionMarkerProcessZombie(4242, {
+      platform: 'darwin',
+      darwinReadBsdInfoFn: () => undefined,
+    })).toBe(true);
+    expect(isLiveSessionMarkerProcessZombie(4242, {
+      platform: 'darwin',
+      darwinReadBsdInfoFn: () => ({ status: 2 }),
+    })).toBe(false);
+    expect(isLiveSessionMarkerProcessZombie(4242, {
+      platform: 'linux',
+      isLinuxZombieFn: () => true,
+    })).toBe(true);
+    expect(isLiveSessionMarkerProcessZombie(4242, {
+      platform: 'linux',
+      isLinuxZombieFn: () => false,
+    })).toBe(false);
   });
 });

@@ -85,6 +85,17 @@ export function replyFooterSessionSegment(sessionName: string | undefined, short
   return `${d}${sessionName}${d}`;
 }
 
+/** 早先打用途标记时会和会话名定界符连成一串，留下两种错位；换名和重新打标前先还原：
+ *  - 只有会话名的页脚打过两次标，签名写了两遍（4 + 4 + 左定界符 2），还原成 4 + 2；
+ *  - 名字在末尾时右定界符与标记（12–14 个）相连，再打一次标还会丢掉右定界符。两种都补回右定界符和间隔；
+ *    14 个时可能是「2 + 12」或「丢了 2 剩 14」，按前者处理，重新打标会整段换掉标记，不受影响。 */
+export function repairReplyFooterSessionName(content: string): string {
+  return content
+    .replace(/(?<!\u2063)\u2063{10}(?=[^\u2063<>\s][^\u2063<>]*\u2063\u2063(?!\u2063))/g, '\u2063'.repeat(6))
+    .replace(/((?<!\u2063)(?:\u2063{4})?\u2063\u2063[^\u2063<>\s][^\u2063<>]*)(\u2063{12,16})(?!\u2063)/g, (_m, name: string, run: string) =>
+      `${name}${REPLY_FOOTER_SESSION_NAME_DELIMITER} ${run.length >= 14 ? run.slice(2) : run}`);
+}
+
 /** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。 */
 export function hasReplyFooterSessionName(content: string): boolean {
   return SESSION_NAME_SEGMENT_PROBE_RE.test(content);
@@ -103,7 +114,7 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     if (!node || typeof node !== 'object') return;
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
-      const next = record.content.replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
+      const next = repairReplyFooterSessionName(record.content).replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
         const shortId = id ?? fallbackShortSessionId;
         return shortId ? `${sep ?? ''}sid: ${shortId}` : '';
       });

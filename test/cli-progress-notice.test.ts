@@ -427,7 +427,7 @@ describe('worker progress observation independent of display cap', () => {
         CODEX_APP_CONTROL_ENDPOINT_RETRY_MS: 1000, queueMicrotask: vi.fn(),
         settleCodexAppCompactBeforeGenerationChange: vi.fn(), clearCodexAppInterruptTarget: vi.fn(),
         failPendingAtomcodeControlRequests: vi.fn(), failPendingOnlyLoopsControlRequests: vi.fn(),
-        codexAppPendingDaemonAcks: new Map(),
+        codexAppPendingDaemonAcks: new Map(), managedOriginAppliedAcks: new Map(),
       };
       const accept = loadWorkerFunction('acceptCodexAppControlSocket', scope);
       const marker = loadWorkerFunction('handleTrustedCodexAppMarker', scope);

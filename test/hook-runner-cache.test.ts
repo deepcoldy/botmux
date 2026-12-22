@@ -10,7 +10,10 @@ describe('loadHookConfigs mtime cache', () => {
     ]);
     let stat = { mtimeMs: 1000, size: files.get('/tmp/hooks.json')!.length };
 
-    vi.doMock('node:fs', () => ({
+    vi.doMock('node:fs', async (importOriginal) => ({
+      // Keep transitive imports (wiki/path canonicalization and audit stores)
+      // loadable while replacing only the three methods this cache test uses.
+      ...(await importOriginal<typeof import('node:fs')>()),
       existsSync: vi.fn((path: string) => files.has(path)),
       readFileSync: vi.fn((path: string) => {
         reads.push(path);

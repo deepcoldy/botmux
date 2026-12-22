@@ -2,6 +2,7 @@
   "test/adopt-live-enrich-confirm.test.ts",
   "test/api-only-mode-wiring.test.ts",
   "test/card-prefs-auto-start.test.ts",
+  "test/dashboard-locale-loading.test.ts",
   "test/dashboard-route-lifecycle.test.ts",
   "test/hook-runner-cache.test.ts",
   "test/lark-upload.test.ts",

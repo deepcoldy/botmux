@@ -39,10 +39,16 @@ export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
       if (workingDir) args.push('--cwd', workingDir);
       if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
       if (model?.trim()) args.push('--model', model.trim());
-      // Wire-level guard mirrors the terminal adapter: -thinking ids and
-      // parenthesized-tier labels reject standalone --effort even if a stale
-      // snapshot still carries a level.
-      if (reasoningEffort && !antigravityModelDisallowsEffortFlag(model)) args.push('--effort', reasoningEffort);
+      // Wire-level guard mirrors the terminal adapter: -thinking ids,
+      // parenthesized/hyphenated tier labels and orchestrator ids reject
+      // standalone --effort even if a stale snapshot still carries a level; and
+      // only the verified low/medium/high set is forwarded so a legacy
+      // xhigh/max/ultra cannot reach the runner's thought_level validation.
+      if (reasoningEffort
+          && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')
+          && !antigravityModelDisallowsEffortFlag(model)) {
+        args.push('--effort', reasoningEffort);
+      }
       return args;
     },
     resumeRequiresCliSessionId: true,

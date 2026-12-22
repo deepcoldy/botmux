@@ -117,6 +117,12 @@ on:
       - 'test/unit-global-setup.ts'
       - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
+      - 'test/helpers/dashboard-i18n-register.ts'
+      - 'src/dashboard/web/i18n.ts'
+      - 'src/dashboard/web/i18n-zh.ts'
+      - 'src/dashboard/web/i18n-en.ts'
+      - 'src/dashboard/web/bytedcli-config-messages.ts'
+      - 'src/services/oncall-improvement/cli-diagnostics.ts'
   push:
     branches:
       - master
@@ -211,6 +217,12 @@ on:
       - 'test/unit-global-setup.ts'
       - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
+      - 'test/helpers/dashboard-i18n-register.ts'
+      - 'src/dashboard/web/i18n.ts'
+      - 'src/dashboard/web/i18n-zh.ts'
+      - 'src/dashboard/web/i18n-en.ts'
+      - 'src/dashboard/web/bytedcli-config-messages.ts'
+      - 'src/services/oncall-improvement/cli-diagnostics.ts'
 
 permissions:
   contents: read
