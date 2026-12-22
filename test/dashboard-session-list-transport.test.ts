@@ -19,16 +19,29 @@ const giantFields = {
 };
 
 describe('session list transport', () => {
-  it('omits large list-only payloads without mutating rows or changing single detail', () => {
+  it('drops heavy fields and full transcripts but keeps compact card snippets', () => {
     const source = [{ sessionId: 's1', title: 'kept', ...giantFields }];
     for (const view of ['board', 'closed']) {
       const projected = projectSessionRowsForList(source, view);
-      expect(projected[0]).toEqual({ sessionId: 's1', title: 'kept', previewUserAvailable: true, previewBotAvailable: true });
+      // Compact one-line snippets stay so cards render their summary at first
+      // paint; only full transcripts and heavy structures are omitted.
+      expect(projected[0]).toEqual({
+        sessionId: 's1', title: 'kept',
+        previewUserText: 'short-user-preview', previewBotText: 'short-bot-preview',
+        previewUserAvailable: true, previewBotAvailable: true,
+      });
       expect(JSON.stringify(projected)).not.toContain('full-user-preview');
+      expect(JSON.stringify(projected)).not.toContain('full-bot-preview');
+      expect(JSON.stringify(projected)).not.toContain('routing-context');
     }
     expect(projectSessionRowsForList(source, 'single')).toBe(source);
     expect(projectSessionRowsForList(source, null)).toBe(source);
     expect(source[0]).toMatchObject(giantFields);
+  });
+
+  it('does not invent availability markers for empty previews', () => {
+    const projected = projectSessionRowsForList([{ sessionId: 's1' }], 'board');
+    expect(projected[0]).toEqual({ sessionId: 's1' });
   });
 
   it('round-trips nested values, nulls, negative numbers, absent fields and marker-shaped objects', () => {

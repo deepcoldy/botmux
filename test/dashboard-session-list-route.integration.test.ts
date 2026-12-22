@@ -183,9 +183,11 @@ describe('Dashboard session list route', () => {
     expect(board.body).toMatchObject({ closedTotal: 60, closedCursor: expect.any(String) });
     const boardLive = board.body.sessions.find((row: Row) => row.sessionId === 'live-1');
     for (const key of ['replyTargets', 'turnReplyContexts', 'codexAppDispatchLedger',
-      'previewUserText', 'previewUserFullText', 'previewBotText', 'previewBotFullText']) {
+      'previewUserFullText', 'previewBotFullText']) {
       expect(boardLive).not.toHaveProperty(key);
     }
+    // Compact capped snippets stay in the list so cards render first-paint summaries.
+    expect(boardLive).toMatchObject({ previewUserText: 'short user', previewBotText: 'short bot' });
     const single = await list('?view=single&sessionId=live-1');
     expect(single.body.sessions).toHaveLength(1);
     expect(single.body.sessions[0]).toMatchObject({

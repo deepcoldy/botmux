@@ -105,7 +105,7 @@ describe("groups matrix snapshot", () => {
     expect(build).toHaveBeenCalledTimes(2);
   });
 
-  it("allows one trailing post-invalidation build and never lets later force accept the old build", async () => {
+  it("coalesces post-invalidation reads into one trailing build and never accepts the old generation", async () => {
     const { build, builds } = controlledBuild();
     const snapshot = createGroupsMatrixSnapshot(build);
 
@@ -115,34 +115,28 @@ describe("groups matrix snapshot", () => {
 
     const oldForced = snapshot.get({ force: true });
     snapshot.invalidate();
-    const staleA = snapshot.get();
-    const staleB = snapshot.get();
-    await expect(Promise.all([staleA, staleB])).resolves.toEqual([
-      matrix("Initial"),
-      matrix("Initial"),
-    ]);
 
+    // A write-driven invalidation is a read-your-writes barrier: plain reads
+    // await the current-generation build instead of the pre-write value, and
+    // concurrent readers share one trailing build.
+    const readA = snapshot.get();
+    const readB = snapshot.get();
     const forcedA = snapshot.get({ force: true });
     const forcedB = snapshot.get({ force: true });
-    let forcedSettled = false;
-    void forcedA.then(() => {
-      forcedSettled = true;
-    });
     expect(build).toHaveBeenCalledTimes(2);
 
     builds[1]!.resolve(matrix("Old generation"));
     await expect(oldForced).resolves.toEqual(matrix("Old generation"));
+    // The obsolete success cannot satisfy the barriers; the trailing current
+    // generation build has started.
     expect(build).toHaveBeenCalledTimes(3);
-    await Promise.resolve();
-    expect(forcedSettled).toBe(false);
-
-    // The obsolete success is still only stale data; it cannot satisfy readers
-    // while the post-invalidation build is pending.
-    await expect(snapshot.get()).resolves.toEqual(matrix("Old generation"));
-    expect(build).toHaveBeenCalledTimes(3);
+    const readC = snapshot.get();
 
     builds[2]!.resolve(matrix("Post invalidation"));
-    await expect(Promise.all([forcedA, forcedB])).resolves.toEqual([
+    await expect(Promise.all([readA, readB, forcedA, forcedB, readC])).resolves.toEqual([
+      matrix("Post invalidation"),
+      matrix("Post invalidation"),
+      matrix("Post invalidation"),
       matrix("Post invalidation"),
       matrix("Post invalidation"),
     ]);
@@ -161,7 +155,7 @@ describe("groups matrix snapshot", () => {
 
     const oldForced = snapshot.get({ force: true });
     snapshot.invalidate();
-    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    const barrier = snapshot.get();
     const currentForced = snapshot.get({ force: true });
 
     const error = new Error("obsolete failure");
@@ -171,6 +165,7 @@ describe("groups matrix snapshot", () => {
     expect(build).toHaveBeenCalledTimes(3);
 
     builds[2]!.resolve(matrix("Current generation"));
+    await expect(barrier).resolves.toEqual(matrix("Current generation"));
     await expect(currentForced).resolves.toEqual(matrix("Current generation"));
   });
 
@@ -188,16 +183,18 @@ describe("groups matrix snapshot", () => {
 
     const oldForced = snapshot.get({ force: true });
     snapshot.invalidate();
+    const barrier = snapshot.get();
     builds[1]!.reject(new Error("obsolete failure"));
     await expect(oldForced).resolves.toEqual(matrix("Initial"));
-    expect(build).toHaveBeenCalledTimes(2);
-
-    time = 10;
-    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
     expect(build).toHaveBeenCalledTimes(3);
-    const currentForced = snapshot.get({ force: true });
+
+    // The obsolete rejection must not arm the retry throttle: the trailing
+    // current-generation build already runs and is satisfied by its result.
+    time = 10;
     builds[2]!.resolve(matrix("Current generation"));
-    await expect(currentForced).resolves.toEqual(matrix("Current generation"));
+    await expect(barrier).resolves.toEqual(matrix("Current generation"));
+    await expect(snapshot.get()).resolves.toEqual(matrix("Current generation"));
+    expect(build).toHaveBeenCalledTimes(3);
   });
 
   it("serves the last successful snapshot when a current refresh fails", async () => {
@@ -237,11 +234,14 @@ describe("groups matrix snapshot", () => {
     expect(build).toHaveBeenCalledTimes(2);
 
     snapshot.invalidate();
-    await expect(snapshot.get()).resolves.toEqual(matrix("Initial"));
+    const afterInvalidate = snapshot.get();
     expect(build).toHaveBeenCalledTimes(3);
     const forced = snapshot.get({ force: true });
     builds[2]!.resolve(matrix("Recovered"));
-    await expect(forced).resolves.toEqual(matrix("Recovered"));
+    await expect(Promise.all([afterInvalidate, forced])).resolves.toEqual([
+      matrix("Recovered"),
+      matrix("Recovered"),
+    ]);
   });
 
   it("keeps the original fresh TTL when a forced refresh fails before expiry", async () => {

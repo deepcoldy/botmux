@@ -2,13 +2,21 @@
 
 export const SESSIONS_PACKED_ACCEPT = 'application/vnd.botmux.sessions-packed+json';
 
+/**
+ * Heavy list-only fields. The four preview texts are NOT all dropped: the
+ * compact ones (`previewUserText` <=120 / `previewBotText` <=220 chars, already
+ * capped by the preview builder) are exactly the one-line summaries the board
+ * cards render at first paint, so they stay. Only the full-length transcripts
+ * (up to 4,000 chars each) and the large reply/dispatch structures are omitted;
+ * the browser hydrates the full texts on hover/focus via `view=single`.
+ * Anonymous redaction runs upstream in `projectSessionsForAudience`, which
+ * strips every preview field for `anonymous` before this projection.
+ */
 const LIST_OMITTED_FIELDS = new Set([
   'replyTargets',
   'turnReplyContexts',
   'codexAppDispatchLedger',
-  'previewUserText',
   'previewUserFullText',
-  'previewBotText',
   'previewBotFullText',
 ]);
 

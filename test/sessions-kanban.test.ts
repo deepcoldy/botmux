@@ -230,6 +230,24 @@ describe('SessionsKanbanView history preview hotspot', () => {
     expect(hydrate).toHaveBeenCalledWith(row.sessionId);
   });
 
+  it('renders retained compact snippets on first paint and still hydrates full text on hover', () => {
+    vi.useFakeTimers();
+    const hydrate = vi.spyOn(store, 'ensureSessionPreview').mockResolvedValue();
+    // Shape produced by projectSessionRowsForList after the compact-retention fix:
+    // compact fields survive, full transcripts are omitted.
+    const row = {
+      ...PREVIEW_ROW,
+      previewUserFullText: undefined, previewBotFullText: undefined,
+      previewUserAvailable: true, previewBotAvailable: true,
+      capabilities: { history: true },
+    };
+    const renderer = renderKanban([row]);
+    const preview = previewNode(renderer);
+    expect(preview.props.children).toBe(PREVIEW_ROW.previewBotText);
+    act(() => { preview.props.onPointerEnter({ pointerType: 'mouse' }); });
+    expect(hydrate).toHaveBeenCalledWith(row.sessionId);
+  });
+
   it('falls back to a read-only preview paragraph when history is unsupported and keeps card details click', () => {
     vi.useFakeTimers();
     const onDetails = vi.fn();

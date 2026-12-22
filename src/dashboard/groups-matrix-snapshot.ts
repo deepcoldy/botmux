@@ -176,17 +176,33 @@ export function createGroupsMatrixSnapshot(
   let trailingRefresh: Promise<GroupsMatrix> | null = null;
   let retryAfter = 0;
   let generation = 0;
+  // Set by an explicit write-driven invalidate(). Unlike TTL soft expiry, a
+  // mutation is a read-your-writes barrier: the next read must await a
+  // current-generation build instead of serving the pre-write matrix.
+  let hardInvalidated = false;
 
   const startRefresh = (): Promise<GroupsMatrix> => {
     const startedGeneration = generation;
-    const promise: Promise<GroupsMatrix> = build()
+    // Wrap the loader so a synchronous throw becomes a rejected promise and
+    // flows through the fallback `.catch` (last-good snapshot) instead of
+    // escaping the read call.
+    let loaded: Promise<GroupsMatrix>;
+    try {
+      loaded = Promise.resolve(build());
+    } catch (error) {
+      loaded = Promise.reject(error);
+    }
+    const promise: Promise<GroupsMatrix> = loaded
       .then((matrix) => {
         cached = {
           matrix,
           presentationByChatId: presentationMap(matrix),
           validUntil: startedGeneration === generation ? now() + ttlMs : 0,
         };
-        if (startedGeneration === generation) retryAfter = 0;
+        if (startedGeneration === generation) {
+          retryAfter = 0;
+          hardInvalidated = false;
+        }
         return matrix;
       })
       .catch((error: unknown) => {
@@ -224,6 +240,10 @@ export function createGroupsMatrixSnapshot(
   const get = async (getOptions: { force?: boolean } = {}): Promise<GroupsMatrix> => {
     if (!getOptions.force && cached && cached.validUntil > now()) return cached.matrix;
 
+    // A write-driven invalidation is a read-your-writes barrier: await the
+    // current-generation build. TTL soft expiry below still serves stale.
+    if (!getOptions.force && hardInvalidated) return ensureCurrentGenerationRefresh();
+
     if (!cached || getOptions.force) return ensureCurrentGenerationRefresh();
     if (now() < retryAfter) return cached.matrix;
 
@@ -249,6 +269,7 @@ export function createGroupsMatrixSnapshot(
     invalidate() {
       generation += 1;
       retryAfter = 0;
+      hardInvalidated = true;
       if (cached) cached.validUntil = 0;
     },
     peekPresentation() {

@@ -121,11 +121,14 @@ function sessionPreviewSignature(row: Record<string, unknown>, observation: numb
 }
 
 function sessionPreviewNeedsHydration(row: Record<string, unknown>): boolean {
-  const userMissing = !!(row.previewUserAt || row.previewUserAvailable)
-    && row.previewUserText === undefined && row.previewUserFullText === undefined;
-  const botMissing = !!(row.previewBotAt || row.previewBotAvailable)
-    && row.previewBotText === undefined && row.previewBotFullText === undefined;
-  return userMissing || botMissing;
+  // The list keeps the compact one-line snippets but omits the full transcripts.
+  // Hydrate whenever a preview signal exists and the full text is absent; an
+  // explicit `null` (cleared by SSE) is not `undefined` and must not refetch.
+  const userSignal = !!(row.previewUserAt || row.previewUserAvailable || row.previewUserText);
+  const botSignal = !!(row.previewBotAt || row.previewBotAvailable || row.previewBotText);
+  const userMissingFull = userSignal && row.previewUserFullText === undefined;
+  const botMissingFull = botSignal && row.previewBotFullText === undefined;
+  return userMissingFull || botMissingFull;
 }
 
 export class Store {
