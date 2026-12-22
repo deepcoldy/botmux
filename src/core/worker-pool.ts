@@ -226,7 +226,7 @@ import { notePromptCacheKeepalivePersistentReattach, notePromptCacheKeepaliveRes
 import { settleAutoCompactSafeComposerRefusal } from './auto-compact.js';
 import { IDLE_AUTO_COMPACT_MAX_ATTEMPTS, IDLE_AUTO_COMPACT_TURN_PREFIX, clearIdleAutoCompactStretch, idleAutoCompactMinutes, invalidateIdleAutoCompactRetryForTurn, noteIdleAutoCompactDirectInput, noteIdleAutoCompactTranscriptClock, noteIdleAutoCompactRefused, noteIdleAutoCompactScreenStatus, noteIdleAutoCompactTurnEnded, supportsIdleAutoCompact } from './idle-auto-compact.js';
 import { parseUnattendedInputRefusal } from './unattended-input-refusal.js';
-import { getCardFooterExtensionSegments } from '../services/card-footer-extension.js';
+import { mergeCardFooterExtensionSegments } from '../services/card-footer-extension.js';
 import { cleanupTraexAskHooks, installHook } from '../adapters/hook-installer.js';
 import { cursorUsageHookCommand, hookCommandFor } from '../adapters/hook-command.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -1027,13 +1027,13 @@ export function getDaemonSessionUsageSnapshot(
     const larkAppId = ds.larkAppId ?? ds.session.larkAppId;
     if (larkAppId) {
       const bot = getBot(larkAppId);
-      const extensionSegments = getCardFooterExtensionSegments(
+      return mergeCardFooterExtensionSegments(
         // 结果按 bot（larkAppId）共享：环境也必须是 bot 级的，不能取本会话的
         // effectiveCliId——同一 bot 不同会话用不同 CLI 时，变量会在刷新间跳变。
+        snapshot,
         { larkAppId, cliId: bot.config.cliId, botName: bot.config.name },
         bot.config.cardFooterExtension,
       );
-      if (extensionSegments) return { ...snapshot, extensionSegments };
     }
   } catch { /* best-effort */ }
   return snapshot;

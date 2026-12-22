@@ -633,6 +633,43 @@ describe('reply footer tokens, custom template, and per-reply extra', () => {
     }
   });
 
+  it('preserves the signature and purpose carrier when stripping adjacent sessions AFTER stamping', () => {
+    // Regression for the mark→strip order (the real outbound order): the purpose
+    // stamp moves the 4-char signature to the front and appends a 12-char
+    // runtime carrier. Stripping adjacent `{session}{session}` must collapse only
+    // the name run and keep both carriers intact so projection still resolves.
+    const invisibleRuns = (content: string): number[] =>
+      (content.match(/⁣+/g) ?? []).map(run => Array.from(run).length);
+    for (const template of ['{session}{session}', '{session}{session}{session}']) {
+      const marked = markGroupContextCardPurpose(
+        buildCanonicalFinalReplyCard({
+          markdown: 'BODY',
+          brand: '',
+          locale: 'zh',
+          usage: tokenUsage,
+          presentation: replyFooterPresentation(
+            normalizeReplyFooter({ replyFooterTemplate: template }),
+            'a1b2c3d4-5678',
+            '敏感会话名',
+          ),
+        }),
+        'runtime',
+      );
+
+      for (const id of ['a1b2c3d4', undefined]) {
+        const stripped = stripReplyFooterSessionName(marked, id);
+        expect(stripped).not.toContain('敏感会话名');
+        const footer = JSON.parse(stripped).body.elements
+          .find((e: any) => e.element_id === 'botmux_reply_footer')!.content as string;
+        // Exactly the moved 4-char signature and the 12-char runtime carrier.
+        expect(invisibleRuns(footer)).toEqual([4, 12]);
+        const projected = projectGroupContextCard(stripped);
+        expect(projected?.kind).toBe('runtime');
+        if (id) expect(footer).toContain('sid: a1b2c3d4');
+      }
+    }
+  });
+
   it('classifies credits/extension as on-demand extras and projects them without context/quota', () => {
     expect(replyFooterTemplateRequirements('{credits} · {extension}').needsExtras).toBe(true);
     expect(replyFooterTemplateRequirements('{model} · {cost}').needsExtras).toBe(false);

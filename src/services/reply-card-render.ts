@@ -117,14 +117,19 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
       const shortId = fallbackShortSessionId;
-      // Fail-closed residual pass: adjacent duplicate segments the structural
-      // regex cannot split are collapsed to one short id (or removed without an
-      // id). This guarantees the `{session}{session}` shape cannot leak a name.
-      const next = record.content.replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
-        const resolvedId = id ?? shortId;
-        return resolvedId ? `${sep ?? ''}sid: ${resolvedId}` : '';
-      }).replace(RESIDUAL_SESSION_RUN_RE, (_m, sep: string | undefined) =>
-        (shortId ? `${sep ?? ''}sid: ${shortId}` : ''));
+      // Adjacent multi-segment runs (`{session}{session}`) MUST be collapsed
+      // before the structural regex runs: the structural parser can mis-split
+      // the four delimiters between adjacent names together with a moved
+      // signature/purpose carrier and then eat carrier characters. The run pass
+      // only matches >=2 directly-adjacent name segments, so single-name and
+      // long-prefix/carrier shapes are left for the structural pass below.
+      const next = record.content
+        .replace(RESIDUAL_SESSION_RUN_RE, (_m, sep: string | undefined) =>
+          (shortId ? `${sep ?? ''}sid: ${shortId}` : ''))
+        .replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
+          const resolvedId = id ?? shortId;
+          return resolvedId ? `${sep ?? ''}sid: ${resolvedId}` : '';
+        });
       if (next !== record.content) { record.content = next; changed = true; }
     }
     for (const value of Object.values(record)) visit(value);

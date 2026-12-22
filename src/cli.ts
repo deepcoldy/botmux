@@ -9071,17 +9071,31 @@ async function readCardUsageSnapshotForSend(
       pricing: botPricing,
       preferTranscriptCost: true,
     });
+    // Mirror the daemon snapshot reader: merge bot-level cardFooterExtension
+    // segments so the offline/old-daemon fallback can render `{extension}` (and
+    // the default extension row). Cache-only/non-blocking; best-effort.
+    const mergedWithExtension = (() => {
+      try {
+        const extBot = larkAppId ? getBot(larkAppId) : undefined;
+        if (!extBot) return merged;
+        return mergeCardFooterExtensionSegments(
+          merged,
+          { larkAppId: resolvedLarkAppId ?? larkAppId, cliId: extBot.config.cliId, botName: extBot.config.name },
+          extBot.config.cardFooterExtension,
+        );
+      } catch { return merged; }
+    })();
     if (!showFooterUsage) {
       return {
         ...configuredRuntime,
-        ...selectFooterUsageFields(merged, {
-          includeTokens: showFooterTokens && Boolean(merged.tokens),
-          includeCost: costDisplay !== 'off' && Boolean(merged.cost),
+        ...selectFooterUsageFields(mergedWithExtension, {
+          includeTokens: showFooterTokens && Boolean(mergedWithExtension.tokens),
+          includeCost: costDisplay !== 'off' && Boolean(mergedWithExtension.cost),
           includeExtras: showFooterExtras,
         }),
       };
     }
-    return { ...configuredRuntime, ...merged };
+    return { ...configuredRuntime, ...mergedWithExtension };
   } catch {
     return configuredRuntime;
   }
@@ -12771,6 +12785,7 @@ import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
+import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
 import { sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
