@@ -2564,7 +2564,17 @@ function foldRecord(
     if (next === state) return next;
     return next.hasOpenTurn ? { ...next, lastSubstantiveActivityMs: timestampMs } : next;
   }
-  if (next === state) return next;
+  // A substantive record can fold to the identical state object (e.g. an
+  // empty-content PLANNER_RESPONSE is an error precursor that changes no
+  // field), yet it is still real model activity at `timestampMs`. Skip the
+  // watermark only for records the fold ignores entirely; otherwise an
+  // out-of-order old candidate could hide a newer post-cutoff activity.
+  const trackedActivity = type === 'PLANNER_RESPONSE'
+    || type === 'GENERIC'
+    || type === 'ERROR_MESSAGE'
+    || type === 'ERROR'
+    || type === 'SYSTEM_MESSAGE';
+  if (next === state && !trackedActivity) return next;
   if (
     type === 'SYSTEM_MESSAGE'
     && events.length > eventsBefore
@@ -2572,13 +2582,7 @@ function foldRecord(
   ) {
     return { ...next, lastSubstantiveActivityMs: timestampMs };
   }
-  if (
-    type === 'PLANNER_RESPONSE'
-    || type === 'GENERIC'
-    || type === 'ERROR_MESSAGE'
-    || type === 'ERROR'
-    || type === 'SYSTEM_MESSAGE'
-  ) {
+  if (trackedActivity) {
     const prevMs = state.lastSubstantiveActivityMs;
     const maxMs = prevMs !== undefined ? Math.max(prevMs, timestampMs) : timestampMs;
     return { ...next, lastSubstantiveActivityMs: maxMs };

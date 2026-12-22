@@ -537,4 +537,48 @@ describe('Antigravity shared Server production attach wiring', () => {
       expect(JSON.stringify(emitted)).not.toContain('A_LATE_FINAL_LEAK_AS_B');
     });
   });
+
+  it('advances the activity watermark for an empty-content post-cutoff planner so a later B stays ambiguous', () => {
+    const cutoff = 10_000;
+    withTranscript([
+      user('A', 0, 6_000),
+      // Empty content-only planner at 11s: a real post-cutoff model record
+      // (error precursor) that folds to the same state object.
+      planner('', 2, 11_000),
+      // Physically appended after it but stamped 9s.
+      planner('A_DELAYED_9S_CANDIDATE', 1, 9_000),
+    ], path => {
+      const queue = new CodexBridgeQueue(() => 20_000);
+      queue.setLocalTurns(true, cutoff);
+      const emitted: EmittedTurn[] = [];
+      const { scope } = workerScope(path, queue, emitted, cutoff);
+      const attach = loadWorkerFunction<(rolloutPath: string, mode: 'split-live') => void>(
+        'codexBridgeAttach', scope,
+      );
+      attach(path, 'split-live');
+      expect(scope.structuredBridgeDriverState?.lastSubstantiveActivityMs).toBe(11_000);
+
+      appendFileSync(path, [
+        user('post-attach B', 3, 12_000),
+        planner('A_LATE_FINAL_LEAK_AS_B', 4, 13_000),
+      ].map(record => JSON.stringify(record) + '\n').join(''));
+      const next = scope.structuredBridgeIngestPath(path, scope.codexBridgeOffset, {
+        flushAntigravityTrailingFinal: true,
+      });
+      scope.structuredBridgeDriverState = next.state;
+      scope.codexBridgeOffset = next.newOffset;
+      scope.codexBridgePendingTail = next.pendingTail;
+      queue.ingest(next.events);
+      scope.pruneExpiredStructuredHeadsAndEmit('post-attach B ingest');
+
+      expect(emitted).toContainEqual(expect.objectContaining({
+        isLocal: true,
+        userText: 'post-attach B',
+        finalText: '',
+        terminalStatus: 'ambiguous',
+        terminalErrorCode: 'antigravity_shared_turn_overlap',
+      }));
+      expect(JSON.stringify(emitted)).not.toContain('A_LATE_FINAL_LEAK_AS_B');
+    });
+  });
 });
