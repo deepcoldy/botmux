@@ -6952,8 +6952,17 @@ export async function executeScheduledTask(
     : rawTopicTitle;
 
   if (privateDelivery && resultDelivery) resultDelivery = { ...resultDelivery,
-    position: executionPosition as 'top-level' | 'new-topic' | 'task',
-    ...(topicTitle ? { topicTitle } : {}),
+    // Freeze the output shape with the run so late sends and recovery keep the
+    // same route. Silent personal runs publish only their result, while their
+    // execution conversation still follows the configured isolation position.
+    position: (silent ? 'top-level' : executionPosition) as 'top-level' | 'new-topic' | 'task',
+    ...(topicTitle ? { topicTitle } : !silent && createsOwnTopic ? {
+      topicTitle: resultDelivery.topicTitle
+        // Task names have no title-length limit; keep the generated snapshot
+        // within the result-route budget without splitting Unicode characters.
+        || Array.from(t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)))
+          .slice(0, 200).join(''),
+    } : {}),
   };
 
   // Decide where to route the "🕐 task started" notification and where the
