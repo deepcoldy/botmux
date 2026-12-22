@@ -169,6 +169,45 @@ describe('platform authorization continuation', () => {
     expect(controller.size()).toBe(1);
   });
 
+  it('does not send an expired completion after a newer request already completed on this turn', async () => {
+    let release!: (ok: boolean) => void;
+    refresh.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(controller.size()).toBe(0);
+
+    const newer = vi.fn(async () => undefined);
+    expect(register(async () => ({ ...ready(), requestId: 'cr_2' }), {
+      requestId: 'cr_2', completeCard: newer,
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(newer).toHaveBeenCalledExactlyOnceWith('submitted');
+    expect(controller.size()).toBe(0);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a late refresh notice for rejected requests and other sessions', async () => {
+    let release!: (ok: boolean) => void;
+    refresh.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(300_000);
+
+    expect(register(async () => ready())).toBe(false);
+    expect(register(async () => ready(), { requestId: 'cr_2', isCurrent: () => false })).toBe(false);
+    ds.pendingPrompt = 'temporary';
+    expect(register(async () => ready(), { requestId: 'cr_3' })).toBe(false);
+    ds.pendingPrompt = undefined;
+    const other = { ...ds, session: { ...ds.session, sessionId: 'sess_2' } };
+    expect(register(async () => pending(), { ds: other, deferStart: true })).toBe(true);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(completeCard).toHaveBeenCalledExactlyOnceWith('unconfirmed');
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
   it('reports an uncertain completion when retryable dispatch lasts until the wait window expires', async () => {
     continueAfter.mockResolvedValue('turn_in_progress');
     const status = vi.fn(async () => ready());

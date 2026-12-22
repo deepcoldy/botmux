@@ -56,7 +56,7 @@ interface Wait {
   /** This wait was retired by its own deadline while a refresh was still in
    *  flight. A late successful refresh may then report unconfirmed; a wait
    *  removed by replacement/human supersession never sets this and stays silent. */
-  deadlineRetired?: boolean;
+  deadlineRetired?: RetiredContinuation;
 }
 
 type RetiredContinuationState = 'completed' | 'terminated';
@@ -65,6 +65,8 @@ interface RetiredContinuation {
   state: RetiredContinuationState;
   /** A non-auto completion card is not evidence of a submitted continuation. */
   submitted: boolean;
+  /** Revoked on the next accepted request for this turn, even if it finishes first. */
+  lateRefreshTurn?: string;
 }
 
 interface RegistrationInput extends Omit<Wait, 'until' | 'humanAt' | 'lastInputAt' | 'activated' | 'pendingDeliveries'> {
@@ -94,6 +96,9 @@ export function createPlatformAuthorizationContinuation(deps: {
   const CONTINUED_RETENTION_MS = 24 * 60 * 60_000;
   const keyOf = (wait: Pick<Wait, 'ds' | 'turnId' | 'requestId'>) =>
     JSON.stringify([wait.ds.larkAppId, wait.ds.session.sessionId, wait.turnId, wait.requestId]);
+
+  const turnKeyOf = (wait: Pick<Wait, 'ds' | 'turnId'>) =>
+    JSON.stringify([wait.ds.larkAppId, wait.ds.session.sessionId, wait.turnId]);
 
   function sameTurn(a: Wait, b: Wait): boolean {
     return a.ds.larkAppId === b.ds.larkAppId && a.ds.session.sessionId === b.ds.session.sessionId
@@ -180,8 +185,14 @@ export function createPlatformAuthorizationContinuation(deps: {
     if (wait.refreshed) { void finishWait(wait, 'unconfirmed'); return; }
     // Own deadline retirement while refresh is still pending; the late refresh
     // continuation is allowed to turn this into the uncertain card.
-    wait.deadlineRetired = true;
     drop(wait, 'terminated');
+    if (wait.ready) {
+      const entry = retired.get(keyOf(wait));
+      if (entry) {
+        entry.lateRefreshTurn = turnKeyOf(wait);
+        wait.deadlineRetired = entry;
+      }
+    }
   }
 
   /** Hard deadline callback: settle through the shared expiry decision. */
@@ -215,7 +226,7 @@ export function createPlatformAuthorizationContinuation(deps: {
       // Refresh resumed after the wait left the map. Only its own deadline
       // retirement may still produce the uncertain card; replacement by a newer
       // request (or another supersession) stays silent.
-      if (wait.deadlineRetired && ![...waits.values()].some(other => sameTurn(other, wait))) {
+      if (wait.deadlineRetired?.lateRefreshTurn && retired.get(keyOf(wait)) === wait.deadlineRetired) {
         await finishWait(wait, 'unconfirmed');
       }
       return;
@@ -307,11 +318,16 @@ export function createPlatformAuthorizationContinuation(deps: {
       // delivery that resolves after close must not arm a fresh timer.
       if (closed) return false;
       const nowMs = now();
-      for (const [key, entry] of retired) if (nowMs - entry.at >= CONTINUED_RETENTION_MS) retired.delete(key);
       // Expired waits converge on the same expiry decision as the timers so a
       // refreshed wait still gets its unconfirmed card regardless of which
       // entry point wins the race.
       for (const wait of [...waits.values()]) if (nowMs >= wait.until) expireWait(wait);
+      const turn = turnKeyOf(input);
+      let lateRefresh: RetiredContinuation | undefined;
+      for (const [key, entry] of retired) {
+        if (nowMs - entry.at >= CONTINUED_RETENTION_MS) retired.delete(key);
+        else if (entry.lateRefreshTurn === turn) lateRefresh = entry;
+      }
       const { deferStart = false, ...registration } = input;
       const wait: Wait = {
         ...registration,
@@ -343,8 +359,6 @@ export function createPlatformAuthorizationContinuation(deps: {
         if (sameTurn(other, wait)) {
           const tools = wait.tools;
           if (wait.preserveWiderWait && tools && other.tools?.some(tool => !tools.includes(tool)) && current(other)) return false;
-          // A different request id supersedes this wait. Its deadlineRetired
-          // stays false, so a late successful refresh remains silent.
           drop(other, 'terminated');
         }
       }
@@ -357,7 +371,10 @@ export function createPlatformAuthorizationContinuation(deps: {
       // A deferred delivery has no poll timer, but still expires autonomously so
       // a permanently hung card write cannot retain the request indefinitely.
       schedule(wait, wait.activated ? PLATFORM_AUTHORIZATION_POLL_MS[0] : PLATFORM_AUTHORIZATION_WAIT_MS);
-      return waits.get(key) === wait;
+      // schedule() can still reject a request, e.g. while a prompt is pending.
+      if (waits.get(key) !== wait) return false;
+      if (lateRefresh) delete lateRefresh.lateRefreshTurn;
+      return true;
     },
     /** Lark beforeWrite fence for one in-flight card registration. */
     registrationCurrent(input: RegistrationInput): boolean {
