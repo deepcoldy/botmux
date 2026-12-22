@@ -1353,25 +1353,46 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
   });
 
-  it.each([
-    ['compact hourglass wait', '⏳ 6s'],
-    ['compact hourglass wait with execution timer', '⏳ 6s · ⏱ 1m'],
-    ['legacy localized wait', '等待 6s'],
-    ['compact execution timer', '⏱ 1m'],
-  ])('strips a single-text compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
-    const carrier = '\u2063'.repeat(12);
-    const card = {
-      elements: [
-        [{ tag: 'text', text: '正文内容' }],
-        // Only the 12-char purpose carrier signs the paragraph; the ordinary
-        // four-character footer marker is absent, so the single-text footer
-        // allowlist must recognize compact telemetry shapes by their symbol.
-        [{ tag: 'text', text: `${footerText}${carrier}` }],
-      ],
-    };
+  const carrierFallbackCard = (lastParagraph: string) => ({
+    elements: [
+      [{ tag: 'text', text: '第一段正文' }],
+      // Only the 12-char purpose carrier signs the paragraph; the ordinary
+      // four-character footer marker is absent, so the single-text footer
+      // allowlist is the only thing deciding footer vs body.
+      [{ tag: 'text', text: `${lastParagraph}${'\u2063'.repeat(12)}` }],
+    ],
+  });
 
-    expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
-    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('正文内容');
+  it.each([
+    ['hourglass seconds', '⏳ 6s'],
+    ['hourglass sub-second', '⏳ <1s'],
+    ['hourglass combined units', '⏳ 1h2m3s'],
+    ['hourglass hours+seconds', '⏳ 1h5s'],
+    ['hourglass minutes+seconds', '⏳ 1m30s'],
+    ['hourglass with execution timer', '⏳ 6s · ⏱ 1m'],
+    ['hourglass timer with sid', '⏳ 6s · ⏱ 1m · sid: 1a2b3c4d'],
+    ['execution timer', '⏱ 1m'],
+    ['execution timer combined', '⏱ 8m36s'],
+    ['legacy localized wait', '等待 6s'],
+  ])('strips a valid compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
+    const card = carrierFallbackCard(footerText);
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文');
+  });
+
+  it.each([
+    ['hourglass status word', '⏳ Queued'],
+    ['bold hourglass status', '⏳ **Queued**'],
+    ['localized status prose', '⏳ 等待执行'],
+    ['english status sentence', '⏳ Waiting for a response'],
+    ['ordinary hourglass prose', '⏳ please keep this prose'],
+    ['duration-like prefix plus prose', '⏳ 6s please keep this prose'],
+    ['stopwatch status word', '⏱ Queued'],
+    ['stopwatch ordinary prose', '⏱ please keep this prose'],
+  ])('keeps a symbol-led body paragraph in the carrier fallback: %s', (_label, bodyText) => {
+    const card = carrierFallbackCard(bodyText);
+    expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${bodyText}`);
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toContain(bodyText);
   });
 
   it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {

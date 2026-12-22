@@ -1682,6 +1682,23 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
   return out;
 }
 
+// compactReplyDuration() 的确定取值语法：'<1s'，或按 h/m/s 固定顺序拼接的整数
+// 单位（每个单位至多一次、可缺省，如 1h2m3s / 1h5s / 1m30s / 6s / 0s）。
+// 兜底页脚识别只接受这种确定时长；旧的 `⏳\s*\S.+` 会把「⏳ Queued」「⏳ 等待执行」
+// 这类以符号开头的普通正文末段误判成页脚并删除（复审 P2）。
+const COMPACT_DURATION_SOURCE = [
+  '<1s',
+  '\\d+h(?:\\d+m)?(?:\\d+s)?',
+  '\\d+m(?:\\d+s)?',
+  '\\d+s',
+].join('|');
+// 生产页脚里计时段顺序固定为等待 ⏳ 在前、执行 ⏱ 在后，其后只可能再跟 sid 段。
+const COMPACT_TIMING_FOOTER_RE = new RegExp(
+  `^(?:⏳\\s*(?:${COMPACT_DURATION_SOURCE})(?:\\s*·\\s*⏱\\s*(?:${COMPACT_DURATION_SOURCE}))?|⏱\\s*(?:${COMPACT_DURATION_SOURCE}))`
+  + '(?:\\s*·\\s*sid:\\s*[A-Za-z0-9_-]+)?$',
+  'i',
+);
+
 /** Recognize a Format A last paragraph whose sole signature evidence is a
  * trailing non-media purpose carrier (12–14× U+2063) stamped by
  * `markGroupContextCardPurpose` onto a reply-card footer, distinguishing known
@@ -1725,7 +1742,10 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
     if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
       return true;
     }
-    if (/^(?:sid:\s*[A-Za-z0-9_-]+|⏱\s*\S.+|⏳\s*\S.+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
+    if (COMPACT_TIMING_FOOTER_RE.test(text)) {
+      return true;
+    }
+    if (/^(?:sid:\s*[A-Za-z0-9_-]+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
       return true;
     }
     return false;
