@@ -39738,9 +39738,13 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
           // 应用权限强制。只有飞书权威回答「无权」(false) 才收紧；scope 缺失 /
           // 网络 / 不确定 (null) 不新增拒绝，避免给只开了评论 scope 的存量 bot
           // 误杀升级前能成功的 owner 编辑。
-          if ((await canBotEditDoc(larkAppId, docFile)) === false) {
-            ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
-            sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+          const botEditAuth = await canBotEditDoc(larkAppId, docFile);
+          // 无论鉴权结论是 true/false/null，await 之后都必须无条件重检路由代际
+          // 与订阅重绑：鉴权往返期间文档可能被重绑到新会话，漏掉这一步会让旧
+          // 会话残留本轮 lastCliInput / lastUserPrompt。
+          ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
+          sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+          if (botEditAuth === false) {
             editDecision = decideDocCommentEdit({ ...policyInput, cliActorCanEditDoc: false });
           }
         }
