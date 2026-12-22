@@ -29,7 +29,7 @@ const identity: DispatchLaunchIdentityV1 = {
   cliId: 'codex',
   cliRuntimeDigest: SHA,
   executable: 'codex',
-  backendType: 'pty',
+  backendType: 'tmux',
   codexRpcInput: false,
   existingAppServer: false,
   botConfigDigest: SHA,

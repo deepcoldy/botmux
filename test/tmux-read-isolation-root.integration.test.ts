@@ -25,6 +25,7 @@ import {
   resolveReadIsolationPaneProbe,
 } from '../src/adapters/cli/read-isolation.js';
 import { probePersistentBackendTarget } from '../src/core/persistent-backend.js';
+import { realTmuxBinary } from './helpers/tmux-fence.js';
 
 const TMPDIR = process.env.TMUX_TMPDIR;
 const hasTmux = spawnSync('tmux', ['-V'], { timeout: 3000 }).status === 0;
@@ -33,7 +34,6 @@ const NAME = 'bmx-deadbeef';
 const ENV_KEYS = [
   'PATH',
   'TMUX_TMPDIR',
-  'READ_ISOLATION_TEST_DELEGATE_PATH',
   'READ_ISOLATION_TEST_FALLBACK_SOCKET',
   'READ_ISOLATION_TEST_HOST_SOCKET',
   'READ_ISOLATION_TEST_RECORDED_SOCKET',
@@ -116,14 +116,24 @@ function fallbackLiveTarget(suffix: string) {
   const before = startServer(fallbackSocket);
 
   // Resolve only this unique label's /tmp fallback to the private live server.
-  // Every other invocation is resolved by PATH through the repository's fence.
+  // The real binary is resolved before prepend; every possible socket target,
+  // including the emulated host fallback, stays inside this private fixture.
   const wrapperBin = join(work, 'bin');
   mkdirSync(wrapperBin);
   const wrapper = join(wrapperBin, 'tmux');
+  const realTmux = realTmuxBinary();
+  if (!realTmux) throw new Error('real tmux is required for the read-isolation fallback');
+  const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
   writeFileSync(wrapper, `#!/bin/sh
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = ${quote(wrapper)} ]; then
+  echo 'recursive read-isolation tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE=${quote(wrapper)}
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
 if [ "$1" = "-L" ] && [ "$2" = "$READ_ISOLATION_TEST_LABEL" ] && [ ! -d "$TMUX_TMPDIR" ]; then
   shift 2
-  PATH="$READ_ISOLATION_TEST_DELEGATE_PATH" exec tmux -S "$READ_ISOLATION_TEST_FALLBACK_SOCKET" "$@"
+  exec ${quote(realTmux)} -S "$READ_ISOLATION_TEST_FALLBACK_SOCKET" "$@"
 fi
 if [ -n "$READ_ISOLATION_TEST_TRANSIENT_STATE" ] \\
   && [ "$1" = "-S" ] && [ "$2" = "$READ_ISOLATION_TEST_RECORDED_SOCKET" ] \\
@@ -134,12 +144,11 @@ if [ -n "$READ_ISOLATION_TEST_TRANSIENT_STATE" ] \\
 fi
 if [ "$1" = "-S" ] && [ "$2" = "$READ_ISOLATION_TEST_HOST_SOCKET" ]; then
   shift 2
-  PATH="$READ_ISOLATION_TEST_DELEGATE_PATH" exec tmux -S "$READ_ISOLATION_TEST_FALLBACK_SOCKET" "$@"
+  exec ${quote(realTmux)} -S "$READ_ISOLATION_TEST_FALLBACK_SOCKET" "$@"
 fi
-PATH="$READ_ISOLATION_TEST_DELEGATE_PATH" exec tmux "$@"
+exec ${quote(realTmux)} "$@"
 `);
   chmodSync(wrapper, 0o755);
-  process.env.READ_ISOLATION_TEST_DELEGATE_PATH = originalEnv.get('PATH');
   process.env.READ_ISOLATION_TEST_FALLBACK_SOCKET = fallbackSocket;
   process.env.READ_ISOLATION_TEST_HOST_SOCKET = join('/tmp', `tmux-${uid}`, label);
   process.env.READ_ISOLATION_TEST_RECORDED_SOCKET = recordedSocket;

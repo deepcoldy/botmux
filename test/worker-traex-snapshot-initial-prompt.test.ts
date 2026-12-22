@@ -114,7 +114,7 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     // cfg 上的上下文字段判定。
     sessionStore: { init: vi.fn(), getSessionFresh: vi.fn(() => undefined) },
     sessionLarkTransportEnabled: () => false,
-    config: { daemon: { backendType: 'pty' }, web: { workerHost: '127.0.0.1' } },
+    config: { daemon: { backendType: 'tmux' }, web: { workerHost: '127.0.0.1' } },
     resolveRenderDimensions: () => ({ cols: 160, rows: 50 }),
     log: vi.fn(),
     setCaptureIdentity: noop,
@@ -232,7 +232,7 @@ async function runRealSpawnBody(opts: {
     turnId: opts.turnId ?? 'om_turn_1',
     workingDir: '/tmp/repo',
     cliId: 'traex',
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: opts.initialPrompt,
     ...(opts.cliPathOverride !== undefined ? { cliPathOverride: opts.cliPathOverride } : {}),
     ...(opts.promptCodexAppInput ? { promptCodexAppInput: opts.promptCodexAppInput } : {}),
@@ -253,7 +253,7 @@ async function runRealSpawnBody(opts: {
     backend: null,
     cliSpawnGeneration: 0,
     cliLifetimeNonce: 0,
-    effectiveBackendType: 'pty',
+    effectiveBackendType: 'tmux',
     remoteWsUrl: undefined,
     remoteThreadId: undefined,
     codexRpcEngine: null,
@@ -315,7 +315,7 @@ async function runRealSpawnBody(opts: {
     mkdirSync: noop,
     botHomePath: () => '/tmp/bot-home',
     lstatSync: () => { throw new Error('absent'); },
-    config: { session: { dataDir: '/tmp/bmx-test-data' }, daemon: { backendType: 'pty' }, bypassCodexHookTrust: true, hideCodexRateLimitModelNudge: false },
+    config: { session: { dataDir: '/tmp/bmx-test-data' }, daemon: { backendType: 'tmux' }, bypassCodexHookTrust: true, hideCodexRateLimitModelNudge: false },
     resetAntigravityNativeQuotaLog: noop,
     cancelAntigravityFoldedReconcilePending: noop,
     followBotTraeHome: noop,
@@ -716,7 +716,7 @@ describe('init handler downstream consistency and non-regression', () => {
   function argvProofMessage(): any {
     return {
       type: 'init', sessionId: 'sess-argv-proof', chatId: 'oc_chat', rootMessageId: 'om_argv_proof',
-      turnId: 'om_argv_proof', dispatchAttempt: 1, workingDir: '/tmp/repo', cliId: 'opencode', backendType: 'pty',
+      turnId: 'om_argv_proof', dispatchAttempt: 1, workingDir: '/tmp/repo', cliId: 'opencode', backendType: 'tmux',
       prompt: 'argv proof opening', resume: false, larkAppId: 'app-argv', larkAppSecret: '',
     };
   }
@@ -741,7 +741,7 @@ describe('init handler downstream consistency and non-regression', () => {
     h.scope.noteDeliveredPromptCatalogDelivery = loadWorkerFunction('noteDeliveredPromptCatalogDelivery', h.scope);
     await h.handleInit({
       type: 'init', sessionId: 'sess-grok-argv-resume', chatId: 'oc_chat', rootMessageId: 'om_argv_resume',
-      turnId: 'om_argv_resume', workingDir: '/tmp/repo', cliId: 'grok', backendType: 'pty',
+      turnId: 'om_argv_resume', workingDir: '/tmp/repo', cliId: 'grok', backendType: 'tmux',
       prompt: 'resume with changed catalog', resume: true, cliSessionId: 'native-resume-known',
       larkAppId: 'app-grok', larkAppSecret: '',
     });
@@ -865,7 +865,7 @@ describe('init handler downstream consistency and non-regression', () => {
       turnId: 'om_argv_1',
       workingDir: '/tmp/repo',
       cliId: 'pi',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: rawPrompt,
       resume: false,
       larkAppId: 'app-pi',
@@ -911,7 +911,7 @@ describe('init handler downstream consistency and non-regression', () => {
       turnId: 'om_q_1',
       workingDir: '/tmp/repo',
       cliId: 'traex',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: rawPrompt,
       promptCodexAppInput: rawAppInput,
       resume: false,
@@ -953,7 +953,7 @@ describe('init handler downstream consistency and non-regression', () => {
       turnId: scheduledTurnId,
       workingDir: '/tmp/repo',
       cliId: 'pi',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: rawPrompt,
       resume: false,
       larkAppId: 'app-pi',
@@ -1088,7 +1088,7 @@ describe('init handler downstream consistency and non-regression', () => {
       turnId: 'om_rej_1',
       workingDir: '/tmp/repo',
       cliId: 'traex',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'non-empty incoming prompt',
       resume: false,
       larkAppId: 'app-traex',
@@ -1207,7 +1207,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
       turnId: 'om_cancelled_1',
       workingDir: '/tmp/repo',
       cliId: 'traex',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello',
       resume: false,
       larkAppId: 'app-traex',

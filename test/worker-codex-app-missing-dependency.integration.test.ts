@@ -54,7 +54,7 @@ describe('Codex App worker dependency failure', () => {
       workingDir: dataDir,
       cliId: 'codex-app',
       cliPathOverride: join(dataDir, 'definitely-missing-codex'),
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '<user_message>legacy</user_message>',
       promptCodexAppInput: { text: 'clean visible text' },
       larkAppId: 'app_test',

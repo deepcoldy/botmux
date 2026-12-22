@@ -65,7 +65,7 @@ describe('provider adapters behind the common bot configuration UI',()=>{
     expect(section().findByProps({'data-input':'autoWorktreeNotify'}).props.checked).toBe(enabled);
     const status=section().findAll(node=>node.props.attr?.['data-status']!==undefined)[0];
     expect(status.props.status?.ok).toBe(true);
-    expect(persisted).toMatchObject({cli:'codex',backend:'pty',workingDirectory:root});
+    expect(persisted).toMatchObject({cli:'codex',backend:'hc',workingDirectory:root});
    }
    expect(writes).toHaveLength(3);
   }finally{

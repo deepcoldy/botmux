@@ -247,11 +247,11 @@ export function networkPolicySupportError(input: { platform: string; backendType
   if (input.policy === undefined) return;
   parseSandboxNetworkPolicy(input.policy);
   if (input.platform !== 'linux') return `目标 IP 网络策略（sandboxNetworkPolicy）只支持 Linux，当前平台是 ${input.platform}`;
-  if (input.backendType !== 'pty' || input.adopt || input.existingEndpoint) {
+  if (!['tmux', 'hc'].includes(input.backendType) || input.adopt || input.existingEndpoint) {
     const launch = input.adopt ? `adopt 接管的 ${input.backendType} 会话`
       : input.existingEndpoint ? '外部 App Server 会话'
-        : `${input.backendType} 后端`;
-    return `已配置目标 IP 网络策略，但当前是${launch}；网络策略只支持新建的本地 PTY 会话（不支持 tmux 等持久化后端、远端后端与 adopt）。请把 Bot 后端设为 pty，或清除网络策略`;
+        : `${input.backendType} 后端（沙盒=${sandboxModeLabel(input.sandbox)}）`;
+    return `已配置目标 IP 网络策略，但当前是${launch}；网络策略只支持新建的本地 tmux / hc 会话。两者都通过 botmux 私有启动文件执行完整 bwrap/unshare 包装；远端后端与 adopt 不受控。请把 Bot 后端设为 tmux 或 hc，或清除网络策略`;
   }
   if (input.sandbox !== true && input.sandbox !== 'oncall') return `已配置目标 IP 网络策略，但当前沙盒模式是「${sandboxModeLabel(input.sandbox)}」；网络策略只支持 oncall 沙盒。请把沙盒模式设为 oncall，或清除网络策略`;
 }

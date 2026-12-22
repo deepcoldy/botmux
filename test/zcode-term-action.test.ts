@@ -16,6 +16,7 @@ import { isCriticalInterruptKey, sendCriticalControlKey } from '../src/adapters/
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import { cursorStopLeftParkedFollowUp } from '../src/adapters/cli/cursor.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { createSubmitFailureChainController } from '../src/services/submit-failure-chain.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const source = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
@@ -66,6 +67,9 @@ function harness(
     // structuredBridgeIs predicate; other-CLI tests keep it inert.
     structuredBridgeIs: (id: string) => (opts.doubao ? id === 'doubao' : false),
     codexBridgeQueue: new CodexBridgeQueue(Date.now),
+    submitFailureChains: createSubmitFailureChainController(),
+    argvDurableInitialPromptCompletion: undefined,
+    spawnArgvTurnStartCancelled: false,
     codexBridgeIngest: vi.fn(),
     isPromptReady: false,
     // These are not quota pools; quota recovery must remain inert.

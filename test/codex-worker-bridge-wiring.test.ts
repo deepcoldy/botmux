@@ -92,7 +92,7 @@ describe('zero-prompt capability under the machine-wide sandbox switch', () => {
     child.stderr?.on('data', chunk => logs.push(String(chunk)));
     try {
       child.send({ type: 'init', sessionId: 'zero-prompt-scratch', chatId: 'oc_fixture', rootMessageId: 'om_fixture',
-        workingDir: root, cliId: 'cursor', cliPathOverride: cli, backendType: 'pty', prompt: '', promptInjection: 'none',
+        workingDir: root, cliId: 'cursor', cliPathOverride: cli, backendType: 'tmux', prompt: '', promptInjection: 'none',
         larkAppId: 'app_test', larkAppSecret: 'fixture-secret' } satisfies DaemonToWorker);
       const deadline = Date.now() + 30_000;
       while (!messages.some(m => m.type === 'error' || m.type === 'ready') && Date.now() < deadline) {

@@ -22,6 +22,7 @@ import {
   tmuxFenceShimScript,
   TMUX_SERVER_LOG_BASENAME,
 } from './helpers/tmux-fence.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 const children = new Set<ReturnType<typeof spawn>>();
@@ -89,6 +90,33 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     rmSync(dir, { recursive: true, force: true });
     expect(existsSync(dir)).toBe(false);
   });
+
+  it.skipIf(process.getuid?.() !== 0)('ignores other-uid tmux servers instead of turning their inaccessible fds into private inspection_unknown', () => {
+    const dir = root('/tmp/bmx-reaper-cross-uid-');
+    chmodSync(dir, 0o755);
+    const foreignSocket = join(dir, 'foreign-root-server');
+    const foreignPid = startServer(foreignSocket);
+    const registry = join(dir, 'registry');
+    mkdirSync(registry, { mode: 0o755 });
+    const missingSocket = join(registry, 'missing-private-socket');
+    writeFileSync(join(registry, TMUX_SERVER_LOG_BASENAME), `pending\t${missingSocket}\t99999999\n`);
+    try {
+      const probe = spawnSyncTsEvalWithRepoImports(`
+        import { reapRegisteredTestProcesses } from ${JSON.stringify(join(process.cwd(), 'scripts/test-process-reaper.mjs'))};
+        console.log(JSON.stringify(reapRegisteredTestProcesses(${JSON.stringify(registry)})));
+      `, {
+        uid: 65534,
+        gid: 65534,
+        encoding: 'utf8',
+        env: { ...process.env, HOME: '/tmp', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/tmp' },
+      });
+      expect(probe.status, probe.stderr).toBe(0);
+      expect(JSON.parse(probe.stdout).tmuxFailed, probe.stdout).toEqual([]);
+      expect(alive(foreignPid), 'the unrelated root-owned server must remain untouched').toBe(true);
+    } finally {
+      killPrivateTmuxServer(realTmux!, foreignSocket);
+    }
+  }, 30_000);
 
   it('settles immediately when the query pass found and reaped the server despite other pending clients', () => {
     // Kimi R4 P2-1: the first kill pass finds the server via the pre-kill

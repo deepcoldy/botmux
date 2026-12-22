@@ -1,4 +1,5 @@
 import { isRemoteBackendId, resolvePairedBackendId } from '../core/remote-cli-ids.js';
+import { normalizeBackendType } from '../core/backend-type.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 import { validateCodexConfigHome } from './codex-config-home.js';
 // 直接依赖叶子模块，勿改从 core/reply-delivery 取：reply-delivery import
@@ -16,7 +17,7 @@ export type BotConfigInvariantError =
   | 'existing_app_server_sandbox_conflict'
   | 'invalid_sandbox_network_policy'
   | 'reply_delivery_unsupported'
-  | 'sandbox_network_policy_requires_local_pty_oncall'
+  | 'sandbox_network_policy_requires_local_hc_oncall'
   | 'zero_prompt_unsupported';
 
 function codexBrowserEnabled(entry: any): boolean {
@@ -124,7 +125,8 @@ export function botConfigInvariantError(entry: any, context: BotConfigInvariantC
   try { validateCodexConfigHome(entry); } catch { return 'codex_config_home_conflict'; }
   if (entry.sandboxNetworkPolicy !== undefined) {
     try { parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy); } catch { return 'invalid_sandbox_network_policy'; }
-    if ((entry.sandbox !== true && entry.sandbox !== 'oncall') || (entry.backendType ?? 'pty') !== 'pty' || entry.existingAppServer) return 'sandbox_network_policy_requires_local_pty_oncall';
+    const backendType = normalizeBackendType(entry.backendType) ?? 'tmux';
+    if ((entry.sandbox !== true && entry.sandbox !== 'oncall') || !['tmux', 'hc'].includes(backendType) || entry.existingAppServer) return 'sandbox_network_policy_requires_local_hc_oncall';
   }
   if (codexBrowserEnabled(entry)) {
     if (entry.cliId !== 'codex-app') return 'codex_browser_requires_codex_app';

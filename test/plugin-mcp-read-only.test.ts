@@ -96,7 +96,7 @@ describe('strict sessions with host-approved read-only MCP tools', () => {
     expect(() => manifest()).toThrow(/read.only/i);
   });
   it('allows only a validated read-only snapshot at the strict launch boundary', () => {
-    const input = { platform: 'linux', backendType: 'pty', cliId: 'codex', sandbox: 'oncall', hostMcpEntries: 1 };
+    const input = { platform: 'linux', backendType: 'tmux', cliId: 'codex', sandbox: 'oncall', hostMcpEntries: 1 };
     expect(() => assertBytedcliLaunchSupported(input)).toThrow();
     const snapshot = manifest();
     expect(() => assertBytedcliLaunchSupported({ ...input, hostMcpRuntime: snapshot, hostReadOnlyMcpTools: policy })).not.toThrow();

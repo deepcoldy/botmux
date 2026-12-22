@@ -6,7 +6,7 @@ function bot(larkAppId: string, replyAsOwner: boolean, patch: Record<string, unk
   return {
     larkAppId,
     cliId: 'claude-code',
-    backendType: 'pty',
+    backendType: 'tmux',
     apiOnly: false,
     substituteMode: {
       enabled: true,

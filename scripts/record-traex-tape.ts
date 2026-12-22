@@ -15,11 +15,11 @@
  * Identifying data is removed by scripts/traex-tape-redaction.ts, which refuses
  * to write a tape it cannot prove clean. Review the tape before committing it.
  *
- * Usage: node --import tsx scripts/record-traex-tape.ts [out.json] [prompt...]
- * (node-pty delivers no output under bun, so run it with node.)
+ * Usage: bun scripts/record-traex-tape.ts [out.json] [prompt...]
+ * (Bun.Terminal provides the interactive PTY without a native addon.)
  */
 import { execFileSync } from 'node:child_process';
-import { spawn as ptySpawn } from 'node-pty';
+import { spawn as ptySpawn } from '../src/utils/pty.js';
 import { findTraexRolloutSetByPid } from '../src/services/traex-transcript.js';
 import { createTapeRedactor, isIdleRepaintChunk, measureReplayCells, parseGreetingName, secretTokens, stripAnsi } from './traex-tape-redaction.js';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';

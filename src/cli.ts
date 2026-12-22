@@ -751,7 +751,7 @@ function ensureUniqueBotProcessNames(bots: any[]): void {
 async function cmdServe(args: string[]): Promise<void> {
   const apiOnly = args.includes('--api-only');
   if (!apiOnly) {
-    console.error('Usage: botmux serve --api-only [--port <PORT>] [--bot <local_slug>] [--cli <cliId>] [--backend <tmux|pty>] [--state-dir <DIR>]');
+    console.error('Usage: botmux serve --api-only [--port <PORT>] [--bot <local_slug>] [--cli <cliId>] [--backend <tmux|hc>] [--state-dir <DIR>]');
     console.error('  Only core-only (--api-only) serving is supported. It runs a headless HTTP');
     console.error('  control-API service with no Feishu credentials (for riff sandbox / embedding).');
     process.exit(2);
@@ -770,8 +770,13 @@ async function cmdServe(args: string[]): Promise<void> {
   const workingDir = getOpt('--working-dir') ?? process.env.BOTMUX_CORE_WORKING_DIR;
   const stateDir = getOpt('--state-dir') ?? process.env.BOTMUX_CORE_STATE_DIR;
   const backend = getOpt('--backend') ?? process.env.BOTMUX_CORE_BACKEND;
-  if (backend !== undefined && backend !== 'tmux' && backend !== 'pty') {
-    console.error(`botmux serve --api-only: --backend must be tmux or pty; got: ${backend}`);
+  // Accept the retired `pty` spelling but pass it through RAW to the core-only
+  // child: that entry normalizes pty→hc and records the migration origin, which
+  // the worker needs for the OSC-CLI → tmux redirect. Rewriting to hc here would
+  // destroy the origin before it is tagged.
+  const backendIsLegacyPty = typeof backend === 'string' && backend.trim().toLowerCase() === 'pty';
+  if (backend !== undefined && backend !== 'tmux' && backend !== 'hc' && !backendIsLegacyPty) {
+    console.error(`botmux serve --api-only: --backend must be tmux or hc (legacy pty is accepted and migrated); got: ${backend}`);
     process.exit(2);
   }
 
@@ -2110,9 +2115,9 @@ async function promptEditBotConfig(
   }
 
   printInputHelp('会话后端 backendType', [
-    '可选。pty 更轻量；tmux 支持 adopt 和 Web Terminal 附着；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
-    'hc 基于 herdr-core 运行持久会话，需显式选用，本机要有 herdr-core >= 0.1.19（Linux / macOS，botmux 不自动安装）。',
-    '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；接受 pty / tmux / herdr / zellij / zmx / hc。',
+    '可选。tmux 支持 adopt 和 Web Terminal 附着，是默认后端；hc 基于 herdr-core 运行持久会话，tmux 不可用时会自动准备固定版本兜底；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
+    'hc 需要 herdr-core >= 0.1.19（Linux / macOS）；botmux 会自动释放内嵌版本或下载固定的 0.1.23 到数据目录，也可用 BOTMUX_HC_BIN 指定绝对路径。',
+    '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；新输入接受 tmux / hc / herdr / zellij / zmx；旧配置里的 pty 会自动迁移为 hc。',
   ]);
   input.backendType = await ask(rl, `会话后端 backendType [${formatOptionalValue(bot.backendType)}]: `);
 
@@ -4586,7 +4591,6 @@ async function ensureBotDaemonStarted(
       cliId: phase1.cliId,
       isApiOnly: phase1.isApiOnly,
       isFirstBotTransition: phase1.isFirstBotTransition,
-      ptyOptIn: (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty',
       quiet: opts.quiet,
       installTimeoutMs: 90_000,
       skipFontsDownload: process.env.BOTMUX_FENCED_RUN === '1',
@@ -4762,9 +4766,8 @@ async function printAddBotLiveHint(appId: string): Promise<void> {
 }
 
 /** Wraps `ensureDependencies()`. Fonts are nice-to-have (warn only). tmux is
- *  required since PTY 退役: if it's GENUINELY ABSENT and a bot wants the tmux
- *  backend (and the operator hasn't opted into BACKEND_TYPE=pty), we hard-fail
- *  here — non-zero exit, no pm2 spawn — so an unattended `start`/`restart`
+ *  required since tmux is the default: if it's GENUINELY ABSENT and a bot wants the tmux
+ *  backend and integrated hc cannot be prepared either, we hard-fail here — non-zero exit, no pm2 spawn — so an unattended `start`/`restart`
  *  surfaces the failure instead of bringing up a daemon whose every session
  *  would gate at first message. A present-but-broken tmux (functional probe
  *  flaked) is NOT fatal: the daemon still starts and degrades per-session, so a
@@ -4774,8 +4777,8 @@ async function printAddBotLiveHint(appId: string): Promise<void> {
  *  (shouldHardFailStartupForMissingHc); otherwise a missing hc only warns. */
 async function ensureSystemDependencies(): Promise<void> {
   const {
-    checkHcDependency,
     ensureDependencies,
+    prepareHcDependency,
     reportHcDependency,
     resolveTmuxRequired,
     selectActiveSessionBackendsForEnabledBots,
@@ -4818,8 +4821,6 @@ async function ensureSystemDependencies(): Promise<void> {
     return;
   }
 
-  const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
-
   // The dependency probes above are slow; bots.json and the session store can
   // change while they run (e.g. an active session switches hc→tmux). Build a
   // fresh gate snapshot and, after any extra probes, take the FINAL snapshot so
@@ -4856,8 +4857,8 @@ async function ensureSystemDependencies(): Promise<void> {
       /* keep the skipped report; the gate fails closed */
     }
   }
-  if ((preliminary.botBackends.includes('hc') || hcReport) && !hcReport) {
-    hcReport = checkHcDependency();
+  if ((preliminary.botBackends.includes('hc') || (preliminary.tmuxRequired && !tmuxReport.installed) || hcReport) && !hcReport) {
+    hcReport = await prepareHcDependency();
     reportHcDependency(hcReport);
   }
 
@@ -4878,24 +4879,27 @@ async function ensureSystemDependencies(): Promise<void> {
     finalSnap = readGateSnapshot();
   }
 
+  if (finalSnap.tmuxRequired && !tmuxReport.installed && !hcReport) {
+    hcReport = await prepareHcDependency();
+    reportHcDependency(hcReport);
+  }
+
   if (shouldHardFailStartupForMissingTmux({
     tmuxInstalled: tmuxReport.installed,
     tmuxBinaryPresent: tmuxReport.binaryPresent === true,
     anyBotWantsTmux: finalSnap.tmuxRequired,
-    ptyOptIn,
+    hcAvailable: hcReport?.availability.ok === true,
   })) {
     console.error('');
-    console.error('❌ tmux 未安装，已中止 daemon 启动 —— 默认走 tmux 后端的会话将全部无法运行。');
-    console.error('   请按上方指引安装 tmux 后重试。');
-    console.error('   如确需在没有 tmux 的环境运行，可显式用 PTY 兜底：BACKEND_TYPE=pty botmux start');
-    console.error('   （注意：PTY 会话不跨 daemon 重启存活，仅作应急。）');
+    console.error('❌ tmux 与内置 hc（herdr-core）均不可用，已中止 daemon 启动。');
+    console.error('   请修复 tmux，或允许 botmux 自动准备固定版本的 herdr-core 后重试。');
     console.error('');
     process.exit(1);
   }
 
   if (finalSnap.botBackends.includes('hc') || hcReport) {
     // Probe here if ensureDependencies did not (or the final snapshot newly wants hc).
-    const hc = hcReport ?? checkHcDependency();
+    const hc = hcReport ?? await prepareHcDependency();
     if (!hcReport) reportHcDependency(hc);
     if (shouldHardFailStartupForMissingHc({
       hcAvailable: hc.availability.ok,
@@ -6581,7 +6585,7 @@ function persistentTargetDisplay(target: PersistentBackendTarget): string {
 function buildBackingProbeSnapshot(sessions: readonly SessionData[]): BackingProbeSnapshot {
   const targets: PersistentBackendTarget[] = [];
   for (const session of sessions) {
-    if (isAdoptedSession(session) || session.backendType === 'pty') continue;
+    if (isAdoptedSession(session)) continue;
     const target = sessionPersistentTarget(session);
     if (target) targets.push(target);
   }
@@ -6616,9 +6620,6 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
         ? s.backendType
         : undefined,
     };
-  }
-  if (s.backendType === 'pty') {
-    return { backendType: 'pty', probe: 'missing', label: 'pty' };
   }
   if (s.backendType === 'riff' || s.backendType === 'mojo' || s.backendType === 'remote-runner' || s.backendType === 'orca') {
     // A remote backend or adopted Orca terminal runs outside a Botmux-owned local
@@ -27011,13 +27012,24 @@ switch (command) {
     }
     console.log(getVersion());
     break;
-  case '__pty-smoke': {
+  case '__terminal-smoke': {
     try {
-      const { runNativePtySmoke } = await import('./cli/pty-smoke.js');
-      const result = await runNativePtySmoke();
+      const { runBunTerminalSmoke } = await import('./cli/terminal-smoke.js');
+      const result = await runBunTerminalSmoke();
       process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
     } catch (error) {
-      console.error(`__pty-smoke: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`__terminal-smoke: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+    break;
+  }
+  case '__hc-smoke': {
+    try {
+      const { runHcSmoke } = await import('./cli/hc-smoke.js');
+      const result = await runHcSmoke();
+      process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
+    } catch (error) {
+      console.error(`__hc-smoke: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 1;
     }
     break;

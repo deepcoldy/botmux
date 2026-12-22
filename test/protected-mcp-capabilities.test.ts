@@ -242,14 +242,15 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
   it('requires the fixed local stdio containment profile inputs', () => {
     const base = {
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'hc',
       sandboxMode: 'oncall' as const,
       networkPolicy: contained,
       adopt: false,
     };
     expect(protectedMcpContainmentConfigured(base)).toBe(true);
     expect(protectedMcpContainmentConfigured({ ...base, platform: 'darwin' })).toBe(false);
-    expect(protectedMcpContainmentConfigured({ ...base, backendType: 'tmux' })).toBe(false);
+    expect(protectedMcpContainmentConfigured({ ...base, backendType: 'tmux' })).toBe(true);
+    expect(protectedMcpContainmentConfigured({ ...base, backendType: 'zellij' })).toBe(false);
     expect(protectedMcpContainmentConfigured({ ...base, sandboxMode: 'off' })).toBe(false);
     expect(protectedMcpContainmentConfigured({ ...base, networkPolicy: undefined })).toBe(false);
     expect(protectedMcpContainmentConfigured({ ...base, adopt: true })).toBe(false);
@@ -258,7 +259,7 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
   it('uses the egress-guard profile only for local Linux PTY oncall sessions with frozen targets', () => {
     const base = {
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'hc',
       sandboxMode: 'oncall' as const,
       networkPolicy: undefined,
       protectedHttpEgressPolicy: frozenEgress,
@@ -267,7 +268,7 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
     expect(protectedMcpContainmentConfigured(base)).toBe(true);
     for (const input of [
       { ...base, platform: 'darwin' },
-      { ...base, backendType: 'tmux' },
+      { ...base, backendType: 'zellij' },
       { ...base, sandboxMode: 'off' as const },
       { ...base, adopt: true },
       { ...base, protectedHttpEgressPolicy: undefined },

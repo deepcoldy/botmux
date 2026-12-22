@@ -299,10 +299,10 @@ describe('v3 ephemeral pool contract replies survive a broken IPC channel (#5515
 });
 
 describe('v3WorkerBackendType', () => {
-  it('follows a tmux daemon and keeps PTY for every other backend, never a remote one', () => {
+  it('follows a tmux daemon and uses hc for every other backend, never inheriting a remote one', () => {
     expect(v3WorkerBackendType('tmux')).toBe('tmux');
-    for (const backend of ['pty', 'herdr', 'zellij', 'zmx', 'riff', 'mojo'] as const) {
-      expect(v3WorkerBackendType(backend), backend).toBe('pty');
+    for (const backend of ['pty', 'herdr', 'zellij', 'zmx', 'hc', 'riff', 'mojo', 'remote-runner'] as const) {
+      expect(v3WorkerBackendType(backend), backend).toBe('hc');
     }
   });
 });

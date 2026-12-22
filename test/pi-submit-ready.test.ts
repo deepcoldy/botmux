@@ -23,7 +23,7 @@ describe('pi submit-ready gate (pure state)', () => {
   it('arms only for a fresh, non-adopt, non-reattach Pi spawn on a raw-byte backend', () => {
     const fresh = { cliId: 'pi', adoptMode: false, willReattachPersistent: false, backendType: 'tmux' };
     expect(shouldArmPiSubmitReadyGate(fresh)).toBe(true);
-    for (const backendType of ['pty', 'tmux']) {
+    for (const backendType of ['tmux', 'hc']) {
       expect(shouldArmPiSubmitReadyGate({ ...fresh, backendType })).toBe(true);
     }
     // Snapshot/render-only channels never provably carry the CLI's raw OSC:
@@ -241,7 +241,7 @@ describe('worker first-prompt gate blocks every automatic startup write', () => 
       isFlushing: false,
       durableTurnInFlight: false,
       lastInitConfig: { cliId: 'pi' },
-      effectiveBackendType: 'pty',
+      effectiveBackendType: 'tmux',
       pendingMessages: [{ content: 'first' }], pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null,
       pendingInjections: [], queuedTypeAheadTurns: [], ptyOutputGeneration: { snapshot: () => 1 },
       piSubmitReadyGate: new PiSubmitReadyGate(),

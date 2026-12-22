@@ -46,7 +46,7 @@ export function registerTraexStartupReadinessScenarios(modes: readonly Scenario[
     }
     if (errors.length) throw errors[0];
   }, 120_000);
-  for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+  for (const backendType of ['tmux'] as const) {
     for (const mode of modes) {
       if (mode.startsWith('native-viewport') && backendType !== 'tmux') continue;
       it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
@@ -58,7 +58,7 @@ export function registerTraexStartupReadinessScenarios(modes: readonly Scenario[
   }
 }
 
-async function runScenario(backendType: 'pty' | 'tmux', mode: Scenario): Promise<void> {
+async function runScenario(backendType: 'tmux', mode: Scenario): Promise<void> {
   const modules = workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
   const root = mkdtempSync('/tmp/bmx-traex-startup-');
   const sessionId = randomUUID();

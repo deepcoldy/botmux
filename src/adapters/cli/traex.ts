@@ -770,7 +770,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       `(?:^|[\\n\\r])\\s*[›❯](?!\\s*\\d+\\.)|${TRAEX_CONTEXT_READY_METER_SOURCE}`,
     ),
     // Skeleton composer gate, same cells and regexes as Codex (fork). Real
-    // PTY samples from traex 0.205.1-alpha.3 (node-pty + xterm-headless):
+    // PTY samples from traex 0.205.1-alpha.3 (Bun.Terminal + xterm-headless):
     // the 0.6s frame already draws the `❯ Ask TraeCode CLI …` line and the
     // `100% context left` bar (both match readyPattern above) while the banner
     // cell is still `model:     loading` (directory already resolved); the
