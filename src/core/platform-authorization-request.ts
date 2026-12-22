@@ -217,6 +217,9 @@ export async function askPlatformToAuthorize(
 async function ask(
   args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[],
   d: Deps,onDispatch:()=>void, forcePlatformDm = false,
+  /** Frozen authority snapshot carried into the platform-DM fallback so a
+   * revocation during its re-resolution cannot re-baseline the epoch fence. */
+  frozenAuthority?: { epoch: number; unionEpoch: number },
 ): Promise<PlatformAuthorizationRequestResult> {
   const unionId = args.unionId ?? (args.openId ? await d.unionIdFor(args.botConfig.larkAppId, args.openId) : null);
   if (!unionId) return unavailable('sender union_id unresolved');
@@ -229,10 +232,18 @@ async function ask(
   }
   const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
   const bindingKey = activePlatformCredentialBindingKey(selectedPlatformUrl);
-  const epoch = readCliAuthEpoch(args.openId ?? '');
-  const unionEpoch = readCliAuthEpoch(unionId);
+  const epoch = frozenAuthority?.epoch ?? readCliAuthEpoch(args.openId ?? '');
+  const unionEpoch = frozenAuthority?.unionEpoch ?? readCliAuthEpoch(unionId);
   const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
     && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
+  // The DM fallback re-enters ask() after the in-place card threw. Re-check
+  // the original frozen snapshot after its re-resolution and before issuing
+  // the skipDm=false request; otherwise a revocation inside the fallback's
+  // second union lookup is read as the new baseline and the DM bypasses the
+  // fence. The first request is already gated by its delivery checks.
+  if (forcePlatformDm && (!callerAllowed(args) || !authorityStillCurrent())) {
+    return { kind: 'unavailable', guardRefused: true };
+  }
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
@@ -277,7 +288,10 @@ async function ask(
           if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
           // The platform deduplicates this person/app/tools/scopes request for
           // ten minutes, so the second call reuses requestId and adds its DM.
-          return await ask({ ...args, inPlaceDelivery: undefined }, tools, scopes, d, onDispatch, true);
+          // Carry the first frame's frozen epochs; the recursive ask re-checks
+          // them before the skipDm=false request (see forcePlatformDm guard).
+          return await ask({ ...args, inPlaceDelivery: undefined }, tools, scopes, d, onDispatch, true,
+            { epoch, unionEpoch });
         }
       }
       case 'ready': {

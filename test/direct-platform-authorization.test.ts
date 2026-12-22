@@ -277,6 +277,41 @@ describe('direct platform authorization card', () => {
     expect(continueAfter).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])('keeps the original authority fence across the DM fallback re-resolution (revoked=%s)', async revoked => {
+    const { controller, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    // The in-place card write fails, so ask() takes the platform-DM fallback.
+    ephemeral.mockRejectedValueOnce(new Error('card unavailable'));
+    const skipDm: boolean[] = [];
+    let unionCalls = 0;
+    const send = vi.fn(async (req: { skipDm?: boolean }) => {
+      skipDm.push(req.skipDm === true);
+      return { ok: true as const, status: 'sent' as const, deduped: false, requestId: 'cr_direct', authorizeUrl: URL };
+    });
+    const result = await askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', tools: ['lark-cli'], sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ boundLarkOnDemand: true, continuation: controller, getStatus }),
+    }, {
+      unionIdFor: async () => {
+        unionCalls += 1;
+        // Revocation lands inside the fallback's second union resolution, after
+        // the first frame froze its epoch snapshot and passed its catch check.
+        if (revoked && unionCalls === 2) bumpCliAuthEpoch('on_sender');
+        return 'on_sender';
+      },
+      request: send as any,
+    });
+    if (revoked) {
+      expect(skipDm).toEqual([true]);
+      expect(result).toEqual({ kind: 'unavailable', guardRefused: true });
+      expect(controller.size()).toBe(0);
+    } else {
+      // Positive control: with authority intact the DM fallback still fires.
+      expect(skipDm).toEqual([true, false]);
+      expect(result).toMatchObject({ kind: 'sent' });
+    }
+  });
+
   it('keeps the request union snapshot when the person was unknown at construction', async () => {
     const { controller, getStatus } = realContinuation();
     vi.spyOn(people, 'personOf').mockReturnValue(undefined);
