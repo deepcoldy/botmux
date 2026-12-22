@@ -26,10 +26,13 @@ export function isAntigravityHyphenatedTierModel(model: string | undefined): boo
   return /-(?:low|medium|high|xhigh|max|ultra)$/i.test(model?.trim() ?? '');
 }
 /** Antigravity orchestrator models (`gemini-pro-orchestrator`,
- *  `gemini-pro-orchestrator-neon`, `Orchestrator (Carbon)`, etc.) do not accept
- *  a standalone `--effort` flag (`--effort is not supported for model %q`). */
+ *  `gemini-pro-orchestrator-neon`, `Orchestrator (Carbon)`, and native display
+ *  labels such as `Gemini Orchestrator` / `Native Orchestrator`) do not accept
+ *  a standalone `--effort` flag (`--effort is not supported for model %q`). The
+ *  left boundary accepts whitespace because display labels separate the family
+ *  word with a space rather than a hyphen. */
 export function isAntigravityOrchestratorModel(model: string | undefined): boolean {
-  return /(?:^|[-/])orchestrator(?:$|[-(\s])/i.test(model?.trim() ?? '');
+  return /(?:^|[\s\-/])orchestrator(?:$|[-(\s])/i.test(model?.trim() ?? '');
 }
 /** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
 export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {

@@ -65,6 +65,29 @@ it('omits standalone effort when pinning an Antigravity built-in tier variant an
   expect(__testOnly_sessionAgentConfig(restored, bot).reasoningEffort).toBe('medium');
 });
 
+it('purges an out-of-table Antigravity effort on a base model but keeps it for tier models', () => {
+  // P2-4 regression: the Antigravity keep exemption must be scoped to models that
+  // encode the tier in the id. A legacy ultra on an unsuffixed base model is
+  // refuted by the static table and must be purged from the session row.
+  const bad = agyNoPinFixture('ultra');
+  bot.model = 'gemini-4-neon';
+  const badLaunch = __testOnly_sessionAgentConfig({ ...bad.ds, worker: null }, bot);
+  expect(badLaunch.reasoningEffort).toBeUndefined();
+  expect(store.getOwnedSession(bad.ds.session.sessionId)?.reasoningEffort).toBeUndefined();
+
+  // A mismatched level on a tier model is retained for the switch-back restore,
+  // while this launch still omits --effort via the resolver.
+  const tier = agyNoPinFixture('medium');
+  bot.model = 'gemini-4-neon-high';
+  tier.ds.session.model = 'gemini-4-neon-high';
+  tier.ds.activeModel = 'gemini-4-neon-high';
+  tier.ds.initConfig.model = 'gemini-4-neon-high';
+  const tierLaunch = __testOnly_sessionAgentConfig({ ...tier.ds, worker: null }, bot);
+  expect(tierLaunch.model).toBe('gemini-4-neon-high');
+  expect(tierLaunch.reasoningEffort).toBeUndefined();
+  expect(store.getOwnedSession(tier.ds.session.sessionId)?.reasoningEffort).toBe('medium');
+});
+
 /** A genuinely never-pinned Antigravity session (the shared `fixture()` always
  *  writes a topic-header pin, which updateSession rehydrates onto the row). */
 function agyNoPinFixture(effort: string | undefined = 'medium') {

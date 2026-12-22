@@ -156,6 +156,14 @@ describe('explicit topic launch choice', () => {
     // Positive controls: unsuffixed effort-capable Antigravity models keep the residual level.
     expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon', 'medium')).toBe('medium');
     expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-3.5-flash', 'high')).toBe('high');
+    // Out-of-table legacy levels on a base model are launch-filtered (the saved
+    // session value is preserved by worker-pool, but must not reach argv/ACP).
+    for (const bad of ['xhigh', 'max', 'ultra'] as const) {
+      expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon', bad)).toBeUndefined();
+    }
+    // Space-separated native orchestrator display labels are disallowed too.
+    expect(resolveSessionLaunchEffort(noPin, agy, 'Gemini Orchestrator', 'high')).toBeUndefined();
+    expect(resolveSessionLaunchEffort(noPin, agy, 'Native Orchestrator', 'high')).toBeUndefined();
     // Other CLIs keep their existing no-pin inheritance unchanged.
     expect(resolveSessionLaunchEffort({ session: { cliId: 'codex' } }, { cliId: 'codex' }, 'gpt-6.1-terra', 'medium')).toBe('medium');
   });

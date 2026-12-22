@@ -1902,6 +1902,53 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.env).toBeUndefined();
   });
 
+  it('does not let a stale reasoningEffort post-lock write resurrect after a newer model cleanup', async () => {
+    // P2-1 overlap regression: an older reasoningEffort write whose post-lock
+    // continuation is delayed until after a newer model switch has cleared the
+    // disk effort must not assign the stale level back into live memory. The
+    // memory publication is owned by onCommitted in commit order.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'low' });
+    const appId = 'app_default';
+    const effortSpec = store.findConfigField('reasoningEffort')!;
+    const modelSpec = store.findConfigField('model')!;
+
+    // `node:fs` 的 promises 对象与 file-lock 使用的 node:fs/promises 是同一实现，
+    // 且作为 CJS 互操作对象其属性可被 spy 替换（ESM 命名空间本身不可配置）。
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseOldRelease: () => void = () => {};
+    const oldReleaseHeld = new Promise<void>(resolve => { releaseOldRelease = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest); // perform the real release so the newer write can acquire
+        await oldReleaseHeld;            // pause the older request's post-lock continuation
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const oldWrite = store.applyConfigField(appId, effortSpec, 'medium');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+
+      const newWrite = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+      expect(newWrite.ok).toBe(true);
+      expect(readConfig().reasoningEffort).toBeUndefined();
+      expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+
+      releaseOldRelease();
+      await oldWrite;
+
+      expect(readConfig().reasoningEffort).toBeUndefined();
+      expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseOldRelease();
+    }
+  });
+
   it('rejects reserved env keys (BOTMUX_*/GROK_HOME/CODEX_HOME) instead of silent drop', async () => {
     const { store } = await loaded();
     const spec = store.findConfigField('env')!;

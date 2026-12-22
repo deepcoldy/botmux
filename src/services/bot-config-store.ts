@@ -1307,8 +1307,11 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
-  } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
-    // qoderPermissionMode memory is published in commit order via onCommitted.
+  } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
+      && spec.configKey !== 'reasoningEffort') {
+    // qoderPermissionMode / reasoningEffort memory is published in commit order
+    // via onCommitted. A delayed older effort write must not resurrect a level a
+    // newer model switch already cleared from disk.
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     if (spec.configKey === 'replyCardRecap') {
@@ -1324,6 +1327,10 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'qoderPermissionMode') {
     // Memory is published in commit order via onCommitted (see above); assigning
     // here post-lock could apply an older call after a newer concurrent commit.
+  } else if (spec.configKey === 'reasoningEffort') {
+    // The reconciled effort is published in commit order via onCommitted
+    // (committedReasoningEffort); a post-lock assignment here could let a stale
+    // older write overwrite a newer model-switch cleanup after the lock releases.
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }

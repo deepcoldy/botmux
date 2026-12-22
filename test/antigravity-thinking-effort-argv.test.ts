@@ -27,6 +27,8 @@ const DISALLOWED_EFFORT_MODELS = [
   'claude-opus-5-5-medium',
   'gemini-pro-orchestrator',
   'gemini-pro-orchestrator-neon',
+  'Gemini Orchestrator',
+  'Native Orchestrator',
 ];
 
 describe('Antigravity disallowed-effort argv guard', () => {
@@ -76,5 +78,20 @@ describe('Antigravity disallowed-effort argv guard', () => {
       sessionId: 'chain-acp', model: snapshot.model, reasoningEffort: snapshot.reasoningEffort,
     } as any);
     expect(acpArgs).not.toContain('--effort');
+  });
+
+  it('never forwards an out-of-table legacy level (xhigh/max/ultra) on a base model', () => {
+    // Antigravity's verified standalone set is low/medium/high; an old persisted
+    // ultra must not reach the ACP runner's thought_level config validation.
+    for (const effort of ['xhigh', 'max', 'ultra']) {
+      const terminalArgs = createAntigravityAdapter('/usr/local/bin/agy').buildArgs({
+        sessionId: 'bad-terminal', model: 'gemini-4-neon', reasoningEffort: effort,
+      } as any);
+      expect(terminalArgs).not.toContain('--effort');
+      const acpArgs = createAntigravityAcpAdapter('/bin/true').buildArgs({
+        sessionId: 'bad-acp', model: 'gemini-4-neon', reasoningEffort: effort,
+      } as any);
+      expect(acpArgs).not.toContain('--effort');
+    }
   });
 });

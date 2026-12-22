@@ -123,6 +123,29 @@ describe('Dashboard reasoning effort save and reload', () => {
     expect(effortPicker().props.value).toBe('high');
   });
 
+  it('preserves the untouched Antigravity tier legacy effort through the real form save', async () => {
+    // P2-3: the real BotAgentSection always submitted reasoningEffort, and the
+    // loaded config filters the tier model's legacy level to ''; an untouched save
+    // must therefore omit the field so the server keeps the disk pair instead of
+    // treating the empty picker as an explicit clear.
+    await setup('antigravity', 'gemini-4-neon-high', 'high');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    expect(effortPicker().props.value).toBe('');
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+  });
+
+  it('restores the Antigravity legacy effort in the real form when switching tier to a base model', async () => {
+    await setup('antigravity', 'gemini-4-neon-high', 'high');
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange('gemini-4-neon'));
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+    await renderStored();
+    expect(effortPicker().props.value).toBe('high');
+  });
+
   it('offers the five verified MiniMax levels and persists both selection and explicit clearing', async () => {
     await setup('minimax', flash);
     const picker = effortPicker();
