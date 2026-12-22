@@ -93,6 +93,7 @@ import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
   findAuthenticatedAncestorSessionContext,
+  findLiveAntigravitySharedSessionMarkerContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
@@ -8099,6 +8100,23 @@ async function readDeferredTopicBindingForSend(
   return post ? peekRemoteDeferredTopicBinding(session, post) : undefined;
 }
 
+function resolveSessionLarkAppIdFallback(
+  sessionId: string | undefined,
+  explicitAppId?: string,
+): string | undefined {
+  const explicit = explicitAppId?.trim();
+  if (explicit) return explicit;
+  if (sessionId) {
+    try {
+      const sessionAppId = loadSessions().get(sessionId)?.larkAppId?.trim();
+      if (sessionAppId) return sessionAppId;
+    } catch {
+      // Isolated or unreadable store — fall back to ambient env.
+    }
+  }
+  return process.env.BOTMUX_LARK_APP_ID?.trim() || undefined;
+}
+
 export async function resolveLinkRefsThroughSessionHost(
   input: import('./services/link-ref-resolver.js').OutboundLinkRefPayload,
   options: {
@@ -8122,7 +8140,7 @@ export async function resolveLinkRefsThroughSessionHost(
   const sessionId = options.sessionId ?? context?.sessionId;
   if (!sessionId) throw new Error('link_ref_identity_mismatch');
   const discovered = (() => {
-    try { return findDaemon(options.appId ?? process.env.BOTMUX_LARK_APP_ID)?.ipcPort; }
+    try { return findDaemon(resolveSessionLarkAppIdFallback(sessionId, options.appId))?.ipcPort; }
     catch { return undefined; }
   })();
   const ipcPort = resolveDaemonIpcPort(
@@ -8261,7 +8279,7 @@ async function cmdContinuation(argv: string[]): Promise<void> {
     return;
   }
   let discoveredPort: number | undefined;
-  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
   const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!ipcPort) {
     console.error('✗ 无法定位当前会话的 daemon');
@@ -8311,7 +8329,7 @@ async function cmdSelfContinue(argv: string[]): Promise<void> {
     return;
   }
   let discoveredPort: number | undefined;
-  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
   const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!ipcPort) {
     console.error('✗ 无法定位当前会话的 daemon');
@@ -8368,7 +8386,7 @@ async function cmdPreview(rest: string[]): Promise<void> {
 
   let discoveredPort: number | undefined;
   try {
-    discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort;
+    discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort;
   } catch {
     // Sandboxed/read-isolated sessions cannot enumerate daemon descriptors.
   }
@@ -14043,6 +14061,33 @@ async function cmdSend(
   )
     ? trustedRelayCandidate
     : undefined;
+  // Shared Antigravity Server tool subprocesses run under antigravity-cli-daemon
+  // outside BotMux's tmux pane ancestry. Only when no ancestor marker exists AND
+  // no sandbox/relay/read-isolation gate or parent-verified host relay applies,
+  // resolve the unique live thin-client marker for the conversation's sole
+  // active `agy-connect` session so `originTurnId` / `originDispatchAttempt`
+  // and the turn-send ledger stay authoritative (never exposing `capability`,
+  // bypassing isolation, or letting an unverified `BOTMUX_HOST_RELAY_AUTHORIZED`
+  // env var skip ledger enforcement).
+  const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
+    const ancestor = findLiveAncestorSessionContext(sendDataDir);
+    if (ancestor) return ancestor;
+    if (relayDir || isolatedSendRequired || relayIsolationDetected || isolatedCapabilityCtx || trustedRelayCtx) {
+      return ancestor;
+    }
+    return findLiveAntigravitySharedSessionMarkerContext(
+      sendDataDir,
+      inheritedSessionId,
+      process.env,
+    );
+  };
+  if (!liveMarkerCtx && !relayDir && !isolatedSendRequired && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx) {
+    liveMarkerCtx = findLiveAntigravitySharedSessionMarkerContext(
+      sendDataDir,
+      inheritedSessionId,
+      process.env,
+    );
+  }
   // Keep origin authority independent from the requested destination.  In
   // particular, `--session-id <other>` may select where an ordinary Lark turn
   // is sent, but it must never replace the session whose durable delivery sink
@@ -14718,14 +14763,14 @@ async function cmdSend(
         },
       );
       if (advResult.advanced && advResult.turnId) {
-        liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+        liveMarkerCtx = readSendLiveMarker();
         originTurnId = advResult.turnId;
         currentTurnId = advResult.turnId;
         originDispatchAttempt = liveMarkerCtx?.dispatchAttempt;
         continue;
       }
       if (advResult.settledAbsorbedTurnIds && advResult.settledAbsorbedTurnIds.length > 0) {
-        liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+        liveMarkerCtx = readSendLiveMarker();
         break;
       }
     }
@@ -15272,7 +15317,7 @@ async function cmdSend(
       beforeWrite: async () => {
         await revalidateIsolatedOrigin();
         const current = await resolveSessionById(sid, { dataDir: resolveDataDir() });
-        const marker = liveMarkerCtx && findLiveAncestorSessionContext(sendDataDir);
+        const marker = liveMarkerCtx && readSendLiveMarker();
         if (!hasDutyPublishPermission(originTurnId)
           || (liveMarkerCtx && (marker?.turnId !== originTurnId || marker?.dispatchAttempt !== originDispatchAttempt))
           || !current.ok || current.session.status !== 'active'
@@ -18990,7 +19035,7 @@ async function cmdSend(
       // only for a snapshotted absorbed turn carrying fresh promotion proof.
       let freshMarker: ReturnType<typeof findLiveAncestorSessionContext> | undefined;
       if (!advResult.advanced && advResult.turnId && preSendAbsorbedTurnIds.has(advResult.turnId)) {
-        try { freshMarker = findLiveAncestorSessionContext(sendDataDir); } catch { /* guidance is best-effort */ }
+        try { freshMarker = readSendLiveMarker(); } catch { /* guidance is best-effort */ }
       }
       advancedNextTurnId = resolvePromotedAbsorbedTurnForCompletion(
         advResult, preSendAbsorbedTurnIds, freshMarker,
