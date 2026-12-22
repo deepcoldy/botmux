@@ -290,6 +290,11 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Exact owner-answer channel selected at admission. Old turns without this
+   * field remain on the legacy plugin channel and cannot change mid-turn. */
+  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
+  /** Authenticated owner identity frozen for a platform credential grant. */
+  personalOwner?: { openId?: string; unionId?: string };
   /** Provider/open chat aliases persisted for owner-echo evidence. */
   personalBridge?: { providerChatId: string; openChatId?: string };
 }

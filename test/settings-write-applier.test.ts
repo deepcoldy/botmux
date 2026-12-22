@@ -1704,6 +1704,22 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }, clearDeps)).ok).toBe(true);
     expect(clearDeps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false });
   });
+  it('runs the live platform validator after normalization and before any mixed write', async () => {
+    const validatePersonalSubstitutePlatform = vi.fn(async () => ({
+      ok: false as const, error: 'personalSubstitute_owner_authorization_required',
+    }));
+    const deps = makeDeps({ validatePersonalSubstitutePlatform });
+    const result = await applySettingsWrite({
+      personalSubstitute: { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' },
+      sessionTitleMode: 'task',
+    }, deps);
+    expect(result).toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
+    expect(validatePersonalSubstitutePlatform).toHaveBeenCalledWith({
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform',
+    });
+    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
 });
 
 describe('applySettingsWrite providerRecovery', () => {
