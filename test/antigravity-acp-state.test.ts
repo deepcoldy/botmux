@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, classifyDetachedTokenConvergence, createSymlinkOrRecover, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
 import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -291,6 +291,55 @@ describe('Antigravity topic state', () => {
       }) as typeof symlinkSync,
     };
     expect(() => createSymlinkOrRecover(target, '../../tok', ops)).toThrow(/EACCES/);
+  });
+
+  const tokenEnvelope = (refreshToken: string, expiry?: string, email = 'same@example.test') => JSON.stringify({
+    id_token_email: email,
+    token: { access_token: `AT-${refreshToken}`, refresh_token: refreshToken, ...(expiry === undefined ? {} : { expiry }) },
+  });
+
+  it('classifies detached token convergence conservatively', () => {
+    const far = '2099-01-01T00:00:00+08:00';
+    const older = '2020-01-01T00:00:00+08:00';
+    // Host unreadable / detached unreadable -> preserve.
+    expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D'), hostRaw: undefined })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({ detachedRaw: undefined, hostRaw: tokenEnvelope('RT_H', far) })).toBe('preserve');
+    // Detached is not a usable token -> replace (opaque/corrupt cleanup).
+    expect(classifyDetachedTokenConvergence({ detachedRaw: 'not-json', hostRaw: tokenEnvelope('RT_H', far) })).toBe('replace');
+    // Valid detached but host unparseable -> preserve the working credential.
+    expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D', far), hostRaw: '{unified:true' })).toBe('preserve');
+    // Different account -> host switch authoritative -> replace.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', far, 'old@example.test'),
+      hostRaw: tokenEnvelope('RT_NEW', far, 'new@example.test'),
+    })).toBe('replace');
+    // Same refresh token -> same generation -> replace.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_SAME', older),
+      hostRaw: tokenEnvelope('RT_SAME', far),
+    })).toBe('replace');
+    // Rotated RT, both expiries comparable: detached newer -> preserve; older -> replace.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_D', far),
+      hostRaw: tokenEnvelope('RT_H', older),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', older),
+      hostRaw: tokenEnvelope('RT_NEW', far),
+    })).toBe('replace');
+    // Rotated RT but expiry missing/invalid on either side -> order unknown -> preserve.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD'),
+      hostRaw: tokenEnvelope('RT_NEW', far),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', 'not-a-date'),
+      hostRaw: tokenEnvelope('RT_NEW', far),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', older),
+      hostRaw: tokenEnvelope('RT_NEW', 'not-a-date'),
+    })).toBe('preserve');
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {

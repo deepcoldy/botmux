@@ -659,7 +659,7 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(readFileSync(selected, 'utf8')).toContain('l@example.test');
   });
 
-  it('promotes a fresher same-account rotated token back to the host before re-linking', () => {
+  it('preserves a newer same-account rotated detached token instead of rolling it back to the host', () => {
     const { home, shared } = fixture();
     writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
       id_token_email: 'same@example.test',
@@ -677,12 +677,40 @@ describe('Antigravity terminal topic state isolation', () => {
 
     prepareAntigravityTerminalState({ home, sessionId: 'rotate' });
 
-    // Target is a symlink again, and reading it (through to the host) yields the
-    // rotated credential that was promoted rather than the stale host value.
-    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    // The newer detached credential is kept as a regular file (not destroyed),
+    // and the read-only link layer does not rewrite the host. Locked promotion
+    // to host/vault is a separate account-service follow-up.
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
     expect(JSON.parse(readFileSync(unifiedTarget, 'utf8')).token.refresh_token).toBe('RT-NEW-ROTATED');
     expect(JSON.parse(readFileSync(join(shared, 'antigravity-oauth-token-unified'), 'utf8')).token.refresh_token)
-      .toBe('RT-NEW-ROTATED');
+      .toBe('RT-OLD');
+  });
+
+  it('preserves a detached rotated token when freshness cannot be compared (missing/invalid expiry)', () => {
+    for (const expiry of [undefined, 'not-a-date']) {
+      const { home, shared } = fixture();
+      writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+        id_token_email: 'same@example.test',
+        token: { access_token: 'AT-HOST', refresh_token: 'RT-NEW', expiry: '2099-01-01T00:00:00+08:00' },
+      }), { mode: 0o600 });
+      writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+      const root = prepareAntigravityTerminalState({ home, sessionId: `unknown-expiry-${String(expiry)}` });
+      const target = join(root, 'antigravity-oauth-token-unified');
+      const detachedToken: Record<string, unknown> = { access_token: 'AT-OLD', refresh_token: 'RT-OLD' };
+      if (expiry !== undefined) detachedToken.expiry = expiry;
+      const tmp = join(root, '.old.tmp');
+      writeFileSync(tmp, JSON.stringify({ id_token_email: 'same@example.test', token: detachedToken }), { mode: 0o600 });
+      renameSync(tmp, target);
+
+      prepareAntigravityTerminalState({ home, sessionId: `unknown-expiry-${String(expiry)}` });
+
+      // Order unknown: the old-RT detached file must survive and the host's
+      // explicitly newer RT must not be overwritten.
+      expect(lstatSync(target).isFile()).toBe(true);
+      expect(JSON.parse(readFileSync(target, 'utf8')).token.refresh_token).toBe('RT-OLD');
+      expect(JSON.parse(readFileSync(join(shared, 'antigravity-oauth-token-unified'), 'utf8')).token.refresh_token)
+        .toBe('RT-NEW');
+    }
   });
 
   it('replaces a detached token when the host switched to a different account', () => {

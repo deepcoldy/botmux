@@ -17,7 +17,6 @@ import {
   selectAntigravityTokenPath,
 } from './antigravity-credentials.js';
 import {
-  isTokenFresher,
   parseAntigravityTokenRaw,
   sameAntigravityTokenIdentity,
 } from './antigravity-accounts.js';
@@ -284,33 +283,53 @@ export function createSymlinkOrRecover(
 }
 
 /**
- * A detached regular OAuth token can be either a stale mirror left by a host
- * account switch or a credential `agy` just refreshed / the user logged into
- * inside the topic. Promote it to the host only when it is the SAME identity
- * and at least as fresh as the host token, reusing the account vault's exact
- * identity/freshness rules. The host file must be a regular file (never
- * rewrite a foreign symlink). Returns true when the host was updated.
+ * Decision for a detached regular OAuth token that the link layer is about to
+ * replace with the host symlink. The caller's rename destroys the detached
+ * file, so every "order unknown" case must conservatively `preserve`.
  *
- * A failure to write the host propagates BEFORE the caller replaces the
- * detached file, so the only copy of a fresh credential is never destroyed.
+ * The link layer never writes the host token: locked cross-topic promotion and
+ * slot normalization belong to the account service (which owns the vault lock
+ * and `normalizeLiveTokenForSlot`). Keeping this path read-only removes the
+ * concurrent lost-update surface.
+ *
+ * Inputs are raw file contents; `undefined` means the read failed (EACCES,
+ * vanished, …). Returns:
+ *  - `replace`  : safe to destroy the detached file and link the host copy
+ *  - `preserve` : keep the detached regular file (no destruction)
  */
-function promoteFresherDetachedTokenToHost(target: string, source: string): boolean {
-  let detachedRaw: string;
-  let hostRaw: string;
-  try {
-    detachedRaw = readFileSync(target, 'utf8');
-    hostRaw = readFileSync(source, 'utf8');
-  } catch {
-    return false;
-  }
-  const detached = parseAntigravityTokenRaw(detachedRaw);
-  const host = parseAntigravityTokenRaw(hostRaw);
-  if (!detached.ok || !host.ok) return false;
-  if (!sameAntigravityTokenIdentity(detached.token, host.token)) return false;
-  if (!isTokenFresher(detached.token, host.token)) return false;
-  if (!lstatSync(source).isFile()) return false;
-  atomicWriteFileSync(source, detachedRaw, { mode: 0o600, durable: true });
-  return true;
+export type DetachedTokenConvergence = 'replace' | 'preserve';
+
+export function classifyDetachedTokenConvergence(input: {
+  detachedRaw: string | undefined;
+  hostRaw: string | undefined;
+}): DetachedTokenConvergence {
+  // Host unreadable / vanished: the symlink would dangle or be unreadable, and
+  // the detached file may be the only working credential.
+  if (input.hostRaw === undefined) return 'preserve';
+  // Cannot even read the detached file: leave it in place rather than destroy.
+  if (input.detachedRaw === undefined) return 'preserve';
+  const detached = parseAntigravityTokenRaw(input.detachedRaw);
+  const host = parseAntigravityTokenRaw(input.hostRaw);
+  // A detached file that is not a usable token is corrupt/opaque state; the
+  // original link behavior replaces it with the readable host copy.
+  if (!detached.ok) return 'replace';
+  // A valid detached credential but an unparseable host cannot be proven
+  // authoritative: preserve the working credential.
+  if (!host.ok) return 'preserve';
+  // Different account after a host switch: the host is authoritative and this
+  // is the stale-account bug the PR fixes.
+  if (!sameAntigravityTokenIdentity(detached.token, host.token)) return 'replace';
+  // Same refresh token: the rotation generation is identical; the host copy is
+  // safe to link (a newer access token is re-minted from the same RT).
+  if (detached.token.refreshToken === host.token.refreshToken) return 'replace';
+  // Different refresh tokens (rotation). Expiry is the only generation signal
+  // available here. Replace only when the host is provably the newer
+  // generation; otherwise keep the detached credential. Missing/invalid expiry
+  // on either side makes the order unprovable -> preserve.
+  const dExpiry = detached.token.expiryMs;
+  const hExpiry = host.token.expiryMs;
+  if (dExpiry === undefined || hExpiry === undefined) return 'preserve';
+  return dExpiry >= hExpiry ? 'preserve' : 'replace';
 }
 
 /**
@@ -321,20 +340,15 @@ function promoteFresherDetachedTokenToHost(target: string, source: string): bool
  * Botmux-created symlink with a standalone regular file. A later host account
  * switch updates only `~/.gemini/antigravity-cli/`, so old isolated topics can
  * stay on the stale account across `/restart`. For a detached regular token
- * while the host source exists:
- *  - if it is the same account and newer (rotated refresh token / newer access
- *    token), promote it to the host first so no refreshed credential is lost and
- *    the vault's later sync-back keeps all copies aligned;
- *  - otherwise (different account after a host switch, older, or unparseable)
- *    atomically replace it with the host relative symlink via a sibling temp
- *    symlink + `renameSync`, leaving no missing-token window.
+ * while the host source exists, `classifyDetachedTokenConvergence` decides
+ * whether replacing it with the host relative symlink is safe. The replace
+ * uses a sibling temp symlink + `renameSync`, leaving no missing-token window.
  *
- * When the host source is absent the detached file is left untouched: it may be
- * the only copy of a topic-local login or a rotated token, and deleting it would
- * also desync a preserved non-empty unified selector marker. Propagating an
- * explicit host logout/flavor switch needs provenance (a follow-up), not
- * `isFile()` alone. Foreign symlinks, directories and non-OAuth-token regular
- * files are always preserved.
+ * The link layer never writes/deletes token content: uncertain cases keep the
+ * detached file, and the host source being absent is a no-op. Foreign symlinks,
+ * directories and non-OAuth-token regular files are always preserved. Locked
+ * cross-topic promotion of a newer rotated credential to the host/vault is a
+ * separate account-service follow-up.
  */
 function ensureSharedAntigravityFileLink(shared: string, root: string, file: string): void {
   const source = join(shared, file);
@@ -354,9 +368,19 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
     st = recovered; // a concurrent creator won the race; converge below
   }
   if (!isRelinkableToken || !st.isFile()) return;
-  // A fresh same-identity detached credential is promoted before replacement;
-  // a host-write error throws here and leaves the detached file intact.
-  promoteFresherDetachedTokenToHost(target, source);
+  let hostRaw: string | undefined;
+  let detachedRaw: string | undefined;
+  try {
+    hostRaw = readFileSync(source, 'utf8');
+  } catch {
+    hostRaw = undefined;
+  }
+  try {
+    detachedRaw = readFileSync(target, 'utf8');
+  } catch {
+    detachedRaw = undefined;
+  }
+  if (classifyDetachedTokenConvergence({ detachedRaw, hostRaw }) === 'preserve') return;
   const tmpLink = join(root, `.${file}.${randomUUID()}.tmp`);
   symlinkSync(linkTarget, tmpLink);
   try {

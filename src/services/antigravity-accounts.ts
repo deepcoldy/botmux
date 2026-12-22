@@ -357,7 +357,7 @@ export function parseAntigravityTokenRaw(rawJson: string): { ok: true; token: Pa
   };
 }
 
-export function isTokenFresher(candidate: ParsedTokenFile, existing: ParsedTokenFile | undefined): boolean {
+function isTokenFresher(candidate: ParsedTokenFile, existing: ParsedTokenFile | undefined): boolean {
   if (!existing) return true;
   // Never overwrite a durable refresh_token with a refresh-less token snapshot.
   if (existing.refreshToken && !candidate.refreshToken) return false;
