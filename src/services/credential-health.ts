@@ -13,7 +13,22 @@ export interface ModelCredentialHealth {
   source?: 'native-login' | 'provider-failure';
   loginId?: string;
 }
-interface StoredHealth extends ModelCredentialHealth { notices?: Record<string, number>; completedLogins?: string[] }
+/** Why a local tool login needs the person. */
+export type ToolNoticeReason = 'needs-login' | 'expiring';
+/** When the person was last told of a cause, and how many times since it last
+ *  resolved (0 = logged in again since). */
+interface ToolNotice { at: number; count: number }
+interface StoredHealth extends ModelCredentialHealth {
+  notices?: Record<string, number>;
+  toolNotices?: Partial<Record<ToolNoticeReason, ToolNotice>>;
+  completedLogins?: string[];
+}
+
+/** An unresolved tool login is repeated once after 4 hours, then once a day.
+ *  A logout after a new login is told again, at most hourly if it flaps. */
+const TOOL_NOTICE_RELOGIN_MS = 60 * 60_000;
+const TOOL_NOTICE_REPEAT_MS = 4 * 60 * 60_000;
+const TOOL_NOTICE_DAILY_MS = 24 * 60 * 60_000;
 
 export function credentialDomain(root: string, bin: string): string {
   const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -59,16 +74,33 @@ export class ModelCredentialHealthStore {
       : { state: 'authorized', revision: value.revision + 1, checkedAt: this.now(), source: 'native-login', loginId,
         completedLogins: [...new Set([...(value.completedLogins ?? []), ...(value.loginId ? [value.loginId] : []), loginId])].slice(-64) });
   }
-  claimToolNotice(appId: string, openId: string, tool: string, signature: string): boolean {
-    const domain = createHash('sha256').update(JSON.stringify(['tool-health', appId, openId, tool])).digest('hex');
-    const key = createHash('sha256').update(signature).digest('hex');
+  private toolDomain(appId: string, openId: string, tool: string): string {
+    return createHash('sha256').update(JSON.stringify(['tool-health', appId, openId, tool])).digest('hex');
+  }
+  /** Keyed by cause, never by expiry times: a short-lived token rolls over every
+   *  couple of hours and would otherwise look like a new problem each time. */
+  claimToolNotice(appId: string, openId: string, tool: string, reason: ToolNoticeReason): boolean {
     let claimed = false;
-    this.update(domain, value => {
-      if (value.notices?.[key] !== undefined && this.now() - value.notices[key] < 5 * 60_000) return value;
+    this.update(this.toolDomain(appId, openId, tool), value => {
+      const last = value.toolNotices?.[reason];
+      const now = this.now();
+      const wait = !last ? 0 : last.count === 0 ? TOOL_NOTICE_RELOGIN_MS
+        : last.count === 1 ? TOOL_NOTICE_REPEAT_MS : TOOL_NOTICE_DAILY_MS;
+      if (last && now >= last.at && now - last.at < wait) return value;
       claimed = true;
-      return { ...value, notices: { [key]: this.now() } };
+      return { ...value, toolNotices: { ...value.toolNotices, [reason]: { at: now, count: (last?.count ?? 0) + 1 } } };
     });
     return claimed;
+  }
+  /** The person logged in again, so a later logout is news, not a repeat.
+   *  `expiring` stays: automatic renewal alone makes it come and go. */
+  resolveToolLogin(appId: string, openId: string, tool: string): void {
+    const domain = this.toolDomain(appId, openId, tool);
+    if (!this.readStored(domain).toolNotices?.['needs-login']?.count) return;
+    this.update(domain, value => {
+      const last = value.toolNotices?.['needs-login'];
+      return last ? { ...value, toolNotices: { ...value.toolNotices, 'needs-login': { ...last, count: 0 } } } : value;
+    });
   }
   claimNotice(domain: string, appId: string, openId: string): boolean {
     const key = createHash('sha256').update(JSON.stringify([appId, openId])).digest('hex');

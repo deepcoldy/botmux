@@ -3,7 +3,7 @@ import type { DaemonSession } from './types.js';
 import { getBot, getBotBrand } from '../bot-registry.js';
 import { capabilityOn, credentialSourceOf } from '../services/trigger-user-auth.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
-import { projectToolCredentialHealth } from '../services/credential-health.js';
+import { projectToolCredentialHealth, type ToolNoticeReason } from '../services/credential-health.js';
 import { modelCredentialHealthStore } from './credential-recovery.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { t, localeForBot } from '../i18n/index.js';
@@ -16,7 +16,8 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
   query?: typeof queryTriggerUserAuthStatus;
   notify?: typeof sendUserMessage;
   config?: ReturnType<typeof getBot>['config'];
-  claim?: (app: string, user: string, tool: string, signature: string) => boolean;
+  claim?: (app: string, user: string, tool: string, reason: ToolNoticeReason) => boolean;
+  resolve?: (app: string, user: string, tool: string) => void;
   now?: () => number;
   caller?: TrustedCaller;
   turnId?: string;
@@ -52,10 +53,14 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
   for (const [tool, capability] of [['bytedcli', 'bytecloud'], ['lark-cli', 'lark-user']] as const) {
     if (!current()) return;
     const value = view.tools[tool];
-    if (!local(capability) || value.state !== 'needs-login' && !value.expiringSoon) continue;
-    const signature = JSON.stringify([value.state, value.expiresAt, value.refreshExpiresAt]);
-    const claim = seams.claim ?? ((app, user, name, notice) => modelCredentialHealthStore().claimToolNotice(app, user, name, notice));
-    if (!claim(appId, caller.requestUserOpenId, tool, signature)) continue;
+    if (!local(capability)) continue;
+    if (value.state === 'authorized') {
+      const resolve = seams.resolve ?? ((app, user, name) => modelCredentialHealthStore().resolveToolLogin(app, user, name));
+      resolve(appId, caller.requestUserOpenId, tool);
+    }
+    if (value.state !== 'needs-login' && !value.expiringSoon) continue;
+    const claim = seams.claim ?? ((app, user, name, reason) => modelCredentialHealthStore().claimToolNotice(app, user, name, reason));
+    if (!claim(appId, caller.requestUserOpenId, tool, value.state === 'needs-login' ? 'needs-login' : 'expiring')) continue;
     await (seams.notify ?? sendUserMessage)(appId, caller.requestUserOpenId,
       t('credential_health.tool_warning', { tool }, localeForBot(appId)));
   }
