@@ -202,7 +202,7 @@ describeBatched('schedule chat-scope frozen-owner vs current administrator (#525
       // The request reached the authoritative daemon route, which rejects the
       // non-administrator; the task bytes are untouched.
       expect(observed.some(r => r.action === 'update')).toBe(true);
-      expect(result.output).toMatch(/not an allowed bot operator|schedule_mutation_current_human_required/);
+      expect(result.output).toMatch(/not an allowed bot operator|不是本 bot 管理员|schedule_mutation_operator_denied|schedule_mutation_current_human_required/);
       expect(readFileSync(f.path, 'utf8')).toBe(before);
     });
   });
@@ -328,6 +328,8 @@ describeBatched('schedule CLI frequency updates', 2, it => {
   it.each([
     ['calendar_once_unsupported', '--calendar none'],
     ['schedule_precondition_update_failed', '已全部回滚'],
+    ['schedule_mutation_operator_denied', '当前发起人不是本 bot 管理员'],
+    ['schedule_mutation_current_human_required', '本轮不是由本 bot 管理员（真人）直接发起的'],
     ['until_done_retry_requires_once', '--retry-every 只用于一次性任务'],
     ['until_done_deadline_before_first_run', '--deadline 早于任务第一次执行的时间'],
   ])('turns the frequency refusal %s into Chinese text', (code, text) => withFixture(async f => {
@@ -336,6 +338,21 @@ describeBatched('schedule CLI frequency updates', 2, it => {
     expect(result.code, result.output).toBe(1);
     expect(result.output).toContain(text);
     expect(result.output).not.toContain(code);
+  }));
+
+  it.each([
+    ['remove', 'schedule_mutation_operator_denied', '当前发起人不是本 bot 管理员'],
+    ['pause', 'schedule_mutation_operator_denied', '当前发起人不是本 bot 管理员'],
+    ['remove', 'schedule_mutation_current_human_required', '本轮不是由本 bot 管理员（真人）直接发起的'],
+  ] as const)('turns %s refusal %s into actionable Chinese text without mutating the task', (verb, code, text) => withFixture(async f => {
+    await managed(f, undefined, 'om_live', undefined, code);
+    const before = readFileSync(f.path, 'utf8');
+    const result = await f.run([verb, f.task.id]);
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain(text);
+    expect(result.output).not.toContain(code);
+    expect(result.output).not.toMatch(STACK_FRAME);
+    expect(readFileSync(f.path, 'utf8')).toBe(before);
   }));
 
   it.each(['sometimes', '25:99', '* * *'])('refuses the unreadable frequency %s before contacting the daemon', raw => withFixture(async f => {
@@ -350,12 +367,12 @@ describeBatched('schedule CLI frequency updates', 2, it => {
     expect(readFileSync(f.path, 'utf8')).toBe(before);
   }));
 
-  it('reports a daemon refusal as one line and leaves the task as it was', () => withFixture(async f => {
-    await managed(f, undefined, 'om_live', undefined, 'schedule_mutation_current_human_required');
+  it('reports an unmapped daemon refusal as one line and leaves the task as it was', () => withFixture(async f => {
+    await managed(f, undefined, 'om_live', undefined, 'schedule_mutation_origin_unproven');
     const before = readFileSync(f.path, 'utf8');
     const result = await f.run(['update', f.task.id, '--schedule', 'every 4h']);
     expect(result.code, result.output).toBe(1);
-    expect(result.output).toContain('schedule_mutation_current_human_required');
+    expect(result.output).toContain('schedule_mutation_origin_unproven');
     expect(result.output).not.toMatch(STACK_FRAME);
     expect(readFileSync(f.path, 'utf8')).toBe(before);
   }));
