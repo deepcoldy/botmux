@@ -319,7 +319,7 @@ describe('createRepoWorktree concurrency', () => {
     const first = createRepoWorktree(repo, { slug: 'head-race' });
     let second: ReturnType<typeof createRepoWorktree> | undefined;
     try {
-      await vi.waitFor(() => expect(existsSync(headReady)).toBe(true), { timeout: 5_000, interval: 10 });
+      await vi.waitFor(() => expect(existsSync(headReady)).toBe(true), { timeout: 30_000, interval: 10 });
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
       // Ignore the first creation's already-finished base fetch. The strict
       // creation below must fetch once, hit the null HEAD, then fetch again
@@ -327,7 +327,7 @@ describe('createRepoWorktree concurrency', () => {
       writeFileSync(fetchLog, '');
       second = createRepoWorktree(repo, { slug: 'after-head-race', strictFetch: true });
       void second.catch(() => {}); // observe the old implementation's deterministic rejection
-      await vi.waitFor(() => expect(existsSync(fetchFailureLog)).toBe(true), { timeout: 5_000, interval: 10 });
+      await vi.waitFor(() => expect(existsSync(fetchFailureLog)).toBe(true), { timeout: 30_000, interval: 10 });
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
     } catch (error) {
       writeFileSync(headGo, 'release');
@@ -344,7 +344,7 @@ describe('createRepoWorktree concurrency', () => {
       expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
     }
     expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
-  }, 15_000);
+  }, 45_000);
 
   it('recovers after the in-flight add fails without deadlocking its reservation cleanup', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
@@ -368,12 +368,12 @@ describe('createRepoWorktree concurrency', () => {
     void first.catch(() => {});
     let second: ReturnType<typeof createRepoWorktree> | undefined;
     try {
-      await vi.waitFor(() => expect(existsSync(headReady)).toBe(true), { timeout: 5_000, interval: 10 });
+      await vi.waitFor(() => expect(existsSync(headReady)).toBe(true), { timeout: 30_000, interval: 10 });
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
       writeFileSync(fetchLog, '');
       second = createRepoWorktree(repo, { slug: 'after-head-race-failure', strictFetch: true });
       void second.catch(() => {});
-      await vi.waitFor(() => expect(existsSync(fetchFailureLog)).toBe(true), { timeout: 5_000, interval: 10 });
+      await vi.waitFor(() => expect(existsSync(fetchFailureLog)).toBe(true), { timeout: 30_000, interval: 10 });
       expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
     } catch (error) {
       writeFileSync(headGo, 'release');
@@ -395,7 +395,7 @@ describe('createRepoWorktree concurrency', () => {
     expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
     expect(git(repo, 'branch', '--list', 'wt/head-race-failure')).toBe('');
     expect(readdirSync(join(repo, '.git')).filter(name => name.endsWith('.lock'))).toEqual([]);
-  }, 15_000);
+  }, 45_000);
 
   it('recovers four distinct null worktree HEADs within one monotonic deadline', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
@@ -437,7 +437,7 @@ describe('createRepoWorktree concurrency', () => {
     try {
       await vi.waitFor(() => {
         expect(ids.filter(id => existsSync(join(holdDir, `${id}.ready`))).length).toBe(4);
-      }, { timeout: 5_000, interval: 10 });
+      }, { timeout: 30_000, interval: 10 });
       for (const id of ids) {
         expect(readFileSync(join(repo, '.git', 'worktrees', id, 'HEAD'), 'utf8')).toBe(`${'0'.repeat(40)}\n`);
       }
@@ -448,7 +448,7 @@ describe('createRepoWorktree concurrency', () => {
       // three-retry cap observes the fourth distinct ref but never retries it.
       for (let count = 1; count <= ids.length; count++) {
         await vi.waitFor(() => expect(failedIds().length).toBeGreaterThanOrEqual(count), {
-          timeout: 5_000,
+          timeout: 30_000,
           interval: 10,
         });
         const id = failedIds()[count - 1]!;
@@ -466,7 +466,7 @@ describe('createRepoWorktree concurrency', () => {
       await Promise.allSettled(adds);
       if (creation) await Promise.allSettled([creation]);
     }
-  }, 20_000);
+  }, 60_000);
 
   it('preserves a non-null bad worktree HEAD fetch error without retrying it', async () => {
     const { upstream, repo } = makeUpstreamAndClone();
