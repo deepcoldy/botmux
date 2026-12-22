@@ -259,10 +259,11 @@ function useGitShim(env: Record<string, string>): void {
     // is still present after the observing fetch fails); otherwise release as
     // soon as the failed fetch marker appears.
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_NULL_HEAD_TARGET" ] && [ -n "$WT_TEST_NULL_HEAD_TARGET" ]; then',
-    `  mkdir -p "$WT_TEST_NULL_HEAD_METADATA"`,
+    `  mkdir -p "$WT_TEST_NULL_HEAD_METADATA" "$add_target"`,
     `  printf "%s/.git\\n" "$add_target" > "$WT_TEST_NULL_HEAD_METADATA/gitdir"`,
     '  printf "../..\\n" > "$WT_TEST_NULL_HEAD_METADATA/commondir"',
     '  printf "0000000000000000000000000000000000000000\\n" > "$WT_TEST_NULL_HEAD_METADATA/HEAD"',
+    `  printf "gitdir: %s\\n" "$WT_TEST_NULL_HEAD_METADATA" > "$add_target/.git"`,
     '  touch "$WT_TEST_NULL_HEAD_READY"',
     '  wait_file="$WT_TEST_NULL_HEAD_FETCH_FAILED"',
     '  if [ -n "$WT_TEST_NULL_HEAD_GO" ]; then wait_file="$WT_TEST_NULL_HEAD_GO"; fi',
@@ -270,26 +271,30 @@ function useGitShim(env: Record<string, string>): void {
     '  i=0; while [ ! -e "$wait_file" ] && [ "$i" -lt "$max_iters" ]; do i=$((i+1)); sleep 0.01; done',
     '  rm -f "$WT_TEST_NULL_HEAD_METADATA/HEAD" "$WT_TEST_NULL_HEAD_METADATA/gitdir" "$WT_TEST_NULL_HEAD_METADATA/commondir"',
     '  rmdir "$WT_TEST_NULL_HEAD_METADATA" 2>/dev/null || true',
+    '  rm -rf "$add_target"',
     '  if [ -n "$WT_TEST_NULL_HEAD_FAIL" ]; then exit "${WT_TEST_NULL_HEAD_FAIL_CODE:-1}"; fi',
     'fi',
     // Version-independent multi-target hold for the four concurrent raw adds:
-    // fabricate each null per-worktree HEAD at the outer add, publish
-    // <dir>/<id>.ready, and wait for <dir>/<id>.go. id is the add target
-    // basename (the worktree admin id). This runs on every git version because
-    // the outer `git worktree add` always passes through this PATH shim.
+    // fabricate a COHERENT linked-worktree registration per add (admin null HEAD
+    // plus a target .git back-pointer) so git 2.56 maintenance does not prune
+    // the held entries; publish <dir>/<id>.ready and wait for <dir>/<id>.go.
+    // id is the add target basename (the worktree admin id). This runs on every
+    // git version because the outer `git worktree add` always passes this shim.
     'if [ "$1" = worktree ] && [ "$2" = add ] && [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then',
     '  cap_id=${add_target##*/}',
     '  case "$cap_id" in',
     '    repo-wt-cap*)',
     '      cap_meta="$WT_TEST_REPO/.git/worktrees/$cap_id"',
-    '      mkdir -p "$cap_meta"',
+    '      mkdir -p "$cap_meta" "$add_target"',
     `      printf "%s/.git\\n" "$add_target" > "$cap_meta/gitdir"`,
     '      printf "../..\\n" > "$cap_meta/commondir"',
     '      printf "0000000000000000000000000000000000000000\\n" > "$cap_meta/HEAD"',
+    `      printf "gitdir: %s\\n" "$cap_meta" > "$add_target/.git"`,
     '      touch "$WT_TEST_HOLD_CAP_HEADS_DIR/$cap_id.ready"',
     '      i=0; while [ ! -e "$WT_TEST_HOLD_CAP_HEADS_DIR/$cap_id.go" ] && [ "$i" -lt 60000 ]; do i=$((i+1)); sleep 0.01; done',
     '      rm -f "$cap_meta/HEAD" "$cap_meta/gitdir" "$cap_meta/commondir"',
     '      rmdir "$cap_meta" 2>/dev/null || true',
+    '      rm -rf "$add_target"',
     '      ;;',
     '  esac',
     'fi',
