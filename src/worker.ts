@@ -783,6 +783,7 @@ import {
   recoverAntigravityFinal,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
+  clearAntigravitySharedTurnBlock,
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
   evaluateAntigravityOrphanReleaseEvidence,
@@ -25928,6 +25929,7 @@ function structuredBridgeIngestPath(
     flushOmpTrailingFinal?: boolean;
     flushAntigravityTrailingFinal?: boolean;
     expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
+    sharedTurnOverlapSinceMs?: number;
     cursorRecoverySnapshot?: CursorDrainResult;
   } = {},
 ): StructuredBridgeDrainResult {
@@ -25951,6 +25953,9 @@ function structuredBridgeIngestPath(
       // transcript text verbatim, so a synthesised token would leak into Lark.
       adoptMode: lastInitConfig?.adoptMode === true,
       sharedServerMode: lastInitConfig?.sharedServer?.transport === 'agy-connect',
+      ...(opts.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: opts.sharedTurnOverlapSinceMs }
+        : {}),
       backendType: lastInitConfig?.cliId === 'cursor' ? effectiveBackendType : undefined,
       cursorInputMarkers: lastInitConfig?.cliId === 'cursor' && lastInitConfig.promptInjection !== 'none',
       cursorTranscriptIdentity: cursorLaunch?.identity,
@@ -26678,30 +26683,73 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // the live events too, silently dropping anything the user did
     // between adopt and rollout-discovery — that's the user-reported
     // "iTerm 手动输入飞书没收到" symptom under late-attach.
-    const result = structuredBridgeIngestPath(rolloutPath, 0);
     const adoptStart = codexAdoptStartMs ?? Date.now();
     const antigravity = structuredBridgeIs('antigravity');
+    const antigravityShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect';
     // Native agy transcript timestamps have second precision.
     const cutoff = antigravity ? Math.floor(adoptStart / 1_000) * 1_000 : adoptStart - 5_000;
+    const result = structuredBridgeIngestPath(
+      rolloutPath,
+      0,
+      antigravityShared ? { sharedTurnOverlapSinceMs: cutoff } : {},
+    );
+    let splitDriverState = result.state as AntigravityTranscriptState | undefined;
+    const splitEvents = [...result.events];
+    if (
+      antigravityShared
+      && !result.pendingTail
+      && splitDriverState?.provisionalFinal
+      && (typeof hasAntigravityPendingTasks !== 'function' || !hasAntigravityPendingTasks(splitDriverState))
+      && !splitDriverState.endedWithError
+      && splitDriverState.provisionalFinal.timestampMs < cutoff
+      && (splitDriverState.lastSubstantiveActivityMs === undefined
+        || splitDriverState.lastSubstantiveActivityMs < cutoff)
+    ) {
+      // Pre-cutoff completed turn: release its clean provisional final into
+      // history so it is absorbed instead of promoted as an open live turn.
+      splitEvents.push(splitDriverState.provisionalFinal);
+      splitDriverState = typeof clearAntigravityTranscriptTurnState === 'function'
+        ? clearAntigravityTranscriptTurnState(splitDriverState, { clearSharedTurnBlock: true })
+        : undefined;
+    }
     const journalPath = codexAdoptJournalPath() ?? structuredBridgeJournalPath();
     const recover = journalPath && !codexAdoptRecoveryAttempted;
     const traexSplit = structuredBridgeIs('traex') && lastInitConfig?.adoptMode
-      ? splitTraexAdoptEvents(result.events, cutoff) : undefined;
+      ? splitTraexAdoptEvents(splitEvents, cutoff) : undefined;
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, traexSplit.localSinceMs);
     const baseline = recover
-      ? restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff)
-      : { ...(traexSplit ?? splitCodexEventsByCutoff(result.events, cutoff)), restored: 0 };
+      ? restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, splitEvents, cutoff)
+      : { ...(traexSplit ?? splitCodexEventsByCutoff(splitEvents, cutoff)), restored: 0 };
+    if (
+      antigravityShared
+      && !result.pendingTail
+      && splitDriverState?.sharedTurnAttributionBlocked
+      && baseline.live.length === 0
+      && (typeof hasAntigravityPendingTasks !== 'function' || !hasAntigravityPendingTasks(splitDriverState))
+      && splitDriverState.sharedBlockedSettledAtMs !== undefined
+      && splitDriverState.sharedBlockedSettledAtMs < cutoff
+      && (splitDriverState.sharedBlockedLastActivityMs === undefined
+        || splitDriverState.sharedBlockedLastActivityMs < cutoff)
+    ) {
+      // Only clear a historical overlap block when the entire pre-cutoff
+      // episode cleanly converged before `cutoff` (text-only final strictly
+      // before cutoff, zero pending tasks/subagents, zero post-cutoff blocked
+      // activity). Any unsettled overlap tail crossing `cutoff` stays blocked.
+      splitDriverState = typeof clearAntigravitySharedTurnBlock === 'function'
+        ? clearAntigravitySharedTurnBlock(splitDriverState)
+        : undefined;
+    }
     const promotedInputIds = new Set(traexSplit?.live.filter(event => event.timestampMs < cutoff && event.kind === 'user').map(event => event.uuid));
     const promotedInputs = baseline.history.filter(event => promotedInputIds.has(event.uuid));
-    const recoveredShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+    const recoveredShared = antigravityShared
       ? recoverAntigravitySplitOpenInputs(
           baseline.history,
           baseline.live,
-          (result.state as AntigravityTranscriptState | undefined)?.hasOpenTurn
-            ? (result.state as AntigravityTranscriptState).sourceTurnId
+          splitDriverState?.hasOpenTurn
+            ? splitDriverState.sourceTurnId
             : undefined,
-          (result.state as AntigravityTranscriptState | undefined)?.sharedTurnAttributionBlocked
-            ? (result.state as AntigravityTranscriptState).sharedBlockedSourceTurnId
+          splitDriverState?.sharedTurnAttributionBlocked
+            ? splitDriverState.sharedBlockedSourceTurnId
             : undefined,
         )
       : { history: baseline.history, recovered: [] };
@@ -26725,9 +26773,18 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     codexBridgeQueue.absorb(history);
     codexBridgeQueue.ingest(live);
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, codexAdoptStartMs ?? Date.now());
-    if (antigravity && live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')) {
-      // The submit and its provisional final can both precede late binding.
-      structuredBridgeDriverState = result.state;
+    if (
+      antigravity
+      && (
+        live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')
+        || splitDriverState?.sharedTurnAttributionBlocked === true
+        || (antigravityShared && Boolean(result.pendingTail) && splitDriverState?.hasOpenTurn === true)
+      )
+    ) {
+      // The submit and its provisional final can both precede late binding,
+      // and any unsettled cross-cutoff shared-turn overlap must stay armed
+      // until an authoritative `program-status = idle` drains EOF cleanly.
+      structuredBridgeDriverState = splitDriverState;
     }
     if (restored > 0) log(`Codex adopt restored ${restored} pending turn(s) without re-submitting input`);
     pruneExpiredStructuredHeadsAndEmit('structured split-live attach');
@@ -40902,6 +40959,32 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
+function maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle(): boolean {
+  if (typeof structuredBridgeIs !== 'function' || !structuredBridgeIs('antigravity')) return false;
+  if (lastInitConfig?.sharedServer?.transport !== 'agy-connect') return false;
+  const current = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (!current?.sharedTurnAttributionBlocked) return false;
+  // Drain to EOF while the block is still armed so any late PLANNER_RESPONSE
+  // from the overlapped episode is discarded before unlocking future turns.
+  // Require a confirmed ingest that actually reached EOF (`read` or `idle`),
+  // never unlocking across rebind pauses, missing baselines, or `hold`/`skip`.
+  if (typeof codexBridgeIngest !== 'function') return false;
+  const ingested = codexBridgeIngest();
+  if (!ingested) return false;
+  if (lastStructuredDrainReadKind !== 'read' && lastStructuredDrainReadKind !== 'idle') return false;
+  const afterDrain = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (!afterDrain?.sharedTurnAttributionBlocked) return false;
+  if (hasAntigravityPendingTasks(afterDrain)) return false;
+  if (typeof codexBridgePendingTail === 'string' && codexBridgePendingTail.length > 0) return false;
+  if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) return false;
+  const hasUnresolvedBridgeTurn = typeof codexBridgeQueue?.peek === 'function'
+    && codexBridgeQueue.peek().some(turn => turn.finalText === undefined && !turn.passedBySuccessor);
+  if (hasUnresolvedBridgeTurn) return false;
+  structuredBridgeDriverState = clearAntigravitySharedTurnBlock(afterDrain);
+  log('[antigravity] cleared sharedTurnAttributionBlocked on authoritative program-status idle');
+  return true;
+}
+
 function markPromptReady(source?: IdleEvidenceSource, opts?: {
   promptEvidenceConfirmed?: boolean;
   nativeWakeReadyEvidence?: NativeWakeReadyEvidence;
@@ -41365,6 +41448,9 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  if (source === 'program-status' && typeof maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle === 'function') {
+    maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle();
+  }
   if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(true);
   // Reaching the accepted commit means lifecycle/admission guards passed, but
   // not that a real prompt was seen: a hard-cap / evidence-less gate forced
