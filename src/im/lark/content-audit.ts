@@ -2,6 +2,7 @@ import {
   LARK_CODE_CARD_CONTENT_REJECTED,
   LARK_CODE_MESSAGE_CONTENT_TOO_LONG,
   extractLarkBusinessCode,
+  isInvalidUserResourceLarkError,
 } from './lark-errors.js';
 
 /**
@@ -42,9 +43,13 @@ export function isLarkContentAuditError(err: unknown): boolean {
 
 /** The code when Feishu refused what was sent (card build, length or content
  *  audit) rather than who it was sent to; undefined for anything else.
- *  230001 is left out: a bad receive_id reports it too. */
+ *  230001 is left out: a bad receive_id reports it too. 230099 is overloaded:
+ *  its ErrCode 100290 / "invalid user resource" subclass is a bad mention or
+ *  recipient resource, so it is excluded here (same ordering as the durable
+ *  outbox classifier). */
 export function larkContentRejectionCode(err: unknown): number | undefined {
   const code = larkErrorCode(err);
+  if (code === undefined || isInvalidUserResourceLarkError(err)) return undefined;
   return code === LARK_CODE_CARD_CONTENT_REJECTED || code === LARK_CODE_MESSAGE_CONTENT_TOO_LONG
     || isLarkContentAuditError(err) ? code : undefined;
 }

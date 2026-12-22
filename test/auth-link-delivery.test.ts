@@ -195,6 +195,25 @@ describe('deliverAuthLink: Feishu rejects what the bot sent', () => {
     expect(notice).toBe(t('auth_link.dm_failed', { command: '/login meego' }, 'zh'));
   });
 
+  it('does not treat the 230099 + ErrCode 100290 invalid-user-resource subclass as content rejection', async () => {
+    // 230099 is overloaded: an invalid <at> / recipient resource carries 100290.
+    const invalidResource = () => new LarkApiError(
+      'Failed to send user message: invalid user resource, ErrCode: 100290 (code: 230099)', 230099);
+    const axiosShape = () => Object.assign(new Error('Request failed with status code 400'),
+      { response: { status: 400, data: { code: 230099, msg: 'ErrCode: 100290; invalid user resource' } } });
+    for (const error of [invalidResource, axiosShape]) {
+      const result = await run(fail(error));
+      expect(result.outcome).toBe('dm_failed');
+      expect(result.notice).toBe(t('auth_link.dm_failed', { command: '/login meego' }, 'zh'));
+    }
+  });
+
+  it('keeps the first confirmed content code when a later attempt rejects with another content code', async () => {
+    const tooLong = () => new LarkApiError('message content too long (code: 230025)', 230025);
+    const result = await run(fail(rejectedCard), fail(tooLong));
+    expect(result).toEqual({ outcome: 'content_rejected', notice: told(230099) });
+  });
+
   it('a person outside the availability range is still reported as that', async () => {
     const h = harness(fail(() => new LarkApiError('no availability (code: 230013)', 230013)));
     expect(await deliverAuthLink({
