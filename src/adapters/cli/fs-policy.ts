@@ -327,10 +327,25 @@ export function isBunVirtualFsPath(p: string | undefined | null): boolean {
 
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
  *  and reject `..` segments. Returns null for anything unusable (silently-dropped
- *  relative paths are a fail-open trap — callers log dropped entries). */
+ *  relative paths are a fail-open trap — callers log dropped entries).
+ *
+ * Bun's process-private VFS (`/$bunfs`, Windows `~BUN`) is rejected: an
+ * ALLOW/bind of such a path can never work in an external sandbox process. */
 export function normalizeFsPath(p: string): string | null {
+  return normalizeFsPathInner(p, false);
+}
+
+/** Deny-rule normalization: same lexical rules but KEEPS Bun VFS paths. A deny
+ *  compiles to an empty-dir/tmpfs MASK whose source is a real host directory, so
+ *  the VFS path is only the mask destination (bwrap creates it). Dropping the
+ *  deny would be fail-open under a broader ancestor allow (e.g. readWrite `/`). */
+export function normalizeDenyFsPath(p: string): string | null {
+  return normalizeFsPathInner(p, true);
+}
+
+function normalizeFsPathInner(p: string, keepVirtual: boolean): string | null {
   if (!p || typeof p !== 'string' || !p.startsWith('/')) return null;
-  if (isBunVirtualFsPath(p)) return null;
+  if (isBunVirtualFsPath(p) && !keepVirtual) return null;
   const out: string[] = [];
   for (const seg of p.split('/')) {
     if (seg === '..') return null;
@@ -338,7 +353,8 @@ export function normalizeFsPath(p: string): string | null {
     out.push(seg);
   }
   const normalized = '/' + out.join('/');
-  return isBunVirtualFsPath(normalized) ? null : normalized;
+  if (isBunVirtualFsPath(normalized) && !keepVirtual) return null;
+  return normalized;
 }
 
 /** Path depth for emission ordering ('/' = 0, '/a' = 1, '/a/b' = 2 …). */
@@ -456,7 +472,10 @@ const RESTRICTIVENESS: Record<FsAccess, number> = { readWrite: 0, readOnly: 1, d
 export function mergeFsRules(candidates: readonly FsRule[]): FsRule[] {
   const byPath = new Map<string, FsRule>();
   for (const c of candidates) {
-    const path = normalizeFsPath(c.path);
+    // Deny rules mask via a real empty source and must survive a VFS path even
+    // though no host bind can expose that VFS root: dropping the deny would be
+    // fail-open under a broader ancestor allow (e.g. readWrite /).
+    const path = c.access === 'deny' ? normalizeDenyFsPath(c.path) : normalizeFsPath(c.path);
     if (!path) continue;
     const rule: FsRule = { path, access: c.access, source: c.source };
     const prev = byPath.get(path);
@@ -2319,7 +2338,10 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   const exposed: string[] = []; // non-deny paths emitted so far (for deny reachability)
   const remountRo: string[] = []; // deny tmpfs masks to re-seal read-only after nested binds
   let emptyIdx = 0;
-  const safeRules = policy.rules.filter(r => !isBunVirtualFsPath(r.path));
+  // Drop VFS ALLOW/bind rules (their host source does not exist for bwrap), but
+  // KEEP VFS deny rules: they compile to an empty-dir/tmpfs MASK and must survive
+  // to carve out a broad ancestor allow. Filtering denies too is fail-open.
+  const safeRules = policy.rules.filter(r => !isBunVirtualFsPath(r.path) || r.access === 'deny');
   for (const r of safeRules) {
     if (r.access === 'deny') {
       if (!exposed.some(e => coversPath(e, r.path))) continue; // unreachable → already denied by default
