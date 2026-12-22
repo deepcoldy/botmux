@@ -16239,14 +16239,28 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
   });
 
-  it('settles a running Antigravity owner with a provider terminal when transport hot-switches to ACP', async () => {
+  it('settles a running Antigravity owner with final_output then terminal after transport hot-switches to ACP, with one notice', async () => {
     const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
 
     (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
     if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
 
-    // The running owner reaches a provider failure after the transport switch.
+    // The ordered final_output diagnostic arrives first (before terminal). It
+    // must be suppressed as an exact provider owner so it does not post a second
+    // visible failure card; the terminal owns the single recovery notice.
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+
     worker.emit('message', {
       type: 'turn_terminal',
       sessionId: ds.session.sessionId,
@@ -16256,11 +16270,34 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
       retryable: true,
     });
     await vi.advanceTimersByTimeAsync(0);
-
+    // DEBUG
+    console.log('DBG recovery=', JSON.stringify(ds.session.ordinaryTurnRecovery && {status: ds.session.ordinaryTurnRecovery.status, code: ds.session.ordinaryTurnRecovery.lastErrorCode, cur: ds.session.ordinaryTurnRecovery.currentTurnId}));
+    console.log('DBG botEnv=', JSON.stringify((bot.config as any).env));
     expect(continuations(worker)).toHaveLength(0);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('attention_required');
     expect(ds.session.ordinaryTurnRecovery?.nextAttemptAt).toBeUndefined();
+    // Exactly one interactive failure notice across final_output + terminal.
     expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(sessionReply.mock.calls.filter((call: unknown[]) => call[2] === 'interactive')).toHaveLength(1);
+  });
+
+  it('consumes a completed terminal after transport hot-switch to ACP instead of leaving durable running', async () => {
+    const { bot, ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
   });
 
   it('keeps antigravity_turn_superseded and antigravity_conversation_retired silent and promotes queued successors for 404 recovery', async () => {

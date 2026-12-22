@@ -291,6 +291,31 @@ describe('Antigravity native log executor error correlation', () => {
     })).toEqual({ settle: 'none' });
   });
 
+  it.each([
+    ['observedAtMs + 3000 future drift', 3_000, 'none'],
+    ['one millisecond over the read instant', 1, 'none'],
+    ['equal to the read instant', 0, 'failed'],
+  ])('cross-generation time bound: %s', (_label, futureMs, expectedSettle) => {
+    const readNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A', 'I1221 08:00:01.000000'), readNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_404_LINE('E1221 08:00:02.000000'), readNow);
+    const error = currentAntigravityNativeExecutorError(state, 'task A')!;
+    const inputAt = error.inputOccurredAtMs!;
+    const decision = evaluateAntigravityExecutorErrorSettlement({
+      executorError: error,
+      consumedEpisodeKeys: new Set<string>(), hasQuotaRefusal: false, adoptMode: false,
+      restoredFromJournal: false, ownerMatchesWrittenTurn: true,
+      minLogGeneration: 99,
+      writtenAtMs: inputAt - 10_000,
+      observedAtMs: inputAt - futureMs,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    });
+    expect(decision.settle).toBe(expectedSettle);
+  });
+
   it.each(['context canceled', 'context cancelled'])('latches the cancel fence for the %s spelling', spelling => {
     const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
     const state: AntigravityNativeLogState = { inputSequence: 0 };

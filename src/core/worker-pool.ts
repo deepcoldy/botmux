@@ -5706,7 +5706,12 @@ export function ensureOrdinaryTurnRecoveryAttached(
       // Opt-in (`providerRecovery`, global or per bot), read at every
       // decision: off, a failure is not continued — it settles at once with
       // the failure card; switched off during a wait, the wait is dropped.
-      continuationsEnabled: () => sessionProviderRecoveryPolicy(ds).enabled,
+      // Also require current eligibility: a transport switch to ACP/remote/adopt
+      // while a turn is running makes the windowed recovery unsupported, so the
+      // terminal settles via settleNotContinued (one notice) instead of arming a
+      // backoff whose timer would later be orphaned.
+      continuationsEnabled: () => sessionProviderRecoveryPolicy(ds).enabled
+        && ordinaryTurnRecoveryEligible(ds, botCfg),
       notifyWaiting: state => notifyOrdinaryTurnRecoveryWaiting(ds, state, botCfg),
       // Claude keeps a running recovery across newer input, so a continuation
       // whose terminal is lost would otherwise own the slot forever. Once the
@@ -42424,20 +42429,21 @@ function setupWorkerHandlers(
           catch (err) { logger.error(`[${t}] Failed to cancel HTTP recovery: ${err instanceof Error ? err.message : String(err)}`); }
         }
         if (!ordinaryTurnRecoveryEligible(ds)) {
-          // A failure of a code this turn's recovery owned settles with the
-          // opt-out notice (its diagnostic may already have been held back).
-          const terminalCliId = sessionCliId(ds, botCfg);
-          const windowedProviderOwned = isProviderRecoveryCli(terminalCliId)
-            && (terminalCliId === 'claude-code'
-              ? (msg.errorCode?.startsWith('provider_') ?? false)
-              : isAntigravityProviderErrorCode(msg.errorCode));
-          const ownedFailure = msg.status === 'failed' && (
-            (codexCapacityRecoveryCli(terminalCliId)
-              && codexSessionOwnedErrorCodes(ds).includes(msg.errorCode ?? ''))
-            || windowedProviderOwned
-          );
-          disposeIneligibleOrdinaryTurnRecovery(ds, getBot(ds.larkAppId).config,
-            ownedFailure ? msg.turnId : undefined, msg.errorCode);
+          // Only Codex capacity recovery needs an immediate opt-out settlement
+          // here (its owned failure is settled + detached before the generic
+          // pipeline). Window-paced Claude/Antigravity terminals must NOT be
+          // detached early: the attached coordinator consumes the terminal at
+          // handleOrdinaryTurnRecoveryTerminal below. continuationsEnabled is
+          // eligibility-gated, so an ineligible retryable failure settles to
+          // attention with one notice there; detaching first would strand
+          // completed/cancelled rows as durable `running` and double-notify.
+          const earlyCliId = sessionCliId(ds, botCfg);
+          if (codexCapacityRecoveryCli(earlyCliId)) {
+            const ownedFailure = msg.status === 'failed'
+              && codexSessionOwnedErrorCodes(ds).includes(msg.errorCode ?? '');
+            disposeIneligibleOrdinaryTurnRecovery(ds, getBot(ds.larkAppId).config,
+              ownedFailure ? msg.turnId : undefined, msg.errorCode);
+          }
         }
         // Ordinary recovery tracks every Claude turn, so its registry claims
         // each of their terminals, completed ones included. Only a failure is
@@ -47202,8 +47208,12 @@ function deliverFinalOutput(
       && (recovery.currentTurnId === msg.turnId || predecessor);
     const completedPredecessor = recovery?.status === 'completed' && predecessor;
     if ((capacityDiagnostic || providerRecoveryDiagnostic)
-      && (recordedNoticeOwnsTurn || completedPredecessor || (ordinaryTurnRecoveryEligible(ds)
-        && ordinaryTurnRecoveryHandlesTerminal(ds.session, terminal)))) {
+      && (recordedNoticeOwnsTurn || completedPredecessor
+        // An exact provider owner still attached consumes the ordered terminal
+        // even when the session became ineligible (e.g. transport switched to
+        // ACP): suppress this diagnostic fallback so the terminal emits the
+        // single recovery notice instead of a second visible card.
+        || ordinaryTurnRecoveryHandlesTerminal(ds.session, terminal))) {
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
       onComplete?.(true);
       return;
