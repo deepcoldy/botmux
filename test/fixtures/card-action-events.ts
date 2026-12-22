@@ -35,6 +35,7 @@ export function makeCloseEvent(
   operatorOpenId = 'ou_user',
   visibility?: string,
   sessionId?: string,
+  extra?: Record<string, unknown>,
 ) {
   return {
     action: {
@@ -43,6 +44,7 @@ export function makeCloseEvent(
         root_id: rootId,
         ...(visibility ? { visibility } : {}),
         ...(sessionId ? { session_id: sessionId } : {}),
+        ...(extra ?? {}),
       },
     },
     operator: { open_id: operatorOpenId },

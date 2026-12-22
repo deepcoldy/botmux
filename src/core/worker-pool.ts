@@ -9922,7 +9922,7 @@ function isLiveWorkFrameAfterTerminal(
  * turns (current turn pointer / dispatch high-water) and a direct-submit
  * episode recorded in `postTerminalLiveWorkAt`.
  */
-function sessionHasLiveWorkAfterTerminal(ds: DaemonSession): boolean {
+export function sessionHasLiveWorkAfterTerminal(ds: DaemonSession): boolean {
   if (ds.lastTurnTerminalStatus !== 'completed') return false;
   if (sessionHasLiveTurn(ds)) return true;
   const highWater = ds.turnDispatchAttemptHighWater;
