@@ -119,8 +119,14 @@ export function directPlatformAuthorizationDelivery(
         } catch {
           // A withdrawn/expired ordinary card gets a short private completion
           // notice instead of leaving the person without any completion signal.
-          await sendUserMessage(ds.larkAppId, openId,
-            locale === 'en' ? '✅ Platform authorization completed.' : '✅ 平台授权已完成。',
+          // Reuse the rendered card body so an uncertain result keeps its
+          // check-first wording rather than being downgraded to a generic success.
+          let notice = locale === 'en' ? '✅ Platform authorization completed.' : '✅ 平台授权已完成。';
+          try {
+            const body = JSON.parse(done)?.elements?.[0]?.text?.content;
+            if (typeof body === 'string' && body.trim()) notice = body;
+          } catch { /* keep the generic notice */ }
+          await sendUserMessage(ds.larkAppId, openId, notice,
             'text', `${uuid}:done`, undefined, { beforeWrite });
           return;
         }

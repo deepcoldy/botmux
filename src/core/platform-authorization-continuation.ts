@@ -48,6 +48,11 @@ interface Wait {
   refreshed?: boolean;
   nextPollIndex?: number;
   timer?: NodeJS.Timeout;
+  /** Hard five-minute boundary; armed independently of the poll/retry timer so a
+   *  hung in-flight status/refresh/dispatch await still closes the wait. */
+  deadlineTimer?: NodeJS.Timeout;
+  /** Terminal completion card has started; guarantees at most one card. */
+  finishStarted?: boolean;
 }
 
 type RetiredContinuationState = 'completed' | 'terminated';
@@ -98,15 +103,20 @@ export function createPlatformAuthorizationContinuation(deps: {
     return entry?.state === 'completed' && (!input.autoContinue || entry.submitted);
   }
 
-  /** Identity/session liveness independent of the five-minute time window. */
-  function live(wait: Wait): boolean {
-    if (closed || waits.get(keyOf(wait)) !== wait) return false;
+  /** Human/session identity liveness, independent of map ownership and time. */
+  function identityLive(wait: Wait): boolean {
     try {
       return wait.isCurrent() && wait.ds.session.status === 'active'
         && wait.ds.lastHumanMessageAt === wait.humanAt
         && wait.ds.lastCliInputTurnId === wait.lastInputAt
         && !wait.ds.pendingPrompt && !wait.ds.pendingFollowUps?.length && !wait.ds.pendingFollowUpTurnIds?.length;
     } catch { return false; }
+  }
+
+  /** Owner + identity liveness independent of the five-minute time window. */
+  function live(wait: Wait): boolean {
+    if (closed || waits.get(keyOf(wait)) !== wait) return false;
+    return identityLive(wait);
   }
 
   function current(wait: Wait): boolean {
@@ -116,6 +126,8 @@ export function createPlatformAuthorizationContinuation(deps: {
   function drop(wait: Wait, retireState?: RetiredContinuationState, submitted = false): void {
     if (wait.timer) clearTimeout(wait.timer);
     wait.timer = undefined;
+    if (wait.deadlineTimer) clearTimeout(wait.deadlineTimer);
+    wait.deadlineTimer = undefined;
     wait.pendingDeliveries?.clear();
     const key = keyOf(wait);
     if (waits.get(key) === wait) waits.delete(key);
@@ -133,14 +145,36 @@ export function createPlatformAuthorizationContinuation(deps: {
   }
 
   // Retire before the best-effort write: a slow or failed card must never
-  // reopen dispatch, and a retryable attempt is not a completion.
+  // reopen dispatch, and a retryable attempt is not a completion. The guard
+  // makes every expiry entry point (tick / deadline / register sweep) converge
+  // on at most one completion card.
   async function finishWait(wait: Wait, completion: AuthorizationCompletion): Promise<void> {
+    if (wait.finishStarted) return;
+    wait.finishStarted = true;
     drop(wait, completion === 'unconfirmed' ? 'terminated' : 'completed', completion === 'submitted');
     try {
       await wait.completeCard(completion);
     } catch (error) {
       logger.warn(`[platform-auth] completion card not refreshed: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  /** Single expiry decision shared by the tick boundary, the hard deadline
+   *  timer and the register() expired-wait sweep. A superseded wait ends
+   *  silently; a wait whose credentials were refreshed tells the user the
+   *  result is unconfirmed; one that never refreshed stays silent. */
+  function expireWait(wait: Wait): void {
+    if (wait.finishStarted) return;
+    if (closed) { drop(wait); return; }
+    if (!identityLive(wait)) { drop(wait, 'terminated'); return; }
+    if (wait.refreshed) { void finishWait(wait, 'unconfirmed'); return; }
+    drop(wait, 'terminated');
+  }
+
+  /** Hard deadline callback: settle through the shared expiry decision. */
+  function onDeadline(wait: Wait): void {
+    if (closed || waits.get(keyOf(wait)) !== wait) return;
+    expireWait(wait);
   }
 
   async function settleReady(wait: Wait): Promise<void> {
@@ -160,7 +194,12 @@ export function createPlatformAuthorizationContinuation(deps: {
       drop(wait, 'terminated');
       return;
     }
-    if (!current(wait)) { drop(wait, 'terminated'); return; }
+    if (closed || !identityLive(wait)) { drop(wait, 'terminated'); return; }
+    // Refresh resolved at/after the deadline. The hard deadline may already
+    // have retired this wait while refresh was in flight; credentials are now
+    // usable, so report the uncertain result rather than dropping silently.
+    if (now() >= wait.until) { await finishWait(wait, 'unconfirmed'); return; }
+    if (!live(wait)) { drop(wait, 'terminated'); return; }
     if (!wait.autoContinue) return finishWait(wait, 'manual');
     let dispatchedOutcome: 'submitted' | 'dispatch_unknown' | undefined;
     const outcome = await continueAfter(wait.ds, {
@@ -178,12 +217,17 @@ export function createPlatformAuthorizationContinuation(deps: {
         retire(keyOf(wait), dispatchOutcome === 'submitted' ? 'completed' : 'terminated', dispatchOutcome === 'submitted');
       },
     });
+    const confirmedSubmitted = (dispatchedOutcome ?? outcome) === 'submitted';
     if (waits.get(keyOf(wait)) !== wait) return;
+    // A human/session change during dispatch supersedes the wait. Unless the
+    // submission was already confirmed (that result stays truthful), end
+    // silently so a stale completion card never reaches the conversation.
+    if (!confirmedSubmitted && !identityLive(wait)) { drop(wait, 'terminated'); return; }
     if (!dispatchedOutcome && RETRYABLE.has(outcome) && current(wait) && now() < wait.until) {
       schedule(wait, CONTINUATION_RETRY_MS);
       return;
     }
-    await finishWait(wait, (dispatchedOutcome ?? outcome) === 'submitted' ? 'submitted' : 'unconfirmed');
+    await finishWait(wait, confirmedSubmitted ? 'submitted' : 'unconfirmed');
     logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
   }
 
@@ -192,15 +236,9 @@ export function createPlatformAuthorizationContinuation(deps: {
     // Superseded by human/session activity: the newer sequence owns the
     // conversation, so end silently without a stale completion card.
     if (!live(wait)) { drop(wait, 'terminated'); return; }
-    // Time expiry after credentials were refreshed means authorization succeeded
-    // but submission was never confirmed: surface the uncertain result instead
-    // of ending silently. Expiry before refresh stays silent (no authorization
-    // completed yet).
-    if (now() >= wait.until) {
-      if (wait.refreshed) await finishWait(wait, 'unconfirmed');
-      else drop(wait, 'terminated');
-      return;
-    }
+    // Time boundary: same decision as the hard deadline timer and the
+    // register sweep (refreshed -> unconfirmed card; otherwise silent).
+    if (now() >= wait.until) { expireWait(wait); return; }
     if (wait.ready) { await settleReady(wait); return; }
     const result = await wait.status().catch((error): CredentialRequestStatusResult =>
       ({ ok: false, reason: 'failed', detail: error instanceof Error ? error.message : String(error) }));
@@ -246,7 +284,10 @@ export function createPlatformAuthorizationContinuation(deps: {
       if (closed) return false;
       const nowMs = now();
       for (const [key, entry] of retired) if (nowMs - entry.at >= CONTINUED_RETENTION_MS) retired.delete(key);
-      for (const wait of [...waits.values()]) if (nowMs >= wait.until) drop(wait, 'terminated');
+      // Expired waits converge on the same expiry decision as the timers so a
+      // refreshed wait still gets its unconfirmed card regardless of which
+      // entry point wins the race.
+      for (const wait of [...waits.values()]) if (nowMs >= wait.until) expireWait(wait);
       const { deferStart = false, ...registration } = input;
       const wait: Wait = {
         ...registration,
@@ -283,6 +324,11 @@ export function createPlatformAuthorizationContinuation(deps: {
         }
       }
       waits.set(key, wait);
+      // Independent hard deadline: survives the poll/retry timer being cleared
+      // while a status/refresh/dispatch await is in flight, so a hung step can
+      // never retain the wait past the window.
+      wait.deadlineTimer = setTimeout(() => { void onDeadline(wait); }, Math.max(0, wait.until - nowMs));
+      wait.deadlineTimer.unref?.();
       // A deferred delivery has no poll timer, but still expires autonomously so
       // a permanently hung card write cannot retain the request indefinitely.
       schedule(wait, wait.activated ? PLATFORM_AUTHORIZATION_POLL_MS[0] : PLATFORM_AUTHORIZATION_WAIT_MS);

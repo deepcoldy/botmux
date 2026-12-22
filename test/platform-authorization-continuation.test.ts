@@ -183,6 +183,58 @@ describe('platform authorization continuation', () => {
     expect(controller.size()).toBe(0);
   });
 
+  it('stays silent when human input supersedes a pending dispatch without a duplicate register', async () => {
+    let settleDispatch: (outcome: string) => void = () => undefined;
+    continueAfter.mockImplementationOnce(() => new Promise<string>(resolve => { settleDispatch = resolve; }));
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Human intervenes while dispatch is in flight; no duplicate register drops
+    // the wait, so the post-dispatch liveness recheck must suppress the card.
+    ds.lastHumanMessageAt = 103_000;
+    settleDispatch('wait_superseded');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('still reports unconfirmed when refresh resolves just after the deadline', async () => {
+    let releaseRefresh: (ok: boolean) => void = () => undefined;
+    refresh.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseRefresh = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000); // ready -> refresh pending
+    vi.setSystemTime(400_001); // past the five-minute boundary; timer not fired
+    releaseRefresh(true);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+  });
+
+  it('register expiry sweep reports unconfirmed for a refreshed wait', async () => {
+    continueAfter.mockImplementationOnce(() => new Promise<string>(() => undefined)); // dispatch hangs
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000); // refresh done, dispatch pending
+    expect(controller.size()).toBe(1);
+    vi.setSystemTime(400_001);
+    // A later registration runs the expired-wait cleanup sweep first.
+    expect(controller.register(registration(async () => ready(), { requestId: 'cr_other' }))).toBe(true);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+  });
+
+  it('hard deadline closes a wait whose dispatch never settles', async () => {
+    continueAfter.mockImplementationOnce(() => new Promise<string>(() => undefined));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
   it('a schedule precheck refreshes its completion card but never dispatches a turn', async () => {
     register(async () => ready(), { autoContinue: false });
     await vi.advanceTimersByTimeAsync(2_000);

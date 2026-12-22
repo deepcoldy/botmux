@@ -435,6 +435,44 @@ describe('direct platform authorization card', () => {
     );
   }
 
+  it('does not write the stale completion PATCH after human intervention during p2p dispatch', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    ds.lastHumanMessageAt = 103_000;
+    settle('wait_superseded');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(update).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('keeps the check-first wording when the p2p completion PATCH fails for an uncertain result', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    update.mockRejectedValueOnce(new Error('card withdrawn'));
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('dispatch_unknown');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fallback = directMessage.mock.calls.find(call => call[3] === 'text');
+    expect(fallback).toBeTruthy();
+    expect(fallback![2]).toBe(t('card.platform_authorization.done_unconfirmed'));
+  });
+
   it('disabling triggerUserAuth while waiting revokes the authorization wait', async () => {
     ds.chatType = 'p2p';
     const { controller, continueAfter, getStatus } = realContinuation();
