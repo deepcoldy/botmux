@@ -3163,7 +3163,7 @@ type DaemonToWorkerBase =
    * report what the provider proved before `deadline` (epoch ms). `issuedAt`
    * is the stop message's create_time; a turn submitted clearly after it is
    * left alone. */
-  | { type: 'stop_active_turn'; requestId: string; deadline: number; issuedAt?: number }
+  | { type: 'stop_active_turn'; requestId: string; deadline: number; issuedAt?: number; target?: { turnId: string; dispatchAttempt?: number } }
   /** Cancel an exact unsubmitted turn while init/backend startup is still
    *  pre-ready. Distinct from interrupt_turn: no active runtime is required. */
   | { type: 'cancel_queued_turn'; requestId: string; turnId: string }

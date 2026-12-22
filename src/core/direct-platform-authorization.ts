@@ -120,6 +120,11 @@ export function directPlatformAuthorizationDelivery(
       deferStart: true,
     };
     const registered = continuation.register(registration);
+    // autoContinue is gated on registration: a rejected redelivery renders the
+    // direct manual hint. The initial card intentionally uses the cautious
+    // pending wording rather than promising a restart (the write can still be
+    // in flight when the wait is superseded); the completion card confirms
+    // continuation only after registration and credential refresh.
     const cardInput = {
       services: request.tools, botName, machineName,
       authorizeUrl: request.authorizeUrl, schedule,

@@ -1429,7 +1429,7 @@ describe('platform-issued user credentials in a bound session', () => {
     const expectedMessage = t(autoContinue ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual');
     expect(result.message ?? result.error).toContain(expectedMessage);
     expect(ephemeral.mock.calls[0][3]).toContain(t(autoContinue
-      ? 'card.platform_authorization.hint' : 'card.platform_authorization.manual_hint'));
+      ? 'card.platform_authorization.pending_hint' : 'card.platform_authorization.manual_hint'));
   });
   it('releases a pre-write cancelled legacy-platform delivery so a current retry can send it', async () => {
     __resetProviderAuthForTest();

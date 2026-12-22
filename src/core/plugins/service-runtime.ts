@@ -5,7 +5,10 @@ import { createHash } from 'node:crypto';
 import { externalEnvInheritance } from '../external-member-env.js';
 import { isStandaloneBinary } from '../self-spawn.js';
 import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
-import { ensurePluginServicePreload, type PluginServiceSpec } from './supervisor-store.js';
+import {
+  ensurePluginServicePreload, normalizePluginServiceSpec,
+  type PluginJavaScriptRuntime, type PluginServiceSpec,
+} from './supervisor-store.js';
 
 /** Persisted instead of an executable for dynamic runtime specs. Older hosts
  * can only try (and fail) to spawn this placeholder; they never receive the
@@ -19,14 +22,6 @@ export type DirectServiceRuntime =
   | { kind: 'other' }
   | { kind: 'unknown' }
   | { kind: 'bun'; command: string; args: string[] };
-
-type JavaScriptRuntime = {
-  resolveOnSpawn: 'javascript';
-  pluginId: string;
-  script: string;
-  args: string[];
-  baseConfigHash: string;
-};
 
 const other = (): DirectServiceRuntime => ({ kind: 'other' });
 const unknown = (): DirectServiceRuntime => ({ kind: 'unknown' });
@@ -105,7 +100,7 @@ function runtimeConfigHash(baseConfigHash: string, runtime: DirectServiceRuntime
     .digest('hex').slice(0, 16);
 }
 
-function legacyJavaScriptRuntime(spec: PluginServiceSpec): JavaScriptRuntime | undefined {
+function legacyJavaScriptRuntime(spec: PluginServiceSpec): PluginJavaScriptRuntime | undefined {
   const args = spec.external.args ?? [];
   if (args[0] === AOT_EXTERNAL_SERVICE_SUBCOMMAND && args[2]) {
     return {
@@ -157,7 +152,7 @@ function targetRuntimeMode(pluginId: string): TargetRuntimeMode {
  * both on crash restart and after a full supervisor recovery. */
 function resolveJavaScriptRuntime(
   spec: PluginServiceSpec,
-  runtime: JavaScriptRuntime,
+  runtime: PluginJavaScriptRuntime,
   target: TargetRuntimeMode,
 ): PluginServiceSpec {
   const env: Record<string, string> = { ...spec.external.env };
@@ -183,7 +178,7 @@ function resolveJavaScriptRuntime(
       configHash: runtime.baseConfigHash,
       // Normalize historical records once, so every later transition has the
       // same stable script/policy metadata instead of parsing old argv again.
-      runtime,
+      jsRuntime: runtime,
     },
   };
 }
@@ -191,10 +186,13 @@ function resolveJavaScriptRuntime(
 /** Refresh a persisted executable immediately before every spawn. Only stable
  * inputs live in desired.json; command/argv/env/hash are derived from the
  * CURRENT runtime so linked writes and crash recovery cannot strand an old mode. */
-export function resolvePluginServiceRuntime(spec: PluginServiceSpec, target?: TargetRuntimeMode): PluginServiceSpec {
+export function resolvePluginServiceRuntime(input: PluginServiceSpec, target?: TargetRuntimeMode): PluginServiceSpec {
+  const spec = normalizePluginServiceSpec(input);
   const runtime = spec.external.runtime;
-  if (runtime?.resolveOnSpawn === 'javascript') {
-    return resolveJavaScriptRuntime(spec, runtime as JavaScriptRuntime, target ?? targetRuntimeMode(runtime.pluginId));
+  const javascript = spec.external.jsRuntime;
+  if (javascript) {
+    if (runtime) throw new Error(`plugin_service_runtime_unknown:${javascript.pluginId}: conflicting runtime metadata`);
+    return resolveJavaScriptRuntime(spec, javascript, target ?? targetRuntimeMode(javascript.pluginId));
   }
   if (!runtime) {
     const legacy = legacyJavaScriptRuntime(spec);

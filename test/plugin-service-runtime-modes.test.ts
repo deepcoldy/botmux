@@ -21,7 +21,7 @@ function spec(policy: 'all' | 'system'): PluginServiceSpec {
       command: '/opt/botmux', args: [], env: {},
       ...(policy === 'system' ? { envInheritance: policy } : {}),
       configHash: 'stable-hash',
-      runtime: { resolveOnSpawn: 'javascript', pluginId: 'runtime-modes', script, args: ['argument with spaces'], baseConfigHash: 'stable-hash' },
+      jsRuntime: { resolveOnSpawn: 'javascript', pluginId: 'runtime-modes', script, args: ['argument with spaces'], baseConfigHash: 'stable-hash' },
     },
   };
 }
@@ -58,6 +58,7 @@ describe('plugin JavaScript launch replay across compile modes', () => {
   it('uses legacy dotenv only for the all policy and restores old persisted JIT records', () => {
     const legacy = spec('all');
     legacy.external.runtime = undefined;
+    delete legacy.external.jsRuntime;
     legacy.external.env.BUN_BE_BUN = '1';
     legacy.external.args = ['--preload', '/tmp/old-preload.cjs', script, 'argument with spaces'];
 
@@ -65,6 +66,18 @@ describe('plugin JavaScript launch replay across compile modes', () => {
     const recovered = resolvePluginServiceRuntime(legacy, { standalone: true, aot: true });
     expect(recovered.external.args).toEqual(['__external-service', '--dotenv', script, 'argument with spaces']);
     expect(recovered.external.env.BUN_BE_BUN).toBeUndefined();
-    expect(recovered.external.runtime?.resolveOnSpawn).toBe('javascript');
+    expect(recovered.external.jsRuntime?.resolveOnSpawn).toBe('javascript');
+  });
+
+  it('normalizes v3.84.0 historical runtime records without re-emitting the unsafe field', () => {
+    const historical = spec('system');
+    historical.external.runtime = historical.external.jsRuntime!;
+    delete historical.external.jsRuntime;
+
+    const recovered = resolvePluginServiceRuntime(historical, { standalone: true, aot: true });
+    expect(recovered.external.runtime).toBeUndefined();
+    expect(recovered.external.jsRuntime).toEqual(historical.external.runtime);
+    expect(recovered.external.command).toBe(process.execPath);
+    expect(recovered.external.args).toEqual(['__external-service', '--no-dotenv', script, 'argument with spaces']);
   });
 });
