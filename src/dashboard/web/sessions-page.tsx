@@ -51,7 +51,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
-import { useClosedHistorySearch } from './closed-history-search.js';
+import { useClosedHistorySearch, useSessionContentSearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
@@ -112,7 +112,7 @@ import {
   type TextEdit,
   type TextRange,
 } from './create-session-composer.js';
-import { store } from './store.js';
+import { contentMatchesForQuery, store } from './store.js';
 import {
   botAvatarHtml,
   botDisplayName,
@@ -2417,6 +2417,8 @@ export function SessionsPage(): React.JSX.Element {
   // 已关闭行的任务态固定为 closed；任务筛选非空时，它们不可能进入结果。
   const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
   useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
+  useSessionContentSearch(bootstrapped ? filters.q : '', 'sessions');
+  const contentMatches = useStoreSelector(snapshot => contentMatchesForQuery(snapshot.contentSearch, filters.q, 'sessions'));
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -2556,13 +2558,13 @@ export function SessionsPage(): React.JSX.Element {
 
   const rows = useMemo(() => (
     // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
-    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
+    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban', contentMatches })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
-  ), [filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
+  ), [contentMatches, filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
   // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
   const runtimeCounts = useMemo(() => sessionRuntimeCounts(
-    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
-  ), [filters, revision, storeRows, titleMode]);
+    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true, contentMatches }),
+  ), [contentMatches, filters, revision, storeRows, titleMode]);
   const selectRuntimeScope = (scope: string): void => {
     setFilters(prev => ({
       ...prev,
