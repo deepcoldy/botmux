@@ -803,7 +803,10 @@ export function useSessionHistoryState() {
   }, [revalidate]);
 
   useEffect(() => {
-    if (!historyState || historyState.loading || historyState.error) return;
+    // Denied states carry an accessError that stateForCache drops, so caching the
+    // raw state would make a close→reopen hit an empty cached page and lose the
+    // sign-in/forbidden guidance. Keep them out of the LRU.
+    if (!historyState || historyState.loading || historyState.error || historyState.accessError) return;
     sessionHistoryLruCache.put(historyState.sessionId, historyState, loadedOlderRef.current);
   }, [historyState]);
 

@@ -100,6 +100,33 @@ describe('dashboard history pagination in Chromium', () => {
     }
   });
 
+  it.each([
+    { status: 401, hint: '请先登录后台' },
+    { status: 403, hint: '当前登录身份无权查看' },
+  ])('keeps access guidance after close and reopen for a $status denial', async ({ status, hint }) => {
+    await page.addInitScript(() => {
+      try { window.localStorage.setItem('botmux.dashboard.sessions.view', 'table'); } catch { /* noop */ }
+    });
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ status }));
+    await page.goto('http://pagination.test/#/sessions?history=s-0001');
+    const modal = page.locator('#history-modal');
+    await modal.getByRole('status').filter({ hasText: hint }).waitFor();
+
+    // Close the modal, then reopen the same session's history through the row
+    // drawer in the same document so the in-memory LRU is still populated.
+    await page.keyboard.press('Escape');
+    await expect.poll(() => new URL(page.url()).hash).toBe('#/sessions');
+    await page.locator('tr[data-id="s-0001"]').first().click();
+    const drawer = page.locator('#drawer');
+    await drawer.waitFor();
+    await drawer.locator('.drawer-more summary').click();
+    await page.locator('#history-drawer-btn').click();
+
+    // Denied state must not be served from the LRU (it is not cacheable), so
+    // the fresh 401/403 response restores the guidance instead of an empty page.
+    await modal.getByRole('status').filter({ hasText: hint }).waitFor();
+  });
+
   it('opens history from the card URL and shows private chat only for an authorized viewer', async () => {
     const guidanceRequests: string[] = [];
     const destination = sessionHistoryRedirect('/session-history/s-0001');
