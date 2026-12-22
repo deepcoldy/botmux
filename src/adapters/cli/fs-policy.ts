@@ -325,7 +325,20 @@ export function isBunVirtualFsPath(p: string): boolean {
  *  Returns null for anything unusable (silently-dropped relative paths are a
  *  fail-open trap — callers log dropped entries). */
 export function normalizeFsPath(p: string): string | null {
-  if (!p || typeof p !== 'string' || !p.startsWith('/') || isBunVirtualFsPath(p)) return null;
+  return normalizeFsPathInternal(p, false);
+}
+
+/** Normalize a DENY/mask target. A virtual path is never a host bind SOURCE
+ *  (an allow rule would crash bwrap on ENOENT), but a deny is compiled to a
+ *  tmpfs/empty-dir mask whose DESTINATION may be virtual; dropping it would
+ *  silently delete a security rule. */
+export function normalizeFsDenyPath(p: string): string | null {
+  return normalizeFsPathInternal(p, true);
+}
+
+function normalizeFsPathInternal(p: string, permitVirtual: boolean): string | null {
+  if (!p || typeof p !== 'string' || !p.startsWith('/')) return null;
+  if (!permitVirtual && isBunVirtualFsPath(p)) return null;
   const out: string[] = [];
   for (const seg of p.split('/')) {
     if (seg === '..') return null;
@@ -450,7 +463,9 @@ const RESTRICTIVENESS: Record<FsAccess, number> = { readWrite: 0, readOnly: 1, d
 export function mergeFsRules(candidates: readonly FsRule[]): FsRule[] {
   const byPath = new Map<string, FsRule>();
   for (const c of candidates) {
-    const path = normalizeFsPath(c.path);
+    // Deny rules may target Bun's virtual FS (compiled to a mask destination);
+    // allow rules on a virtual path are unusable bind sources and are dropped.
+    const path = c.access === 'deny' ? normalizeFsDenyPath(c.path) : normalizeFsPath(c.path);
     if (!path) continue;
     const rule: FsRule = { path, access: c.access, source: c.source };
     const prev = byPath.get(path);
@@ -2025,9 +2040,11 @@ const SEATBELT_BASE_PROFILE = '/System/Library/Sandbox/Profiles/bsd.sb';
 export function compileToSeatbelt(policy: FsPolicy): string {
   // Callers normally pass buildFsPolicy output, but keep the host-policy boundary
   // defensive: a hand-built/persisted policy must not reintroduce Bun's private
-  // virtual filesystem into Seatbelt (or into ancestor traversal rules).
-  const rules = policy.rules.filter(rule => !isBunVirtualFsPath(rule.path));
-  const hostPaths = (paths: readonly string[] | undefined) => (paths ?? []).filter(path => !isBunVirtualFsPath(path));
+  // virtual filesystem as an ALLOW/bind (which has no host target). DENY rules
+  // are retained: a Seatbelt deny is a profile constraint, not a host bind, so
+  // dropping a virtual deny would silently delete a security rule.
+  const rules = policy.rules.filter(rule => rule.access === 'deny' || !isBunVirtualFsPath(rule.path));
+  const allowHostPaths = (paths: readonly string[] | undefined) => (paths ?? []).filter(path => !isBunVirtualFsPath(path));
   const lines = [
     '(version 1)',
     '(deny default)',
@@ -2081,27 +2098,30 @@ export function compileToSeatbelt(policy: FsPolicy): string {
   for (const re of policy.writeRegexes.filter(re => !re.includes('/$bunfs'))) {
     lines.push(`(allow file-write* (regex #"${escSbRegex(re)}"))`);
   }
-  for (const re of (policy.denyRegexes ?? []).filter(re => !re.includes('/$bunfs'))) {
+  // Deny regexes are security constraints, not host binds: keep virtual ones.
+  for (const re of (policy.denyRegexes ?? [])) {
     lines.push(`(deny file-read* (regex #"${escSbRegex(re)}"))`);
     lines.push(`(deny file-write* (regex #"${escSbRegex(re)}"))`);
   }
-  for (const path of hostPaths(policy.finalReadOnlyPaths)) {
+  for (const path of allowHostPaths(policy.finalReadOnlyPaths)) {
     lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
   // Last-match backstop: an ancestor grant (HOME or /) would otherwise
   // re-open every secret in a withheld store, even exact mandatory denies.
-  for (const path of hostPaths(policy.finalDenyPaths)) {
+  // These are denies, so virtual paths are retained as profile constraints.
+  for (const path of (policy.finalDenyPaths ?? [])) {
     lines.push(`(deny file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
   // Exact native-capability exceptions come last so a data-root final deny
   // cannot hide them. This list is daemon-derived; user grants never reach it.
-  for (const path of hostPaths(policy.finalReadOnlyCarvePaths)) {
+  for (const path of allowHostPaths(policy.finalReadOnlyCarvePaths)) {
     lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
   }
-  for (const p of hostPaths(policy.pinnedDirs)) lines.push(`(deny file-write-unlink (literal "${escSb(p)}"))`);
+  // Unlink pins are denies; retain virtual entries.
+  for (const p of (policy.pinnedDirs ?? [])) lines.push(`(deny file-write-unlink (literal "${escSb(p)}"))`);
   return lines.join('\n') + '\n';
 }
 
@@ -2319,9 +2339,12 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   for (const path of [opts.emptyDir, opts.emptiesDir, opts.chdir]) {
     if (isBunVirtualFsPath(path)) throw new Error('bwrap host paths cannot be inside Bun\'s virtual filesystem');
   }
-  // buildFsPolicy already drops these; repeat at the compiler boundary so a
-  // persisted/hand-built policy can never mount the process-private /$bunfs.
-  const rules = policy.rules.filter(rule => !isBunVirtualFsPath(rule.path));
+  // buildFsPolicy already drops virtual ALLOW paths; repeat at the compiler
+  // boundary so a persisted/hand-built policy can never mount the process-private
+  // /$bunfs as a bind SOURCE. Virtual DENY rules are kept: they compile to a
+  // mask destination backed by a real empty dir, and dropping them would delete
+  // an explicit security narrowing.
+  const rules = policy.rules.filter(rule => rule.access === 'deny' || !isBunVirtualFsPath(rule.path));
   const a: string[] = [];
   const emptyFiles: { path: string; maskedPath: string }[] = [];
   const maskMounts: { path: string; kind: 'dir' | 'file' }[] = [];

@@ -128,6 +128,38 @@ export function resolveSandboxInstallLayout(input: {
   };
 }
 
+/**
+ * Drop exec entries that resolve to the standalone botmux binary itself.
+ *
+ * In standalone form the binary is granted as the EXACT installRoot file (see
+ * {@link resolveSandboxInstallLayout}). Several adapters set
+ * `resolvedBin = process.execPath` (codex-app/dsh/mir/… self-running runners);
+ * leaving that entry in the exec-dir list makes the worker grant
+ * `dirname(realpath(execPath))` — the binary's parent directory — which exposes
+ * unrelated sibling files in a custom install location, defeating the exact
+ * file grant. Genuine second-stage CLI binaries (e.g. the real codex bin) do not
+ * canonicalize to installRoot and are kept. No-op for source/npm layouts, where
+ * installRoot is a checkout directory and process.execPath is the interpreter.
+ */
+export function filterSelfBinaryExecEntries(
+  entries: readonly (string | undefined | null)[],
+  opts: { standaloneBinary: boolean; installRoot: string; canonicalize?: (path: string) => string },
+): string[] {
+  if (!opts.standaloneBinary) {
+    return entries.filter((e): e is string => typeof e === 'string' && !!e);
+  }
+  const canonicalize = opts.canonicalize ?? ((path: string) => {
+    try { return realpathSync(path); } catch { return path; }
+  });
+  const self = canonicalize(opts.installRoot);
+  return entries.filter((entry): entry is string => {
+    if (typeof entry !== 'string' || !entry) return false;
+    let resolved: string;
+    try { resolved = canonicalize(entry); } catch { return true; }
+    return resolved !== self;
+  });
+}
+
 export interface InstallRootMaskResult {
   paths: string[];
   /** Set when git could not list the checkout and the fixed fallback was used. */

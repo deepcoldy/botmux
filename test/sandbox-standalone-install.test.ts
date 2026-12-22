@@ -27,7 +27,10 @@ import {
 import {
   botmuxInstallRootMaskPaths,
   resolveSandboxInstallLayout,
+  filterSelfBinaryExecEntries,
 } from '../src/adapters/cli/install-root-masks.js';
+import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
+import { execEntriesWithCliIdentityShell } from '../src/utils/child-env.js';
 import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 
 const BUNFS_ENTRY = '/$bunfs/root/cli.js';
@@ -202,9 +205,68 @@ describe('Bun virtual filesystem policy boundary', () => {
     expect(compiled.args).toContain('/opt/botmux/botmux');
 
     const profile = compileToSeatbelt(policy);
-    expect(profile).not.toContain('$bunfs');
+    // Virtual ALLOW/bind entries are dropped (no host source), ...
+    expect(profile).not.toContain('(allow file-read* (subpath "/$bunfs"');
+    expect(profile).not.toContain('/$bunfs/root/cli.js');
+    expect(profile).not.toContain('/$bunfs/root/final');
+    expect(profile).not.toContain('/$bunfs/root/carve');
+    expect(profile).not.toContain('^/$bunfs/root/write$');
+    // ... but virtual DENY constraints are retained as security rules.
+    expect(profile).toContain('(deny file-read* (subpath "/$bunfs/root/deny"))');
+    expect(profile).toContain('(deny file-read* (regex #"^/$bunfs/root/deny$"))');
+    expect(profile).toContain('(deny file-write-unlink (literal "/$bunfs/root"))');
     expect(profile).toContain('(allow file-read* (subpath "/opt/botmux/botmux"))');
     expect(profile).toContain('^/tmp/real$');
+  });
+
+  it.each(['linux', 'darwin'] as const)(
+    'keeps an explicit virtual DENY effective under a broad ancestor allow on %s',
+    platform => {
+      // A broad rw ancestor (e.g. user sandboxPaths readWrite ['/']) would
+      // re-open the virtual name; the explicit deny must survive builder merge
+      // and compile to a real mask / Seatbelt deny instead of being silently
+      // deleted by the virtual-path filter.
+      const policy = buildFsPolicy(context(platform, {
+        userPaths: { readWrite: ['/'], deny: ['/$bunfs/private'] },
+      }));
+      expect(policy.rules.some(r => r.access === 'deny' && r.path === '/$bunfs/private')).toBe(true);
+
+      const compiled = compileToBwrap(policy, {
+        emptyDir: '/tmp/botmux-empty', emptiesDir: '/tmp/botmux-empties', chdir: '/home/u/proj',
+      });
+      const mask = compiled.maskMounts.find(m => m.path === '/$bunfs/private');
+      expect(mask).toBeDefined();
+      // The virtual path is the mask DESTINATION, never a bind SOURCE: every
+      // --ro-bind/--bind source must be a real host dir.
+      const args = compiled.args;
+      for (let i = 0; i < args.length; i += 1) {
+        if (args[i] === '--ro-bind' || args[i] === '--bind') {
+          expect(args[i + 1]).not.toContain('$bunfs');
+        }
+      }
+      expect(args).toContain('/$bunfs/private');
+
+      const seatbelt = compileToSeatbelt(policy);
+      expect(seatbelt).toContain('(deny file-read* (subpath "/$bunfs/private"))');
+      expect(seatbelt).toContain('(deny file-write* (subpath "/$bunfs/private"))');
+    },
+  );
+
+  it('keeps a virtual deny at the raw compiler boundary when an ancestor allow is reachable', () => {
+    const policy: FsPolicy = {
+      rules: [
+        { path: '/', access: 'readWrite', source: 'user' },
+        { path: '/$bunfs/private', access: 'deny', source: 'user' },
+      ],
+      net: true,
+      writeRegexes: [],
+      denyRegexes: [],
+    };
+    const compiled = compileToBwrap(policy, {
+      emptyDir: '/tmp/botmux-empty', emptiesDir: '/tmp/botmux-empties', chdir: '/tmp',
+    });
+    expect(compiled.maskMounts.some(m => m.path === '/$bunfs/private')).toBe(true);
+    expect(compileToSeatbelt(policy)).toContain('(deny file-read* (subpath "/$bunfs/private"))');
   });
 
   it('normalizes virtual paths as unusable host paths', () => {
@@ -280,5 +342,80 @@ describe('standalone executable sandbox access', () => {
     ]), { encoding: 'utf8', timeout: 30_000 });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('STANDALONE_OK');
+  });
+});
+
+describe('filterSelfBinaryExecEntries — standalone self runner parent-dir leak', () => {
+  it('drops the self binary but keeps genuine second-stage CLI entries', () => {
+    const canonicalize = (p: string) => p;
+    const out = filterSelfBinaryExecEntries(
+      ['/opt/botmux/bin/botmux', '/usr/local/bin/codex'],
+      { standaloneBinary: true, installRoot: '/opt/botmux/bin/botmux', canonicalize },
+    );
+    expect(out).toEqual(['/usr/local/bin/codex']);
+  });
+
+  it('resolves symlinks before comparing to the canonical install root', () => {
+    const out = filterSelfBinaryExecEntries(
+      ['/custom/bin/botmux-link', '/usr/bin/codex'],
+      {
+        standaloneBinary: true,
+        installRoot: '/custom/real-botmux',
+        canonicalize: (p) => (p === '/custom/bin/botmux-link' ? '/custom/real-botmux' : p),
+      },
+    );
+    expect(out).toEqual(['/usr/bin/codex']);
+  });
+
+  it('is a no-op for source/npm layouts', () => {
+    const entries = ['/root/.bun/bin/bun', '/opt/botmux/dist/worker.js'];
+    expect(filterSelfBinaryExecEntries(entries, {
+      standaloneBinary: false,
+      installRoot: '/opt/botmux',
+      canonicalize: (p) => p,
+    })).toEqual(entries);
+  });
+
+  it('keeps a resolvedBin === process.execPath adapter from granting the sibling dir', () => {
+    asCompiledBinary();
+    const fixture = binaryFixture();
+    const savedExecPath = process.execPath;
+    try {
+      process.execPath = fixture.execPath;
+      const adapter = createCodexAppAdapter();
+      expect(adapter.resolvedBin).toBe(fixture.execPath);
+
+      const layout = resolveSandboxInstallLayout({
+        workerModuleUrl: BUNFS_WORKER_URL,
+        execPath: fixture.execPath,
+      });
+      // Mirror worker.ts's exact exec-dir composition.
+      const rawEntries = [
+        adapter.resolvedBin,
+        ...layout.parentDirExecPaths,
+        ...(adapter.sandboxExtraExecPaths?.() ?? []),
+      ];
+      const filtered = filterSelfBinaryExecEntries(rawEntries, {
+        standaloneBinary: layout.standaloneBinary,
+        installRoot: layout.installRoot,
+        canonicalize: (p) => realpathSync(p),
+      });
+      const execDirs = execEntriesWithCliIdentityShell(filtered, {})
+        .filter((p): p is string => typeof p === 'string' && !!p)
+        .map(p => dirname(realpathSync(p)));
+
+      expect(execDirs).not.toContain(dirname(fixture.installRoot));
+      expect(execDirs).not.toContain(fixture.binDir);
+
+      const policy = buildFsPolicy(context('linux', {
+        botmuxInstallRoot: layout.installRoot,
+        execPaths: execDirs,
+      }));
+      expect(accessForPath(policy.rules, fixture.installRoot).access).toBe('readOnly');
+      expect(accessForPath(policy.rules, fixture.sibling).access).toBe('none');
+      expect(accessForPath(policy.rules, fixture.binDir).access).toBe('none');
+    } finally {
+      process.execPath = savedExecPath;
+    }
   });
 });
