@@ -1,5 +1,6 @@
 import type { DaemonSession } from './types.js';
 import type { CredentialRequestStatusResult } from '../platform/credential-request-client.js';
+import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { logger } from '../utils/logger.js';
 import {
   continueAfterExternalAuthorization,
@@ -27,6 +28,8 @@ interface Wait {
   openId: string;
   turnId: string;
   requestId: string;
+  tools?: readonly TriggerUserAuthTool[];
+  preserveWiderWait?: boolean;
   humanAt: number | undefined;
   lastInputAt: string | undefined;
   until: number;
@@ -262,11 +265,14 @@ export function createPlatformAuthorizationContinuation(deps: {
       if (prev) return retiredResult(input, prev);
       if (wait.humanAt !== input.ds.lastHumanMessageAt || wait.lastInputAt !== input.ds.lastCliInputTurnId
         || !wait.isCurrent()) return false;
-      // A newer request for the same blocked turn supersedes older request ids;
-      // exact (session, turn, request) duplicates retain their single wait.
+      // 仅按需绑定的 Lark 请求保留同轮未覆盖的等待，其他入口沿用原替换逻辑。
       for (const other of [...waits.values()]) {
         if (other.ds.larkAppId === wait.ds.larkAppId && other.ds.session.sessionId === wait.ds.session.sessionId
-          && other.turnId === wait.turnId) drop(other, 'terminated');
+          && other.turnId === wait.turnId) {
+          const tools = wait.tools;
+          if (wait.preserveWiderWait && tools && other.tools?.some(tool => !tools.includes(tool)) && current(other)) return false;
+          drop(other, 'terminated');
+        }
       }
       waits.set(key, wait);
       // A deferred delivery has no poll timer, but still expires autonomously so
@@ -302,9 +308,10 @@ export function createPlatformAuthorizationContinuation(deps: {
       // A non-auto first writer may supply completeCard, but must not downgrade
       // an attended registration's continuation policy or stronger refresh.
       const preserveAttendedRefresh = wait.autoContinue && !input.autoContinue;
+      const prevIsCurrent = wait.isCurrent;
       wait.ds = input.ds;
-      wait.openId = input.openId;
-      wait.isCurrent = input.isCurrent;
+      wait.openId = preserveAttendedRefresh ? wait.openId : input.openId;
+      wait.isCurrent = preserveAttendedRefresh ? () => prevIsCurrent() && input.isCurrent() : input.isCurrent;
       wait.status = input.status;
       wait.refresh = preserveAttendedRefresh ? wait.refresh : input.refresh;
       wait.completeCard = input.completeCard;
