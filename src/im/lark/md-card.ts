@@ -20,7 +20,7 @@
  */
 
 import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
-import { normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -1310,7 +1310,9 @@ export function buildReplyCardFooter(opts: {
     signedContent = `${parts[0]} ·${REPLY_CARD_FOOTER_MARKER} ${parts.slice(1).join(' · ')}`;
   } else {
     // usage-only / recipient-only (brand disabled) — still marked for parsing.
-    signedContent = `${parts[0]}${REPLY_CARD_FOOTER_MARKER}`;
+    // 只剩会话名一段时，名字右定界符（2 个 U+2063）与签名之间隔一个空格，
+    // 否则连成 6 个，用途标记替换后长度错位、去名后又少 2 个，卡片用途会被认错。
+    signedContent = `${parts[0]}${parts[0] === sessionSeg && hasReplyFooterSessionName(sessionSeg) ? ' ' : ''}${REPLY_CARD_FOOTER_MARKER}`;
   }
   const content = `<font color='grey'>${signedContent}</font>`;
   return {

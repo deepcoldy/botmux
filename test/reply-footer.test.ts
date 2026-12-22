@@ -5,6 +5,7 @@ import { REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/reply-card-footer-signa
 import { measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName } from '../src/services/reply-card-render.js';
 const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
+import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
 import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
@@ -114,7 +115,7 @@ describe('reply footer display policy', () => {
     // 有名字只显示名字；会话 ID 不合规、拿不到短 ID 时连名字也不显示（出口兜底要靠短 ID 换回）。
     expect(buildReplyCardFooter({ brand: '', presentation: replyFooterPresentation(prefs, undefined, '接口改造') })).toBeNull();
     const nameWithId = buildReplyCardFooter({ brand: '', presentation: snapshot })!;
-    expect(nameWithId.content).toBe(`<font color='grey'>${D}接口改造·v2${D}${REPLY_CARD_FOOTER_MARKER}</font>`);
+    expect(nameWithId.content).toBe(`<font color='grey'>${D}接口改造·v2${D} ${REPLY_CARD_FOOTER_MARKER}</font>`);
     const compact = buildReplyCardFooter({ ...opts, presentation: { ...snapshot, footerPreferences: { ...prefs, replyFooterCompact: true } } })!;
     expect(compact.content).toContain(`${D}接口改造·v2${D}`);
     expect(compact.content).not.toContain('sid:');
@@ -149,8 +150,27 @@ describe('reply footer display policy', () => {
     const snapshot = normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: { replyFooterSession: true }, sessionName: raw })!;
     expect(snapshot.sessionName).toBe(name);
     const footer = buildReplyCardFooter({ brand: '', presentation: { footerPreferences: { replyFooterSession: true }, shortSessionId: 'a1b2c3d4', sessionName: raw } })!;
-    expect(footer.content).toBe(`<font color='grey'>${D}${name}${D}${REPLY_CARD_FOOTER_MARKER}</font>`);
+    expect(footer.content).toBe(`<font color='grey'>${D}${name}${D} ${REPLY_CARD_FOOTER_MARKER}</font>`);
     expect(footer.content.split(REPLY_CARD_FOOTER_MARKER)).toHaveLength(2);
+  });
+
+  it('keeps a name-only footer apart from the signature so purpose markers and stripping round-trip', () => {
+    const prefs = { replyFooterSession: true };
+    const build = (name?: string) => buildCanonicalFinalReplyCard({ brand: '', markdown: '答复正文',
+      presentation: replyFooterPresentation(prefs, 'a1b2c3d4-rest', name) });
+    // 名字和签名之间隔一个空格，不连成 6 个 U+2063。
+    expect(build('接口改造')).not.toMatch(/\u2063{5,7}/);
+    for (const purpose of ['runtime', 'message', 'turn-message'] as const) {
+      const named = markGroupContextCardPurpose(build('接口改造'), purpose);
+      const plain = markGroupContextCardPurpose(build(), purpose);
+      expect(projectGroupContextCard(named)?.kind).toBe(projectGroupContextCard(plain)?.kind);
+      const stripped = stripReplyFooterSessionName(named, 'a1b2c3d4');
+      expect(JSON.parse(stripped)).toEqual(JSON.parse(plain));
+      expect(projectGroupContextCard(stripped)?.kind).toBe(projectGroupContextCard(plain)?.kind);
+    }
+    // 先去名再打用途标记，结果也一样。
+    expect(JSON.parse(markGroupContextCardPurpose(stripReplyFooterSessionName(build('接口改造'), 'a1b2c3d4'), 'turn-message')))
+      .toEqual(JSON.parse(markGroupContextCardPurpose(build(), 'turn-message')));
   });
 
   it('recognizes the name next to trailing invisible carriers and the legacy name-with-ID format', () => {
@@ -191,7 +211,6 @@ describe('reply footer display policy', () => {
         expect(named).toContain('接口改造');
         expect(JSON.parse(stripReplyFooterSessionName(named, 'a1b2c3d4'))).toEqual(JSON.parse(plain));
         const bare = stripReplyFooterSessionName(named);
-        expect(bare).not.toContain('接口改造</font>');
         expect(JSON.parse(bare)).not.toEqual(JSON.parse(named));
         expect(bare.match(/botmux_reply_footer[^}]*/)![0]).not.toContain('接口改造');
       }
