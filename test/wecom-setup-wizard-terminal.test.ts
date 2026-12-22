@@ -4,13 +4,13 @@
 // wizard pauses stdin after each pick, the process never exits once the wizard
 // has returned. The onboarding client here is a fake: nothing reaches a
 // Dashboard or the network.
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isBunRuntime, nodeTsRunnerPrefix } from './helpers/ts-runner.js';
+import { isBunRuntime, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { t } from '../src/i18n/index.js';
 
 const roots: string[] = [];
@@ -45,11 +45,10 @@ process.stdout.write('\\n${RETURNED} ' + code + ' ' + (calls.join(',') || '-') +
   return script;
 }
 
-// bun's in-process node-pty delivers no onData (see session-picker-responsive);
-// the wizard itself always runs under Node+tsx here.
-describe.runIf(!isBunRuntime())('WeCom setup wizard on a real terminal', () => {
+// The production interactive wizard and Bun.Terminal transport both run on Bun.
+describe.runIf(isBunRuntime())('WeCom setup wizard on a real terminal', () => {
   it('Esc in the CLI selector ends the wizard with 0, creates nothing, and the process exits by itself', async () => {
-    const { command, prefixArgs } = nodeTsRunnerPrefix();
+    const { command, prefixArgs } = tsRunnerPrefix();
     const child = pty.spawn(command, [...prefixArgs, wizardScript()], {
       cwd: resolve('.'),
       env: { ...(process.env as Record<string, string>), TERM: 'xterm-256color' },

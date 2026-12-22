@@ -6,6 +6,7 @@ import { classifyStreamingCardPostError } from './streaming-card-post-slot.js';
 import { logger } from '../utils/logger.js';
 import type { TurnSendKind } from '../services/turn-send-ledger.js';
 import { scheduledResultDeliveryForTurn, sendScheduledResult } from './schedule-result-delivery.js';
+import { replyFooterShortSessionId, stripReplyFooterSessionName } from '../services/reply-card-render.js';
 
 // Reuse the group session and its existing per-turn sender record.
 type ReplySession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'chatType' | 'scope'
@@ -27,6 +28,8 @@ export async function sendPrivateReply(
   options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean;
     beforeWrite?: () => void | Promise<void>; responseKind?: TurnSendKind },
 ): Promise<string | undefined> {
+  // 出口兜底：这里只往定时结果目标或提问人私聊发，卡片页脚的会话名换回短 ID。
+  content = msgType === 'interactive' ? stripReplyFooterSessionName(content, replyFooterShortSessionId(s.sessionId)) : content;
   const scheduled = await sendScheduledResult(s, turnId, content, msgType, uuid,
     options?.beforeWrite, options?.responseKind ?? 'final');
   if (scheduled !== undefined) return scheduled;

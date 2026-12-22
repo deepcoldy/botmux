@@ -79,6 +79,7 @@ interface Harness {
   recordNativeRename: (id: string, title: string) => void;
   userPressesEnter: () => void;
   resumeReading: () => void;
+  completeInitialTurn: () => void;
   renameAttempts: () => number;
   /** The TUI stops reading its input for `ms` (host load); bytes written
    *  meanwhile reach it in one read afterwards. Resolves once it stopped. */
@@ -123,6 +124,7 @@ async function startWorker(
   const renamesPath = join(root, 'renames.jsonl');
   const userEnterPath = join(root, 'user-enter');
   const resumeReadPath = join(root, 'resume-reading');
+  const completeInitialTurnPath = join(root, 'complete-initial-turn');
   const stallPath = join(root, 'stall');
   const stalledPath = join(root, 'stalled');
   mkdirSync(dataDir, { recursive: true });
@@ -149,6 +151,7 @@ let footer = '  GPT-6-Astra xhigh · Context 90% left';
 let draft = '';
 let last = '◆ ready';
 let pending = '';
+let pendingCompletion;
 let pasting = false;
 let pastedCommand = false;
 let renameEnters = 0;
@@ -192,8 +195,14 @@ function enter(fromUser) {
   fs.appendFileSync(historyPath, line({ session_id: sessionId, ts: Date.now() / 1000, text }));
   const turnId = 'native-' + Date.now();
   fs.writeSync(rolloutFd, line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: text, images: [], local_images: [], text_elements: [], turn_id: turnId } }));
-  fs.writeSync(rolloutFd, line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId, last_agent_message: 'ok', completed_at: Math.floor(Date.now() / 1000), duration_ms: 10 } }));
-  if (${!!automaticRename} && text.split('\\n')[0] === 'first question') process.stdin.pause();
+  const complete = () => fs.writeSync(rolloutFd, line({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId, last_agent_message: 'ok', completed_at: Math.floor(Date.now() / 1000), duration_ms: 10 } }));
+  const automaticFirstTurn = ${!!automaticRename} && text.split('\\n')[0] === 'first question';
+  // Do not let the terminal outrun post-submit confirmation on a loaded tmux
+  // runner: this scenario targets the subsequent paste/Enter boundary. The test
+  // opens this gate only after the worker logs the queued automatic rename.
+  if (automaticFirstTurn) pendingCompletion = complete;
+  else complete();
+  if (automaticFirstTurn) process.stdin.pause();
   last = '◆ ok';
   render();
 }
@@ -231,6 +240,12 @@ process.stdin.on('data', chunk => {
 // The user finishing the rename in the Web terminal.
 setInterval(() => {
   if (fs.existsSync(${JSON.stringify(userEnterPath)})) { fs.rmSync(${JSON.stringify(userEnterPath)}); enter(true); }
+  if (pendingCompletion && fs.existsSync(${JSON.stringify(completeInitialTurnPath)})) {
+    fs.rmSync(${JSON.stringify(completeInitialTurnPath)});
+    const complete = pendingCompletion;
+    pendingCompletion = undefined;
+    complete();
+  }
   if (fs.existsSync(${JSON.stringify(resumeReadPath)})) {
     fs.rmSync(${JSON.stringify(resumeReadPath)});
     process.stdin.resume();
@@ -255,7 +270,7 @@ setInterval(() => {
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
   const workerBinary = process.env.BOTMUX_TEST_WORKER_BINARY;
-  const backendType = workerBinary || forceTmux ? 'tmux' : 'pty';
+  const backendType = workerBinary || forceTmux || !process.env.BOTMUX_HC_TEST_BIN ? 'tmux' : 'hc';
   if (backendType === 'tmux') {
     ownedTmuxSession = `bmx-${sessionId.slice(0, 8)}`;
     liveTmuxSessions.add(ownedTmuxSession);
@@ -331,6 +346,7 @@ setInterval(() => {
     submissions: () => readJsonLines<{ text: string }>(submissionsPath).map(s => s.text.split('\n')[0]!),
     renames: () => readJsonLines<{ name: string }>(renamesPath).map(r => r.name),
     resumeReading: () => writeFileSync(resumeReadPath, ''),
+    completeInitialTurn: () => writeFileSync(completeInitialTurnPath, ''),
     renameAttempts: () => readJsonLines<{ enters: number }>(renamesPath)[0]?.enters ?? 0,
     recordNativeRename: (id, title) => appendFileSync(indexPath, `${JSON.stringify({ id, thread_name: title })}\n`),
     userPressesEnter: () => writeFileSync(userEnterPath, ''),
@@ -404,7 +420,10 @@ describe('TRAE native rename left in the composer', () => {
     it.concurrent.each(['fresh', 'resume'] as const)('delivers one follow-up after a slow automatic rename on %s startup', automaticRename =>
       withWorker(1, { automaticRename, forceTmux: automaticRename === 'resume' }, async h => {
         await waitFor(h.child, () => h.submissions().includes('first question'), h.logs, 'initial task');
-        // The fake stopped reading as it completed the initial task. The rename
+        await waitFor(h.child, () => h.logs.some(line => line.includes('Queued automatic native session rename after first user input')),
+          h.logs, 'automatic rename queued from the initial receipt');
+        h.completeInitialTurn();
+        // The fake stopped reading after accepting the initial task. The rename
         // and its Enter will reach the CLI together when we release it.
         await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename command sent')), h.logs, 'automatic rename write');
         await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });

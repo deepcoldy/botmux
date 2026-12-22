@@ -28,7 +28,7 @@ const policy = {
   allowedModels: ['gpt-5.6-sol'], allowedReasoningEfforts: ['high' as const],
 };
 const identity: DispatchLaunchIdentityV1 = {
-  cliId: 'codex', cliRuntimeDigest: SHA, executable: 'codex', backendType: 'pty',
+  cliId: 'codex', cliRuntimeDigest: SHA, executable: 'codex', backendType: 'tmux',
   codexRpcInput: false, existingAppServer: false, botConfigDigest: SHA,
   policyDigest: dispatchLaunchPolicyDigest(policy),
 };
@@ -226,7 +226,7 @@ describe('dispatch launch target coordinator', () => {
       after: { dshRuntime: 'tui' },
     },
   ])('rejects a $label change between prepare and start', async ({ before, after }) => {
-    let liveBot = { larkAppId: 'cli_target', backendType: 'pty', ...before } as BotConfig;
+    let liveBot = { larkAppId: 'cli_target', backendType: 'tmux', ...before } as BotConfig;
     const { req, start } = topicRequest();
     req.requestedOverride = null;
     const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));

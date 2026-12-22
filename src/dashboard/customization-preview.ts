@@ -450,7 +450,7 @@ function previewBuiltinSkillBlock(input: {
     asksViaHook: false,
     whiteboardEnabled: whiteboard,
     hasRoutingBlock: cliId !== 'mojo',
-    launch: { cliId, backendType: cliId === 'mojo' ? 'mojo' : 'pty' },
+    launch: { cliId, backendType: cliId === 'mojo' ? 'mojo' : 'tmux' },
   });
 }
 
@@ -565,7 +565,7 @@ export function buildCustomizationPreview(input: {
       preview,
       attentionSendSupported: scenario.attentionSend,
       turnId: 'preview_turn',
-      sessionBackendType: 'pty' as const,
+      sessionBackendType: 'tmux' as const,
       substituteTrigger,
     };
     const blocks = runWithPromptPreview({ state, skillBodies, onKey: (key, renderedText) => blockKeys.push({ key, text: renderedText }) }, () => stage === 'new'

@@ -29,6 +29,7 @@ import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.
 import { larkApiError } from '../src/im/lark/lark-errors.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { replyFooterSessionSegment } from '../src/services/reply-card-render.js';
 import { botmuxOncallFields, ONCALL_FIELD_LIMIT } from '../src/services/oncall-custom-form.js';
 import { buildOncallFormCard, ONCALL_FORM_CARD_MAX_BYTES } from '../src/im/lark/oncall-form-card.js';
 vi.mock('@larksuiteoapi/node-sdk', () => ({ DefaultCache: class {}, Client: class { request = mocks.identityRequest; } }));
@@ -65,6 +66,95 @@ async function choosePublishedCategory(chatId: string) {
     await mocks.reply.mock.results.at(-1)!.value, '34');
   return JSON.parse(mocks.update.mock.calls.at(-1)![2]);
 }
+
+describe('session-name privacy during oncall card refresh', () => {
+  const NAME = '跨话题会话名';
+  const named = () => JSON.stringify({ schema: '2.0', body: { elements: [
+    { tag: 'markdown', content: 'answer' },
+    { tag: 'markdown', element_id: 'botmux_reply_footer', text_size: 'notation',
+      content: `<font color='grey'>${replyFooterSessionSegment(NAME, 'session')}</font>` },
+  ] } });
+  const safe = () => JSON.stringify({ schema: '2.0', body: { elements: [
+    { tag: 'markdown', content: 'answer' },
+    { tag: 'markdown', element_id: 'botmux_reply_footer', text_size: 'notation',
+      content: `<font color='grey'>${replyFooterSessionSegment(undefined, 'session')}</font>` },
+  ] } });
+
+  it('does not reintroduce the name after a foreign final is claimed and refreshed', async () => {
+    const store = new TurnReplyCardStore(dir);
+    const key = { larkAppId: source.appId, sessionId: source.sessionId!, turnId: source.questionId };
+    await store.prepare(key, { mode: 'unified', chatId: source.chatId, rootId: source.rootId });
+    const record = store.read(key)!;
+    Object.assign(record, {
+      messageId: source.messageId,
+      deliveredTarget: { mode: 'quote', rootMessageId: 'om_other_topic', chatId: source.chatId },
+      finalCard: named(), finalText: 'answer', finalSource: 'explicit', finalDelivered: true,
+      lastCard: named(), phase: 'completed',
+    });
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    // The persisted render may predate the privacy fix; the currently visible
+    // source card is already stripped. Refreshing its buttons must not revive it.
+    const safeCard = safe();
+    const groups = new OncallGroupStore(dir);
+    groups.recordSource({ ...source, cardJson: safeCard });
+    groups.claim(source, 'ou_owner');
+    await refreshOncallSessionCard(source, { prepareInvite: false });
+    const patches = mocks.update.mock.calls.filter(call => call[1] === source.messageId);
+    expect(patches.length).toBeGreaterThan(0);
+    for (const [, , card] of patches) {
+      expect(card).not.toContain(NAME);
+      expect(card).toContain('sid: session');
+      expect(card).toContain('oncall_group');
+    }
+  });
+
+  it('strips an old legacy source without actual delivery evidence even when rootId is the home anchor', async () => {
+    const legacy = { ...source, messageId: 'om_legacy_unknown', rootId: 'om_root', cardJson: named() };
+    const groups = new OncallGroupStore(dir);
+    recordOncallGroupDelivery(dir, { ...legacy, card: JSON.parse(legacy.cardJson!) });
+    groups.claim(legacy, 'ou_owner');
+    await refreshOncallSessionCard(legacy, { prepareInvite: false });
+    const patches = mocks.update.mock.calls.filter(call => call[1] === legacy.messageId);
+    expect(patches.length).toBeGreaterThan(0);
+    for (const [, , card] of patches) {
+      expect(card).not.toContain(NAME);
+      expect(card).toContain('sid: session');
+      expect(card).toContain('oncall_group');
+    }
+  });
+
+  it('strips a foreign legacy card instead of trusting its prepared home root', async () => {
+    const legacy = { ...source, messageId: 'om_legacy_foreign', rootId: 'om_root', cardJson: named(),
+      deliveredTarget: { mode: 'thread' as const, rootMessageId: 'om_foreign_root', chatId: 'oc_foreign' } };
+    const groups = new OncallGroupStore(dir);
+    recordOncallGroupDelivery(dir, { ...legacy, card: JSON.parse(legacy.cardJson!) });
+    groups.claim(legacy, 'ou_owner');
+    await refreshOncallSessionCard(legacy, { prepareInvite: false });
+    const patches = mocks.update.mock.calls.filter(call => call[1] === legacy.messageId);
+    expect(patches.length).toBeGreaterThan(0);
+    for (const [, , card] of patches) {
+      expect(card).not.toContain(NAME);
+      expect(card).toContain('sid: session');
+      expect(card).toContain('oncall_group');
+    }
+  });
+
+  it('keeps the name on a legacy card with a proven home delivery target', async () => {
+    const legacy = { ...source, messageId: 'om_legacy_home', rootId: 'om_root', cardJson: named(),
+      deliveredTarget: { mode: 'thread' as const, rootMessageId: 'om_root', chatId: 'oc_source' } };
+    const groups = new OncallGroupStore(dir);
+    recordOncallGroupDelivery(dir, { ...legacy, card: JSON.parse(legacy.cardJson!) });
+    groups.claim(legacy, 'ou_owner');
+    await refreshOncallSessionCard(legacy, { prepareInvite: false });
+    const patches = mocks.update.mock.calls.filter(call => call[1] === legacy.messageId);
+    expect(patches.length).toBeGreaterThan(0);
+    for (const [, , card] of patches) {
+      expect(card).toContain(NAME);
+      expect(card).not.toContain('sid:');
+      expect(card).toContain('oncall_group');
+    }
+  });
+});
 
 describe('delivered Oncall cards across intake configuration changes', () => {
   beforeEach(() => {

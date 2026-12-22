@@ -66,7 +66,7 @@ export function analyzerHasNetworkPolicy(bot: BotConfig): boolean {
   return bot.sandboxNetwork === false || !!bot.sandboxNetworkPolicy;
 }
 
-const localNativeBackends = new Set(['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']);
+const localNativeBackends = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
 const unsupportedLaunchEnv = /^(?:node_extra_ca_certs|node_options|ssl_cert_file|ssl_cert_dir|curl_ca_bundle|requests_ca_bundle|cli_extra_args)$/i;
 const proxyEnv = /^(?:https?_proxy|no_proxy|all_proxy)$/i;
 

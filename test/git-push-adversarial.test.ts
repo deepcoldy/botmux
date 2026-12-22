@@ -31,8 +31,8 @@ const operation = () => parseBytedcliOperation(['botmux-git', 'push', '--repo', 
 function gate() { let release!: () => void; const promise = new Promise<void>(resolve => release = resolve); return { promise, release }; }
 function authorityFixture(op: BytedcliOperation, gitHost?: string) {
   const procStart = readProcessStartIdentity(process.pid)!;
-  const ds: any = { session: { sessionId: 'session', status: 'active', backendType: 'pty' }, larkAppId: 'app', chatId: 'chat', workerGeneration: 1,
-    worker: { pid: process.pid, killed: false }, localProcessAttestation: { backendType: 'pty', workerGeneration: 1, cliPid: process.pid, cliProcStart: procStart },
+  const ds: any = { session: { sessionId: 'session', status: 'active', backendType: 'tmux' }, larkAppId: 'app', chatId: 'chat', workerGeneration: 1,
+    worker: { pid: process.pid, killed: false }, localProcessAttestation: { backendType: 'tmux', workerGeneration: 1, cliPid: process.pid, cliProcStart: procStart },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'turn', identityTurnId: 'identity',
       trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_person' }, callerOpenId: 'ou_person', preexistingProcessIdentities: [`${process.pid}:${procStart}`] } };
   let policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor' as const, credentialSource: 'local' as const, gitHost };

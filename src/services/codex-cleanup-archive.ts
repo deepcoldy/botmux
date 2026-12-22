@@ -21,8 +21,7 @@ export function ownedLocalCodex(session: Session): boolean {
     && !session.adoptedFrom && !session.existingAppServerEndpoint
     && session.creationSource !== 'external' && !session.wrapperCli
     && session.sandbox !== 'scratch'
-    && (session.backendType === undefined || session.backendType === 'pty' || session.backendType === 'tmux'
-      || session.backendType === 'hc');
+    && (session.backendType === undefined || session.backendType === 'tmux' || session.backendType === 'hc');
 }
 
 export function codexCleanupEligible(session: Session): boolean {

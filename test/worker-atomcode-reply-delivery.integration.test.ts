@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { envWithPrivateLegacyTmuxProbe } from './helpers/tmux-fence.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 
@@ -107,7 +108,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         workingDir: dataDir,
         cliId: 'atomcode',
         cliPathOverride: '/bin/true',
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: 'hello transcript',
         turnId: 'om_turn_1',
         larkAppId: 'app_test',
@@ -180,7 +181,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         workingDir: dataDir,
         cliId: 'atomcode',
         cliPathOverride: '/bin/true',
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: 'RAW_ZERO_PROMPT_BODY',
         turnId: 'om_turn_zero',
         larkAppId: 'app_test',
@@ -257,7 +258,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         workingDir: dataDir,
         cliId: 'atomcode',
         cliPathOverride: '/bin/true',
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: 'RAW_ZERO_PROMPT_BODY',
         turnId: 'om_turn_dirty',
         larkAppId: 'app_test',
@@ -306,7 +307,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
     try {
       worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
         cwd: resolve('.'),
-        env: {
+        env: envWithPrivateLegacyTmuxProbe(root, {
           ...process.env,
           NODE_ENV: 'test',
           SESSION_DATA_DIR: dataDir,
@@ -315,7 +316,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
           ATOMCODE_HOME: dirtyAmbient,
           BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
           BOTMUX_NO_CLAIM: '1',
-        },
+        }),
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
       let closed = false;
@@ -331,7 +332,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         workingDir: dataDir,
         cliId: 'atomcode',
         cliPathOverride: '/bin/true',
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: 'RAW_STRICT_PROMPT',
         turnId: 'om_turn_strict',
         larkAppId: 'app_test',
@@ -402,7 +403,7 @@ describe('AtomCode worker replyDelivery and zero-prompt integration', () => {
         workingDir: dataDir,
         cliId: 'atomcode',
         cliPathOverride: '/bin/true',
-        backendType: 'pty',
+        backendType: 'tmux',
         prompt: 'silent turn',
         turnId: 'om_turn_silent',
         larkAppId: 'app_test',

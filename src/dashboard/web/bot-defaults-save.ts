@@ -32,7 +32,7 @@ type ConfigInvariantErrorCode =
 export const CONFIG_INVARIANT_TEXT_KEYS: Readonly<Record<ConfigInvariantErrorCode, string> & Record<string, string>> = {
   zero_prompt_zmx_unsupported: 'botDefaults.promptInjectionUnsupportedZmx',
   zero_prompt_remote_unsupported: 'botDefaults.promptInjectionUnsupportedCli',
-  sandbox_network_policy_requires_local_pty_oncall: 'botDefaults.networkPolicyBlocksChange',
+  sandbox_network_policy_requires_local_hc_oncall: 'botDefaults.networkPolicyBlocksChange',
   invalid_sandbox_network_policy: 'botDefaults.networkPolicyStoredInvalid',
   zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
   reply_delivery_unsupported: 'botDefaults.replyDeliverySaveUnsupported',

@@ -26,10 +26,10 @@ export function backendCliCompatibilityError(
   adapter?: TurnTerminalAdapter | null,
 ): string | undefined {
   if (backendType === 'zmx' && ['codex-app', 'mira', 'mir', 'dsh', 'onlyloops', 'linbo'].includes(cliId)) {
-    return `backend "zmx" cannot carry ${cliId}'s hidden OSC final/thread events; use tmux/pty`;
+    return `backend "zmx" cannot carry ${cliId}'s hidden OSC final/thread events; use tmux/hc`;
   }
   if (backendType === 'hc' && hasAppRunnerOscControlChannel(cliId, adapter)) {
-    return `backend "hc" drops output on viewer backlog overflow and across core restarts, losing ${cliId}'s hidden OSC final/thread events; use tmux/pty`;
+    return `backend "hc" drops output on viewer backlog overflow and across core restarts, losing ${cliId}'s hidden OSC final/thread events; use tmux`;
   }
   return undefined;
 }

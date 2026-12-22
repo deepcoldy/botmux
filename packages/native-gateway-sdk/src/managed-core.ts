@@ -44,7 +44,7 @@ export type {
 export interface NativeGatewayManagedCoreSettings {
   botId: string;
   cli: string;
-  backend: 'pty' | 'tmux';
+  backend: 'hc' | 'tmux';
   workingDirectory: string;
   stateDir: string;
   port: number;
@@ -52,6 +52,17 @@ export interface NativeGatewayManagedCoreSettings {
   customizationDir?: string;
   /** Keep this terminal range distinct from fleet and other native gateways. */
   webProxyBasePort: number;
+}
+
+/** Accepted for backwards-compatible deserialization of historical pty config. */
+export type NativeGatewayManagedCoreSettingsInput = Omit<NativeGatewayManagedCoreSettings, 'backend'> & {
+  backend: NativeGatewayManagedCoreSettings['backend'] | 'pty';
+};
+
+function normalizeManagedCoreSettings(
+  input: NativeGatewayManagedCoreSettingsInput,
+): NativeGatewayManagedCoreSettings {
+  return { ...input, backend: input.backend === 'pty' ? 'hc' : input.backend };
 }
 
 export interface NativeGatewayManagedCoreHandle {
@@ -122,7 +133,7 @@ const REDACTED_PREFIXES = ['BOTMUX_', 'DINGTALK_', 'WECOM_', 'LARK_', 'FEISHU_',
 function assertSettings(settings: NativeGatewayManagedCoreSettings): void {
   if (!Number.isSafeInteger(settings.port) || settings.port < 1024 || settings.port > 65_535
     || !/^local_[A-Za-z0-9._-]{1,120}$/.test(settings.botId)
-    || !/^[a-z][a-z0-9-]*$/.test(settings.cli) || !['pty', 'tmux'].includes(settings.backend)
+    || !/^[a-z][a-z0-9-]*$/.test(settings.cli) || !['hc', 'tmux'].includes(settings.backend)
     || !isAbsolute(settings.workingDirectory) || settings.workingDirectory.includes('\0')
     || !isAbsolute(settings.stateDir) || settings.stateDir.includes('\0')
     || (settings.model !== undefined && (!settings.model || settings.model.length > 2048 || settings.model.includes('\0')))
@@ -142,10 +153,11 @@ function assertSettings(settings: NativeGatewayManagedCoreSettings): void {
  * BOTMUX_FENCED_RUN safety marker required by repository test fences.
  */
 export function nativeGatewayManagedCoreEnvironment(
-  settings: NativeGatewayManagedCoreSettings,
+  input: NativeGatewayManagedCoreSettingsInput,
   baseEnv: NodeJS.ProcessEnv = process.env,
   secretEnv: readonly string[] = [],
 ): NodeJS.ProcessEnv {
+  const settings = normalizeManagedCoreSettings(input);
   assertSettings(settings);
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   const extraSecrets = new Set(secretEnv);
@@ -245,10 +257,11 @@ async function terminateSpawnedChild(child: ChildProcess, graceMs: number, killW
  * adoption is performed. Only the child created by this invocation is stopped.
  */
 export async function startNativeGatewayManagedCore(
-  settings: NativeGatewayManagedCoreSettings,
+  input: NativeGatewayManagedCoreSettingsInput,
   launchInput: NativeGatewayCoreLaunch | string,
   options: NativeGatewayManagedCoreOptions,
 ): Promise<NativeGatewayManagedCoreHandle> {
+  const settings = normalizeManagedCoreSettings(input);
   assertSettings(settings);
   const launch = parseNativeGatewayCoreLaunch(launchInput);
   const runtime = options.runtime ?? nativeGatewayProcessRuntime;

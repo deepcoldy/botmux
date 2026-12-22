@@ -36,6 +36,14 @@ interface FakeDaemonOptions {
 async function startFakeDaemon(options: FakeDaemonOptions) {
   const requests: string[] = [];
   const server = createServer((req, res) => {
+    // The host health monitor probes newly-bound loopback ports. Keep those
+    // probes out of the business request log; authenticated API routes below
+    // are still the only suspend requests the CLI is expected to make.
+    if (req.method === 'GET' && req.url === '/' && !req.headers['x-botmux-cli-auth']) {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
     requests.push(`${req.method} ${req.url}`);
     if (req.method === 'GET' && req.url === '/api/sessions/suspend-preview') {
       if (options.preview === 'timeout') return;

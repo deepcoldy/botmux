@@ -57,7 +57,7 @@ export function substituteReadOnlySupportReason(
   if (bot.cliId !== 'claude-code') return 'cli_unsupported';
   if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
   if (bot.wrapperCli || bot.cliLaunchMode) return 'launcher_unsupported';
-  if (bot.backendType && bot.backendType !== 'pty' && bot.backendType !== 'tmux') return 'backend_unsupported';
+  if (bot.backendType && bot.backendType !== 'hc' && bot.backendType !== 'tmux') return 'backend_unsupported';
   return undefined;
 }
 

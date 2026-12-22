@@ -1506,6 +1506,72 @@ describe('buildStreamingCard', () => {
     }
   });
 
+  describe('busy close confirmation', () => {
+    const closeFor = (
+      status: Parameters<typeof buildStreamingCard>[5],
+      label?: unknown,
+      locale?: 'zh' | 'en',
+      adoptMode = false,
+    ) => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', status, 'claude-code', 'hidden',
+        undefined, undefined, adoptMode, false, locale, undefined, undefined, false,
+        undefined, undefined, undefined, label as any,
+      ));
+      return allButtons(card).find((button: any) => ['close', 'disconnect'].includes(button.value?.action));
+    };
+
+    it.each(['idle', 'limited'] as const)('keeps %s close one-click with no native dialog', status => {
+      const close = closeFor(status);
+      expect(close.value.action).toBe('close');
+      expect(close.value.confirm_busy).toBeUndefined();
+      expect(close.confirm).toBeUndefined();
+    });
+
+    it.each(['starting', 'working', 'analyzing', 'stalled'] as const)(
+      'adds native confirmation and the backend marker for %s', status => {
+        const close = closeFor(status);
+        expect(close.value).toMatchObject({ action: 'close', confirm_busy: '1' });
+        expect(close.confirm.title).toEqual({ tag: 'plain_text', content: '确认关闭忙态会话？' });
+        expect(close.confirm.text.content).toContain('当前会话正在执行任务');
+        expect(close.confirm.text.content).toContain('确认关闭');
+      },
+    );
+
+    it('protects idle cards with live background tasks and includes their count', () => {
+      const close = closeFor('idle', { backgroundTasks: 2 });
+      expect(close.value.confirm_busy).toBe('1');
+      expect(close.confirm.text.content).toContain('仍有 2 个后台子任务运行中');
+      expect(close.confirm.text.content).not.toContain('当前会话正在执行任务');
+    });
+
+    it('describes simultaneous main-turn and background work in English', () => {
+      const close = closeFor('working', { backgroundTasks: 3 }, 'en');
+      expect(close.confirm.text.content).toContain('currently running a task');
+      expect(close.confirm.text.content).toContain('3 background subtasks');
+      expect(close.confirm.title.content).toBe('Close this busy session?');
+    });
+
+    it('uses English main-turn copy and treats zero background tasks as no extra reason', () => {
+      const close = closeFor('starting', { backgroundTasks: 0 }, 'en');
+      expect(close.confirm.text.content).toContain('currently running a task');
+      expect(close.confirm.text.content).not.toContain('background subtasks');
+    });
+
+    it('also protects a card snapshot that explicitly carries queued input', () => {
+      const close = closeFor('idle', { activity: 'working', elapsedSeconds: 1, queuedMessages: 2 });
+      expect(close.value.confirm_busy).toBe('1');
+      expect(close.confirm.text.content).toContain('仍有排队输入等待执行');
+    });
+
+    it('does not put a kill-session dialog on non-destructive adopt disconnect', () => {
+      const disconnect = closeFor('working', { backgroundTasks: 2 }, 'zh', true);
+      expect(disconnect.value.action).toBe('disconnect');
+      expect(disconnect.value.confirm_busy).toBeUndefined();
+      expect(disconnect.confirm).toBeUndefined();
+    });
+  });
+
   // ── Header / status / template color ───────────────────────────────────
 
   describe('header status and color', () => {
@@ -2065,16 +2131,20 @@ describe('buildStreamingCard', () => {
   // ── Action buttons ─────────────────────────────────────────────────────
 
   describe('action buttons', () => {
-    it('should include terminal button with multi_url inside the more-actions panel', () => {
+    it('should include the compact terminal button first in the primary row with multi_url', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      const actions = panelButtons(card);
-      const termBtn = actions.find((a: any) => a.multi_url);
+      const primary = allActions(card);
+      const termBtn = primary[0];
       expect(termBtn).toBeDefined();
+      expect(termBtn.multi_url).toBeDefined();
+      expect(termBtn.text.content).toBe('🖥️ 终端');
       expectDirectUrl(termBtn.multi_url.url, URL);
       expectDirectUrl(termBtn.multi_url.pc_url, URL);
       expect(termBtn.multi_url.android_url).toBe(URL);
       expect(termBtn.multi_url.ios_url).toBe(URL);
-      expect(termBtn.type).toBe('default');
+      expect(termBtn.type).toBe('primary');
+      // The terminal entry must not be duplicated inside the more-actions panel.
+      expect(panelButtons(card).some((a: any) => a.multi_url)).toBe(false);
     });
 
     it('should include get_write_link button inside the more-actions panel', () => {
@@ -2152,13 +2222,13 @@ describe('buildStreamingCard', () => {
 
     it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      // Primary row: compact, restart, close (idle has no turn to stop).
+      // Primary row: terminal URL first, then compact, restart, close (idle has no turn to stop).
       // allActions only walks action containers, so panel buttons are excluded.
       expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
-        .toEqual(['compact_session', 'restart', 'close']);
+        .toEqual(['url', 'compact_session', 'restart', 'close']);
       // Low-frequency controls move into the titled collapsible panel.
       expect(panelButtons(card).map((b: any) => b.value?.action ?? 'url'))
-        .toEqual(['url', 'toggle_display', 'get_write_link']);
+        .toEqual(['toggle_display', 'get_write_link']);
       expect(morePanel(card).header.title.content).toContain('更多操作');
       expect(morePanel(card).expanded).toBe(false);
     });

@@ -3,6 +3,11 @@ import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import type { DaemonSession } from '../core/types.js';
 import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
+import {
+  busyCloseCancelRequested,
+  closeBusyAlreadyConfirmed,
+  type SessionCloseBusyState,
+} from '../core/session-close-busy.js';
 import type { Session } from '../types.js';
 import {
   DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
@@ -121,6 +126,17 @@ export interface DurableLarkSessionControlRuntimeOptions {
   isResumeReady?(session: DaemonSession): boolean;
   buildClosedCard(session: DaemonSession | Session): string | Promise<string>;
   buildActiveCard(session: DaemonSession): string;
+  /** Hold the bot-turn mutation lease while re-reading the CURRENT session and
+   *  invoking the supplied effect. The effect contains BOTH the close effect
+   *  fence and closeSession, so no admission can cross the final busy check.
+   *  A busy return means the effect was not invoked. */
+  guardCloseEffect?(
+    sessionId: string,
+    effect: () => Promise<void>,
+  ): Promise<SessionCloseBusyState | undefined>;
+  /** Render the second step on the SAME canonical card so its confirm/cancel
+   *  callbacks pass the ordinary durable lifecycle authority fence. */
+  buildBusyCloseCard?(session: Session, busy: SessionCloseBusyState, rootId: string): string;
   buildPendingCard?(action: 'close' | 'resume', session: Session): string;
   closeResidualText(residual: { reason?: string; taskId?: string }): string;
   closeRefusedText(error: string, taskId?: string): string;
@@ -421,7 +437,7 @@ export function createDurableLarkSessionControlRuntime(
     if (control.larkAppId !== options.larkAppId) {
       return { kind: 'ignored', reason: 'control belongs to another Lark application' };
     }
-    const value = record(record(control.data)?.action)?.value;
+    const value = record(record(record(control.data)?.action)?.value);
     if (!trustedHost && source === 'lark-card'
         && (options.privateCard || record(value)?.visibility === 'private')) {
       return { kind: 'ignored', reason: 'private lifecycle cards are not durable yet' };
@@ -817,6 +833,21 @@ export function createDurableLarkSessionControlRuntime(
           if (signal.aborted) {
             return { kind: 'not_applied', error: 'control claim aborted before effect' };
           }
+          if (control.action === 'close' && source === 'lark-card' && busyCloseCancelRequested(value)) {
+            const current = options.findActiveSession(control.sessionId);
+            if (current) {
+              return {
+                kind: 'completed',
+                result: result('active', options.buildActiveCard(current), {
+                  applied: false,
+                  busyCloseCancelled: true,
+                }),
+              };
+            }
+            const already = observed();
+            if (already) return { kind: 'completed', result: already.result };
+            return { kind: 'not_applied', error: 'busy-close cancellation target left this replica' };
+          }
           await ensureLifecycleCards();
           if (signal.aborted) return { kind: 'not_applied', error: 'control claim aborted before effect' };
           // Card discovery/building runs only after dispatch acquired the
@@ -879,64 +910,90 @@ export function createDurableLarkSessionControlRuntime(
             }
           }
           if (control.action === 'close') {
-            if (signal.aborted) {
-              return { kind: 'not_applied', error: 'control claim aborted before effect' };
-            }
-            try {
-              await markDurableCloseEffectEntered({
-                store: options.store,
-                operationId: control.operationId,
-                sessionKey: canonicalKey,
-                attempt: attempt.attempt,
-                ownerId: attempt.ownerId,
-                leaseEpoch: attempt.leaseEpoch,
-                now: now(),
-              });
-            } catch (error) {
+            const performClose = async () => {
+              if (signal.aborted) {
+                return { kind: 'not_applied' as const, error: 'control claim aborted before effect' };
+              }
+              try {
+                await markDurableCloseEffectEntered({
+                  store: options.store,
+                  operationId: control.operationId,
+                  sessionKey: canonicalKey,
+                  attempt: attempt.attempt,
+                  ownerId: attempt.ownerId,
+                  leaseEpoch: attempt.leaseEpoch,
+                  now: now(),
+                });
+              } catch (error) {
+                return {
+                  kind: 'not_applied' as const,
+                  error: `close effect boundary could not be recorded: ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                };
+              }
+              if (signal.aborted) {
+                return { kind: 'not_applied' as const, error: 'control claim aborted before effect' };
+              }
+              const closed = await options.closeSession(control.sessionId);
+              if (closed.ok) {
+                const residual = closed.outcome === 'closed_with_residual'
+                  ? closed.residual
+                  : undefined;
+                return {
+                  kind: 'completed' as const,
+                  result: result(
+                    'closed',
+                    residual ? undefined : closeCard,
+                    {
+                      alreadyClosed: closed.alreadyClosed === true,
+                      ...(residual
+                        ? {
+                            residual: residual as DurableJson,
+                            noticeText: options.closeResidualText(residual),
+                          }
+                        : {}),
+                    },
+                  ),
+                };
+              }
+              const after = observed();
+              if (after) return { kind: 'completed' as const, result: after.result };
+              const stillActive = options.findActiveSession(control.sessionId);
               return {
-                kind: 'not_applied',
-                error: `close effect boundary could not be recorded: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
+                kind: 'completed' as const,
+                result: result('active', stillActive ? options.buildActiveCard(stillActive) : undefined, {
+                  applied: false,
+                  error: closed.error ?? 'unknown',
+                  ...(closed.taskId ? { taskId: closed.taskId } : {}),
+                  noticeText: options.closeRefusedText(closed.error ?? 'unknown', closed.taskId),
+                }),
               };
-            }
-            if (signal.aborted) {
-              return { kind: 'not_applied', error: 'control claim aborted before effect' };
-            }
-            const closed = await options.closeSession(control.sessionId);
-            if (closed.ok) {
-              const residual = closed.outcome === 'closed_with_residual'
-                ? closed.residual
-                : undefined;
-              return {
-                kind: 'completed',
-                result: result(
-                  'closed',
-                  residual ? undefined : closeCard,
-                  {
-                    alreadyClosed: closed.alreadyClosed === true,
-                    ...(residual
-                      ? {
-                          residual: residual as DurableJson,
-                          noticeText: options.closeResidualText(residual),
-                        }
-                      : {}),
-                  },
-                ),
-              };
-            }
-            const after = observed();
-            if (after) return { kind: 'completed', result: after.result };
-            const stillActive = options.findActiveSession(control.sessionId);
-            return {
-              kind: 'completed',
-              result: result('active', stillActive ? options.buildActiveCard(stillActive) : undefined, {
-                applied: false,
-                error: closed.error ?? 'unknown',
-                ...(closed.taskId ? { taskId: closed.taskId } : {}),
-                noticeText: options.closeRefusedText(closed.error ?? 'unknown', closed.taskId),
-              }),
             };
+            const guardClose = source === 'lark-card' && !closeBusyAlreadyConfirmed(value)
+              ? options.guardCloseEffect
+              : undefined;
+            if (guardClose) {
+              let outcome: Awaited<ReturnType<typeof performClose>> | undefined;
+              const busy = await guardClose(control.sessionId, async () => {
+                outcome = await performClose();
+              });
+              if (busy) {
+                if (!options.buildBusyCloseCard) {
+                  throw new Error('busy-close confirmation card builder is unavailable');
+                }
+                return {
+                  kind: 'completed',
+                  result: result('active', options.buildBusyCloseCard(session, busy, control.rootId), {
+                    applied: false,
+                    busyConfirmationRequired: true,
+                  }),
+                };
+              }
+              if (!outcome) throw new Error('guarded close finished without an outcome');
+              return outcome;
+            }
+            return performClose();
           }
           const resumed = await options.resumeSession(control.sessionId);
           if (resumed.ok) {

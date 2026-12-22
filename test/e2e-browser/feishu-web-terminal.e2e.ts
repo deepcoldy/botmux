@@ -59,14 +59,11 @@ export function registerMidsceneSuites(): void {
       await agent.aiAct('滚动当前话题详情面板到底部，显示流式卡片下方的操作按钮');
       await page.waitForTimeout(1000);
 
-      // Clipping can leave the terminal visible but unclickable. A trial click
-      // detects both folded forms without opening a second terminal.
-      const terminalButton = page.getByText(/^\s*(🖥️?\s*)?打开 Web 终端\s*$/).filter({ visible: true }).last();
-      try {
-        await terminalButton.click({ trial: true, timeout: 2_000 });
-      } catch {
-        await agent.aiAct('展开当前会话流式卡片下方的"更多操作"面板，使"打开 Web 终端"按钮可点击。如果面板已展开，保持展开状态');
-      }
+      // The compact 「🖥️ 终端」 button is pinned to the first position of the
+      // card's primary row (it no longer lives inside 更多操作). Expanded output
+      // can push it below the fold, so scroll it into view before clicking.
+      const terminalButton = page.getByText(/^\s*(🖥️?\s*)?终端\s*$/).filter({ visible: true }).last();
+      await terminalButton.scrollIntoViewIfNeeded({ timeout: 15_000 });
       await terminalButton.waitFor({ state: 'visible', timeout: 15_000 });
 
       // Open terminal: listen for popup OR navigation simultaneously

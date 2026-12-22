@@ -5,13 +5,13 @@
 // the Feishu wizard rather than any WeCom flow. On a terminal the Feishu app
 // source menu ends with a WeCom section — a separator row, then "scan to
 // create" and "enter BotID/Secret"; piped input never sees it.
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
-import { isBunRuntime, nodeTsRunnerPrefix, spawnTsScript } from './helpers/ts-runner.js';
+import { isBunRuntime, tsRunnerPrefix, spawnTsScript } from './helpers/ts-runner.js';
 import { shippedText, type Locale } from '../src/i18n/index.js';
 
 const CLI = resolve('src/cli.ts');
@@ -109,11 +109,10 @@ describe('botmux setup (non-TTY, piped input)', () => {
   }, 60_000);
 });
 
-// bun's in-process node-pty delivers no onData (see session-picker-responsive);
-// the CLI itself always runs under Node+tsx here.
-describe.runIf(!isBunRuntime())('botmux setup (TTY)', () => {
+// The production interactive CLI and its Bun.Terminal transport both run on Bun.
+describe.runIf(isBunRuntime())('botmux setup (TTY)', () => {
   it('opens the Feishu app source menu directly, ending with the WeCom section', async () => {
-    const { command, prefixArgs } = nodeTsRunnerPrefix();
+    const { command, prefixArgs } = tsRunnerPrefix();
     const child = pty.spawn(command, [...prefixArgs, CLI, 'setup'], {
       cwd: resolve('.'),
       env: freshHostEnv(),

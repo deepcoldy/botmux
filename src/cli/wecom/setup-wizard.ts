@@ -167,8 +167,8 @@ export const WECOM_START_UNCONFIRMED = '创建请求未确认，任务可能已�
  */
 const WECOM_START_REFUSALS: ReadonlyMap<string, string> = new Map([
   ['wecom_cli_unavailable', '所选 CLI 在本机无法启动（可能未安装，或不在本机 Dashboard 的 PATH 里）。'],
-  ['wecom_invalid_backend', '后端只能是 pty 或 tmux。'],
-  ['wecom_backend_unavailable', '本机没有可用的 tmux。'],
+  ['wecom_invalid_backend', '后端只能是 tmux 或 hc。'],
+  ['wecom_backend_unavailable', '本机 tmux 与内置 hc（herdr-core）都不可用。'],
   ['wecom_working_directory_unavailable', '项目工作目录不存在或不是目录。'],
   ['wecom_invalid_display_name', '机器人名称最长 64 个字符，且不能含控制字符。'],
   ['wecom_invalid_model', '模型名最长 200 个字符，且不能含控制字符。'],
@@ -288,11 +288,11 @@ export async function runWecomQrSetup(options: {
       const pickBackend = async (): Promise<string | null> => {
         const picked = await choose({
           title: '会话后端',
-          items: [{ label: 'pty', hint: '默认' }, { label: 'tmux' }],
+          items: [{ label: 'tmux', hint: '默认；不可用时自动兜底 hc' }, { label: 'hc', hint: '内置 herdr-core' }],
           defaultIndex: 0,
           footer: PICK_FOOTER,
         });
-        return picked === null ? null : picked === 1 ? 'tmux' : 'pty';
+        return picked === null ? null : picked === 1 ? 'hc' : 'tmux';
       };
       let appName = await askName();
       const pickedCli = await pickCli();

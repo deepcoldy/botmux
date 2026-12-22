@@ -1964,13 +1964,13 @@ describe('loadBotConfigs — core-only synthesis (BOTMUX_CORE_ONLY=1)', () => {
     expect(cfg.backendType).toBeUndefined();
   });
 
-  it('applies an explicit core-only PTY backend without changing the default', () => {
+  it('normalizes an explicit legacy core-only PTY backend to hc without changing the default', () => {
     fsMock.existsSync.mockReturnValue(false);
     process.env.BOTMUX_CORE_ONLY = '1';
     process.env.BOTMUX_CORE_BACKEND = 'pty';
     const [cfg] = mod.loadBotConfigs();
     expect(cfg.apiOnly).toBe(true);
-    expect(cfg.backendType).toBe('pty');
+    expect(cfg.backendType).toBe('hc');
   });
 
   it('applies every backend a native gateway may select for its core', async () => {

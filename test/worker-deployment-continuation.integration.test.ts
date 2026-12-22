@@ -15,7 +15,7 @@ import { SessionContractStore } from '../src/services/session-contract-store.js'
 import type { DaemonSession } from '../src/core/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-for (const backendType of ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
 for (const scenario of ['unfinished', 'completed', 'manual', 'opening', 'accepted', 'disconnected', 'superseded', 'unconfirmed'] as const) {
   const opening = scenario === 'opening';
   const superseded = scenario === 'superseded';

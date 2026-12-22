@@ -103,7 +103,7 @@ setInterval(() => {}, 1000);
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: dataDir,
-      cliId: 'grok', cliPathOverride: fakeGrok, cliSessionId, backendType: 'pty',
+      cliId: 'grok', cliPathOverride: fakeGrok, cliSessionId, backendType: 'tmux',
       prompt: 'inspect the entry point', larkAppId: 'app_test', larkAppSecret: 'test-only', turnId: 'om_grok_turn',
     } satisfies DaemonToWorker);
     await waitUntil(
