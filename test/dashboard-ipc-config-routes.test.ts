@@ -58,6 +58,8 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
+  ['/api/bot-doc-comment-edit-policy', LEGACY],
+  ['/api/bot-doc-comment-notify-owner', LEGACY],
   ['/api/bot-task-routing', LEGACY],
 ];
 
@@ -200,6 +202,20 @@ const CASES: readonly Case[] = [
   ['/api/bot-lark-user-owner-fallback', '{"enabled":true,"larkUserOwnerFallback":false}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', 'null', 400, { ok: false, error: 'no_valid_fields' }],
+  // Default owner: only non-default policies are persisted in bots.json; setting owner clears the key.
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"allowed-users"}', 200, { ok: true, docCommentEditPolicy: 'allowed-users' }, { docCommentEditPolicy: 'allowed-users' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"doc-editors"}', 200, { ok: true, docCommentEditPolicy: 'doc-editors' }, { docCommentEditPolicy: 'doc-editors' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"always"}', 200, { ok: true, docCommentEditPolicy: 'always' }, { docCommentEditPolicy: 'always' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"owner"}', 200, { ok: true, docCommentEditPolicy: 'owner' }, { docCommentEditPolicy: undefined }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"invalid"}', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  ['/api/bot-doc-comment-edit-policy', 'null', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  // Default on: only explicit false is persisted in bots.json; enabling clears the key.
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true}', 200, { ok: true, docCommentNotifyOwner: true }, { docCommentNotifyOwner: undefined }],
+  ['/api/bot-doc-comment-notify-owner', '{"docCommentNotifyOwner":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true,"docCommentNotifyOwner":false}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', 'null', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"low","strengths":"小修和文案","limitations":"不做大重构"}}', 200, {
     ok: true,
     taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },

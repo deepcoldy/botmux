@@ -150,6 +150,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('session-key-proof'),
   putBotConfig('lark-bot-document-delivery', { kind: 'json', maxBytes: 1024 }),
   putBotConfig('auto-avoid-approval'),
+  putBotConfig('doc-comment-edit-policy'),
+  putBotConfig('doc-comment-notify-owner'),
   {
     method: 'GET',
     path: botPath('trigger-user-auth-status'),

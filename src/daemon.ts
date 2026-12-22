@@ -1524,7 +1524,7 @@ let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
 import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
-import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
+import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, canBotEditDoc, canUserEditDoc, canUserEditDocAsActor, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
 import { closeSessionsInGoneChat, closeSessionsInGoneChatsOnStartup } from './core/dismiss-command.js';
 import { ListenerCircuitBreaker } from './services/listener-circuit-breaker.js';
@@ -1533,7 +1533,7 @@ import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdent
 import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
-import { decideDocCommentEdit } from './core/doc-comment-edit-authority.js';
+import { decideDocCommentEdit, normalizeDocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
@@ -39698,13 +39698,55 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
       const authorName = sender?.name || ctx.authorOpenId?.slice(0, 8) || '?';
       const dsBotCfg = getBot(ds.larkAppId).config;
+      const larkBot = getBot(larkAppId);
+      const larkBotCfg = larkBot.config;
+      const editPolicy = normalizeDocCommentEditPolicy(larkBotCfg.docCommentEditPolicy);
+      const editIdentity: 'bot' | 'user' = capabilityOn(larkBotCfg.triggerUserAuth, 'lark-user') ? 'user' : 'bot';
+      const isBlocked = !!ctx.authorOpenId && larkBot.resolvedBlockedUsers.includes(ctx.authorOpenId);
+      const docFile = { fileToken: sub.fileToken, fileType: sub.fileType };
+      let authorCanEditDoc: boolean | undefined;
+      if (editPolicy === 'doc-editors' && ctx.mentionsSelf === true && ctx.authorOpenId && !isBlocked) {
+        authorCanEditDoc = editIdentity === 'user'
+          ? await canUserEditDocAsActor(larkAppId, docFile, ctx.authorOpenId)
+          : await canUserEditDoc(larkAppId, docFile, ctx.authorOpenId);
+        ensureCurrentRoutingGeneration(generation, 'comment:edit-auth');
+        sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+      }
+      const policyInput = {
+        policy: editPolicy,
+        ownerOpenId: getOwnerOpenId(larkAppId),
+        allowedUserOpenIds: getDashboardAdminOpenIds(larkAppId),
+        authorOpenId: ctx.authorOpenId,
+        mentionsSelf: ctx.mentionsSelf,
+        authorCanEditDoc,
+        isBlocked,
+      };
+      let editDecision = decideDocCommentEdit(policyInput);
+      if (editDecision.canEdit) {
+        let cliActorCanEditDoc: boolean | undefined;
+        if (editIdentity === 'user') {
+          cliActorCanEditDoc = authorCanEditDoc !== undefined
+            ? authorCanEditDoc
+            : await canUserEditDocAsActor(larkAppId, docFile, ctx.authorOpenId);
+        } else if (larkBotCfg.larkToolBinding !== false) {
+          cliActorCanEditDoc = await canBotEditDoc(larkAppId, docFile);
+        }
+        if (cliActorCanEditDoc !== undefined) {
+          ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
+          sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+          editDecision = decideDocCommentEdit({ ...policyInput, cliActorCanEditDoc });
+        }
+      }
       const promptInput = {
         fileToken: sub.fileToken,
         fileType: sub.fileType,
         commentId,
         replyId: userReplyId ?? undefined,
         isWhole: ctx.isWhole === true,
-        canEdit: decideDocCommentEdit({ ownerOpenId: getOwnerOpenId(larkAppId), authorOpenId: ctx.authorOpenId, mentionsSelf: ctx.mentionsSelf }).canEdit,
+        canEdit: editDecision.canEdit,
+        editPolicy,
+        editIdentity,
+        editDenyReason: editDecision.canEdit ? undefined : editDecision.reason,
         question: text,
         author: authorName,
         selectedText: ctx.selectedText,

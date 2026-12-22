@@ -503,6 +503,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `codexAuthSync` | Codex 登录策略：`shared`（默认）沿用全局登录；`isolated` 始终用这个 bot 自己的 `CODEX_HOME`，不读也不复制全局凭证 |
 | `triggerUserAuth` | 默认关闭。开启后，会话里的 `lark-cli` 等工具以「发这条消息的人」自己的授权调用；没授权的人会收到授权链接 |
 | `larkToolBinding` | 默认开启：会话里的 `lark-cli` 默认用当前 bot 的应用身份调用，可用 `--as user`、`--profile` 切换。设 `false` 完全不注入 bot 凭据 |
+| `docCommentEditPolicy` | 文档评论里 `@bot` 时谁可直接修改文档正文：`owner`（默认，仅主人）、`allowed-users`（允许名单成员）、`doc-editors`（核验具备文档编辑权限的评论人）、`always`（始终允许）。即时生效 |
+| `docCommentNotifyOwner` | 默认开启：非 bot owner 在云文档评论里 `@bot` 时先私信通知 owner（通知失败则拒答）。设 `false` 关闭通知，直接回复。即时生效 |
 
 > ZMX 后端没法执行文件沙盒，开着沙盒的配置组合会直接拒绝启动，见 [ZMX 后端](/zmx)。
 

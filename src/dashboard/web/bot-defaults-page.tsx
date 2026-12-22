@@ -2932,6 +2932,7 @@ export function BotDefaultsCard(props: {
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('trigger-user-auth')}><TriggerUserAuthSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('lark-tool-binding')}><LarkToolBindingSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('doc-comment-edit')}><DocCommentEditSection bot={bot} patchBot={patchBot} /></section>
             {!bot.apiOnly && bot.brand !== 'lark' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
@@ -10371,6 +10372,133 @@ function AutoAvoidApprovalSection(props: { bot: BotDefaultsRow; patchBot: PatchB
       />
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-auto-avoid-approval-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+const DOC_COMMENT_EDIT_POLICY_OPTIONS = ['owner', 'allowed-users', 'doc-editors', 'always'] as const;
+type DocCommentEditPolicyOption = (typeof DOC_COMMENT_EDIT_POLICY_OPTIONS)[number];
+
+export function DocCommentEditSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const groupId = useId();
+  const { bot, patchBot } = props;
+  const policy: DocCommentEditPolicyOption = bot.docCommentEditPolicy === 'allowed-users'
+    || bot.docCommentEditPolicy === 'doc-editors'
+    || bot.docCommentEditPolicy === 'always'
+    ? bot.docCommentEditPolicy
+    : 'owner';
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const notifyOwner = bot.docCommentNotifyOwner !== false;
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyStatus, setNotifyStatus] = useState<StatusMessage>(null);
+
+  async function save(next: DocCommentEditPolicyOption): Promise<void> {
+    if (busy || next === policy) return;
+    const previous = policy;
+    patchBot(bot.larkAppId, { docCommentEditPolicy: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/doc-comment-edit-policy`, {
+        docCommentEditPolicy: next,
+      }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.docCommentEditPolicySaved'),
+      rollback: () => patchBot(bot.larkAppId, { docCommentEditPolicy: previous }),
+    });
+  }
+
+  function navigateOptions(targetIndex: number): void {
+    const len = DOC_COMMENT_EDIT_POLICY_OPTIONS.length;
+    const idx = ((targetIndex % len) + len) % len;
+    const next = DOC_COMMENT_EDIT_POLICY_OPTIONS[idx]!;
+    optionRefs.current[idx]?.focus();
+    void save(next);
+  }
+
+  async function saveNotifyOwner(next: boolean): Promise<void> {
+    if (notifyBusy) return;
+    const previous = notifyOwner;
+    patchBot(bot.larkAppId, { docCommentNotifyOwner: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/doc-comment-notify-owner`, {
+        enabled: next,
+      }),
+      setStatus: setNotifyStatus,
+      setBusy: setNotifyBusy,
+      saved: tr('botDefaults.docCommentNotifyOwnerSaved'),
+      rollback: () => patchBot(bot.larkAppId, { docCommentNotifyOwner: previous }),
+    });
+  }
+
+  return (
+    <section className="bd-section">
+      <h3 className="bd-section-title">{tr('botDefaults.sectionDocCommentEdit')}</h3>
+      <div className="bd-mode-opts-wrap">
+        <FieldTitle>{tr('botDefaults.docCommentEditPolicy')}</FieldTitle>
+        <div className="bd-mode-opt-grid" role="radiogroup"
+          aria-label={tr('botDefaults.docCommentEditPolicy')} aria-describedby={`${groupId}-help`}>
+          {DOC_COMMENT_EDIT_POLICY_OPTIONS.map((option, index) => (
+            <button
+              key={option}
+              type="button"
+              role="radio"
+              data-action={`doc-comment-edit-policy-${option}`}
+              className={`bd-mode-opt${policy === option ? ' is-selected' : ''}`}
+              aria-checked={policy === option}
+              tabIndex={policy === option ? 0 : -1}
+              aria-disabled={busy}
+              ref={node => { optionRefs.current[index] = node; }}
+              onClick={() => void save(option)}
+              onKeyDown={event => {
+                if (event.key === 'ArrowRight' || event.key === 'ArrowDown') { event.preventDefault(); navigateOptions(index + 1); }
+                else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') { event.preventDefault(); navigateOptions(index - 1); }
+                else if (event.key === 'Home') { event.preventDefault(); navigateOptions(0); }
+                else if (event.key === 'End') { event.preventDefault(); navigateOptions(DOC_COMMENT_EDIT_POLICY_OPTIONS.length - 1); }
+              }}
+            >
+              <span className="bd-mode-opt-radio" aria-hidden="true" />
+              <span className="bd-mode-opt-text">
+                <span className="bd-mode-opt-name">
+                  {option === 'owner' ? tr('botDefaults.docCommentEditPolicy.owner')
+                    : option === 'allowed-users' ? tr('botDefaults.docCommentEditPolicy.allowedUsers')
+                    : option === 'doc-editors' ? tr('botDefaults.docCommentEditPolicy.docEditors')
+                    : tr('botDefaults.docCommentEditPolicy.always')}
+                </span>
+                <span className="bd-mode-opt-short">
+                  {tr(option === 'owner' ? 'botDefaults.docCommentEditPolicyShort.owner'
+                    : option === 'allowed-users' ? 'botDefaults.docCommentEditPolicyShort.allowedUsers'
+                    : option === 'doc-editors' ? 'botDefaults.docCommentEditPolicyShort.docEditors'
+                    : 'botDefaults.docCommentEditPolicyShort.always')}
+                </span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <p id={`${groupId}-help`} className="bd-section-note" data-doc-comment-edit-policy-help="">
+        {tr(policy === 'owner' ? 'botDefaults.docCommentEditPolicyHelp.owner'
+          : policy === 'allowed-users' ? 'botDefaults.docCommentEditPolicyHelp.allowedUsers'
+          : policy === 'doc-editors' ? 'botDefaults.docCommentEditPolicyHelp.docEditors'
+          : 'botDefaults.docCommentEditPolicyHelp.always')}
+      </p>
+      <p className="bd-section-note">{tr('botDefaults.docCommentEditPolicyNote')}</p>
+      <div className="actions">
+        <StatusSpan status={status} attr={{ 'data-doc-comment-edit-policy-status': '' }} />
+      </div>
+      <ToggleRow
+        checked={notifyOwner}
+        disabled={notifyBusy}
+        dataAction="toggle-doc-comment-notify-owner"
+        title={tr('botDefaults.docCommentNotifyOwnerToggle')}
+        help={tr('botDefaults.docCommentNotifyOwnerHelp')}
+        onChange={checked => void saveNotifyOwner(checked)}
+      />
+      <div className="actions">
+        <StatusSpan status={notifyStatus} attr={{ 'data-doc-comment-notify-owner-status': '' }} />
       </div>
     </section>
   );

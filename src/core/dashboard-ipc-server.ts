@@ -18,6 +18,7 @@ import { SensitiveTargetContentError } from '../services/oncall-improvement/anal
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 import { requireInternalTaskLocalBot } from '../services/internal-task-local-bot.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
+import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy } from './doc-comment-edit-authority.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
 import { recoveryOutcomeView } from './recovery-outcome.js';
@@ -16562,6 +16563,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     larkBotDocumentDelivery: getBot(cachedLarkAppId).config.larkBotDocumentDelivery === true,
     larkUserOwnerFallback: getBot(cachedLarkAppId).config.larkUserOwnerFallback !== false,
     autoAvoidApproval: getBot(cachedLarkAppId).config.autoAvoidApproval !== false,
+    docCommentEditPolicy: normalizeDocCommentEditPolicy(getBot(cachedLarkAppId).config.docCommentEditPolicy),
+    docCommentNotifyOwner: getBot(cachedLarkAppId).config.docCommentNotifyOwner !== false,
     sessionKeyProof: getBot(cachedLarkAppId).config.sessionKeyProof === true,
     topicUnavailablePolicy: getBot(cachedLarkAppId).config.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
     replyDelivery,
@@ -19556,6 +19559,30 @@ botConfigPutRoute<{ enabled?: unknown; autoAvoidApproval?: unknown }>('/api/bot-
     return fieldOk(on);
   },
   respond: value => ({ ok: true, autoAvoidApproval: value !== false }),
+});
+
+// PUT /api/bot-doc-comment-edit-policy — 文档评论修改正文授权策略。Body `{ docCommentEditPolicy: 'owner' | 'allowed-users' | 'doc-editors' | 'always' }`
+botConfigPutRoute<{ docCommentEditPolicy?: unknown }>('/api/bot-doc-comment-edit-policy', 'docCommentEditPolicy', {
+  normalize: body => {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return fieldInvalid('invalid_doc_comment_edit_policy');
+    const parsed = parseDocCommentEditPolicy(body.docCommentEditPolicy);
+    if (!parsed) return fieldInvalid('invalid_doc_comment_edit_policy');
+    return fieldOk(parsed === 'owner' ? undefined : parsed);
+  },
+  respond: () => ({ ok: true, docCommentEditPolicy: normalizeDocCommentEditPolicy(getBot(cachedLarkAppId).config.docCommentEditPolicy) }),
+});
+
+// PUT /api/bot-doc-comment-notify-owner — 非 owner 文档评论 @bot 时私信通知 owner 开关（默认开）。
+// Body `{ enabled?: boolean; docCommentNotifyOwner?: boolean }`；即时生效。
+botConfigPutRoute<{ enabled?: unknown; docCommentNotifyOwner?: unknown }>('/api/bot-doc-comment-notify-owner', 'docCommentNotifyOwner', {
+  normalize: body => {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return fieldInvalid('no_valid_fields');
+    const on = body.enabled === true || body.docCommentNotifyOwner === true;
+    const off = body.enabled === false || body.docCommentNotifyOwner === false;
+    if (on === off) return fieldInvalid('no_valid_fields');
+    return fieldOk(on);
+  },
+  respond: value => ({ ok: true, docCommentNotifyOwner: value !== false }),
 });
 /** Machine-wide sandbox override reported consistently by dashboard GET and agent PUT. */
 function dashboardSandboxEnvForce(): 'oncall' | 'scratch' | null {
