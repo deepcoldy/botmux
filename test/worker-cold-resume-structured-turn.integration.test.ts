@@ -5,18 +5,30 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
+import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { drainGrokUpdates } from '../src/services/grok-transcript.js';
 import { mtrSessionIdForBotmuxSession } from '../src/adapters/cli/mtr.js';
+import { preferredManagedTmuxSocket } from '../src/adapters/backend/tmux-socket.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { killPrivateTmuxServerSettled } from '../scripts/test-process-reaper.mjs';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 let child: ChildProcess | undefined;
 let root: string | undefined;
+let workerTmuxEnv: NodeJS.ProcessEnv | undefined;
 
 afterEach(async () => {
   if (child) await killProcessTree(child);
   child = undefined;
+  if (root && workerTmuxEnv) {
+    const errors = cleanupPrivateTmuxRoot(root, workerTmuxEnv, ['default', 'botmux'], {
+      registryRoot: process.env.BOTMUX_TMUX_SERVER_LOG ? dirname(process.env.BOTMUX_TMUX_SERVER_LOG) : undefined,
+    });
+    if (errors.length) throw new Error(errors.join('\n'));
+  }
+  workerTmuxEnv = undefined;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });
@@ -97,7 +109,7 @@ setInterval(() => {}, 1_000);
     const logs: string[] = [];
     child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'),
-      env: {
+      env: workerTmuxEnv = privateTmuxEnv(root!, {
         ...process.env,
         HOME: root,
         GROK_HOME: grokHome,
@@ -105,7 +117,7 @@ setInterval(() => {}, 1_000);
         BOTMUX_SESSION_ID: botmuxSessionId,
         LARK_APP_ID: 'app_test',
         LARK_APP_SECRET: 'test-only',
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     child.on('message', raw => {
@@ -125,7 +137,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeGrok,
       cliSessionId: nativeSessionId,
       resume: true,
-      backendType: 'tmux',
+      backendType: 'tmux', launchShell: '/bin/sh',
       prompt: newPrompt,
       larkAppId: 'app_test',
       larkAppSecret: 'test-only',
@@ -233,7 +245,7 @@ setInterval(() => {}, 1_000);
     const logs: string[] = [];
     child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'),
-      env: {
+      env: workerTmuxEnv = privateTmuxEnv(root!, {
         ...process.env,
         HOME: root,
         GROK_HOME: grokHome,
@@ -241,7 +253,7 @@ setInterval(() => {}, 1_000);
         BOTMUX_SESSION_ID: botmuxSessionId,
         LARK_APP_ID: 'app_test',
         LARK_APP_SECRET: 'test-only',
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
@@ -257,7 +269,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeGrok,
       cliSessionId: nativeSessionId,
       resume: true,
-      backendType: 'tmux',
+      backendType: 'tmux', launchShell: '/bin/sh',
       prompt: newPrompt,
       larkAppId: 'app_test',
       larkAppSecret: 'test-only',
@@ -335,10 +347,10 @@ setInterval(() => {}, 1_000);
       const logs: string[] = [];
       child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
         cwd: resolve('.'),
-        env: {
+        env: workerTmuxEnv = privateTmuxEnv(root!, {
           ...process.env, HOME: root, GROK_HOME: grokHome, SESSION_DATA_DIR: sessionDataDir,
           BOTMUX_SESSION_ID: botmuxSessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
-        },
+        }),
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
       child.on('message', raw => messages.push(raw as WorkerToDaemon));
@@ -349,7 +361,7 @@ setInterval(() => {}, 1_000);
     };
     const baseInit = {
       sessionId: botmuxSessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: workDir,
-      cliId: 'grok', cliPathOverride: fakeGrok, backendType: 'pty', larkAppId: 'app_test',
+      cliId: 'grok', cliPathOverride: fakeGrok, backendType: 'tmux', launchShell: '/bin/sh', larkAppId: 'app_test',
       larkAppSecret: 'test-only', skillPolicy: { include: ['skill:argv-catalog-demo'] },
     } as const;
 
@@ -372,6 +384,16 @@ setInterval(() => {}, 1_000);
     expect(first.messages.filter(message => message.type === 'delivered_prompt_catalog')).toHaveLength(1);
 
     await killProcessTree(child!);
+    // Killing the worker does not kill its persistent pane. Prove the old
+    // private server is gone so the second generation really cold-resumes
+    // instead of reattaching to the opening CLI that only captures argv.
+    const stopped = killPrivateTmuxServerSettled('tmux', join(root!, `tmux-${process.getuid?.() ?? 0}`,
+      preferredManagedTmuxSocket(workerTmuxEnv!) ?? 'default'), {
+      env: workerTmuxEnv!,
+      ...(process.env.BOTMUX_TMUX_SERVER_LOG ? { registryRoot: dirname(process.env.BOTMUX_TMUX_SERVER_LOG) } : {}),
+    });
+    expect(stopped.tmuxFailed, JSON.stringify(stopped)).toEqual([]);
+    expect(stopped.ok, JSON.stringify(stopped)).toBe(true);
     child = undefined;
     const second = start({
       ...baseInit, type: 'init', prompt: 'cold resume continuation', turnId: 'om_resume', resume: true,
@@ -438,10 +460,10 @@ setInterval(() => {}, 1_000);
     const logs: string[] = [];
     child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
       cwd: resolve('.'),
-      env: {
+      env: workerTmuxEnv = privateTmuxEnv(root!, {
         ...process.env, HOME: root, SESSION_DATA_DIR: sessionDataDir, BOTMUX_SESSION_ID: botmuxSessionId,
         LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
@@ -449,7 +471,7 @@ setInterval(() => {}, 1_000);
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
       type: 'init', sessionId: botmuxSessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: workDir, cliId: 'mtr', cliPathOverride: fakeMtr, backendType: 'pty',
+      workingDir: workDir, cliId: 'mtr', cliPathOverride: fakeMtr, backendType: 'tmux', launchShell: '/bin/sh',
       prompt: 'MTR opening catalog probe', larkAppId: 'app_test', larkAppSecret: 'test-only',
       turnId: 'om_mtr_opening', skillPolicy: { include: ['skill:mtr-argv-catalog-demo'] },
     } satisfies DaemonToWorker);
