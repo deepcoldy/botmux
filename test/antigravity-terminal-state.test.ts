@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   antigravitySessionStateDir,
@@ -16,6 +16,7 @@ import {
 import { antigravityBridgeSpec, createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { readLiveCliAutoTitle } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 const savedHomes: Array<string | undefined> = [];
@@ -621,6 +622,45 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(lstatSync(mcpTarget).isFile()).toBe(true);
     expect(readFileSync(mcpTarget, 'utf8')).toBe('{"local":true}');
   });
+
+  it('tolerates concurrent first prepares racing to create the same token links', async () => {
+    // Several fresh waves: a single 12-process burst only collides with some
+    // probability, so repeat to make the EEXIST recovery a real regression guard.
+    for (let wave = 0; wave < 5; wave++) {
+      const { home, shared } = fixture();
+      writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'a@example.test' }));
+      writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ id_token_email: 'a@example.test' }));
+      writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+      const session = `race-cold-${wave}`;
+      const goPath = join(home, 'race-go');
+      const childSource = `
+const { existsSync } = await import('node:fs');
+const { prepareAntigravityTerminalState } = await import('./src/services/antigravity-acp-state.js');
+const deadline = Date.now() + 30_000;
+while (!existsSync(${JSON.stringify(goPath)}) && Date.now() < deadline) await new Promise(resolveWait => setTimeout(resolveWait, 2));
+prepareAntigravityTerminalState({ home: ${JSON.stringify(home)}, sessionId: ${JSON.stringify(session)} });`;
+      const children = Array.from({ length: 12 }, () => spawnTsEvalWithRepoImports(childSource, {
+        cwd: resolve('.'),
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }));
+      // Release all children at once so their first-link creation overlaps.
+      writeFileSync(goPath, 'go');
+      const outcomes = await Promise.all(children.map(child => new Promise<{ code: number | null; stderr: string }>((done) => {
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk.toString(); });
+        child.on('close', code => done({ code, stderr }));
+        child.on('error', error => done({ code: -1, stderr: String(error) }));
+      })));
+      for (const outcome of outcomes) {
+        expect(outcome.code, outcome.stderr).toBe(0);
+        expect(outcome.stderr).toBe('');
+      }
+      const root = antigravityTerminalStateDir(session, home);
+      expect(lstatSync(join(root, 'antigravity-oauth-token')).isSymbolicLink()).toBe(true);
+      expect(lstatSync(join(root, 'antigravity-oauth-token-unified')).isSymbolicLink()).toBe(true);
+      expect(readdirSync(root).filter(name => name.endsWith('.tmp'))).toHaveLength(0);
+    }
+  }, 120_000);
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {
     expect(() => antigravityTerminalStateName(id)).toThrow();
