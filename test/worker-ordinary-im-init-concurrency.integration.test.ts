@@ -882,10 +882,10 @@ if (process.argv.includes('app-server')) {
         HOME: root,
         SESSION_DATA_DIR: dataDir,
         BOTMUX_SESSION_ID: `sid-worker-init-order-${runId}`,
-        // Keep the real 7s title-metadata await that opens the race window,
-        // but collapse Codex's unrelated history.jsonl submit polling so this
-        // ordering probe stays deterministic under full-suite contention.
-        BOTMUX_TIME_SCALE: '0.05',
+        // Keep the real 7s title-metadata await that opens the race window.
+        // tmux and renderer operations also use wall-clock time: shrinking only
+        // the adapter's receipt/submit delays makes them outrun the real pane.
+        BOTMUX_TIME_SCALE: '1',
         LARK_APP_ID: 'app_test',
         LARK_APP_SECRET: 'secret',
       },
@@ -908,6 +908,7 @@ if (process.argv.includes('app-server')) {
       cliId: 'codex',
       cliPathOverride: fakeCodex,
       backendType: 'tmux',
+      launchShell: '/bin/sh',
       prompt: 'INITIAL_ORDER_MARKER',
       resume: true,
       cliSessionId: 'thread-existing',
@@ -977,7 +978,7 @@ if (process.argv.includes('app-server')) {
     db.close();
 
     const fakeOpenCode = join(root, 'fake-opencode');
-    writeFakeCli(fakeOpenCode, `#!/usr/bin/env node
+    const pidDir = writeFakeCli(fakeOpenCode, `#!/usr/bin/env node
 const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 const args = process.argv.slice(2);
@@ -1055,11 +1056,14 @@ setInterval(() => {}, 1_000);
       },
     } satisfies DaemonToWorker);
 
-    return { root, child, messages, logs, journal, old };
+    return { root, child, messages, logs, journal, old, pidDir };
   }
 
   it('acknowledges an OpenCode argv activation token without a dispatch attempt', async () => {
-    const { messages, logs } = startOpenCodeArgvActivation();
+    const { messages, logs, pidDir } = startOpenCodeArgvActivation();
+    // Do not charge real Node/worker/tmux cold start to the confirmation window.
+    // The pid file is written by the fake CLI itself, before its SQLite receipt.
+    await waitFor(() => existsSync(pidDir) && readdirSync(pidDir).length > 0, logs, 25_000);
     await waitFor(() => messages.some(message =>
       message.type === 'queued_activation_submitted'
       && message.activationToken === 'opencode-token-only'), logs, 8_000);
@@ -1069,7 +1073,7 @@ setInterval(() => {}, 1_000);
       sessionId: `sid-opencode-activation-${runId}`,
       activationToken: 'opencode-token-only',
     });
-  }, 12_000);
+  }, 60_000);
 
   it('preserves the predecessor journal if the worker stops during OpenCode argv confirmation', async () => {
     const { root, child, messages, logs, journal, old } = startOpenCodeArgvActivation(true);
@@ -1146,7 +1150,7 @@ setInterval(() => {}, 1_000);
         TRAE_HOME: traeHome,
         SESSION_DATA_DIR: dataDir,
         BOTMUX_SESSION_ID: `sid-traex-native-title-${runId}`,
-        BOTMUX_TIME_SCALE: '0.05',
+        BOTMUX_TIME_SCALE: '1',
         LARK_APP_ID: 'app_test',
         LARK_APP_SECRET: 'secret',
       },
@@ -1169,6 +1173,7 @@ setInterval(() => {}, 1_000);
       cliId: 'traex',
       cliPathOverride: fakeTraex,
       backendType: 'tmux',
+      launchShell: '/bin/sh',
       prompt: firstPrompt,
       nativeSessionTitle: '[BotMux·Lark] 排查标题问题',
       nativeSessionTitlePrompt: '排查标题问题',
@@ -1179,6 +1184,9 @@ setInterval(() => {}, 1_000);
       turnId: 'om_initial',
     } satisfies DaemonToWorker);
 
+    // TraeX's first structured PID probe can precede prompt-ready by several
+    // seconds. Do not charge that startup phase to the actual input assertion.
+    await waitFor(() => messages.some(message => message.type === 'prompt_ready'), logs, 25_000);
     await waitFor(() => {
       if (!existsSync(inputLog)) return false;
       const input = readFileSync(inputLog, 'utf8');
@@ -1209,7 +1217,7 @@ setInterval(() => {}, 1_000);
       type: 'turn_input_rejected',
       turnId: 'om_initial',
     }));
-  }, 20_000);
+  }, 60_000);
 
   it('does not rename a TraeX native session when the tagged prompt is not submitted', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-traex-native-title-fail-'));
@@ -1250,7 +1258,7 @@ setInterval(() => {}, 1_000);
         TRAE_HOME: traeHome,
         SESSION_DATA_DIR: dataDir,
         BOTMUX_SESSION_ID: `sid-traex-native-title-fail-${runId}`,
-        BOTMUX_TIME_SCALE: '0.05',
+        BOTMUX_TIME_SCALE: '1',
         LARK_APP_ID: 'app_test',
         LARK_APP_SECRET: 'secret',
       },
@@ -1273,6 +1281,7 @@ setInterval(() => {}, 1_000);
       cliId: 'traex',
       cliPathOverride: fakeTraex,
       backendType: 'tmux',
+      launchShell: '/bin/sh',
       prompt: firstPrompt,
       nativeSessionTitle: '[BotMux·Lark] 排查失败提交',
       nativeSessionTitlePrompt: '排查失败提交',
@@ -1282,6 +1291,8 @@ setInterval(() => {}, 1_000);
       turnId: 'om_initial_fail',
     } satisfies DaemonToWorker);
 
+    // As above, readiness is the boundary between startup and input delivery.
+    await waitFor(() => messages.some(message => message.type === 'prompt_ready'), logs, 25_000);
     await waitFor(() => {
       if (!existsSync(inputLog)) return false;
       return readFileSync(inputLog, 'utf8').includes('<user_message>@TestBot 排查失败提交</user_message>');
@@ -1303,5 +1314,5 @@ setInterval(() => {}, 1_000);
       type: 'turn_input_rejected',
       turnId: 'om_initial_fail',
     }));
-  }, 20_000);
+  }, 60_000);
 });

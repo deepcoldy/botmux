@@ -115,6 +115,11 @@ describe('native completion independent review', () => {
     mocks.merge.mockImplementationOnce(() => new Promise(resolve => {
       finishForward = () => resolve({ messageId: 'om_receipt', invalidMessageIds: [] });
     }));
+    let markReadyCardPatched!: () => void;
+    const readyCardPatched = new Promise<void>(resolve => { markReadyCardPatched = resolve; });
+    mocks.update.mockImplementation(async (_app: string, message: string) => {
+      if (message === ready.messageId) markReadyCardPatched();
+    });
     const warnings = vi.spyOn(logger, 'warn');
     const stop = startOncallHandoffRecovery('app');
     try {
@@ -124,6 +129,8 @@ describe('native completion independent review', () => {
       expect(mocks.merge).toHaveBeenCalledOnce();
       expect(fetcher).toHaveBeenCalledOnce();
       finishForward();
+      // Slow forwarding and dynamic imports must not consume the durable-state wait budget.
+      await readyCardPatched;
       await vi.waitFor(() => expect(groups.getRequest(ready)?.cardRefreshPending).toBe(false));
       expect(groups.getRequest(ready)?.forwardedMessageIds?.[ready.questionId]).toBe('om_receipt');
       const raw = mocks.update.mock.calls.find(([, message]) => message === ready.messageId)?.[2];

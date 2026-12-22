@@ -346,7 +346,11 @@ describe('a turn that failed without output is cut before the next input (real w
       // Stop right as the message arrives, before the old CLI's exit is proven.
       child!.send({ type: 'message', content: '继续', turnId: 'trg_1', failedTurnRewind } satisfies DaemonToWorker);
       child!.send({ type: 'term_action', key: 'ctrlc' } satisfies DaemonToWorker);
-      await waitUntil(() => !!terminalOf(w, 'trg_1'), w.logs, 60_000);
+      // A stopped turn can terminate before the asynchronous restore reports
+      // its outcome. Wait for both: the transcript assertions below require
+      // the cut to have been put back, not merely the input to be cancelled.
+      await waitUntil(() => !!terminalOf(w, 'trg_1') && w.messages.some(msg =>
+        msg.type === 'failed_turn_rewind' && msg.turnId === 'trg_1'), w.logs, 60_000);
       expect(terminalOf(w, 'trg_1')).toMatchObject({ status: 'cancelled', errorCode: 'stopped_before_start' });
       expect(w.messages).toContainEqual(expect.objectContaining({ type: 'failed_turn_rewind', turnId: 'trg_1', outcome: 'declined' }));
       expect(w.received().map(flat)).toEqual([flat(HINT)]);

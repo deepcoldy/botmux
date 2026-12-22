@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from './helpers/node-ws.js';
 import { isBunRuntime } from './helpers/ts-runner.js';
+import { realTmuxBinary } from './helpers/tmux-fence.js';
 
 // 平台绑定读的是 ~/.botmux/platform.json；测试要能自由开关「已绑定/未绑定」，所以
 // 把底层 secure-host-file 打桩。默认返回 null = 未绑定。
@@ -671,6 +672,11 @@ describe.runIf(isBunRuntime() && hasTmux)('host-terminal tmux attach', () => {
     const started = join(dir, 'started');
     const hold = join(dir, 'hold');
     const wrapper = join(dir, 'tmux');
+    // Resolve the real binary before prepending the wrapper. Never strip one
+    // PATH component and re-resolve `tmux`: a session identity dir can make that
+    // resolve back to this script and fork recursively until the host wedges.
+    const realTmux = realTmuxBinary();
+    if (!realTmux) throw new Error('real tmux is required for host-terminal fault injection');
     const command = mode.endsWith('-resize') ? 'resize-window' : 'display-message';
     const holding = mode.startsWith('hold');
     writeFileSync(wrapper, `#!/bin/sh
@@ -684,9 +690,13 @@ if [ -f '${gate}' ]; then
       ;;
   esac
 fi
-PATH="\${PATH#*:}"
-export PATH
-exec tmux "$@"
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = '${wrapper}' ]; then
+  echo 'recursive host-terminal tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE='${wrapper}'
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${JSON.stringify(realTmux)} "$@"
 `);
     chmodSync(wrapper, 0o755);
     const oldPath = process.env.PATH;

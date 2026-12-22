@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { hostTmuxSocketDirs, tmuxFenceShimScript } from './helpers/tmux-fence.js';
+import { hostTmuxSocketDirs, envWithPrivateLegacyTmuxProbe, realTmuxBinary, tmuxFenceShimScript } from './helpers/tmux-fence.js';
 
 const posix = process.platform !== 'win32';
 const work = mkdtempSync('/tmp/bmxt-selftest-');
@@ -98,6 +98,25 @@ describe.skipIf(!posix)('tmux test fence shim', () => {
     // The fake real tmux starts no server, so an explicit namespace registry
     // has no actual instance to register and no local pid pending.
     expect(existsSync(customLog)).toBe(false);
+  });
+
+  it('bounds legacy-wrapper re-entry with an explicit tombstone instead of PATH recursion', () => {
+    const real = realTmuxBinary();
+    if (!real) return; // no real tmux on this host: no wrapper to execute
+    const root = join(work, 'legacy-wrapper');
+    const env = envWithPrivateLegacyTmuxProbe(root);
+    const wrapper = join(root, 'legacy-tmux-bin', 'tmux');
+
+    const normal = spawnSync(wrapper, ['-V'], { env, encoding: 'utf8', timeout: 3000 });
+    expect(normal.status, normal.stderr).toBe(0);
+    expect(normal.stdout).toContain('tmux');
+
+    const reentered = spawnSync(wrapper, ['-V'], {
+      env: { ...env, BOTMUX_TEST_TMUX_WRAPPER_ACTIVE: wrapper },
+      encoding: 'utf8', timeout: 3000,
+    });
+    expect(reentered.status, reentered.stderr).toBe(97);
+    expect(reentered.stderr).toContain('recursive legacy tmux wrapper refused');
   });
 
   it('refuses a colon-separated TMUX_TMPDIR — tmux treats it as one path and falls back to /tmp', () => {

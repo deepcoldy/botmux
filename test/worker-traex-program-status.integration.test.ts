@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { SOURCE_WORKER_LOAD_TIMEOUT_MS, spawnLoadedSourceWorker, type LoadingSourceWorker } from './helpers/source-worker-boot.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { realTmuxBinary } from './helpers/tmux-fence.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
@@ -316,10 +317,13 @@ it.skipIf(!tmuxAvailable)(
   `TraeX tmux hard timeout: a ${inputChannel} draft inside the adapter picker capture revokes first-write admission`,
   async () => {
     const wrapperRoot = mkdtempSync('/tmp/bmx-traex-capture-gate-');
+    const wrapper = join(wrapperRoot, 'tmux');
+    const realTmux = realTmuxBinary();
+    if (!realTmux) throw new Error('real tmux is required for the capture gate');
     const gate = join(wrapperRoot, 'enabled');
     const captureLog = join(wrapperRoot, 'captures');
     const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-    writeFileSync(join(wrapperRoot, 'tmux'), `#!/bin/sh
+    writeFileSync(wrapper, `#!/bin/sh
 if [ -f ${quote(gate)} ]; then
   case " $* " in
     *" capture-pane "*)
@@ -328,11 +332,15 @@ if [ -f ${quote(gate)} ]; then
       ;;
   esac
 fi
-PATH=${quote(process.env.PATH ?? '')}
-export PATH
-exec tmux "$@"
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = ${quote(wrapper)} ]; then
+  echo 'recursive TraeX tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE=${quote(wrapper)}
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${quote(realTmux)} "$@"
 `);
-    chmodSync(join(wrapperRoot, 'tmux'), 0o755);
+    chmodSync(wrapper, 0o755);
     const emptyFrame = redraw(customStatusFrame(160));
     const draftFrame = redraw(customStatusFrame(160).map((row, index) =>
       index === 5 ? '❯ late-human-draft' : row));

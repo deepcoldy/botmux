@@ -61,11 +61,10 @@ export interface TmuxFence {
  * current private root reports missing; without this adapter the repository
  * fence correctly rejects the probe as a host-socket access.
  *
- * The wrapper changes ONLY an exact TMUX_TMPDIR=/tmp, then resolves `tmux`
- * through the caller's original PATH. The ordinary fence shim therefore still
- * checks every invocation and the real tmux binary is never called by absolute
- * path. Each call uses a fresh wrapper directory, so nested fixtures cannot
- * recurse into an older wrapper. */
+ * The wrapper changes ONLY an exact TMUX_TMPDIR=/tmp, then executes the real
+ * tmux resolved BEFORE the wrapper was prepended. A per-wrapper environment
+ * tombstone makes any accidental re-entry exit 97 instead of forking forever.
+ * Every target remains inside this fixture's private roots. */
 export function envWithPrivateLegacyTmuxProbe(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -75,14 +74,21 @@ export function envWithPrivateLegacyTmuxProbe(
   mkdirSync(legacyRoot, { recursive: true });
   mkdirSync(binDir, { recursive: true });
   const originalPath = env.PATH ?? '';
-  writeFileSync(join(binDir, 'tmux'), `#!/bin/sh
+  const realTmux = realTmuxBinary({ ...env, PATH: originalPath });
+  if (!realTmux) throw new Error('real tmux is required for the private legacy probe');
+  const wrapper = join(binDir, 'tmux');
+  writeFileSync(wrapper, `#!/bin/sh
 if [ "$TMUX_TMPDIR" = /tmp ]; then
   TMUX_TMPDIR=${shellSingleQuote(legacyRoot)}
   export TMUX_TMPDIR
 fi
-PATH=${shellSingleQuote(originalPath)}
-export PATH
-exec tmux "$@"
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = ${shellSingleQuote(wrapper)} ]; then
+  echo 'recursive legacy tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE=${shellSingleQuote(wrapper)}
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${shellSingleQuote(realTmux)} "$@"
 `);
   chmodSync(join(binDir, 'tmux'), 0o755);
   return { ...env, PATH: [binDir, originalPath].filter(Boolean).join(delimiter) };
