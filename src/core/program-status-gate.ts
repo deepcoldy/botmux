@@ -187,6 +187,11 @@ export interface AntigravityQuietFlushIdleInput {
   hasPendingTasks: boolean;
   /** A started turn with no terminal yet is still live in the bridge queue. */
   hasActiveStartedTurn: boolean;
+  /** A queued head was parked specifically behind an unresolved shared-Server
+   *  transcript predecessor whose early OSC idle was already consumed by the
+   *  blocked write cycle. The candidate final now settles that predecessor, so
+   *  the release no longer needs a live `heldWorking` record. */
+  sharedPredecessorRedrive?: boolean;
 }
 
 /** Decide whether a quiet-tick trailing-final flush may release a stale OSC
@@ -198,14 +203,19 @@ export interface AntigravityQuietFlushIdleInput {
  *  candidate and this tick a concurrent tool call or follow-up USER_INPUT can
  *  clear `provisionalFinal`, so the ingest may emit no matching `assistant_final`
  *  (or a `turn_aborted` with a different uuid). Releasing the hold then would
- *  end a still-active turn. A newly started successor turn likewise vetoes. */
+ *  end a still-active turn. A newly started successor turn likewise vetoes.
+ *
+ *  `sharedPredecessorRedrive` is the one explicit exception to the
+ *  `heldWorking` requirement: when the OSC idle arrived before the transcript
+ *  final and the parked flush consumed that edge, the transcript terminal is
+ *  the only remaining release signal and must still re-drive the queue. */
 export function shouldFireIdleAfterAntigravityQuietFlush(
   input: AntigravityQuietFlushIdleInput,
 ): boolean {
   return input.flushedCandidateFinal
-    && input.heldWorking
     && !input.hasPendingTasks
-    && !input.hasActiveStartedTurn;
+    && !input.hasActiveStartedTurn
+    && (input.heldWorking || input.sharedPredecessorRedrive === true);
 }
 
 export interface AntigravityInterruptedSettleIdleInput {

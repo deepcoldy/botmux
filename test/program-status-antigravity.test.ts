@@ -797,6 +797,29 @@ describe('Antigravity quiet-flush fireIdle decision (flushedCandidateFinal guard
     })).toBe(false);
   });
 
+  it('fires idle without heldWorking for the consumed-early-idle shared-predecessor redrive', () => {
+    // Early OSC idle was consumed by the blocked write cycle; the transcript
+    // final is the only remaining release signal.
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+    })).toBe(true);
+    // The redrive exception still cannot override live work or an empty flush.
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+      hasPendingTasks: true,
+    })).toBe(false);
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+      flushedCandidateFinal: false,
+    })).toBe(false);
+  });
+
   it('real bridge queue: an unfinished started turn vetoes the idle release even after the candidate flushed', () => {
     let now = 0;
     const queue = new CodexBridgeQueue(() => now);

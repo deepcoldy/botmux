@@ -29633,13 +29633,32 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   // the held candidate as `assistant_final` AND left neither pending background
   // tasks nor an active started turn (a concurrent tool call or follow-up
   // USER_INPUT can clear `provisionalFinal` without ending the live turn).
+  // A queued head parked on a transcript predecessor whose early OSC idle was
+  // consumed by the blocked cycle is re-driven here: the candidate final just
+  // cleared the predecessor, so the heldWorking requirement does not apply.
+  const sharedPredecessorRedrive = typeof antigravitySharedPredecessorRedriveIsCurrent === 'function'
+    && antigravitySharedPredecessorRedriveIsCurrent()
+    && (typeof antigravitySharedPredecessorUnresolved !== 'function'
+      || !antigravitySharedPredecessorUnresolved());
   if (shouldFireIdleAfterAntigravityQuietFlush({
     flushedCandidateFinal,
     heldWorking: idleDetector?.programStatusHeldWorking() === true,
     hasPendingTasks: hasAntigravityPendingTasks(antigravityBridgeState()),
     hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
+    sharedPredecessorRedrive,
   })) {
     idleDetector?.fireIdle();
+    if (sharedPredecessorRedrive
+      && typeof clearAntigravitySharedPredecessorRedrive === 'function') {
+      clearAntigravitySharedPredecessorRedrive();
+      // fireIdle() is a no-op when the early idle edge was never consumed (the
+      // detector still reports idle and readiness is already set); the parked
+      // flush itself will not re-run, so kick the queue once. When the edge was
+      // consumed, fireIdle's own onIdle chain re-drives; this microtask is a
+      // serialized backup whose every gate re-checks and whose head is already
+      // dequeued/committed by the winning flush.
+      queueMicrotask(() => { void flushPending(); });
+    }
   }
   // A surviving pane can already be idle when a replacement worker attaches.
   // The viewport just confirmed completion, even without a new ready edge.
@@ -43524,6 +43543,57 @@ function antigravitySharedServerBusy(): boolean {
   return false;
 }
 
+/** Whether the transcript still holds an unresolved shared-Server predecessor
+ *  (the specific busy source whose release arrives via transcript settlement
+ *  rather than a future OSC edge). */
+function antigravitySharedPredecessorUnresolved(): boolean {
+  if ((cliAdapter?.id !== 'antigravity' && lastInitConfig?.cliId !== 'antigravity')
+    || lastInitConfig?.sharedServer?.transport !== 'agy-connect') {
+    return false;
+  }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  return typeof hasUnresolvedAntigravitySharedPredecessor === 'function'
+    && hasUnresolvedAntigravitySharedPredecessor(driverState);
+}
+
+/** A queued head parked behind an unresolved shared predecessor whose early
+ *  OSC idle was already consumed by the blocked write cycle. The quiet-final
+ *  release uses this to re-drive the full ready/flush chain once the transcript
+ *  clears, instead of waiting for an OSC idle that will not arrive. */
+let antigravitySharedPredecessorRedrive: {
+  generation: number;
+  backend: unknown;
+  turnId?: string;
+  dispatchAttempt?: number;
+} | null = null;
+
+function armAntigravitySharedPredecessorRedrive(item?: PendingCliInput): void {
+  if (!antigravitySharedPredecessorUnresolved()) return;
+  antigravitySharedPredecessorRedrive = {
+    generation: cliSpawnGeneration,
+    backend,
+    turnId: item?.turnId,
+    dispatchAttempt: item?.dispatchAttempt,
+  };
+}
+
+function clearAntigravitySharedPredecessorRedrive(): void {
+  antigravitySharedPredecessorRedrive = null;
+}
+
+/** The armed wait is still the same worker generation/backend and the exact
+ *  parked head is still queued (cancel/coalesce/expiry may have retired it). */
+function antigravitySharedPredecessorRedriveIsCurrent(): boolean {
+  const marker = antigravitySharedPredecessorRedrive;
+  if (!marker) return false;
+  if (marker.generation !== cliSpawnGeneration || marker.backend !== backend) return false;
+  const head = pendingMessages[0];
+  if (!head) return false;
+  if (marker.turnId !== undefined && head.turnId !== marker.turnId) return false;
+  if (marker.dispatchAttempt !== undefined && head.dispatchAttempt !== marker.dispatchAttempt) return false;
+  return true;
+}
+
 function runtimePtyInputPolicy(): ReturnType<typeof resolvePtyInputPolicy> {
   const policy = resolvePtyInputPolicy(
     cliAdapter ?? { id: lastInitConfig?.cliId },
@@ -44693,7 +44763,12 @@ async function flushPending(): Promise<void> {
         beginCliWriteCycle();
       }
       if (webTerminalInputWireDirty()) break;
-      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) break;
+      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+        if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+          armAntigravitySharedPredecessorRedrive(pendingMessages[0]);
+        }
+        break;
+      }
       // The auto-model admission above awaits: a lifecycle path may have retired
       // or shifted the head during it, before the next pendingMessages[0] dereference.
       if (pendingMessages.length === 0) break;
@@ -44804,7 +44879,12 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (webTerminalInputWireDirty()) break;
-      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) break;
+      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+        if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+          armAntigravitySharedPredecessorRedrive(pendingMessages[0]);
+        }
+        break;
+      }
       // Settling the opening composer and question/model checks can await.
       // Retain the exact queue head if this busy-reattach lease changed; no
       // dequeue, rename Enter, or new prompt-ready state has occurred.
@@ -44834,9 +44914,12 @@ async function flushPending(): Promise<void> {
           || promptReadinessRevision !== gateRevision || webTerminalInputGeneration !== gateWebGeneration
           || webTerminalInputWireDirty()) { keepPromptReadyAfterHold(); break; }
         if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
-          // An external WebUI/SSH turn became active while awaiting admission.
-          // Retain the scheduled item in the queue without restoring readiness;
-          // the matching `program-status = idle` edge will re-drive flushPending.
+          // Retain the scheduled item without restoring readiness. A program-status
+          // busy source re-drives on its matching idle edge; a transcript
+          // predecessor source is re-driven by the quiet-final settlement marker.
+          if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+            armAntigravitySharedPredecessorRedrive(scheduledHead);
+          }
           break;
         }
         if (pendingMessages[0] !== scheduledHead) { keepPromptReadyAfterHold(); continue; }
@@ -45981,6 +46064,9 @@ async function flushPending(): Promise<void> {
                   }
                   if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
                     antigravitySharedBusyBeforeSubmit = true;
+                    if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+                      armAntigravitySharedPredecessorRedrive(item);
+                    }
                     return false;
                   }
                   // The precheck may also have waited through a prompt-ready
