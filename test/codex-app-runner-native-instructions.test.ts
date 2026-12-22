@@ -185,6 +185,9 @@ describe('codex-app runner instructions in a native gateway core', () => {
     const bare = await developerInstructions(adapterArgv('bare-core', locale));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/Lark/);
+    expect(bare).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(bare).toContain('botmux report');
+    expect(native).not.toContain('BOTMUX_NOTHING_TO_SEND');
     if (locale === 'zh') {
       expect(bare).toContain('短进度优先纯文本');
       expect(native).not.toContain('短进度优先纯文本');
