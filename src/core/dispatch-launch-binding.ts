@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+import type { BotConfig } from '../bot-registry.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -10,8 +11,10 @@ import {
   dispatchLaunchPolicyDigest,
   effectiveOverrideSchema,
   requestedOverrideSchema,
+  type DispatchLaunchErrorCode,
   type DispatchLaunchPolicyV1,
 } from './dispatch-launch-contract.js';
+import { validateDispatchLaunchBindingTarget } from './dispatch-launch-identity.js';
 
 export interface DispatchLaunchSelection {
   requested: { model?: string; reasoningEffort?: CodexReasoningEffort };
@@ -28,6 +31,8 @@ export interface DispatchLaunchBinding extends DispatchLaunchSelection {
   sessionId?: string;
   /** Frozen digest of the target policy that authorised this binding. */
   policyDigest?: string;
+  /** Frozen digest of the target launch identity that authorised this binding. */
+  launchIdentityDigest?: string;
 }
 
 type BindingFile = { version: 1; bindings: Record<string, DispatchLaunchBinding> };
@@ -78,7 +83,9 @@ export function registerDispatchLaunchBinding(
     const existing = file.bindings[bindingKey];
     if (existing) {
       const same = JSON.stringify(existing.requested) === JSON.stringify(validated.requested)
-        && JSON.stringify(existing.effective) === JSON.stringify(validated.effective);
+        && JSON.stringify(existing.effective) === JSON.stringify(validated.effective)
+        && existing.policyDigest === validated.policyDigest
+        && existing.launchIdentityDigest === validated.launchIdentityDigest;
       if (!same) throw new Error('dispatch launch binding conflicts with an existing launch spec');
       return existing;
     }
@@ -110,45 +117,113 @@ export function bindDispatchLaunchToSession(
   });
 }
 
+export type DispatchLaunchBindingApplyResult =
+  | { status: 'none' }
+  | { status: 'applied'; binding: DispatchLaunchBinding }
+  | { status: 'rejected'; errorCode: DispatchLaunchErrorCode; reason: string; message: string };
+
+function isBotConfigTarget(value: BotConfig | DispatchLaunchPolicyV1 | undefined): value is BotConfig {
+  return Boolean(value && typeof value === 'object' && 'cliId' in value && 'larkAppId' in value);
+}
+
+/**
+ * Validate and apply a registered dispatch launch binding at target consume
+ * time. When the full live `BotConfig` is supplied (production daemon call
+ * sites), re-validates harness, existingAppServer, codexRpcInput, effective
+ * override tuple, and policy digest before claiming the binding — returning an
+ * explicit `rejected` outcome so callers refuse launch instead of silently
+ * falling back to the target bot's default model.
+ */
+export function evaluateDispatchLaunchBindingApplication(
+  dataDir: string,
+  session: Session,
+  targetLarkAppId: string,
+  target?: BotConfig | DispatchLaunchPolicyV1,
+): DispatchLaunchBindingApplyResult {
+  const path = dispatchLaunchBindingsPath(dataDir);
+  return withFileLockSync(path, (): DispatchLaunchBindingApplyResult => {
+    const file = read(path);
+    const binding = file.bindings[key({
+      targetLarkAppId,
+      chatId: session.chatId,
+      rootMessageId: session.rootMessageId,
+    })];
+    if (!binding) return { status: 'none' };
+    if (!Number.isFinite(Date.parse(binding.expiresAt)) || Date.parse(binding.expiresAt) < Date.now()) {
+      return { status: 'none' };
+    }
+    if (binding.sessionId && binding.sessionId !== session.sessionId) {
+      throw new Error('dispatch launch binding is already owned by another session');
+    }
+
+    if (isBotConfigTarget(target)) {
+      const verdict = validateDispatchLaunchBindingTarget({
+        targetBot: target,
+        requested: binding.requested,
+        effective: binding.effective,
+        expectedPolicyDigest: binding.policyDigest,
+        expectedLaunchIdentityDigest: binding.launchIdentityDigest,
+      });
+      if (!verdict.ok) {
+        logger.warn(
+          `[dispatch-launch] binding rejected target=${binding.targetLarkAppId} `
+          + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
+          + `errorCode=${verdict.errorCode} reason=${verdict.reason} message=${verdict.message}`,
+        );
+        return {
+          status: 'rejected',
+          errorCode: verdict.errorCode,
+          reason: verdict.reason,
+          message: verdict.message,
+        };
+      }
+    } else {
+      // Policy-only path retained for backwards-compatible unit callers.
+      const expected = binding.policyDigest;
+      const current = target ? dispatchLaunchPolicyDigest(target) : undefined;
+      if (expected !== undefined && expected !== current) {
+        const reason = current === undefined ? 'policy_missing' : 'policy_digest_mismatch';
+        logger.warn(
+          `[dispatch-launch] binding policy mismatch target=${binding.targetLarkAppId} `
+          + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
+          + `reason=${reason} expected=${expected} current=${current ?? 'missing'}`,
+        );
+        return {
+          status: 'rejected',
+          errorCode: current === undefined ? 'POLICY_DENIED' : 'POLICY_CHANGED',
+          reason,
+          message: current === undefined
+            ? 'target has no dispatch launch policy'
+            : 'target dispatch launch policy changed after registration',
+        };
+      }
+    }
+
+    if (!binding.sessionId) {
+      binding.sessionId = session.sessionId;
+      write(path, file);
+    }
+    session.dispatchLaunchSpec = {
+      version: 1,
+      targetLarkAppId: binding.targetLarkAppId,
+      chatId: binding.chatId,
+      rootMessageId: binding.rootMessageId,
+      requested: binding.requested,
+      effective: binding.effective,
+      createdAt: binding.createdAt,
+      expiresAt: binding.expiresAt,
+    };
+    session.reasoningEffort = binding.effective.reasoningEffort;
+    return { status: 'applied', binding };
+  });
+}
+
 export function applyDispatchLaunchBinding(
   dataDir: string,
   session: Session,
   targetLarkAppId: string,
-  targetPolicy?: DispatchLaunchPolicyV1,
+  target?: BotConfig | DispatchLaunchPolicyV1,
 ): DispatchLaunchBinding | null {
-  const binding = bindDispatchLaunchToSession(dataDir, {
-    targetLarkAppId,
-    chatId: session.chatId,
-    rootMessageId: session.rootMessageId,
-    sessionId: session.sessionId,
-  });
-  if (!binding) return null;
-  // Digest comparison is the target-side fail-closed gate promised by the PR
-  // contract ("target end is authoritative"): the source stamps the policy
-  // digest at register time, and if the target policy has drifted since then
-  // (rotated allow-lists, disabled, or removed entirely) we refuse to activate
-  // the binding — mirrors the direct-IPC coordinator's POLICY_CHANGED behaviour.
-  const expected = binding.policyDigest;
-  const current = targetPolicy ? dispatchLaunchPolicyDigest(targetPolicy) : undefined;
-  if (expected !== undefined && expected !== current) {
-    logger.warn(
-      `[dispatch-launch] binding policy mismatch target=${binding.targetLarkAppId} `
-      + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
-      + `reason=${current === undefined ? 'policy_missing' : 'policy_digest_mismatch'} `
-      + `expected=${expected} current=${current ?? 'missing'}`,
-    );
-    return null;
-  }
-  session.dispatchLaunchSpec = {
-    version: 1,
-    targetLarkAppId: binding.targetLarkAppId,
-    chatId: binding.chatId,
-    rootMessageId: binding.rootMessageId,
-    requested: binding.requested,
-    effective: binding.effective,
-    createdAt: binding.createdAt,
-    expiresAt: binding.expiresAt,
-  };
-  session.reasoningEffort = binding.effective.reasoningEffort;
-  return binding;
+  const outcome = evaluateDispatchLaunchBindingApplication(dataDir, session, targetLarkAppId, target);
+  return outcome.status === 'applied' ? outcome.binding : null;
 }

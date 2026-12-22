@@ -6826,7 +6826,9 @@ function sessionAgentConfig(
         ? ds.session.codexProfileHome : botCfg.cliConfigDir)
       : undefined;
     ds.session.reasoningEffort = isConfigurableReasoningCliId(ds.session.cliId)
-      ? ds.session.reasoningEffort ?? botCfg.reasoningEffort
+      ? (ds.session.dispatchLaunchSpec
+        ? ds.session.dispatchLaunchSpec.effective.reasoningEffort
+        : ds.session.reasoningEffort ?? botCfg.reasoningEffort)
       : undefined;
     ds.session.modelBackendVariant = isBackendVariantCliId(ds.session.cliId)
       ? ds.session.modelBackendVariant ?? botCfg.modelBackendVariant

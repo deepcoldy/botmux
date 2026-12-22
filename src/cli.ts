@@ -256,13 +256,13 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
 } from './core/dispatch-task-tree-json.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
-import { createDispatchModelDetector } from './cli/dispatch-model-probe.js';
+import { createDispatchModelProbe } from './cli/dispatch-model-probe.js';
 import { isCodexReasoningEffort, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 import { resolveDispatchLaunchSpec } from './core/dispatch-launch-spec.js';
 import {
@@ -21854,6 +21854,17 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   const topicDir = topicDispatchDirectory(dispatchArgs);
   const topicStart = topicDir === undefined ? undefined : { workingDir: topicDir, rootMessageId: intoRoot ?? '' };
+  // New-topic `--repo <abs-dir>` targeting a single local `--bot-app` (with or
+  // without `--model`/`--reasoning-effort`) routes through authenticated
+  // dispatch-launch IPC so the target daemon validates `/repo` permission +
+  // working-dir range and pins `session.workingDir` atomically (also works for
+  // zero-injection targets without posting `@bot /repo` in Feishu).
+  const newTopicRepoLaunch = isNewTopicRepoDispatch(dispatchArgs);
+  const newTopicRepoError = validateNewTopicRepoDispatchArgs(dispatchArgs);
+  if (newTopicRepoError) {
+    console.error(newTopicRepoError);
+    process.exit(2);
+  }
   if (topicStart && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(topicStart.rootMessageId)
       || !isAbsolute(topicStart.workingDir) || !botAppSpecs.length || botSpecs.length
       || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
@@ -21891,7 +21902,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--model/--reasoning-effort 只允许一个 Worker 目标。');
     process.exit(1);
   }
-  if (hasLaunchOverride && repo && !topicStart && botSpecs.length !== 1) {
+  if (hasLaunchOverride && repo && !topicStart && !newTopicRepoLaunch && botSpecs.length !== 1) {
     console.error('--repo 与 launch spec 同用时仍需一个 --bot open_id 走既有 operate 授权入口。');
     process.exit(1);
   }
@@ -21919,7 +21930,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--delegate schedule:create 仅支持带 --bot-app 的非 standby 受管派发。');
     process.exit(1);
   }
-  if (botAppSpecs.length > 0 && repo && !topicStart && !hasLaunchOverride && !dispatchArgs.sharedThread) {
+  if (botAppSpecs.length > 0 && repo && !topicStart && !newTopicRepoLaunch && !hasLaunchOverride && !dispatchArgs.sharedThread) {
     console.error('--bot-app 仅自动建立 talk-only chatGrant，不能授权 /repo 管理命令；请使用驻守 Bot 的默认工作目录，或另走显式 operate 信任链路。');
     process.exit(1);
   }
@@ -22216,7 +22227,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // The caller's session is not the target worker's identity baseline. The
     // shared detector strips that identity and fail-closes when no trusted
     // target profile/endpoint is available; Claude wrappers never probe native.
-    const detectModels = createDispatchModelDetector({
+    const detectModels = createDispatchModelProbe({
       target,
       callerEnv: process.env,
       adapter,
@@ -22270,16 +22281,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
+    const requestedWorkingDir = !startTopic && newTopicRepoLaunch ? repo : undefined;
+    const requiresDirectoryProof = Boolean(startTopic || requestedWorkingDir);
     const targetDaemon = findDaemon(target.appId);
     if (!targetDaemon) {
       throw new Error(`目标 Bot daemon 不在线: ${target.appId}`);
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (startTopic && origin?.sessionId !== sid)) {
+    if (!sourceTurnId || (requiresDirectoryProof && origin?.sessionId !== sid)) {
       throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
     }
-    if (startTopic) await assertDispatchOriginLive();
+    if (requiresDirectoryProof) await assertDispatchOriginLive();
     const dispatchId = shared ? sharedLaunchId(shared.runId, target.appId) : createDispatchLaunchId();
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
@@ -22290,6 +22303,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       chatId: targetChatId,
       kickoff: canonicalizeDispatchLaunchKickoff({
         ...(startTopic ? { topicStart: startTopic } : {}),
+        ...(requestedWorkingDir ? { workingDir: requestedWorkingDir } : {}),
         title: title.trim() || '话题任务', brief: shared?.brief ?? brief,
         ...(target.role ? { role: target.role } : {}),
         sourceDisplay: appId, targetLarkAppId: target.appId,
@@ -22302,8 +22316,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const sourceAppCredential = resolveCliDispatchSourceCredential(
       resolveDataDir(),
       sourceConfig,
-      // startTopic 是话题头对象（或 undefined）；helper 只区分是否为 topic-start。
-      Boolean(startTopic),
+      requiresDirectoryProof,
     );
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
@@ -22314,7 +22327,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     });
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
-    if (startTopic) await assertDispatchOriginLive();
+    if (requiresDirectoryProof) await assertDispatchOriginLive();
     const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
@@ -22535,7 +22548,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if (requestedLaunch && effectiveRuntime && !repo) {
+  if ((requestedLaunch && effectiveRuntime && (!repo || newTopicRepoLaunch)) || newTopicRepoLaunch) {
     const receipt = await launchTarget(parsedBotApps[0]!);
     console.log(JSON.stringify(receipt));
     if (!receipt.success) process.exitCode = 1;

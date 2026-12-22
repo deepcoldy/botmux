@@ -5,8 +5,26 @@ import { canonicalJson } from '../utils/canonical-input-hash.js';
 import {
   CODEX_REASONING_EFFORTS,
   cliLaunchAcceptsReasoningEffort,
+  reasoningEffortsForCliModel,
   type CodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
+
+/** Standalone-process harnesses supported for dispatch launch model/effort overrides.
+ *  Capability-declared so additional verified harnesses can be opted in here. */
+export const DISPATCH_LAUNCH_OVERRIDE_CLI_IDS = [
+  'codex',
+  'antigravity',
+  'claude-code',
+] as const;
+
+export type DispatchLaunchOverrideCliId = typeof DISPATCH_LAUNCH_OVERRIDE_CLI_IDS[number];
+
+export function isDispatchLaunchOverrideCliId(
+  cliId: string | undefined,
+): cliId is DispatchLaunchOverrideCliId {
+  return cliId !== undefined
+    && (DISPATCH_LAUNCH_OVERRIDE_CLI_IDS as readonly string[]).includes(cliId);
+}
 
 /** Versioned contract for the internal target-daemon-authoritative dispatch launch path. */
 export const DISPATCH_LAUNCH_PROTOCOL = 'v1' as const;
@@ -84,11 +102,20 @@ export interface DispatchLaunchKickoffPayloadV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
   topicStart?: { rootMessageId: string; workingDir: string; shared?: true };
+  /** New-topic working directory override (`--repo <abs-dir>` without `--into`).
+   *  Mutually exclusive with `topicStart`, which already binds its own `workingDir`. */
+  workingDir?: string;
   title: string;
   brief: string;
   role?: string;
   sourceDisplay: string;
   targetLarkAppId: string;
+}
+
+export function dispatchLaunchHasDirectoryOverride(
+  payload: Pick<DispatchLaunchKickoffPayloadV1, 'topicStart' | 'workingDir'>,
+): boolean {
+  return Boolean(payload.topicStart || payload.workingDir);
 }
 
 export interface CanonicalDispatchLaunchKickoff {
@@ -336,12 +363,16 @@ const kickoffPayloadSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
   protocol: z.literal(DISPATCH_LAUNCH_PROTOCOL),
   topicStart: topicStartSchema.optional(),
+  workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars).optional(),
   title: z.string(),
   brief: z.string(),
   role: z.string().optional(),
   sourceDisplay: z.string(),
   targetLarkAppId: larkAppIdSchema,
-}).strict();
+}).strict().refine(
+  value => !(value.topicStart && value.workingDir),
+  'topicStart and workingDir are mutually exclusive',
+);
 
 const canonicalKickoffSchema = z.object({
   payload: kickoffPayloadSchema,
@@ -514,9 +545,9 @@ export const DispatchLaunchOperationSchema = z.discriminatedUnion('state', [
   const effectiveOverride = 'effectiveOverride' in value ? value.effectiveOverride : undefined;
   const launchIdentity = 'launchIdentity' in value ? value.launchIdentity : undefined;
   const targetDefaults = value.requestedOverride === null;
-  if ((targetDefaults && (!value.kickoff.payload.topicStart || value.callerUnionId))
+  if ((targetDefaults && (!dispatchLaunchHasDirectoryOverride(value.kickoff.payload) || value.callerUnionId))
       || (effectiveOverride !== undefined && (effectiveOverride === null) !== targetDefaults)
-      || (!targetDefaults && launchIdentity && (launchIdentity.cliId !== 'codex' || launchIdentity.codexRpcInput))) {
+      || (!targetDefaults && launchIdentity && (!isDispatchLaunchOverrideCliId(launchIdentity.cliId) || launchIdentity.codexRpcInput))) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid target-default topic launch' });
   }
   if ((effectiveOverride === undefined) !== (launchIdentity === undefined)) {
@@ -611,10 +642,17 @@ export function canonicalizeDispatchLaunchKickoff(
   input: Omit<DispatchLaunchKickoffPayloadV1, 'schemaVersion' | 'protocol'>,
 ): CanonicalDispatchLaunchKickoff {
   const role = optionalText(input.role, 'role', DISPATCH_LAUNCH_KICKOFF_LIMITS.roleBytes);
+  const workingDir = input.workingDir !== undefined
+    ? controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars).parse(input.workingDir)
+    : undefined;
+  if (input.topicStart && workingDir !== undefined) {
+    throw new Error('topicStart and workingDir are mutually exclusive');
+  }
   const payload: DispatchLaunchKickoffPayloadV1 = {
     schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION,
     protocol: DISPATCH_LAUNCH_PROTOCOL,
     ...(input.topicStart ? { topicStart: topicStartSchema.parse(input.topicStart) } : {}),
+    ...(workingDir !== undefined ? { workingDir } : {}),
     title: requiredText(input.title, 'title', DISPATCH_LAUNCH_KICKOFF_LIMITS.titleBytes),
     brief: requiredText(input.brief, 'brief', DISPATCH_LAUNCH_KICKOFF_LIMITS.briefBytes),
     ...(role ? { role } : {}),
@@ -650,8 +688,12 @@ export function resolveDispatchLaunchOverride(input: {
   if (!requestedModel && input.requested.reasoningEffort === undefined) {
     return { ok: false, errorCode: 'BAD_REQUEST', message: 'at least one launch override is required' };
   }
-  if (input.cliId !== 'codex') {
-    return { ok: false, errorCode: 'UNSUPPORTED_HARNESS', message: 'v1 supports only the official Codex TUI' };
+  if (!isDispatchLaunchOverrideCliId(input.cliId)) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      message: `dispatch launch model/effort override supports ${DISPATCH_LAUNCH_OVERRIDE_CLI_IDS.join(', ')}; unsupported cliId "${input.cliId}"`,
+    };
   }
   const effectiveModel = requestedModel ?? input.targetModel?.trim();
   if (!effectiveModel) {
@@ -661,18 +703,35 @@ export function resolveDispatchLaunchOverride(input: {
       message: 'a concrete effective model is required for any launch override',
     };
   }
-  const effectiveEffort = input.requested.reasoningEffort ?? input.targetReasoningEffort;
+  const supportedEfforts = reasoningEffortsForCliModel(input.cliId, effectiveModel);
+  // When caller overrides only `--model` to a model that does not take a
+  // standalone effort flag (e.g. Antigravity hyphenated tier / orchestrator
+  // models or Claude Haiku), never inherit the target bot's default effort.
+  let effectiveEffort = input.requested.reasoningEffort !== undefined
+    ? input.requested.reasoningEffort
+    : supportedEfforts.length === 0
+      ? undefined
+      : input.targetReasoningEffort;
   // Same rule as the dispatching CLI (dispatch-launch-spec): the target's own
   // saved pair passed its config load and is judged by that keep-rule.
   const inheritsSavedPair = input.requested.reasoningEffort === undefined
     && effectiveModel === input.targetModel?.trim();
   if (effectiveEffort !== undefined
       && !cliLaunchAcceptsReasoningEffort(input.cliId, effectiveModel, effectiveEffort, inheritsSavedPair)) {
-    return {
-      ok: false,
-      errorCode: 'INVALID_MODEL_EFFORT_COMBINATION',
-      message: `reasoning effort ${effectiveEffort} is not supported by ${effectiveModel}`,
-    };
+    // Parity with resolveDispatchLaunchSpec (#5974): an inherited out-of-table
+    // Antigravity effort is omitted instead of rejecting a model-only override,
+    // while an explicitly requested incompatible effort still fails closed.
+    if (input.requested.reasoningEffort === undefined && input.cliId === 'antigravity') {
+      effectiveEffort = undefined;
+    } else {
+      return {
+        ok: false,
+        errorCode: 'INVALID_MODEL_EFFORT_COMBINATION',
+        message: supportedEfforts.length === 0
+          ? `${effectiveModel} does not support standalone reasoning effort ${effectiveEffort}`
+          : `reasoning effort ${effectiveEffort} is not supported by ${effectiveModel}`,
+      };
+    }
   }
   return {
     ok: true,
@@ -747,6 +806,7 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
   const parsed = parsedOrThrow(DispatchLaunchOperationSchema, raw, 'dispatch launch operation');
   const recomputed = canonicalizeDispatchLaunchKickoff({
     topicStart: parsed.kickoff.payload.topicStart,
+    workingDir: parsed.kickoff.payload.workingDir,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,
@@ -773,11 +833,12 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
 
 export function parseDispatchLaunchPrepareRequest(raw: unknown): DispatchLaunchPrepareRequestV1 {
   const parsed = parsedOrThrow(DispatchLaunchPrepareRequestSchema, raw, 'dispatch launch prepare request');
-  if (parsed.requestedOverride === null && (!parsed.kickoff.payload.topicStart || parsed.source.callerUnionId)) {
+  if (parsed.requestedOverride === null && (!dispatchLaunchHasDirectoryOverride(parsed.kickoff.payload) || parsed.source.callerUnionId)) {
     throw new Error('target defaults require a topic start without delegated caller identity');
   }
   const recomputed = canonicalizeDispatchLaunchKickoff({
     topicStart: parsed.kickoff.payload.topicStart,
+    workingDir: parsed.kickoff.payload.workingDir,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,

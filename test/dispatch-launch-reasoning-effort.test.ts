@@ -195,6 +195,85 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const cfg = sessionAgentConfig(ds, { cliId: 'codex', model: 'gpt-6-luna' } as any);
     expect(cfg.reasoningEffort).toBeUndefined();
   });
+
+  it('does not leak target bot default reasoningEffort into a model-only dispatch override for Antigravity or Claude Haiku', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p1-ipc-no-leak-'));
+    const agySession = createDispatchLaunchSession({
+      dispatchId: `dl_${'d'.repeat(32)}`,
+      chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run agy',
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      requestedOverride: { model: 'gemini-4-neon-xhigh' },
+      effectiveOverride: { model: 'gemini-4-neon-xhigh' },
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const agyCfg = sessionAgentConfig(makeDs(agySession), {
+      cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high',
+    } as any);
+    expect(agyCfg.model).toBe('gemini-4-neon-xhigh');
+    expect(agyCfg.reasoningEffort).toBeUndefined();
+
+    const haikuSession = createDispatchLaunchSession({
+      dispatchId: `dl_${'e'.repeat(32)}`,
+      chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run claude haiku',
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      requestedOverride: { model: 'haiku' },
+      effectiveOverride: { model: 'haiku' },
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const haikuCfg = sessionAgentConfig(makeDs(haikuSession), {
+      cliId: 'claude-code', model: 'opus', reasoningEffort: 'high',
+    } as any);
+    expect(haikuCfg.model).toBe('haiku');
+    expect(haikuCfg.reasoningEffort).toBeUndefined();
+  });
+
+  it('keeps an explicit effort-less dispatchLaunchSpec isolated when bot default reasoningEffort changes later', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p1-ipc-no-effort-drift-'));
+    const codexSession = createDispatchLaunchSession({
+      dispatchId: `dl_${'f'.repeat(32)}`,
+      chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'codex model-only',
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      requestedOverride: { model: 'gpt-5.6-sol' },
+      effectiveOverride: { model: 'gpt-5.6-sol' },
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const ds = makeDs(codexSession);
+    // Even if the target bot later gains a default reasoningEffort before first
+    // fork, the frozen dispatchLaunchSpec explicitly has no reasoningEffort.
+    const cfg = sessionAgentConfig(ds, {
+      cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'xhigh',
+    } as any);
+    expect(cfg.model).toBe('gpt-5.6-sol');
+    expect(cfg.reasoningEffort).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBeUndefined();
+  });
+
+  it('preserves saved Antigravity session effort across cold restore on a tier model and restores it when switching back to a base model', () => {
+    const ds = makeDs({
+      cliId: 'antigravity',
+      agentFrozen: true,
+      model: 'gemini-4-neon',
+      reasoningEffort: 'medium',
+    });
+    // Cold restore while bot default temporarily points to a built-in tier model:
+    // launch omits effort, while saved session.reasoningEffort stays intact.
+    const tierLaunch = sessionAgentConfig(ds, {
+      cliId: 'antigravity', model: 'gemini-4-neon-high',
+    } as any);
+    expect(tierLaunch.model).toBe('gemini-4-neon-high');
+    expect(tierLaunch.reasoningEffort).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBe('medium');
+
+    // Switching back to an effort-capable base model restores the saved session effort.
+    const baseLaunch = sessionAgentConfig(ds, {
+      cliId: 'antigravity', model: 'gemini-4-neon',
+    } as any);
+    expect(baseLaunch.model).toBe('gemini-4-neon');
+    expect(baseLaunch.reasoningEffort).toBe('medium');
+  });
 });
 
 describe('resolveDispatchLaunchSpec Antigravity inherited effort', () => {

@@ -153,11 +153,12 @@ describe('dispatch launch override and policy', () => {
     });
   });
 
-  it('does not guess an effort and rejects unsupported v1 harnesses or tuples', () => {
+  it('supports codex, antigravity, and claude-code overrides, drops effort on built-in tier/no-effort models, and rejects unsupported harnesses', () => {
     expect(resolveDispatchLaunchOverride({
       cliId: 'codex',
       requested: { model: 'gpt-5.6-sol' },
     })).toEqual({ ok: true, effective: { model: 'gpt-5.6-sol' } });
+    // codex-app remains unsupported in this initial rollout (existing lock-in preserved).
     expect(resolveDispatchLaunchOverride({
       cliId: 'codex-app',
       requested: { model: 'gpt-5.6-sol' },
@@ -166,6 +167,85 @@ describe('dispatch launch override and policy', () => {
       cliId: 'codex',
       requested: { model: 'gpt-5.5', reasoningEffort: 'ultra' },
     })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+
+    // Antigravity: built-in tier & orchestrator models drop inherited effort on
+    // model-only override, and reject explicit --reasoning-effort.
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-4-neon-xhigh' },
+      targetModel: 'gemini-4-neon',
+      targetReasoningEffort: 'high',
+    })).toEqual({ ok: true, effective: { model: 'gemini-4-neon-xhigh' } });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-pro-orchestrator' },
+      targetModel: 'gemini-4-neon',
+      targetReasoningEffort: 'medium',
+    })).toEqual({ ok: true, effective: { model: 'gemini-pro-orchestrator' } });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-4-neon-high', reasoningEffort: 'high' },
+    })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-pro-orchestrator', reasoningEffort: 'low' },
+    })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-4-neon', reasoningEffort: 'high' },
+    })).toEqual({ ok: true, effective: { model: 'gemini-4-neon', reasoningEffort: 'high' } });
+    // Inherited out-of-table Antigravity effort is omitted on model-only override
+    // (parity with resolveDispatchLaunchSpec), while explicit incompatible effort fails closed.
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-4-neon' },
+      targetModel: 'gemini-4-neon',
+      targetReasoningEffort: 'xhigh',
+    })).toEqual({ ok: true, effective: { model: 'gemini-4-neon' } });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'antigravity',
+      requested: { model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      targetModel: 'gemini-4-neon',
+      targetReasoningEffort: 'xhigh',
+    })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+
+    // Claude Code: opus/sonnet accept effort; haiku drops inherited effort on
+    // model-only override and rejects explicit --reasoning-effort.
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'claude-code',
+      requested: { model: 'claude-opus-5', reasoningEffort: 'high' },
+    })).toEqual({ ok: true, effective: { model: 'claude-opus-5', reasoningEffort: 'high' } });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'claude-code',
+      requested: { model: 'haiku' },
+      targetModel: 'opus',
+      targetReasoningEffort: 'high',
+    })).toEqual({ ok: true, effective: { model: 'haiku' } });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'claude-code',
+      requested: { model: 'haiku', reasoningEffort: 'high' },
+    })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+    expect(resolveDispatchLaunchOverride({
+      cliId: 'claude-code',
+      requested: { model: 'opus', reasoningEffort: 'ultra' },
+    })).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+  });
+
+  it('allows empty allowedReasoningEfforts when effective override omits standalone effort', () => {
+    const agyPolicy = policy({
+      allowedModels: ['gemini-4-neon-xhigh', 'gemini-pro-orchestrator'],
+      allowedReasoningEfforts: [],
+    });
+    expect(evaluateDispatchLaunchPolicy({
+      policy: agyPolicy,
+      sourceLarkAppId: 'cli_source',
+      effective: { model: 'gemini-4-neon-xhigh' },
+    })).toMatchObject({ ok: true, policyDigest: expect.stringMatching(/^sha256:/) });
+    expect(evaluateDispatchLaunchPolicy({
+      policy: agyPolicy,
+      sourceLarkAppId: 'cli_source',
+      effective: { model: 'gemini-4-neon-xhigh', reasoningEffort: 'high' },
+    })).toMatchObject({ ok: false, errorCode: 'REASONING_EFFORT_UNSUPPORTED' });
   });
 
   it('normalizes policy deterministically and defaults to explicit deny decisions', () => {
@@ -250,7 +330,7 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('expected number to be <=');
   });
 
-  it('pins target-default invariants: null override requires a topic start without caller delegation', () => {
+  it('pins target-default invariants and cross-harness override eligibility', () => {
     const topicKickoff = canonicalizeDispatchLaunchKickoff({
       title: 'Task', brief: 'Do the work', sourceDisplay: 'Coordinator', targetLarkAppId: 'cli_target',
       topicStart: { rootMessageId: 'om_root', workingDir: '/work' },
@@ -268,14 +348,39 @@ describe('dispatch launch versioned codecs', () => {
       launchIdentity: { cliId: 'claude-code' },
     });
 
-    // A Claude identity is only legal on the target-default (null override) shape.
-    expect(() => parseDispatchLaunchOperation({
+    // Claude Code and Antigravity are valid managed-override harnesses; codex-app/traex remain excluded.
+    expect(parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, cliId: 'claude-code' },
+    }).launchIdentity.cliId).toBe('claude-code');
+    expect(parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, cliId: 'antigravity' },
+    }).launchIdentity.cliId).toBe('antigravity');
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, cliId: 'codex-app' },
     })).toThrow('invalid target-default topic launch');
-    // Null override on a non-topic kickoff is rejected by the cross-field refine.
+    // Null override on a non-directory kickoff is rejected by the cross-field refine.
     expect(() => parseDispatchLaunchOperation({
       ...operation(), requestedOverride: null, effectiveOverride: null,
     })).toThrow('invalid target-default topic launch');
+    // Null override WITH new-topic workingDir (no topicStart) is legal and tamper-checked.
+    const repoKickoff = canonicalizeDispatchLaunchKickoff({
+      title: 'Task', brief: 'Do the work', sourceDisplay: 'Coordinator', targetLarkAppId: 'cli_target',
+      workingDir: '/work/custom-repo',
+    });
+    expect(parseDispatchLaunchOperation({
+      ...operation(),
+      owner: 'target' as const,
+      kickoff: repoKickoff,
+      requestedOverride: null,
+      effectiveOverride: null,
+      launchIdentity: { ...identity, cliId: 'antigravity' },
+    }).kickoff.payload.workingDir).toBe('/work/custom-repo');
+    // topicStart and workingDir are mutually exclusive.
+    expect(() => canonicalizeDispatchLaunchKickoff({
+      title: 'Task', brief: 'Do the work', sourceDisplay: 'Coordinator', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'om_root', workingDir: '/work' },
+      workingDir: '/other',
+    })).toThrow('mutually exclusive');
 
     const prepareRequest = {
       schemaVersion: 1,
@@ -289,6 +394,12 @@ describe('dispatch launch versioned codecs', () => {
       expiresAt: LATER,
     };
     expect(parseDispatchLaunchPrepareRequest(prepareRequest)).toMatchObject({ requestedOverride: null });
+    expect(parseDispatchLaunchPrepareRequest({ ...prepareRequest, kickoff: repoKickoff }))
+      .toMatchObject({ requestedOverride: null, kickoff: { payload: { workingDir: '/work/custom-repo' } } });
+    expect(() => parseDispatchLaunchPrepareRequest({
+      ...prepareRequest,
+      kickoff: { ...repoKickoff, payload: { ...repoKickoff.payload, workingDir: '/etc' } },
+    })).toThrow('kickoff canonicalization mismatch');
     expect(() => parseDispatchLaunchPrepareRequest({
       ...prepareRequest,
       source: { ...prepareRequest.source, callerUnionId: 'on_delegated' },

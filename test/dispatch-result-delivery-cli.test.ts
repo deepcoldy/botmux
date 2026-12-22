@@ -58,13 +58,13 @@ describe('dispatch result delivery CLI guards', () => {
     expect(String(receipt.detail)).toContain('零注入模式使用自动回传');
   });
   it.each([
-    { extra: ['--into', 'om_existing'], error: 'reply' },
-    { extra: ['--repo', '/tmp'], error: 'talk-only chatGrant' },
-    { extra: ['--model', 'model'], error: 'reply' },
-    { extra: ['--bot-app', 'cli_second'], error: 'reply' },
-  ])('rejects source replies for incompatible dispatch options $extra', ({ extra, error }) => {
+    { extra: ['--into', 'om_existing'], status: 1, error: 'reply' },
+    { extra: ['--repo', '/tmp'], status: 2, error: '--result-delivery' },
+    { extra: ['--model', 'model'], status: 1, error: 'reply' },
+    { extra: ['--bot-app', 'cli_second'], status: 1, error: 'reply' },
+  ])('rejects source replies for incompatible dispatch options $extra', ({ extra, status, error }) => {
     const result = run(['--bot-app', 'cli_worker', '--result-delivery', 'reply', ...extra]);
-    expect(result.status).toBe(1);
+    expect(result.status).toBe(status);
     expect(result.stderr).toContain(error);
   });
 

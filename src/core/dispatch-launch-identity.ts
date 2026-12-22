@@ -10,11 +10,19 @@ import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
+  DISPATCH_LAUNCH_OVERRIDE_CLI_IDS,
   dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
+  evaluateDispatchLaunchPolicy,
+  isDispatchLaunchOverrideCliId,
+  normalizeDispatchLaunchPolicy,
+  resolveDispatchLaunchOverride,
   type DispatchLaunchBackendType,
+  type DispatchLaunchEffectiveOverride,
+  type DispatchLaunchFailure,
   type DispatchLaunchIdentityV1,
   type DispatchLaunchOperationV1,
+  type DispatchLaunchRequestedOverride,
 } from './dispatch-launch-contract.js';
 
 function digest(value: unknown): string {
@@ -26,11 +34,17 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
   const policy = bot.dispatchLaunchPolicy;
   if (!targetDefaults && !policy?.enabled) throw new Error('dispatch launch policy is unavailable');
   const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
-  if (!targetDefaults && (bot.cliId !== 'codex' || codexRpcInput || bot.existingAppServer !== undefined)) {
-    throw new Error('dispatch launch v1 supports only the official Codex TUI');
-  }
   if (bot.existingAppServer !== undefined) {
-    throw new Error('existing app server cannot attest the requested host directory for a fresh session');
+    throw new Error(
+      `existing app server mode (existingAppServer) for "${bot.cliId}" cannot attest the requested host directory or dispatch launch overrides; use a standalone process bot`,
+    );
+  }
+  if (!targetDefaults && (!isDispatchLaunchOverrideCliId(bot.cliId) || codexRpcInput)) {
+    throw new Error(
+      codexRpcInput
+        ? 'dispatch launch override does not support codexRpcInput mode'
+        : `dispatch launch model/effort override supports ${DISPATCH_LAUNCH_OVERRIDE_CLI_IDS.join(', ')}; unsupported cliId "${bot.cliId}"`,
+    );
   }
   const runtime = resolveCliRuntime({
     cliId: bot.cliId, cliRuntime: bot.cliRuntime, cliPathOverride: bot.cliPathOverride,
@@ -109,4 +123,173 @@ export function assertDispatchLaunchWorkerIdentity(
   if (dispatchLaunchIdentityDigest(current) !== dispatchLaunchIdentityDigest(operation.launchIdentity)) {
     throw new Error('target launch identity changed before worker fork');
   }
+}
+
+/**
+ * Shared target-side validation for binding Path B (both register and target
+ * consume), reusing Path A's exact identity, override, and policy rules so the
+ * two dispatch launch paths cannot drift.
+ */
+export function validateDispatchLaunchBindingTarget(input: {
+  targetBot: BotConfig;
+  requested: DispatchLaunchRequestedOverride;
+  effective: DispatchLaunchEffectiveOverride;
+  sourceLarkAppId?: string;
+  expectedPolicyDigest?: string;
+  expectedLaunchIdentityDigest?: string;
+}): { ok: true; policyDigest?: string; launchIdentityDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
+  const { targetBot } = input;
+  const currentPolicy = targetBot.dispatchLaunchPolicy;
+  if (input.expectedPolicyDigest !== undefined) {
+    const currentDigest = currentPolicy ? dispatchLaunchPolicyDigest(currentPolicy) : undefined;
+    if (currentDigest === undefined) {
+      return {
+        ok: false,
+        errorCode: 'POLICY_DENIED',
+        reason: 'policy_missing',
+        message: 'target has no dispatch launch policy',
+      };
+    }
+    if (currentDigest !== input.expectedPolicyDigest) {
+      return {
+        ok: false,
+        errorCode: 'POLICY_CHANGED',
+        reason: 'policy_digest_mismatch',
+        message: 'target dispatch launch policy changed after registration',
+      };
+    }
+  }
+  const requiresManagedPolicy = input.sourceLarkAppId !== undefined
+    || input.expectedPolicyDigest !== undefined
+    || input.expectedLaunchIdentityDigest !== undefined;
+  if (requiresManagedPolicy && !currentPolicy?.enabled) {
+    return {
+      ok: false,
+      errorCode: 'POLICY_DENIED',
+      reason: currentPolicy ? 'policy_disabled' : 'policy_missing',
+      message: currentPolicy
+        ? 'dispatch launch is disabled by target policy'
+        : 'target has no dispatch launch policy',
+    };
+  }
+  let currentIdentityDigest: string | undefined;
+  if (requiresManagedPolicy) {
+    try {
+      const identity = resolveDispatchLaunchIdentity(targetBot, false);
+      currentIdentityDigest = dispatchLaunchIdentityDigest(identity);
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: 'UNSUPPORTED_HARNESS',
+        reason: 'launch_identity_unsupported',
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (input.expectedLaunchIdentityDigest !== undefined
+        && currentIdentityDigest !== input.expectedLaunchIdentityDigest) {
+      return {
+        ok: false,
+        errorCode: 'LAUNCH_IDENTITY_CHANGED',
+        reason: 'launch_identity_digest_mismatch',
+        message: 'target launch identity changed after registration',
+      };
+    }
+  } else {
+    // Legacy binding without a stored policy digest: still enforce harness,
+    // existingAppServer, and codexRpcInput boundaries against the live bot.
+    if (targetBot.existingAppServer !== undefined) {
+      return {
+        ok: false,
+        errorCode: 'UNSUPPORTED_HARNESS',
+        reason: 'launch_identity_unsupported',
+        message: `existing app server mode (existingAppServer) for "${targetBot.cliId}" cannot attest the requested host directory or dispatch launch overrides; use a standalone process bot`,
+      };
+    }
+    if (resolveBotCodexRpcInput(targetBot, config.codexRpcInputDefault)) {
+      return {
+        ok: false,
+        errorCode: 'UNSUPPORTED_HARNESS',
+        reason: 'launch_identity_unsupported',
+        message: 'dispatch launch override does not support codexRpcInput mode',
+      };
+    }
+    if (!isDispatchLaunchOverrideCliId(targetBot.cliId)) {
+      return {
+        ok: false,
+        errorCode: 'UNSUPPORTED_HARNESS',
+        reason: 'launch_identity_unsupported',
+        message: `dispatch launch model/effort override supports ${DISPATCH_LAUNCH_OVERRIDE_CLI_IDS.join(', ')}; unsupported cliId "${targetBot.cliId}"`,
+      };
+    }
+  }
+  const resolved = resolveDispatchLaunchOverride({
+    cliId: targetBot.cliId,
+    requested: input.requested,
+    targetModel: targetBot.model,
+    targetReasoningEffort: targetBot.reasoningEffort,
+  });
+  if (!resolved.ok) {
+    return { ...resolved, reason: 'override_invalid' };
+  }
+  if (resolved.effective.model !== input.effective.model
+      || resolved.effective.reasoningEffort !== input.effective.reasoningEffort) {
+    return {
+      ok: false,
+      errorCode: 'LAUNCH_IDENTITY_CHANGED',
+      reason: 'effective_override_drift',
+      message: 'registered effective launch override no longer matches target configuration',
+    };
+  }
+  if (input.sourceLarkAppId !== undefined) {
+    const evaluation = evaluateDispatchLaunchPolicy({
+      policy: currentPolicy,
+      sourceLarkAppId: input.sourceLarkAppId,
+      effective: resolved.effective,
+    });
+    if (!evaluation.ok) {
+      return { ...evaluation, reason: 'policy_denied' };
+    }
+    return {
+      ok: true,
+      policyDigest: evaluation.policyDigest,
+      ...(currentIdentityDigest !== undefined ? { launchIdentityDigest: currentIdentityDigest } : {}),
+    };
+  }
+  if (currentPolicy !== undefined) {
+    const normalized = normalizeDispatchLaunchPolicy(currentPolicy);
+    if (!normalized.enabled) {
+      return {
+        ok: false,
+        errorCode: 'POLICY_DENIED',
+        reason: 'policy_disabled',
+        message: 'dispatch launch is disabled by target policy',
+      };
+    }
+    if (!normalized.allowedModels.includes(resolved.effective.model)) {
+      return {
+        ok: false,
+        errorCode: 'MODEL_UNSUPPORTED',
+        reason: 'model_not_allowed',
+        message: 'effective model is not allowed by target policy',
+      };
+    }
+    if (resolved.effective.reasoningEffort !== undefined
+        && !normalized.allowedReasoningEfforts.includes(resolved.effective.reasoningEffort)) {
+      return {
+        ok: false,
+        errorCode: 'REASONING_EFFORT_UNSUPPORTED',
+        reason: 'reasoning_effort_not_allowed',
+        message: 'effective reasoning effort is not allowed by target policy',
+      };
+    }
+    return {
+      ok: true,
+      policyDigest: dispatchLaunchPolicyDigest(normalized),
+      ...(currentIdentityDigest !== undefined ? { launchIdentityDigest: currentIdentityDigest } : {}),
+    };
+  }
+  return {
+    ok: true,
+    ...(currentIdentityDigest !== undefined ? { launchIdentityDigest: currentIdentityDigest } : {}),
+  };
 }

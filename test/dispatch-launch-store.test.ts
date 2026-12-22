@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -205,6 +205,230 @@ describe('dispatch launch operation store', () => {
     };
     expect(() => store.transition({ dispatchId: DISPATCH_ID, expectedState: 'prepared', next: changed }))
       .toThrow(/prepared launch identity/);
+  });
+
+  it('isolates workingDir and non-Codex override records into operations-v2/extended so legacy daemons recover without aborting', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-ext-'));
+    const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+
+    const mkTargetOp = (
+      id: string,
+      overrides: Partial<DispatchLaunchOperationV1> & {
+        kickoff?: ReturnType<typeof canonicalizeDispatchLaunchKickoff>;
+      } = {},
+    ): DispatchLaunchOperationV1 => ({
+      ...operation('preparing'),
+      dispatchId: id,
+      owner: 'target',
+      ...overrides,
+    } as DispatchLaunchOperationV1);
+
+    const legacyCodex = mkTargetOp(`dl_${'1'.repeat(32)}`);
+    const legacyTopicDefaults = {
+      ...mkTargetOp(`dl_${'2'.repeat(32)}`, {
+        kickoff: canonicalizeDispatchLaunchKickoff({
+          title: 'Legacy topic default', brief: 'Keep in defaults', sourceDisplay: 'Source',
+          targetLarkAppId: 'cli_target',
+          topicStart: { rootMessageId: 'om_existing', workingDir: '/workspace/a' },
+        }),
+      }),
+      requestedOverride: null,
+      sourceProofVerified: true as const,
+    };
+    const newRepoDefaults = {
+      ...mkTargetOp(`dl_${'3'.repeat(32)}`, {
+        kickoff: canonicalizeDispatchLaunchKickoff({
+          title: 'New topic repo default', brief: 'Use repo', sourceDisplay: 'Source',
+          targetLarkAppId: 'cli_target',
+          workingDir: '/workspace/new-repo',
+        }),
+      }),
+      requestedOverride: null,
+      sourceProofVerified: true as const,
+    };
+    const newRepoCodexModel = {
+      ...mkTargetOp(`dl_${'4'.repeat(32)}`, {
+        kickoff: canonicalizeDispatchLaunchKickoff({
+          title: 'New topic repo + codex model', brief: 'Use repo and model', sourceDisplay: 'Source',
+          targetLarkAppId: 'cli_target',
+          workingDir: '/workspace/new-repo-codex',
+        }),
+      }),
+      sourceProofVerified: true as const,
+    };
+    const agyOverrideId = `dl_${'5'.repeat(32)}`;
+    const agyPreparing = {
+      ...mkTargetOp(agyOverrideId, {
+        requestedOverride: { model: 'gemini-4-neon-high' },
+      }),
+      sourceProofVerified: true as const,
+    };
+    const claudeOverrideId = `dl_${'6'.repeat(32)}`;
+    const claudePreparing = mkTargetOp(claudeOverrideId, {
+      requestedOverride: { model: 'claude-opus-5', reasoningEffort: 'high' },
+    });
+
+    store.create(legacyCodex);
+    store.create(legacyTopicDefaults);
+    store.create(newRepoDefaults);
+    store.create(newRepoCodexModel);
+    store.create(agyPreparing);
+    store.create(claudePreparing);
+
+    // Promote Antigravity and Claude overrides on preparing -> prepared when
+    // launchIdentity becomes known (from operations-v2 and legacy operations).
+    const agyPrepared: DispatchLaunchOperationV1 = {
+      ...agyPreparing,
+      state: 'prepared',
+      effectiveOverride: { model: 'gemini-4-neon-high' },
+      launchIdentity: {
+        ...operation('prepared').launchIdentity,
+        cliId: 'antigravity',
+        executable: 'agy',
+      },
+      updatedAt: '2026-09-03T10:00:01.000Z',
+    };
+    const claudePrepared: DispatchLaunchOperationV1 = {
+      ...claudePreparing,
+      state: 'prepared',
+      effectiveOverride: { model: 'claude-opus-5', reasoningEffort: 'high' },
+      launchIdentity: {
+        ...operation('prepared').launchIdentity,
+        cliId: 'claude-code',
+        executable: 'claude',
+      },
+      updatedAt: '2026-09-03T10:00:01.000Z',
+    };
+    store.transition({ dispatchId: agyOverrideId, expectedState: 'preparing', next: agyPrepared });
+    store.transition({ dispatchId: claudeOverrideId, expectedState: 'preparing', next: claudePrepared });
+
+    const ownerHash = createHash('sha256').update('cli_target').digest('hex');
+    const legacyDir = join(dataDir, 'dispatch-launch', 'operations', ownerHash);
+    const v2Dir = join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash);
+    const defaultsDir = join(v2Dir, 'target-defaults');
+    const sharedDir = join(v2Dir, 'shared-runs');
+    const extendedDir = join(v2Dir, 'extended');
+
+    // Simulate a pre-extension (origin/master) daemon scanning only its 4 known
+    // directories and validating every file against the old strict schema.
+    const legacyReadableIds: string[] = [];
+    for (const dir of [legacyDir, v2Dir, defaultsDir, sharedDir]) {
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir).sort()) {
+        if (!name.endsWith('.json')) continue;
+        const raw = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, any>;
+        expect(raw.kickoff.payload.workingDir).toBeUndefined();
+        if (raw.requestedOverride === null) {
+          expect(raw.kickoff.payload.topicStart).toBeDefined();
+        } else if (raw.launchIdentity) {
+          expect(raw.launchIdentity.cliId).toBe('codex');
+        }
+        legacyReadableIds.push(raw.dispatchId);
+      }
+    }
+    expect(legacyReadableIds.sort()).toEqual([legacyCodex.dispatchId, legacyTopicDefaults.dispatchId]);
+    expect(readdirSync(extendedDir).filter(name => name.endsWith('.json')).sort()).toEqual([
+      `${newRepoDefaults.dispatchId}.json`,
+      `${newRepoCodexModel.dispatchId}.json`,
+      `${agyOverrideId}.json`,
+      `${claudeOverrideId}.json`,
+    ]);
+
+    // New store transparently recovers all mixed records across all buckets.
+    expect(store.listRecoverable().map(op => op.dispatchId)).toEqual([
+      legacyCodex.dispatchId,
+      legacyTopicDefaults.dispatchId,
+      newRepoDefaults.dispatchId,
+      newRepoCodexModel.dispatchId,
+      agyOverrideId,
+      claudeOverrideId,
+    ]);
+    expect(store.get(agyOverrideId)).toEqual(agyPrepared);
+    expect(store.get(claudeOverrideId)).toEqual(claudePrepared);
+
+    // Cross-directory duplicate detection still catches extended vs legacy collisions.
+    writeFileSync(join(legacyDir, `${claudeOverrideId}.json`), `${JSON.stringify(claudePreparing)}\n`);
+    expect(() => store.get(claudeOverrideId)).toThrow(DispatchLaunchOperationConflictError);
+    expect(store.listRecoveryConflicts()).toEqual([{
+      dispatchId: claudeOverrideId,
+      error: expect.any(DispatchLaunchOperationConflictError),
+    }]);
+    expect(store.listRecoverable().map(op => op.dispatchId)).not.toContain(claudeOverrideId);
+    expect(store.listRecoverable().map(op => op.dispatchId)).toContain(legacyCodex.dispatchId);
+  });
+
+  it('recovers cleanly when a cross-directory promotion is interrupted after rename and before writing the promoted state', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-crash-'));
+    const dispatchId = `dl_${'7'.repeat(32)}`;
+    const preparing: DispatchLaunchOperationV1 = {
+      ...operation('preparing'),
+      dispatchId,
+      owner: 'target',
+      requestedOverride: { model: 'claude-opus-5', reasoningEffort: 'high' },
+    };
+    const prepared: DispatchLaunchOperationV1 = {
+      ...preparing,
+      state: 'prepared',
+      effectiveOverride: { model: 'claude-opus-5', reasoningEffort: 'high' },
+      launchIdentity: {
+        ...operation('prepared').launchIdentity,
+        cliId: 'claude-code',
+        executable: 'claude',
+      },
+      updatedAt: '2026-09-03T10:00:01.000Z',
+    };
+
+    const crashingStore = createDispatchLaunchOperationStore({
+      dataDir,
+      ownerLarkAppId: 'cli_target',
+      onBeforeTransitionWrite: () => {
+        throw new Error('simulated crash after rename');
+      },
+    });
+    crashingStore.create(preparing);
+
+    const ownerHash = createHash('sha256').update('cli_target').digest('hex');
+    const legacyFile = join(dataDir, 'dispatch-launch', 'operations', ownerHash, `${dispatchId}.json`);
+    const extendedFile = join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash, 'extended', `${dispatchId}.json`);
+    expect(existsSync(legacyFile)).toBe(true);
+    expect(existsSync(extendedFile)).toBe(false);
+
+    expect(() => crashingStore.transition({
+      dispatchId,
+      expectedState: 'preparing',
+      next: prepared,
+    })).toThrow('simulated crash after rename');
+
+    // Rename-first left exactly one intact `preparing` file in `extended/` and
+    // zero files in `operations/`, avoiding any dual-file conflict on restart.
+    expect(existsSync(legacyFile)).toBe(false);
+    expect(existsSync(extendedFile)).toBe(true);
+
+    const restartedStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+    expect(restartedStore.listRecoveryConflicts()).toEqual([]);
+    expect(restartedStore.get(dispatchId)).toEqual(preparing);
+    expect(restartedStore.listRecoverable()).toEqual([preparing]);
+
+    // Retrying the transition after restart completes cleanly in place.
+    restartedStore.transition({ dispatchId, expectedState: 'preparing', next: prepared });
+    expect(restartedStore.get(dispatchId)).toEqual(prepared);
+    expect(existsSync(legacyFile)).toBe(false);
+    expect(existsSync(extendedFile)).toBe(true);
+
+    // Proof immutability still holds after promotion (cannot add sourceProofVerified).
+    expect(() => restartedStore.transition({
+      dispatchId,
+      expectedState: 'prepared',
+      next: { ...prepared, state: 'starting', sourceProofVerified: true, updatedAt: '2026-09-03T10:00:02.000Z' },
+    })).toThrow('cannot add source proof to a legacy operation record');
+
+    // A genuine dual-file duplicate across directories still fails closed.
+    writeFileSync(legacyFile, `${JSON.stringify(preparing)}\n`);
+    expect(() => restartedStore.get(dispatchId)).toThrow(DispatchLaunchOperationConflictError);
+    expect(restartedStore.listRecoveryConflicts()).toEqual([{
+      dispatchId,
+      error: expect.any(DispatchLaunchOperationConflictError),
+    }]);
   });
 
   it('fails closed when a persisted record is corrupt', () => {
