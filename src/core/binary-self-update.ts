@@ -608,11 +608,12 @@ export async function replaceStandaloneBinary(
     const candidateCompileMode = isStandaloneBinary()
       ? (await import('./compile-mode.js')).readBinaryCompileMode(tmp)
       : null;
+    const previousCompileMode = isAotBinary() ? 'aot' as const : 'jit' as const;
     const compileModeChanges = isStandaloneBinary()
       && (candidateCompileMode === null || (candidateCompileMode === 'aot') !== isAotBinary());
     const resumePluginSupervisor = compileModeChanges
-      ? await (await import('./plugins/standalone-update-handoff.js')).prepareStandalonePluginSupervisorSwap()
-      : async () => {};
+      ? await (await import('./plugins/standalone-update-handoff.js')).prepareStandalonePluginSupervisorSwap({ activation: true })
+      : async (_options?: { targetCompileMode?: 'jit' | 'aot' }) => {};
 
     let swapped = false;
     try {
@@ -651,7 +652,7 @@ export async function replaceStandaloneBinary(
         try {
           // Activation restored the previous binary: bring its plugin host back
           // as well, rather than leaving the fleet stopped after a failed update.
-          await resumePluginSupervisor();
+          await resumePluginSupervisor({ targetCompileMode: previousCompileMode });
         } catch (resumeError) {
           const actMsg = activationError instanceof Error ? activationError.message : String(activationError);
           const resumeMsg = resumeError instanceof Error ? resumeError.message : String(resumeError);
@@ -667,12 +668,12 @@ export async function replaceStandaloneBinary(
       if (!swapped) {
         // The binary never changed, but the handoff already stopped the old
         // supervisor. Resume it before surfacing the activation failure.
-        await resumePluginSupervisor();
+        await resumePluginSupervisor({ targetCompileMode: previousCompileMode });
       }
       throw activationError;
     }
 
-    await resumePluginSupervisor();
+    await resumePluginSupervisor({ targetCompileMode: candidateCompileMode ?? 'jit' });
     const installedIdentity = readBinaryFileIdentity(target) ?? undefined;
     return {
       asset,
