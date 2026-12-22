@@ -98,14 +98,19 @@ export function createPlatformAuthorizationContinuation(deps: {
     return entry?.state === 'completed' && (!input.autoContinue || entry.submitted);
   }
 
-  function current(wait: Wait): boolean {
+  /** Identity/session liveness independent of the five-minute time window. */
+  function live(wait: Wait): boolean {
     if (closed || waits.get(keyOf(wait)) !== wait) return false;
     try {
-      return now() < wait.until && wait.isCurrent() && wait.ds.session.status === 'active'
+      return wait.isCurrent() && wait.ds.session.status === 'active'
         && wait.ds.lastHumanMessageAt === wait.humanAt
         && wait.ds.lastCliInputTurnId === wait.lastInputAt
         && !wait.ds.pendingPrompt && !wait.ds.pendingFollowUps?.length && !wait.ds.pendingFollowUpTurnIds?.length;
     } catch { return false; }
+  }
+
+  function current(wait: Wait): boolean {
+    return now() < wait.until && live(wait);
   }
 
   function drop(wait: Wait, retireState?: RetiredContinuationState, submitted = false): void {
@@ -127,6 +132,17 @@ export function createPlatformAuthorizationContinuation(deps: {
     wait.timer.unref?.();
   }
 
+  // Retire before the best-effort write: a slow or failed card must never
+  // reopen dispatch, and a retryable attempt is not a completion.
+  async function finishWait(wait: Wait, completion: AuthorizationCompletion): Promise<void> {
+    drop(wait, completion === 'unconfirmed' ? 'terminated' : 'completed', completion === 'submitted');
+    try {
+      await wait.completeCard(completion);
+    } catch (error) {
+      logger.warn(`[platform-auth] completion card not refreshed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async function settleReady(wait: Wait): Promise<void> {
     if (!current(wait)) { drop(wait, 'terminated'); return; }
     try {
@@ -145,17 +161,7 @@ export function createPlatformAuthorizationContinuation(deps: {
       return;
     }
     if (!current(wait)) { drop(wait, 'terminated'); return; }
-    // Retire before the best-effort write: a slow or failed card must never
-    // reopen dispatch, and a retryable attempt is not a completion.
-    async function finish(completion: AuthorizationCompletion): Promise<void> {
-      drop(wait, completion === 'unconfirmed' ? 'terminated' : 'completed', completion === 'submitted');
-      try {
-        await wait.completeCard(completion);
-      } catch (error) {
-        logger.warn(`[platform-auth] completion card not refreshed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    if (!wait.autoContinue) return finish('manual');
+    if (!wait.autoContinue) return finishWait(wait, 'manual');
     let dispatchedOutcome: 'submitted' | 'dispatch_unknown' | undefined;
     const outcome = await continueAfter(wait.ds, {
       turnId: wait.turnId,
@@ -177,17 +183,28 @@ export function createPlatformAuthorizationContinuation(deps: {
       schedule(wait, CONTINUATION_RETRY_MS);
       return;
     }
-    await finish((dispatchedOutcome ?? outcome) === 'submitted' ? 'submitted' : 'unconfirmed');
+    await finishWait(wait, (dispatchedOutcome ?? outcome) === 'submitted' ? 'submitted' : 'unconfirmed');
     logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
   }
 
   async function tick(wait: Wait): Promise<void> {
     wait.timer = undefined;
-    if (!current(wait) || now() >= wait.until) { drop(wait, 'terminated'); return; }
+    // Superseded by human/session activity: the newer sequence owns the
+    // conversation, so end silently without a stale completion card.
+    if (!live(wait)) { drop(wait, 'terminated'); return; }
+    // Time expiry after credentials were refreshed means authorization succeeded
+    // but submission was never confirmed: surface the uncertain result instead
+    // of ending silently. Expiry before refresh stays silent (no authorization
+    // completed yet).
+    if (now() >= wait.until) {
+      if (wait.refreshed) await finishWait(wait, 'unconfirmed');
+      else drop(wait, 'terminated');
+      return;
+    }
     if (wait.ready) { await settleReady(wait); return; }
     const result = await wait.status().catch((error): CredentialRequestStatusResult =>
       ({ ok: false, reason: 'failed', detail: error instanceof Error ? error.message : String(error) }));
-    if (!current(wait) || now() >= wait.until) { drop(wait, 'terminated'); return; }
+    if (!live(wait) || now() >= wait.until) { drop(wait, 'terminated'); return; }
     if (!result.ok) {
       if (result.reason === 'not_deployed' || result.reason === 'unbound') { drop(wait, 'terminated'); return; }
       // An indeterminate transport answer never authorizes anything. Retry only
@@ -216,8 +233,9 @@ export function createPlatformAuthorizationContinuation(deps: {
   async function run(wait: Wait): Promise<void> {
     try { await tick(wait); }
     catch (error) {
-      drop(wait, 'terminated');
       logger.warn(`[platform-auth] status wait failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (wait.refreshed && live(wait)) await finishWait(wait, 'unconfirmed');
+      else drop(wait, 'terminated');
     }
   }
 

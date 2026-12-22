@@ -139,6 +139,50 @@ describe('platform authorization continuation', () => {
     expect(controller.size()).toBe(0);
   });
 
+  it('reports an uncertain completion when retryable dispatch lasts until the wait window expires', async () => {
+    continueAfter.mockResolvedValue('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(completeCard).not.toHaveBeenCalled();
+
+    // Retries run on the 5s cadence until the clamped final timer hits the
+    // five-minute boundary; the user must still get the uncertain-result card.
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(continueAfter.mock.calls.length).toBeGreaterThan(1);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('never writes the stale completion card after the wait is dropped during dispatch', async () => {
+    let settleDispatch: (outcome: string) => void = () => undefined;
+    continueAfter.mockImplementationOnce(() => new Promise<string>(resolve => { settleDispatch = resolve; }));
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Human intervention invalidates the wait; a duplicate registration drops it.
+    ds.lastHumanMessageAt = 103_000;
+    expect(register(status)).toBe(false);
+    expect(controller.size()).toBe(0);
+
+    settleDispatch('wait_superseded');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).not.toHaveBeenCalled();
+  });
+
+  it('reports uncertain completion when dispatch throws after credentials refresh', async () => {
+    continueAfter.mockRejectedValueOnce(new Error('boom'));
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
   it('a schedule precheck refreshes its completion card but never dispatches a turn', async () => {
     register(async () => ready(), { autoContinue: false });
     await vi.advanceTimersByTimeAsync(2_000);
