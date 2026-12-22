@@ -106,7 +106,7 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: 'sid-pi-submit-ready', chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId,
-    backendType: 'pty', prompt: 'first task\nsecond line',
+    backendType: 'tmux', prompt: 'first task\nsecond line',
     larkAppId: 'app_test', larkAppSecret: 'test-only', turnId: 'om_first', dispatchAttempt: 1,
   } satisfies DaemonToWorker);
   return {

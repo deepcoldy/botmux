@@ -14,8 +14,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sessionIdentityBinDir } from '../src/core/cli-identity.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 
 const children = new Set<ChildProcess>();
@@ -60,7 +62,7 @@ function spawnWorker(root: string, fakeBin: string, sessionId: string, triggerUs
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: join(root, 'fake-cli'),
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     turnId: 'opening-turn',
     larkAppId: 'cli_policyoffworker',
@@ -110,6 +112,9 @@ describe.skipIf(process.platform !== 'linux')('trigger-user auth off after a gov
     const governed = spawnWorker(root, fakeBin, sessionId, true);
     expect(await resolvedByCli(root, governed)).toBe(wrapper);
     await stop(governed);
+    // Killing the worker is not a CLI restart on a persistent backend: the
+    // governed pane would otherwise be reattached with its old frozen PATH.
+    killWorkerTmuxSession(TmuxBackend.sessionName(sessionId));
     rmSync(join(root, 'resolved-bytedcli'), { force: true });
 
     const released = spawnWorker(root, fakeBin, sessionId, false);

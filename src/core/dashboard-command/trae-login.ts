@@ -29,7 +29,7 @@ export interface TraeLoginCommandDeps {
 export function resolveTraeLoginTarget(cfg: BotConfig, opts: TraeLoginCommandDeps = {}): TraeLoginTarget | undefined {
   if ((opts.platform ?? process.platform) !== 'linux' || cfg.cliId !== 'traex' || cfg.wrapperCli || cfg.cliLaunchMode
     || cfg.readIsolation || (cfg.sandbox && cfg.sandbox !== 'off')
-    || !['pty', 'tmux', 'zellij', 'zmx', 'herdr'].includes(cfg.backendType ?? 'pty')
+    || !['hc', 'tmux', 'zellij', 'zmx', 'herdr'].includes(cfg.backendType ?? 'tmux')
     || (opts.deviceIsolated ?? (() => existsSync(deviceCredentialIsolationMarkerPath(homedir()))))()) return;
   const env = { ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset), ...botInjectedEnv(cfg.env, cfg.envPolicy) };
   scrubSessionTurnMarkerEnv(env);

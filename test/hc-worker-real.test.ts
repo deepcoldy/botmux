@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { hcDiagnosticTarget, hcTerminalName, killHcTerminal, type HcTarget } from '../src/adapters/backend/hc/cli-ops.js';
 import { hcControlEnv, hcCoreAddress, hcCorePaths, type HcCoreAddress } from '../src/adapters/backend/hc/core.js';
 import { hcDiagnosticAttachCommand, parkHcDiagnosticTerminal } from '../src/adapters/backend/hc/diagnostic-terminal.js';
@@ -137,9 +137,9 @@ describe.skipIf(!realHc)('worker hc paths against the real binary', () => {
     return { term, output: () => out };
   }
 
-  // bun's in-process node-pty hangs up a child that outlives its first write, so
-  // the attaches see nothing there; this runs under the Node/vitest leg.
-  it.skipIf(isBunRuntime())('parks the diagnostic shell as bmx-diag-<sid8> owned by the session, served to write and observe clients', async () => {
+  // Bun.Terminal owns the attach clients, so this end-to-end attach scenario
+  // runs on the Bun leg rather than the Node/vitest leg.
+  it.skipIf(!isBunRuntime())('parks the diagnostic shell as bmx-diag-<sid8> owned by the session, served to write and observe clients', async () => {
     const { sid, target } = newTarget();
     const diag = hcDiagnosticTarget(target, sid);
     const content = join(root, `diag-${sid}.ansi`);

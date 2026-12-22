@@ -69,6 +69,7 @@ import {
 } from '../src/core/worker-pool.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { controllerForSession } from '../src/core/session-controller.js';
+import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import * as sessionStore from '../src/services/session-store.js';
 
@@ -254,6 +255,88 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     }
   });
+
+  it('re-resolves the replacement runtime when a dormant close wakes a new worker', async () => {
+    const { ds } = createFixture(false);
+    const controller = controllerForSession(ds, true)!;
+    const predecessor = controller.bindWorker(0).worker;
+    const oldRuntime = controller.reserveBinding('binding-close-predecessor', predecessor);
+    controller.bindRuntime('binding-close-predecessor', predecessor, {
+      backend: 'remote-runner', physicalId: 'provider-1:old', nativeSessionId: 'remote-1', proof: 'process_start',
+    });
+
+    const commandsPath = join(dataDir, 'commands.jsonl');
+    const provider = join(dataDir, 'provider.mjs');
+    writeFileSync(provider, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const emit = event => process.stdout.write(JSON.stringify({ protocol: 'botmux.remote-runner', version: 1, ...event }) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const command = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(commandsPath)}, JSON.stringify(command) + '\\n');
+  if (command.type === 'hello') emit({ type: 'hello', requestId: command.requestId, provider: 'test-provider', capabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] });
+  if (command.type === 'resume') emit({ type: 'ready', requestId: command.requestId, state: command.state });
+  if (command.type === 'cancel') emit({ type: 'status', requestId: command.requestId, status: 'closed' });
+});
+`);
+    chmodSync(provider, 0o755);
+
+    const sent: any[] = [];
+    const received: any[] = [];
+    const logs: string[] = [];
+    let child: ReturnType<typeof spawnTsScript> | undefined;
+    let replacementRuntime: any;
+    __testOnly_setRemoteRunnerExplicitCloseWake(async target => {
+      const bootstrap = controller.bindWorker(1);
+      target.workerGeneration = target.session.workerGeneration = 1;
+      const operationId = controller.operation()!.operationId;
+      const init = {
+        type: 'init', sessionId: target.session.sessionId, chatId: target.chatId,
+        rootMessageId: target.session.rootMessageId, workingDir: dataDir,
+        cliId: 'remote-runner', cliPathOverride: provider, backendType: 'remote-runner',
+        backendConfig: { expectedProvider: 'test-provider', operationTimeoutMs: 1000 },
+        remoteBackendState: target.session.remoteBackendState, prompt: '',
+        larkAppId: 'app', larkAppSecret: '', sessionContract: bootstrap,
+        sessionCommand: { version: 2 as const, operationId },
+      } satisfies DaemonToWorker;
+      target.initConfig = init;
+      child = spawnTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: { ...process.env, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(dataDir, 'bots.json'),
+          BOTMUX_SESSION_ID: target.session.sessionId, LARK_APP_ID: 'app', LARK_APP_SECRET: '' },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      child.stdout?.on('data', chunk => logs.push(String(chunk)));
+      child.stderr?.on('data', chunk => logs.push(String(chunk)));
+      child.on('message', message => { received.push(message); if (message.type !== 'screen_update') logs.push(JSON.stringify(message)); });
+      target.worker = child;
+      const rawSend = child.send.bind(child);
+      child.send = ((message: any, ...args: any[]) => { sent.push(structuredClone(message)); return rawSend(message, ...args); }) as any;
+      __testOnly_setupWorkerHandlers(target, child, undefined, 1);
+      child.send(init);
+      await vi.waitFor(() => {
+        const active = controller.store.read(controller.ref)?.activeRuntime;
+        expect(active, logs.join('\n')).toBeDefined();
+        expect(active).not.toEqual(oldRuntime);
+        replacementRuntime = active;
+      }, { timeout: 15_000 });
+      return true;
+    });
+
+    try {
+      const result = await closeSession(ds.session.sessionId);
+      expect(result, logs.join('\n')).toMatchObject({ ok: true, outcome: 'closed' });
+      const commit = sent.find(message => message.type === 'close_commit');
+      expect(commit?.sessionCommand?.runtime).toEqual(replacementRuntime);
+      expect(admitSessionCommand('close_commit', commit?.sessionCommand, replacementRuntime).allowed).toBe(true);
+      expect(received.some(message => message.type === 'session_close_ready')).toBe(true);
+      expect(logs.some(line => line.includes('stale_runtime_target'))).toBe(false);
+      const commands = readFileSync(commandsPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line).type);
+      expect(commands).toEqual(['hello', 'resume', 'cancel']);
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }, 45_000);
 
   it('uses prepare/commit before publishing a live remote session closed', async () => {
     const { ds, worker } = createFixture(true);

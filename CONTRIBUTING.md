@@ -40,13 +40,12 @@ bun run daemon:logs
 > Every code change requires `bun run build` then `bun run daemon:restart`.
 
 > **Package manager is [bun](https://bun.sh)** (`packageManager: bun@1.4.4`,
-> lockfile `bun.lock`). `trustedDependencies` in `package.json` must keep
-> `node-pty`: bun does not run dependency lifecycle scripts by default, and
-> `node-pty` needs its install hook to build `build/Release/pty.node` — without
-> it the PTY layer is dead and the compiled single-file binary cannot be built.
-> The list is deliberately just `["node-pty"]` — don't "complete" it by adding
-> esbuild: its binary comes from the `@esbuild/<platform>` package, not its
-> postinstall.
+> lockfile `bun.lock`). Local interactive terminals use **Bun.Terminal**, so no
+> `node-pty`, `trustedDependencies`, or native PTY lifecycle script is needed.
+> When tmux is unavailable, Botmux automatically prepares the integrated
+> **hc (herdr-core)** persistent backend: standalone binaries embed a pinned,
+> SHA256-verified release; source installs download that same release into the
+> Botmux data-root `bin/` directory without touching the user's `~/.local/bin/hc`.
 >
 > This is about *building botmux from source*. How **end users install botmux**
 > is a separate matter — `pnpm i -g botmux` is still a supported install path
@@ -99,7 +98,7 @@ Daemon (daemon.ts → core/ modules)
     |
 Worker (worker.ts) -- forked per session
     |-- adapters/cli/*: CLI adapters (Claude Code / Codex / OpenCode / Antigravity / ...)
-    |-- adapters/backend: PtyBackend or TmuxBackend
+    |-- adapters/backend: HcBackend or TmuxBackend (automatic hc fallback)
     |-- utils/idle-detector: idle detection
     |-- HTTP + WebSocket: xterm.js web terminal
     |-- Headless xterm: screen capture for streaming cards
@@ -132,7 +131,7 @@ src/
       antigravity.ts        # Antigravity adapter
     backend/
       types.ts              # SessionBackend interface
-      pty-backend.ts        # node-pty backend
+      hc-backend.ts         # herdr-core backend (persistent sessions; automatic tmux fallback)
       tmux-backend.ts       # tmux backend (persistent sessions)
   core/
     types.ts                # DaemonSession core type

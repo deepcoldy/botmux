@@ -77,7 +77,7 @@ describe.skipIf(!credentialOnlyBwrap)(
       }
     });
 
-    it.each(['pty', 'tmux'] as const)('%s authenticates the runner and completes a turn', async backendType => {
+    it.each(['tmux'] as const)('%s authenticates the runner and completes a turn', async backendType => {
       const base = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-p5-home-')));
       tempDirs.add(base);
       const realHome = join(base, 'real-home');

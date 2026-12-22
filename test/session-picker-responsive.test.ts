@@ -1,4 +1,4 @@
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import xtermHeadless from '@xterm/headless';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { createServer } from 'node:http';
@@ -12,8 +12,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
-import { isBunRuntime, nodeTsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isBunRuntime, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
 const { Terminal } = xtermHeadless;
@@ -227,9 +227,8 @@ async function spawnPicker(
     'BOTMUX_DAEMON_IPC_PORT',
   ]) delete env[key];
 
-  // Drive the picker with Node+tsx even under `bun test`. bun-as-PTY-child
-  // produced a blank TUI (0 `botmux sessions` renders in 5s on CI Linux).
-  const { command, prefixArgs } = nodeTsRunnerPrefix();
+  // Bun.Terminal owns both the PTY and the CLI child on the Bun test leg.
+  const { command, prefixArgs } = tsRunnerPrefix();
   const launch = [command, ...prefixArgs, CLI_PATH, 'list'];
   const [file, ...args] = startupDelayMs === undefined
     ? launch
@@ -283,11 +282,6 @@ function attachPicker(
     recheck();
   });
   child.onExit(event => { exit = event; recheck(); });
-  // onTestFinished, not onTestFailed: bun:test exports only the former, and a
-  // named import it lacks fails the whole file at load, before runIf skips it.
-  onTestFinished(({ task }) => {
-    if (task.result?.state === 'fail') console.error(`picker output (${label}): ${JSON.stringify(raw.slice(-2000))}`);
-  });
 
   const waitUntil = (done: () => boolean, what: string) => new Promise<void>((resolve, reject) => {
     const check = () => {
@@ -296,7 +290,7 @@ function attachPicker(
         resolve();
       } else if (exit) {
         pending.delete(check);
-        reject(new Error(`picker exited (code ${exit.exitCode}, signal ${exit.signal ?? 0}) before ${what}: ${JSON.stringify(raw.slice(-800))}`));
+        reject(new Error(`picker (${label}) exited (code ${exit.exitCode}, signal ${exit.signal ?? 0}) before ${what}: ${JSON.stringify(raw.slice(-800))}`));
       }
     };
     pending.add(check);
@@ -341,10 +335,9 @@ async function closePicker(child: pty.IPty, terminal: InstanceType<typeof Termin
   if (idx >= 0) children.splice(idx, 1);
 }
 
-// bun's in-process node-pty delivers no onData (measured: Node+tsx child,
-// vitest green, bun test raw=""). The picker still runs under the Node/vitest
-// leg on both macOS and Linux CI.
-describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', () => {
+// Bun.Terminal is the production local-terminal transport; this suite runs on
+// the Bun leg on both macOS and Linux CI.
+describe.runIf(isBunRuntime())('session picker real terminal responsiveness', () => {
   it('rebuilds horizontal layout when a wide terminal shrinks', async () => {
     const picker = await spawnPicker(180, false);
     const beforeResize = picker.renderCount();
@@ -551,7 +544,7 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
       }, 10);
       setInterval(() => {}, 1000);
     `;
-    const picker = attachPicker(pty.spawn(nodeTsRunnerPrefix().command, ['-e', script], {
+    const picker = attachPicker(pty.spawn(tsRunnerPrefix().command, ['-e', script], {
       cols: 80, rows: 24, name: 'xterm-256color',
     }), 80, false, 'split-frame stand-in');
     let painted = false;
@@ -568,7 +561,7 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
   });
 
   it('fails at once with the output when the picker exits before painting', async () => {
-    const picker = attachPicker(pty.spawn(nodeTsRunnerPrefix().command, [
+    const picker = attachPicker(pty.spawn(tsRunnerPrefix().command, [
       '-e', `process.stdout.write('boom: picker cannot start\\n'); process.exit(3);`,
     ], { cols: 80, rows: 24, name: 'xterm-256color' }), 80, false, 'crashing stand-in');
     await expect(picker.waitForRender(1)).rejects.toThrow(/exited \(code 3[\s\S]*boom: picker cannot start/);

@@ -68,7 +68,7 @@ function makeDs(session: Record<string, unknown> = {}, dsExtra: Record<string, u
   const ds: any = {
     session: {
       sessionId: `model-restart-${++sessionCounter}`,
-      backendType: 'pty',
+      backendType: 'tmux',
       cliId: 'codex',
       ...session,
     },

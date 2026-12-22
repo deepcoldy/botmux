@@ -160,7 +160,7 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
 export type IdentityStorageModel = 'single' | 'proven';
 
 function platformSupportsProven(platform: NodeJS.Platform, backendType?: LarkToolBindingFacts['backendType']): boolean {
-  return platform === 'linux' || (platform === 'darwin' && (backendType === 'pty' || backendType === 'tmux'));
+  return platform === 'linux' || (platform === 'darwin' && (backendType === 'hc' || backendType === 'tmux'));
 }
 
 export function resolveIdentityStorageModel(input: {

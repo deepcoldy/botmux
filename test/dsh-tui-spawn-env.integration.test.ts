@@ -1,5 +1,5 @@
 /**
- * Real worker + REAL backends (PTY and tmux) for a dsh-tui launch.
+ * Real worker + REAL backends (hc and tmux) for a dsh-tui launch.
  *
  * What a helper-level unit test cannot see, pinned here:
  *
@@ -21,6 +21,7 @@
  * CLI really received, never about source text.
  */
 import { execFileSync, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -30,7 +31,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnBunScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
@@ -104,7 +105,7 @@ interface Scaffold {
   sessionId: string;
 }
 
-function makeScaffold(backendType: 'pty' | 'tmux'): Scaffold {
+function makeScaffold(backendType: 'tmux' | 'hc'): Scaffold {
   const root = mkdtempSync(join(tmpdir(), `dsh-tui-spawn-${backendType}-`));
   roots.push(root);
   const home = join(root, 'home');
@@ -133,7 +134,7 @@ function makeScaffold(backendType: 'pty' | 'tmux'): Scaffold {
   }
   return {
     root, home, dataDir, dumpDir, fakeCli, tmuxDir,
-    sessionId: `dshspawn${Date.now().toString(36)}${process.pid.toString(36)}`,
+    sessionId: randomUUID(),
   };
 }
 
@@ -145,10 +146,11 @@ interface WorkerInitExtra {
   persistentBackendTarget?: unknown;
 }
 
-function startWorker(scaffold: Scaffold, backendType: 'pty' | 'tmux', init: WorkerInitExtra) {
+function startWorker(scaffold: Scaffold, backendType: 'tmux' | 'hc', init: WorkerInitExtra) {
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
-  const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+  const spawnWorker = backendType === 'hc' ? spawnBunScript : spawnNodeTsScript;
+  const child = spawnWorker(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: privateTmuxEnv(scaffold.tmuxDir ?? scaffold.root, {
       HOME: scaffold.home,
@@ -214,7 +216,7 @@ interface SpawnRun {
 }
 
 async function spawnAndDump(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux' | 'hc',
   init: WorkerInitExtra,
   opts: { waitForReady?: boolean } = {},
 ): Promise<SpawnRun> {
@@ -272,8 +274,8 @@ function expectFreshEnv(run: SpawnRun): void {
 }
 
 describe('dsh-tui fresh demotion — real worker + real backend', () => {
-  it('PTY: missing native id demotes to fresh, child env is clean, demotion is reported', async () => {
-    const run = await spawnAndDump('pty', { resume: true }, { waitForReady: true });
+  it.skipIf(!tmuxAvailable)('tmux: missing native id demotes to fresh, child env is clean, demotion is reported', async () => {
+    const run = await spawnAndDump('tmux', { resume: true }, { waitForReady: true });
     expectFreshEnv(run);
     const reports = run.messages.filter(msg => msg.type === 'user_notify' && msg.kind === 'resume_fallback');
     expect(reports).toHaveLength(1);
@@ -291,14 +293,14 @@ describe('dsh-tui fresh demotion — real worker + real backend', () => {
     expectFreshEnv(run);
   }, 60_000);
 
-  it('the REAL bot mapping (cliId=dsh + dshRuntime=tui) takes the same fresh path', async () => {
-    const run = await spawnAndDump('pty', { resume: true, configuredTui: true });
+  it.skipIf(!tmuxAvailable)('the REAL bot mapping (cliId=dsh + dshRuntime=tui) takes the same fresh path on tmux', async () => {
+    const run = await spawnAndDump('tmux', { resume: true, configuredTui: true });
     expectFreshEnv(run);
     expect(run.messages.filter(msg => msg.type === 'user_notify' && msg.kind === 'resume_fallback')).toHaveLength(1);
   }, 60_000);
 
-  it('resume WITH a native id keeps the payload but still drops the inherited retry flag', async () => {
-    const run = await spawnAndDump('pty', { resume: true, cliSessionId: 'native-abc' }, { waitForReady: true });
+  it.skipIf(!tmuxAvailable)('resume WITH a native id keeps the payload but still drops the inherited retry flag', async () => {
+    const run = await spawnAndDump('tmux', { resume: true, cliSessionId: 'native-abc' }, { waitForReady: true });
     expect(run.args).toContain('--resume');
     expect(run.args).toContain('native-abc');
     // The bot layer wins over the inherited value — the resume payload itself
@@ -319,6 +321,19 @@ describe('dsh-tui fresh demotion — real worker + real backend', () => {
     expect(command).not.toContain("DSH_TUI_RESUME_RETRY='");
     expect(command).toContain('-u DSH_TUI_RESUME_RETRY');
   }, 90_000);
+
+  it('refuses dsh hidden OSC delivery on hc before creating a CLI', async () => {
+    const scaffold = makeScaffold('hc');
+    const { messages, logs } = startWorker(scaffold, 'hc', { resume: true, configuredTui: true });
+    await waitFor(
+      () => messages.some(msg => msg.type === 'error'),
+      15_000,
+      () => `no hc compatibility refusal; worker logs:\n${logs.join('')}`,
+    );
+    expect(logs.join('')).toContain('不可见 OSC');
+    expect(messages.some(msg => msg.type === 'ready')).toBe(false);
+    expect(existsSync(join(scaffold.dumpDir, 'done'))).toBe(false);
+  }, 30_000);
 
   it.skipIf(!tmuxAvailable)('a PREDICTED reattach still scrubs (frozen reattach can become a real spawn)', async () => {
     const scaffold = makeScaffold('tmux');

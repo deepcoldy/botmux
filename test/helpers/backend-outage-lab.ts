@@ -11,7 +11,7 @@ import { execFileSync, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnNodeTsScript } from './ts-runner.js';
+import { spawnBunScript, spawnNodeTsScript } from './ts-runner.js';
 
 export function realTmuxPath(): string | undefined {
   try { return execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim() || undefined; } catch { return undefined; }
@@ -125,7 +125,9 @@ export function startOutageLabSession(
   env.BOTMUX_TMUX_SOCKET = world.socket;
   delete env.TMUX;
   delete env.TMUX_PANE;
-  const worker = spawnNodeTsScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const worker = backendType === 'hc'
+    ? spawnBunScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+    : spawnNodeTsScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let logs = '';
   worker.stdout?.on('data', d => { logs += String(d); });
   worker.stderr?.on('data', d => { logs += String(d); });

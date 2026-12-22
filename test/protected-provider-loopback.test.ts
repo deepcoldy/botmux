@@ -1,7 +1,9 @@
 import { loopbackFetchImpl } from '../src/core/loopback-fetch.js';
 import { bytedcliLoopbackServices } from '../src/core/bytedcli-protected-loopback.js';
 import { larkToolLoopbackService } from '../src/core/lark-tool-binding.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as loopbackPeerProcess from '../src/core/loopback-peer-process.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { type Server } from 'node:net';
@@ -28,6 +30,7 @@ const servers: Server[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.allSettled(cleanups.splice(0).map(cleanup => cleanup()));
   await Promise.allSettled(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))));
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -537,6 +540,10 @@ describe('protected HTTP loopback bridge', () => {
 });
 
 it('routes Lark, ByteCloud and identity APIs on one private loopback listener without opening other paths', async () => {
+ const procStart=readAttestedProcessStartIdentity(process.pid);if(!procStart)throw new Error('current process start identity unavailable');
+ // This route-matrix test does not depend on the host-wide /proc scan. Keep
+ // the real bridge authentication and exact-method/path rejection in place.
+ vi.spyOn(loopbackPeerProcess,'resolveLoopbackPeerProcesses').mockResolvedValue({ok:true,peer:{pid:process.pid,procStart}});
  const root=tempRoot();const services=[larkToolLoopbackService('session-a',17950),...bytedcliLoopbackServices(17950)];
  const observed:string[]=[];
  const host=await startSessionProtectedHttpEgressHost({sessionId:'session-a',dataDir:root,sharedRead:true,policy,policyDigest:protectedHttpEgressPolicyDigest(policy),frozenAddresses:[['192.0.2.10']],loopbackServices:services,

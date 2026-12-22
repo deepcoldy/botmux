@@ -29,6 +29,7 @@ const POLICIES: ReadonlyArray<[string, EnvPolicy | undefined]> = [
 describe('the native gateway core mark', () => {
   it('marks the core daemon the managed-core launcher starts', () => {
     expect(isNativeGatewayCoreEnv(coreDaemonEnv)).toBe(true);
+    expect(coreDaemonEnv.BOTMUX_CORE_BACKEND).toBe('hc');
     expect(gatewayMergedTurnsEnabled(coreDaemonEnv)).toBe(true);
   });
 

@@ -157,7 +157,7 @@ setInterval(() => {}, 1000);
       workingDir: workDir,
       cliId: 'qodercli',
       cliPathOverride: '/bin/true',
-      backendType: 'pty',
+      backendType: 'tmux',
       pluginBindings: [pluginId],
       env: mode === 'qoder-config-dir' ? { QODER_CONFIG_DIR: relocatedQoderDir } : { HOME: relocatedHome },
       sandbox: false,
@@ -255,7 +255,7 @@ setInterval(() => {}, 1000);
       workingDir: workDir,
       cliId: 'qodercli',
       cliPathOverride: '/bin/true',
-      backendType: 'pty',
+      backendType: 'tmux',
       pluginBindings: [],
       env: { QODER_CONFIG_DIR: relocatedQoderDir },
       sandbox: false,
@@ -344,7 +344,7 @@ setInterval(() => {}, 1000);
       workingDir: workDir,
       cliId: 'qodercli',
       cliPathOverride: '/bin/true',
-      backendType: 'pty',
+      backendType: 'tmux',
       pluginBindings: [pluginId],
       envUnset: ['QODER_CONFIG_DIR'],
       sandbox: false,
@@ -433,7 +433,7 @@ setInterval(() => {}, 1000);
       workingDir: workDir,
       cliId: 'qodercli',
       cliPathOverride: '/bin/true',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       turnId: 'om_test',
       larkAppId: appId,
@@ -531,7 +531,7 @@ setInterval(() => {}, 1000);
       workingDir: workDir,
       cliId: 'qodercli',
       cliPathOverride: '/bin/true',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       turnId: 'om_test',
       larkAppId: appId,
@@ -574,10 +574,11 @@ setInterval(() => {}, 1000);
     // the same layout for the Node/tsx leg.
     env.HOME = join(base, 'home');
     const run = runInPrivateMountNs(`
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { installLocalPlugin } from './src/core/plugins/install.js';
 import { killProcessTree } from './test/helpers/process-tree.js';
+import { killPrivateTmuxServerSettled } from './scripts/test-process-reaper.mjs';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
 
 const base = ${JSON.stringify(base)};
@@ -625,16 +626,22 @@ setInterval(() => {}, 1000);
 
 const sid = 'qoder-scratch-gw-nohostwrite';
 const outbox = join(dataDir, 'sandboxes', sid, 'outbox');
+const tmuxRoot = mkdtempSync('/tmp/bmx-qoder-ns-');
 const childEnv = {
   ...process.env,
   HOME: home,
+  TMUX_TMPDIR: tmuxRoot,
   SESSION_DATA_DIR: dataDir,
   BOTMUX_SANDBOX: 'scratch',
   BOTMUX_NO_CLAIM: '1',
   BOTMUX_BIN_PATH: join(home, '.botmux', 'bin', 'botmux'),
   BOTMUX_TEST_QODER_RUNNER_PATH: runnerPath,
+  BOTMUX_TMUX_SERVER_LOG: join(base, 'tmux-servers.tsv'),
+  BOTMUX_TMUX_FENCE_NAMESPACE_PID: '1',
 };
 delete childEnv.QODER_CONFIG_DIR;
+delete childEnv.TMUX;
+delete childEnv.TMUX_PANE;
 const worker = spawnNodeTsScript('src/worker.ts', [], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
 const messages = [];
 let logs = '';
@@ -649,7 +656,7 @@ worker.send({
   workingDir: work,
   cliId: 'qodercli',
   cliPathOverride: '/bin/true',
-  backendType: 'pty',
+  backendType: 'tmux',
   pluginBindings: ['scratch-a'],
   prompt: '',
   larkAppId: 'app_test',
@@ -665,6 +672,17 @@ const capture = existsSync(join(outbox, 'capture.json'))
   ? JSON.parse(readFileSync(join(outbox, 'capture.json'), 'utf8'))
   : null;
 await killProcessTree(worker);
+// Settle every server this namespace started, including ensure-tmux's
+// disposable bmx-probe-* socket. A bare kill leaves the fence's pending start
+// intent unresolved when its client pid belongs to this PID namespace.
+const uidDir = join(childEnv.TMUX_TMPDIR, 'tmux-' + (process.getuid?.() ?? 0));
+for (const socketName of readdirSync(uidDir)) {
+  const settled = killPrivateTmuxServerSettled('tmux', join(uidDir, socketName), {
+    env: childEnv, registryRoot: base,
+  });
+  if (!settled.ok || settled.tmuxFailed.length > 0) throw new Error('tmux cleanup failed: ' + JSON.stringify(settled));
+}
+rmSync(tmuxRoot, { recursive: true, force: true });
 
 console.log(JSON.stringify({
   capture,

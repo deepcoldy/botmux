@@ -1,14 +1,18 @@
 import { type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach } from 'vitest';
 import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
+import { TmuxBackend } from '../../src/adapters/backend/tmux-backend.js';
 import { WebSocket } from './node-ws.js';
 import { spawnNodeTsScript } from './ts-runner.js';
+import { killWorkerTmuxSession } from './worker-tmux-session.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
+const tmuxSessions = new Set<string>();
 
 export const READ_ONLY_SCROLL_SESSION_BUDGET = 12;
 export const WHEEL_UP = '\x1b[<64;12;8M';
@@ -52,6 +56,8 @@ afterEach(() => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
   children.clear();
+  for (const sessionName of tmuxSessions) killWorkerTmuxSession(sessionName);
+  tmuxSessions.clear();
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
   tempDirs.clear();
 });
@@ -112,7 +118,8 @@ setInterval(() => {}, 1_000);
   chmodSync(fakeCli, 0o755);
 
   const logs: string[] = [];
-  const sessionId = `readonly-scroll-${cliId}`;
+  const sessionId = `${randomUUID()}-readonly-${cliId}`;
+  tmuxSessions.add(TmuxBackend.sessionName(sessionId));
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {
@@ -137,7 +144,7 @@ setInterval(() => {}, 1_000);
     workingDir: dataDir,
     cliId,
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     larkAppId: 'app_readonly_scroll',
     larkAppSecret: 'secret',

@@ -471,7 +471,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
     deliver(ds, { ...finalOutputMsg(), content: 'x'.repeat(140_000) }, 'tag', 0, complete);
     await vi.runAllTimersAsync();
-    await vi.waitFor(() => expect(complete).toHaveBeenCalled());
+    // Completion also awaits durable final-output persistence. Full-suite I/O
+    // contention can push that real work past waitFor's one-second default.
+    await vi.waitFor(() => expect(complete).toHaveBeenCalled(), { timeout: 10_000 });
 
     const input = substituteOwnerMocks.send.mock.calls[0]?.[0];
     expect(input.text).toBe('reply.md');

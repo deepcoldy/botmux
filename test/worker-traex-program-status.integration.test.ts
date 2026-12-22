@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { SOURCE_WORKER_LOAD_TIMEOUT_MS, spawnLoadedSourceWorker, type LoadingSourceWorker } from './helpers/source-worker-boot.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { realTmuxBinary } from './helpers/tmux-fence.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
@@ -54,7 +55,7 @@ const cases = [
   { cliVersion: '0.214.1', reports: false, released: false },
 ] as const;
 
-for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
   for (const c of cases) {
     it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
       `TraeX ${backendType} cliVersion=${JSON.stringify(c.cliVersion.split('\n')[0])} reports=${c.reports}: unknown footer ${c.released ? 'released by the startup idle report' : 'stays held'}`,
@@ -316,10 +317,13 @@ it.skipIf(!tmuxAvailable)(
   `TraeX tmux hard timeout: a ${inputChannel} draft inside the adapter picker capture revokes first-write admission`,
   async () => {
     const wrapperRoot = mkdtempSync('/tmp/bmx-traex-capture-gate-');
+    const wrapper = join(wrapperRoot, 'tmux');
+    const realTmux = realTmuxBinary();
+    if (!realTmux) throw new Error('real tmux is required for the capture gate');
     const gate = join(wrapperRoot, 'enabled');
     const captureLog = join(wrapperRoot, 'captures');
     const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-    writeFileSync(join(wrapperRoot, 'tmux'), `#!/bin/sh
+    writeFileSync(wrapper, `#!/bin/sh
 if [ -f ${quote(gate)} ]; then
   case " $* " in
     *" capture-pane "*)
@@ -328,11 +332,15 @@ if [ -f ${quote(gate)} ]; then
       ;;
   esac
 fi
-PATH=${quote(process.env.PATH ?? '')}
-export PATH
-exec tmux "$@"
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = ${quote(wrapper)} ]; then
+  echo 'recursive TraeX tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE=${quote(wrapper)}
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${quote(realTmux)} "$@"
 `);
-    chmodSync(join(wrapperRoot, 'tmux'), 0o755);
+    chmodSync(wrapper, 0o755);
     const emptyFrame = redraw(customStatusFrame(160));
     const draftFrame = redraw(customStatusFrame(160).map((row, index) =>
       index === 5 ? '❯ late-human-draft' : row));
@@ -419,6 +427,10 @@ process.stdin.on('data', chunk => {
           expect(pasted(), logs.join('')).not.toContain('first-traex-input');
           expect(unexpectedFailureEvents(), logs.join('')).toEqual([]);
 
+          // The slow capture has already proved that a draft observed during
+          // the picker capture revokes admission. Do not keep injecting that
+          // artificial 750ms delay into the recovery phase being measured here.
+          rmSync(gate, { force: true });
           if (inputChannel === 'web') {
             web.send(JSON.stringify({ type: 'input', data: '\x7f'.repeat('late-human-draft'.length) }));
           } else {
@@ -472,7 +484,7 @@ interface Harness {
  *  puts stdin in raw mode and appends every byte the worker types to
  *  `inputFile`. */
 async function withTraexWorker(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux',
   cliVersion: string,
   body: (paths: FakePaths) => string,
   run: (h: Harness) => Promise<void>,
@@ -577,7 +589,7 @@ async function withTraexWorker(
   }
 }
 
-async function runScenario(backendType: 'pty' | 'tmux', c: typeof cases[number]): Promise<void> {
+async function runScenario(backendType: 'tmux', c: typeof cases[number]): Promise<void> {
   // The predicate really does not know this footer (else the test proves nothing).
   expect(traexRestoredComposerReady(FRAME.join('\n'))).toBe(false);
   const fake = ({ inputFile, history, doneFile, nativeId, rolloutFd }: FakePaths) => `
@@ -633,7 +645,7 @@ process.stdin.on('data', () => {
   });
 }
 
-async function runLockPage(backendType: 'pty' | 'tmux'): Promise<void> {
+async function runLockPage(backendType: 'tmux'): Promise<void> {
   // The recorded burst really carries the idle report ahead of the page.
   const burst = LOCK_OUTPUT.find(([, data]) => data.includes('This conversation is open in another app'))![1];
   expect(burst.indexOf('\x1b]7501;state=idle')).toBeGreaterThanOrEqual(0);
