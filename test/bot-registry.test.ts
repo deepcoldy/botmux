@@ -519,6 +519,24 @@ describe('parseBotConfigsFromText — brand', () => {
     }
   });
 
+  it('keeps Antigravity translation settings separate from the interactive launcher', () => {
+    const interactive = '/opt/agy-manager';
+    const native = '/opt/agy/current/agy';
+    const [valid, invalid, unset] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'cot-1', larkAppSecret: 's', cliId: 'antigravity', cliPathOverride: interactive,
+        antigravityCotChinese: true, antigravityCotCliPath: ` ${native} `, antigravityCotModel: ' gemini-4-neon-low ' },
+      { larkAppId: 'cot-2', larkAppSecret: 's', cliId: 'antigravity',
+        antigravityCotCliPath: 'relative/agy', antigravityCotModel: '--help' },
+      { larkAppId: 'cot-3', larkAppSecret: 's', cliId: 'antigravity' },
+    ]));
+    expect(valid).toMatchObject({ cliPathOverride: interactive, antigravityCotChinese: true,
+      antigravityCotCliPath: native, antigravityCotModel: 'gemini-4-neon-low' });
+    for (const bot of [invalid, unset]) {
+      expect(bot.antigravityCotCliPath).toBeUndefined();
+      expect(bot.antigravityCotModel).toBeUndefined();
+    }
+  });
+
   it('requires a persisted downgrade shadow for cliRuntime configs', () => {
     expect(() => mod.parseBotConfigsFromText(JSON.stringify([
       {

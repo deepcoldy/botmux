@@ -14,7 +14,7 @@ import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig 
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
-import { normalizeCustomModels } from './core/model-value-pattern.js';
+import { MODEL_SLUG_PATTERN, normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
@@ -37,7 +37,7 @@ import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
 import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
 import { readFileSync, existsSync, lstatSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { underReadIsolation } from './adapters/cli/read-isolation.js';
 import { retiredCli, retiredCliNotice } from './adapters/cli/retired-cli.js';
 import {
@@ -2741,6 +2741,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    *  `thinking` blocks. Default ON (absent/undefined = show); explicit false
    *  hides `thinking` while keeping mid-turn `text` narration and tool calls. */
   cotShowThinking?: boolean;
+  /** Use Antigravity for Simplified Chinese summaries in its native Feishu task panel. */
+  antigravityCotChinese?: boolean;
+  /** Native executable for the translator when the interactive launcher needs the host home. */
+  antigravityCotCliPath?: string;
+  /** Optional Antigravity model used only for native progress translation. */
+  antigravityCotModel?: string;
   /** Legacy tool-output preference; false still suppresses result bodies. */
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
@@ -5478,6 +5484,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       : undefined;
 
     const normalizedReplyStyle = normalizeReplyStyleConfig(entry.replyStyle);
+    const antigravityCotCliPath = typeof entry.antigravityCotCliPath === 'string' ? entry.antigravityCotCliPath.trim() : '';
+    const antigravityCotModel = typeof entry.antigravityCotModel === 'string' ? entry.antigravityCotModel.trim() : '';
     for (const warning of normalizedReplyStyle.warnings) {
       logger.warn(`[bot-registry:${entry.larkAppId}] ${warning}`);
     }
@@ -6009,6 +6017,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Retired final-only preference must not opt into an extra terminal card.
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
+      antigravityCotChinese: entry.antigravityCotChinese === true || undefined,
+      antigravityCotCliPath: isAbsolute(antigravityCotCliPath) && !antigravityCotCliPath.includes('\0') ? antigravityCotCliPath : undefined,
+      antigravityCotModel: MODEL_SLUG_PATTERN.test(antigravityCotModel) ? antigravityCotModel : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),

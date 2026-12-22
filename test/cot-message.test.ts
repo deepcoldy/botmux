@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import {
   handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages,
   settleCotMessageForShutdown, prepareCotMessageBeforeReply, deferCodexAppDetails, codexAppDetailsButton,
-  openCodexAppDetails, handleCotThinkingSuperseded,
+  openCodexAppDetails, handleCotThinkingSuperseded, resumeCotMessage,
 } from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
@@ -76,6 +76,187 @@ beforeEach(() => {
   vi.mocked(getBot).mockClear().mockReturnValue({ config: { cotEnabled: true } } as any);
   rmSync(orphanDir, { recursive: true, force: true });
   rmSync(join(dataDir, 'roles'), { recursive: true, force: true });
+});
+
+vi.mock('../src/services/antigravity-progress-zh.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/antigravity-progress-zh.js')>(),
+  translateAntigravityProgress: vi.fn(),
+}));
+vi.mock('../src/services/session-group-title.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/session-group-title.js')>(),
+  oneShotTitleAllowed: vi.fn(() => true),
+}));
+import { translateAntigravityProgress } from '../src/services/antigravity-progress-zh.js';
+
+describe('Antigravity progress in Simplified Chinese', () => {
+  function enable() {
+    vi.mocked(getBot).mockReturnValue({ config: {
+      cotEnabled: true, antigravityCotChinese: true, cliId: 'antigravity',
+    } } as any);
+    vi.mocked(translateAntigravityProgress).mockReset();
+  }
+
+  it.each([
+    { cliId: 'codex', antigravityCotChinese: true },
+    { cliId: 'antigravity', antigravityCotChinese: false },
+  ])('keeps the default renderer for %o', async config => {
+    enable();
+    Object.assign(getBot('app1').config, config);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('Checking the files.'), say('Here is the update.')]));
+    await flush();
+    expect(translateAntigravityProgress).not.toHaveBeenCalled();
+    expect(pushedEvents().filter(e => e.type.endsWith('_CONTENT')).map(e => e.content.delta))
+      .toEqual(['Checking the files.', 'Here is the update.']);
+  });
+
+  it('does not send hidden thinking for translation or fold the visible narration', async () => {
+    enable();
+    getBot('app1').config.cotShowThinking = false;
+    handleCotThinkingUpdate(makeDs(), upd([think('Checking the draft.'), say('正在检查。')]));
+    await flush();
+    expect(translateAntigravityProgress).not.toHaveBeenCalled();
+    expect(pushedEvents().some(e => e.type.startsWith('REASONING'))).toBe(false);
+    expect(pushedEvents().find(e => e.type === 'TEXT_MESSAGE_CONTENT')?.content.delta).toBe('正在检查。');
+  });
+
+  it('drops a pending summary when thinking is hidden mid-turn', async () => {
+    enable();
+    let finish!: (text: string) => void;
+    vi.mocked(translateAntigravityProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('Checking the draft.')]));
+    await flush();
+    getBot('app1').config.cotShowThinking = false;
+    finish('正在检查草稿。');
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(pushedEvents().some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('limits translation to the last three eligible paragraphs and skips isolated sessions', async () => {
+    enable();
+    const entries = [think('One'), think('Two'), say('Three'), say('Four'), think('https://example.org')];
+    handleCotThinkingUpdate(makeDs({ session: { sandbox: 'scratch' } }), upd(entries));
+    await flush();
+    expect(translateAntigravityProgress).not.toHaveBeenCalled();
+    vi.mocked(translateAntigravityProgress).mockResolvedValue(undefined);
+    handleCotThinkingUpdate(makeDs(), upd(entries));
+    await flush();
+    expect(translateAntigravityProgress).toHaveBeenCalledWith(['Two', 'Three', 'Four'], expect.anything());
+    expect(pushedEvents().some(e => e.type.endsWith('_CONTENT'))).toBe(false);
+  });
+
+  it('anchors tools and translated content to the same opening reasoning message', async () => {
+    enable();
+    let finish!: (text: string) => void;
+    vi.mocked(translateAntigravityProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const ds = makeDs();
+    const source = 'Checking the book layout and the original character design.';
+    handleCotThinkingUpdate(ds, upd([
+      think(source),
+      think('token=exampleSecretValue'),
+      { kind: 'tool_call', id: 'read', name: 'read_file', args: '{"path":"draft.md"}' },
+      { kind: 'tool_result', id: 'read', result: 'Raw tool result' },
+    ]));
+    await flush();
+    expect(translateAntigravityProgress).toHaveBeenCalledWith([source], expect.anything());
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
+    expect(JSON.stringify(pushedEvents())).not.toMatch(/Checking the book|exampleSecretValue|draft.md|Raw tool result/);
+    expect(pushedEvents().filter(e => e.type === 'REASONING_MESSAGE_CONTENT')).toEqual([]);
+    finish('正在检查绘本排版与角色设计。');
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    const events = pushedEvents();
+    const messageId = events.find(e => e.type === 'REASONING_START')?.content.messageId;
+    expect(messageId).toBeTruthy();
+    expect(events.map(e => e.type)).toEqual([
+      'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START',
+      'TOOL_CALL_START', 'TOOL_CALL_END', 'TOOL_CALL_RESULT', 'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END', 'REASONING_END', 'RUN_FINISHED',
+    ]);
+    expect(events.filter(e => e.type.startsWith('REASONING')).map(e => e.content.messageId)).toEqual(Array(5).fill(messageId));
+    expect(events.find(e => e.type === 'TOOL_CALL_START')?.content.parentMessageId).toBe(messageId);
+    expect(events.find(e => e.type === 'REASONING_MESSAGE_CONTENT')?.content.delta).toBe('正在检查绘本排版与角色设计。');
+  });
+
+  it('bounds long progress after checking the entire original for sensitive text', async () => {
+    enable();
+    const prefix = 'R'.repeat(1599);
+    const long = `${prefix}📚 Following progress from the original turn.`;
+    const sensitive = `${'C'.repeat(1620)} token=exampleSecretValue`;
+    vi.mocked(translateAntigravityProgress).mockResolvedValue('正在核对活动安排。');
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think(long), think(sensitive)]));
+    await flush();
+    expect(translateAntigravityProgress).toHaveBeenCalledWith([prefix], expect.anything());
+    expect(JSON.stringify(pushedEvents())).not.toMatch(/Following progress|exampleSecretValue/);
+    expect(pushedEvents().some(e => e.content.delta === '正在核对活动安排。')).toBe(true);
+  });
+
+  it('uses the dedicated translation executable and model without changing interactive settings', async () => {
+    enable();
+    Object.assign(getBot('app1').config, {
+      cliPathOverride: '/opt/agy-manager', model: 'gemini-4-neon-high',
+      antigravityCotCliPath: '/opt/agy/current/agy', antigravityCotModel: 'gemini-4-neon-low',
+    });
+    const source = 'Checking the group schedule.';
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think(source)]));
+    await flush();
+    expect(translateAntigravityProgress).toHaveBeenCalledWith([source], expect.objectContaining({
+      executable: '/opt/agy/current/agy', model: 'gemini-4-neon-low',
+    }));
+  });
+
+  it('closes the task without waiting and discards a late translation', async () => {
+    enable();
+    let finish!: (text: string) => void;
+    vi.mocked(translateAntigravityProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('Checking the draft layout.')]));
+    await flush();
+    const options = vi.mocked(translateAntigravityProgress).mock.calls[0][1];
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(options.signal.aborted).toBe(true);
+    expect(pushedEvents().map(e => e.type)).toEqual([
+      'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_END', 'REASONING_END', 'RUN_FINISHED',
+    ]);
+    finish('这一段已经过时。');
+    await flush();
+    expect(pushedEvents().some(e => e.content.delta === '这一段已经过时。')).toBe(false);
+  });
+
+  it('resumes the existing reasoning message without a repeated start', async () => {
+    enable();
+    const session = { status: 'active', backendType: 'tmux', cliSessionId: 'native-1', cliId: 'antigravity' };
+    const ds = makeDs({ session });
+    handleCotThinkingUpdate(ds, upd([think('正在读取验收样例。')]));
+    await flush();
+    const openedId = pushedEvents().find(e => e.type === 'REASONING_MESSAGE_START')?.content.messageId;
+    abortCotMessage(ds);
+
+    const replacement = makeDs({ session });
+    expect(resumeCotMessage(replacement, { turnId: 'om_turn1' })).toBe(true);
+    handleCotThinkingUpdate(replacement, upd([think('正在核对时间安排。')]));
+    await flush();
+    finalizeCotMessage(replacement, 'om_turn1', 'cancelled');
+    await flush();
+
+    const events = pushedEvents();
+    expect(events.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(1);
+    expect(events.filter(e => e.type === 'REASONING_MESSAGE_CONTENT').map(e => e.content)).toEqual([
+      { messageId: openedId, delta: '正在读取验收样例。' },
+      { messageId: openedId, delta: '\n\n正在核对时间安排。' },
+    ]);
+    expect(events.slice(-2).map(e => e.type)).toEqual(['REASONING_MESSAGE_END', 'REASONING_END']);
+    expect(request.mock.calls.at(-1)?.[0]).toMatchObject({ method: 'POST', params: { reason: 'error' } });
+  });
 });
 
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
