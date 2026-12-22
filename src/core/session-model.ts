@@ -238,22 +238,31 @@ export function resolveSessionLaunchEffort(
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
   if (resolveQoderEffortIntent(ds, botCfg, model)) return undefined;
-  // Uniform constraint keyed on the FINAL effective launch model (the same
-  // `model` the argv builders receive), not on where the level came from.
-  // Antigravity `-thinking` ids encode the tier in the model id and agy hard
-  // rejects a standalone --effort for them; the capability table reports no
-  // levels for exactly those ids. This single gate covers every source — pin
-  // effort, residual row/snapshot effort, a mismatched or adopt-suspended pin
-  // returning `prior`, and a frozen dispatchLaunchSpec — without touching the
-  // priority boundaries below for effort-capable models.
-  if (cliId === 'antigravity' && model && reasoningEffortsForCliModel(cliId, model).length === 0) return undefined;
+  // Antigravity's verified standalone-effort table is exactly low/medium/high.
+  // Empty for ids that encode the tier in the model id (hyphenated tier slugs,
+  // orchestrator, -thinking, parenthesized labels): the flag must be omitted.
+  // For an effort-capable base model the table still refutes a legacy/out-of-
+  // table level (xhigh/max/ultra), which must not reach the ACP runner's
+  // thought_level validation. This sanitizes the launch-only value; the saved
+  // session preference is deliberately left intact for a later model switch.
+  let launchFallback = fallback;
+  let agyLevels: readonly CodexReasoningEffort[] | undefined;
+  if (cliId === 'antigravity') {
+    agyLevels = reasoningEffortsForCliModel(cliId, model);
+    if (model && agyLevels.length === 0) return undefined;
+    if (launchFallback && !agyLevels.includes(launchFallback)) launchFallback = undefined;
+  }
   // A saved Claude / Qoder preference survives an incompatible launch model.
   // Cold resume and in-worker restart omit it until the model supports it.
-  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
-    ? undefined : fallback;
+  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && launchFallback && !cliModelMayKeepReasoningEffort(cliId, model, launchFallback)
+    ? undefined : launchFallback;
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
-  if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
+  if (pin && ds.session.dispatchLaunchSpec) {
+    const specEffort = ds.session.dispatchLaunchSpec.effective.reasoningEffort;
+    return cliId === 'antigravity' && specEffort && agyLevels && !agyLevels.includes(specEffort)
+      ? undefined : specEffort;
+  }
   if (!pin || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
   // Claude gateways can assign different capabilities to case-distinct IDs.
   const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
@@ -287,8 +296,18 @@ export function resolveSessionModelPinView(
   const effort = resolveQoderEffortIntent(ds, botCfg, model)
     ?? resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
+  let currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
+  // The pin note describes the CURRENT model's selection. For Antigravity a tier
+  // or orchestrator id encodes the level and the launch omits --effort, so an
+  // unfiltered retained session level must not be reported as the active choice
+  // (mirrors card-runtime-identity filtering against the final current model).
+  if (cliId === 'antigravity' && currentEffort) {
+    const currentEffortModel = ds.activeModel?.trim() || model;
+    if (!(reasoningEffortsForCliModel('antigravity', currentEffortModel) as readonly string[]).includes(currentEffort)) {
+      currentEffort = undefined;
+    }
+  }
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });
 }

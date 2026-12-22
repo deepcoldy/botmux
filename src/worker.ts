@@ -216,7 +216,7 @@ import {
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
 import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
-import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
+import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
 import { pluginsHome } from './core/plugins/paths.js';
@@ -783,6 +783,7 @@ import {
   recoverAntigravityFinal,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
+  clearAntigravitySharedTurnBlock,
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
   evaluateAntigravityOrphanReleaseEvidence,
@@ -3397,6 +3398,8 @@ let sandboxRelayCapability: {
   turnId?: string;
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
+  /** Present when this Codex App daemon negotiates exact origin application ACKs. */
+  applied?: Promise<boolean>;
 } | null = null;
 let sandboxPolicyCapability: string | null = null;
 let readIsolationOriginCapabilityFile: string | null = null;
@@ -12989,7 +12992,7 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
     ? activeIdentity.dispatchAttempt
     : fallbackTurnId ? currentBotmuxDispatchAttempt : undefined;
   const authorityLinkRefMode = currentBotmuxLinkRefMode;
-  const capability = {
+  const capability: NonNullable<typeof sandboxRelayCapability> = {
     token: randomBytes(32).toString('hex'),
     ...(authorityTurnId ? { turnId: authorityTurnId } : {}),
     ...(authorityDispatchAttempt !== undefined
@@ -13092,28 +13095,50 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
       publishedOriginContractScope = explicitOrigin && execution
         ? { ...explicitOrigin, executionId: execution.executionId, contractGranted: opts.contractGranted === true }
         : undefined;
+      const ackGeneration = isCodexAppCliId(lastInitConfig?.cliId)
+        ? lastInitConfig?.managedOriginAckGeneration
+        : undefined;
+      const requestId = ackGeneration !== undefined && Number.isSafeInteger(ackGeneration) && ackGeneration > 0
+        ? randomBytes(16).toString('hex')
+        : undefined;
+      const publish = () => send({
+        type: 'managed_turn_origin',
+        sessionId,
+        capability: capability.token,
+        policyCapability,
+        ...(requestId && ackGeneration !== undefined
+          ? { requestId, workerGeneration: ackGeneration }
+          : {}),
+        ...(activeIdentity.turnId ? {
+          trustedCaller: activeIdentity.caller ?? null,
+          identityTurnId: activeIdentity.identityTurnId ?? activeIdentity.turnId,
+          ...(activeIdentity.speakers?.length ? { speakers: [...activeIdentity.speakers] } : {}),
+          ...(activeIdentity.provenanceIncomplete ? { provenanceIncomplete: true } : {}),
+        } : capability.turnId ? { trustedCaller: null } : {}),
+        ...(readIsolationOriginChannelId
+          ? { originChannelId: readIsolationOriginChannelId }
+          : {}),
+        ...(capability.turnId ? { turnId: capability.turnId } : {}),
+        ...(capability.dispatchAttempt !== undefined
+          ? { dispatchAttempt: capability.dispatchAttempt }
+          : {}),
+        ...(authorityLinkRefMode ? { linkRefMode: authorityLinkRefMode } : {}),
+      });
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
-        send({
-          type: 'managed_turn_origin',
-          sessionId,
-          capability: capability.token,
-          policyCapability,
-          ...(activeIdentity.turnId ? {
-            trustedCaller: activeIdentity.caller ?? null,
-            identityTurnId: activeIdentity.identityTurnId ?? activeIdentity.turnId,
-            ...(activeIdentity.speakers?.length ? { speakers: [...activeIdentity.speakers] } : {}),
-            ...(activeIdentity.provenanceIncomplete ? { provenanceIncomplete: true } : {}),
-          } : capability.turnId ? { trustedCaller: null } : {}),
-          ...(readIsolationOriginChannelId
-            ? { originChannelId: readIsolationOriginChannelId }
-            : {}),
-          ...(capability.turnId ? { turnId: capability.turnId } : {}),
-          ...(capability.dispatchAttempt !== undefined
-            ? { dispatchAttempt: capability.dispatchAttempt }
-            : {}),
-          ...(authorityLinkRefMode ? { linkRefMode: authorityLinkRefMode } : {}),
-        });
+        if (requestId && ackGeneration !== undefined) {
+          capability.applied = waitForManagedOriginApplied(requestId, {
+            sessionId,
+            workerGeneration: ackGeneration,
+            ...(capability.turnId ? { turnId: capability.turnId } : {}),
+            ...(capability.dispatchAttempt !== undefined
+              ? { dispatchAttempt: capability.dispatchAttempt }
+              : {}),
+            capability: capability.token,
+          }, publish);
+        } else {
+          publish();
+        }
       } finally {
         pendingManagedTurnOriginScope = undefined;
       }
@@ -14671,6 +14696,17 @@ const codexAppPendingDaemonAcks = new Map<string, {
   resolve: (ok: boolean) => void;
   timer: NodeJS.Timeout;
 }>();
+const managedOriginAppliedAcks = new Map<string, {
+  expected: {
+    sessionId: string;
+    workerGeneration: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+    capability: string;
+  };
+  resolve: (ok: boolean) => void;
+  timer: NodeJS.Timeout;
+}>();
 let codexAppCompletionAwaitingFinal = false;
 let codexAppSteeredRateLimitCapture: { nativeTurnId: string; turnId: string; dispatchAttempt?: number } | undefined;
 let codexAppControlBootstrapPathForSpawn: string | undefined;
@@ -15047,6 +15083,11 @@ function stopCodexAppControlChannel(
     pending.resolve(false);
   }
   codexAppPendingDaemonAcks.clear();
+  for (const pending of managedOriginAppliedAcks.values()) {
+    clearTimeout(pending.timer);
+    pending.resolve(false);
+  }
+  managedOriginAppliedAcks.clear();
   codexAppControlChannelId++;
   codexAppDisconnectedOwner = undefined;
   codexAppControlRotation = undefined;
@@ -25888,6 +25929,7 @@ function structuredBridgeIngestPath(
     flushOmpTrailingFinal?: boolean;
     flushAntigravityTrailingFinal?: boolean;
     expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
+    sharedTurnOverlapSinceMs?: number;
     cursorRecoverySnapshot?: CursorDrainResult;
   } = {},
 ): StructuredBridgeDrainResult {
@@ -25911,6 +25953,9 @@ function structuredBridgeIngestPath(
       // transcript text verbatim, so a synthesised token would leak into Lark.
       adoptMode: lastInitConfig?.adoptMode === true,
       sharedServerMode: lastInitConfig?.sharedServer?.transport === 'agy-connect',
+      ...(opts.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: opts.sharedTurnOverlapSinceMs }
+        : {}),
       backendType: lastInitConfig?.cliId === 'cursor' ? effectiveBackendType : undefined,
       cursorInputMarkers: lastInitConfig?.cliId === 'cursor' && lastInitConfig.promptInjection !== 'none',
       cursorTranscriptIdentity: cursorLaunch?.identity,
@@ -26638,30 +26683,73 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // the live events too, silently dropping anything the user did
     // between adopt and rollout-discovery — that's the user-reported
     // "iTerm 手动输入飞书没收到" symptom under late-attach.
-    const result = structuredBridgeIngestPath(rolloutPath, 0);
     const adoptStart = codexAdoptStartMs ?? Date.now();
     const antigravity = structuredBridgeIs('antigravity');
+    const antigravityShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect';
     // Native agy transcript timestamps have second precision.
     const cutoff = antigravity ? Math.floor(adoptStart / 1_000) * 1_000 : adoptStart - 5_000;
+    const result = structuredBridgeIngestPath(
+      rolloutPath,
+      0,
+      antigravityShared ? { sharedTurnOverlapSinceMs: cutoff } : {},
+    );
+    let splitDriverState = result.state as AntigravityTranscriptState | undefined;
+    const splitEvents = [...result.events];
+    if (
+      antigravityShared
+      && !result.pendingTail
+      && splitDriverState?.provisionalFinal
+      && (typeof hasAntigravityPendingTasks !== 'function' || !hasAntigravityPendingTasks(splitDriverState))
+      && !splitDriverState.endedWithError
+      && splitDriverState.provisionalFinal.timestampMs < cutoff
+      && (splitDriverState.lastSubstantiveActivityMs === undefined
+        || splitDriverState.lastSubstantiveActivityMs < cutoff)
+    ) {
+      // Pre-cutoff completed turn: release its clean provisional final into
+      // history so it is absorbed instead of promoted as an open live turn.
+      splitEvents.push(splitDriverState.provisionalFinal);
+      splitDriverState = typeof clearAntigravityTranscriptTurnState === 'function'
+        ? clearAntigravityTranscriptTurnState(splitDriverState, { clearSharedTurnBlock: true })
+        : undefined;
+    }
     const journalPath = codexAdoptJournalPath() ?? structuredBridgeJournalPath();
     const recover = journalPath && !codexAdoptRecoveryAttempted;
     const traexSplit = structuredBridgeIs('traex') && lastInitConfig?.adoptMode
-      ? splitTraexAdoptEvents(result.events, cutoff) : undefined;
+      ? splitTraexAdoptEvents(splitEvents, cutoff) : undefined;
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, traexSplit.localSinceMs);
     const baseline = recover
-      ? restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff)
-      : { ...(traexSplit ?? splitCodexEventsByCutoff(result.events, cutoff)), restored: 0 };
+      ? restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, splitEvents, cutoff)
+      : { ...(traexSplit ?? splitCodexEventsByCutoff(splitEvents, cutoff)), restored: 0 };
+    if (
+      antigravityShared
+      && !result.pendingTail
+      && splitDriverState?.sharedTurnAttributionBlocked
+      && baseline.live.length === 0
+      && (typeof hasAntigravityPendingTasks !== 'function' || !hasAntigravityPendingTasks(splitDriverState))
+      && splitDriverState.sharedBlockedSettledAtMs !== undefined
+      && splitDriverState.sharedBlockedSettledAtMs < cutoff
+      && (splitDriverState.sharedBlockedLastActivityMs === undefined
+        || splitDriverState.sharedBlockedLastActivityMs < cutoff)
+    ) {
+      // Only clear a historical overlap block when the entire pre-cutoff
+      // episode cleanly converged before `cutoff` (text-only final strictly
+      // before cutoff, zero pending tasks/subagents, zero post-cutoff blocked
+      // activity). Any unsettled overlap tail crossing `cutoff` stays blocked.
+      splitDriverState = typeof clearAntigravitySharedTurnBlock === 'function'
+        ? clearAntigravitySharedTurnBlock(splitDriverState)
+        : undefined;
+    }
     const promotedInputIds = new Set(traexSplit?.live.filter(event => event.timestampMs < cutoff && event.kind === 'user').map(event => event.uuid));
     const promotedInputs = baseline.history.filter(event => promotedInputIds.has(event.uuid));
-    const recoveredShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+    const recoveredShared = antigravityShared
       ? recoverAntigravitySplitOpenInputs(
           baseline.history,
           baseline.live,
-          (result.state as AntigravityTranscriptState | undefined)?.hasOpenTurn
-            ? (result.state as AntigravityTranscriptState).sourceTurnId
+          splitDriverState?.hasOpenTurn
+            ? splitDriverState.sourceTurnId
             : undefined,
-          (result.state as AntigravityTranscriptState | undefined)?.sharedTurnAttributionBlocked
-            ? (result.state as AntigravityTranscriptState).sharedBlockedSourceTurnId
+          splitDriverState?.sharedTurnAttributionBlocked
+            ? splitDriverState.sharedBlockedSourceTurnId
             : undefined,
         )
       : { history: baseline.history, recovered: [] };
@@ -26685,9 +26773,18 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     codexBridgeQueue.absorb(history);
     codexBridgeQueue.ingest(live);
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, codexAdoptStartMs ?? Date.now());
-    if (antigravity && live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')) {
-      // The submit and its provisional final can both precede late binding.
-      structuredBridgeDriverState = result.state;
+    if (
+      antigravity
+      && (
+        live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')
+        || splitDriverState?.sharedTurnAttributionBlocked === true
+        || (antigravityShared && Boolean(result.pendingTail) && splitDriverState?.hasOpenTurn === true)
+      )
+    ) {
+      // The submit and its provisional final can both precede late binding,
+      // and any unsettled cross-cutoff shared-turn overlap must stay armed
+      // until an authoritative `program-status = idle` drains EOF cleanly.
+      structuredBridgeDriverState = splitDriverState;
     }
     if (restored > 0) log(`Codex adopt restored ${restored} pending turn(s) without re-submitting input`);
     pruneExpiredStructuredHeadsAndEmit('structured split-live attach');
@@ -36990,6 +37087,37 @@ function decodeCodexAppPayload(payload: string): any | undefined {
 }
 
 const CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS = 30_000;
+const CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS')
+  ?? CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS;
+
+function waitForManagedOriginApplied(
+  requestId: string,
+  expected: {
+    sessionId: string;
+    workerGeneration: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+    capability: string;
+  },
+  publish: () => void,
+): Promise<boolean> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      if (!managedOriginAppliedAcks.delete(requestId)) return;
+      log(`Timed out waiting for daemon to apply managed origin ${expected.turnId?.slice(0, 12) ?? '-'}`);
+      resolve(false);
+    }, CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS);
+    timer.unref?.();
+    managedOriginAppliedAcks.set(requestId, { expected, resolve, timer });
+    try {
+      publish();
+    } catch {
+      clearTimeout(timer);
+      managedOriginAppliedAcks.delete(requestId);
+      resolve(false);
+    }
+  });
+}
 
 function waitForCodexAppDaemonPersistence(
   requestId: string,
@@ -37122,6 +37250,53 @@ function restoreCodexAppAttestedTurn(
   });
   publishSandboxRelayCapability();
   log('Restored active Codex App human turn from the authenticated generation and exact durable dispatch');
+}
+
+async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAttempt?: number }): Promise<boolean> {
+  const capability = sandboxRelayCapability;
+  const ackGeneration = lastInitConfig?.managedOriginAckGeneration;
+  const exact = () => codexAppTurnDispatchQueue.head() === head
+    && currentBotmuxTurnId === head.turnId
+    && currentBotmuxDispatchAttempt === head.dispatchAttempt
+    && activeAuthorityMatchesMarker(head)
+    && sandboxRelayCapability === capability
+    && capability?.turnId === head.turnId
+    && capability.dispatchAttempt === head.dispatchAttempt;
+  if (!exact() || !capability) return false;
+  // Absence means an old daemon: preserve the previous handshake instead of
+  // waiting forever. A negotiated publication without a promise is malformed
+  // or failed before IPC and must not acquire an implicit compatibility pass.
+  if (ackGeneration === undefined) return true;
+  if (!capability.applied || !await capability.applied) return false;
+  // The daemon ACK and this await may cross an operator action or a worker
+  // replacement. Only the exact same still-current publication may proceed.
+  return lastInitConfig?.managedOriginAckGeneration === ackGeneration && exact();
+}
+
+// A signed submission is a runner dequeue, not proof of native acceptance.
+// The dispatch head owns the attempt. Only a separate queue entry may take
+// over here, never an input folded into a running turn by turn/steer.
+async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string): Promise<boolean> {
+  const head = codexAppTurnDispatchQueue.head();
+  if (!head || head.turnId !== replyTurnId) return false;
+  if (currentBotmuxTurnId !== head.turnId || currentBotmuxDispatchAttempt !== head.dispatchAttempt) {
+    const next = queuedTypeAheadTurns[0];
+    if (next?.turnId !== head.turnId || next.dispatchAttempt !== head.dispatchAttempt) return false;
+
+    // On reattach the daemon may already have committed the predecessor's
+    // final. Its replay is ACKed without running the old worker's terminal
+    // handler, so the PID marker can still name that retired owner.
+    if (head.recovered && currentBotmuxTurnId
+        && codexAppGenerationCommits.some(commit => commit.generation === generation)
+        && !codexAppTurnDispatchQueue.findExact(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+      releaseActiveTurnAuthority('turn_terminal', {
+        turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+      });
+    }
+    if (activeTurnAuthority.snapshot()) return false;
+    advanceQueuedTypeAheadTurn('codex_app_submitted');
+  }
+  return confirmCodexAppSubmittedOrigin(head);
 }
 
 async function handleTrustedCodexAppMarker(
@@ -38211,6 +38386,12 @@ async function handleTrustedCodexAppMarker(
         failCodexAppControlGeneration(
           'Codex App runner submitted the next turn before the required final transaction',
         );
+        return false;
+      }
+      // Older runners omit the reply id. Never infer a handoff from liveness alone.
+      if (activity.phase === 'submitted' && payload.replyTurnId !== undefined
+          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation)) {
+        failCodexAppControlGeneration('Codex App submission could not acquire the dispatch head identity');
         return false;
       }
       codexAppReadyAuthority.beginWork();
@@ -40778,6 +40959,32 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
+function maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle(): boolean {
+  if (typeof structuredBridgeIs !== 'function' || !structuredBridgeIs('antigravity')) return false;
+  if (lastInitConfig?.sharedServer?.transport !== 'agy-connect') return false;
+  const current = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (!current?.sharedTurnAttributionBlocked) return false;
+  // Drain to EOF while the block is still armed so any late PLANNER_RESPONSE
+  // from the overlapped episode is discarded before unlocking future turns.
+  // Require a confirmed ingest that actually reached EOF (`read` or `idle`),
+  // never unlocking across rebind pauses, missing baselines, or `hold`/`skip`.
+  if (typeof codexBridgeIngest !== 'function') return false;
+  const ingested = codexBridgeIngest();
+  if (!ingested) return false;
+  if (lastStructuredDrainReadKind !== 'read' && lastStructuredDrainReadKind !== 'idle') return false;
+  const afterDrain = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (!afterDrain?.sharedTurnAttributionBlocked) return false;
+  if (hasAntigravityPendingTasks(afterDrain)) return false;
+  if (typeof codexBridgePendingTail === 'string' && codexBridgePendingTail.length > 0) return false;
+  if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) return false;
+  const hasUnresolvedBridgeTurn = typeof codexBridgeQueue?.peek === 'function'
+    && codexBridgeQueue.peek().some(turn => turn.finalText === undefined && !turn.passedBySuccessor);
+  if (hasUnresolvedBridgeTurn) return false;
+  structuredBridgeDriverState = clearAntigravitySharedTurnBlock(afterDrain);
+  log('[antigravity] cleared sharedTurnAttributionBlocked on authoritative program-status idle');
+  return true;
+}
+
 function markPromptReady(source?: IdleEvidenceSource, opts?: {
   promptEvidenceConfirmed?: boolean;
   nativeWakeReadyEvidence?: NativeWakeReadyEvidence;
@@ -41241,6 +41448,9 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  if (source === 'program-status' && typeof maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle === 'function') {
+    maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle();
+  }
   if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(true);
   // Reaching the accepted commit means lifecycle/admission guards passed, but
   // not that a real prompt was seen: a hard-cap / evidence-less gate forced
@@ -51045,7 +51255,11 @@ async function spawnCliBody(
     } catch { /* The optional artifact directory must not gate CLI startup. */ }
     return undefined;
   })();
-  const botmuxInstallRoot = canonicalPolicyPath(dirname(dirname(fileURLToPath(import.meta.url))));
+  const sandboxInstallLayout = resolveSandboxInstallLayout({
+    workerModuleUrl: import.meta.url,
+    canonicalize: canonicalPolicyPath,
+  });
+  const botmuxInstallRoot = sandboxInstallLayout.installRoot;
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
     : '';
@@ -54606,8 +54820,21 @@ async function spawnCliBody(
     };
     userPaths.readWrite = filterUserAllowsAgainstAtomcodeSeal(userPaths.readWrite, 'readWrite');
     userPaths.readOnly = filterUserAllowsAgainstAtomcodeSeal(userPaths.readOnly, 'readOnly');
+    // Standalone: an adapter whose resolvedBin IS the botmux binary
+    // (codex-app/dsh/… self-running runners) must not re-grant its parent dir —
+    // the binary is already granted as the exact installRoot file. Drop that
+    // self entry before dirname() so unrelated siblings stay hidden; genuine
+    // second-stage CLI bins survive.
+    const selfFilteredExecEntries = filterSelfBinaryExecEntries(
+      [cliAdapter.resolvedBin, ...sandboxInstallLayout.parentDirExecPaths, ...adapterExtraExecPaths],
+      {
+        standaloneBinary: sandboxInstallLayout.standaloneBinary,
+        installRoot: botmuxInstallRoot,
+        canonicalize: canonical,
+      },
+    );
     const execDirs = execEntriesWithCliIdentityShell(
-      [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths],
+      selfFilteredExecEntries,
       childEnv,
     )
       .filter((p): p is string => typeof p === 'string' && !!p)
@@ -54623,11 +54850,25 @@ async function spawnCliBody(
         if (!deniedHostCliRoots.length) return true;
         return !deniedHostCliRoots.some(root => dir === root || dir.startsWith(`${root}/`));
       });
+    // qodercli/codex-app are self-running adapters whose resolvedBin IS the
+    // botmux binary. The ~/.qoder/bin tree carve must follow the REAL
+    // second-stage CLI binary (sandboxExtraExecPaths), not the self binary: if
+    // a standalone botmux is installed under ~/.qoder/bin, deriving the carve
+    // from resolvedBin would re-open that whole directory and expose unrelated
+    // siblings. When the self binary is the only candidate, pass '' so the
+    // tree carve is empty (qoderIsolationPlan below still handles real layouts).
+    const carveSourceBin = selectCliExecutableCarveBin({
+      standaloneBinary: sandboxInstallLayout.standaloneBinary,
+      installRoot: botmuxInstallRoot,
+      resolvedBin: cliAdapter.resolvedBin,
+      extraExecPaths: adapterExtraExecPaths,
+      canonicalize: canonical,
+    });
     const execCarve = [
       ...buildCliExecutableReadCarveOuts({
         homeDir: sandboxHome,
         cliId: cliAdapter.id,
-        resolvedBin: canonical(cliAdapter.resolvedBin),
+        resolvedBin: carveSourceBin,
       }).map(canonical),
       ...(qoderIsolationPlan?.readOnlyCarveOutPaths ?? []),
     ];
@@ -54660,14 +54901,13 @@ async function spawnCliBody(
       try { mkdirSync(outbox, { recursive: true }); } catch { /* best-effort; prepareDirectSandbox retries */ }
     }
 
-    // The botmux install/checkout root (dir containing dist/ + node_modules).
-    // This module compiles to <checkout>/dist/worker.js, so `../../` from here is
-    // the checkout root. Exposed readOnly so `botmux` + claude hooks can exec
-    // `node <checkout>/dist/cli.js`.
-    // A development worktree may share dependencies through a node_modules
-    // symlink. Seatbelt resolves that link before matching policy rules, so the
-    // checkout grant alone does not cover the canonical dependency tree.
-    const botmuxDependencyRoot = canonical(join(botmuxInstallRoot, 'node_modules'));
+    // Source/npm: expose the checkout root (dist/ + node_modules) readOnly so
+    // `node <checkout>/dist/cli.js` and hooks can load. A development worktree
+    // may share dependencies through a node_modules symlink; Seatbelt resolves
+    // that link before matching policy rules, so the checkout grant alone does
+    // not cover the canonical dependency tree. Standalone: installRoot is the
+    // exact real binary file, with no dependency directory or parent-bin grant.
+    const botmuxDependencyRoot = sandboxInstallLayout.dependencyRoot;
 
     // Pre-create the OWN writable dirs/files the sandboxed CLI creates on
     // demand, so they EXIST at spawn and survive the existence-filter below
@@ -67316,6 +67556,24 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       pending.resolve(msg.ok);
       if (!msg.ok) {
         log(`Daemon rejected Codex App dispatch persistence: ${msg.error ?? 'unknown error'}`);
+      }
+      break;
+    }
+
+    case 'managed_turn_origin_applied': {
+      const pending = managedOriginAppliedAcks.get(msg.requestId);
+      if (!pending) break;
+      managedOriginAppliedAcks.delete(msg.requestId);
+      clearTimeout(pending.timer);
+      const expected = pending.expected;
+      const exact = msg.sessionId === expected.sessionId
+        && msg.workerGeneration === expected.workerGeneration
+        && msg.turnId === expected.turnId
+        && msg.dispatchAttempt === expected.dispatchAttempt
+        && msg.capability === expected.capability;
+      pending.resolve(msg.ok === true && exact);
+      if (!msg.ok || !exact) {
+        log(`Daemon did not apply the exact managed origin: ${msg.error ?? (exact ? 'unknown error' : 'ACK identity mismatch')}`);
       }
       break;
     }

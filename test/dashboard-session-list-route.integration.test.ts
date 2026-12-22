@@ -10,6 +10,7 @@ import type { ChildProcess } from 'node:child_process';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
+import { SESSIONS_PACKED_ACCEPT, unpackSessionPageResponse } from '../src/dashboard/session-list-transport.js';
 
 type Row = { sessionId: string; status: string; [key: string]: unknown };
 
@@ -68,7 +69,11 @@ describe('Dashboard session list route', () => {
     const base = 1_700_000_000_000;
     const rowsByBot: Record<string, Row[]> = {
       'cli-list-plain': [
-        { sessionId: 'live-1', status: 'active', title: 'Live work', lastMessageAt: base + 999_000 },
+        { sessionId: 'live-1', status: 'active', title: 'Live work', lastMessageAt: base + 999_000,
+          previewUserText: 'short user', previewUserFullText: 'full user',
+          previewBotText: 'short bot', previewBotFullText: 'full bot',
+          replyTargets: [{ id: 'reply-target' }], turnReplyContexts: [{ content: 'routing-context' }],
+          codexAppDispatchLedger: [{ content: 'dispatch-content' }] },
         ...Array.from({ length: 59 }, (_, index) => ({
           sessionId: `closed-${String(index + 1).padStart(2, '0')}`,
           status: 'closed', title: `Routine ${index + 1}`, botName: 'Plain bot',
@@ -149,6 +154,9 @@ describe('Dashboard session list route', () => {
     expect(legacy.body).not.toHaveProperty('closedCursor');
     expect(legacy.body.sessions.every((row: Row) => row.snapshotStale === undefined)).toBe(true);
     expect(legacy.body.sessions.every((row: Row) => row.taskStatus === undefined)).toBe(true);
+    expect(legacy.body.sessions.find((row: Row) => row.sessionId === 'live-1')).toMatchObject({
+      previewUserFullText: 'full user', replyTargets: [{ id: 'reply-target' }],
+    });
 
     const withTaskStatus = await list('?include=taskStatus');
     expect(withTaskStatus.status).toBe(200);
@@ -173,6 +181,30 @@ describe('Dashboard session list route', () => {
     expect(boardIds.filter(id => id !== 'live-1')).toHaveLength(50);
     expect(boardIds).not.toContain('closed-renamed');
     expect(board.body).toMatchObject({ closedTotal: 60, closedCursor: expect.any(String) });
+    const boardLive = board.body.sessions.find((row: Row) => row.sessionId === 'live-1');
+    for (const key of ['replyTargets', 'turnReplyContexts', 'codexAppDispatchLedger',
+      'previewUserFullText', 'previewBotFullText']) {
+      expect(boardLive).not.toHaveProperty(key);
+    }
+    // Compact capped snippets stay in the list so cards render first-paint summaries.
+    expect(boardLive).toMatchObject({ previewUserText: 'short user', previewBotText: 'short bot' });
+    const single = await list('?view=single&sessionId=live-1');
+    expect(single.body.sessions).toHaveLength(1);
+    expect(single.body.sessions[0]).toMatchObject({
+      previewUserText: 'short user', previewUserFullText: 'full user',
+      previewBotText: 'short bot', previewBotFullText: 'full bot',
+      replyTargets: [{ id: 'reply-target' }], turnReplyContexts: [{ content: 'routing-context' }],
+      codexAppDispatchLedger: [{ content: 'dispatch-content' }],
+    });
+    const packedResponse = await request(`${origin}/api/sessions?view=board`, {
+      ...auth, accept: SESSIONS_PACKED_ACCEPT,
+    });
+    expect(packedResponse.status).toBe(200);
+    expect(packedResponse.body.sessionFields).toEqual(expect.any(Array));
+    const unpacked = unpackSessionPageResponse<{ sessions: Row[]; sessionFields?: unknown; sessionStrings?: unknown }>(packedResponse.body);
+    expect(unpacked.sessions).toEqual(board.body.sessions);
+    expect(unpacked.sessionFields).toBeUndefined();
+    expect(unpacked.sessionStrings).toBeUndefined();
 
     // The renamed bot's current name finds its oldest closed row; the row is shown under that name.
     const found = await list(`?view=closed&q=${encodeURIComponent('night builder')}`);

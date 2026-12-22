@@ -9,12 +9,17 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, re
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME,
   ANTIGRAVITY_SHARED_OAUTH_BASENAMES,
   ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
   ANTIGRAVITY_UNIFIED_SESSION_BASENAME,
   resolveAntigravityCredentialLayoutFromCliDir,
   selectAntigravityTokenPath,
 } from './antigravity-credentials.js';
+import {
+  parseAntigravityTokenRaw,
+  type ParsedAntigravityTokenFile,
+} from './antigravity-accounts.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
@@ -234,6 +239,492 @@ function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean):
   }
 }
 
+const ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES = new Set<string>([
+  ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME,
+  ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
+]);
+
+function errnoCode(err: unknown): string | undefined {
+  return (err as NodeJS.ErrnoException | null | undefined)?.code;
+}
+
+function lstatOrUndefined(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+/**
+ * Outcome of a first-create attempt. `created` means this call published the
+ * symlink; `existing` means a concurrent creator won and `stat` describes the
+ * path left behind; `missing` means the EEXIST racing link had already vanished
+ * (the caller should retry rather than treat the path as linked).
+ */
+export type SymlinkCreateOutcome =
+  | { status: 'created' }
+  | { status: 'existing'; stat: Stats }
+  | { status: 'missing' };
+
+/**
+ * Create `target` as a symlink to `linkTarget`, recovering from a concurrent
+ * creator's `EEXIST` by re-lstat. The fs ops are injectable so the EEXIST
+ * branch is deterministically testable.
+ */
+export function createSymlinkOrRecover(
+  target: string,
+  linkTarget: string,
+  ops: { lstat: typeof lstatSync; symlink: typeof symlinkSync } = { lstat: lstatSync, symlink: symlinkSync },
+): SymlinkCreateOutcome {
+  try {
+    ops.symlink(linkTarget, target);
+    return { status: 'created' };
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') throw err;
+  }
+  try {
+    return { status: 'existing', stat: ops.lstat(target) };
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return { status: 'missing' };
+    throw err;
+  }
+}
+
+/**
+ * Bounded first-create for an absent target. Reuses the explicit
+ * created/existing/missing outcome: a vanished racing link is retried up to
+ * `maxAttempts`; exhaustion is a hard failure rather than silently returning
+ * as if the link existed.
+ */
+export function createFirstLinkBounded(
+  target: string,
+  linkTarget: string,
+  maxAttempts = 4,
+  ops?: { lstat: typeof lstatSync; symlink: typeof symlinkSync },
+): { kind: 'created' } | { kind: 'existing'; stat: Stats } | { kind: 'failed' } {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const outcome = ops
+      ? createSymlinkOrRecover(target, linkTarget, ops)
+      : createSymlinkOrRecover(target, linkTarget);
+    if (outcome.status === 'created') return { kind: 'created' };
+    if (outcome.status === 'existing') return { kind: 'existing', stat: outcome.stat };
+    // status 'missing': the EEXIST racer's link vanished; retry.
+  }
+  const finalStat = lstatOrUndefined(target);
+  if (finalStat) return { kind: 'existing', stat: finalStat };
+  return { kind: 'failed' };
+}
+
+export type DetachedCommitOutcome = 'committed' | 'aborted' | 'restored-detached';
+
+interface DetachedCommitOps {
+  lstat: typeof lstatSync;
+  stat: typeof statSync;
+  read: typeof readFileSync;
+  symlink: typeof symlinkSync;
+  rename: typeof renameSync;
+  unlink: typeof unlinkSync;
+}
+
+const DEFAULT_COMMIT_OPS: DetachedCommitOps = {
+  lstat: lstatSync,
+  stat: statSync,
+  read: readFileSync,
+  symlink: symlinkSync,
+  rename: renameSync,
+  unlink: unlinkSync,
+};
+
+/** Canonical lowercase v4 UUID produced by randomUUID(). */
+const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Exact owned-backup filename for a shared basename: `.file.backup-<uuid>`. */
+function ownedBackupNamePattern(file: string): RegExp {
+  return new RegExp(`^\\.${escapeRegExp(file)}\\.backup-${UUID_PATTERN}$`);
+}
+
+/**
+ * Whether the surviving `target` after an EEXIST is a usable credential: a
+ * regular file that parses as a token, or a symlink resolving to a regular
+ * file. A dangling link, directory, unreadable or invalid content is not
+ * usable, so the backed-up detached credential must be restored instead of
+ * deleted.
+ */
+function survivingTargetUsable(target: string, ops: DetachedCommitOps): boolean {
+  let st: Stats;
+  try {
+    st = ops.lstat(target);
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      return ops.stat(target).isFile();
+    } catch {
+      return false;
+    }
+  }
+  if (!st.isFile()) return false;
+  try {
+    return parseAntigravityTokenRaw(ops.read(target, 'utf8')).ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Replace a detached regular token `target` with a relative symlink to `source`
+ * using a move-aside protocol that never unconditionally overwrites a live
+ * file:
+ *
+ *  1. Validate `source` resolves (following symlinks) to a regular file. A host
+ *     token that is itself a symlink to a regular token is supported.
+ *  2. Atomically `rename(target, backup)` — the detached inode is preserved at
+ *     the backup path instead of being unlinked by a symlink-over-rename.
+ *  3. `symlink(linkTarget, target)`; `EEXIST` means a concurrent writer published
+ *     a newer file after the move — keep it and discard our backup.
+ *  4. Verify the link resolves to a regular host file; on success drop backup.
+ *  5. If the link dangles, re-check the host (it may have been recreated); only
+ *     when it is still unavailable atomically `rename(backup, target)` to
+ *     restore the detached credential. A restore failure throws with the backup
+ *     retained — never reported as success.
+ *
+ * Injectable ops make every interleaving deterministic.
+ */
+export function commitDetachedTokenLink(input: {
+  source: string;
+  target: string;
+  backup: string;
+  linkTarget: string;
+  /** Identity of the target inode that was classified/read. */
+  pinned?: { dev: number; ino: number };
+}, ops: DetachedCommitOps = DEFAULT_COMMIT_OPS): DetachedCommitOutcome {
+  // 1. Host must be a resolvable regular file (symlinked host token allowed).
+  let hostStat: Stats;
+  try {
+    hostStat = ops.stat(input.source);
+  } catch {
+    return 'aborted';
+  }
+  if (!hostStat.isFile()) return 'aborted';
+
+  // 2. Move the detached file aside; its inode survives at `backup`.
+  try {
+    ops.rename(input.target, input.backup);
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return 'aborted';
+    throw err;
+  }
+
+  // 2b. Generation check: if the inode now at `backup` is not the one we
+  // classified, a concurrent writer published a newer file in the move window.
+  // Restore that newer file to `target` and abort instead of discarding it.
+  if (input.pinned) {
+    let backupStat: Stats | undefined;
+    try {
+      backupStat = ops.stat(input.backup);
+    } catch {
+      backupStat = undefined;
+    }
+    if (!backupStat || backupStat.dev !== input.pinned.dev || backupStat.ino !== input.pinned.ino) {
+      // Move the concurrently-published inode back; a failure must propagate
+      // (backup retained for the next prepare's recovery sweep), never report
+      // a silent abort that lets prepare mark the session ready.
+      ops.rename(input.backup, input.target);
+      return 'aborted';
+    }
+  }
+
+  // 3. Install the link. EEXIST => a concurrent publisher owns target now.
+  try {
+    ops.symlink(input.linkTarget, input.target);
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') {
+      // Best-effort put the detached file back before propagating.
+      try { ops.rename(input.backup, input.target); } catch { /* backup retained */ }
+      throw err;
+    }
+    // Keep the backup only when the surviving target is a usable credential.
+    // If the winner is a dangling link / directory / invalid content, our
+    // backup may be the sole good copy: restore it over the bad target.
+    if (survivingTargetUsable(input.target, ops)) {
+      try { ops.unlink(input.backup); } catch { /* cleanup */ }
+      return 'aborted';
+    }
+    ops.rename(input.backup, input.target);
+    return 'restored-detached';
+  }
+
+  // 4. Link must resolve to the host regular file.
+  let resolves = false;
+  try {
+    resolves = ops.stat(input.target).isFile();
+  } catch {
+    resolves = false;
+  }
+  if (resolves) {
+    try { ops.unlink(input.backup); } catch { /* cleanup */ }
+    return 'committed';
+  }
+
+  // 5. Dangling. If the host was recreated in the window, the link is valid now.
+  try {
+    if (ops.stat(input.source).isFile() && ops.stat(input.target).isFile()) {
+      try { ops.unlink(input.backup); } catch { /* cleanup */ }
+      return 'committed';
+    }
+  } catch { /* host still unavailable -> restore */ }
+
+  // Restore the moved-aside detached credential atomically over the dangling link.
+  ops.rename(input.backup, input.target);
+  return 'restored-detached';
+}
+
+type BackupRecoveryOps = Pick<DetachedCommitOps, 'stat' | 'rename' | 'unlink'> & {
+  lstat: typeof lstatSync;
+  readdir: typeof readdirSync;
+};
+
+const DEFAULT_BACKUP_RECOVERY_OPS: BackupRecoveryOps = {
+  lstat: lstatSync,
+  stat: statSync,
+  rename: renameSync,
+  unlink: unlinkSync,
+  readdir: readdirSync,
+};
+
+export type BackupRecoveryOutcome = 'none' | 'restored' | 'removed-stale';
+
+/**
+ * Recover an owned `.${file}.backup-<canonical-uuid>` left by a process that
+ * died inside the move-aside commit (or whose restore failed). Runs before
+ * normal linking on every prepare/sync so a durable backup is never orphaned
+ * while the credential is unavailable.
+ *
+ * Only Botmux-generated UUID names are considered; a manual
+ * `.file.backup-before-*` file is left untouched. Fail-closed rules (the backup
+ * may be the only copy of a credential):
+ *  - more than one owned backup for the same basename -> throw (ambiguous);
+ *  - an owned backup leaf is not a regular non-symlink file -> throw;
+ *  - target absent or a dangling symlink -> atomically restore the backup;
+ *  - target is a valid resolving link -> the commit had completed, drop backup;
+ *  - target is a regular file alongside a backup -> ambiguous/concurrent writer,
+ *    throw rather than overwrite a possibly-newer credential.
+ */
+export function recoverDetachedTokenBackup(
+  root: string,
+  file: string,
+  ops: BackupRecoveryOps = DEFAULT_BACKUP_RECOVERY_OPS,
+): BackupRecoveryOutcome {
+  const owned = ownedBackupNamePattern(file);
+  let names: string[];
+  try {
+    names = ops.readdir(root) as string[];
+  } catch {
+    return 'none';
+  }
+  const backups = names.filter(name => owned.test(name));
+  if (backups.length === 0) return 'none';
+  if (backups.length > 1) {
+    throw new Error(`Multiple Antigravity token backups found for ${file}; refusing to choose a credential`);
+  }
+  const backup = join(root, backups[0]!);
+  const target = join(root, file);
+
+  // An owned backup must be a regular file we moved aside; a symlink at this
+  // name is foreign/suspicious and must not be followed or deleted.
+  let backupSt: Stats;
+  try {
+    backupSt = ops.lstat(backup);
+  } catch {
+    return 'none';
+  }
+  if (backupSt.isSymbolicLink() || !backupSt.isFile()) {
+    throw new Error(`Antigravity token backup ${backups[0]} is not a regular file; refusing to touch it`);
+  }
+
+  let targetSt: Stats | undefined;
+  try {
+    targetSt = ops.lstat(target);
+  } catch (err) {
+    if (errnoCode(err) !== 'ENOENT') throw err;
+    targetSt = undefined;
+  }
+
+  if (!targetSt) {
+    // Crash after move-aside (or a failed restore): backup is the only credential.
+    ops.rename(backup, target);
+    return 'restored';
+  }
+
+  if (targetSt.isSymbolicLink()) {
+    let resolves = false;
+    try {
+      resolves = ops.stat(target).isFile();
+    } catch {
+      resolves = false;
+    }
+    if (resolves) {
+      // Commit had installed a valid host link; the backup is redundant.
+      ops.unlink(backup);
+      return 'removed-stale';
+    }
+    // Dangling link: atomically replace it with the backed-up credential.
+    ops.rename(backup, target);
+    return 'restored';
+  }
+
+  // A regular (or non-link) target coexisting with a backup is ambiguous: a
+  // concurrent writer may have published it. Fail closed for inspection.
+  throw new Error(`Antigravity token backup for ${file} exists alongside an existing file; refusing to overwrite`);
+}
+
+/**
+ * Decision for a detached regular OAuth token that the link layer is about to
+ * replace with the host symlink. The caller's rename destroys the detached
+ * file, so only POSITIVE proof that the host copy is the authoritative same
+ * generation / a different current account justifies `replace`; every
+ * identity/order uncertainty is `preserve`.
+ *
+ * The link layer never writes the host token: locked cross-topic promotion and
+ * slot normalization belong to the account service (which owns the vault lock
+ * and `normalizeLiveTokenForSlot`). Keeping this path read-only removes the
+ * concurrent lost-update surface.
+ *
+ * Inputs are raw file contents; `undefined` means the read failed (EACCES,
+ * vanished, …). Returns:
+ *  - `replace`  : safe to destroy the detached file and link the host copy
+ *  - `preserve` : keep the detached regular file (no destruction)
+ */
+export type DetachedTokenConvergence = 'replace' | 'preserve';
+
+type TokenIdentityState = 'same' | 'different' | 'unknown';
+
+/**
+ * Three-state account identity. Both normalized emails present is the only
+ * definitive "different account" signal; a matching non-empty refresh token
+ * proves the same generation when an email is missing on either side. Anything
+ * else (email-less with no RT match, one side access-only) is `unknown`, never
+ * treated as a host account switch.
+ */
+function tokenIdentityState(detached: ParsedAntigravityTokenFile, host: ParsedAntigravityTokenFile): TokenIdentityState {
+  const detachedEmail = detached.normalizedEmail;
+  const hostEmail = host.normalizedEmail;
+  if (detachedEmail && hostEmail) return detachedEmail === hostEmail ? 'same' : 'different';
+  if (detached.refreshToken && host.refreshToken && detached.refreshToken === host.refreshToken) return 'same';
+  return 'unknown';
+}
+
+export function classifyDetachedTokenConvergence(input: {
+  detachedRaw: string | undefined;
+  hostRaw: string | undefined;
+}): DetachedTokenConvergence {
+  // Host unreadable / vanished: the symlink would dangle or be unreadable, and
+  // the detached file may be the only working credential.
+  if (input.hostRaw === undefined) return 'preserve';
+  // Cannot even read the detached file: leave it in place rather than destroy.
+  if (input.detachedRaw === undefined) return 'preserve';
+  const detached = parseAntigravityTokenRaw(input.detachedRaw);
+  const host = parseAntigravityTokenRaw(input.hostRaw);
+  // A detached file that is not a usable token is corrupt/opaque state; the
+  // original link behavior replaces it with the readable host copy.
+  if (!detached.ok) return 'replace';
+  // A valid detached credential but an unparseable host cannot be proven
+  // authoritative: preserve the working credential.
+  if (!host.ok) return 'preserve';
+  const identity = tokenIdentityState(detached.token, host.token);
+  // Definitive host account switch (both emails present and differ): the core
+  // stale-account bug this PR fixes.
+  if (identity === 'different') return 'replace';
+  // Same rotation generation proven by an identical NON-EMPTY refresh token.
+  // An empty RT (access-only envelope) cannot prove a generation, so it never
+  // justifies destruction.
+  if (
+    identity === 'same'
+    && detached.token.refreshToken !== ''
+    && detached.token.refreshToken === host.token.refreshToken
+  ) {
+    return 'replace';
+  }
+  // Unknown identity (email missing without RT match), same-email but rotated
+  // RT, or access-only matrices: preserve and let account-service reconciliation
+  // / the follow-up locked promotion converge later. Access-token expiry is not
+  // a durable generation number and must not drive a destructive replace.
+  return 'preserve';
+}
+
+/**
+ * Link a shared host Antigravity file into an isolated topic store, and
+ * converge detached regular OAuth token files back to the host.
+ *
+ * `agy` refreshes OAuth tokens via temp-file + `rename()`, which replaces a
+ * Botmux-created symlink with a standalone regular file. A later host account
+ * switch updates only `~/.gemini/antigravity-cli/`, so old isolated topics can
+ * stay on the stale account across `/restart`. For a detached regular token
+ * while the host source exists, `classifyDetachedTokenConvergence` decides
+ * whether replacing it with the host relative symlink is safe. The replace
+ * uses a sibling temp symlink + `renameSync`, leaving no missing-token window.
+ *
+ * The link layer never writes/deletes token content: uncertain cases keep the
+ * detached file, and the host source being absent is a no-op. Foreign symlinks,
+ * directories and non-OAuth-token regular files are always preserved. Locked
+ * cross-topic promotion of a newer rotated credential to the host/vault is a
+ * separate account-service follow-up.
+ */
+function ensureSharedAntigravityFileLink(shared: string, root: string, file: string): void {
+  const source = join(shared, file);
+  const target = join(root, file);
+  const isRelinkableToken = ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES.has(file);
+  // Recover a backup left by a crashed/failed move-aside commit first, even if
+  // the host source is currently absent. A failure here (ambiguous backups,
+  // conflicting target) throws so prepare never reports ready without a usable
+  // credential.
+  if (isRelinkableToken) recoverDetachedTokenBackup(root, file);
+  if (!existsSync(source)) {
+    // Missing host source: never delete isolated state here. Non-token shared
+    // files keep the historical no-op; detached tokens are preserved so a
+    // topic-local credential and its selector stay consistent.
+    return;
+  }
+  const linkTarget = join('..', '..', file);
+  let st = lstatOrUndefined(target);
+  if (!st) {
+    const created = createFirstLinkBounded(target, linkTarget);
+    if (created.kind === 'created') return; // this call created the symlink
+    if (created.kind === 'failed') {
+      throw new Error(`Antigravity shared token link could not be created after retries: ${target}`);
+    }
+    st = created.stat; // a concurrent creator won the race; converge below
+  }
+  if (!isRelinkableToken || !st.isFile()) return;
+  let hostRaw: string | undefined;
+  let detachedRaw: string | undefined;
+  let pinnedTarget: { dev: number; ino: number } | undefined;
+  try {
+    hostRaw = readFileSync(source, 'utf8');
+  } catch {
+    hostRaw = undefined;
+  }
+  try {
+    const detachedStat = lstatSync(target);
+    pinnedTarget = { dev: detachedStat.dev, ino: detachedStat.ino };
+    detachedRaw = readFileSync(target, 'utf8');
+  } catch {
+    detachedRaw = undefined;
+  }
+  if (classifyDetachedTokenConvergence({ detachedRaw, hostRaw }) === 'preserve') return;
+  // Move-aside commit: the detached inode is preserved at `backup` until the
+  // host link is verified; restore is an atomic rename (no content rewrite).
+  const backup = join(root, `.${file}.backup-${randomUUID()}`);
+  commitDetachedTokenLink({ source, target, backup, linkTarget, pinned: pinnedTarget });
+}
+
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
   // The CLI's file-fallback OAuth identity (legacy single file and the agy
   // >=1.5.30 unified pair), MCP OAuth tokens and user settings remain shared;
@@ -242,9 +733,7 @@ function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCach
   // Each basename is linked only when present, so old/new layouts and coexistence
   // are all handled without failing on a missing flavor.
   for (const file of [...ANTIGRAVITY_SHARED_OAUTH_BASENAMES, 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
-    const source = join(shared, file);
-    const target = join(root, file);
-    if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
+    ensureSharedAntigravityFileLink(shared, root, file);
   }
   // Keep the isolated selector aligned with the host's selected slot across
   // repeated prepares/syncs, including migrating a stale synthesized flag away

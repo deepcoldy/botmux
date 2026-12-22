@@ -11,17 +11,24 @@ const TOOL_RESULT_MAX_BYTES = 1_200;
 const TOOL_NAME_MAX_BYTES = 120;
 const STREAM_CHUNK_TARGET_CHARS = 120;
 
+// UTF-16 slice that never leaves a dangling high surrogate at the cut.
+function sliceWhole(text: string, end: number): string {
+  const prefix = text.slice(0, end);
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? prefix.slice(0, -1) : prefix;
+}
+
 function bounded(value: unknown, max: number): string {
   const text = typeof value === 'string' ? value.trim() : '';
   if (text.length <= max) return text;
-  const prefix = text.slice(0, max - 1);
+  const prefix = sliceWhole(text, max - 1);
   return prefix.endsWith('…') ? prefix : `${prefix}…`;
 }
 
 function boundedRaw(value: unknown, max: number): string {
   const text = typeof value === 'string' ? value : '';
   if (text.length <= max) return text;
-  const prefix = text.slice(0, max - 1);
+  const prefix = sliceWhole(text, max - 1);
   return prefix.endsWith('…') ? prefix : `${prefix}…`;
 }
 
@@ -350,7 +357,7 @@ export class CodexAppCotCollector {
     const previousFull = state.full;
     const merged = `${previousFull}${nextDelta}`;
     const charTruncated = merged.length > THINKING_MAX_CHARS;
-    const charPrefix = charTruncated ? merged.slice(0, THINKING_MAX_CHARS - 1) : merged;
+    const charPrefix = charTruncated ? sliceWhole(merged, THINKING_MAX_CHARS - 1) : merged;
     const charSynthetic = charTruncated && !charPrefix.endsWith('…');
     const charBounded = charSynthetic ? `${charPrefix}…` : charPrefix;
     const byteTruncated = Buffer.byteLength(charBounded, 'utf8') > THINKING_MAX_BYTES;
@@ -578,7 +585,12 @@ export function boundedPublicCommentary(input: string): string | undefined {
   if (containsMemoryCitationTag(prose)) return;
   // Cap by code point before the byte budget so a surrogate pair stays intact.
   const prefix = Array.from(prose.trim().slice(0, 802));
-  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
+  let capped = prefix.join('');
+  if (prefix.length > 400) {
+    const head = prefix.slice(0, 399).join('');
+    capped = head.endsWith('…') ? head : `${head}…`;
+  }
+  return boundedUtf8(capped, 800, 1200);
 }
 
 export interface CodexAppCotMarker {

@@ -7,7 +7,6 @@ import { BytedcliReportPeriodEditor } from './bytedcli-report-period-editor.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { hashQueryParam } from './dashboard-routes.js';
 import { ui } from './ui.js';
-import './bytedcli-audit.css';
 import { BytedcliFailureReportsPanel } from './bytedcli-failure-reports-panel.js';
 import { requestJson } from './dashboard-api.js';
 
