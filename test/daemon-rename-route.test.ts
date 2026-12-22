@@ -2323,6 +2323,13 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
   });
 
+  function readTopicStartControl(card: any, name: string): any {
+    const form = card.body?.elements?.find((element: any) => element.tag === 'form' && element.name === 'topic_start');
+    const control = form?.elements?.find((element: any) => element.name === name);
+    expect(control, `startup form control ${name}`).toBeDefined();
+    return control;
+  }
+
   it('offers recent workspaces from the same human and group when a real topic opens', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
       allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
@@ -2353,11 +2360,13 @@ describe('/rename production routing — must not pre-create a session (review P
     const root = 'om_recent_picker';
     await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
     const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
-    const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
-    expect(switches).toHaveLength(2);
-    expect(switches[0].options.map((o: any) => o.value)).toEqual(['/tmp/first', '/tmp/second', '/tmp/third']);
-    expect(switches[0].value.root_id).toBe(root);
-    expect(switches[1].options.map((o: any) => o.value)).toEqual(order.map(n => '/tmp/' + n));
+    const repoSelect = readTopicStartControl(card, 'topic_start_repo');
+    const values = repoSelect.options.map((option: any) => option.value as string)
+      .filter((value: string) => value !== '__default__');
+    expect(values.slice(0, 3)).toEqual(['/tmp/first', '/tmp/second', '/tmp/third']);
+    expect(values.slice(3)).toEqual(order.filter(name => !['first', 'second', 'third'].includes(name)).map(name => '/tmp/' + name));
+    expect(values).toHaveLength(order.length);
+    expect(readTopicStartControl(card, 'topic_start_submit').value.root_id).toBe(root);
   });
 
   it('still sends the full workspace picker when recent history cannot be read', async () => {
@@ -2371,8 +2380,11 @@ describe('/rename production routing — must not pre-create a session (review P
       const root = 'om_recent_unavailable';
       await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
       const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
-      const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
-      expect(switches.map((s: any) => s.options.map((o: any) => o.value))).toEqual([['/tmp/one', '/tmp/two']]);
+      const repoSelect = readTopicStartControl(card, 'topic_start_repo');
+      const values = repoSelect.options.map((option: any) => option.value as string)
+        .filter((value: string) => value !== '__default__');
+      expect(values).toEqual(['/tmp/one', '/tmp/two']);
+      expect(readTopicStartControl(card, 'topic_start_submit').value.root_id).toBe(root);
     } finally { history.mockRestore(); }
   });
 
@@ -2411,10 +2423,15 @@ describe('/rename production routing — must not pre-create a session (review P
       'interactive',
       true,
     ]);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
     const picker = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
-    expect(JSON.stringify(picker)).toContain('"key":"repo_switch"');
-    expect(JSON.stringify(picker)).toContain('"root_id":"om_bare_force_topic_picker"');
-    expect(JSON.stringify(picker)).toContain('"value":"/tmp"');
+    const repoSelect = readTopicStartControl(picker, 'topic_start_repo');
+    expect(repoSelect.options.map((option: any) => option.value)).toContain('/tmp');
+    expect(readTopicStartControl(picker, 'topic_start_submit').value).toMatchObject({
+      action: 'topic_start_submit',
+      root_id: 'om_bare_force_topic_picker',
+      session_id: ds?.session.sessionId,
+    });
   });
 
   it('no pinned cwd + no projects + bare `/t` waits without creating an empty Session', async () => {

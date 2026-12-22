@@ -151,6 +151,8 @@ vi.mock('../src/services/git-worktree.js', () => ({
   restoreDeletedWorktree: vi.fn(),
   removeRepoWorktree: vi.fn(async () => {}),
   pushWorktreeBranch: vi.fn(async () => {}),
+  readWorktreeCurrentBranch: vi.fn(async () => undefined as string | undefined),
+  isValidBranchName: vi.fn(async () => true),
   dirSuffixForBranch: (branch: string) => branch.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'branch',
   worktreeTargetPath: (repo: string, dirName: string) => `${repo.slice(0, repo.lastIndexOf('/'))}/${dirName}`,
 }));
@@ -189,7 +191,7 @@ import { forkWorker, killWorker, teardownAuthoritativePersistentBackingBeforeClo
 import { buildNewTopicCliInput, getAvailableBots, getSessionWorkingDir } from '../src/core/session-manager.js';
 import { getBot } from '../src/bot-registry.js';
 import { createSession, closeSession, updateSession, clearLegacyTMatesRetirementNotice } from '../src/services/session-store.js';
-import { createRepoWorktree, pushWorktreeBranch, removeRepoWorktree, restoreDeletedWorktree } from '../src/services/git-worktree.js';
+import { createRepoWorktree, pushWorktreeBranch, readWorktreeCurrentBranch, removeRepoWorktree, restoreDeletedWorktree } from '../src/services/git-worktree.js';
 import { maybeCreateDefaultWorktree, AutoWorktreeFailClosedError } from '../src/services/default-worktree.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { applyConfigField } from '../src/services/bot-config-store.js';
@@ -202,9 +204,9 @@ import { buildTopicStartCard, TOPIC_START_DEFAULT } from '../src/im/lark/topic-s
 import { localeForBot, t } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ProjectInfo } from '../src/services/project-scanner.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   __testOnly_resetBotTurnMutationGates,
   withBotTurnMutation,
@@ -490,6 +492,183 @@ describe('topic startup form', () => {
     await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
     expect(createRepoWorktree).toHaveBeenCalledTimes(1);
     expect(forkWorker).toHaveBeenCalledTimes(2);
+  });
+
+  it('republishes every restored Riff worktree branch before the opening fork', async () => {
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'riff', backendType: 'riff' },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as any);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-riff-restored-'));
+    try {
+      const sourceA = join(root, 'source-a');
+      const sourceB = join(root, 'source-b');
+      const combined = join(root, 'combined');
+      const worktreeA = join(root, 'worktree-a');
+      const worktreeB = join(root, 'worktree-b');
+      for (const path of [sourceA, sourceB, combined, worktreeA, worktreeB]) mkdirSync(path);
+      const ds = pendingTopic();
+      ds.session.cliId = 'riff';
+      ds.session.pendingRepoSetup!.preparedWorktree = {
+        sources: [sourceA, sourceB],
+        creation: { path: combined, branch: 'aggregate-label', baseRef: 'main' },
+        repoDirs: [worktreeA, worktreeB],
+        worktrees: [
+          { path: worktreeA, branch: 'feat/alpha' },
+          { path: worktreeB, branch: 'feat/beta' },
+        ],
+      };
+      const { deps } = makeDeps(ds);
+      const firstPush = deferred<void>();
+      const secondPush = deferred<void>();
+      vi.mocked(pushWorktreeBranch)
+        .mockReturnValueOnce(firstPush.promise)
+        .mockReturnValueOnce(secondPush.promise);
+      try {
+        await handleCardAction(submit(ds, { topic_start_worktree_repos: [sourceA, sourceB] }, true), deps, APP_ID);
+        await vi.waitFor(() => expect(pushWorktreeBranch).toHaveBeenCalledTimes(1));
+        expect(forkWorker).not.toHaveBeenCalled();
+
+        firstPush.resolve();
+        await vi.waitFor(() => expect(pushWorktreeBranch).toHaveBeenCalledTimes(2));
+        expect(forkWorker).not.toHaveBeenCalled();
+
+        secondPush.resolve();
+        await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
+      } finally {
+        firstPush.resolve();
+        secondPush.resolve();
+        await vi.waitFor(() => expect(ds.worktreeCreating).toBe(false));
+      }
+
+      expect(createRepoWorktree).not.toHaveBeenCalled();
+      expect(forkWorker).toHaveBeenCalledOnce();
+      expect(pushWorktreeBranch).toHaveBeenCalledWith(worktreeA, 'feat/alpha');
+      expect(pushWorktreeBranch).toHaveBeenCalledWith(worktreeB, 'feat/beta');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses a legacy single-worktree record with an explicit branch instead of recreating it', async () => {
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'riff', backendType: 'riff' },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as any);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-riff-legacy-single-'));
+    try {
+      const source = join(root, 'source');
+      const worktree = join(root, 'worktree');
+      mkdirSync(source);
+      mkdirSync(worktree);
+      const ds = pendingTopic();
+      ds.session.cliId = 'riff';
+      ds.session.pendingRepoSetup!.preparedWorktree = {
+        sources: [source], requestedBranch: 'feat/legacy',
+        creation: { path: worktree, branch: 'feat/legacy', baseRef: 'main' },
+      };
+      const { deps } = makeDeps(ds);
+      await handleCardAction(submit(ds, {
+        topic_start_worktree_repos: [source], topic_start_branch: 'feat/legacy',
+      }, true), deps, APP_ID);
+      await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
+      expect(createRepoWorktree).not.toHaveBeenCalled();
+      expect(pushWorktreeBranch).toHaveBeenCalledWith(worktree, 'feat/legacy');
+      expect(forkWorker).toHaveBeenCalledOnce();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers exact branches from a legacy multi-worktree record before Riff launch', async () => {
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'riff', backendType: 'riff' },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as any);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-riff-legacy-multi-'));
+    try {
+      const sourceA = join(root, 'source-a');
+      const sourceB = join(root, 'source-b');
+      const combined = join(root, 'combined');
+      const worktreeA = join(root, 'worktree-a');
+      const worktreeB = join(root, 'worktree-b');
+      for (const path of [sourceA, sourceB, combined, worktreeA, worktreeB]) mkdirSync(path);
+      const ds = pendingTopic();
+      ds.session.cliId = 'riff';
+      ds.session.pendingRepoSetup!.preparedWorktree = {
+        sources: [sourceA, sourceB],
+        creation: { path: combined, branch: 'legacy aggregate', baseRef: 'main' },
+        repoDirs: [worktreeA, worktreeB],
+      };
+      vi.mocked(readWorktreeCurrentBranch).mockImplementation(async path =>
+        path === worktreeA ? 'feat/legacy-alpha' : path === worktreeB ? 'feat/legacy-beta' : undefined);
+      const { deps } = makeDeps(ds);
+      await handleCardAction(submit(ds, { topic_start_worktree_repos: [sourceA, sourceB] }, true), deps, APP_ID);
+      await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
+      expect(createRepoWorktree).not.toHaveBeenCalled();
+      expect(pushWorktreeBranch).toHaveBeenCalledTimes(2);
+      expect(pushWorktreeBranch).toHaveBeenNthCalledWith(1, worktreeA, 'feat/legacy-alpha');
+      expect(pushWorktreeBranch).toHaveBeenNthCalledWith(2, worktreeB, 'feat/legacy-beta');
+      expect(forkWorker).toHaveBeenCalledOnce();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retries every failed Riff push before the retry fork after the first launch is rejected', async () => {
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'riff', backendType: 'riff' },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as any);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-riff-push-retry-'));
+    try {
+      const sourceA = join(root, 'source-a');
+      const sourceB = join(root, 'source-b');
+      mkdirSync(sourceA);
+      mkdirSync(sourceB);
+      const createdBySource = new Map<string, { path: string; branch: string; baseRef: string }>();
+      const ds = pendingTopic();
+      ds.session.cliId = 'riff';
+      const { deps, sessionReply } = makeDeps(ds);
+      vi.mocked(createRepoWorktree).mockImplementation(async (repoPath, options) => {
+        const path = options.worktreePath!;
+        mkdirSync(dirname(path), { recursive: true });
+        mkdirSync(path, { recursive: true });
+        const created = { path, branch: repoPath === sourceA ? 'feat/alpha' : 'feat/beta', baseRef: 'main' };
+        createdBySource.set(repoPath, created);
+        return created;
+      });
+      vi.mocked(pushWorktreeBranch).mockRejectedValueOnce(new Error('push unavailable'));
+      vi.mocked(forkWorker).mockReturnValueOnce(false);
+      const event = submit(ds, { topic_start_worktree_repos: [sourceA, sourceB] }, true);
+
+      await handleCardAction(event, deps, APP_ID);
+      await vi.waitFor(() => expect(ds.worktreeCreating).toBe(false));
+      expect(ds.pendingRepo).toBe(true);
+      expect(sessionReply.mock.calls.map(call => String(call[1])).join('\n')).toContain('push unavailable');
+      const expectedWorktrees = [sourceA, sourceB].map(source => {
+        const created = createdBySource.get(source)!;
+        return { path: created.path, branch: created.branch };
+      });
+      expect(ds.session.pendingRepoSetup?.preparedWorktree?.worktrees).toEqual(expectedWorktrees);
+
+      ds.session.pendingRepoSetup = JSON.parse(JSON.stringify(ds.session.pendingRepoSetup));
+      await handleCardAction(event, deps, APP_ID);
+      await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
+      expect(createRepoWorktree).toHaveBeenCalledTimes(2);
+      expect(pushWorktreeBranch).toHaveBeenCalledTimes(4);
+      for (const [index, expected] of [
+        [1, expectedWorktrees[0]!], [2, expectedWorktrees[1]!],
+        [3, expectedWorktrees[0]!], [4, expectedWorktrees[1]!],
+      ] as const) expect(pushWorktreeBranch).toHaveBeenNthCalledWith(index, expected.path, expected.branch);
+      expect(forkWorker).toHaveBeenCalledTimes(2);
+      const pushes = vi.mocked(pushWorktreeBranch).mock.invocationCallOrder;
+      const forks = vi.mocked(forkWorker).mock.invocationCallOrder;
+      expect(Math.max(...pushes.slice(0, 2))).toBeLessThan(forks[0]!);
+      expect(Math.max(...pushes.slice(2))).toBeLessThan(forks[1]!);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

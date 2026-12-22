@@ -3414,6 +3414,45 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
+  it('lets only the talk-only topic owner reopen a failed startup form with /repo', async () => {
+    const bot = getBot(APP);
+    bot.config.allowedUsers = ['ou_admin'];
+    bot.resolvedAllowedUsers = ['ou_admin'];
+    bot.config.p2pOpen = true;
+    const anchor = 'om_talk_only_startup';
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    mocks.replyMessage.mockImplementation(async (...args: any[]) => {
+      if (args[3] === 'interactive') throw new Error('lark card send failure');
+      return 'om_reply';
+    });
+    mocks.sendMessage.mockImplementation(async (...args: any[]) => {
+      if (args[3] === 'interactive') throw new Error('lark card send failure');
+      return 'om_top';
+    });
+    await handleNewTopic(makeEventData(anchor, 'start as talk only'), { ...makeCtx(anchor, anchor), chatType: 'p2p' as const });
+    const ds: any = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds?.repoCardMessageId).toBeUndefined();
+
+    mocks.replyMessage.mockResolvedValue('om_reopened_startup');
+    await handleThreadReply(makeEventData('om_talk_only_reopen', '/repo', anchor), { ...makeCtx(anchor, 'om_talk_only_reopen'), chatType: 'p2p' as const });
+    expect(repliedText()).not.toContain(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+
+    const other = makeEventData('om_talk_only_other', '/repo', anchor);
+    other.sender.sender_id.open_id = 'ou_other_talk_only';
+    await handleThreadReply(other, { ...makeCtx(anchor, 'om_talk_only_other'), chatType: 'p2p' as const });
+    expect(mocks.replyMessage.mock.calls.at(-1)?.[2]).toBe(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+
+    await handleThreadReply(makeEventData('om_talk_only_restart', '/restart', anchor), { ...makeCtx(anchor, 'om_talk_only_restart'), chatType: 'p2p' as const });
+    expect(mocks.replyMessage.mock.calls.at(-1)?.[2]).toBe(tr('daemon.cmd_allowed_users_only', { cmd: '/restart' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+  });
+
   it('keeps the real new-topic handler pending until marginal admission reaches a terminal decision', async () => {
     const anchor = 'om_primary_marginal_handler';
     const ctx = makeCtx(anchor, anchor);

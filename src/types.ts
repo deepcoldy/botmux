@@ -2978,6 +2978,8 @@ export interface PendingRepoSetup {
     requestedBranch?: string;
     creation: import('./services/git-worktree.js').WorktreeCreation;
     repoDirs?: string[];
+    /** Exact per-repository branches to publish before a Riff retry; absent only in records written before this field existed. */
+    worktrees?: Array<{ path: string; branch: string }>;
   };
   linkRefMode?: import('./services/link-ref-types.js').LinkRefMode;
   prompt: string;

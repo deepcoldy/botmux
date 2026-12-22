@@ -39179,6 +39179,16 @@ export interface ThreadSlashContext {
   botSteerRequested?: boolean;
 }
 
+function pendingTopicRepoRecoveryByOwner(
+  ds: DaemonSession | undefined,
+  senderOpenId: string | undefined,
+  cmd: string,
+): boolean {
+  return cmd === '/repo' && !!ds && ds.session.status === 'active'
+    && ds.pendingRepo === true && ds.session.pendingRepoSetup?.requiresConfirmation === true
+    && !!senderOpenId && senderOpenId === ds.session.ownerOpenId;
+}
+
 async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   const { ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent, routingChatId, chatType, chatId, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, getThreadSender, botSteerRequested } = slash;
   ctx.acceptedInput = undefined;
@@ -39747,7 +39757,11 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       // (see spawn-path gate above). Denies chat-granted users management commands.
       // canRunDaemonCommand：canTalkDaemonCommands 名单内的命令降到 canTalk，
       // 与 new-topic 路径的统一闸同款（未配置时与 canOperate 全等）。
-      if (!canRunDaemonCommand(larkAppId, effectiveThreadChatId, senderOpenId, teamTrustUnionId, cmd, senderUnionId, chatType, isBotSenderType || isForeignBotSender, isBotSenderType, teamTrustAppId)) {
+      // 会话级窄例外：新话题启动表单发卡失败后，talk-only 发起人只能用自己的
+      // `/repo` 重开该 pending 表单。active-map 命中与 owner 等值由 helper 逐项约束；
+      // 后续仍由 command-handler 解析目录并走现有发卡身份校验，不放开其它管理命令。
+      if (!pendingTopicRepoRecoveryByOwner(existingDs, senderOpenId, cmd)
+        && !canRunDaemonCommand(larkAppId, effectiveThreadChatId, senderOpenId, teamTrustUnionId, cmd, senderUnionId, chatType, isBotSenderType || isForeignBotSender, isBotSenderType, teamTrustAppId)) {
         invocationDeps.sessionReply(anchor, tr('daemon.cmd_allowed_users_only', { cmd }, localeForBot(larkAppId)), 'text', larkAppId);
         return true;
       }

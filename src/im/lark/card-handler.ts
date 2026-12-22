@@ -180,7 +180,7 @@ import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/te
 import { nativeSessionWebLink } from '../../core/native-session-web.js';
 import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
-import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
+import { createRepoWorktree, isValidBranchName, readWorktreeCurrentBranch, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
 import { answerRestartWithoutWorkingDir, missingStartDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
@@ -804,6 +804,30 @@ interface TopicStartCommit {
   modelStillAllowed: () => boolean;
 }
 
+type PreparedWorktree = NonNullable<import('../../types.js').PendingRepoSetup['preparedWorktree']>;
+
+function preparedWorktreePaths(prepared: PreparedWorktree): string[] {
+  return prepared.worktrees?.map(worktree => worktree.path)
+    ?? (prepared.repoDirs?.length ? prepared.repoDirs : [prepared.creation.path]);
+}
+
+async function preparedWorktreePushTargets(prepared: PreparedWorktree): Promise<Array<{ path: string; branch: string }>> {
+  if (prepared.worktrees) return prepared.worktrees;
+  // Records written before exact per-repository branches were introduced carry
+  // enough information for a single worktree. For multi-repo, never split the
+  // aggregate display label: read each actual checkout, falling back to the
+  // explicitly requested branch shared by that legacy creation.
+  if (prepared.sources.length === 1) {
+    return [{ path: prepared.creation.path, branch: prepared.creation.branch }];
+  }
+  const targets: Array<{ path: string; branch: string }> = [];
+  for (const path of prepared.repoDirs ?? []) {
+    const branch = await readWorktreeCurrentBranch(path) ?? prepared.requestedBranch;
+    if (branch) targets.push({ path, branch });
+  }
+  return targets;
+}
+
 function topicStartCanConfirm(ds: DaemonSession, operatorOpenId: string | undefined): boolean {
   return !!operatorOpenId && (operatorOpenId === ds.session.ownerOpenId
     || canOperate(ds.larkAppId, ds.chatId, operatorOpenId));
@@ -925,10 +949,12 @@ function startRepoCardWorktree(
   };
   const setup = options.topicStart ? targetDs.session.pendingRepoSetup : undefined;
   const prepared = setup?.preparedWorktree;
-  const reuse = prepared && prepared.requestedBranch === options.branch
+  const preparedPaths = prepared ? preparedWorktreePaths(prepared) : [];
+  const reuse = prepared && preparedPaths.length === selectedWorktreePaths.length
+    && prepared.requestedBranch === options.branch
     && prepared.sources.length === selectedWorktreePaths.length
     && prepared.sources.every((path, index) => path === selectedWorktreePaths[index])
-    && [prepared.creation.path, ...(prepared.repoDirs ?? [])].every(path => validateWorkingDir(path, locTarget).ok)
+    && [prepared.creation.path, ...preparedPaths].every(path => validateWorkingDir(path, locTarget).ok)
     ? prepared : undefined;
   void (async () => {
     try {
@@ -986,24 +1012,33 @@ function startRepoCardWorktree(
       const journal = setup && targetDs.session.pendingRepoSetup;
       if (journal && !reuse) {
         const old = journal.preparedWorktree;
-        journal.preparedWorktree = { sources: selectedWorktreePaths, requestedBranch: options.branch, creation, repoDirs };
+        journal.preparedWorktree = {
+          sources: selectedWorktreePaths,
+          requestedBranch: options.branch,
+          creation,
+          repoDirs,
+          worktrees: created.map(c => ({ path: c.result.path, branch: c.result.branch })),
+        };
         try { sessionStore.updateSession(targetDs.session); }
         catch (err) {
           journal.preparedWorktree = old;
           logger.warn(`[${tag(targetDs)}] Could not save prepared worktree: ${String(err)}`);
         }
       }
-      // riff：新建的 worktree 分支只存在于本地，远程沙箱克隆不到 → 先推送
-      // 分支指针到远端，riff 任务才能钉住这个新分支。推送失败不阻塞（worker
-      // 推导会按现状回退默认分支并在卡片注入告警），只提示用户。
+      // Riff cannot clone a local-only branch. Fresh creations and restored/rejected
+      // retries both publish every exact per-repository branch before commit+fork;
+      // push remains best-effort, with the existing default-branch warning on failure.
       if (nextSessionUsesRiffBackend(targetDs)) {
-        for (const c of created) {
+        const worktreesToPush = reuse
+          ? await preparedWorktreePushTargets(reuse)
+          : created.map(c => ({ path: c.result.path, branch: c.result.branch }));
+        for (const worktree of worktreesToPush) {
           try {
-            await pushWorktreeBranch(c.result.path, c.result.branch);
+            await pushWorktreeBranch(worktree.path, worktree.branch);
           } catch (e) {
             const errMsg = e instanceof Error ? e.message : String(e);
-            logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${c.result.branch}): ${errMsg}`);
-            await replyWt(t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget), c.result.path);
+            logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${worktree.branch}): ${errMsg}`);
+            await replyWt(t('card.repo.riff_worktree_push_failed', { branch: worktree.branch, error: errMsg }, locTarget), worktree.path);
           }
         }
       }
