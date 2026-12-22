@@ -96,6 +96,13 @@ describe('plugin MCP Gateway', () => {
     expect(resolveBunMcpCommand('bun', [script], {
       standalone: true, aot: false, bun: true, executable: '/host/botmux',
     })).toEqual({ command: '/host/botmux', args: [script], env: { BUN_BE_BUN: '1' } });
+    expect(resolveBunMcpCommand('bun', [script, '--port', '1'], {
+      standalone: true, aot: false, bun: true, executable: '/host/botmux', preloadPath: '/home/u/.botmux/plugin-supervisor/service-preload.cjs',
+    })).toEqual({
+      command: '/host/botmux',
+      args: ['--preload', '/home/u/.botmux/plugin-supervisor/service-preload.cjs', script, '--port', '1'],
+      env: { BUN_BE_BUN: '1' },
+    });
     expect(resolveBunMcpCommand('bun', [script], {
       standalone: true, aot: true, bun: true, executable: '/host/botmux',
     })).toEqual({ command: '/host/botmux', args: ['__external-service', '--no-dotenv', script] });
