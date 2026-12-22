@@ -2327,6 +2327,9 @@ export type ScheduleDeferredTargetState =
  *  execution inputs live here — never mutable run state (lastStatus, nextRunAt,
  *  runStats, repeat, deferredRun itself). */
 export interface ScheduledTaskDeferredContext {
+  /** Frozen so a retry regenerates name-derived titles (e.g. the personal
+   *  topic seed) identically instead of drifting after a rename while parked. */
+  name?: string;
   prompt: string;
   workingDir: string;
   chatId: string;
