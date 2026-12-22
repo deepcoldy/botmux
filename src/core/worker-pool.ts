@@ -6660,12 +6660,13 @@ function sessionAgentConfig(
   recordLaunchModel(ds, model, { reattach: options.reattachLiveBackend === true });
   // Effort is frozen per session, but whether it is *supported* depends on the
   // model this spawn actually uses — which is resolved live above, not frozen.
-  // TraeX's live catalogue owns capability. Claude's launch resolver omits
-  // an incompatible level for this start without clearing the saved choice.
-  // Codex drops only what its table refutes: a level on a model the table does
-  // not know may be catalogue-verified, and the worker's launch check decides.
+  // TraeX's live catalogue owns capability. Claude's and Antigravity's launch
+  // resolvers omit an incompatible level for this start without clearing the
+  // saved choice. Codex drops only what its table refutes: a level on a model
+  // the table does not know may be catalogue-verified, and the worker's launch
+  // check decides.
   if (ds.session.reasoningEffort && !modelChoice.traexAutoModel
-      && ds.session.cliId !== 'traex' && ds.session.cliId !== 'claude-code'
+      && ds.session.cliId !== 'traex' && ds.session.cliId !== 'claude-code' && ds.session.cliId !== 'antigravity'
       && !cliModelMayKeepReasoningEffort(ds.session.cliId, model, ds.session.reasoningEffort)
       && !(config.terminalEffortWriteback && hasConfirmedNativeGrokEffort(ds.session, model))) {
     ds.session.reasoningEffort = undefined;

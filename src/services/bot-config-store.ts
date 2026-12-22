@@ -96,6 +96,7 @@ import {
   isCodexReasoningEffort,
   isConfigurableReasoningCliId,
   reasoningEffortsForCliModel,
+  antigravityModelDisallowsEffortFlag,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
 import {
@@ -855,6 +856,9 @@ async function applyConfigFieldInternal(
   }
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
+  let clearedIncompatibleEffort = false;
+  let committedReasoningEffort: BotConfig['reasoningEffort'];
+  let syncReasoningEffortMemory = false;
   // Authoritative committed qoder value captured under the lock; published to
   // memory in onCommitted so concurrent writes apply in commit order rather than
   // in the (possibly inverted) order their post-lock continuations run.
@@ -863,6 +867,9 @@ async function applyConfigFieldInternal(
   let qoderMemoryPublish = false;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
+    clearedIncompatibleEffort = false;
+    committedReasoningEffort = undefined;
+    syncReasoningEffortMemory = false;
     committedQoderPermissionMode = undefined;
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = false;
@@ -1039,9 +1046,18 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
     // An unrelated field preserves the raw pair, even if config load filters its effort.
+    // When switching model/CLI to an Antigravity model that disallows standalone
+    // --effort (built-in tier / orchestrator / -thinking), clear any inherited
+    // legacy effort on disk and memory instead of rejecting the switch. Explicit
+    // reasoningEffort writes still fail closed.
     if (effortPairWrite && nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
         && !cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)) {
-      return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      if (spec.configKey !== 'reasoningEffort' && nextCliId === 'antigravity'
+          && antigravityModelDisallowsEffortFlag(nextModel)) {
+        clearedIncompatibleEffort = true;
+      } else {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
       ? entry.modelBackendVariant
@@ -1188,7 +1204,16 @@ async function applyConfigFieldInternal(
       delete entry.modelBackendVariant;
     }
     if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
-    if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
+    if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
+    if (effortPairWrite) {
+      // Publish the reconciled effort to live memory in commit order so
+      // switching from a filtered legacy tier model back to an effort-capable
+      // base model restores the persisted effort without requiring a restart.
+      committedReasoningEffort = isConfigurableReasoningCliId(nextCliId) && isCodexReasoningEffort(entry.reasoningEffort)
+        ? entry.reasoningEffort
+        : undefined;
+      syncReasoningEffortMemory = true;
+    }
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
     // Private pane-launch files removed the old deterministic tmux failure, but
     // keep shrinking (including clear) allowed so an already-oversized legacy
@@ -1245,7 +1270,10 @@ async function applyConfigFieldInternal(
         if (!isCodexServiceTierCliId(cliSelection.cliId)) currentConfig.serviceTier = undefined;
         if (!isBackendVariantCliId(cliSelection.cliId)) currentConfig.modelBackendVariant = undefined;
         if (clearedRemoteOptions.modelBackendVariant) currentConfig.modelBackendVariant = undefined;
-        if (clearedRemoteOptions.reasoningEffort) currentConfig.reasoningEffort = undefined;
+        if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) currentConfig.reasoningEffort = undefined;
+      }
+      if (syncReasoningEffortMemory) {
+        getBot(larkAppId).config.reasoningEffort = committedReasoningEffort;
       }
       if (qoderMemoryPublish) {
         const committedBot = getBot(larkAppId);
@@ -1303,7 +1331,7 @@ async function applyConfigFieldInternal(
   // options) is published in onCommitted against the CURRENT registry object.
   // qoderPermissionMode memory is likewise published in onCommitted in order.
   if (!cliSelection && clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
-  if (!cliSelection && clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
+  if (!cliSelection && (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort)) bot.config.reasoningEffort = undefined;
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? cliSelection ? selectionKeyForBot(cliSelection.cliId, cliSelection.wrapperCli, cliSelection.cliLaunchMode) : oldText

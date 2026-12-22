@@ -188,6 +188,7 @@ import {
   isBackendVariantCliId,
   isCodexReasoningCliId,
   isConfigurableReasoningCliId,
+  antigravityModelDisallowsEffortFlag,
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
 import {
@@ -17882,9 +17883,26 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           ? modelBackendVariant
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
+      const entryModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
+      const antigravityModelOrCliChanged = selected.cliId !== entry.cliId || (model || undefined) !== entryModel;
       let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
+      let clearedIncompatibleEffort = false;
+      // When saving an Antigravity bot without explicitly submitting
+      // reasoningEffort:
+      // - If model or CLI changed to a model that disallows standalone --effort,
+      //   auto-clear the inherited legacy effort on disk and memory.
+      // - If neither model nor CLI changed (unrelated edit on legacy bots.json),
+      //   preserve the untouched disk entry while keeping runtime memory clear.
+      // Explicit submissions still fail closed below.
+      if (!reasoningEffortFieldPresent && selected.cliId === 'antigravity'
+          && nextReasoningEffort && antigravityModelDisallowsEffortFlag(model || undefined)) {
+        nextReasoningEffort = undefined;
+        if (antigravityModelOrCliChanged) {
+          clearedIncompatibleEffort = true;
+        }
+      }
       let fixedTraexEfforts: string[] | undefined;
       if (selected.cliId === 'traex' && model.toLowerCase() !== TRAEX_AUTO_MODEL_ID && nextReasoningEffort
         && (nextModelBackendVariant || !cliModelSupportsReasoningEffort('traex', model, nextReasoningEffort))) {
@@ -18036,7 +18054,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         else delete entry.reasoningEffort;
       }
       if (remoteCleared.modelBackendVariant) delete entry.modelBackendVariant;
-      if (remoteCleared.reasoningEffort) delete entry.reasoningEffort;
+      if (remoteCleared.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
       if (!supportsServiceTier) delete entry.serviceTier;
       else if (serviceTierFieldPresent) {
         if (serviceTier) entry.serviceTier = serviceTier;
