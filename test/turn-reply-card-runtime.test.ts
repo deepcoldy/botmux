@@ -86,6 +86,57 @@ describe('reply-card runtime eligibility and recovery', () => {
   });
   afterEach(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
 
+  it.each(['sandbox', 'private'] as const)('keeps the %s delivery fence when freezing a historical card', async fence => {
+    const ds = session();
+    Object.assign(ds.session, { larkAppId: ds.larkAppId, chatType: 'group', scope: 'thread' });
+    const send = vi.fn(async () => 'om_fence');
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode', dispatchAttempt: 4 };
+    await updateTurnReplyCard(ds, key.turnId, { kind: 'start' }, send, { dispatchAttempt: 4 });
+    await updateTurnReplyCard(ds, key.turnId, { kind: 'next_step', nextStep: { text: 'draft', payload: 'p', sig: 's', editable: true } }, send, { dispatchAttempt: 4 });
+    const store = new TurnReplyCardStore(dir);
+    vi.mocked(updateMessage).mockClear();
+    if (fence === 'sandbox') ds.session.sandbox = true;
+    else writeRoleReplyPrivately(ds.larkAppId, ds.chatId, true);
+    await updateTurnReplyCard(ds, key.turnId, { kind: 'next_step_sent', messageId: 'om_fence', payload: 'p', sig: 's', prompt: 'confirmed' }, send, { dispatchAttempt: 4 });
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'draft' });
+    expect(store.read(key)?.nextStep?.sent).toBeUndefined();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    if (fence === 'private') writeRoleReplyPrivately(ds.larkAppId, ds.chatId, false);
+  });
+
+  it.each(['sandbox', 'readIsolation', 'private'] as const)('rechecks %s enabled while a freeze is awaiting preparation', async fence => {
+    const ds = session();
+    Object.assign(ds.session, { larkAppId: ds.larkAppId, chatType: 'group', scope: 'thread' });
+    const send = vi.fn(async () => 'om_wait_fence');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'next_step', nextStep: { text: 'draft', payload: 'p', sig: 's', editable: true } }, send);
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const prepare = TurnReplyCardStore.prototype.prepare;
+    const spy = vi.spyOn(TurnReplyCardStore.prototype, 'prepare').mockImplementation(async function(...args) {
+      const result = await prepare.apply(this, args);
+      entered.resolve();
+      await proceed.promise;
+      return result;
+    });
+    vi.mocked(updateMessage).mockClear();
+    try {
+      const running = updateTurnReplyCard(ds, 'om_mode', { kind: 'next_step_sent', messageId: 'om_wait_fence', payload: 'p', sig: 's', prompt: 'confirmed' }, send);
+      const rejected = expect(running).rejects.toThrow('no longer owns delivery');
+      await entered.promise;
+      if (fence === 'private') writeRoleReplyPrivately(ds.larkAppId, ds.chatId, true);
+      else Object.assign(bot.config, { [fence]: true });
+      proceed.resolve();
+      await rejected;
+      expect(updateMessage).not.toHaveBeenCalled();
+      expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' })?.nextStep?.sent).toBeUndefined();
+    } finally {
+      proceed.resolve(); spy.mockRestore();
+      if (fence === 'private') writeRoleReplyPrivately(ds.larkAppId, ds.chatId, false);
+    }
+  });
+
   it('sanitizes rendered cards, patches and generated overflow while preserving raw transcript facts', async () => {
     const ds = session({ workingDir: '/custom/project' });
     const send = vi.fn(async (_body: string) => 'om_sanitized');

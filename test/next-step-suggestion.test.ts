@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as cardWrites from '../src/core/card-element-writes.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { nextCardSequence } from '../src/core/card-element-writes.js';
 import {
+  holdNextStepSubmission,
   editableSuggestionIsCurrent,
   nextStepIdle,
   noteNextStepCard,
@@ -136,13 +143,14 @@ describe('next-step row placement', () => {
     const gate = new Promise<void>(resolve => { release = resolve; });
     const { io, writes } = fakeIo();
     const insert = io.insert;
-    io.insert = async (...args) => { await gate; return insert(...args); };
+    let started = false;
+    io.insert = async (...args) => { started = true; await gate; return insert(...args); };
     noteNextStepTurnStarted(ds, 'turn-1', io);
     noteNextStepSuggestion(ds, 'turn-1', '继续盯 MR 到合入', io);
     await nextStepIdle(ds);
     // The card settles last: its single write is the only one queued.
     noteNextStepCard(ds, 'turn-1', { kind: 'legacy', messageId: 'om_one' }, io);
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+    await vi.waitFor(() => expect(started).toBe(true));
     noteNextStepTurnStarted(ds, 'turn-2', io);
     release();
     await nextStepIdle(ds);
@@ -461,4 +469,93 @@ describe('editableSuggestionIsCurrent staleness gate', () => {
   ])('rejects %s', (_label, variantFacts, msg) => {
     expect(editableSuggestionIsCurrent(variantFacts, msg)).toBe(false);
   });
+});
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+it('invalidates a legacy insert already queued behind the same card write lock', async () => {
+  const ds = session();
+  const { io, writes } = fakeIo();
+  const messageId = 'om_lock_queue_submission';
+  noteNextStepTurnStarted(ds, 'turn-1', io);
+  noteNextStepCard(ds, 'turn-1', { kind: 'legacy', messageId }, io);
+  await nextStepIdle(ds);
+  const locked = deferred();
+  const unlock = deferred();
+  const blocker = cardWrites.withCardWriteLock(messageId, async () => { locked.resolve(); await unlock.promise; });
+  await locked.promise;
+  const queued = deferred();
+  const serialize = cardWrites.serializeCardWrite;
+  const spy = vi.spyOn(cardWrites, 'serializeCardWrite').mockImplementation((...args) => {
+    const write = serialize(...args);
+    if (args[0] === messageId) queued.resolve();
+    return write;
+  });
+  try {
+    noteNextStepSuggestion(ds, 'turn-1', 'draft', io);
+    await queued.promise;
+    const release = holdNextStepSubmission(ds, messageId, io);
+    noteNextStepTurnStarted(ds, 'turn-2', io);
+    release(true);
+    unlock.resolve();
+    await blocker;
+    await nextStepIdle(ds);
+    expect(writes).toEqual([]);
+  } finally { unlock.resolve(); spy.mockRestore(); }
+});
+
+it.each(['freeze-first', 'guard-mismatch'] as const)('reconciles a unified publication already in flight (%s)', async order => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-next-step-race-'));
+  const store = new TurnReplyCardStore(dir);
+  const ds = session();
+  const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'turn-1' };
+  let body = '';
+  const transport = {
+    beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_racing_unified',
+    patch: async (_message: string, content: string) => { body = content; },
+    render: (record: any) => buildTurnReplyCard(record, { showProcess: true, showToolResults: false }),
+  };
+  const { io } = fakeIo();
+  const publishing = deferred();
+  const proceed = deferred();
+  const card = { kind: 'unified' as const, publish: async (next: any) => {
+    if (next?.text === 'draft2') { publishing.resolve(); await proceed.promise; }
+    await store.update(key, { kind: 'next_step', nextStep: next }, transport);
+  } };
+  try {
+    await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: 'om_root' });
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, transport);
+    noteNextStepTurnStarted(ds, 'turn-1', io);
+    noteNextStepCard(ds, 'turn-1', card, io);
+    noteNextStepSuggestion(ds, 'turn-1', 'draft1', io, true);
+    await nextStepIdle(ds);
+    const first = store.read(key)!.nextStep!;
+    noteNextStepSuggestion(ds, 'turn-1', 'draft2', io, true);
+    await publishing.promise;
+    const release = holdNextStepSubmission(ds, 'om_racing_unified', io);
+    noteNextStepTurnStarted(ds, 'turn-2', io);
+    if (order === 'guard-mismatch') {
+      proceed.resolve();
+      await nextStepIdle(ds);
+    }
+    const frozen = await store.update(key, { kind: 'next_step_sent', messageId: 'om_racing_unified',
+      payload: first.payload, sig: first.sig, prompt: 'confirmed draft1' }, transport);
+    release(frozen.record.nextStep?.sent === true);
+    proceed.resolve();
+    await nextStepIdle(ds);
+    if (order === 'freeze-first') {
+      expect(store.read(key)?.nextStep).toMatchObject({ text: 'confirmed draft1', payload: first.payload, sent: true });
+      expect(body).not.toContain('botmux_next_step_prompt');
+      expect(body).toContain('confirmed draft1');
+    } else {
+      expect(frozen.delivered).toBe(false);
+      expect(frozen.record.nextStep?.sent).toBeUndefined();
+      expect(store.read(key)?.nextStep).toBeUndefined();
+      expect(body).not.toContain('botmux_next_step');
+    }
+  } finally { proceed.resolve(); rmSync(dir, { recursive: true, force: true }); }
 });
