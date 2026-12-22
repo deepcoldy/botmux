@@ -118,7 +118,7 @@ import {
   parseByteRange,
 } from './decision-board/files.js';
 import type { CodexCleanupReleaseTicket } from '../services/codex-cleanup-release.js';
-import { botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
+import { CODEX_AGENTS_OVERRIDE_FILE, botHomeForSessionDataDir, botUsesIsolatedCodexHome, hasReadableHostCodexAgents, hostCodexAgentsPath, hostCodexConfigPath, isolatedCodexAgentsPath, isolatedCodexConfigPath, resyncIsolatedCodexConfig } from '../services/codex-isolated-config.js';
 import { readTurnRegistration } from './trigger-registration.js';
 import { lookupTurnResultRequest } from './turn-result-routes.js';
 import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, previewTaskCalendar } from '../services/work-calendar.js';
@@ -19351,6 +19351,8 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
   const hostPath = hostCodexConfigPath();
   const agentsPath = isolatedCodexAgentsPath(config.session.dataDir, cachedLarkAppId);
   const hostAgentsPath = hostCodexAgentsPath();
+  const agentsOverridePath = isolatedCodexAgentsPath(config.session.dataDir, cachedLarkAppId, CODEX_AGENTS_OVERRIDE_FILE);
+  const hostAgentsOverridePath = hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE);
   jsonRes(res, 200, {
     ok: true,
     isolated: botUsesIsolatedCodexHome(cfg),
@@ -19362,22 +19364,31 @@ ipcRoute('GET', '/api/bot-codex-config', requireBoundBot(async (_req, res) => {
     agentsExists: existsSync(agentsPath),
     hostAgentsPath,
     hostAgentsExists: hasReadableHostCodexAgents(hostAgentsPath),
+    agentsOverridePath,
+    agentsOverrideExists: existsSync(agentsOverridePath),
+    hostAgentsOverridePath,
+    hostAgentsOverrideExists: hasReadableHostCodexAgents(hostAgentsOverridePath),
   });
 }));
 
 // POST /api/bot-codex-config/resync — back the per-bot config.toml up to
 // `config.toml.bak-<timestamp>` and replace it with the host copy (both 0600);
-// AGENTS.md likewise when the host has one.
+// Both instruction files likewise when present on the host.
 // Only for bots whose new sessions use the isolated CODEX_HOME; running
 // sessions keep the config their Codex already loaded.
 ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res) => {
   const appId = cachedLarkAppId;
   let expectedHostAgents: boolean | undefined;
+  let expectedHostAgentsOverride: boolean | undefined;
   try {
-    const body = await readJsonBody<{ expectedHostAgents?: unknown }>(req, 4096);
+    const body = await readJsonBody<{ expectedHostAgents?: unknown; expectedHostAgentsOverride?: unknown }>(req, 4096);
     if (body?.expectedHostAgents !== undefined) {
       if (typeof body.expectedHostAgents !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents' });
       expectedHostAgents = body.expectedHostAgents;
+    }
+    if (body?.expectedHostAgentsOverride !== undefined) {
+      if (typeof body.expectedHostAgentsOverride !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'invalid_expected_host_agents_override' });
+      expectedHostAgentsOverride = body.expectedHostAgentsOverride;
     }
   } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
   if (cachedLarkAppId !== appId) return jsonRes(res, 409, { ok: false, error: 'bot_binding_changed' });
@@ -19396,6 +19407,7 @@ ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res
     const result = resyncIsolatedCodexConfig({
       botHome: botHomeForSessionDataDir(config.session.dataDir, appId),
       expectedHostAgents,
+      expectedHostAgentsOverride,
       stripHostExtensions,
     });
     if (!result.ok) {
