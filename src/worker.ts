@@ -53510,6 +53510,12 @@ async function spawnCliBody(
   // Older callers interpret this retired flag as a required socket contract.
   // Never let a stale daemon environment poison an unprotected CLI launch.
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
+  // TMates Managed Agent was removed. Its profile path points at a private file
+  // holding a JWT; strip it from BOTH the inherited daemon env and the per-bot
+  // env for every launch, including bots that migrated to another adapter, so
+  // the legacy credential path cannot leak into a different CLI's child.
+  delete childEnv.TMATES_BOT_PROFILE;
+  delete perBotInjectEnv.TMATES_BOT_PROFILE;
   applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
   const runtimeBinding = workerSessionEventScope?.contextBinding();

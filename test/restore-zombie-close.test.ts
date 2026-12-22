@@ -2449,3 +2449,76 @@ describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
     expect(forkWorker).not.toHaveBeenCalled();
   });
 });
+
+describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => {
+  function seedLegacyTMates(root: string, mode: 'provider' | 'wrapper' = 'provider') {
+    const s = makeActivePersistentSession(root);
+    s.backendType = 'remote-runner';
+    s.cliId = 'remote-runner';
+    s.wrapperCli = 'botmux tmates-runner';
+    if (mode === 'provider') {
+      s.remoteBackendState = { version: 1, provider: 'tmates', generation: 2, remoteSessionId: 'tmates-r9' };
+    } else {
+      s.remoteBackendState = undefined;
+      s.cliLaunchSnapshot = { wrapperCli: 'botmux tmates-runner' } as never;
+    }
+    sessionStore.updateSession(s);
+    sessionStore.init('app_test');
+    return s;
+  }
+
+  it('retires a provider=tmates row, closes it, skips registration and returns a notice', async () => {
+    const s = seedLegacyTMates('om_tmates_provider');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(closeSession).mockImplementationOnce(async (sid: string) => {
+      sessionStore.closeSession(sid);
+      return {
+        ok: true, outcome: 'closed_with_residual', alreadyClosed: false, known: true,
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: 'tmates-r9' },
+      } as never;
+    });
+
+    const notices = await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledWith(s.sessionId);
+    expect(map.size).toBe(0);
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({
+      sessionId: s.sessionId,
+      chatId: 'oc_chat1',
+      remoteTaskId: 'tmates-r9',
+    });
+  });
+
+  it('retires a wrapper-only legacy row and reports no remote id', async () => {
+    const s = seedLegacyTMates('om_tmates_wrapper', 'wrapper');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(closeSession).mockImplementationOnce(async (sid: string) => {
+      sessionStore.closeSession(sid);
+      return { ok: true, outcome: 'closed_with_residual', alreadyClosed: false, known: true } as never;
+    });
+
+    const notices = await restoreActiveSessions(map);
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId });
+    expect((legacy[0] as { remoteTaskId?: string }).remoteTaskId).toBeUndefined();
+  });
+
+  it('quarantines instead of notifying when the retirement close is refused', async () => {
+    const s = seedLegacyTMates('om_tmates_refused');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_missing' } as never);
+
+    const notices = await restoreActiveSessions(map);
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(0);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
+  });
+});

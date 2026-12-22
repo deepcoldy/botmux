@@ -193,6 +193,11 @@ import {
   reconcilePrincipalLaneRecovery,
   type PrincipalLaneStartupNotice,
 } from './principal-lane-recovery.js';
+import {
+  legacyTMatesRemoteTaskId,
+  sessionIsLegacyTMates,
+  type LegacyTMatesRetirementStartupNotice,
+} from './legacy-tmates.js';
 
 export { getAttachmentsDir } from './attachment-path.js';
 
@@ -4171,7 +4176,7 @@ export async function restoreActiveSessions(
   activeSessions: Map<string, DaemonSession>,
   quarantinedSessionIds: ReadonlySet<string> = new Set(),
   options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined } = {},
-): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
+): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice | LegacyTMatesRetirementStartupNotice> | undefined> {
   // Every successful restore, including an empty/fully quarantined snapshot,
   // completes capacity initialization. Keep this outside the restore body so
   // a new early return cannot silently leave the durable queue paused. Do not
@@ -4190,7 +4195,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   activeSessions: Map<string, DaemonSession>,
   quarantinedSessionIds: ReadonlySet<string>,
   options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined },
-): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
+): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice | LegacyTMatesRetirementStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
   for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
   for (const session of sessions) {
@@ -4261,6 +4266,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // fail-closed containment shape as XPI shared-cwd recovery below.
   const principalLaneStartupNotices: PrincipalLaneStartupNotice[] = [];
   const principalLaneQuarantined = new Set<string>();
+  // Legacy TMates rows retired during this restore pass; delivered after the IM
+  // dispatcher is up (same boundary as the other startup notices).
+  const legacyTMatesNotices: LegacyTMatesRetirementStartupNotice[] = [];
   for (let activeIndex = 0; activeIndex < active.length; activeIndex++) {
     const session = active[activeIndex]!;
     if (!session.principalLane
@@ -4447,6 +4455,51 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // rebuild or later close it as a collision loser.
     if (runtimeWinnerFor(session.sessionId)) {
       logger.debug(`[${session.sessionId.substring(0, 8)}] Already registered by live runtime during restore; skipping snapshot row`);
+      continue;
+    }
+    // Legacy TMates rows: the integration and its cancel protocol are removed.
+    // Retire the LOCAL row through the normal close transaction (the remote-runner
+    // prepare returns a deterministic remote residual instead of waking a runner
+    // that can no longer handshake), record a startup notice, and skip
+    // registration/reattach. The close is idempotent: a crash before commit leaves
+    // the row active and this retries next boot; after commit status=closed and
+    // the row is filtered out by the active list. History/transcript are kept.
+    if (sessionIsLegacyTMates(session)) {
+      const remoteTaskId = legacyTMatesRemoteTaskId(session);
+      try {
+        const retired = await closeSession(session.sessionId);
+        if (retired?.ok) {
+          legacyTMatesNotices.push({
+            kind: 'legacy_tmates_retirement',
+            sessionId: session.sessionId,
+            larkAppId: session.larkAppId,
+            chatId: session.chatId,
+            ...(session.rootMessageId ? { rootMessageId: session.rootMessageId } : {}),
+            ...(remoteTaskId ? { remoteTaskId } : {}),
+          });
+          logger.warn(
+            `[${session.sessionId.substring(0, 8)}] Restored legacy TMates session retired locally`
+            + ` (remote task not cancellable${remoteTaskId ? ` ${remoteTaskId}` : ''})`,
+          );
+        } else {
+          // Do not loop forever or register a broken reattach: keep the row
+          // active but quarantine it for operator inspection, matching the
+          // other un-recoverable restore rows.
+          logger.error(
+            `[${session.sessionId.substring(0, 8)}] Legacy TMates retirement close refused: `
+            + `${retired?.error ?? 'no_result'}; quarantining row`,
+          );
+          quarantineUnregisteredRestoreSession(session, 'legacy_tmates_retirement_failed');
+        }
+      } catch (err) {
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] Legacy TMates retirement threw; quarantining row: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+        try {
+          quarantineUnregisteredRestoreSession(session, 'legacy_tmates_retirement_failed');
+        } catch { /* quarantine is best-effort; the row stays on disk */ }
+      }
       continue;
     }
     // Principal lanes share one visible Lark chat anchor but must never share
@@ -5544,7 +5597,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
 
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
-  const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
+  const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices, ...legacyTMatesNotices];
   return startupNotices.length > 0 ? startupNotices : undefined;
 }
 

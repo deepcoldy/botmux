@@ -164,8 +164,11 @@ const CONSUMERS: Record<string, Rule> = {
   'core/session-manager.ts::restoreActiveSessionsBeforeCapacityReady::closeSession': {
     category: 'background',
     why: 'Restore CLI-mismatch and durable prepared-Mojo recovery: a refusal '
-      + 'quarantines the row instead of leaving it active-but-unregistered.',
-    count: 2,
+      + 'quarantines the row instead of leaving it active-but-unregistered. '
+      + 'The legacy TMates retirement call accepts its closed_with_residual '
+      + 'result and emits a startup notice (local-closed vs remote-still-running); '
+      + 'a refusal/throw quarantines the row.',
+    count: 3,
   },
   'core/session-manager.ts::resumeSession::closeSession': {
     category: 'user_surface',

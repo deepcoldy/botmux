@@ -374,6 +374,11 @@ import {
   isSharedAdoptSession,
 } from './shared-adopt.js';
 import { closeResidualClause } from './close-residual.js';
+import {
+  LEGACY_TMATES_RESIDUAL_REASON,
+  legacyTMatesRemoteTaskId,
+  sessionIsLegacyTMates,
+} from './legacy-tmates.js';
 import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
@@ -15566,6 +15571,27 @@ async function prepareRemoteRunnerExplicitClose(
       effect: 'not_dispatched',
     };
   }
+  // Legacy TMates rows: the integration and its remote cancel protocol were
+  // removed. No worker/control plane can handshake or cancel the cloud task, so
+  // the normal wake would fail closed with remote_runner_worker_missing forever
+  // and leave the row stuck active. Retire the LOCAL row deterministically and
+  // report a REMOTE residual (the task may still run) instead. Keyed on the
+  // persisted session signature only, so migrated bots' new sessions never match.
+  if (sessionIsLegacyTMates(session)) {
+    const taskId = legacyTMatesRemoteTaskId(session);
+    logger.warn(
+      `[${session.sessionId.substring(0, 8)}] Retiring legacy TMates session locally; `
+      + `remote task cannot be cancelled by this version${taskId ? ` (${taskId})` : ''}`,
+    );
+    return {
+      ok: true,
+      ...(taskId ? { taskId } : {}),
+      residual: {
+        reason: LEGACY_TMATES_RESIDUAL_REASON,
+        ...(taskId ? { taskId } : {}),
+      },
+    };
+  }
   if (!ds || !ownsControl() || !remoteRunnerCloseWorkerReady(ds)) {
     if (!ds) {
       return {
@@ -19536,7 +19562,8 @@ export interface CloseResidual {
   reason:
     | 'mojo_lineage_quarantined'
     | 'local_subtree_unprovable_on_platform'
-    | 'local_subtree_boundary_unproven';
+    | 'local_subtree_boundary_unproven'
+    | 'legacy_tmates_integration_removed';
   /** Present only for a REMOTE residual; a local one has no remote id to name. */
   taskId?: string;
 }
@@ -19963,9 +19990,12 @@ async function closeSessionBody(
         ...(opts?.workspaceRetirement ? { workspaceRetirement: opts.workspaceRetirement } : {}),
         ...(prepared.parkMojoLineage ? { parkMojoLineage: prepared.parkMojoLineage } : {}),
         // Park a LOCAL residual so an idempotent re-close still reports it — the
-        // journal (its runtime home) is wiped by this same transaction.
+        // journal (its runtime home) is wiped by this same transaction. Remote
+        // residuals (incl. legacy TMates) are not local-subtree proofs and must
+        // not be parked into the local-residual union.
         ...(prepared.residual
-          && prepared.residual.reason !== 'mojo_lineage_quarantined'
+          && (prepared.residual.reason === 'local_subtree_unprovable_on_platform'
+              || prepared.residual.reason === 'local_subtree_boundary_unproven')
           ? { parkLocalResidual: prepared.residual.reason }
           : {}),
         ...(isOwnedRiffClose || clearMojoLineage || prepared.parkMojoLineage
@@ -20492,7 +20522,9 @@ async function closeSessionBody(
   const closeResidual = isOwnedMojoClose
     ? (mojoCloseResidualForRow(sessionStore.getOwnedSession(sessionId) ?? stored ?? ds?.session)
       ?? prepared.residual)
-    : undefined;
+    // Keep the pre-existing remote-runner result shape unchanged except for the
+    // legacy TMates retirement, whose remote residual must reach the caller.
+    : prepared.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON ? prepared.residual : undefined;
   if (closeResidual) {
     return {
       ok: true,

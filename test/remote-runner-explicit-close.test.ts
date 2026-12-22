@@ -465,6 +465,82 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('active');
   });
 
+  it('retires a worker-less legacy tmates row locally as a remote residual without waking', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 3,
+      remoteSessionId: 'tmates-rs-1',
+    };
+    sessionStore.updateSession(ds.session);
+    const wake = vi.fn(async () => false);
+    __testOnly_setRemoteRunnerExplicitCloseWake(wake);
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: 'tmates-rs-1' },
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it('retires a legacy tmates row identified by its frozen wrapper when provider state is gone', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = undefined;
+    ds.session.wrapperCli = 'botmux tmates-runner';
+    ds.session.cliLaunchSnapshot = { wrapperCli: 'botmux tmates-runner' } as never;
+    sessionStore.updateSession(ds.session);
+    __testOnly_setRemoteRunnerExplicitCloseWake(async () => false);
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed' },
+    });
+    expect((result as { residual?: { taskId?: string } }).residual?.taskId).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+  });
+
+  it('retires a legacy tmates row through the worker-less restore path (no registered ds)', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 1,
+      remoteSessionId: 'tmates-restore-1',
+    };
+    sessionStore.updateSession(ds.session);
+    // Simulate startup restore: the row is persisted but no runtime owner is
+    // registered yet, so closeSessionBody loads `stored` and must still retire.
+    setActiveSessionsRegistry(new Map());
+
+    const result = await closeSession(ds.session.sessionId, { explicitClose: true });
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: 'tmates-restore-1' },
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+  });
+
+  it('does not retire a migrated remote-runner session whose wrapper is not legacy tmates', async () => {
+    const { ds } = createFixture(false);
+    ds.session.wrapperCli = 'botmux';
+    ds.session.cliLaunchSnapshot = { wrapperCli: 'botmux' } as never;
+    sessionStore.updateSession(ds.session);
+    __testOnly_setRemoteRunnerExplicitCloseWake(async () => false);
+
+    await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({
+      ok: false,
+      error: 'remote_runner_worker_missing',
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('active');
+  });
+
   it('wakes a control-only worker before closing a dormant remote session', async () => {
     const { ds } = createFixture(false);
     const wake = vi.fn(async (target: DaemonSession) => {

@@ -463,3 +463,49 @@ describe('worker wrapperCli + sandbox:oncall startup & Codex home isolation', ()
     expect(h.builtLaunches).toEqual([]);
   });
 });
+
+describe('retired TMates env stripping in real spawnCliBody', () => {
+  it('removes TMATES_BOT_PROFILE from inherited and per-bot layers before merge', async () => {
+    const root = tmp();
+    const hostHome = join(root, 'host');
+    mkdirSync(hostHome, { recursive: true });
+    const h = buildSpawnScope({ root, hostHome });
+    // Inherited daemon env layer carries the legacy profile path + JWT reference.
+    h.env.TMATES_BOT_PROFILE = '/ambient/tmates.json';
+    // Per-bot bots.json env layer carries its own value.
+    h.scope.botInjectedEnv = () => ({ TMATES_BOT_PROFILE: '/private/config/tmates.json', SAFE_KEY: 'ok' });
+
+    const merged: Array<{ base: Record<string, unknown>; botEnv: Record<string, unknown>; effective: Record<string, unknown> }> = [];
+    const realBuild = h.scope.buildEffectiveChildEnv;
+    h.scope.buildEffectiveChildEnv = (opts: { base: Record<string, unknown>; botEnv: Record<string, unknown> }) => {
+      const effective = realBuild(opts);
+      merged.push({ base: opts.base, botEnv: opts.botEnv, effective });
+      return effective;
+    };
+
+    // The spawn body is expected to stop at the stubbed reconcile gate; the env
+    // merge happens before that, so a rejection is fine for this assertion.
+    await h.spawnCliBody({
+      type: 'init',
+      sessionId: 'sess-tmates-env',
+      chatId: 'oc_1',
+      rootMessageId: 'om_1',
+      workingDir: h.work,
+      cliId: 'codex',
+      wrapperCli: 'ttadk codex',
+      backendType: 'tmux',
+      prompt: 'hi',
+      larkAppId: 'cli_tmates_env',
+      larkAppSecret: 'sec',
+    }).catch(() => undefined);
+
+    expect(merged.length).toBeGreaterThan(0);
+    for (const call of merged) {
+      expect(call.base.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(call.botEnv.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(call.effective.TMATES_BOT_PROFILE).toBeUndefined();
+      // Unrelated env still flows through.
+      expect(call.botEnv.SAFE_KEY).toBe('ok');
+    }
+  });
+});

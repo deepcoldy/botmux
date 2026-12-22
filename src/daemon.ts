@@ -1169,6 +1169,10 @@ import {
   type XpiSharedCwdDispatchUnknownStartupNotice,
   type XpiSharedCwdStartupNotice,
 } from './core/xpi-shared-cwd-admission.js';
+import {
+  legacyTMatesStartupNoticeText,
+  type LegacyTMatesRetirementStartupNotice,
+} from './core/legacy-tmates.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -1913,11 +1917,11 @@ function scheduleRestoredStreamingCardStatusAlignment(larkAppId: string, restore
 
 async function restoreSessionsAndScheduleStartupRecovery(opts: {
   larkAppId: string;
-  restoreSessions: () => Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined>;
+  restoreSessions: () => Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice | LegacyTMatesRetirementStartupNotice> | undefined>;
   markSessionsRestored: () => void;
   driveRestoredXpiGroup: (groupId: string) => void;
   driveRestoredPrincipalLane: (ds: DaemonSession) => void;
-}): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice>> {
+}): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice | LegacyTMatesRetirementStartupNotice>> {
   const restoredQuarantineNotices = await opts.restoreSessions();
   for (const ds of activeSessions.values()) {
     if (ds.larkAppId === opts.larkAppId) {
@@ -28363,6 +28367,33 @@ async function notifyPrincipalLaneRecoveryQuarantine(
 
 export const __testOnly_notifyPrincipalLaneDispatchUnknown = notifyPrincipalLaneDispatchUnknown;
 
+async function notifyLegacyTMatesRetirement(
+  larkAppId: string,
+  notice: LegacyTMatesRetirementStartupNotice,
+  reply: typeof sessionReply = sessionReply,
+): Promise<void> {
+  try {
+    const session = sessionStore.getOwnedSession(notice.sessionId);
+    const anchor = (session ? storedSessionAnchorId(session) : undefined)
+      || notice.rootMessageId || notice.chatId || session?.chatId || '';
+    if (!anchor) return;
+    await reply(
+      anchor,
+      legacyTMatesStartupNoticeText(notice.remoteTaskId),
+      'text',
+      notice.larkAppId ?? larkAppId,
+    );
+  } catch (error) {
+    // The local row is already closed atomically; a failed proactive ping must
+    // not disturb startup. The residual remains visible on the closed session
+    // and on a later /close.
+    logger.warn(
+      `[legacy-tmates] retirement notice failed session=${notice.sessionId.slice(0, 8)}: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 async function notifyXpiSharedCwdDispatchUnknown(
   larkAppId: string,
   notice: XpiSharedCwdDispatchUnknownStartupNotice,
@@ -44813,7 +44844,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // while the daemon is still assembling its inbound/outbound channel state.
   queueMicrotask(() => {
     for (const notice of startupXpiQuarantineNotices) {
-      if ('kind' in notice && notice.kind === 'principal_lane_dispatch_unknown') {
+      if ('kind' in notice && notice.kind === 'legacy_tmates_retirement') {
+        void notifyLegacyTMatesRetirement(cfg.larkAppId, notice);
+      } else if ('kind' in notice && notice.kind === 'principal_lane_dispatch_unknown') {
         void notifyPrincipalLaneDispatchUnknown(cfg.larkAppId, notice);
       } else if ('kind' in notice && notice.kind === 'principal_lane_recovery_quarantine') {
         void notifyPrincipalLaneRecoveryQuarantine(cfg.larkAppId, notice);

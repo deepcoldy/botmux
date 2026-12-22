@@ -65,7 +65,8 @@ import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './p
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
-import { closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
+import { closeResidualClause, closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
+import { LEGACY_TMATES_RESIDUAL_REASON } from './legacy-tmates.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
 import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
@@ -4631,12 +4632,21 @@ export async function handleCommand(
             break;
           }
           if (closed.status === 'closed_with_residual') {
+            const isLegacyTMates = closed.residual.reason === LEGACY_TMATES_RESIDUAL_REASON;
             const isLocal = closeResidualIsLocal(closed.residual);
             logger.warn(
               `[${logTag}] session closed locally with residual (${closed.residual.reason}); `
               + `${isLocal ? 'local host subtree unproven' : `remote lineage ${closed.residual.taskId} NOT cancelled`}; `
               + 'manual cleanup required',
             );
+            if (isLegacyTMates) {
+              await sessionReply(
+                rootId,
+                '✅ 会话已在本地关闭，聊天记录保留。\n'
+                + `⚠️ ${closeResidualClause(closed.residual)}`,
+              );
+              break;
+            }
             await sessionReply(
               rootId,
               isLocal

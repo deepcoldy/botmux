@@ -6,6 +6,7 @@ import { locateExecutable } from '../utils/executable.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { parseWrapperCli } from './cli-selection.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
+import { isLegacyTMatesWrapper, legacyTMatesUnavailableReason } from '../core/legacy-tmates.js';
 
 export interface CliAvailabilityInput {
   cliId: CliId;
@@ -127,6 +128,16 @@ export function checkCliAvailability(
   input: CliAvailabilityInput,
   opts: { shellFallback?: boolean } = {},
 ): CliAvailability {
+  // The bare `botmux` binary exists, but the removed `tmates-runner`
+  // subcommand cannot serve a handshake; report unavailable with a migration
+  // diagnostic instead of a false positive from the wrapper's first token.
+  if (isLegacyTMatesWrapper(input.wrapperCli)) {
+    return {
+      available: false,
+      localExecutableRequired: true,
+      reason: legacyTMatesUnavailableReason(),
+    };
+  }
   if (input.cliLaunchMode === 'forge-traex') {
     if (input.cliId !== 'traex') {
       return {
@@ -163,6 +174,14 @@ export async function checkCliAvailabilityAsync(
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; shellFallback?: boolean } = {},
 ): Promise<CliAvailabilityProbe> {
   const env = opts.env ?? process.env;
+  if (isLegacyTMatesWrapper(input.wrapperCli)) {
+    return {
+      available: false,
+      localExecutableRequired: true,
+      status: 'unavailable',
+      reason: legacyTMatesUnavailableReason(),
+    };
+  }
   const check = async (command: string | undefined): Promise<CliAvailabilityProbe> => {
     if (!command) return { available: true, localExecutableRequired: false, status: 'available' };
     let found = locateExecutable(command, env);

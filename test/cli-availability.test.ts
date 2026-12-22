@@ -519,3 +519,36 @@ describe('whether a daemon that cannot launch its CLI stays out of Feishu event 
     expect(sleep).not.toHaveBeenCalled();
   });
 });
+
+describe('legacy TMates wrapper availability (PR #5995 retirement)', () => {
+  const legacyInput = { cliId: 'remote-runner' as const, wrapperCli: 'botmux tmates-runner' };
+
+  it('reports the removed wrapper unavailable with a migration reason (sync)', () => {
+    const result = checkCliAvailability(legacyInput, { shellFallback: false });
+    expect(result.available).toBe(false);
+    expect(result.reason).toContain('TMates');
+    expect(result.reason).toContain('切换');
+  });
+
+  it('reports the removed wrapper unavailable (async probe)', async () => {
+    const result = await checkCliAvailabilityAsync(legacyInput);
+    expect(result.available).toBe(false);
+    expect(result.status).toBe('unavailable');
+    expect(result.reason).toContain('tmates-runner');
+  });
+
+  it('preliminary probe also flags it unavailable', () => {
+    const result = preliminaryCliAvailability(legacyInput);
+    expect(result.available).toBe(false);
+  });
+
+  it('does not flag a generic botmux wrapper as TMates', () => {
+    const result = checkCliAvailability({ cliId: 'remote-runner' as const, wrapperCli: 'botmux remote-runner' }, { shellFallback: false });
+    expect(result.reason ?? '').not.toContain('TMates Managed Agent 集成已移除');
+  });
+
+  it('recognizes surrounding whitespace in the legacy wrapper', () => {
+    const result = checkCliAvailability({ ...legacyInput, wrapperCli: '  botmux tmates-runner  ' }, { shellFallback: false });
+    expect(result.available).toBe(false);
+  });
+});
