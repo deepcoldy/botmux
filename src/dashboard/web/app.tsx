@@ -2092,8 +2092,14 @@ void (async () => {
   if (firstPaintGraceTimer) clearTimeout(firstPaintGraceTimer);
   await ensureDashboardLocale(ui.locale).catch(() => { /* fallback keys/zh */ });
   renderShell({ sync: true });
-  // If the grace path painted before auth settled, re-render when it does.
-  void authStateReady.then(() => renderShell());
+  // Route/bootstrap keep the baseline auth-gated ordering: resolve identity
+  // before runDashboardStartup mounts a route. The optimistic `isAuthed=true`
+  // default must not let a management deep-link mount while identity is still
+  // unknown (the grace path painted the shell early). The shell is already on
+  // screen, so a hung settings read blocks only route content, not the whole
+  // dashboard; once identity lands, re-render and mount the correct gate.
+  await authStateReady;
+  renderShell();
 
   ui.on(() => {
     renderShell();
