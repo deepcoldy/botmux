@@ -74,6 +74,8 @@ interface Leftover {
 }
 
 interface State {
+  submissionRevision?: number;
+  pendingSubmissions?: Set<string>;
   /** Newest turn this session admitted (or settled, when no start was seen). */
   turnId?: string;
   /** That turn's last card, once settled. */
@@ -213,6 +215,24 @@ export function nextStepIdle(ds: DaemonSession): Promise<void> {
   return states.get(ds)?.chain ?? Promise.resolve();
 }
 
+/** Hold the clicked row while admission starts the next turn. */
+export function holdNextStepSubmission(ds: DaemonSession, messageId: string, io: NextStepIo): (sent: boolean) => void {
+  const state = stateFor(ds);
+  const pending = state.pendingSubmissions ??= new Set();
+  state.submissionRevision = (state.submissionRevision ?? 0) + 1;
+  pending.add(messageId);
+  const matches = (shown: Shown) => shown.card.kind === 'unified'
+    || (shown.card.kind === 'legacy' && shown.card.messageId === messageId);
+  return sent => {
+    pending.delete(messageId);
+    if (sent) {
+      if (state.shown && matches(state.shown)) state.shown = undefined;
+      state.leftovers = state.leftovers.filter(item => !matches(item.shown));
+    }
+    reconcile(ds, io);
+  };
+}
+
 function reconcile(ds: DaemonSession, io: NextStepIo): void {
   const state = stateFor(ds);
   state.chain = state.chain
@@ -263,7 +283,10 @@ async function retryLeftovers(ds: DaemonSession, state: State, io: NextStepIo): 
 }
 
 async function apply(ds: DaemonSession, state: State, io: NextStepIo): Promise<void> {
+  if (state.pendingSubmissions?.size) return;
+  const revision = state.submissionRevision;
   await retryLeftovers(ds, state, io);
+  if (state.pendingSubmissions?.size || state.submissionRevision !== revision) return;
   const turnId = state.turnId;
   const card = state.card && (!state.cardTurnId || sameMergedTurnGroup(ds, state.cardTurnId, turnId))
     ? state.card
@@ -283,12 +306,16 @@ async function apply(ds: DaemonSession, state: State, io: NextStepIo): Promise<v
     return;
   }
   const next: NextStepButton = { text: desired, ...token, ...(editable ? { editable: true } : {}) };
+  const current = () => !state.pendingSubmissions?.size && state.submissionRevision === revision
+    && state.turnId === turnId && sameCard(state.card, card);
+  if (!current()) return;
   if (card.kind === 'unified') {
     // Recorded before the write: the record may be persisted (and replayed by
     // recovery) even when its PATCH fails, so the next turn must clear it.
-    state.shown = { turnId, card, text: desired, confirmed: false };
+    const shown: Shown = { turnId, card, text: desired, confirmed: false };
+    state.shown = shown;
     await card.publish(next);
-    state.shown.confirmed = true;
+    if (state.shown === shown) shown.confirmed = true;
     io.info?.(`${tag(ds)}: row shown for ${short(turnId)}`);
     return;
   }
@@ -308,12 +335,16 @@ async function apply(ds: DaemonSession, state: State, io: NextStepIo): Promise<v
       return;
     }
   }
+  if (!current()) return;
   // Recorded before the write, for the same reason as above.
-  state.shown = { turnId, card, text: desired, cardId, confirmed: false };
+  const shown: Shown = { turnId, card, text: desired, cardId, confirmed: false };
+  state.shown = shown;
   const write = placement;
-  await serializeCardWrite(messageId, io.now, sequence => write.kind === 'present'
-    ? io.replace(ds, cardId, messageId, element, sequence, writeUuid(messageId, 'replace', sequence))
-    : io.insert(ds, cardId, messageId, write.placement, element, sequence, writeUuid(messageId, 'insert', sequence)));
-  state.shown.confirmed = true;
+  await serializeCardWrite(messageId, io.now, async sequence => {
+    if (!current()) return;
+    if (write.kind === 'present') await io.replace(ds, cardId, messageId, element, sequence, writeUuid(messageId, 'replace', sequence));
+    else await io.insert(ds, cardId, messageId, write.placement, element, sequence, writeUuid(messageId, 'insert', sequence));
+    if (state.shown === shown) shown.confirmed = true;
+  });
   io.info?.(`${tag(ds)}: row ${write.kind === 'present' ? 'updated' : 'placed'} on ${messageId} for ${short(turnId)}`);
 }
