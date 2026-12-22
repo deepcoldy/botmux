@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnBunScript } from './helpers/ts-runner.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 // Regression for the pty → hc migration wiring: the daemon normalizes the retired
@@ -73,9 +73,11 @@ async function spawnInitAndCollect(opts: {
     logs,
     cleanup: () => {
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
-      // Scoped to this test's private tmux root with inherited TMUX stripped;
-      // never signals the caller's server.
-      spawnSync('tmux', ['kill-server'], { env: privateTmuxEnv(tmuxTmp), stdio: 'ignore', timeout: 5000 });
+      // The successful worker publishes socketName='botmux'; a bare kill-server
+      // only signals the default socket. Kill both managed sockets (settled) and
+      // only then remove the private root.
+      const failures = cleanupPrivateTmuxRoot(tmuxTmp, privateTmuxEnv(tmuxTmp), ['default', 'botmux']);
+      if (failures.length) process.stderr.write(`[legacy-pty test] tmux cleanup: ${failures.join('; ')}\n`);
       rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     },
   };

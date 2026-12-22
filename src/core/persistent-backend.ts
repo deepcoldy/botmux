@@ -140,6 +140,36 @@ export function resolveSpawnBackendWithOrigin(sources: readonly SpawnBackendSour
 }
 
 /**
+ * Origin-aware twin of {@link resolvePairedSpawnBackendType}. Pairing can rewrite
+ * the backend AFTER precedence (e.g. a local OSC CLI paired with a remote `riff`
+ * bot falls back to the daemon default). In that fallback the final backend is the
+ * default source, so the legacy-pty origin must be re-bound to THAT source rather
+ * than kept from the rejected remote choice. `sources` order is
+ * [session, bot, daemonDefault].
+ */
+export function resolvePairedSpawnWithOrigin(
+  cliId: string,
+  sources: readonly SpawnBackendSource[],
+  defaultType: string,
+): ResolvedSpawnBackend {
+  const resolved = resolveSpawnBackendWithOrigin(sources);
+  if (isRemoteBackendId(cliId)) return { backendType: cliId as BackendType, legacyPty: false };
+  const localDefault = defaultType === 'pty' ? 'hc' : defaultType;
+  // resolveSpawnBackendWithOrigin already normalized any `pty` to `hc`.
+  const localResolved: string = resolved.backendType;
+  if (isRemoteBackendId(localResolved)) {
+    if (!isRemoteBackendId(localDefault)) {
+      const defaultSource = sources[2];
+      const defaultLegacy = defaultSource?.legacyPty === true || isLegacyPtyBackend(defaultSource?.value);
+      return { backendType: localDefault as BackendType, legacyPty: defaultLegacy };
+    }
+    // Both resolved and default are remote: pairing hard-codes tmux.
+    return { backendType: 'tmux', legacyPty: false };
+  }
+  return resolved;
+}
+
+/**
  * CLIs that are NOT local processes: they have an empty `resolvedBin` and their
  * backend translates write() into remote API / headless-CLI calls. For each of
  * these the cliId and the backendType share a name and must stay paired.

@@ -527,7 +527,7 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolveSpawnBackendWithOrigin, reconcileRiffBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnWithOrigin, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
@@ -31176,20 +31176,22 @@ function forkWorkerPrepared(
   // (`~/.claude.json` for claude, `.claude-runtime/.claude.json` for seed).
   const familyAdapter = createCliAdapterSync(agentCfg.cliId, agentCfg.cliPathOverride, { configDir: agentCfg.cliConfigDir });
   if (familyAdapter.claudeStateJsonPath) ensureClaudeFolderTrust(cwd, familyAdapter.claudeStateJsonPath);
-  // Resolve precedence (session stamp > bot config > daemon default) together
-  // with the legacy-pty origin of the WINNING source. The normalization collapses
-  // `pty`→`hc`; carrying that origin lets the worker keep its OSC-CLI → tmux
-  // migration preference instead of hard-failing on hc's lossy hidden-OSC path.
-  const spawnBackend = resolveSpawnBackendWithOrigin([
-    { value: ds.session.backendType, legacyPty: ds.session.backendTypeMigratedFrom === 'pty' },
-    { value: botCfg.backendType, legacyPty: botCfg.backendTypeMigratedFrom === 'pty' },
-    { value: config.daemon.backendType, legacyPty: isLegacyPtyBackend(process.env.BACKEND_TYPE) },
-  ]);
-  const resolvedBackendType = reconcileRiffBackendType(
+  // Resolve precedence (session stamp > bot config > daemon default), pairing
+  // (remote-CLI/backend invariant), and the legacy-pty origin of the FINAL
+  // backend. The normalization collapses `pty`→`hc`; carrying that origin lets the
+  // worker keep its OSC-CLI → tmux migration preference instead of hard-failing on
+  // hc's lossy hidden-OSC path. Pairing may fall back to the daemon default, in
+  // which case the origin is re-bound to that default source.
+  const spawnBackend = resolvePairedSpawnWithOrigin(
     agentCfg.cliId,
-    spawnBackend.backendType,
+    [
+      { value: ds.session.backendType, legacyPty: ds.session.backendTypeMigratedFrom === 'pty' },
+      { value: botCfg.backendType, legacyPty: botCfg.backendTypeMigratedFrom === 'pty' },
+      { value: config.daemon.backendType, legacyPty: isLegacyPtyBackend(process.env.BACKEND_TYPE) },
+    ],
     config.daemon.backendType,
   );
+  const resolvedBackendType = spawnBackend.backendType;
   const legacyPtyBackend = spawnBackend.legacyPty;
   // External launches and managed credential sources own their environment.
   if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
@@ -31200,6 +31202,14 @@ function forkWorkerPrepared(
   if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {
     ds.session.cliId = agentCfg.cliId;
     ds.session.backendType = resolvedBackendType;
+    // Persist the legacy-pty origin in the SAME provisional stamp write. The
+    // worker's durable target arrives in a later IPC; if the daemon crashes in
+    // that window, recovery must still see the origin instead of a marker-less hc
+    // stamp that would otherwise outrank the still-legacy Bot source. The target
+    // ACK handler clears this marker once a real target is durable.
+    if (legacyPtyBackend && !isRemoteBackendType(resolvedBackendType)) {
+      ds.session.backendTypeMigratedFrom = 'pty';
+    }
     sessionStore.updateSession(ds.session);
   }
   const initSessionEnv = resolveSessionEnvForSession(ds, botCfg, resolvedBackendType);

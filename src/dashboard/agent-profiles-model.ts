@@ -175,11 +175,32 @@ function isLegacyPtySpelling(value: string): boolean {
 }
 
 /**
+ * CLIs whose hidden-OSC final/thread channel is conditional on the adapter's
+ * runnerFramedInput rather than a static guarantee. The profile model cannot
+ * inspect the adapter, so migrate these conservatively to tmux (which preserves
+ * OSC and is the preferred backend) instead of risking a lossy hc.
+ */
+const CONDITIONAL_OSC_CLI_IDS = new Set(['antigravity', 'doubao']);
+
+/**
+ * Choose the migrated backend for a historical `pty` profile. Unknown CLI (the
+ * profile manages only `backend`, so the linked Bot's CLI is not in the document)
+ * is treated conservatively as OSC-capable → tmux, because the worker's tmux→hc
+ * fallback still covers non-OSC CLIs when tmux is unavailable.
+ */
+function legacyPtyTargetBackend(cliId: string | undefined): 'tmux' | 'hc' {
+  if (!cliId) return 'tmux';
+  if (APP_RUNNER_OSC_CLI_IDS.has(cliId) || CONDITIONAL_OSC_CLI_IDS.has(cliId)) return 'tmux';
+  // An unrecognized CLI may be OSC-capable in a newer/unknown adapter; be conservative.
+  if (!lookupCliSelection(cliId)) return 'tmux';
+  return 'hc';
+}
+
+/**
  * Normalize the backend section. NEW writes (POST/PUT) are strict: the retired
  * `pty` spelling is rejected so the UI/API never silently recreates it. Only the
  * historical document decoder passes `allowLegacyPty`, where a stored `pty` is
- * migrated: hidden-OSC runner CLIs need tmux (hc drops their final/thread OSC),
- * everything else maps to hc (the direct pty replacement).
+ * migrated CLI-aware (OSC/unknown → tmux, others → hc).
  */
 function normalizeBackend(
   raw: unknown,
@@ -189,7 +210,7 @@ function normalizeBackend(
   let backendType = str(raw.backendType);
   if (isLegacyPtySpelling(backendType)) {
     if (!opts.allowLegacyPty) return { ok: false, error: 'invalid_backend_type' };
-    backendType = opts.cliId && APP_RUNNER_OSC_CLI_IDS.has(opts.cliId) ? 'tmux' : 'hc';
+    backendType = legacyPtyTargetBackend(opts.cliId);
   }
   if (backendType && !(AGENT_BACKEND_TYPES as readonly string[]).includes(backendType)) {
     return { ok: false, error: 'invalid_backend_type' };

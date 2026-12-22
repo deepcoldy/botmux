@@ -74,8 +74,9 @@ function decodeAgentProfiles(path: string, text: string): AgentProfilesDoc {
   const { doc, dropped } = normalizeAgentProfilesDoc(raw);
   if (dropped.length) logger.warn(`[agent-profiles] ignoring invalid agents in ${path}: ${dropped.join(', ')}`);
   const legacyPtyCount = countLegacyPtyBackendAgents(raw);
-  if (legacyPtyCount > 0) {
-    logger.warn(`[agent-profiles] ${path}: migrated ${legacyPtyCount} agent profile(s) from the removed pty backend (OSC runner CLIs → tmux, others → hc)`);
+  if (legacyPtyCount > 0 && !warnedLegacyPtyPaths.has(path)) {
+    warnedLegacyPtyPaths.add(path);
+    logger.warn(`[agent-profiles] ${path}: migrated ${legacyPtyCount} agent profile(s) from the removed pty backend (OSC/unknown CLIs → tmux, others → hc)`);
   }
   return doc;
 }
@@ -91,6 +92,10 @@ function countLegacyPtyBackendAgents(raw: unknown): number {
   }
   return count;
 }
+
+// The migration notice is informational; a file is decoded on every read, so warn
+// at most once per path per process instead of spamming logs.
+const warnedLegacyPtyPaths = new Set<string>();
 
 async function writeAgentProfilesAtomic(path: string, doc: AgentProfilesDoc): Promise<void> {
   const tmp = `${path}.tmp.${process.pid}`;

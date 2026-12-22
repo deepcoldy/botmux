@@ -8,7 +8,7 @@ import {
   parseEditableBackendType,
   resetLegacyBackendWarningForTests,
 } from '../src/core/backend-type.js';
-import { resolveSpawnBackendType, resolveSpawnBackendWithOrigin } from '../src/core/persistent-backend.js';
+import { resolveSpawnBackendType, resolveSpawnBackendWithOrigin, resolvePairedSpawnWithOrigin } from '../src/core/persistent-backend.js';
 import { selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
 import { parseBotConfigsFromText, synthesizeCoreOnlyBotConfig } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
@@ -112,6 +112,50 @@ describe('removed pty configuration compatibility', () => {
     // Nothing resolves → tmux, no origin.
     expect(resolveSpawnBackendWithOrigin([])).toEqual({ backendType: 'tmux', legacyPty: false });
     expect(resolveSpawnBackendType('pty' as never, undefined, 'tmux')).toBe('hc');
+  });
+
+  it('rebinds legacy origin when remote pairing falls back to the daemon default', () => {
+    // P2: local OSC CLI (linbo) + remote Bot backend (riff) + legacy pty default.
+    // Pairing rejects riff for a local CLI and falls back to the default hc; the
+    // origin must follow that default source, not stay false from the riff choice.
+    const sources = [
+      { value: undefined },                 // session
+      { value: 'riff', legacyPty: false }, // bot: remote
+      { value: 'hc', legacyPty: true },    // daemon default from BACKEND_TYPE=pty
+    ];
+    expect(resolvePairedSpawnWithOrigin('linbo', sources, 'hc'))
+      .toEqual({ backendType: 'hc', legacyPty: true });
+
+    // Same shape but the default is an explicit non-pty hc → no origin.
+    expect(resolvePairedSpawnWithOrigin('linbo', [
+      { value: undefined },
+      { value: 'riff', legacyPty: false },
+      { value: 'hc', legacyPty: false },
+    ], 'hc')).toEqual({ backendType: 'hc', legacyPty: false });
+
+    // A real remote CLI keeps its paired remote backend and no local legacy flag.
+    expect(resolvePairedSpawnWithOrigin('riff', [
+      { value: undefined },
+      { value: 'riff', legacyPty: true },
+      { value: 'hc', legacyPty: true },
+    ], 'hc')).toEqual({ backendType: 'riff', legacyPty: false });
+  });
+
+  it('keeps the pty marker in the provisional session stamp across a crash/reload', () => {
+    // P1 crash window: the provisional write stores backendType=hc AND the marker
+    // in one updateSession; a fresh read after "crash" must still resolve legacy.
+    const session = sessionStore.createSession('oc_crash', 'om_crash', 'crash', 'group', 'thread');
+    Object.assign(session, { backendType: 'hc', backendTypeMigratedFrom: 'pty' });
+    sessionStore.updateSession(session);
+    const reloaded = sessionStore.getSessionFresh(session.sessionId);
+    expect(reloaded?.backendType).toBe('hc');
+    expect(reloaded?.backendTypeMigratedFrom).toBe('pty');
+    const resolved = resolveSpawnBackendWithOrigin([
+      { value: reloaded?.backendType, legacyPty: reloaded?.backendTypeMigratedFrom === 'pty' },
+      { value: 'hc', legacyPty: true }, // still-legacy Bot would otherwise win if marker lost
+      { value: 'tmux' },
+    ]);
+    expect(resolved.legacyPty).toBe(true);
   });
 
   it('maps a durable session row to hc on every session-store read', () => {

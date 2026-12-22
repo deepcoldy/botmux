@@ -10,9 +10,17 @@ describe('legacy-pty origin wire contract', () => {
   const poolSrc = readFileSync(join(process.cwd(), 'src/core/worker-pool.ts'), 'utf8');
   const workerSrc = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 
-  it('derives the origin from the precedence resolver, not an OR across sources', () => {
-    expect(poolSrc).toContain('resolveSpawnBackendWithOrigin([');
+  it('derives the origin from the paired precedence resolver, not an OR across sources', () => {
+    expect(poolSrc).toMatch(/resolvePairedSpawnWithOrigin\(\s*agentCfg\.cliId,/);
     expect(poolSrc).toMatch(/const legacyPtyBackend = spawnBackend\.legacyPty;/);
+  });
+
+  it('persists the marker in the same provisional session stamp write (crash window)', () => {
+    // A crash between the provisional hc write and the worker target ACK must not
+    // leave a marker-less hc stamp that outranks the still-legacy Bot source.
+    expect(poolSrc).toMatch(
+      /if \(legacyPtyBackend && !isRemoteBackendType\(resolvedBackendType\)\) \{\s*ds\.session\.backendTypeMigratedFrom = 'pty';\s*\}/,
+    );
   });
 
   it('passes the origin into the worker init payload', () => {

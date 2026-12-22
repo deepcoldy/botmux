@@ -125,43 +125,50 @@ describe('agent profile normalization', () => {
     expect(agentLinkedBots(doc, 'ag_good1')).toEqual(['cli_a']);
   });
 
-  it('migrates a legacy pty backend to hc for non-OSC CLIs without dropping profile/links', () => {
+  it('migrates a legacy pty backend: known non-OSC CLI → hc, backend-only → tmux', () => {
     // Regression: the strict enum rejected `pty`, so decode dropped the whole
     // profile and the read-modify-write store persisted that deletion on edit.
     const { doc, dropped } = normalizeAgentProfilesDoc({
       version: 1,
       agents: [
         { id: 'ag_pty1', name: 'legacy pty', exec: { cliId: 'claude-code' }, backend: { backendType: 'pty' } },
-        { id: 'ag_pty2', name: 'legacy pty spelling', backend: { backendType: ' PTY ' } },
+        { id: 'ag_pty2', name: 'backend-only pty', backend: { backendType: ' PTY ' } },
       ],
       links: { cli_pty: 'ag_pty1' },
     });
     expect(dropped).toEqual([]);
     expect(doc.agents.map(agent => agent.id)).toEqual(['ag_pty1', 'ag_pty2']);
     expect(doc.agents[0]?.backend).toMatchObject({ backendType: 'hc' });
-    expect(doc.agents[1]?.backend).toMatchObject({ backendType: 'hc' });
+    // Backend-only profile: linked Bot CLI is unknown at decode → conservative tmux.
+    expect(doc.agents[1]?.backend).toMatchObject({ backendType: 'tmux' });
     expect(doc.links).toEqual({ cli_pty: 'ag_pty1' });
   });
 
-  it('migrates a legacy pty profile for a hidden-OSC CLI to tmux and pushes tmux', () => {
+  it('migrates a legacy pty profile for OSC/conditional/unknown CLIs to tmux and pushes tmux', () => {
     // P1 follow-up: retaining the profile as plain hc would still make linbo-style
     // CLIs hard-fail (hc loses their hidden OSC finals). The historical migration
-    // must choose tmux for the OSC set so Profile→sync→Bot is startable.
+    // must choose tmux for the static OSC set, the adapter-conditional set, and
+    // backend-only profiles whose linked CLI is unknown.
     const { doc, dropped } = normalizeAgentProfilesDoc({
       version: 1,
       agents: [
         { id: 'ag_linbo', name: 'linbo old pty', exec: { cliId: 'linbo' }, backend: { backendType: 'pty' } },
         { id: 'ag_mira', name: 'mira old pty', exec: { cliId: 'mira' }, backend: { backendType: 'pty' } },
+        { id: 'ag_antig', name: 'antigravity old pty', exec: { cliId: 'antigravity' }, backend: { backendType: 'pty' } },
+        { id: 'ag_doubao', name: 'doubao old pty', exec: { cliId: 'doubao' }, backend: { backendType: 'pty' } },
+        { id: 'ag_backend_only', name: 'backend only', backend: { backendType: 'pty' } },
       ],
     });
     expect(dropped).toEqual([]);
-    expect(doc.agents[0]?.backend).toMatchObject({ backendType: 'tmux' });
-    expect(doc.agents[1]?.backend).toMatchObject({ backendType: 'tmux' });
+    for (const agent of doc.agents) expect(agent.backend).toMatchObject({ backendType: 'tmux' });
     const requests = agentPushRequests(doc.agents[0]!, 'cli_linbo', ['backend']);
     expect(requests).toContainEqual(expect.objectContaining({
       section: 'backend',
       body: { backendType: 'tmux' },
     }));
+    // A backend-only profile syncs tmux too (the linked linbo Bot would otherwise break).
+    const onlyReq = agentPushRequests(doc.agents[4]!, 'cli_linbo', ['backend']);
+    expect(onlyReq).toContainEqual(expect.objectContaining({ body: { backendType: 'tmux' } }));
   });
 
   it('rejects pty on NEW agent writes while allowing it only in historical decode', () => {
