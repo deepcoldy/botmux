@@ -1520,7 +1520,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -43232,6 +43232,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // best-effort (cached web session, incremental add); never blocks boot.
       ensureMessageUpdatedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] message-updated event subscription check failed: ${err?.message ?? err}`);
+      });
+      // Recall tombstones feed both group-context handling and the Dashboard
+      // live-history cache. Progress mode no longer needs the group body store,
+      // but existing bots still rely on this incremental backfill for the
+      // optional im.message.recalled_v1 subscription; keep it alongside the
+      // other optional-event ensures instead of dropping the only caller.
+      ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
+        logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
       });
       ensureChatDisbandedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] chat-disbanded event subscription check failed: ${err?.message ?? err}`);
