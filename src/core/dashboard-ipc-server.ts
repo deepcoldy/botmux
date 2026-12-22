@@ -182,13 +182,13 @@ import { cliSupportsNativeUsage } from '../services/transcript-resolver.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { emitHookEventLocal, parseHookCommand } from '../services/hook-runner.js';
 import {
+  ANTIGRAVITY_REASONING_EFFORTS,
   catalogReasoningEffortsForModel,
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
   isCodexReasoningCliId,
   isConfigurableReasoningCliId,
-  antigravityModelDisallowsEffortFlag,
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
 import {
@@ -17889,18 +17889,25 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
       let clearedIncompatibleEffort = false;
-      // When saving an Antigravity bot without explicitly submitting
-      // reasoningEffort:
-      // - If model or CLI changed to a model that disallows standalone --effort,
-      //   auto-clear the inherited legacy effort on disk and memory.
-      // - If neither model nor CLI changed (unrelated edit on legacy bots.json),
-      //   preserve the untouched disk entry while keeping runtime memory clear.
-      // Explicit submissions still fail closed below.
+      // When the form omits reasoningEffort (untouched picker / API), the
+      // inherited disk value is not an explicit choice in this request. Reconcile
+      // it against the FINAL target model instead of rejecting the save:
+      // - tier/orchestrator ids encode the level and a verified low/medium/high
+      //   legacy value is restorable, so an unchanged pair keeps it on disk;
+      // - a real model/CLI change clears the inherited value;
+      // - a permanently illegal level (xhigh/max/ultra) is purged even on an
+      //   unchanged base model. Explicitly submitted incompatible values still
+      // fail closed in the validation below.
       if (!reasoningEffortFieldPresent && selected.cliId === 'antigravity'
-          && nextReasoningEffort && antigravityModelDisallowsEffortFlag(model || undefined)) {
-        nextReasoningEffort = undefined;
-        if (antigravityModelOrCliChanged) {
-          clearedIncompatibleEffort = true;
+          && nextReasoningEffort) {
+        const inheritedEffort = nextReasoningEffort;
+        const targetModelForEffort = model || entryModel;
+        if (!cliModelSupportsReasoningEffort('antigravity', targetModelForEffort, inheritedEffort)) {
+          nextReasoningEffort = undefined;
+          const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(inheritedEffort);
+          if (antigravityModelOrCliChanged || !effortIsVerifiedAgyLevel) {
+            clearedIncompatibleEffort = true;
+          }
         }
       }
       let fixedTraexEfforts: string[] | undefined;

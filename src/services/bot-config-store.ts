@@ -90,13 +90,14 @@ import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
+  ANTIGRAVITY_REASONING_EFFORTS,
+  cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
   isCodexReasoningCliId,
   isCodexReasoningEffort,
   isConfigurableReasoningCliId,
   reasoningEffortsForCliModel,
-  antigravityModelDisallowsEffortFlag,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
 import {
@@ -859,6 +860,13 @@ async function applyConfigFieldInternal(
   let clearedIncompatibleEffort = false;
   let committedReasoningEffort: BotConfig['reasoningEffort'];
   let syncReasoningEffortMemory = false;
+  // Authoritative committed model captured under the lock and published in
+  // onCommitted, so a delayed older model write cannot overwrite a newer
+  // base/tier switch after the lock releases (reverse-interleave regression).
+  let committedModel: string | undefined;
+  let syncModelMemory = false;
+  let committedModelBackendVariant: BotConfig['modelBackendVariant'];
+  let syncModelBackendVariantMemory = false;
   // Authoritative committed qoder value captured under the lock; published to
   // memory in onCommitted so concurrent writes apply in commit order rather than
   // in the (possibly inverted) order their post-lock continuations run.
@@ -870,6 +878,10 @@ async function applyConfigFieldInternal(
     clearedIncompatibleEffort = false;
     committedReasoningEffort = undefined;
     syncReasoningEffortMemory = false;
+    committedModel = undefined;
+    syncModelMemory = false;
+    committedModelBackendVariant = undefined;
+    syncModelBackendVariantMemory = false;
     committedQoderPermissionMode = undefined;
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = false;
@@ -1046,17 +1058,29 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
     // An unrelated field preserves the raw pair, even if config load filters its effort.
-    // When switching model/CLI to an Antigravity model that disallows standalone
-    // --effort (built-in tier / orchestrator / -thinking), clear any inherited
-    // legacy effort on disk and memory instead of rejecting the switch. Explicit
-    // reasoningEffort writes still fail closed.
+    // When switching model/CLI to an Antigravity model that cannot honor the
+    // inherited effort, reconcile it instead of rejecting the switch:
+    //   - a real model/CLI change clears the inherited effort;
+    //   - an unchanged tier/orchestrator pair carrying a verified low/medium/high
+    //     level is a restorable legacy preference (the tier id encodes it), so
+    //     keep the disk value;
+    //   - a permanently illegal level (xhigh/max/ultra on any Antigravity model)
+    //     is purged even on an unchanged pair.
+    // Explicit reasoningEffort writes still fail closed.
     if (effortPairWrite && nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
         && !cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)) {
-      if (spec.configKey !== 'reasoningEffort' && nextCliId === 'antigravity'
-          && antigravityModelDisallowsEffortFlag(nextModel)) {
-        clearedIncompatibleEffort = true;
-      } else {
+      if (spec.configKey === 'reasoningEffort') {
         return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      if (nextCliId !== 'antigravity') {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      const modelOrCliChanged = nextCliId !== currentCliId || (nextModel ?? undefined) !== currentModel;
+      const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
+      if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
+        // Preserve the untouched legacy pair on disk; launch resolution filters it.
+      } else {
+        clearedIncompatibleEffort = true;
       }
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
@@ -1205,14 +1229,30 @@ async function applyConfigFieldInternal(
     }
     if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
     if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
-    if (effortPairWrite) {
+    if (effortPairWrite || clearedIncompatibleEffort || clearedRemoteOptions.reasoningEffort) {
       // Publish the reconciled effort to live memory in commit order so
       // switching from a filtered legacy tier model back to an effort-capable
-      // base model restores the persisted effort without requiring a restart.
-      committedReasoningEffort = isConfigurableReasoningCliId(nextCliId) && isCodexReasoningEffort(entry.reasoningEffort)
+      // base model restores the persisted effort without requiring a restart,
+      // and a delayed older write cannot resurrect a cleared value. The disk
+      // pair may retain a restorable level that the FINAL model filters (e.g. a
+      // tier id encodes it); mirror config load's keep-rule so memory never
+      // carries a level the launch resolver would omit.
+      const rawCommittedEffort = isConfigurableReasoningCliId(nextCliId) && isCodexReasoningEffort(entry.reasoningEffort)
         ? entry.reasoningEffort
         : undefined;
+      committedReasoningEffort = rawCommittedEffort
+        && cliModelMayKeepReasoningEffort(nextCliId, nextModel, rawCommittedEffort, reasoningCatalog)
+        ? rawCommittedEffort
+        : undefined;
       syncReasoningEffortMemory = true;
+    }
+    if (spec.configKey === 'model') {
+      committedModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
+      syncModelMemory = true;
+    }
+    if (clearedRemoteOptions.modelBackendVariant || spec.configKey === 'modelBackendVariant') {
+      committedModelBackendVariant = entry.modelBackendVariant;
+      syncModelBackendVariantMemory = true;
     }
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
     // Private pane-launch files removed the old deterministic tmux failure, but
@@ -1275,6 +1315,12 @@ async function applyConfigFieldInternal(
       if (syncReasoningEffortMemory) {
         getBot(larkAppId).config.reasoningEffort = committedReasoningEffort;
       }
+      if (syncModelMemory) {
+        getBot(larkAppId).config.model = committedModel;
+      }
+      if (syncModelBackendVariantMemory) {
+        getBot(larkAppId).config.modelBackendVariant = committedModelBackendVariant;
+      }
       if (qoderMemoryPublish) {
         const committedBot = getBot(larkAppId);
         committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
@@ -1308,10 +1354,10 @@ async function applyConfigFieldInternal(
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
-      && spec.configKey !== 'reasoningEffort') {
-    // qoderPermissionMode / reasoningEffort memory is published in commit order
-    // via onCommitted. A delayed older effort write must not resurrect a level a
-    // newer model switch already cleared from disk.
+      && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model') {
+    // qoderPermissionMode / reasoningEffort / model memory is published in commit
+    // order via onCommitted. A delayed older write must not resurrect a value a
+    // newer concurrent commit already changed.
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     if (spec.configKey === 'replyCardRecap') {
@@ -1331,14 +1377,17 @@ async function applyConfigFieldInternal(
     // The reconciled effort is published in commit order via onCommitted
     // (committedReasoningEffort); a post-lock assignment here could let a stale
     // older write overwrite a newer model-switch cleanup after the lock releases.
+  } else if (spec.configKey === 'model') {
+    // The committed model is published in commit order via onCommitted
+    // (committedModel); a delayed older model write must not clobber a newer
+    // base/tier switch in live memory after the lock releases.
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
-  // CLI selection cleanup (reasoning/service-tier/backend-variant/remote
-  // options) is published in onCommitted against the CURRENT registry object.
-  // qoderPermissionMode memory is likewise published in onCommitted in order.
-  if (!cliSelection && clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
-  if (!cliSelection && (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort)) bot.config.reasoningEffort = undefined;
+  // Model/effort/backend-variant reconciliation clears are all published in
+  // onCommitted against the CURRENT registry object in commit order; do not
+  // repeat them here on the captured bot, where a delayed continuation could
+  // overwrite a newer commit (reverse-interleave regression).
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? cliSelection ? selectionKeyForBot(cliSelection.cliId, cliSelection.wrapperCli, cliSelection.cliLaunchMode) : oldText

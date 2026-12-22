@@ -136,6 +136,17 @@ describe('Dashboard reasoning effort save and reload', () => {
     expect(getBot(appId).config.reasoningEffort).toBeUndefined();
   });
 
+  it('purges a permanently illegal Antigravity level on an untouched base-model save', async () => {
+    // R2-P2-2: legacy disk has gemini-4-neon + ultra (filtered out of memory at
+    // load, picker empty). An untouched save omits the field; the server must
+    // reconcile the inherited illegal value instead of returning 400.
+    await setup('antigravity', 'gemini-4-neon', 'ultra');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon' });
+    expect(stored().reasoningEffort).toBeUndefined();
+  });
+
   it('restores the Antigravity legacy effort in the real form when switching tier to a base model', async () => {
     await setup('antigravity', 'gemini-4-neon-high', 'high');
     act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange('gemini-4-neon'));
@@ -399,5 +410,55 @@ exit 0
     });
     expect(dashExplicitBad.status).toBe(400);
     expect(await dashExplicitBad.json()).toMatchObject({ error: 'reasoning_effort_not_supported_by_model' });
+  });
+});
+
+describe('R2 inherited-effort reconciliation on the Dashboard API', () => {
+  it('reconciles a codex ultra inherited when switching to an Antigravity base model without an effort field', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r2-crosscli-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex', model: 'gpt-5.5', reasoningEffort: 'ultra',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+
+    // The real form omits reasoningEffort for an untouched Antigravity picker.
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon' }),
+    });
+    expect(res.status).toBe(200);
+    expect(stored()).toMatchObject({ cliId: 'antigravity', model: 'gemini-4-neon' });
+    expect(stored().reasoningEffort).toBeUndefined();
+    expect(getBot(appId).config.reasoningEffort).toBeUndefined();
+  });
+
+  it('preserves an unchanged tier pair verified level when the effort field is absent', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r2-unchanged-tier-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      // Same model/cli, unrelated field, effort omitted (real untouched form).
+      body: JSON.stringify({ cliId: 'antigravity', model: 'gemini-4-neon-high', turnInactivityTimeoutMs: 60000 }),
+    });
+    expect(res.status).toBe(200);
+    expect(stored()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
   });
 });
