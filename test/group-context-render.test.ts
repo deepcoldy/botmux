@@ -474,6 +474,28 @@ describe('buildGroupContextBlock', () => {
     expect(result.truncated).toBe(false);
   });
 
+  it('keeps ordinary desktop-prefixed prose mentioning a terminal but filters the compact terminal link', () => {
+    // #5921 shortened the streaming-card terminal label. Matching the bare
+    // words 终端/Terminal across the whole card swallowed real bot content;
+    // only the exact flattened terminal control/link is process noise.
+    const proseZhBody = '[卡片: 🖥️ 服务器巡检]\n请在终端核对日志，预算为三千元。';
+    const proseZhTitle = '[卡片: 🖥️ 终端采购审批]\n这是普通预算正文。';
+    const proseEnBody = '[卡片: 🖥️ Server inspection]\nOpen the Terminal and verify the budget.';
+    const terminalLink = '[卡片: 🖥️ 未知状态]\n[🖥️ 终端](https://terminal.example/s/session)';
+    const result = buildGroupContextBlock([
+      message(1, { senderType: 'bot', msgType: 'interactive', text: proseZhBody }),
+      message(2, { senderType: 'bot', msgType: 'interactive', text: proseZhTitle }),
+      message(3, { senderType: 'bot', msgType: 'interactive', text: proseEnBody }),
+      message(4, { senderType: 'bot', msgType: 'interactive', text: terminalLink }),
+    ], { maxContextChars: 6000 });
+
+    expect(result.includedSeqs).toEqual([1, 2, 3]);
+    expect(result.text).toContain('预算为三千元');
+    expect(result.text).toContain('终端采购审批');
+    expect(result.text).toContain('verify the budget');
+    expect(result.text).not.toContain('terminal.example');
+  });
+
   it('keeps an unknown empty deletion notice when an earlier revision had meaningful content', () => {
     const result = buildGroupContextBlock([
       message(1, { messageId: 'revoked-source', text: 'REVOKED_OLD_BODY' }),
