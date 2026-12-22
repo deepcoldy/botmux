@@ -1,5 +1,6 @@
 import type { LarkMessage, LarkMention } from '../../types.js';
 import { containsTraeLoginSecret } from '../../services/trae-login-message.js';
+import { replyFooterShortSessionId } from '../../services/reply-card-render.js';
 import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
 import { getAllBots, effectiveBotDisplayName } from '../../bot-registry.js';
@@ -1692,9 +1693,11 @@ const COMPACT_DURATION_SOURCE = [
   '\\d+m(?:\\d+s)?',
   '\\d+s',
 ].join('|');
-// 与 reply-card-render.ts 的 replyFooterShortSessionId 字符集保持一致
-// （Unicode 字母/数字、Extended_Pictographic、. _ : -），不要收窄成 ASCII。
-const COMPACT_SHORT_ID_RE = /^[\p{L}\p{N}\p{Extended_Pictographic}._:-]+$/u;
+// sid 段是否为生产端真正会写出的短 ID：直接复用 replyFooterShortSessionId 的
+// 字符集、控制字符、well-formedness 与 8 UTF-16 单元上限，避免只同步字符集而漏掉长度。
+function isProductionShortSessionId(candidate: string): boolean {
+  return replyFooterShortSessionId(candidate) === candidate;
+}
 
 /** Judge whether a flattened single-text carrier-fallback paragraph is a real
  * compact reply-footer timing line. The first segment must be a symbol-led
@@ -1712,7 +1715,6 @@ function isCompactTimingFooterLine(raw: string): boolean {
   let pos = first[0].length;
   const segmentPatterns: RegExp[] = [
     new RegExp(`^(?:⏳|⏱)\\s*${duration}`, 'u'), // 配套计时
-    /^sid:\s*[\p{L}\p{N}\p{Extended_Pictographic}._:-]+/u, // 短会话 ID（生产字符集）
     /^\u2063\u2063[^\u2063<>]+\u2063\u2063/u, // 定界符会话名（内部可含 ·）
     // 会话名是末段时，右定界符会与尾部目的载体连成 12–17 个 U+2063 并被一起剥掉，
     // 只剩左定界符；U+2063 前缀只可能来自页脚会话段，按终止形态接受。
@@ -1729,6 +1731,13 @@ function isCompactTimingFooterLine(raw: string): boolean {
     }
     if (/^\s+$/u.test(text.slice(pos))) break; // 只剩空白
     const rest = text.slice(pos);
+    // sid 段：捕获完整候选并按生产语义校验（含 8 单元上限）。
+    const sidMatch = /^sid:\s*([\p{L}\p{N}\p{Extended_Pictographic}._:-]+)/u.exec(rest);
+    if (sidMatch) {
+      if (!isProductionShortSessionId(sidMatch[1]!)) return false;
+      pos += sidMatch[0].length;
+      continue;
+    }
     const matched = segmentPatterns.find(re => re.exec(rest));
     if (!matched) return false;
     pos += matched.exec(rest)![0].length;
@@ -1783,7 +1792,7 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
       return true;
     }
     const sidOnly = /^sid:\s*(.+)$/u.exec(text);
-    if (sidOnly && COMPACT_SHORT_ID_RE.test(sidOnly[1]!)) {
+    if (sidOnly && isProductionShortSessionId(sidOnly[1]!)) {
       return true;
     }
     if (/^(?:(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {

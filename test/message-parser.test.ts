@@ -1373,6 +1373,10 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['hourglass timer with sid', '⏳ 6s · ⏱ 1m · sid: 1a2b3c4d'],
     ['execution timer', '⏱ 1m'],
     ['execution timer combined', '⏱ 8m36s'],
+    ['sid 7 hanzi units', '⏱ 6s · sid: 请保留这一整段'],
+    ['sid 8 hanzi units', '⏱ 6s · sid: 请保留这一整段正'],
+    ['sid 8 ascii units', '⏱ 6s · sid: 12345678'],
+    ['sid emoji boundary 8 utf16 units', '⏱ 6s · sid: 😀abcdef'],
     ['legacy localized wait', '等待 6s'],
   ])('strips a valid compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
     const card = carrierFallbackCard(footerText);
@@ -1389,6 +1393,11 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['duration-like prefix plus prose', '⏳ 6s please keep this prose'],
     ['stopwatch status word', '⏱ Queued'],
     ['stopwatch ordinary prose', '⏱ please keep this prose'],
+    // sid 形状但超过生产端 8 UTF-16 单元上限，是正文而非合法短 ID（复审 R4）。
+    ['overlong unicode sid prose', '⏱ 6s · sid: 请保留这一整段正文'],
+    ['overlong ascii sid', '⏱ 6s · sid: 123456789'],
+    ['emoji pushes sid over 8 units', '⏱ 6s · sid: 😀abcdefg'],
+    ['sid-only overlong unicode with punctuation', 'sid: 请保留这一整段正文（9 个汉字）'],
   ])('keeps a symbol-led body paragraph in the carrier fallback: %s', (_label, bodyText) => {
     const card = carrierFallbackCard(bodyText);
     expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${bodyText}`);
