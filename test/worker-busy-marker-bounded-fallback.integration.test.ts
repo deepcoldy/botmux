@@ -31,6 +31,11 @@ const SCREEN = [
   '\x1b[2J\x1b[H',
   'Fake Claude Code',
   '',
+  // tmux/hc capture the full 50-row viewport, including trailing blank rows;
+  // the busy probe intentionally scans only its bottom third. Place the
+  // composer/footer there as a real full-screen CLI would, rather than relying
+  // on the retired direct-PTY snapshot's trailing-blank trimming.
+  ...Array.from({ length: 42 }, () => ''),
   '─'.repeat(48),
   '❯ ',
   '─'.repeat(48),
@@ -70,12 +75,13 @@ const children: ChildProcess[] = [];
 /** A real source worker that has finished loading its modules. Every deadline
  *  below starts after this, at `init`: a cold tsx compile of the worker (each
  *  Bun-leg file gets a fresh TMPDIR) took 12s of the old 20s budget on CI. */
-async function startLoadedWorker(root: string, dataDir: string, sessionId: string): Promise<Generation> {
+async function startLoadedWorker(root: string, dataDir: string, sessionId: string, runtime: 'node' | 'bun' = 'node'): Promise<Generation> {
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
   const { child, loaded } = spawnLoadedSourceWorker({
     cwd: resolve('.'),
     env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, ...ENV },
+    runtime,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   children.push(child);
@@ -86,12 +92,12 @@ async function startLoadedWorker(root: string, dataDir: string, sessionId: strin
   return { child, messages, logs };
 }
 
-async function startWorker(fakeCli: string, root: string, dataDir: string): Promise<Generation> {
+async function startWorker(fakeCli: string, root: string, dataDir: string, backendType: 'tmux' | 'hc' = 'tmux'): Promise<Generation> {
   const sessionId = `busy-fallback-${randomUUID()}`;
-  const g = await startLoadedWorker(root, dataDir, sessionId);
+  const g = await startLoadedWorker(root, dataDir, sessionId, backendType === 'hc' ? 'bun' : 'node');
   g.child.send({
     type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-    workingDir: dataDir, cliId: 'claude-code', cliPathOverride: fakeCli, backendType: 'pty',
+    workingDir: dataDir, cliId: 'claude-code', cliPathOverride: fakeCli, backendType,
     prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
   } satisfies DaemonToWorker);
   return g;
@@ -110,14 +116,15 @@ afterEach(async () => {
 });
 
 describe('bounded busy-marker prompt-ready fallback', () => {
-  it('releases prompt_ready when a busy footer lingers over a visible, frozen composer', async () => {
+  const staleBackends = ['tmux', ...(process.env.BOTMUX_HC_TEST_BIN ? ['hc'] : [])] as const;
+  it.each(staleBackends)('releases prompt_ready when a busy footer lingers over a visible, frozen composer on %s', async (backendType) => {
     const root = mkdtempSync(join(tmpdir(), 'bmx-busy-stale-'));
     roots.push(root);
     const dataDir = join(root, 'session');
     mkdirSync(dataDir, { recursive: true });
     const fakeCli = join(root, 'fake-claude');
     writeFakeCli(fakeCli, 'stale');
-    const g = await startWorker(fakeCli, root, dataDir);
+    const g = await startWorker(fakeCli, root, dataDir, backendType);
 
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline && !g.messages.some(m => m.type === 'prompt_ready')) {
@@ -206,7 +213,7 @@ setInterval(() => {}, 1_000);
     child.send({
       type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
       workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeCli, cliSessionId, resume: true,
-      backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
+      backendType: 'tmux', prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
     const readyCount = () => messages.filter(m => m.msg.type === 'prompt_ready').length;

@@ -9,7 +9,7 @@ const paths = [
   { name: 'adopt', config: { adoptMode: true, adoptTarget: 'external-pane' }, error: 'cannot control an adopted process' },
   { name: 'external App Server', config: { existingAppServerEndpoint: 'ws://127.0.0.1:1', cliSessionId: 'thread_probe' }, error: 'cannot control an adopted process' },
   { name: 'Forge', config: { cliLaunchMode: 'forge-traex' }, error: 'cannot control an adopted process' },
-  ...['herdr', 'mojo', 'riff', 'remote-runner'].map(backendType => ({ name: backendType, config: { backendType }, error: 'currently supports pty, tmux, zellij and zmx' })),
+  ...['herdr', 'mojo', 'riff', 'remote-runner'].map(backendType => ({ name: backendType, config: { backendType }, error: 'currently supports tmux, hc, zellij and zmx' })),
 ];
 
 describe('strict unsupported launches fail closed through real worker IPC', () => {
@@ -34,7 +34,7 @@ describe('strict unsupported launches fail closed through real worker IPC', () =
     worker.stdout?.on('data', data => diagnostics += String(data));
     try {
       worker.send({ type: 'init', sessionId: '22222222-2222-4222-8222-222222222222', chatId: 'virtual_probe', rootMessageId: 'probe',
-        workingDir: dir, cliId: 'codex', cliPathOverride: join(bin, 'codex'), backendType: 'pty', prompt: '',
+        workingDir: dir, cliId: 'codex', cliPathOverride: join(bin, 'codex'), backendType: 'tmux', prompt: '',
         apiOnly: true, larkAppId: 'app_probe', larkAppSecret: '', ownerOpenId: 'ou_owner',
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none',
         envPolicy: { mode: 'strict' }, ...config });

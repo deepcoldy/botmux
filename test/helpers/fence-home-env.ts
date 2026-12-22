@@ -65,6 +65,12 @@ export function fenceHomeRootedEnv(fencedHome: string, env: NodeJS.ProcessEnv = 
   ];
   for (const name of exactPathOverrides) delete env[name];
 
+  // The parent session's transport is an identity marker, not a configuration
+  // default. A direct-bot fixture must never inherit hosted authority from the
+  // interactive session that launched the test runner; hosted tests opt in
+  // explicitly after this fence has been applied.
+  delete env.BOTMUX_LARK_HOSTED;
+
   // A Botmux session puts its identity wrappers (git, bytedcli, lark-cli, …) first on
   // PATH and its shell hooks restore them in every child shell. The wrappers ask the
   // live daemon whether the session's current turn may run them, so a fixture

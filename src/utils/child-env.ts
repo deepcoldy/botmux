@@ -1571,12 +1571,9 @@ export function isBotmuxManagedTmuxServerGlobalEnvKey(key: string): boolean {
  * Build the base environment for a spawned CLI child: copy the worker's env
  * and REMOVE the keys in REDACTED_CHILD_ENV_KEYS.
  *
- * Why `delete` and not `{ ...env, KEY: undefined }`: node-pty stringifies an
- * `undefined` env value to the literal string "undefined" rather than omitting
- * the key (verified against the bundled node-pty). So `{ ...env, LARK_APP_ID:
- * undefined }` hands the child `LARK_APP_ID="undefined"` — still truthy, so any
- * SDK probing `process.env.LARK_APP_ID` takes the Lark path with appId
- * "undefined". Only deleting the key truly unsets it.
+ * Why `delete` and not `{ ...env, KEY: undefined }`: terminal spawn env values
+ * must stay strings; some spawn paths stringify `undefined` instead of omitting
+ * the key. Only deleting the key truly unsets it.
  *
  * NOTE: this covers the PTY path and the tmux *client* env. The tmux *server*
  * global-env vector is closed separately by the wrapper's `unset` — see the

@@ -19,8 +19,8 @@ import { resolveEntrySpawn } from '../../core/self-spawn.js';
  *
  * Architecture: pty-under-zellij (the "B route"), the zellij analogue of the
  * legacy TmuxBackend (pty-under-tmux):
- *   - A node-pty process runs `zellij --session … --layout-string …` (fresh)
- *     or `zellij attach …` (reattach). The node-pty is the only zellij client.
+ *   - A Bun.Terminal process runs `zellij --session … --layout-string …` (fresh)
+ *     or `zellij attach …` (reattach). The Bun.Terminal is the only zellij client.
  *   - All output flows through the pty (onData/onExit work unchanged) — we get
  *     the raw rendered byte stream for free, sidestepping zellij `subscribe`'s
  *     "whole-viewport-snapshot" model that doesn't fit botmux's xterm pipeline.
@@ -62,7 +62,7 @@ export class ZellijBackend implements SessionBackend {
    *  session lifetime (single CLI pane → pane exit ends the session). */
   private resolvedCliPid: number | null = null;
 
-  // PtyHandle fields the worker sets (parallel to TmuxBackend / PtyBackend) so
+  // PtyHandle fields the worker sets (parallel to TmuxBackend / HcBackend) so
   // the claude-code adapter can verify submits and follow the session id.
   claudeJsonlPath?: string;
   cliPid?: number;

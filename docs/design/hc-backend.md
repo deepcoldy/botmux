@@ -1,22 +1,25 @@
 # hc（herdr-core）后端设计
 
-状态：实施中（opt-in，默认后端仍是 tmux）。依据：`/data00/hc-src/eval/01..06-*.md` 六份调研报告；hc 源码 `/data00/hc-src/herdr-core`（0.1.19）。
+状态：**已内置集成，默认 tmux，tmux 不可用时自动兜底 hc**。固定集成版本为 herdr-core **0.1.23**；最低可用版本仍为 0.1.19。
 
 ## 0. 目标与非目标
 
-- 目标：新增 `backendType: 'hc'`，功能与 `TmuxPipeBackend`（tmux pipe 模式）对等；先按 bot 灰度，稳定后另起 PR 切默认。
-- 硬约束：已在跑的会话一律不受影响。会话的后端在 spawn 时冻结（`sessionStamp ?? botType ?? defaultType`），本 PR 不改默认值。
-- 为什么：tmux server 单线程，200 终端 5fps 下占 32% 单核，叠加轮询 59%；hc 同负载 8%/11%，20fps 下 tmux 66% 封顶，hc 33-36%。
-- 非目标：本 PR 不自动下载 hc、不切默认、不迁移存量 tmux 会话。
+- 目标：`backendType: 'hc'` 与 tmux pipe 模式对等；tmux 缺失、探针失败或运行环境拒绝（含 seccomp/clone3）时自动落到 hc，且有效后端和精确 target 冻结落盘，重启不找错后端、不重复 CLI。
+- 硬约束：只有权威确认 tmux 不可用、且没有存活或结果不确定的 tmux 会话可重连时，才允许准备 hc。存活/不确定会话优先重连原 tmux，绝不为了兜底另建 CLI。
+- 为什么：tmux server 单线程，200 终端 5fps 下占 32% 单核，叠加轮询 59%；hc 同负载 8%/11%，20fps 下 tmux 66% 封顶，hc 33-36%。同时彻底移除 node-pty / PtyBackend 及其 native 编译链，局部 attach 客户端统一使用 Bun.Terminal。
+- 非目标：不迁移仍存活的 tmux 会话到 hc；不覆盖用户自己的 `~/.local/bin/hc` 或数据目录里来源不明的二进制。
 
 ## 1. 命名与选择
 
-- `BackendType` 加 `'hc'`；bot 级 `backendType: "hc"` 或 `BACKEND_TYPE=hc` 选中。
-- 不加进 `detectDefaultBackend()`。hc 不可用（无二进制、版本低于下限、系统不支持）时，selector 硬失败并给出可读原因，和 zmx 的 opt-in 闸门一致（`src/setup/ensure-zmx.ts`）。
+- `BackendType` 保留 `'hc'`；bot 级 `backendType: "hc"` 或 `BACKEND_TYPE=hc` 显式选中。默认仍是 tmux，worker 按统一 tmux→hc 决策自动降级。
+- 历史 `backendType: 'pty'` / `BACKEND_TYPE=pty` 只在配置/会话/协议反序列化边界归一化为 `'hc'`，每进程告警一次；新编辑与 UI 枚举不再接受 `'pty'`。
+- tmux 与 hc 都不可用才 fail-closed。失败卡片同时保留 tmux 原因与 hc 准备/解析原因，不再提示 `BACKEND_TYPE=pty`。
 
 ## 2. botmux 私有 core
 
-- **二进制发现**：依次尝试 `BOTMUX_HC_BIN` → `<botmux 数据根>/bin/herdr-core` → PATH 上的 `herdr-core` → PATH 上的 `hc`，取第一个 `--version` 输出 `hc X.Y.Z` 且版本 ≥ `HC_MIN_VERSION = 0.1.19` 的。不得用低于下限的二进制，也不得修改用户的 `~/.local/bin/hc`。
+- **二进制发现与准备**：依次尝试 `BOTMUX_HC_BIN` → 内嵌/托管 `<botmux 数据根>/bin/herdr-core` → PATH 上的 `herdr-core` → PATH 上的 `hc`，取第一个 `--version` 输出 `hc X.Y.Z` 且版本 ≥ `HC_MIN_VERSION = 0.1.19` 的。`BOTMUX_HC_BIN` 是排他覆盖：设置后只探测它，失败也不回落或下载。
+- **固定版本与完整性**：内嵌和自动下载都固定 0.1.23，精确归档 SHA256 + 二进制 SHA256（见 `src/setup/hc-prebuilt-manifest.ts`）。Linux x64/arm64 为全静态二进制，glibc/musl 共用；macOS 使用官方签名归档。下载支持 `resolveHttpProxy` / `getReleaseStream`，只写入 botmux 数据根，原子落盘并 chmod 755，验证 `--version` 后才启用。
+- **安全边界**：编译版把目标平台的 herdr-core 作为 file asset 内嵌，运行时释放到 `<botmux 数据根>/bin/herdr-core`；源码/开发态下载同一归档。已有文件只有在 botmux manifest 证明归我们管理，或其内容精确等于固定哈希时才替换；foreign 文件拒绝覆盖。测试/fenced、离线和显式 `BOTMUX_HC_BIN` 环境禁止外网下载，全部安装 I/O 可注入 mock。许可证与第三方声明随包、随归档及内嵌资源一起分发。
 - **core 身份**：`HC_SESSION=botmux`，`HC_SOCKET` 优先使用 `$XDG_RUNTIME_DIR/herdr-core/botmux.sock`（要求绝对路径）。未设置时，Linux 用 `/run/user/<uid>/herdr-core/botmux.sock`，macOS 用 `<botmux 数据根>/hc/botmux.sock`，显式传入，并冻结进 target。
 - **私有配置**：`XDG_CONFIG_HOME=<botmux 数据根>/hc/config`，其下 `herdr-core/config.toml` 由 botmux 写入：
   - `notes = false`：hc 不自己往终端里打字；
@@ -216,11 +219,13 @@ pane 脚本还要做三件事：
 - `fenced-run` 不再删掉 `XDG_RUNTIME_DIR`，而是换成 fence 的私有目录：删掉的话 hc 会回退到 `/run/user/<uid>`，可能抢走真实 socket（bind 前无条件 unlink）。
 - 真实 hc 集成测试通过 `BOTMUX_HC_BIN` 指定二进制；没有满足下限的二进制时 skip。
 
-## 9. 灰度与切默认
+## 9. 集成与自动兜底
 
-- **灰度**：把 hc 二进制放到 `<botmux 数据根>/bin/herdr-core`，给一个 bot 配 `backendType: "hc"`。
-  - 先确认该 bot 的活跃会话都已带 `backendType: 'tmux'` stamp。无 stamp 的旧行会跟随 bot 类型变成 hc，reattach 时就丢失 pane；缺的先补。
-- **切默认**（另起 PR）：先给所有未关闭且无 stamp 的行补 `'tmux'`；让 tmux reaper 和启动检查与 `config.daemon.backendType` 解耦；补上 ensure-hc 的自动安装（manifest 加 sha256）；最后改 `detectDefaultBackend()`。
+- **显式选用**：给一个 bot 配 `backendType: "hc"` 即可，botmux 自动释放内嵌版本或下载固定版本；无需手工安装。若要显式指定自己的二进制，使用 `BOTMUX_HC_BIN`。
+- **tmux 自动兜底**：默认 tmux 的会话先跑 `resolveTmuxBackendGate`。只有 probe=missing 且功能探针失败时，才 `ensureHc()` 并跑 `resolveHcBackendGate`；成功后 `effectiveBackendType='hc'`，冻结 `persistentBackendTarget`，由 `persistent_backend_target` IPC 同步更新 `ds.session.backendType`、`ds.initConfig.backendType` 与 SQLite。失败时 tmux 与 hc 原因合并后 fail-closed。
+- **并发与重启**：ensureHc 在进程内共享 in-flight 与短失败退避，安装用跨进程文件锁和同目录原子 rename。尚未收到 target 的 worker 崩溃会在下次启动按确定性 hc 终端名重查，避免重复创建；已收到 target 的会话始终回原 core。
+- **老配置**：`backendType: 'pty'` 在 bots.json、历史 session 与 `BACKEND_TYPE` 入口统一映射为 hc；新增/编辑配置与 Dashboard 不再提供 pty。局部 PTY attach（宿主网页终端、tmux/zellij/herdr/hc attach、program-status relay）改用 Bun.Terminal，不再加载任何 `.node` PTY addon。
+- **沙盒边界**：hc 的 pane 通过 botmux 私有 launch file 承载完整 bwrap/unshare 命令，因此文件沙盒及目标 IP 网络策略可支持 hc；tmux 仍受自身命令长度/控制面约束，目标 IP 网络策略只对新建的本地 hc 会话开放。
 
 ## 10. 上游（herdrdev/herdr-core）
 
@@ -234,7 +239,8 @@ pane 脚本还要做三件事：
 
 已落地于 `src/setup/ensure-hc.ts` 与 `src/adapters/backend/hc/`。HcBackend 只做组合。下文的协议事实均在 hc 0.1.19 上实测过。
 
-**发现与 core**（`ensure-hc.ts`、`core.ts`）
+**发现与 core**（`ensure-hc.ts`、`hc-prebuilt.ts`、`core.ts`）
+- `ensureHc({env?, allowDownload?, onLine?}) → Promise<HcAvailability>`：先按上述优先级发现；没有可用二进制时释放内嵌资产，或下载固定版本。`BOTMUX_HC_BIN`、fenced/offline/test 环境不触发外网下载。`hc-prebuilt.ts` 同时提供 `installManagedHc` / `materializeEmbeddedHc`，校验归档与二进制哈希、验证版本后原子安装，绝不覆盖 foreign 文件。
 - `probeHcAvailability({env?}) → {ok:true, bin, version} | {ok:false, reason}`：同步执行，成功结果会缓存，失败 30 秒后重试。下限为 `HC_MIN_VERSION = [0,1,19]`。`isHcEnvKey(key)` 匹配 `HC_*` 和 `_HC_*`。
 - `hcCorePaths(env?, {core?}) → {session, socket, holderSocket, runtimeDir, configHome, stateHome}`：
   - 不传 `core` 时返回本 env 的 botmux core。session 固定为 `botmux`，env 里的 `HC_SESSION` 不起作用。

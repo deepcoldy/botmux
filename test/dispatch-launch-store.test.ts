@@ -48,7 +48,7 @@ function operation(state: DispatchLaunchOperationV1['state'] = 'created'): Dispa
     effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' as const },
     launchIdentity: {
       cliId: 'codex' as const, cliRuntimeDigest: SHA, executable: 'codex',
-      backendType: 'pty' as const, codexRpcInput: false as const, existingAppServer: false as const,
+      backendType: 'tmux' as const, codexRpcInput: false as const, existingAppServer: false as const,
       botConfigDigest: SHA, policyDigest: SHA,
     },
   };

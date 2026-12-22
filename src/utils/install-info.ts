@@ -9,7 +9,7 @@
  * signal. That is the whole basis of the check, and it is unaffected by WHICH
  * files the tarball does carry — this comment used to say "npm publishes only
  * `dist/`", which stopped being true when `dist/` was dropped from `files` (it
- * shipped a second, unrunnable Node CLI that imported node-pty, a package the
+ * shipped a second, unrunnable Node CLI that imported native terminal addons unavailable on the host.
  * manifest does not depend on). The predicate never depended on that; only the
  * sentence did.
  */

@@ -138,7 +138,7 @@ describe('hidden schedule run on OpenCode', () => {
     const routingAnchor = `schedule-run:task-1607:${turnId.slice(turnId.lastIndexOf(':') + 1)}`;
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: routingAnchor, workingDir,
-      cliId: 'opencode', cliPathOverride: fakeOpenCode, backendType: 'pty',
+      cliId: 'opencode', cliPathOverride: fakeOpenCode, backendType: 'tmux',
       prompt: 'scheduled check: report only if something is wrong', turnId,
       larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
       deferredScheduleRun: { taskId: 'task-1607', turnId, routingAnchor, createdAt: new Date().toISOString() },

@@ -75,7 +75,7 @@ process.stdin.resume();
   try {
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir,
-      cliId: 'claude-code', cliPathOverride: fake, backendType: 'pty', promptInjection: 'none',
+      cliId: 'claude-code', cliPathOverride: fake, backendType: 'tmux', promptInjection: 'none',
       pluginBindings: plugins, sandbox: false, prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture',
     } satisfies DaemonToWorker);
     const launch = await waitForJsonFile<{

@@ -211,7 +211,7 @@ describe('Qoder worker read-isolation production integration', () => {
     const { worker, logs } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: custom, ambientQoder: custom });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
-      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_custom', larkAppSecret: 'test-secret', sandbox: true, env: { CUSTOM_FLAG: 'kept' },
       model: 'byok/custom-fast', reasoningEffort: 'high', reasoningEffortOptional: true,
     });
@@ -250,7 +250,7 @@ describe('Qoder worker read-isolation production integration', () => {
     const { worker, logs } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: custom, ambientQoder: custom });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
-      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_explicit', larkAppSecret: 'test-secret', sandbox: true,
       model: 'byok/custom-fast', reasoningEffort: 'high', reasoningEffortOptional: false,
     });
@@ -287,7 +287,7 @@ describe('Qoder worker read-isolation production integration', () => {
     const { worker, logs } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: otherBot });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
-      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_current', larkAppSecret: 'test-secret', sandbox: true,
       env: { QODER_CONFIG_DIR: otherBot },
     });
@@ -315,7 +315,7 @@ describe('Qoder worker read-isolation production integration', () => {
     const { worker, logs, isClosed, messages } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: otherBot });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
-      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_current', larkAppSecret: 'test-secret', sandbox: true,
       env: { QODER_CONFIG_DIR: otherBot },
     });
@@ -339,7 +339,7 @@ describe('Qoder worker read-isolation production integration', () => {
     const { worker, logs, isClosed, messages } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: work });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: work,
-      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+      cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_overlap', larkAppSecret: 'test-secret', sandbox: true,
       env: { QODER_CONFIG_DIR: work },
     });
@@ -419,7 +419,7 @@ setInterval(() => {}, 1000);
       workingDir: workspace,
       cliId: 'qodercli',
       cliPathOverride: '/bin/true',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       turnId: 'om_test',
       larkAppId: 'cli_qoder_adddir',
@@ -453,9 +453,10 @@ describe.skipIf(!privateNsRuntime)('Qoder scratch resume (real COW, private moun
     scratchBases.push(base);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(BOTMUX_|LARK_)/.test(key)));
     const run = runInPrivateMountNs(`
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { killProcessTree } from './test/helpers/process-tree.js';
+import { killPrivateTmuxServerSettled } from './scripts/test-process-reaper.mjs';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
 const base = ${JSON.stringify(base)};
 const work = join(base, 'work');
@@ -501,18 +502,33 @@ const waitFor = async (pred, ms) => {
 const messages = [];
 let logs = '';
 async function launch(phase, resume) {
-  const childEnv = { ...process.env, HOME: home, SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1',
-    BOTMUX_TEST_QODER_RUNNER_PATH: runnerPath };
+  const tmuxRoot = mkdtempSync('/tmp/bmx-qoder-ns-');
+  const childEnv = { ...process.env, HOME: home, TMUX_TMPDIR: tmuxRoot, SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1',
+    BOTMUX_TEST_QODER_RUNNER_PATH: runnerPath, BOTMUX_TMUX_SERVER_LOG: join(base, 'tmux-servers.tsv'),
+    BOTMUX_TMUX_FENCE_NAMESPACE_PID: '1' };
   delete childEnv.QODER_CONFIG_DIR;
+  delete childEnv.TMUX;
+  delete childEnv.TMUX_PANE;
   const worker = spawnNodeTsScript('src/worker.ts', [], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   worker.on('message', m => messages.push(m));
   worker.stdout.on('data', c => { logs += c; });
   worker.stderr.on('data', c => { logs += c; });
   worker.send({ type: 'init', sessionId: sid, chatId: 'oc_fixture', rootMessageId: 'om_fixture', workingDir: work,
-    cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret',
+    cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'tmux', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret',
     ...(resume ? { resume: true, cliSessionId: 'scratch-native' } : {}) });
   await waitFor(() => !!read(phase) || worker.exitCode !== null || worker.signalCode !== null, 60_000);
   await killProcessTree(worker);
+  // Stop the persistent pane/server so the next launch is a genuine cold
+  // resume. Settle all actual sockets (including bmx-probe-*) against the
+  // outer fence registry before leaving this PID namespace.
+  const uidDir = join(childEnv.TMUX_TMPDIR, 'tmux-' + (process.getuid?.() ?? 0));
+  for (const socketName of readdirSync(uidDir)) {
+    const settled = killPrivateTmuxServerSettled('tmux', join(uidDir, socketName), {
+      env: childEnv, registryRoot: base,
+    });
+    if (!settled.ok || settled.tmuxFailed.length > 0) throw new Error('tmux cleanup failed: ' + JSON.stringify(settled));
+  }
+  rmSync(tmuxRoot, { recursive: true, force: true });
 }
 await launch('first', false);
 await launch('second', true);

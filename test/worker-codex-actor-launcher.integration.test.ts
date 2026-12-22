@@ -31,7 +31,7 @@ const variants = [
   { key: 'custom-codex', leafName: 'codex' },
 ] as const;
 
-for (const backendType of ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
   it.skipIf(process.platform !== 'linux' || (backendType === 'tmux' && !tmuxAvailable))(
     `keeps native custom-codex attestation through the host contract (${backendType})`,
     () => runLauncherAttestationCase(backendType, variants[2], 0, true),
@@ -52,7 +52,7 @@ for (const backendType of ['pty', 'tmux'] as const) {
 }
 
 async function runLauncherAttestationCase(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux',
   variant: { key: string; leafName: string },
   startupDelayMs = 0,
   contract = false,

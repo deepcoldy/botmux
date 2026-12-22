@@ -70,7 +70,7 @@ function concurrentBatch(name: string, register: () => void): void {
 }
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-const productionBackend = tmuxAvailable ? 'tmux' : 'pty';
+const productionBackend = 'tmux';
 const FIRST_PROMPT = 'first-message-after-migration-picker';
 
 interface FakeCodexOptions {
@@ -99,7 +99,7 @@ interface FakeCodexOptions {
 }
 
 interface Scenario {
-  backendType: 'tmux' | 'pty';
+  backendType: 'tmux';
   fake: FakeCodexOptions;
   /** Run as a v3 workflow worker (BOTMUX_WORKFLOW=1): no chat screen-update loop. */
   workflow?: boolean;
@@ -376,7 +376,7 @@ describe('Codex model-migration picker input hold', () => {
     );
   });
 
-  for (const backendType of ['pty', 'tmux'] as const) {
+  for (const backendType of ['tmux'] as const) {
     concurrentBatch(`batch: configured model (${backendType})`, () => {
       for (const paint of ['stream', 'screen-only'] as const) {
         it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(
@@ -398,7 +398,7 @@ describe('Codex model-migration picker input hold', () => {
   }
 
   concurrentBatch('batch: type-ahead hold', () => {
-    for (const backendType of ['pty', 'tmux'] as const) {
+    for (const backendType of ['tmux'] as const) {
       it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(`holds a type-ahead message while the picker stays open (${backendType})`,
         () => runScenario({ backendType, fake: { paint: 'stream', banner: 'loaded-box', picker: 'sticky', history: false } }, async ctx => {
           await ctx.waitFor(() => ctx.logs.join('').includes('Codex model-migration picker detected'));
@@ -423,7 +423,7 @@ describe('Codex model-migration picker input hold', () => {
   });
 
   concurrentBatch('batch: raw slash-command passthrough hold', () => {
-    for (const backendType of ['pty', 'tmux'] as const) {
+    for (const backendType of ['tmux'] as const) {
       it.skipIf(backendType === 'tmux' && !tmuxAvailable).concurrent(`holds a raw slash-command passthrough while the picker stays open (${backendType})`,
         () => runScenario({ backendType, fake: { paint: 'stream', banner: 'loaded-box', picker: 'sticky', history: false } }, async ctx => {
           await ctx.waitFor(() => ctx.logs.join('').includes('Codex model-migration picker detected'));

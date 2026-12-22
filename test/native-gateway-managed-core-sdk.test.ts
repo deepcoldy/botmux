@@ -395,7 +395,7 @@ function fakeChild(pid = CORE_PID, autoExitOnKill = true): FakeChild {
 
 function settingsFor(root: string): NativeGatewayManagedCoreSettings {
   return {
-    botId: 'local_sdk', cli: 'codex', backend: 'pty', workingDirectory: root,
+    botId: 'local_sdk', cli: 'codex', backend: 'hc', workingDirectory: root,
     stateDir: join(root, 'state'), port: 19222, webProxyBasePort: 19800,
   };
 }
@@ -414,7 +414,7 @@ describe('managed-core direct launch and lifetime', () => {
     let spawnArgs: { command: string; args: string[]; env: NodeJS.ProcessEnv; shell: boolean | undefined } | undefined;
     let proved: { pid: number; credential: string; url: string } | undefined;
     const exits: Array<number | null> = [];
-    const handle = await startNativeGatewayManagedCore(settingsFor(root), {
+    const handle = await startNativeGatewayManagedCore({ ...settingsFor(root), backend: 'pty' }, {
       schemaVersion: 1, command: process.execPath, args: ['/opt/botmux/index-core-only.js'],
     }, {
       generation: { file: join(root, 'generation.json'), configId: 'config-a' }, runtime,
@@ -444,6 +444,7 @@ describe('managed-core direct launch and lifetime', () => {
       expect(spawnArgs?.env[key]).toBeUndefined();
     }
     expect(spawnArgs?.env.BOTMUX_CORE_ONLY).toBe('1');
+    expect(spawnArgs?.env.BOTMUX_CORE_BACKEND).toBe('hc');
     expect(spawnArgs?.env.BOTMUX_FENCED_RUN).toBe('1');
     expect(spawnArgs?.env.BOTMUX_NATIVE_GATEWAY_CORE).toBe('1');
     expect(spawnArgs?.env[NATIVE_GATEWAY_CORE_CREDENTIAL_ENV]).toBe(handle.credential);
@@ -764,6 +765,11 @@ describe('managed-core direct launch and lifetime', () => {
 });
 
 describe('managed-core environment projection', () => {
+  it('normalizes a historical pty backend at the public environment boundary', () => {
+    const env = nativeGatewayManagedCoreEnvironment({ ...settingsFor(temp()), backend: 'pty' }, {});
+    expect(env.BOTMUX_CORE_BACKEND).toBe('hc');
+  });
+
   it('rebuilds explicit Core config while preserving only the fenced-run safety marker', () => {
     const root = temp();
     const env = nativeGatewayManagedCoreEnvironment(settingsFor(root), {

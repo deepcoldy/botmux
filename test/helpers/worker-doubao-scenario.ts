@@ -46,7 +46,14 @@ afterEach(async () => {
   // errors, which we surface as a failing teardown instead of swallowing them
   // with an empty catch and deleting a live server's socket directory.
   if (tmuxRoot && tmuxEnv) {
-    const tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    let tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    // A timed-out kill client is inconclusive, not evidence of a live server.
+    // Re-run the settled postcondition once: success still requires explicit
+    // death proofs; every other failure remains fail-closed on the first pass.
+    if (tmuxErrors.length > 0 && tmuxErrors.every(error => error.includes('spawn_error:ETIMEDOUT'))) {
+      await pause(100);
+      tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    }
     if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
   }
   tmuxRoot = undefined;

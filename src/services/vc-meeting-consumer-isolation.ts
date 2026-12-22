@@ -52,7 +52,7 @@ export function evaluateVcMeetingConsumerIsolation(input: {
       error: `sandbox was requested but managed side-effect isolation is unavailable on ${input.platform}; turn sandbox off to run the meeting consumer unsandboxed, or use a Linux pty/tmux/hc backend`,
     };
   }
-  if (input.backendType !== 'pty' && input.backendType !== 'tmux' && input.backendType !== 'hc') {
+  if (input.backendType !== 'tmux' && input.backendType !== 'hc') {
     return {
       ok: false,
       reason: 'backend_unsupported',
