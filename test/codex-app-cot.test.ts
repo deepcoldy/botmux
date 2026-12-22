@@ -1209,4 +1209,26 @@ describe('字符 cap 边界', () => {
     const joined = out.map(e => e.text).join('');
     expect(joined).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
   });
+
+  it('流式 delta 的字符 cap 落在代理对中间时不发出孤立高代理项', () => {
+    // 1998 个 A 后接 😀（占两个 UTF-16 码元），切点 1999 恰好落在高代理项上；
+    // 把 emoji 所在的第二个 delta 单独送入，截断发生在流式累积路径。
+    const text = 'A'.repeat(1998) + '😀' + 'Z'.repeat(40);
+    const collector = new CodexAppCotCollector();
+    const streamEntries = [
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: text.slice(0, 1998) }),
+      ...collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta: text.slice(1998) }),
+    ];
+    const completed = collector.observe('item/completed', {
+      item: { id: 'r', type: 'reasoning', summary: [text] },
+    });
+    const loneHigh = /[\ud800-\udbff](?![\udc00-\udfff])/;
+    // 正对照：正则确实能识别孤立高代理项，避免负断言空转。
+    expect('A\ud83d').toMatch(loneHigh);
+    for (const entry of streamEntries) {
+      expect(entry.text).not.toMatch(loneHigh);
+    }
+    const joined = [...streamEntries, ...completed].map(entry => entry.text).join('');
+    expect(joined).not.toMatch(loneHigh);
+  });
 });
