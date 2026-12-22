@@ -387,6 +387,8 @@ import { noteDurableIngressWaiting } from './core/durable-ingress-wait.js';
 import { permanentStartupFailureCloseOperationId } from './core/worker-start-failure.js';
 import { requestDurableSessionControl } from './services/durable-session-control-request.js';
 import { buildSessionControlPendingCard } from './im/lark/session-control-pending-card.js';
+import { buildBusyCloseConfirmCard } from './im/lark/close-busy-confirm.js';
+import { guardCloseEffectWithBusyConfirmation } from './core/session-close-busy-runtime.js';
 import {
   createDurableGroupContextRecallFacade,
   readDurableGroupContextRecalls,
@@ -1088,6 +1090,7 @@ import {
 import {
   runDetachedBotTurnAdmission,
   runDetachedBotTurnMutation,
+  SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
   tryWithBotTurnMutation,
   withBotTurnAdmission,
   withBotTurnMutation,
@@ -44108,6 +44111,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               ds,
               ds.session.suspendedColdResume ? 'idle' : undefined,
             ),
+            guardCloseEffect: (sessionId, effect) => guardCloseEffectWithBusyConfirmation(
+              () => findActiveBySessionId(sessionId),
+              effect,
+              action => tryWithBotTurnMutation(
+                cfg.larkAppId,
+                SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
+                action,
+              ),
+            ),
+            buildBusyCloseCard: (session, busy, rootId) => buildBusyCloseConfirmCard({
+              sessionId: session.sessionId,
+              rootId,
+              larkAppId: session.larkAppId ?? cfg.larkAppId,
+              chatId: session.chatId,
+              cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId ?? cfg.cliId,
+            }, busy, localeForBot(cfg.larkAppId)),
             buildPendingCard: action => buildSessionControlPendingCard(
               action,
               localeForBot(cfg.larkAppId),
