@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -109,3 +109,41 @@ it('does not publish override when a manual AGENTS.md appears during the overrid
   expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('manual base');
   expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
 });
+
+// R4: a base WE published can still be edited by the operator while the
+// override is staging. The guard must verify the base bytes, not just ownership.
+it.each(['in-place', 'atomic-replace'] as const)(
+  'does not publish override after a late %s edit of the published base',
+  editKind => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-late-edit-'));
+    roots.push(root);
+    const hostHome = join(root, 'host');
+    const host = join(hostHome, '.codex');
+    mkdirSync(host, { recursive: true });
+    writeFileSync(join(host, 'config.toml'), 'model = "host"');
+    writeFileSync(join(host, 'AGENTS.md'), 'host base');
+    writeFileSync(join(host, 'AGENTS.override.md'), 'host override');
+    const botHome = join(root, 'bot');
+    const codex = join(botHome, 'codex');
+    const baseTarget = join(codex, 'AGENTS.md');
+    const realWrite = atomicWrite.atomicWriteFileSync;
+    vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+      boundary.beforeWrite?.(args[0]);
+      return realWrite(...args);
+    });
+    boundary.beforeWrite = path => {
+      if (!basename(path).startsWith('.AGENTS.override.md.')) return;
+      boundary.beforeWrite = undefined;
+      if (editKind === 'in-place') {
+        writeFileSync(baseTarget, 'manual late base');
+      } else {
+        const tmp = join(codex, `.AGENTS.md.late-${process.pid}`);
+        writeFileSync(tmp, 'manual late base');
+        renameSync(tmp, baseTarget);
+      }
+    };
+    seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+    expect(readFileSync(baseTarget, 'utf8')).toBe('manual late base');
+    expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  },
+);
