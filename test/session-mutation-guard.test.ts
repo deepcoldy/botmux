@@ -5,6 +5,7 @@ import {
   hasNonActivationSessionMutationOwnership,
   hasProtectedSessionMutationOwnership,
   protectedSessionMutationReasons,
+  restartBlockedMessage,
 } from '../src/core/session-mutation-guard.js';
 
 function session(overrides: Partial<Session> = {}): Session {
@@ -113,4 +114,149 @@ describe('hasNonActivationSessionMutationOwnership', () => {
       expect(hasNonActivationSessionMutationOwnership({ session: session(overrides as Partial<Session>) })).toBe(true);
     }
   });
+});
+
+describe('parked Codex picker opening', () => {
+  const picker = { mode: 'picker' as const, prompt: 'input', turnId: 'om_open' };
+  const parked = {
+    crashDiagnosticParked: true, cliStartupFailureReason: 'failed', workerReady: false,
+    cliReady: false, initialStartPending: true,
+    session: session({ cliId: 'codex', queuedActivationToken: 'token', queuedActivationPending: true,
+      queuedActivationInput: { content: 'input' }, queuedActivationTurnId: 'om_open', pendingRepoSetup: picker }),
+  };
+  it('only releases the restart gate for the same parked opening, without clearing any journal', () => {
+    const before = JSON.stringify(parked);
+    expect(hasNonActivationSessionMutationOwnership(parked)).toBe(false);
+    expect(hasProtectedSessionMutationOwnership(parked)).toBe(true);
+    expect(hasNonActivationSessionMutationOwnership(parked.session)).toBe(true);
+    expect(JSON.stringify(parked)).toBe(before);
+    for (const change of [{ cliReady: true }, { workerReady: true }, { crashDiagnosticParked: false },
+      { cliStartupFailureReason: undefined }]) {
+      expect(hasNonActivationSessionMutationOwnership({ ...parked, ...change })).toBe(true);
+    }
+    const changes: Partial<Session>[] = [
+      { cliSessionId: 'native' }, { cliId: 'claude' }, { queuedActivationToken: ' ' },
+      { queuedActivationTurnId: ' ', pendingRepoSetup: { ...picker, turnId: ' ' } },
+      { queuedActivationTurnId: '' }, { queuedActivationPending: false }, { queuedActivationInput: undefined },
+      { queuedActivationInput: { content: ' ' } }, { pendingRepoSetup: { ...picker, turnId: 'other' } },
+      { pendingRepoSetup: { ...picker, mode: 'auto_worktree' } },
+      { pendingRepoSetup: { ...picker, rawInput: '/goal' } }, { queued: true },
+    ];
+    for (const change of changes) {
+      expect(hasNonActivationSessionMutationOwnership({ ...parked, session: { ...parked.session, ...change } })).toBe(true);
+    }
+  });
+});
+
+describe('restartBlockedMessage', () => {
+  it('words the refusal by the actual blocking owner', () => {
+    const queued = restartBlockedMessage(session({ queued: true }));
+    const repo = restartBlockedMessage(session({ pendingRepoSetup: { mode: 'picker', turnId: 't' } as never }));
+    expect(queued).toContain('排队');
+    expect(repo).toContain('仓库选择');
+    expect(queued).not.toContain('Codex App');
+  });
+
+  it('skips the exempt parked picker and names queued_todo', () => {
+    const parked = {
+      session: session({
+        cliId: 'codex',
+        queued: true,
+        queuedActivationPending: true,
+        queuedActivationToken: 'tok',
+        queuedActivationInput: { content: 'hi' } as never,
+        queuedActivationTurnId: 'turn',
+        pendingRepoSetup: { mode: 'picker', turnId: 'turn' } as never,
+      }),
+      crashDiagnosticParked: true,
+      cliStartupFailureReason: 'x',
+      workerReady: false,
+      cliReady: false,
+    };
+    expect(restartBlockedMessage(parked)).toContain('排队中的待办');
+    expect(restartBlockedMessage(parked)).not.toContain('仓库选择');
+  });
+
+  it('uses the Codex App wording only for codex-app, not a plain codex ledger', () => {
+    // codexAppDispatchLedger is an array; an object wrapper would yield no
+    // reason and silently fall through to the generic message.
+    const ledger = [{
+      dispatchId: 'dispatch-n', turnId: 'turn-n', state: 'accepted' as const, content: 'N',
+    }];
+    const plainCodex = restartBlockedMessage(session({
+      cliId: 'codex',
+      codexAppDispatchLedger: ledger,
+    }));
+    expect(plainCodex).not.toContain('Codex App');
+    // Positive control: the same unsettled ledger on codex-app must name Codex
+    // App, proving the negative assertion above actually reaches this branch.
+    const codexApp = restartBlockedMessage(session({
+      cliId: 'codex-app',
+      codexAppDispatchLedger: ledger,
+    }));
+    expect(codexApp).toContain('Codex App');
+  });
+
+  it('names repo selection for the real staged picker that also sets queued', () => {
+    // stagePendingRepoSetup writes both queued=true and pendingRepoSetup for
+    // the normal picker. Canonical reason order puts queued_todo first, but the
+    // actionable blocker is the repo choice.
+    const stagedPicker = session({
+      queued: true,
+      queuedPrompt: 'first prompt',
+      pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' } as never,
+    });
+    const msg = restartBlockedMessage(stagedPicker);
+    expect(msg).toContain('仓库选择');
+    expect(msg).not.toContain('排队中的待办');
+  });
+
+  it('keeps the queued wording once an activation head is pending', () => {
+    // Activation in flight: the same combined opening now carries a promoted
+    // activation head, so the queue/activation wording must stay (restart may
+    // replay it), not jump back to the repo picker.
+    const activationInFlight = session({
+      queued: true,
+      queuedActivationPending: true,
+      pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' } as never,
+    });
+    const msg = restartBlockedMessage(activationInFlight);
+    expect(msg).toContain('排队中的待办');
+    expect(msg).not.toContain('仓库选择');
+  });
+
+  it('does not ask to choose a repo while an auto-worktree is being prepared', () => {
+    // stagePendingRepoSetup also stages mode 'auto_worktree' after the repo is
+    // already chosen; the system is creating the worktree. Elevating to the
+    // repo wording here would wrongly tell the user to pick a repo again.
+    const autoWorktree = session({
+      queued: true,
+      pendingRepoSetup: { mode: 'auto_worktree', turnId: 'turn-1', prompt: 'first prompt' } as never,
+    });
+    const msg = restartBlockedMessage(autoWorktree);
+    expect(msg).not.toContain('仓库选择');
+    expect(msg).toContain('排队');
+  });
+
+  it.each(['picker', 'auto_worktree'] as const)(
+    'names the pending first message in the promoted pre-ACK window (%s)',
+    (mode) => {
+      // Real activation promotion (worker-pool queuedForkSnapshot) flips queued
+      // to false and queuedActivationPending to true but keeps pendingRepoSetup
+      // until the adapter ACK clears the journal. The activation head/start
+      // reasons are replay-filtered, leaving only repository_setup; the repo is
+      // already chosen, so the wording must not ask for a pick again.
+      const promoted = {
+        session: session({
+          queued: false,
+          queuedActivationPending: true,
+          pendingRepoSetup: { mode, turnId: 'turn-1', prompt: 'first prompt' } as never,
+        }),
+        initialStartPending: true,
+      };
+      const msg = restartBlockedMessage(promoted);
+      expect(msg).toContain('首条消息');
+      expect(msg).not.toContain('仓库选择');
+    },
+  );
 });

@@ -8,6 +8,7 @@ import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.j
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
 import { normalizeSessionTmpRoot, isValidSessionTmpIdleMaxDays } from './core/session-temp-config.js';
+import { readPlatformBinding } from './platform/binding.js';
 import {
   normalizePersonalSubstituteConfig,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
@@ -577,11 +578,13 @@ export interface GlobalConfig {
   protectedMcpCapabilities?: ProtectedMcpCapabilityConfigMap;
   /** Host-wide ceiling for per-plugin MCP tool calls. Missing defaults to 10 minutes. */
   mcpGatewayMaxToolTimeoutMs?: number;
-  /** 远程访问. When true (and this machine is bound to the central platform),
-   *  session web-terminal links, Feishu card terminal buttons, and connector
-   *  webhook URLs use the central-platform machine subdomain instead of local
-   *  host:port URLs. Off by default — only local links are emitted. Gated in
-   *  buildTerminalUrl / publicWebhookUrl via isRemoteAccessEnabled(). */
+  /** 远程访问. Effective only while this machine is bound to the central
+   *  platform: missing/`true` means ON (bound ⇒ platform links by default,
+   *  including machines bound by an older release or whose config.json was
+   *  rebuilt), explicit `false` means OFF and keeps local/reverse-proxy links.
+   *  When unbound the effective state is always OFF regardless of this value.
+   *  Gates session web-terminal links, Feishu card terminal buttons, and
+   *  connector webhook URLs via isRemoteAccessEnabled(). */
   remoteAccess?: boolean;
   /** Machine-wide timezone for USER scheduled tasks (scheduler). An IANA name
    *  (e.g. 'Asia/Shanghai'). Overrides the host's auto-detected local zone for
@@ -1934,11 +1937,26 @@ export function setGroupOwnerNoticeEnabled(enabled: boolean): void {
   mergeGlobalConfig({ groupOwnerNotice: enabled ? null : false });
 }
 
-/** 远程访问 enabled? Reads the (short-TTL cached) global config — cheap enough to
- *  call per link. False unless explicitly enabled. Gates whether central-platform
- *  URLs are emitted (see buildTerminalUrl / publicWebhookUrl). */
+/**
+ * 远程访问（中心化平台链接）当前是否**实际生效**——全仓库链接派生的唯一判据。
+ *
+ * 判据 = 已绑定中心化平台（`platform.json` 有有效绑定）且用户没有显式关闭：
+ * - 未绑定：恒 false。平台机器/终端子域不存在，未绑定部署的行为完全不变
+ *   （即使配置里残留 `remoteAccess: true`，所有平台基址读取也都返回 null）。
+ * - 已绑定 + `remoteAccess` 缺省（undefined）或 `true`：true。绑定即默认启用，
+ *   覆盖「旧版绑定过」或「config.json 重建过、但 platform.json 仍在」的机器——
+ *   它们不再因为缺一次 bind 瞬间的写值而退回本地 IP:port 链接。
+ * - 已绑定 + 显式 `false`：false。用户手动关闭优先，链接回退自建反代
+ *   （BOTMUX_PUBLIC_URL）或本地 host:port；此时 `platformHosted: false`，
+ *   调用方必须保留 `?t=` token，绝不能把非平台链接摘成死链。
+ *
+ * 配置走 short-TTL 缓存（Dashboard 翻转即时生效）；绑定状态实时读
+ * platform.json（bind/unbind 由各自进程即时落盘，reload-binding 还会失效配置
+ * 缓存），所以这里不需要为绑定再加一层缓存。
+ */
 export function isRemoteAccessEnabled(): boolean {
-  return readGlobalConfig().remoteAccess === true;
+  if (readGlobalConfig().remoteAccess === false) return false;
+  return readPlatformBinding() !== null;
 }
 
 /** Machine-wide v3 Workflow feature kill-switch.
