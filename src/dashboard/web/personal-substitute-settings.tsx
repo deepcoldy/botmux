@@ -1021,6 +1021,9 @@ export function PersonalSubstituteSettingsEditor(props: {
               >
                 <strong>{tr('settings.personalSubstituteTransportPlatform')}</strong>
                 <p className="settings-help">{tr('settings.personalSubstitutePlatformCoverage')}</p>
+                <p className="hint-warn-inline" data-testid="personal-substitute-platform-long-text-warning">
+                  {tr('settings.personalSubstitutePlatformLongTextWarning')}
+                </p>
                 {currentPlatform.kind === 'checking' || currentPlatform.kind === 'idle' ? (
                   <p>{tr('settings.personalSubstitutePlatformChecking')}</p>
                 ) : null}

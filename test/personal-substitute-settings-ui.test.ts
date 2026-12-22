@@ -382,6 +382,8 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(platform.props['data-platform-state']).toBe('ready');
     expect(platform.props['data-platform-bound']).toBe(true);
     expect(platform.props['data-user-authorized']).toBe(true);
+    // The platform panel must disclose the oversized-answer delivery limit.
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-long-text-warning' })).toBeTruthy();
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-follow' }).props['data-enabled']).toBe(false);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-follow-open' }).props.href).toContain('section=oncall-owner-group-follow');
     expect(fetcher.mock.calls.map(call => String(call[0]))).toContain(
