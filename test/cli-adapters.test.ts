@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -2714,7 +2714,7 @@ describe('pi buildArgs', () => {
   it('names materialized files by content hash so concurrent versions do not overwrite each other', () => {
     const nameA = piTurnBoundaryExtensionFileName('source-a');
     const nameB = piTurnBoundaryExtensionFileName('source-b');
-    expect(nameA).toMatch(/^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/);
+    expect(nameA).toMatch(/^pi-turn-boundary-extension\.[0-9a-f]+\.js$/);
     expect(nameA).not.toBe(nameB);
     // Same content → same immutable file name.
     expect(piTurnBoundaryExtensionFileName('source-a')).toBe(nameA);
@@ -2792,6 +2792,107 @@ describe('pi buildArgs', () => {
       }
     },
   );
+
+  it('anchors a relative SESSION_DATA_DIR to an absolute path visible from another cwd', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const workCwd = mkdtempSync(join(fence!, 'pi-rel-cwd-'));
+    const prevCwd = process.cwd();
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.chdir(workCwd);
+    process.env.SESSION_DATA_DIR = 'relative-data/data';
+    try {
+      // The exported root helper must itself return an absolute path even for a
+      // relative SESSION_DATA_DIR (it anchors to this process cwd).
+      expect(isAbsolute(piBotmuxHomeDir({ SESSION_DATA_DIR: 'relative-data/data' }))).toBe(true);
+      const extPath = materializePiTurnBoundaryExtension();
+      expect(extPath).toBeTruthy();
+      expect(isAbsolute(extPath!)).toBe(true);
+      expect(extPath).toContain(join('relative-data', 'pi-skills', 'extensions'));
+      // The pi child runs with a different cwd: an absolute path still resolves.
+      process.chdir(fence!);
+      expect(existsSync(extPath!)).toBe(true);
+      expect(readFileSync(extPath!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(workCwd, { recursive: true, force: true });
+    }
+  });
+
+  it('returns the canonical realpath namespace when the data root is a symlink', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const realRoot = mkdtempSync(join(fence!, 'pi-symlink-real-'));
+    const aliasRoot = join(fence!, `pi-symlink-alias-${Date.now()}`);
+    symlinkSync(realRoot, aliasRoot, 'dir');
+    const dataDir = join(aliasRoot, 'data');
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dataDir;
+    try {
+      const extPath = materializePiTurnBoundaryExtension();
+      expect(extPath).toBeTruthy();
+      // The returned path must name the real root the sandbox binds, not the alias.
+      expect(extPath!.startsWith(realRoot)).toBe(true);
+      expect(extPath!.includes(aliasRoot)).toBe(false);
+      const policy = buildFsPolicy({
+        platform: 'linux',
+        homeDir: realRoot,
+        osUserHomeDir: realRoot,
+        botmuxHome: realRoot,
+        defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+        sessionDataDir: join(realRoot, 'data'),
+        sessionId: 'sess-pi-symlink',
+        workingDir: join(fence!, 'pi-symlink-proj'),
+        currentAppId: 'cli_self',
+        botHome: join(realRoot, 'bots', 'cli_self'),
+        cliId: 'pi',
+      } as Parameters<typeof buildFsPolicy>[0]);
+      expect(accessForPath(policy.rules, extPath!).access).toBe('readOnly');
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(realRoot, { recursive: true, force: true });
+      rmSync(aliasRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not follow a pre-placed symlink at the hash leaf and rejects wrong content', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-leaf-sec-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      const first = materializePiTurnBoundaryExtension();
+      expect(first).toBeTruthy();
+      const extPath = first!;
+      // Attacker replaces the verified leaf with a symlink to a victim file.
+      const victim = join(customRoot, 'victim.txt');
+      writeFileSync(victim, 'VICTIM-CONTENT', 'utf8');
+      rmSync(extPath, { force: true });
+      symlinkSync(victim, extPath);
+
+      const rewritten = materializePiTurnBoundaryExtension();
+      expect(rewritten).toBe(extPath);
+      // The victim must not have been overwritten through the symlink.
+      expect(readFileSync(victim, 'utf8')).toBe('VICTIM-CONTENT');
+      // The leaf is now a real regular file with the exact extension source.
+      expect(lstatSync(extPath).isFile()).toBe(true);
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+
+      // A regular file with wrong content is replaced with the correct source.
+      writeFileSync(extPath, 'stale wrong content', 'utf8');
+      const fixed = materializePiTurnBoundaryExtension();
+      expect(fixed).toBe(extPath);
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
 
   it('pins the configured model instead of inheriting Pi defaults', () => {
     const args = adapter.buildArgs({

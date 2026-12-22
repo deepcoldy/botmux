@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveCommand } from './registry.js';
@@ -80,10 +80,41 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
  *  SESSION_DATA_DIR contributes its parent directory, otherwise the default
  *  `~/.botmux`. Read at call time (not module load) because the data dir can be
  *  set after import. Without this coupling a custom `session.dataDir` makes the
- *  policy deny the hard-coded `~/.botmux/pi-skills` target. */
+ *  policy deny the hard-coded `~/.botmux/pi-skills` target. The result is always
+ *  absolute: a relative SESSION_DATA_DIR is anchored to this process cwd here,
+ *  because the returned path is interpreted by the pi child against ITS cwd. */
 export function piBotmuxHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   const dataDir = env.SESSION_DATA_DIR?.trim();
-  return dataDir ? dirname(dataDir) : join(homedir(), '.botmux');
+  if (!dataDir) return join(homedir(), '.botmux');
+  const absoluteDataDir = resolve(dataDir);
+  return dirname(absoluteDataDir);
+}
+
+/** Resolve a path to the real path of its deepest existing ancestor, re-appending
+ *  the missing tail. Equivalent to the worker's `canonicalPathNearest` (kept
+ *  local so the adapter does not pull in the heavy identity module): a symlinked
+ *  data/home root must be named by its real path, which is the namespace the
+ *  sandbox binds. */
+function nearestRealPath(p: string): string {
+  let cur = resolve(p);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...missing);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return p;
+      missing.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** Canonical botmux home for the materialized tree. The home root is realpath'd
+ *  (symlinked data roots / HOME), while the `pi-skills/...` suffix stays lexical:
+ *  the sandbox policy grants and binds `<canonicalHome>/pi-skills` as written. */
+function canonicalPiHomeDir(): string {
+  return nearestRealPath(piBotmuxHomeDir());
 }
 
 /** Content-addressed materialized file name. A hash suffix lets botmux versions
@@ -94,33 +125,40 @@ export function piTurnBoundaryExtensionFileName(source: string = PI_TURN_BOUNDAR
   return `pi-turn-boundary-extension.${hash}.js`;
 }
 
+/** Whether the materialized leaf is a real (non-symlink) file holding exactly
+ *  the embedded source. Rejecting symlinks / wrong content is the fail-closed
+ *  boundary for a shared or writable materialization directory. */
+function isVerifiedExtensionLeaf(extPath: string): boolean {
+  try {
+    const st = lstatSync(extPath); // lstat: never follow a symlink at the leaf
+    return st.isFile() && readFileSync(extPath, 'utf8') === PI_TURN_BOUNDARY_EXTENSION_SOURCE;
+  } catch {
+    return false;
+  }
+}
+
 /** Materializes the embedded turn-boundary extension JS file into
  *  `<botmuxHome>/pi-skills/extensions/pi-turn-boundary-extension.<hash>.js`.
- *  Writes are atomic (temp file + rename) so a concurrent `pi` spawn can only
- *  ever observe the complete previous or new content. */
+ *  Writes are atomic (temp file + rename, never following a pre-existing leaf
+ *  symlink) so a concurrent `pi` spawn can only ever observe the complete new
+ *  content; the returned path uses the canonical home namespace the sandbox
+ *  binds. Returns undefined (caller omits --extension → timeout backstop) when
+ *  no verified regular file with the exact source can be produced. */
 export function materializePiTurnBoundaryExtension(): string | undefined {
-  const extDir = join(piBotmuxHomeDir(), 'pi-skills', 'extensions');
+  const extDir = join(canonicalPiHomeDir(), 'pi-skills', 'extensions');
   const extPath = join(extDir, piTurnBoundaryExtensionFileName());
   try {
-    if (!existsSync(extPath) || readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) {
-      mkdirSync(extDir, { recursive: true, mode: 0o755 });
-      atomicWriteFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644 });
+    mkdirSync(extDir, { recursive: true, mode: 0o755 });
+    if (!isVerifiedExtensionLeaf(extPath)) {
+      // followTargetSymlink:false → the rename replaces a symlink leaf instead
+      // of writing through it to an arbitrary victim target.
+      atomicWriteFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644, followTargetSymlink: false });
     }
-    return extPath;
   } catch {
-    // If writing fails (e.g. read-only mount / ENOSPC) but a complete readable
-    // copy is already present on disk, use it. Atomic replacement means a
-    // leftover target is always a full prior version, never a partial write.
-    if (existsSync(extPath)) {
-      try {
-        readFileSync(extPath, 'utf8');
-        return extPath;
-      } catch {
-        // unreadable
-      }
-    }
-    return undefined;
+    // Write failed (read-only mount / ENOSPC / bad chain): fall through to the
+    // strict verification below instead of returning a partial/wrong file.
   }
+  return isVerifiedExtensionLeaf(extPath) ? extPath : undefined;
 }
 
 /**
