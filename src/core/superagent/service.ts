@@ -1491,13 +1491,22 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!isTicketBoundToWorker(ticket)) {
       throw new SuperAgentError(409, 'ticket_unbound', `工单 ${ticketId} 未绑定 Worker Thread`);
     }
+    // 已有工单的来源以工单自身持久化的 origin 为准：unified 的 routerState.lastOrigin
+    // 可能已被另一个会话覆盖，若沿用 effectiveOrigin 会把 A 工单的回执发到 B、并把 B 的
+    // originMessageId 写回 A。仅当显式传 --origin-chat 时才改来源。
+    const explicitOriginChatId = req.originChatId ? effectiveOriginChatId : undefined;
+    const ticketOriginChatId = explicitOriginChatId ?? ticket.originChatId ?? effectiveOriginChatId;
+    const ticketOriginMessageId = explicitOriginChatId
+      ? routeSourceMessageId
+      : (ticket.originMessageId ?? undefined);
+    const ticketFinalOnly = isFinalOnlyOrigin(cfg, ticketOriginChatId);
     // finalOnly 对存量同源工单同样 fail-closed：该工单的 Worker 落在来源会话时，
     // 追问的原生 final 仍会绕过 sa-relay 汇总直接泄漏。需把 Worker 迁到独立承载群后再续路由。
-    if (finalOnlyOrigin && ticket.workerChatId === effectiveOriginChatId) {
+    if (ticketFinalOnly && ticket.workerChatId === ticketOriginChatId) {
       throw new SuperAgentError(
         400,
         'final_only_requires_separate_worker_chat',
-        `工单 ${ticketId} 的 Worker 落在来源会话 ${effectiveOriginChatId}，与只交付最终结果不兼容；请用独立 Worker 承载群新建/迁移工单后再路由。`,
+        `工单 ${ticketId} 的 Worker 落在来源会话 ${ticketOriginChatId}，与只交付最终结果不兼容；请用独立 Worker 承载群新建/迁移工单后再路由。`,
       );
     }
 
@@ -1536,8 +1545,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
-      ...(req.originChatId ? { originChatId: effectiveOriginChatId } : {}),
-      ...(routeSourceMessageId ? { sourceMessageId: routeSourceMessageId } : {}),
+      ...(explicitOriginChatId ? { originChatId: explicitOriginChatId } : {}),
+      // 未显式改来源时回写工单自身的 originMessageId（等值 no-op），绝不用 unified
+      // lastOrigin 的消息 id 污染本工单；显式改来源时才写新来源消息。
+      ...(ticketOriginMessageId ? { sourceMessageId: ticketOriginMessageId } : {}),
       workerTurnId: routeTurnId,
       workerGeneration: turnGeneration,
       allowDoneReopen: true,
@@ -1556,7 +1567,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     });
 
     let receiptMessageId: string | undefined;
-    if (!finalOnlyOrigin) {
+    if (!ticketFinalOnly) {
       try {
         const fallbackText = `↪ 已路由追问到 **${updated.ticketId}** · ${updated.title}（后续引用本消息可直接免推理直通）。`;
         const cardJson = buildSuperAgentReceiptCard({
@@ -1565,8 +1576,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           brief: message,
           brand: brand(),
         });
-        receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
-        db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
+        receiptMessageId = await sendCardWithTextFallback(ticketOriginChatId, cardJson, fallbackText);
+        db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', ticketOriginChatId, receiptMessageId, now());
       } catch { /* best-effort receipt */ }
     }
 

@@ -4005,6 +4005,106 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
     }
   });
 
+  it('unified lastOrigin 被 B 覆盖时，route --ticket 仍以工单自身来源 A 为准（同源 Worker 拒绝、不污染 B）', async () => {
+    // 普通配置：跨群 home=oc_home，来源 A=oc_origin_a，无独立 worker 群（worker 落在 A）。
+    const normalCfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_home',
+      includeDm: true,
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h = setupHarness(normalCfg);
+    try {
+      const homeCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p', callerOpenId: 'ou_owner', rootMessageId: 'om_origin_a' };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'A 单', brief: '建在 A', originChatId: 'oc_origin_a' },
+        homeCaller,
+      );
+      expect(h.localWorkerTurns[0]!.chatId).toBe('oc_origin_a');
+
+      // unified 的最近来源已被另一个会话 B 覆盖。
+      const store = h.rawStore();
+      store.upsertRouterState('cli_router', { homeChatId: 'oc_home', lastOriginChatId: 'oc_recent_b', lastOriginMessageId: 'om_recent_b' }, 5000);
+      const ticketBefore = store.getTicket('cli_router', 'T-1');
+      expect(ticketBefore?.originChatId).toBe('oc_origin_a');
+      expect(ticketBefore?.originMessageId).toBe('om_origin_a');
+      store.close();
+
+      // 开启 A 的 finalOnly，从 home 续路由且不显式传 origin。
+      h.setConfig({ ...normalCfg, finalOnlyOriginChats: ['oc_origin_a'] });
+      const workerCallsBefore = h.localWorkerTurns.length;
+      await expect(h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: 'A 的追问' },
+        homeCaller,
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+
+      expect(h.localWorkerTurns).toHaveLength(workerCallsBefore);
+      // 绝不能把任何回执/消息发到 B。
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      expect(h.sentCards.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      const store2 = h.rawStore();
+      try {
+        const t = store2.getTicket('cli_router', 'T-1');
+        expect(t?.originChatId).toBe('oc_origin_a');
+        expect(t?.originMessageId).toBe('om_origin_a');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('A/B 交错且 Worker 在独立群：route --ticket 回执仍归 A（finalOnly 抑制），不写 B 的 messageId', async () => {
+    const cfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_home',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      finalOnlyOriginChats: ['oc_origin_a'],
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h = setupHarness(cfg);
+    try {
+      const homeCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p', callerOpenId: 'ou_owner', rootMessageId: 'om_origin_a' };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'A 独立 Worker 单', brief: '建在 A', originChatId: 'oc_origin_a' },
+        homeCaller,
+      );
+      expect(h.localWorkerTurns[0]!.chatId).toBe('oc_worker_pool');
+      const store = h.rawStore();
+      store.upsertRouterState('cli_router', { homeChatId: 'oc_home', lastOriginChatId: 'oc_recent_b', lastOriginMessageId: 'om_recent_b' }, 5000);
+      store.close();
+
+      const workerCallsBefore = h.localWorkerTurns.length;
+      const res = await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: 'A 的追问' },
+        homeCaller,
+      );
+      expect(res).toMatchObject({ mode: 'existing' });
+      expect(h.localWorkerTurns).toHaveLength(workerCallsBefore + 1);
+      // A 是 finalOnly：不发路由回执卡；任何情况下都不发到 B。
+      expect(h.sentCards.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      const store2 = h.rawStore();
+      try {
+        const t = store2.getTicket('cli_router', 'T-1');
+        expect(t?.originChatId).toBe('oc_origin_a');
+        expect(t?.originMessageId).toBe('om_origin_a');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('内联 relay 连续失败达上限后终态化为 failed，恢复清扫不再注入第四次', async () => {
     const h = setupHarness(finalOnlyConfig());
     try {
