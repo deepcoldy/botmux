@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -2962,6 +2962,91 @@ describe('pi buildArgs', () => {
       expect(result).toBeUndefined();
       expect(readFileSync(extPath, 'utf8')).toBe('wrong content that must never be returned');
     } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces a correct-content but world-writable leaf so it cannot be rewritten after return', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-leaf-0666-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+    // Correct content, but world-writable: force the mode past umask so the
+    // owner could swap it post-return.
+    writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    chmodSync(extPath, 0o666);
+    expect(lstatSync(extPath).mode & 0o022).toBe(0o022);
+    try {
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBe(extPath);
+      const st = lstatSync(extPath);
+      expect(st.mode & 0o022).toBe(0); // group/other write removed
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      chmodSync(extPath, 0o644);
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces a correct-content leaf owned by another uid', () => {
+    // chown to another uid requires root; on non-root CI the owner branch is
+    // still exercised by the logic and the 0666 mode test covers the writable case.
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-leaf-foreign-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+    writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    try {
+      // Find an unprivileged uid (nobody) to own the foreign leaf.
+      let foreignUid = -1;
+      try {
+        const { spawnSync } = require('node:child_process');
+        const r = spawnSync('id', ['-u', 'nobody'], { encoding: 'utf8' });
+        if (r.status === 0) foreignUid = Number(r.stdout.trim());
+      } catch { /* ignore */ }
+      if (foreignUid < 0) return; // no nobody account in this environment
+      chownSync(extPath, foreignUid, -1);
+      expect(lstatSync(extPath).uid).toBe(foreignUid);
+
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBe(extPath);
+      expect(lstatSync(extPath).uid).toBe(process.getuid!()); // replaced by our process
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not chmod an unsafe user HOME/custom root; it refuses and leaves the mode unchanged', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-home-unsafe-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    chmodSync(customRoot, 0o775); // group-writable user root (Kimi R4 case)
+    try {
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBeUndefined();
+      // The user-controlled root must NOT have been tightened by us.
+      expect(lstatSync(customRoot).mode & 0o777).toBe(0o775);
+    } finally {
+      chmodSync(customRoot, 0o700);
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;
       rmSync(customRoot, { recursive: true, force: true });

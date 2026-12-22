@@ -128,13 +128,20 @@ export function piTurnBoundaryExtensionFileName(source: string = PI_TURN_BOUNDAR
   return `pi-turn-boundary-extension.${hash}.js`;
 }
 
-/** Whether the materialized leaf is a real (non-symlink) file holding exactly
- *  the embedded source. Rejecting symlinks / wrong content is the fail-closed
- *  boundary for a shared or writable materialization directory. */
+/** Whether the materialized leaf is a trusted real file holding exactly the
+ *  embedded source. It must be a non-symlink regular file owned by this process
+ *  uid and have no group/other write bit: a correct-content leaf owned by another
+ *  user (or world-writable) can be rewritten after we return and before pi loads
+ *  it, so content alone is insufficient. Fail closed for any mismatch. */
 function isVerifiedExtensionLeaf(extPath: string): boolean {
   try {
     const st = lstatSync(extPath); // lstat: never follow a symlink at the leaf
-    return st.isFile() && readFileSync(extPath, 'utf8') === PI_TURN_BOUNDARY_EXTENSION_SOURCE;
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) return false;
+    const uid = currentProcessUid();
+    if (uid !== undefined && st.uid !== uid) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+    return true;
   } catch {
     return false;
   }
@@ -156,21 +163,25 @@ function isUnsafeWritableDir(mode: number): boolean {
 }
 
 /**
- * Verify and tighten the directory chain that contains the extension.
+ * Verify the directory chain that contains the extension.
  *
  * The hash file is loaded by an external pi/OMP process AFTER materialize
  * returns, so verifying the leaf once cannot close the swap window: another
  * writer able to rename entries in the containing directory could replace the
  * hash file in that gap. We therefore walk from the extensions dir up to the
  * canonical botmux home and require every component to be a real directory (no
- * symlink) with no group/other write. Directories owned by this process are
- * tightened in place (strip group/other write); a foreign-owned unsafe chain
- * component cannot be repaired and makes the chain untrusted. OS ancestors above
- * the home are checked read-only (never repaired): a world/group-writable,
- * non-sticky ancestor could rename the home root itself.
+ * symlink) with no group/other write.
  *
- * Returns false when the chain cannot be made safe; the caller then refuses to
- * start rather than load a swappable extension.
+ * Permission repair is deliberately limited to botmux's OWN `extensions`
+ * directory: if it is unsafe and owned by this process we strip the write bits.
+ * User-controlled ancestors (the HOME or a custom session data root, plus
+ * `pi-skills`) are only VALIDATED — an unsafe chain makes us refuse to start
+ * and we never chmod the user's directories. OS ancestors above the home are
+ * checked read-only as well: a world/group-writable, non-sticky ancestor could
+ * rename the home root itself.
+ *
+ * Returns false when the chain is untrusted and cannot be made safe; the caller
+ * then refuses to start rather than load a swappable extension.
  */
 function hardenExtensionChain(homeDir: string, extDir: string): boolean {
   const uid = currentProcessUid();
@@ -192,16 +203,18 @@ function hardenExtensionChain(homeDir: string, extDir: string): boolean {
       return false;
     }
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
-    if (isUnsafeWritableDir(st.mode)) {
-      if (uid !== undefined && st.uid === uid) {
-        try {
-          chmodSync(dir, st.mode & ~0o022);
-        } catch {
-          return false;
-        }
-      } else {
+    if (!isUnsafeWritableDir(st.mode)) continue;
+    // Only the botmux-self-built extensions directory may be tightened in place.
+    if (dir === extDir && uid !== undefined && st.uid === uid) {
+      try {
+        chmodSync(dir, st.mode & ~0o022);
+      } catch {
         return false;
       }
+    } else {
+      // User HOME / custom root / pi-skills (or a foreign-owned extensions dir):
+      // do not mutate it; fail closed.
+      return false;
     }
   }
 
