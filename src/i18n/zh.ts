@@ -2372,7 +2372,7 @@ export const messages: Record<string, string> = {
   'worker.ordinary_recovery_outcome_unverified': '⚠️ {cliName} 自动续跑后迟迟没有收到结果（终端已空闲），无法确认是否完成。Botmux 已停止自动处理，避免重复外部操作；请检查 Web 终端，需要时点失败卡上的「重试」或发送新的消息。',
   'worker.ordinary_recovery_queued_unrecovered': '⚠️ {cliName} 执行失败。当时正在自动恢复上一条消息，这一条没有自动续跑；请检查 Web 终端，需要时点失败卡上的「重试」或重新发送。',
   'worker.ordinary_recovery_non_retryable': '⚠️ {cliName} 本轮执行失败，且当前错误不能安全自动续跑。为避免重复外部操作，Botmux 已停止自动处理；请检查 Web 终端和模型服务状态后，再发送一条消息继续。',
-  'worker.claude_terminal_failure_unrecovered': '⚠️ Claude 本轮因模型服务错误中断（{errorCode}），当前投递通道未启动自动续跑。请检查 Web 终端后重试，或发送一条消息继续。',
+  'worker.claude_terminal_failure_unrecovered': '⚠️ {cliName} 本轮因模型服务错误中断（{errorCode}），当前投递通道未启动自动续跑。请检查 Web 终端后重试，或发送一条消息继续。',
   'worker.local_turn_failed': '⚠️ {cliName} 执行失败（{errorCode}）。失败的这一轮没有对应的飞书消息（例如在终端里直接输入的内容，或接续上一轮的输出），所以不会自动重试。请检查 Web 终端，需要时重新发送。',
   'worker.claude_stop_failure_unsettled': '⚠️ {cliName} 因 API 错误中断了这一轮（{errorCode}），但 botmux 没能把这次中断对应到正在跟踪的回合，所以不会自动续跑，任务可能停在中途。请检查 Web 终端，需要时回复「继续」。',
   'worker.kimi_cache_expiry.auto_started': '🗜️ {cliName} 提示上下文缓存已过期，已按本会话的「缓存过期自动压缩」选择 Compact and continue：压缩完成后会继续处理刚才的消息。',

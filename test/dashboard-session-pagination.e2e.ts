@@ -442,7 +442,11 @@ describe('dashboard history pagination in Chromium', () => {
     await page.getByRole('searchbox').fill('monthly reconciliation');
     const match = page.getByText('Archived monthly reconciliation', { exact: true }).first();
     await match.waitFor({ timeout: 4000 });
-    expect(requests).toEqual(['?view=board', '?view=closed&q=monthly%20reconciliation']);
+    // The settled query drives both the closed-archive search (the behavior
+    // under test) and the independent server full-text content search.
+    await expect.poll(() => requests.filter(r => r.includes('view=content&q=monthly')).length).toBe(1);
+    expect(requests).toContain('?view=closed&q=monthly%20reconciliation');
+    expect(requests).toContain('?view=content&q=monthly%20reconciliation');
     expect(await page.evaluate(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.size)).toBe(120);
     if (process.env.BOTMUX_ARCHIVE_SEARCH_SCREENSHOT) {
       const path = process.env.BOTMUX_ARCHIVE_SEARCH_SCREENSHOT;
@@ -463,7 +467,11 @@ describe('dashboard history pagination in Chromium', () => {
     // 路由命中经 CDP 异步记入 requests；负向断言前留落账窗口，否则门控失效时
     // 已发出的查询可能在断言之后才入数组，摘掉门控的变异会漏网。
     await new Promise(resolve => setTimeout(resolve, 500));
-    expect(requests).toEqual(['?view=board']);
+    // Table/default-open scope must NOT start the closed-archive search; this
+    // is the gate the test guards (a broken gate still emits view=closed).
+    // The independent full-text content search is not scope-gated and may run.
+    expect(requests.some(request => request.includes('view=closed'))).toBe(false);
+    expect(requests).toContain('?view=content&q=monthly%20reconciliation');
 
     await page.locator('.sect-sort-trigger[aria-label="机器人"]').click();
     await page.getByRole('option', { name: 'Fixture bot', exact: true }).click();
@@ -471,7 +479,10 @@ describe('dashboard history pagination in Chromium', () => {
     await page.getByRole('option', { name: '全部（含已关闭）', exact: true }).click();
     await page.getByText('Archived monthly reconciliation', { exact: true }).first().waitFor();
     expect(await page.getByText('Newer monthly reconciliation', { exact: true }).count()).toBe(0);
-    expect(requests).toEqual(['?view=board', '?view=closed&q=monthly%20reconciliation']);
+    // Opening the closed scope starts the archive search; the content search
+    // already ran for the same settled query and is not duplicated.
+    await expect.poll(() => requests.filter(request => request.includes('view=closed&q=monthly')).length).toBe(1);
+    expect(requests).toContain('?view=content&q=monthly%20reconciliation');
     await page.getByRole('button', { name: '加载更早的已关闭会话' }).click();
     await expect.poll(() => requests.at(-1)).toMatch(/^\?view=closed&cursor=/);
   });

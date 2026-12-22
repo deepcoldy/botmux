@@ -43,7 +43,6 @@ import {
   useAssistantDraft,
   type AssistantHistory,
 } from './AssistantComposer.js';
-import './UserBridgeComposer.css';
 
 export type {
   UserBridgeAttachment,

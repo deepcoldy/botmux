@@ -213,7 +213,7 @@ import {
   openLocalCliInIterm,
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from '../../core/session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
@@ -4992,7 +4992,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (hasNonActivationSessionMutationOwnership(ds)) {
         await sessionReply(
           rootId,
-          '当前 Codex App 仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。',
+          restartBlockedMessage(ds),
         );
         return;
       }

@@ -6594,7 +6594,7 @@ function snapshotScheduledInput(ds: DaemonSession): () => void {
     };
   }
   const restoreLive = capture(ds, [...shared, 'suppressRecoveryCard']);
-  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough',
+  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyTargetsEvictedAt',
     'lastMessageAt', 'silentScheduleNextStep', 'lastAttachments', 'lastLocalImages']);
   return () => { restoreLive(); restoreRow(); };
 }

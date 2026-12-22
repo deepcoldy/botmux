@@ -466,6 +466,15 @@ describe('filterSessionRows', () => {
     expect(ids({ q: 'gamma' })).toEqual(['d']);
     expect(ids({ q: 'alpha', scope: SESSION_SCOPE_ANY, cli: 'codex' })).toEqual(['a', 'c']);
   });
+
+  it('admits server-side full-content matches even when preview text is absent from list rows', () => {
+    expect(filterSessionRows(rows, { ...base, q: 'transcript phrase' }, {
+      keepClosed: false, contentMatches: new Set(['b']),
+    }).map(row => row.sessionId)).toEqual(['b']);
+    expect(filterSessionRows(rows, { ...base, q: 'transcript phrase', cli: 'codex' }, {
+      keepClosed: false, contentMatches: new Set(['b']),
+    })).toEqual([]);
+  });
 });
 
 describe('hasActiveSessionFilters / clearSessionFilters', () => {
