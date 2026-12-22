@@ -193,6 +193,12 @@ export function updateReplyCardNativeThinking(ds: DaemonSession, msg: ToolsUpdat
   }
 }
 
+/** A replacement worker must negotiate its own terminal_input capability. */
+export function remoteReplyCardCanStop(ds: DaemonSession): boolean {
+  return !!ds.worker && !ds.worker.killed && ds.activeTurnControls?.worker === ds.worker
+    && ds.activeTurnControls.interrupt;
+}
+
 export function replyCardDispatchAttempt(ds: DaemonSession, turnId: string): number | undefined {
   if (ds.managedTurnOrigin?.turnId === turnId) return ds.managedTurnOrigin.dispatchAttempt;
   if (ds.turnDispatchAttemptHighWater?.turnId === turnId) return ds.turnDispatchAttemptHighWater.dispatchAttempt;
@@ -423,7 +429,8 @@ export async function updateTurnReplyCard(
           ? codexAppExecutionLine(ds, locale, record) : undefined,
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
-        canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
+        canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true
+          && (cli !== 'remote-runner' || remoteReplyCardCanStop(ds)),
         toolActivity: execution?.completed ? undefined : execution?.toolActivity,
         codexSummary: supportsTaskSummary(cli) && isBotTaskProgressEnabled(ds.larkAppId)
           && !ds.session.hiddenThinkingTurns?.includes(turnId),

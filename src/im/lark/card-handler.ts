@@ -36,7 +36,7 @@ import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-re
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
-import { replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
+import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
@@ -151,7 +151,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
@@ -1995,6 +1995,7 @@ export function noteCardStopBeforeAdmission(
         return false;
       }
       if (cliId !== 'codex-app' && ds.replyCardRunningTurnId !== replyKey.turnId) return false;
+      if (cliId === 'remote-runner' && !remoteReplyCardCanStop(ds)) return false;
     }
     if (cliId === 'codex-app') {
       const target = ds.codexAppInterruptTarget;
@@ -6537,6 +6538,26 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const content = t(`cmd.stop.app_${status}`, undefined, locDs);
         return {
           toast: { type: status === 'delivered' ? 'success' : 'warning', content },
+          afterAck: async (timedOut?: boolean) => {
+            if (timedOut && operatorOpenId) await sendUserMessage(ds.larkAppId, operatorOpenId, content, 'text');
+          },
+        };
+      }
+      if (replyKey && sessionCliId(ds) === 'remote-runner') {
+        if (ds.replyCardRunningTurnId !== replyKey.turnId) return staleTurn();
+        if (!remoteReplyCardCanStop(ds)) {
+          return { toast: { type: 'warning', content: t('card.action.stop_unsupported', undefined, locDs) } };
+        }
+        // A sent Ctrl-C can race normal completion. Let the provider terminal
+        // decide the card phase, as /stop does, instead of predicting cancellation.
+        const stopped = await stopActiveWorkerTurn(ds, 15_000, Date.now(), {
+          turnId: replyKey.turnId, dispatchAttempt: replyKey.dispatchAttempt,
+        });
+        const content = stopped.outcome === 'unconfirmed'
+          ? t('cmd.stop.unconfirmed', { seconds: 15 }, locDs)
+          : t(`cmd.stop.${stopped.outcome}`, undefined, locDs);
+        return {
+          toast: { type: stopped.outcome === 'stopped' ? 'success' : 'warning', content },
           afterAck: async (timedOut?: boolean) => {
             if (timedOut && operatorOpenId) await sendUserMessage(ds.larkAppId, operatorOpenId, content, 'text');
           },

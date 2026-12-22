@@ -9,6 +9,7 @@ import { clearPlatformBinding, writePlatformBinding } from '../src/platform/bind
 import * as larkClient from '../src/im/lark/client.js';
 import { buildPlatformAuthorizationCard } from '../src/im/lark/platform-authorization-card.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import { t } from '../src/i18n/index.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as larkBinding from '../src/core/lark-tool-binding.js';
 import * as platform from '../src/core/platform-credential-source.js';
@@ -326,6 +327,34 @@ describe('direct platform authorization card', () => {
     expect(continueAfter).not.toHaveBeenCalled();
     expect(controller.size()).toBe(0);
   });
+
+  for (const chatType of ['p2p', 'group'] as const) {
+    for (const transition of ['shutdown', 'new input', 'worker replacement'] as const) {
+      it(`does not promise a restart when ${transition} races a ${chatType} card`, async () => {
+        ds.chatType = chatType;
+        const { controller, continueAfter, getStatus } = realContinuation();
+        let release!: (messageId: string) => void;
+        const pending = new Promise<string>(resolve => { release = resolve; });
+        const send = chatType === 'p2p' ? directMessage : ephemeral;
+        send.mockImplementation(() => pending);
+        const delivering = delivery({ continuation: controller, getStatus })(request);
+        expect(send).toHaveBeenCalledOnce();
+        const card = JSON.parse(send.mock.calls[0]![chatType === 'p2p' ? 2 : 3] as string);
+        expect(card.elements.at(-1).text.content).toBe(t('card.platform_authorization.pending_hint'));
+        if (transition === 'shutdown') controller.close();
+        if (transition === 'new input') ds.lastHumanMessageAt++;
+        if (transition === 'worker replacement') ds.workerGeneration++;
+        release('om_delayed');
+        expect(await delivering).toEqual({ autoContinue: false });
+        expect(controller.size()).toBe(0);
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(getStatus).not.toHaveBeenCalled();
+        expect(continueAfter).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(send).toHaveBeenCalledOnce();
+      });
+    }
+  }
 
   it('a card delivery completing after close cannot re-arm or dispatch', async () => {
     ds.chatType = 'p2p';

@@ -56,7 +56,8 @@ import { readStandalonePluginSupervisorSwapJournal } from './standalone-update-j
 import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
-  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
+  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME, type PluginServiceSpec,
 } from './supervisor-store.js';
 import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
 import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
@@ -361,7 +362,7 @@ export function resolvePluginServiceSpec(
     ? Math.max(0, Number(definition.pm2.killTimeoutMs))
     : undefined;
   const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
-  const runtime = javascript
+  const jsRuntime = javascript
     ? {
         resolveOnSpawn: 'javascript' as const,
         pluginId: record.id,
@@ -369,15 +370,16 @@ export function resolvePluginServiceSpec(
         args: [...(definition.pm2.args ?? [])],
         baseConfigHash,
       }
-    : envInheritance === 'system'
-      ? {
-          resolveOnSpawn: 'shebang' as const,
-          pluginId: record.id,
-          script,
-          args: [...(definition.pm2.args ?? [])],
-          baseConfigHash,
-        }
-      : undefined;
+    : undefined;
+  const runtime = !javascript && envInheritance === 'system'
+    ? {
+        resolveOnSpawn: 'shebang' as const,
+        pluginId: record.id,
+        script,
+        args: [...(definition.pm2.args ?? [])],
+        baseConfigHash,
+      }
+    : undefined;
   const spec: PluginServiceSpec = {
     name: pluginServiceName(record.id), appId: '', botIndex: -1,
     logBaseName: record.id,
@@ -387,22 +389,23 @@ export function resolvePluginServiceSpec(
       cwd: definitionCwd(record, definition), env,
       ...(envInheritance === 'system' ? { envInheritance } : {}),
       ...(runtime ? { runtime } : {}),
+      ...(jsRuntime ? { jsRuntime } : {}),
       autorestart: definition.pm2.autorestart !== false,
       ...(killTimeoutMs !== undefined ? { killTimeoutMs } : {}),
       configHash: baseConfigHash,
     },
     ...(linked ? { watch: { path: linkedWatchPath(record), delayMs: watchDelayMs } } : {}),
   };
-  if (!runtime) return spec;
+  if (!runtime && !jsRuntime) return spec;
   const resolved = resolvePluginServiceRuntime(spec);
+  if (jsRuntime) {
+    // Keep the fully-resolved JIT BUN_BE_BUN launch environment in desired.json:
+    // a <= v3.83.1 supervisor ignores jsRuntime and must be able to run this
+    // command/argv directly. New supervisors delete and derive it on every spawn.
+    return resolved;
+  }
   const persistedEnv = { ...resolved.external.env };
   delete persistedEnv.BUN_BE_BUN;
-  if (runtime.resolveOnSpawn === 'javascript') {
-    return {
-      ...resolved,
-      external: { ...resolved.external, env: persistedEnv },
-    };
-  }
   return {
     ...resolved,
     external: {
@@ -616,10 +619,26 @@ function ensureBotmuxBinWrapperIfAbsent(): void {
   }
 }
 
+async function convergePluginSupervisorRuntime(): Promise<void> {
+  const journal = readStandalonePluginSupervisorSwapJournal();
+  const current = readPluginSupervisorResult();
+  const alive = current !== undefined && pluginSupervisorAlive(current);
+  if (!journal && (!alive || current.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME))) return;
+  // Reuse the durable compile-mode handoff so a crash between stop and resume
+  // cannot erase operator intent. The dynamic import avoids a module cycle:
+  // standalone-update-handoff uses this module's lifecycle lock.
+  const { prepareStandalonePluginSupervisorSwap } = await import('./standalone-update-handoff.js');
+  const resume = await prepareStandalonePluginSupervisorSwap({
+    requireCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME],
+  });
+  await resume();
+}
+
 export async function startPluginServices(
   pluginIds?: readonly string[],
   options: { autoOnly?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
+  await convergePluginSupervisorRuntime();
   return withPluginServiceLock(async () => {
     const records = selectedRecords(pluginIds, options.autoOnly === true);
     if (records.length > 0) ensureBotmuxBinWrapperIfAbsent();
