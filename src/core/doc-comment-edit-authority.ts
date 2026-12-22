@@ -33,6 +33,10 @@ export function decideDocCommentEdit(input: {
   cliActorCanEditDoc?: boolean;
 }): { canEdit: true } | { canEdit: false; reason: DocCommentEditDenyReason } {
   const policy = normalizeDocCommentEditPolicy(input.policy);
+  // blockedUsers 是全局否决腿，优先级高于一切 allow/owner/名单判定，与
+  // evaluateTalk 里 blocked 先于 allowed 的顺序一致；否则同时在允许名单里的
+  // 被拉黑者仍能触发修改。
+  if (input.isBlocked === true) return { canEdit: false, reason: 'blocked' };
   if (policy === 'owner') {
     if (!input.ownerOpenId || !input.authorOpenId || input.ownerOpenId !== input.authorOpenId) {
       return { canEdit: false, reason: 'not-owner' };
@@ -52,14 +56,12 @@ export function decideDocCommentEdit(input: {
   }
   if (policy === 'doc-editors') {
     if (!input.authorOpenId) return { canEdit: false, reason: 'not-doc-editor' };
-    if (input.isBlocked === true) return { canEdit: false, reason: 'blocked' };
     if (input.mentionsSelf !== true) return { canEdit: false, reason: 'not-mentioned' };
     if (input.authorCanEditDoc !== true) return { canEdit: false, reason: 'not-doc-editor' };
     if (input.cliActorCanEditDoc === false) return { canEdit: false, reason: 'cli-actor-no-edit-permission' };
     return { canEdit: true };
   }
   if (!input.authorOpenId) return { canEdit: false, reason: 'missing-author' };
-  if (input.isBlocked === true) return { canEdit: false, reason: 'blocked' };
   if (input.mentionsSelf !== true) return { canEdit: false, reason: 'not-mentioned' };
   if (input.cliActorCanEditDoc === false) return { canEdit: false, reason: 'cli-actor-no-edit-permission' };
   return { canEdit: true };

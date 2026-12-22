@@ -85,6 +85,16 @@ describe('document comment edit authority', () => {
     })).toEqual({ canEdit: false, reason: 'blocked' });
   });
 
+  it('lets the blocked veto override owner and allowed-users allow decisions', () => {
+    // blocked 是全局否决腿：即使本人就是 owner 或在允许名单里也不得触发修改。
+    expect(decideDocCommentEdit({
+      policy: 'owner', ownerOpenId: 'ou_owner', authorOpenId: 'ou_owner', mentionsSelf: true, isBlocked: true,
+    })).toEqual({ canEdit: false, reason: 'blocked' });
+    expect(decideDocCommentEdit({
+      policy: 'allowed-users', ownerOpenId: 'ou_owner', allowedUserOpenIds: ['ou_admin'], authorOpenId: 'ou_admin', mentionsSelf: true, isBlocked: true,
+    })).toEqual({ canEdit: false, reason: 'blocked' });
+  });
+
   it('denies across every policy when the current CLI execution identity lacks document edit permission', () => {
     for (const policy of ['owner', 'allowed-users', 'doc-editors', 'always'] as const) {
       expect(decideDocCommentEdit({
@@ -110,15 +120,26 @@ describe('document comment edit authority', () => {
   });
 
   it('verifies tenant-only document editor metadata fail-closed', () => {
-    // Locked document always denies, even for owner / full_access / anyone_editable.
+    // v2 lock_switch 只表示「知识库子页限制继承父级权限」，不是编辑锁：
+    // 即使为 true，显式 full_access 协作者 / owner 仍可编辑。
     expect(hasDocEditPermissionFromMetadata('ou_u', {
-      permissionPublic: { lock_switch: true, link_share_entity: 'anyone_editable' },
+      permissionPublic: { lock_switch: true },
       members: [{ member_type: 'openid', member_id: 'ou_u', perm: 'full_access' }],
       ownerId: 'ou_u',
+    })).toBe(true);
+    expect(hasDocEditPermissionFromMetadata('ou_u', {
+      permissionPublic: { lock_switch: true },
     })).toBe(false);
+    // anyone_editable 仅在 external_access_entity=open 时生效。
+    expect(hasDocEditPermissionFromMetadata('ou_u', {
+      permissionPublic: { link_share_entity: 'anyone_editable', external_access_entity: 'open' },
+    })).toBe(true);
     expect(hasDocEditPermissionFromMetadata('ou_u', {
       permissionPublic: { link_share_entity: 'anyone_editable' },
-    })).toBe(true);
+    })).toBe(false);
+    expect(hasDocEditPermissionFromMetadata('ou_u', {
+      permissionPublic: { link_share_entity: 'anyone_editable', external_access_entity: 'closed' },
+    })).toBe(false);
     // tenant_editable is trusted only when external access is closed.
     expect(hasDocEditPermissionFromMetadata('ou_u', {
       permissionPublic: { link_share_entity: 'tenant_editable', external_access_entity: 'closed' },

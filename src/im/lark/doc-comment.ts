@@ -1242,15 +1242,19 @@ export interface DocEditorMetadata {
 
 /**
  * Pure decision helper for `doc-editors` tenant-only metadata checks.
- * Fail-closed: locked documents always return false; link-share `tenant_editable`
- * is trusted only when `external_access_entity === 'closed'` (guaranteeing the
- * commenter is in the same tenant).
+ *
+ * 注意 v2 `permission_public.lock_switch` 的含义是「知识库子页面是否限制继承父级
+ * 权限」，不是「文档被锁定只读」：企业知识库大量页面为 true，但其显式协作者仍可
+ * 编辑。因此不能把它当作编辑锁一票否决，否则会把正常的 wiki 协作者误拒。
+ *
+ * `anyone_editable` 仅在 `external_access_entity === 'open'` 时真正生效；
+ * `tenant_editable` 本身已是租户内链接权限，这里仍按调用方的保守约定要求
+ * external 为 closed。判定只认真实权限信号（链接分享 / 显式协作者 / owner）。
  */
 export function hasDocEditPermissionFromMetadata(authorOpenId: string, meta: DocEditorMetadata): boolean {
   if (!authorOpenId) return false;
   const pp = meta.permissionPublic;
-  if (pp?.lock_switch === true) return false;
-  if (pp?.link_share_entity === 'anyone_editable') return true;
+  if (pp?.link_share_entity === 'anyone_editable' && pp?.external_access_entity === 'open') return true;
   if (pp?.link_share_entity === 'tenant_editable' && pp?.external_access_entity === 'closed') return true;
   if (Array.isArray(meta.members)) {
     const matched = meta.members.some(
@@ -1266,12 +1270,20 @@ export function hasDocEditPermissionFromMetadata(authorOpenId: string, meta: Doc
 
 /**
  * Check whether the bot's own tenant identity holds Feishu `edit` permission on `file`.
- * Fails closed (`false`) on missing scope, permission error, or network error.
+ *
+ * Three-state result:
+ *  - `true`/`false`: Feishu answered authoritatively (`auth_result` boolean).
+ *  - `null`: inconclusive — missing scope, permission error, network error, or an
+ *    unexpected response. The caller must NOT turn this into a hard deny: this is
+ *    an advisory pre-check, and the real write is still enforced by Feishu. Failing
+ *    closed here would block pre-existing owner edits on apps that merely lack the
+ *    separate `members/auth` scope (the doc-comment scope bundle only covers comment
+ *    read/create).
  */
 export async function canBotEditDoc(
   larkAppId: string,
   file: ResolvedDocFile,
-): Promise<boolean> {
+): Promise<boolean | null> {
   try {
     assertLarkTransport(larkAppId, 'canBotEditDoc');
     const res = await driveApiCall(larkAppId, {
@@ -1280,10 +1292,14 @@ export async function canBotEditDoc(
       params: { type: file.fileType, action: 'edit' },
       tenantOnly: true,
     });
-    return res?.code === 0 && res?.data?.auth_result === true;
+    if (res?.code === 0 && typeof res?.data?.auth_result === 'boolean') {
+      return res.data.auth_result;
+    }
+    logger.warn(`[doc-comment] canBotEditDoc inconclusive on ${file.fileToken.slice(0, 12)} (code=${res?.code}, msg=${res?.msg ?? 'unknown'}); not denying on uncertainty`);
+    return null;
   } catch (err) {
-    logger.warn(`[doc-comment] canBotEditDoc failed closed on ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
-    return false;
+    logger.warn(`[doc-comment] canBotEditDoc inconclusive on ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    return null;
   }
 }
 
@@ -1327,6 +1343,11 @@ async function probeUserTokenDocEditAuth(
 /**
  * Strict actor-mode check: returns `true` only when `authorOpenId`'s own Feishu user token
  * proves `action=edit` on `file`. Never falls back to bot tenant metadata.
+ *
+ * This is an opt-in identity mode (`triggerUserAuth` + `lark-user`), so uncertainty
+ * (no token / scope / network) is treated as "not proven" and fails closed. The default
+ * bot-tenant pre-check uses the three-state {@link canBotEditDoc} instead, because that
+ * path runs for every existing bot and must not introduce new false denials.
  */
 export async function canUserEditDocAsActor(
   larkAppId: string,

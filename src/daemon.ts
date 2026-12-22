@@ -39704,6 +39704,8 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       const editIdentity: 'bot' | 'user' = capabilityOn(larkBotCfg.triggerUserAuth, 'lark-user') ? 'user' : 'bot';
       const isBlocked = !!ctx.authorOpenId && larkBot.resolvedBlockedUsers.includes(ctx.authorOpenId);
       const docFile = { fileToken: sub.fileToken, fileType: sub.fileType };
+      // 策略层「评论人是否文档编辑者」的判定：doc-editors 是新放开的授权档，
+      // 拿不到权威结论时按不具备处理（fail-closed）。
       let authorCanEditDoc: boolean | undefined;
       if (editPolicy === 'doc-editors' && ctx.mentionsSelf === true && ctx.authorOpenId && !isBlocked) {
         authorCanEditDoc = editIdentity === 'user'
@@ -39723,18 +39725,24 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       };
       let editDecision = decideDocCommentEdit(policyInput);
       if (editDecision.canEdit) {
-        let cliActorCanEditDoc: boolean | undefined;
         if (editIdentity === 'user') {
-          cliActorCanEditDoc = authorCanEditDoc !== undefined
+          // 显式开启的按触发人身份模式：严格预检，无法证实有权即拒（fail-closed）。
+          const cliActorCanEditDoc = authorCanEditDoc !== undefined
             ? authorCanEditDoc
             : await canUserEditDocAsActor(larkAppId, docFile, ctx.authorOpenId);
-        } else if (larkBotCfg.larkToolBinding !== false) {
-          cliActorCanEditDoc = await canBotEditDoc(larkAppId, docFile);
-        }
-        if (cliActorCanEditDoc !== undefined) {
           ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
           sub = currentDocSubscriptionForDelivery(larkAppId, sub);
           editDecision = decideDocCommentEdit({ ...policyInput, cliActorCanEditDoc });
+        } else if (larkBotCfg.larkToolBinding !== false) {
+          // 默认 bot 身份：预检只提供更早、更可读的失败原因，真正写入仍由飞书按
+          // 应用权限强制。只有飞书权威回答「无权」(false) 才收紧；scope 缺失 /
+          // 网络 / 不确定 (null) 不新增拒绝，避免给只开了评论 scope 的存量 bot
+          // 误杀升级前能成功的 owner 编辑。
+          if ((await canBotEditDoc(larkAppId, docFile)) === false) {
+            ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
+            sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+            editDecision = decideDocCommentEdit({ ...policyInput, cliActorCanEditDoc: false });
+          }
         }
       }
       const promptInput = {
