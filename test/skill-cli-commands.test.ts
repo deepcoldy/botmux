@@ -1252,4 +1252,27 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
       requireSharedServerTransport: 'agy-connect',
     });
   });
+
+  it('resolves mixed Doubao/Antigravity identities without letting variable order select another session', () => {
+    const env = {
+      MCP_VM_CONVERSATION_ID: '38450000000000001',
+      ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74',
+    };
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'doubao' ? 's-doubao' : 's-agy');
+    expect(resolveSessionId(env, conflict)).toBeUndefined();
+    expect(conflict).toHaveBeenCalledWith({ cliId: 'doubao', cliSessionId: env.MCP_VM_CONVERSATION_ID });
+    expect(conflict).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: env.ANTIGRAVITY_CONVERSATION_ID,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const onlyAgy = vi.fn((opts: { cliId: string }) => opts.cliId === 'antigravity' ? 's-agy' : undefined);
+    expect(resolveSessionId(env, onlyAgy)).toBe('s-agy');
+    expect(onlyAgy).toHaveBeenCalledTimes(2);
+
+    const sameOwner = vi.fn(() => 's-shared');
+    expect(resolveSessionId(env, sameOwner)).toBe('s-shared');
+    expect(sameOwner).toHaveBeenCalledTimes(2);
+  });
 });

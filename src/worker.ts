@@ -11068,6 +11068,7 @@ function setCaptureIdentity(
     currentPromotedFromTurnId = currentBotmuxTurnId;
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
+    currentPromotedFromReplayEligible = false;
   }
   if (changed && hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter)) {
     minimaxFinalReceiver.reset({
@@ -11110,6 +11111,9 @@ function setCaptureIdentity(
 let currentVcMeetingImTurnOrigin: VcMeetingImTurnOrigin | undefined;
 let currentTurnSteerPromoted = false;
 let currentPromotedAbsorbedTurn = false;
+/** Ordinary unconsumed promotions may replay the previous host after a lost
+ * sender result. Consumed-but-not-absorbed successors must not inherit it. */
+let currentPromotedFromReplayEligible = false;
 let currentPromotedFromTurnId: string | undefined;
 let currentPromotedFromDispatchAttempt: number | undefined;
 const onlyloopsRunnerState: {
@@ -13603,10 +13607,13 @@ function writeCliPidMarker(): void {
               }
             }
             if (parsed && parsed.turnId === currentBotmuxTurnId
-              && parsed.promotedAbsorbedTurn === true
               && typeof parsed.promotedFromTurnId === 'string'
               && isValidMarkerIdentityTurnId(parsed.promotedFromTurnId)) {
-              currentPromotedAbsorbedTurn = true;
+              // Replay lineage is independent from the absorbed flag: ordinary
+              // unconsumed promotion needs it too, and a worker rewrite must not
+              // erase it before the sender's lost-result retry arrives.
+              currentPromotedFromReplayEligible = true;
+              currentPromotedAbsorbedTurn = parsed.promotedAbsorbedTurn === true;
               currentPromotedFromTurnId = parsed.promotedFromTurnId;
               currentPromotedFromDispatchAttempt = typeof parsed.promotedFromDispatchAttempt === 'number'
                 ? parsed.promotedFromDispatchAttempt
@@ -13684,8 +13691,8 @@ function writeCliPidMarker(): void {
           ...(currentHostSettled.length > 0 ? { settledAbsorbedTurns: currentHostSettled } : {}),
           ...(procStart ? { procStart } : {}),
           ...(currentTurnSteerPromoted ? { steerPromotedTurn: true } : {}),
-          ...(currentTurnSteerPromoted && currentPromotedAbsorbedTurn && currentPromotedFromTurnId ? {
-            promotedAbsorbedTurn: true as const,
+          ...(currentTurnSteerPromoted && currentPromotedFromReplayEligible && currentPromotedFromTurnId ? {
+            ...(currentPromotedAbsorbedTurn ? { promotedAbsorbedTurn: true as const } : {}),
             promotedFromTurnId: currentPromotedFromTurnId,
             ...(currentPromotedFromDispatchAttempt !== undefined
               ? { promotedFromDispatchAttempt: currentPromotedFromDispatchAttempt } : {}),
@@ -13983,6 +13990,7 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
   currentPromotedAbsorbedTurn = next.inputConsumed === true
     && next.absorbedIntoTurnId === prevTurnId
     && next.absorbedIntoDispatchAttempt === prevDispatchAttempt;
+  currentPromotedFromReplayEligible = currentPromotedAbsorbedTurn || next.inputConsumed !== true;
   rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
   markActiveTurnStarted(next);
   writeCliPidMarker();
@@ -14017,6 +14025,7 @@ function promoteOnlyLoopsQueuedTurn(
   currentVcMeetingImTurnOrigin = next.vcMeetingImTurnOrigin;
   currentTurnSteerPromoted = true;
   currentPromotedAbsorbedTurn = false;
+  currentPromotedFromReplayEligible = next.inputConsumed !== true;
   rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
   markActiveTurnStarted(next);
   writeCliPidMarker();

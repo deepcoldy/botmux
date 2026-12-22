@@ -313,11 +313,11 @@ function parseIdentityBoundSessionMarker(raw: string): IdentityBoundSessionMarke
       ...(queuedTurns && queuedTurns.length > 0 ? { queuedTurns } : {}),
       ...(settledAbsorbedTurns && settledAbsorbedTurns.length > 0 ? { settledAbsorbedTurns } : {}),
       ...(parsed.steerPromotedTurn === true ? { steerPromotedTurn: true } : {}),
-      ...(promotedAbsorbed ? {
-        promotedAbsorbedTurn: true as const,
+      ...(promotedFromTurnId && promotedFromTurnId !== parsed.turnId ? {
         promotedFromTurnId,
         ...(promotedFromDispatchAttempt !== undefined ? { promotedFromDispatchAttempt } : {}),
       } : {}),
+      ...(promotedAbsorbed ? { promotedAbsorbedTurn: true as const } : {}),
       ...(typeof parsed.capability === 'string' ? { capability: parsed.capability } : {}),
       ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
     };
@@ -477,12 +477,12 @@ function projectAncestorSessionMarkerContext(
     ...(marker.settledAbsorbedTurns && marker.settledAbsorbedTurns.length > 0
       ? { settledAbsorbedTurns: marker.settledAbsorbedTurns } : {}),
     ...(marker.steerPromotedTurn ? { steerPromotedTurn: true } : {}),
-    ...(marker.promotedAbsorbedTurn && marker.promotedFromTurnId ? {
-      promotedAbsorbedTurn: true as const,
+    ...(marker.promotedFromTurnId ? {
       promotedFromTurnId: marker.promotedFromTurnId,
       ...(marker.promotedFromDispatchAttempt !== undefined
         ? { promotedFromDispatchAttempt: marker.promotedFromDispatchAttempt } : {}),
     } : {}),
+    ...(marker.promotedAbsorbedTurn ? { promotedAbsorbedTurn: true as const } : {}),
     ...(marker.antigravityReconcileHint ? { antigravityReconcileHint: marker.antigravityReconcileHint } : {}),
   };
 }
@@ -688,15 +688,20 @@ export function advanceAncestorSessionTurn(
       const promotedAbsorbed = nextTurn.inputConsumed === true
         && nextTurn.absorbedIntoTurnId === marker.turnId
         && nextTurn.absorbedIntoDispatchAttempt === marker.dispatchAttempt;
+      const preservePreviousHostReplay = promotedAbsorbed || nextTurn.inputConsumed !== true;
       const updatedPayload: Record<string, unknown> = {
         sessionId: marker.sessionId,
         turnId: nextTurn.turnId,
         steerPromotedTurn: true,
-        ...(promotedAbsorbed ? {
-          promotedAbsorbedTurn: true,
+        // Ordinary promotion retains the previous host only while the successor
+        // has not consumed new input, so a lost sender result can be recovered.
+        // Absorbed promotions keep their existing lineage for exact replay, but
+        // never use it to suppress the successor's own identical final.
+        ...(preservePreviousHostReplay && isValidMarkerIdentityTurnId(marker.turnId) ? {
           promotedFromTurnId: marker.turnId,
           ...(marker.dispatchAttempt !== undefined ? { promotedFromDispatchAttempt: marker.dispatchAttempt } : {}),
         } : {}),
+        ...(promotedAbsorbed ? { promotedAbsorbedTurn: true } : {}),
         ...(nextTurn.dispatchAttempt !== undefined ? { dispatchAttempt: nextTurn.dispatchAttempt } : {}),
         ...(nextTurn.linkRefMode ? { linkRefMode: nextTurn.linkRefMode } : {}),
         ...(nextTurn.trustedCaller ? { trustedCaller: nextTurn.trustedCaller } : {}),

@@ -52,28 +52,35 @@ export function resolveSessionId(
 ): string | undefined {
   const explicit = env.BOTMUX_SESSION_ID?.trim();
   if (explicit) return explicit;
+  const candidates: Array<Parameters<CliSessionIdLookup>[0]> = [];
   const doubaoId = env.MCP_VM_CONVERSATION_ID?.trim();
   if (doubaoId && DOUBAO_CONVERSATION_ID_RE.test(doubaoId)) {
+    candidates.push({ cliId: 'doubao', cliSessionId: doubaoId });
+  }
+  const antigravityId = extractAntigravityConversationIdFromEnv(env);
+  if (antigravityId) {
+    candidates.push({
+      cliId: 'antigravity',
+      cliSessionId: antigravityId,
+      requireSharedServerTransport: 'agy-connect',
+    });
+  }
+  let resolved: string | undefined;
+  for (const candidate of candidates) {
+    let owner: string | undefined;
     try {
-      return lookup({ cliId: 'doubao', cliSessionId: doubaoId });
+      owner = lookup(candidate);
     } catch {
       // An unreadable session store must not guess a session: fail closed.
       return undefined;
     }
+    if (owner === undefined) continue;
+    // A long-lived resident process may carry more than one native identity.
+    // Never let variable order choose a different session's skill manifest.
+    if (resolved !== undefined && owner !== resolved) return undefined;
+    resolved = owner;
   }
-  const antigravityId = extractAntigravityConversationIdFromEnv(env);
-  if (antigravityId) {
-    try {
-      return lookup({
-        cliId: 'antigravity',
-        cliSessionId: antigravityId,
-        requireSharedServerTransport: 'agy-connect',
-      });
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
+  return resolved;
 }
 
 /** The built-in botmux bridge skills — the ones the `prompt`-mode catalog

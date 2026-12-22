@@ -14648,6 +14648,10 @@ async function cmdSend(
   const turnSendLedger = new TurnSendLedger(resolveDataDir());
   const preCatchupTurnId = originTurnId ?? currentTurnId;
   const preCatchupDispatchAttempt = originDispatchAttempt;
+  // Catch-up reassigns liveMarkerCtx as it promotes queued turns. Preserve the
+  // original snapshot so an exact replay can reconstruct the host's complete
+  // destination/quote identity rather than borrowing the successor's target.
+  const preCatchupMarkerCtx = liveMarkerCtx;
   const preCatchupKey = preCatchupTurnId ? {
     larkAppId: originSession?.larkAppId ?? s.larkAppId!,
     sessionId: originSessionId ?? sid,
@@ -16212,7 +16216,44 @@ async function cmdSend(
           };
         })();
   };
-  const turnRequestIdentityForReplayHost = (hostTurnId: string, legacy = false): string => {
+  const turnRequestIdentityForReplayHost = (
+    hostTurnId: string,
+    legacy = false,
+    rewriteDestination = true,
+  ): string => {
+    const hostReplyMessageId = selectReplyMessageId(
+      s,
+      hostTurnId,
+      !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined
+        && !dutyTurn && !vcMeetingManagedSendOrigin && originSessionId === sid
+        ? preCatchupMarkerCtx
+        : undefined,
+      explicitReplyTo,
+    );
+    const hostTurnReplyTarget = pickTurnReplyTarget(s, hostReplyMessageId);
+    const hostReplyContextForQuote = s.turnReplyContexts?.[hostReplyMessageId ?? ''];
+    const hostSelectedReplyContext = hostReplyMessageId !== hostTurnId || explicitReplyTo
+      ? hostReplyContextForQuote
+      : undefined;
+    const hostFrozenTurnReplyTarget = parseReplyMessageTarget(hostSelectedReplyContext?.target)
+      ?? frozenTurnDispatch?.replyTarget
+      ?? (hostReplyMessageId === hostTurnId && originSessionId === sid
+        ? parseReplyMessageTarget(s.turnReplyContexts?.[hostTurnId]?.target)
+        : undefined);
+    const hostIsCrossChatOriginTurn = !!crossChatOriginForSend({
+      replyContext: hostReplyContextForQuote,
+      replyTarget: s.replyTargets?.[hostReplyMessageId ?? ''],
+      frozenTurnDispatch,
+    });
+    const hostTurnBoundQuoteTarget = hostIsCrossChatOriginTurn
+      ? ((!overrideChatId || overrideChatId === s.chatId) ? s.quoteTargetId : undefined)
+      : (hostTurnReplyTarget?.rootMessageId
+        ?? hostReplyContextForQuote?.quoteTargetId
+        ?? (hostTurnReplyTarget?.turnId?.startsWith('om_') ? hostTurnReplyTarget.turnId : undefined)
+        ?? (hostReplyMessageId?.startsWith('om_') ? hostReplyMessageId : undefined));
+    const hostQuoteTargetId = explicitQuote
+      ?? (hostSelectedReplyContext ? hostTurnBoundQuoteTarget : frozenTurnDispatch?.quoteTargetId)
+      ?? hostTurnBoundQuoteTarget;
     const crossOrigin = crossChatOriginForSend({
       replyContext: s.turnReplyContexts?.[hostTurnId],
       replyTarget: s.replyTargets?.[hostTurnId],
@@ -16231,8 +16272,25 @@ async function cmdSend(
     // Legacy host replays must derive from the v1 (pre-plugin-dimension)
     // serialization so upgrade-era catch-up/promoted finals match the bridge.
     const identity = JSON.parse(legacy ? legacyTurnRequestIdentity : turnRequestIdentity) as any;
+    const destination = identity.destination && typeof identity.destination === 'object'
+      ? identity.destination as Record<string, unknown>
+      : undefined;
     return canonicalJson({
       ...identity,
+      ...(rewriteDestination && destination?.mode === 'lark-im' ? {
+        destination: {
+          ...destination,
+          quoteTargetId: hostQuoteTargetId,
+          frozenReplyTarget: hostFrozenTurnReplyTarget,
+          turnReplyTarget: hostTurnReplyTarget
+            ? {
+                rootMessageId: hostTurnReplyTarget.rootMessageId,
+                turnId: hostTurnReplyTarget.turnId,
+                quoteOnly: hostTurnReplyTarget.quoteOnly,
+              }
+            : undefined,
+        },
+      } : {}),
       addressing: { ...identity.addressing, replyTargetSenderOpenId: sender },
     });
   };
@@ -16334,15 +16392,25 @@ async function cmdSend(
   };
 
   let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean } | undefined;
+  // Set once the provider has produced a primary message ID. Post-delivery
+  // journal/index failures must never be reported as an ordinary send failure.
+  let deliveredPrimaryMessageId: string | undefined;
   try {
     // Catch-up may have moved the active turn before request identity was
     // computed. Try the original host first so an exact replay can never turn
     // into "new turn B's final delivered to old host A".
     if (catchupAdvanced && preCatchupKey && effectiveResponseKind === 'final') {
       try {
+        // An absorbed successor has already consumed new input and may legitimately
+        // send its own identical final. Full-destination host replay requires a
+        // lineage-backed ordinary promotion whose successor has not consumed input.
+        const rewriteHostDestination = !!liveMarkerCtx?.promotedFromTurnId
+          && !liveMarkerCtx.promotedAbsorbedTurn;
         const originalReplay = await turnSendLedger.replayOrThrow(
-          preCatchupKey, effectiveResponseKind, turnRequestIdentityForReplayHost(preCatchupTurnId!),
-          turnRequestIdentityForReplayHost(preCatchupTurnId!, true),
+          preCatchupKey,
+          effectiveResponseKind,
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, false, rewriteHostDestination),
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, true, rewriteHostDestination),
         );
         if (originalReplay) {
           existingTurnPrimary = originalReplay;
@@ -16360,8 +16428,12 @@ async function cmdSend(
         // A different reply target or ordinary new B reply remains legitimate.
       }
     }
+    // Ordinary queue promotion and absorbed-turn promotion both retain the
+    // immediate previous host. Try that ledger before treating this invocation
+    // as the successor's new final; a lost result after promotion must not
+    // publish the same answer again into the successor topic.
     if (!existingTurnPrimary && !catchupAdvanced && effectiveResponseKind === 'final'
-      && liveMarkerCtx?.promotedAbsorbedTurn && liveMarkerCtx.promotedFromTurnId) {
+      && liveMarkerCtx?.promotedFromTurnId) {
       const previousTurnId = liveMarkerCtx.promotedFromTurnId;
       const previousKey: TurnSendLedgerKey = {
         larkAppId: originSession?.larkAppId ?? s.larkAppId!,
@@ -16371,9 +16443,12 @@ async function cmdSend(
           ? { dispatchAttempt: liveMarkerCtx.promotedFromDispatchAttempt } : {}),
       };
       try {
+        const rewritePreviousDestination = !liveMarkerCtx.promotedAbsorbedTurn;
         const previousReplay = await turnSendLedger.replayOrThrow(
-          previousKey, effectiveResponseKind, turnRequestIdentityForReplayHost(previousTurnId),
-          turnRequestIdentityForReplayHost(previousTurnId, true),
+          previousKey,
+          effectiveResponseKind,
+          turnRequestIdentityForReplayHost(previousTurnId, false, rewritePreviousDestination),
+          turnRequestIdentityForReplayHost(previousTurnId, true, rewritePreviousDestination),
         );
         if (previousReplay) {
           existingTurnPrimary = previousReplay;
@@ -18797,6 +18872,7 @@ async function cmdSend(
         );
       }
 
+    deliveredPrimaryMessageId = messageId;
     if (completionProposalRecord && completionProposalStore) {
       try {
         completionProposalRecord = completionProposalStore.bindMessage(
@@ -19294,7 +19370,13 @@ async function cmdSend(
   } catch (err: any) {
     if (err instanceof TopicSendError) throw err;
     try { if (effectiveResponseKind === 'final') scheduledSendAttempt?.fail(err); } catch { /* best-effort */ }
-    console.error(`发送失败: ${describeSendFailure(err)}`);
+    if (deliveredPrimaryMessageId && effectiveResponseKind === 'final') {
+      console.error(`botmux send: 最终答复已投递 ${deliveredPrimaryMessageId}，但投递后恢复未完成（${describeSendFailure(err)}）；请原样重试以补做恢复，不会重复发送 final`);
+    } else if (deliveredPrimaryMessageId) {
+      console.error(`botmux send: 消息已投递 ${deliveredPrimaryMessageId}，但投递后处理失败（${describeSendFailure(err)}）；请勿盲目重发`);
+    } else {
+      console.error(`发送失败: ${describeSendFailure(err)}`);
+    }
     process.exit(1);
   }
 }
