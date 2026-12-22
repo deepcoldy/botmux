@@ -582,6 +582,18 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
   notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
 }
 
+// Ordered-steer group variant: the terminal agent message has NO phase (older
+// Codex shape) and the completion is thin (no full items). The real answer is
+// only recoverable from the matching task_complete rollout record.
+function emitUnphasedCompletion(threadId, turnId) {
+  const text = process.env.FAKE_STEER_UNPHASED_TEXT || 'unphased group answer';
+  const item = { id: `message-unphased-${turnAttempt}`, type: 'agentMessage', phase: null, text };
+  notify('item/agentMessage/delta', { threadId, turnId, itemId: item.id, delta: text });
+  notify('item/completed', { threadId, turnId, item });
+  maybeEmitTokenUsage(threadId, turnId);
+  notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+}
+
 function handle(request) {
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
   if (request.result !== undefined || request.error !== undefined) {
@@ -1003,6 +1015,19 @@ function handle(request) {
       }
       return;
     }
+    if (behavior === 'steer-unphased') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      steerCount += 1;
+      respond(request.id, { turnId: activeTurn.turnId });
+      if (steerCount >= 2) {
+        emitUnphasedCompletion(activeTurn.threadId, activeTurn.turnId);
+        activeTurn = undefined;
+      }
+      return;
+    }
     if (behavior === 'steer-admit-reject-buffered' || behavior === 'steer-admit-reject-noncanon') {
       if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
         reject(request.id, -32602, 'expectedTurnId does not match active turn');
@@ -1298,7 +1323,7 @@ function handle(request) {
     notify('item/started', { threadId, turnId, item: { id: 'answer', type: 'agentMessage', phase: 'final_answer' } });
     return;
   }
-  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
+  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-unphased' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
     const threadId = request.params.threadId;
     const turnId = `turn-fake-${turnAttempt}`;
     activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };

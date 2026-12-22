@@ -4686,6 +4686,56 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('recovers an unphased final for an ordered steer group from the recorded terminal', async () => {
+    // Regression: a thin canonical turn/completed (no full items) with an
+    // unphased agent message leaves settleSteeredCompletion with lastIndex -1.
+    // The removed allAgentText concat used to supply the answer; the durable
+    // task_complete record must now do so for the LAST group member.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-unphased-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'unphased group answer'));
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-unphased', control.bootstrap.path, {
+      env: { FAKE_CODEX_THREAD_PATH: rolloutPath },
+    });
+
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(
+        `legacy:${text}`,
+        { text, additionalContext: { botmux_sender: { kind: 'untrusted', value: 'Alice' } } },
+        replyTurnId,
+        true,
+      );
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow one', 'om_follow_1');
+      send('follow two', 'om_follow_2');
+
+      await waitFor(harness, () => control.finals.length === 3
+        && control.states.filter(state => state.busy === false).length >= 2);
+
+      expect(control.finals).toEqual([
+        expect.objectContaining({ turnId: 'om_root', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow_1', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow_2', content: 'unphased group answer' }),
+      ]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('sends two ordered turn/steer requests, emits both acceptances, then one final', async () => {
     // PR #597 moved the runner's finals + lifecycle off terminal OSC onto the
     // signed control channel and serializes Lark turn/start requests (a queued

@@ -1686,6 +1686,23 @@ function applyNativeFailure(turn: ActiveTurn, nativeTurn: JsonObject): void {
   }
 }
 
+/**
+ * Apply the durable `task_complete.last_agent_message` when a terminal
+ * notification carries no full items to rebuild the answer from. Shared by the
+ * single-turn settle and the thin canonical steered-group settle: one ordered
+ * steer group is a single native turn whose terminal record is the group's last
+ * answer. The caller has already proven `nativeTurn.id` is the canonical turn.
+ * Commentary/async-only endings are suppressed, and a blank record must not
+ * erase a non-empty `final_answer` that already streamed (older Codex builds).
+ */
+function applyRecordedTurnFinal(turn: ActiveTurn, nativeTurn: JsonObject): void {
+  if (nativeTurn?.error) return;
+  if (nativeTurn.status !== undefined && nativeTurn.status !== 'completed') return;
+  const recorded = recordedTurnAnswer(nativeTurn.id);
+  if (recorded === undefined || recorded === turn.lastNonFinalMessage) return;
+  if (recorded.trim() !== '' || turn.finalText.trim() === '') turn.finalText = recorded;
+}
+
 function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, exactIndex?: number): void {
   if (activeTurn !== turn || turn.completed || !isTerminalNativeTurn(nativeTurn)) return;
   if (exactIndex !== undefined) {
@@ -1695,14 +1712,7 @@ function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, 
   } else if (nativeTurn?.error?.message && !turn.finalText) {
     turn.finalText = `Codex App turn failed: ${String(nativeTurn.error.message)}`;
   } else if (!nativeTurn.error && (nativeTurn.status === 'completed' || nativeTurn.status === undefined)) {
-    const recorded = recordedTurnAnswer(nativeTurn.id);
-    if (recorded !== undefined && recorded !== turn.lastNonFinalMessage) {
-      // A blank terminal record must not erase a final_answer that already
-      // streamed: older Codex builds can emit a non-empty final item while
-      // task_complete.last_agent_message is empty. Empty progress-only turns
-      // still settle to '' because finalText was never set.
-      if (recorded.trim() !== '' || turn.finalText.trim() === '') turn.finalText = recorded;
-    }
+    applyRecordedTurnFinal(turn, nativeTurn);
   }
   applyNativeFailure(turn, nativeTurn);
   if (typeof nativeTurn?.id === 'string') {
@@ -2733,6 +2743,13 @@ function settleSteeredCompletion(turn: ActiveTurn, nativeTurn: JsonObject): void
     turn.finalText = rebuildReconciledFinal(nativeTurn, verdict.lastIndex);
     turn.itemText.clear();
     turn.knownAgentItemIds.clear();
+  } else {
+    // Thin canonical completion without full items (verifyGroupSubsequence
+    // returns lastIndex -1). The canonical id is already proven by the caller;
+    // recover the group's last answer from the durable task_complete record so
+    // an unphased terminal message is not lost now that the all-agent-text
+    // concatenation fallback is gone.
+    applyRecordedTurnFinal(turn, nativeTurn);
   }
   turn.terminalCompletion = nativeTurn;
   applyNativeFailure(turn, nativeTurn);
