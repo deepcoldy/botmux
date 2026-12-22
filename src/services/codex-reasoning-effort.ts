@@ -18,9 +18,28 @@ export function isAntigravityThinkingModel(model: string | undefined): boolean {
 export function isAntigravityParenthesizedTierModel(model: string | undefined): boolean {
   return /\((?:low|medium|high|xhigh|max|ultra)\)\s*$/i.test(model?.trim() ?? '');
 }
+/** Antigravity catalog slugs ending in a hyphenated tier token such as
+ *  `gemini-4-neon-high`, `gemini-4-neon-xhigh`, or `claude-opus-5-5-medium`
+ *  encode the tier in the model id itself; agy hard-rejects any disagreeing
+ *  `--effort` and ignores a matching one as redundant. */
+export function isAntigravityHyphenatedTierModel(model: string | undefined): boolean {
+  return /-(?:low|medium|high|xhigh|max|ultra)$/i.test(model?.trim() ?? '');
+}
+/** Antigravity orchestrator models (`gemini-pro-orchestrator`,
+ *  `gemini-pro-orchestrator-neon`, `Orchestrator (Carbon)`, and native display
+ *  labels such as `Gemini Orchestrator` / `Native Orchestrator`) do not accept
+ *  a standalone `--effort` flag (`--effort is not supported for model %q`). The
+ *  left boundary accepts whitespace because display labels separate the family
+ *  word with a space rather than a hyphen. */
+export function isAntigravityOrchestratorModel(model: string | undefined): boolean {
+  return /(?:^|[\s\-/])orchestrator(?:$|[-(\s])/i.test(model?.trim() ?? '');
+}
 /** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
 export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {
-  return isAntigravityThinkingModel(model) || isAntigravityParenthesizedTierModel(model);
+  return isAntigravityThinkingModel(model)
+    || isAntigravityParenthesizedTierModel(model)
+    || isAntigravityHyphenatedTierModel(model)
+    || isAntigravityOrchestratorModel(model);
 }
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */

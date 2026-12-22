@@ -252,9 +252,42 @@ describe('personal bridge admission without a Bot in chat', () => {
     await expect(delivery(message())).resolves.toBeUndefined();
     expect(handlerCalls).toBe(1);
   });
+  it('never admits a plugin message while the selected transport is platform', async () => {
+    const handleNewTopic = vi.fn(async () => {});
+    const handleThreadReply = vi.fn(async () => {});
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode({ transport: 'platform' }),
+      ownsSession: () => false, handleThreadReply, handleNewTopic,
+    });
+    await delivery(message());
+    expect(handleNewTopic).not.toHaveBeenCalled();
+    expect(handleThreadReply).not.toHaveBeenCalled();
+  });
 });
 
 describe('PersonalSubstituteInboundPoller lifecycle', () => {
+  it('does not probe or poll bridge plugins in platform mode', async () => {
+    const gateway = { probeStatus: vi.fn(), pollInbound: vi.fn() } as unknown as ImUserBridgeGateway;
+    let sleeping = false;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets, transport: 'platform' }),
+      enabledPluginIds: () => ['generic'], gateway, deliver: vi.fn(async () => {}),
+      sleep: async (_ms, signal) => {
+        sleeping = true;
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return; }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return false;
+      },
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(sleeping).toBe(true); });
+    expect(gateway.probeStatus).not.toHaveBeenCalled();
+    expect(gateway.pollInbound).not.toHaveBeenCalled();
+    await poller.stop();
+  });
   it('starts at now, follows cursors, and aborts a long poll when the target is disabled', async () => {
     let personal: PersonalSubstituteGlobalConfig | undefined = {
       enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets,

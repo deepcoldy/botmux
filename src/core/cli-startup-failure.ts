@@ -18,8 +18,11 @@ export function isCliStartupFailure(input: {
 }
 
 /** Log fixed categories only. A terminal tail may contain prompts or secrets. */
-export function startupExitHint(tail?: string): string {
-  if (!tail?.trim()) return 'no_output';
+export function startupExitHint(tail?: string, stderrFallback?: string): string {
+  if (!tail?.trim()) {
+    if (!stderrFallback?.trim()) return 'no_output';
+    tail = stderrFallback;
+  }
   if (/database is locked|SQLITE_BUSY|pool timed out while waiting for an open connection/i.test(tail)) return 'database_busy';
   if (/no space left on device|disk quota exceeded/i.test(tail)) return 'storage_full';
   if (/too many open files/i.test(tail)) return 'open_file_limit';

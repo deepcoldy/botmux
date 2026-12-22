@@ -63,6 +63,20 @@ function bridgeResponse(bridges: Array<Record<string, unknown>>): Response {
   return Response.json({ ok: true, bridges });
 }
 
+function platformResponse(patch: Record<string, unknown> = {}, ownerIdentityComplete = true): Response {
+  return Response.json({
+    ok: true,
+    ownerIdentityComplete,
+    platform: {
+      bound: true, endpointDeployed: true, sendAsUserSupported: true,
+      larkUserScopesStatus: 'known', userAuthorizedSendAsUser: true,
+      readGroupAsUserSupported: false, readP2pAsUserSupported: false,
+      platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+      ...patch,
+    },
+  });
+}
+
 function openAdvanced(renderer: TestRenderer.ReactTestRenderer): void {
   act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-open' }).props.onClick());
   expect(renderer.root.findByType('dialog').props['data-state']).toBe('open');
@@ -90,6 +104,7 @@ describe('personal substitute settings projection', () => {
   it('supplies every friendly UI default through parseSettings', () => {
     expect(parseSettings({}).personalSubstitute).toEqual({
       enabled: false,
+      transport: 'plugin',
       targetBotAppId: null,
       enableGroup: true,
       enableDm: true,
@@ -175,6 +190,7 @@ describe('personal substitute settings projection', () => {
 
     expect(personalSubstituteConfigForSave(parsed)).toEqual({
       enabled: true,
+      transport: 'plugin',
       targetBotAppId: 'cli_target',
       enableGroup: false,
       enableDm: true,
@@ -343,6 +359,147 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(status.props['data-bridge-count']).toBe(1);
     expect(status.props['data-bridge-inbound-count']).toBe(0);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-bridge-inbound-warning' })).toBeTruthy();
+  });
+
+  it('lets the user explicitly select and save platform transport with a live probe and follow guidance', async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input).startsWith('/api/settings/personal-substitute/platform-status')
+      ? platformResponse()
+      : bridgeResponse([]));
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: false,
+      targets: [{ unionId: 'on_owner' }],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true, ownerGroupFollow: { enabled: false },
+      }],
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-transport-plugin' }).props.checked).toBe(true);
+    expect(fetcher.mock.calls.filter(call => String(call[0]).startsWith('/api/settings/personal-substitute/platform-status'))).toHaveLength(0);
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-transport-platform' }).props.onChange());
+    const platform = renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' });
+    expect(platform.props['data-platform-state']).toBe('ready');
+    expect(platform.props['data-platform-bound']).toBe(true);
+    expect(platform.props['data-user-authorized']).toBe(true);
+    // The platform panel must disclose the oversized-answer delivery limit.
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-long-text-warning' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-follow' }).props['data-enabled']).toBe(false);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-follow-open' }).props.href).toContain('section=oncall-owner-group-follow');
+    expect(fetcher.mock.calls.map(call => String(call[0]))).toContain(
+      '/api/settings/personal-substitute/platform-status?appId=cli_target&unionId=on_owner',
+    );
+    // Selecting platform stops the plugin probe from being refreshed.
+    expect(fetcher.mock.calls.filter(call => String(call[0]).startsWith('/api/im-user-bridge/status'))).toHaveLength(1);
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ transport: 'platform', enabled: false }));
+  });
+
+  it('keeps the platform probe ready across a parent value refresh after save', async () => {
+    // Regression: the props.value reset effect used to clear platform to a
+    // keyless `idle`, which the key-matched view rendered as a perpetual
+    // `checking` with no re-probe, blocking further saves.
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input).startsWith('/api/settings/personal-substitute/platform-status')
+      ? platformResponse()
+      : bridgeResponse([]));
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: false,
+      targets: [{ unionId: 'on_owner' }],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true, ownerGroupFollow: { enabled: false },
+      }],
+    }));
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-transport-platform' }).props.onChange());
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledOnce();
+
+    // The parent re-fetches settings and supplies a fresh parsed value object
+    // with the same persisted content (new identity every fetch).
+    const refreshed = value({
+      enabled: false,
+      transport: 'platform',
+      targets: [{ unionId: 'on_owner' }],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true, ownerGroupFollow: { enabled: false },
+      }],
+    });
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: refreshed, disabled: false, saving: false, onSave, onMigrationComplete: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+    // The stuck `checking` state used to surface as platformChecking and block
+    // save; with the probe settled the validation row is clear.
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('valid');
+  });
+
+  it('blocks enabling platform while owner authorization is missing and offers the audited link', async () => {
+    const fetcher = vi.fn(async () => platformResponse({ userAuthorizedSendAsUser: false, larkUserScopesError: 'scope_unavailable' }));
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, transport: 'platform', targets: [{ unionId: 'on_owner' }],
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('degraded');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('platformAuthorization');
+    const authorize = renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-authorize' });
+    expect(authorize.props.href).toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
+    expect(authorize.props.rel).toBe('noopener noreferrer');
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+    expect(fetcher.mock.calls.every(call => String(call[0]).startsWith('/api/settings/personal-substitute/platform-status'))).toBe(true);
+  });
+
+  it('blocks platform enablement when any reachable owner lacks a tenant-stable identity', async () => {
+    // The platform's unscoped bit deliberately cannot stand in for a person.
+    vi.stubGlobal('fetch', vi.fn(async () => platformResponse({ userAuthorizedSendAsUser: true }, false)));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, transport: 'platform', targets: [{ openId: 'ou_owner_without_union' }],
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-owner-identity-complete']).toBe(false);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('degraded');
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/settings/personal-substitute/platform-status?appId=cli_target&unionId=',
+      expect.objectContaining({ cache: 'no-store' }),
+    );
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('platformIdentity');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-platform-authorize' })).toHaveLength(0);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('renders capability-probed plugin readiness and sign-in details without baking in a plugin id', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([
+      {
+        pluginId: 'capability-fixture', displayName: 'Example bridge', ready: true, authenticated: true,
+        capabilities: ['send', 'inbound'], user: { name: 'Owner fixture' },
+      },
+      {
+        pluginId: 'offline-fixture', displayName: 'Offline bridge', ready: false, authenticated: false,
+        capabilities: ['send'], detail: 'sign-in required',
+      },
+    ])));
+    const { renderer } = await mountEditor(value());
+    const entries = renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-plugin-entry' });
+    expect(entries).toHaveLength(2);
+    const textOf = (node: TestRenderer.ReactTestInstance): string => node.children
+      .map(child => typeof child === 'string' ? child : textOf(child)).join('');
+    const text = entries.map(textOf).join('\n');
+    expect(text).toContain('Example bridge');
+    expect(text).toContain('账号已登录');
+    expect(text).toContain('Offline bridge');
+    expect(text).toContain('账号未登录');
+    expect(text).toContain('sign-in required');
   });
 
   it('clears app-scoped Open IDs when the selected Bot changes', async () => {

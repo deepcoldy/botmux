@@ -4,6 +4,7 @@ import { afterAll, afterEach, inject, vi } from 'vitest';
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
 import { installSessionDataDirFence } from './helpers/session-data-dir-fence.js';
 import { installSystemdFence, systemdFenceError, takeSystemdFenceViolations } from './helpers/systemd-fence.js';
+import './helpers/dashboard-i18n-register.js';
 
 // The capacity/recovery adversarial suites (execution-capacity-* / round2-* /
 // guard-adequacy-* child fixtures) gate their real-subprocess probes on the same

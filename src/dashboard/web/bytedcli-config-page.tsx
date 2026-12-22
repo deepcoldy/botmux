@@ -8,7 +8,6 @@ import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
 import { bytedcliConfigCommands, parseBytedcliConfigDraft, updateBytedcliConfigCommand,
   type BytedcliConfigCommand, type BytedcliConfigSnapshot, type BytedcliConfigSource } from './bytedcli-config-model.js';
-import './bytedcli-config.css';
 
 const format = (value: unknown) => JSON.stringify(value, null, 2);
 type Validation = { draft: string; changes: Array<{ kind: string; id: string; detail: string }> };

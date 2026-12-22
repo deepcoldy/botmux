@@ -1,6 +1,7 @@
 // Browser acceptance uses the production pages and isolated example API data.
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import '../helpers/dashboard-i18n-register.js';
 import { BotDefaultsPage } from '../../src/dashboard/web/bot-defaults-page.js';
 import { ConfirmModalRoot } from '../../src/dashboard/web/confirm-modal.js';
 import { AgentsPage } from '../../src/dashboard/web/agents-page.js';
