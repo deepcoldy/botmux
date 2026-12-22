@@ -765,6 +765,33 @@ describe('Antigravity terminal topic state isolation', () => {
       .toBe('RT-HOST');
   });
 
+  it('recovers an orphaned move-aside backup on the next prepare instead of marking ready without the token', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({
+      id_token_email: 'same@example.test',
+      token: { access_token: 'AT-H', refresh_token: 'RT-HOST', expiry: '2099-01-01T00:00:00+08:00' },
+    }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'crash-backup' });
+    const target = join(root, 'antigravity-oauth-token-unified');
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+
+    // Simulate a crash right after move-aside: target gone, credential in backup.
+    const credential = JSON.stringify({
+      id_token_email: 'same@example.test',
+      token: { access_token: 'AT-D', refresh_token: 'RT-ONLY-COPY', expiry: '2099-02-01T00:00:00+08:00' },
+    });
+    writeFileSync(join(root, '.antigravity-oauth-token-unified.backup-crash'), credential, { mode: 0o600 });
+    rmSync(target, { force: true });
+
+    // Next prepare must recover the backup before linking/ready.
+    prepareAntigravityTerminalState({ home, sessionId: 'crash-backup' });
+    const backups = readdirSync(root).filter(name => name.startsWith('.antigravity-oauth-token-unified.backup-'));
+    expect(backups).toHaveLength(0);
+    expect(existsSync(target)).toBe(true);
+    expect(readFileSync(target, 'utf8')).toContain('RT-ONLY-COPY');
+  });
+
   it('preserves an email-less detached token when identity cannot be proven', () => {
     const { home, shared } = fixture();
     // Host and detached both lack email; different RT cannot be classified as

@@ -388,7 +388,10 @@ export function commitDetachedTokenLink(input: {
       backupStat = undefined;
     }
     if (!backupStat || backupStat.dev !== input.pinned.dev || backupStat.ino !== input.pinned.ino) {
-      try { ops.rename(input.backup, input.target); } catch { /* backup retained */ }
+      // Move the concurrently-published inode back; a failure must propagate
+      // (backup retained for the next prepare's recovery sweep), never report
+      // a silent abort that lets prepare mark the session ready.
+      ops.rename(input.backup, input.target);
       return 'aborted';
     }
   }
@@ -429,6 +432,95 @@ export function commitDetachedTokenLink(input: {
   // Restore the moved-aside detached credential atomically over the dangling link.
   ops.rename(input.backup, input.target);
   return 'restored-detached';
+}
+
+/** Backup filename prefix for a given shared basename. */
+function tokenBackupPrefix(file: string): string {
+  return `.${file}.backup-`;
+}
+
+type BackupRecoveryOps = Pick<DetachedCommitOps, 'stat' | 'rename' | 'unlink'> & {
+  lstat: typeof lstatSync;
+  readdir: typeof readdirSync;
+};
+
+const DEFAULT_BACKUP_RECOVERY_OPS: BackupRecoveryOps = {
+  lstat: lstatSync,
+  stat: statSync,
+  rename: renameSync,
+  unlink: unlinkSync,
+  readdir: readdirSync,
+};
+
+export type BackupRecoveryOutcome = 'none' | 'restored' | 'removed-stale';
+
+/**
+ * Recover an owned `.${file}.backup-*` left by a process that died inside the
+ * move-aside commit (or whose restore failed). Runs before normal linking on
+ * every prepare/sync so a durable backup is never orphaned while the credential
+ * is unavailable.
+ *
+ * Fail-closed rules (the backup may be the only copy of a credential):
+ *  - more than one backup for the same basename -> throw (ambiguous);
+ *  - target absent or a dangling symlink -> atomically restore the backup;
+ *  - target is a valid resolving link -> the commit had completed, drop backup;
+ *  - target is a regular file alongside a backup -> ambiguous/concurrent writer,
+ *    throw rather than overwrite a possibly-newer credential.
+ */
+export function recoverDetachedTokenBackup(
+  root: string,
+  file: string,
+  ops: BackupRecoveryOps = DEFAULT_BACKUP_RECOVERY_OPS,
+): BackupRecoveryOutcome {
+  const prefix = tokenBackupPrefix(file);
+  let names: string[];
+  try {
+    names = ops.readdir(root) as string[];
+  } catch {
+    return 'none';
+  }
+  const backups = names.filter(name => name.startsWith(prefix));
+  if (backups.length === 0) return 'none';
+  if (backups.length > 1) {
+    throw new Error(`Multiple Antigravity token backups found for ${file}; refusing to choose a credential`);
+  }
+  const backup = join(root, backups[0]!);
+  const target = join(root, file);
+
+  let targetSt: Stats | undefined;
+  try {
+    targetSt = ops.lstat(target);
+  } catch (err) {
+    if (errnoCode(err) !== 'ENOENT') throw err;
+    targetSt = undefined;
+  }
+
+  if (!targetSt) {
+    // Crash after move-aside (or a failed restore): backup is the only credential.
+    ops.rename(backup, target);
+    return 'restored';
+  }
+
+  if (targetSt.isSymbolicLink()) {
+    let resolves = false;
+    try {
+      resolves = ops.stat(target).isFile();
+    } catch {
+      resolves = false;
+    }
+    if (resolves) {
+      // Commit had installed a valid host link; the backup is redundant.
+      ops.unlink(backup);
+      return 'removed-stale';
+    }
+    // Dangling link: atomically replace it with the backed-up credential.
+    ops.rename(backup, target);
+    return 'restored';
+  }
+
+  // A regular (or non-link) target coexisting with a backup is ambiguous: a
+  // concurrent writer may have published it. Fail closed for inspection.
+  throw new Error(`Antigravity token backup for ${file} exists alongside an existing file; refusing to overwrite`);
 }
 
 /**
@@ -527,6 +619,11 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
   const source = join(shared, file);
   const target = join(root, file);
   const isRelinkableToken = ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES.has(file);
+  // Recover a backup left by a crashed/failed move-aside commit first, even if
+  // the host source is currently absent. A failure here (ambiguous backups,
+  // conflicting target) throws so prepare never reports ready without a usable
+  // credential.
+  if (isRelinkableToken) recoverDetachedTokenBackup(root, file);
   if (!existsSync(source)) {
     // Missing host source: never delete isolated state here. Non-token shared
     // files keep the historical no-op; detached tokens are preserved so a
