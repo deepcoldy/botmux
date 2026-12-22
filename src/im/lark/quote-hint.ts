@@ -18,10 +18,11 @@ export function buildQuoteHint(
   scope: 'thread' | 'chat',
   anchor: string,
   locale?: Locale,
+  textOnly = false,
 ): string {
   const quotedId = parsed.parentId;
   if (!quotedId) return '';
   const threadRoot = scope === 'thread' ? anchor : null;
   if (quotedId === threadRoot || quotedId === parsed.messageId) return '';
-  return `${t('prompt.quote_hint', { id: quotedId }, locale)}\n`;
+  return `${t('prompt.quote_hint', { id: textOnly ? `${quotedId} --no-download` : quotedId }, locale)}\n`;
 }

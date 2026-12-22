@@ -9,7 +9,7 @@ import {
   type GroupContextRecallStatus,
 } from '../services/group-context-health.js';
 
-export type GroupContextSlashAction = 'on' | 'off' | 'status';
+export type GroupContextSlashAction = 'on' | 'on-demand' | 'strict' | 'off' | 'status';
 
 export type GroupContextSlashParseResult =
   | { ok: true; action: GroupContextSlashAction }
@@ -60,6 +60,7 @@ export interface GroupContextSlashInput {
 
 export interface GroupContextSlashDeps {
   dataDir: string;
+  currentAllowedUsers?: () => readonly string[];
   getChatMode(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'>;
   readRecallStatus?: (appId: string, dataDir?: string) => GroupContextRecallStatus;
 }
@@ -97,7 +98,7 @@ export function parseGroupContextSlashCommand(content: string): GroupContextSlas
   if (tokens.length > 1) {
     return { ok: false, error: 'unexpected_arguments', detail: tokens.slice(1).join(' ') };
   }
-  if (action !== 'on' && action !== 'off' && action !== 'status') {
+  if (action !== 'on' && action !== 'on-demand' && action !== 'strict' && action !== 'off' && action !== 'status') {
     return { ok: false, error: 'usage' };
   }
   return { ok: true, action };
@@ -146,17 +147,28 @@ export async function runGroupContextSlashCommand(
     };
   }
 
-  const enabled = parsed.action === 'on';
-  // A fresh opt-in gets the count-only progress mode by default. An already
-  // enabled group (including legacy records without an explicit mode) keeps its
-  // existing effective mode on an idempotent `on`; do not silently migrate it.
-  const patch: Partial<GroupContextSettings> = { enabled };
-  if (enabled && !current.enabled) patch.mode = 'progress';
-  const settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir);
+  const enabled = parsed.action !== 'off';
+  const patch: Partial<GroupContextSettings> = parsed.action === 'on-demand' || parsed.action === 'strict'
+    ? { enabled, mode: 'progress', allowHistoryLookup: parsed.action === 'on-demand' }
+    : { enabled };
+  const revoked = new Error('not_admin');
+  const senderId = input.senderId;
+  let settings: GroupContextSettings;
+  try {
+    settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir, {
+      defaultOnEnable: parsed.action === 'on',
+      beforeWrite() {
+        if (!(deps.currentAllowedUsers?.() ?? input.resolvedAllowedUsers).includes(senderId)) throw revoked;
+      },
+    });
+  } catch (error) {
+    if (error === revoked) return { kind: 'error', error: 'not_admin' };
+    throw error;
+  }
   return {
     kind: 'updated',
     enabled,
-    changed: current.enabled !== enabled,
+    changed: current.enabled !== enabled || current.mode !== settings.mode || !!current.allowHistoryLookup !== !!settings.allowHistoryLookup,
     settings,
     ...(enabled
       ? { recall: recallDiagnostic(input.larkAppId, deps.dataDir, deps.readRecallStatus) }

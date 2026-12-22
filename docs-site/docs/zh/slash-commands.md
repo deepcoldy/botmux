@@ -45,7 +45,7 @@
 | `/dash` | 等价于 `/dashboard link`：私密返回当前 Dashboard 管理首页完整链接（本机直连时形如 `http://<主机>:<端口>/?t=<token>#/`；开启远程访问或配置反代时改用对应地址；普通群仅你可见的临时卡，话题群/话题回复/单聊走私聊；仅 allowedUsers；`/dash` 与 `/dashboard link` 在群里免 @ 也能用；不创建会话或 worktree；token 轮换后重发即得新链接） |
 | `/dashboard trae-login [status\|cancel]` | 管理员通过私聊完成 Linux 宿主的原生 TRAE CLI 企业登录（需 flock/setpriv）；授权后仅在本机器人私聊发送 `/dashboard trae-login complete <请求ID> <完整回调URL>`，再用 status 核验。无需模型或活跃会话，10 分钟超时；不先退出已有账号。远程、wrapper、Forge、沙箱和设备隔离环境不支持。共享 TRAE_HOME 的会话使用同一登录账号。 |
 | `@机器人 /project enable\|status\|roles\|disable` | 在当前普通群启用、查看、配置 Agent 角色或退出项目群模式（仅 owner/allowedUsers；不占用会话槽位） |
-| `@机器人 /context-sharing on\|off\|status` | 开启、关闭或查看当前群的后台上下文共享（默认关闭；仅 owner/allowedUsers；不创建会话或启动额外模型回合） |
+| `@机器人 /context-sharing on\|on-demand\|strict\|off\|status` | 开启、切换查阅权限、关闭或查看本群上下文共享（默认关闭；仅 owner/allowedUsers；不启动额外模型回合） |
 | `/insight` | owner 专用：在当前会话即时回一张「本会话洞察摘要」卡片（聚合指标 + 规则建议；动作 span 明细 / 逐轮对账 / 对话回放在 Dashboard「洞察」页看） |
 | `/vc prepare <会议链接或会议号> [--qa auto\|off]` | 将当前普通群设为会议准备群，开会后复用同一 Agent 会话；`--qa` 控制会中自动问答（默认 `auto`）。需在普通群的群聊会话里发，话题会话不支持。`/vc` 各子命令仅 bot owner 可用 |
 | `/vc status [会议号]` | 查看会议准备记录；带会议号只看这一场 |
@@ -394,6 +394,8 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 
 ```text
 @机器人 /context-sharing on
+@机器人 /context-sharing on-demand
+@机器人 /context-sharing strict
 @机器人 /context-sharing status
 @机器人 /context-sharing off
 ```
@@ -402,7 +404,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 
 只有该 Bot 的真人 owner/`allowedUsers` 可以查看或修改开关；普通对话授权和其他 Bot 均不具备权限。私聊、API 虚拟会话不支持。配置 `promptInjection=none` 的会话明确不接收自动背景。
 
-首次或历史不完整时提示「未核实」。进度模式不允许通过 `history` 或 `quoted` 补查原文。新开启的群默认进度模式；升级前已开启且未指定 `mode` 的老群保持正文缓存，只有显式 `mode: "history"`（或老配置）才沿用正文缓存和撤回同步诊断。升级不会删除旧缓存。详见[多机器人协作](/multi-bot)。
+首次或历史不完整时提示「未核实」。首次 `on` 默认允许按需查阅。`on-demand` 允许机器人在需要时用 `history` 和 `quoted` 补查本群原文，结果可能保存在客户端会话中；`strict` 禁止补查。升级不改变已开启群的权限，也不删除旧缓存。详见[多机器人协作](/multi-bot)。
 
 ## 📄 飞书文档评论入口
 

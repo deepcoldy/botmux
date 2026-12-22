@@ -78,7 +78,8 @@ import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptio
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -292,7 +293,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
+import { groupContextReadState } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -12286,6 +12287,37 @@ async function readCurrentDashboardHistory(session: SessionData): Promise<Dashbo
   }
 }
 
+async function authorizeContextLookup(sid: string, chatId: string) {
+  const dataDir = resolveDataDir();
+  const origin = findAncestorSessionId();
+  const source = origin && origin !== sid ? await requireSessionById(origin) : undefined;
+  const state = groupContextReadState(chatId, dataDir);
+  const { policy } = state;
+  const checked = new Map([[chatId, state]]);
+  if (source) checked.set(source.chatId, groupContextReadState(source.chatId, dataDir));
+  if (policy === 'strict' || (source && (policy !== 'normal' || checked.get(source.chatId)?.policy !== 'normal'))) {
+    console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
+    process.exit(1);
+  }
+  const isChatBlocked = (originId: string | undefined) => {
+    if (!originId) return true;
+    if (originId === chatId) return false;
+    const other = groupContextReadState(originId, dataDir);
+    if (policy === 'on-demand' || other.policy !== 'normal') return true;
+    if (!checked.has(originId)) checked.set(originId, other);
+    return false;
+  };
+  const checkCurrent = () => {
+    for (const [id, previous] of checked) {
+      const current = groupContextReadState(id, dataDir);
+      if (current.policy !== previous.policy || current.generation !== previous.generation) {
+        throw new Error('Context Sharing: 查阅策略已变更，请重新查询。');
+      }
+    }
+  };
+  return { policy, checkCurrent, isChatBlocked };
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -12326,10 +12358,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
-  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
-    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
-    process.exit(1);
-  }
+  const lookup = await authorizeContextLookup(sid, s.chatId);
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12392,7 +12421,8 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12402,7 +12432,14 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the tail can squeeze all Dashboard items out, leaving Feishu only.
       const dashboardInWindow = Boolean(window?.dashboard.length);
       const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
-        expandMergeForward, resolveMergedCard: resolveMergedCardContent,
+        expandMergeForward: async (botId, messageId, parsed, numberer) => {
+          const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
+          if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
+          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          lookup.checkCurrent();
+          return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
+        },
+        resolveMergedCard: resolveMergedCardContent,
       });
       const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
@@ -12457,6 +12494,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
               : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
+      lookup.checkCurrent();
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
         sessionId: sid,
         appId,
@@ -12493,8 +12531,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
           });
           mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
         }
+        lookup.checkCurrent();
         console.log(JSON.stringify(mixedOutput, null, 2));
       } else {
+        lookup.checkCurrent();
         console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
       }
     });
@@ -12523,13 +12563,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
-  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
-    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
-    process.exit(1);
-  }
+  const lookup = await authorizeContextLookup(sid, quotedSession.chatId);
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
-  const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
+  const chatLocked = lookup.policy === 'on-demand' || remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
 
   const { getMessageDetail } = await import('./im/lark/client.js');
   const { expandMergeForward } = await import('./im/lark/merge-forward.js');
@@ -12542,15 +12579,20 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       downloadResources: async (resAppId, resMessageId, resources) => {
         const { downloadResources } = await import('./core/session-manager.js');
+        lookup.checkCurrent();
         // 个人助理模式：附件落在 owner 自己的桶
         return downloadResources(resAppId, resMessageId, resources, undefined, (quotedSession as any).assistantOwnerOpenId, 'shared');
       },
-      decorate: message => decorateSessionCliLinkRefResult({
-        sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
-      }),
-      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
+      decorate: message => {
+        lookup.checkCurrent();
+        return decorateSessionCliLinkRefResult({
+          sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
+        });
+      },
+      isChatBlocked: lookup.isChatBlocked,
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
+    lookup.checkCurrent();
     if (readOptions.batch) {
       console.log(JSON.stringify({ sessionId: sid, ...result, requestedCount: readOptions.messageIds.length,
         total: result.messages.length, incomplete: result.errors.length > 0 }, null, 2));

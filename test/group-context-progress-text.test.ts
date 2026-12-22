@@ -2,6 +2,21 @@ import { describe, expect, it } from 'vitest';
 import { formatEarliest, progressHintText, progressUnverifiedFallback } from '../src/services/group-context-progress-text.js';
 
 describe('progress hint localization', () => {
+  it('only advertises lookup commands when allowed, even with no baseline or no new messages', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      for (const verified of [true, false]) {
+        const options = { topic: true, verified, total: 0, locale };
+        expect(progressHintText('app', options)).not.toContain('botmux history');
+        const hint = progressHintText('app', { ...options, allowHistoryLookup: true });
+        expect(hint).toContain('botmux history --scope session --view index');
+        expect(hint).toContain('botmux quoted');
+        expect(hint).not.toContain('\n');
+      }
+    }
+    expect(progressUnverifiedFallback('app', true)).toContain('--no-download');
+    expect(progressUnverifiedFallback('app')).not.toContain('--no-download');
+  });
+
   it('renders the verified count and date/time with an explicit offset in both locales', () => {
     const zh = progressHintText('app', { topic: false, verified: true, total: 3, earliest: 1_800_000_000_000, locale: 'zh' });
     expect(zh).toContain('新增 3 条');

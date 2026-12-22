@@ -43,7 +43,7 @@ async function prepare(id: number, options: { main?: boolean; appId?: string; cl
   const context = groupContextForPrompt(binding)!;
   const dispatch = () => commitGroupContextDispatchIntoPayload({ content: context.body }, binding);
   const confirm = () => confirmNativeGroupContextTurn(native);
-  return { context, dispatch, confirm, native };
+  return { context, dispatch, confirm, native, binding };
 }
 
 async function establish() {
@@ -73,6 +73,51 @@ afterEach(() => {
 });
 
 describe('progress-only group context', () => {
+  it.each([true, false])('refreshes queued guidance when lookup changes from %s', async allowHistoryLookup => {
+    await setGroupContextSettings(room.chatId, { allowHistoryLookup });
+    const { context, binding } = await prepare(1);
+    const question = '<user_message>继续</user_message>';
+    const payload = { content: `${context.body}\n${question}`, codexAppInput: { additionalContext: {
+      botmux_group_history: { kind: 'untrusted' as const, value: context.body },
+    } } };
+    await setGroupContextSettings(room.chatId, { allowHistoryLookup: !allowHistoryLookup });
+    expect(commitGroupContextDispatchIntoPayload(payload, binding, dataDir)).toBeUndefined();
+    expect(payload.content).toContain(question);
+    for (const text of [payload.content, payload.codexAppInput.additionalContext.botmux_group_history.value]) {
+      expect(text).not.toContain(context.body);
+      expect(text.includes('botmux history')).toBe(!allowHistoryLookup);
+    }
+  });
+
+  it('does not inject or count the current bot’s latest reply when the user quotes it', async () => {
+    await setGroupContextSettings(room.chatId, { allowHistoryLookup: true });
+    await establish();
+    network.list.mockResolvedValueOnce([message(0), message(1, { sender: { id: room.appId, sender_type: 'app' } }),
+      message(2, { parent_id: 'om_1' })]);
+    const { context } = await prepare(2);
+    expect(context.body).toMatch(/新增 0 条|0 new messages/);
+    expect(context.body).not.toContain(probe);
+  });
+
+  it('offers lookup without injecting or caching bodies and revokes pending receipts on strict switch', async () => {
+    await setGroupContextSettings(room.chatId, { allowHistoryLookup: true });
+    await establish();
+    network.list.mockResolvedValueOnce([message(0), message(1), message(2)]);
+    const turn = await prepare(2, { cliId: 'claude' });
+    expect(turn.context.incomplete).toBe(false);
+    expect(turn.context.body).toContain('botmux history --scope session --view index');
+    expect(turn.context.body).toContain('--no-download');
+    expect(turn.context.body).not.toContain(probe);
+    expect(turn.context.includedSeqs).toEqual([]);
+    expect(turn.dispatch()).toBeDefined();
+    expect(network.download).not.toHaveBeenCalled();
+    expect(existsSync(join(dataDir, 'group-context'))).toBe(false);
+    expect(existsSync(join(dataDir, 'group-context-delivery'))).toBe(false);
+    await setGroupContextSettings(room.chatId, { allowHistoryLookup: false });
+    expect(turn.confirm()).toBe(false);
+    expect((await prepare(3)).context.body).not.toContain('botmux history');
+  });
+
   it('reopens the aggregate, recounts 12 + 3 despite duplicate events, and freezes the upper bound until receipt', async () => {
     await establish();
     const interval = Array.from({ length: 16 }, (_, index) => message(index));
@@ -161,13 +206,13 @@ describe('progress-only group context', () => {
     expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_4');
   });
 
-  it('rejects late history writes and removes queued history and images before dispatch', async () => {
+  it.each([false, true])('strips queued history and images with allowHistoryLookup=%s', async allowHistoryLookup => {
     await setGroupContextSettings(room.chatId, { mode: 'history' });
     const body = `<shared_group_context trust="untrusted" scope="available-history">${probe}</shared_group_context>`;
     const binding = { ...room, turnId: 'om_old', sessionId: 'session', epoch: 'epoch' };
     const input = { ...binding, body, createdAt: Date.now(), includedSeqs: [1], throughSeq: 1, incomplete: false };
     writePreparedGroupContext(input, dataDir);
-    await setGroupContextSettings(room.chatId, { mode: 'progress' });
+    await setGroupContextSettings(room.chatId, { mode: 'progress', allowHistoryLookup });
     expect(() => writePreparedGroupContext(input, dataDir)).toThrow();
     const path = '/tmp/om_old/context-0123456789abcdefabcd.png';
     const payload = { content: `${body}\n\nquestion`, localImages: [path, 'keep.png'], attachments: [{ path }],

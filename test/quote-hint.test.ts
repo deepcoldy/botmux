@@ -9,6 +9,13 @@ import { describe, it, expect } from 'vitest';
 import { buildQuoteHint } from '../src/im/lark/quote-hint.js';
 
 describe('buildQuoteHint', () => {
+  it('points on-demand replies directly to the quoted message without fetching attachments', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const hint = buildQuoteHint({ parentId: 'om_parent', messageId: 'om_self' }, 'thread', 'om_root', locale, true);
+      expect(hint).toContain('botmux quoted om_parent --no-download');
+    }
+  });
+
   it('returns empty string when parent_id is absent', () => {
     const out = buildQuoteHint({ messageId: 'om_self' }, 'chat', 'oc_chat');
     expect(out).toBe('');

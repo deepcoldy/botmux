@@ -483,6 +483,7 @@ export async function prepareGroupContextForTurn(request: GroupContextTurnReques
   const hint = progressHintText(appId, {
     topic,
     verified,
+    allowHistoryLookup: current.allowHistoryLookup,
     total: count?.total ?? 0,
     earliest: count?.earliest ?? null,
     cachedTotal: saved ? (previous?.total ?? undefined) : undefined,

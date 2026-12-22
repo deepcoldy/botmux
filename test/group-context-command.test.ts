@@ -6,7 +6,7 @@ import {
   parseGroupContextSlashCommand,
   runGroupContextSlashCommand,
 } from '../src/core/group-context-command.js';
-import { getGroupContextSettings } from '../src/services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextReadPolicy, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { recordGroupContextRecallStatus } from '../src/services/group-context-health.js';
 
 const roots: string[] = [];
@@ -43,7 +43,20 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe('/context-sharing command', () => {
-  it('accepts exactly on, off, or status', () => {
+  it('rechecks the live administrator list before writing a lookup grant', async () => {
+    const state = fixture({ content: '/context-sharing on-demand' });
+    await setGroupContextSettings(state.input.chatId, { enabled: true, mode: 'progress' }, state.dataDir);
+    let allowed = state.input.resolvedAllowedUsers;
+    const result = await runGroupContextSlashCommand(state.input, {
+      dataDir: state.dataDir,
+      getChatMode: async () => { allowed = []; return 'group'; },
+      currentAllowedUsers: () => allowed,
+    });
+    expect(result).toEqual({ kind: 'error', error: 'not_admin' });
+    expect(groupContextReadPolicy(state.input.chatId, state.dataDir)).toBe('strict');
+  });
+
+  it('accepts the group actions and rejects extra arguments', () => {
     expect(parseGroupContextSlashCommand('/context-sharing on')).toEqual({ ok: true, action: 'on' });
     expect(parseGroupContextSlashCommand('/context-sharing OFF')).toEqual({ ok: true, action: 'off' });
     expect(parseGroupContextSlashCommand('/context-sharing status')).toEqual({ ok: true, action: 'status' });
@@ -191,13 +204,14 @@ describe('/context-sharing command', () => {
     )).toMatchObject({ kind: 'updated', enabled: true });
   });
 
-  it('writes explicit progress mode on a fresh enable but never migrates a legacy history group', async () => {
+  it('allows lookup on first enable but never migrates an enabled history group', async () => {
     const fresh = fixture();
     await runGroupContextSlashCommand(
       { ...fresh.input, content: '/context-sharing on' },
       { dataDir: fresh.dataDir, getChatMode: fresh.getChatMode },
     );
     expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', fresh.dataDir)).toMatchObject({ enabled: true, mode: 'progress' });
+    expect(groupContextReadPolicy('oc_team_a', fresh.dataDir)).toBe('on-demand');
 
     // Simulate a released-version record: enabled, no mode field.
     const legacy = fixture({ chatId: 'oc_legacy' });
@@ -212,5 +226,33 @@ describe('/context-sharing command', () => {
     expect(result).toMatchObject({ kind: 'updated', enabled: true, changed: false });
     // An idempotent `on` must not flip the legacy group into progress.
     expect(getGroupContextSettings('cli_owner_bot', 'oc_legacy', legacy.dataDir).mode).toBeUndefined();
+  });
+
+  it('requires an owner to opt existing strict groups into lookup, even after off and on', async () => {
+    const room = fixture();
+    const run = (action: string, senderIsBot = false) => runGroupContextSlashCommand(
+      { ...room.input, content: `/context-sharing ${action}`, senderIsBot }, room);
+    const policy = () => groupContextReadPolicy(room.input.chatId, room.dataDir);
+    await setGroupContextSettings(room.input.chatId, { enabled: true, mode: 'progress' }, room.dataDir);
+    await run('on');
+    expect(policy()).toBe('strict');
+    await run('off');
+    await run('on');
+    expect(policy()).toBe('strict');
+    expect(await run('on-demand', true)).toMatchObject({ kind: 'error', error: 'not_admin' });
+    expect(policy()).toBe('strict');
+    expect(await run('on-demand')).toMatchObject({ kind: 'updated', changed: true });
+    expect(policy()).toBe('on-demand');
+    expect(await run('on-demand')).toMatchObject({ changed: false });
+    expect(await run('status')).toMatchObject({ settings: { enabled: true, allowHistoryLookup: true } });
+    await run('strict');
+    expect(policy()).toBe('strict');
+  });
+
+  it('rejects malformed lookup grants instead of treating truthy strings as permission', async () => {
+    const room = fixture();
+    const invalid = { enabled: true, mode: 'progress', allowHistoryLookup: 'false', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 };
+    writeFileSync(join(room.dataDir, 'group-context-settings.json'), JSON.stringify({ schemaVersion: 1, configs: { oc_team_a: invalid } }));
+    expect(groupContextReadPolicy('oc_team_a', room.dataDir)).toBe('strict');
   });
 });

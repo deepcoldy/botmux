@@ -18,6 +18,7 @@ const GROUP_CHAT_ID_PATTERN = /^oc_[a-zA-Z0-9_-]+$/;
 export interface GroupContextSettings {
   enabled: boolean;
   mode?: 'progress' | 'history';
+  allowHistoryLookup?: boolean;
   progressGeneration?: string;
   /** Monotonic fence for progress generations; lets the progress store reject
    *  a stale in-flight write from an older generation after a toggle. */
@@ -102,6 +103,7 @@ function isIntegerInRange(value: unknown, minimum: number, maximum: number): val
 function validateSettings(value: unknown, label: string): asserts value is GroupContextSettings {
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
   if (value.mode !== undefined && value.mode !== 'progress' && value.mode !== 'history') throw new Error(`${label}.mode is invalid`);
+  if (value.allowHistoryLookup !== undefined && typeof value.allowHistoryLookup !== 'boolean') throw new Error(`${label}.allowHistoryLookup is invalid`);
   if (value.progressGeneration !== undefined && typeof value.progressGeneration !== 'string') throw new Error(`${label}.progressGeneration is invalid`);
   if (value.progressGenerationSeq !== undefined
       && (typeof value.progressGenerationSeq !== 'number' || !Number.isInteger(value.progressGenerationSeq) || value.progressGenerationSeq < 0)) {
@@ -183,19 +185,32 @@ export function getGroupContextSettings(
   }
 }
 
-export function groupContextBlocksHistory(appId: string, chatId: string, dataDir: string = config.session.dataDir): boolean {
-  if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return false;
+export function groupContextReadState(chatId: string, dataDir: string = config.session.dataDir): {
+  policy: 'normal' | 'strict' | 'on-demand'; generation?: string;
+} {
+  if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return { policy: 'normal' };
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
     const settings = registry.configs[chatId];
-    return !!settings?.enabled && isGroupContextProgressMode(settings);
-  } catch { return true; }
+    const policy = !settings?.enabled || !isGroupContextProgressMode(settings)
+      ? 'normal' : settings.allowHistoryLookup === true ? 'on-demand' : 'strict';
+    return { policy, generation: settings?.progressGeneration };
+  } catch { return { policy: 'strict' }; }
+}
+
+export function groupContextReadPolicy(chatId: string, dataDir: string = config.session.dataDir) {
+  return groupContextReadState(chatId, dataDir).policy;
+}
+
+export function groupContextBlocksHistory(appId: string, chatId: string, dataDir: string = config.session.dataDir): boolean {
+  return groupContextReadPolicy(chatId, dataDir) !== 'normal';
 }
 
 function validatePatch(patch: Partial<GroupContextSettings>): void {
   if (!isRecord(patch)) throw new Error('group context settings patch must be an object');
-  const supported = new Set(['enabled', 'mode', 'maxContextChars', 'retentionDays', 'maxMessages']);
+  const supported = new Set(['enabled', 'mode', 'allowHistoryLookup', 'maxContextChars', 'retentionDays', 'maxMessages']);
+  if (Object.hasOwn(patch, 'allowHistoryLookup') && typeof patch.allowHistoryLookup !== 'boolean') throw new Error('invalid group context lookup policy');
   if (Object.hasOwn(patch, 'mode') && patch.mode !== 'progress' && patch.mode !== 'history') throw new Error('invalid group context mode');
   for (const key of Object.keys(patch)) {
     if (!supported.has(key)) throw new Error(`unsupported group context setting: ${key}`);
@@ -218,6 +233,7 @@ export async function setGroupContextSettings(
   chatId: string,
   patch: Partial<GroupContextSettings>,
   dataDir: string = config.session.dataDir,
+  options: { defaultOnEnable?: boolean; beforeWrite?: () => void } = {},
 ): Promise<GroupContextSettings> {
   if (!GROUP_CHAT_ID_PATTERN.test(chatId)) throw new Error('invalid group chat ID');
   validatePatch(patch);
@@ -231,14 +247,21 @@ export async function setGroupContextSettings(
         const registry = readRegistry(path);
         const previous = registry.configs[chatId] ?? DEFAULT_GROUP_CONTEXT_SETTINGS;
         result = { ...previous, ...patch };
+        if (options.defaultOnEnable && !previous.enabled && result.enabled && !isGroupContextProgressMode(previous)) {
+          result.mode = 'progress';
+          result.allowHistoryLookup = true;
+        }
+        if (!isGroupContextProgressMode(result)) delete result.allowHistoryLookup;
         // Mint a new progress generation when the group is turned off or the
         // effective mode changes (legacy missing-mode reads as history).
         const previousProgress = isGroupContextProgressMode(previous);
         const resultProgress = isGroupContextProgressMode(result);
-        if (previous.enabled && (!result.enabled || previousProgress !== resultProgress)) {
+        const lookupChanged = previousProgress && resultProgress && (previous.allowHistoryLookup === true) !== (result.allowHistoryLookup === true);
+        if (previous.enabled && (!result.enabled || previousProgress !== resultProgress || lookupChanged)) {
           result.progressGeneration = randomUUID();
           result.progressGenerationSeq = (Number.isInteger(previous.progressGenerationSeq) ? previous.progressGenerationSeq as number : 0) + 1;
         }
+        options.beforeWrite?.();
         registry.configs[chatId] = result;
         writeRegistry(path, registry);
         if (registrySnapshot?.path === path) registrySnapshot.publish?.(registry);

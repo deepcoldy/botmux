@@ -8050,6 +8050,7 @@ export async function handleCommand(
             resolvedAllowedUsers: bot.resolvedAllowedUsers,
           }, {
             dataDir: config.session.dataDir,
+            currentAllowedUsers: () => getBot(appId).resolvedAllowedUsers,
             getChatMode: getChatModeStrict,
           });
         } catch (error) {
@@ -8074,7 +8075,9 @@ export async function handleCommand(
         }
 
         if (isGroupContextProgressMode(result.settings)) {
-          await sessionReply(rootId, t(result.settings.enabled ? 'cmd.context_sharing.progress_on' : 'cmd.context_sharing.progress_off', undefined, loc));
+          const key = !result.settings.enabled ? 'cmd.context_sharing.progress_off'
+            : result.settings.allowHistoryLookup ? 'cmd.context_sharing.on_demand' : 'cmd.context_sharing.progress_on';
+          await sessionReply(rootId, t(key, undefined, loc));
           break;
         }
         if (result.kind === 'status') {
