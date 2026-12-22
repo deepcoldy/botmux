@@ -220,25 +220,25 @@ describe('tool login notices', () => {
   });
   it('keeps people, tools and causes apart', () => {
     const f = fixture();
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'expiring')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'expiring')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBeUndefined();
   });
   it('throttles each cause from its own slot, even when the other cause was never told', () => {
     // A wrong read that consults the other cause's slot would make a lone
     // `expiring` cause lose its dedup and re-claim on every turn.
     const f = fixture();
-    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(false);
-    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBeUndefined();
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_b', 'lark-cli', 'needs-login')).toBeUndefined();
     // The other cause still has its own first claim, and its later cadence is
     // driven by its own timestamp, not by the first cause's.
-    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'needs-login')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'needs-login')).toBeTruthy();
     f.tick(4 * HOUR);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBe(true);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'bytedcli', 'expiring')).toBeTruthy();
   });
   it('tells a new logout after a login, but neither a flapping login nor a routine token rollover', () => {
     const f = fixture();
@@ -246,17 +246,39 @@ describe('tool login notices', () => {
     f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring');
     f.store.resolveToolLogin('app', 'ou_a', 'lark-cli');
     f.tick(HOUR - 1);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBeUndefined();
     f.tick(1);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBeUndefined();
   });
   it('does not stay silent after the clock moves back', () => {
     const f = fixture();
     f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
     f.tick(-HOUR);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(true);
-    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBe(false);
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBeTruthy();
+    expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBeUndefined();
+  });
+});
+
+describe('tool login notice retry', () => {
+  it('restarts the interval when the retry comes after the provider dedup window', () => {
+    const f = fixture(); const MIN = 60_000;
+    const claim = () => f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    f.store.toolNoticeFailed('app', 'ou_a', 'lark-cli', 'needs-login', claim()!);
+    f.tick(235 * MIN);
+    expect(claim()).toEqual({ at: f.event.at + 235 * MIN, count: 1 });
+    f.tick(6 * MIN);
+    expect(claim()).toBeUndefined();
+    f.tick(234 * MIN);
+    expect(claim()).toMatchObject({ count: 2 });
+  });
+  it('keeps the first claim time, and so its message uuid, while the provider still dedups', () => {
+    const f = fixture();
+    const claim = () => f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');
+    const first = claim()!;
+    f.store.toolNoticeFailed('app', 'ou_a', 'lark-cli', 'needs-login', first);
+    f.tick(6 * 60_000);
+    expect(claim()).toEqual(first);
   });
 });
 

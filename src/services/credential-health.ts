@@ -16,8 +16,9 @@ export interface ModelCredentialHealth {
 /** Why a local tool login needs the person. */
 export type ToolNoticeReason = 'needs-login' | 'expiring';
 /** When the person was last told of a cause, and how many times since it last
- *  resolved (0 = logged in again since). */
-interface ToolNotice { at: number; count: number }
+ *  resolved (0 = logged in again since). `retryAt`: that notice failed to send
+ *  and may be sent once more from then on. */
+export interface ToolNotice { at: number; count: number; retryAt?: number }
 interface StoredHealth extends ModelCredentialHealth {
   notices?: Record<string, number>;
   toolNotices?: Partial<Record<ToolNoticeReason, ToolNotice>>;
@@ -29,6 +30,12 @@ interface StoredHealth extends ModelCredentialHealth {
 const TOOL_NOTICE_RELOGIN_MS = 60 * 60_000;
 const TOOL_NOTICE_REPEAT_MS = 4 * 60 * 60_000;
 const TOOL_NOTICE_DAILY_MS = 24 * 60 * 60_000;
+/** A notice that failed to send is retried 5, 10, 20 and 40 minutes later, then
+ *  waits for its next regular turn. Each is sent on the person's next activity
+ *  from then on. Feishu dedupes a message uuid for an hour, so a send that did
+ *  go through is not repeated within it (at most once if they return later). */
+const TOOL_NOTICE_RETRY_MS = 5 * 60_000;
+const TOOL_NOTICE_RETRY_WINDOW_MS = 60 * 60_000;
 
 export function credentialDomain(root: string, bin: string): string {
   const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -78,19 +85,36 @@ export class ModelCredentialHealthStore {
     return createHash('sha256').update(JSON.stringify(['tool-health', appId, openId, tool])).digest('hex');
   }
   /** Keyed by cause, never by expiry times: a short-lived token rolls over every
-   *  couple of hours and would otherwise look like a new problem each time. */
-  claimToolNotice(appId: string, openId: string, tool: string, reason: ToolNoticeReason): boolean {
-    let claimed = false;
+   *  couple of hours and would otherwise look like a new problem each time.
+   *  A retry returns the notice it retries (same `at`), not a new one. */
+  claimToolNotice(appId: string, openId: string, tool: string, reason: ToolNoticeReason): ToolNotice | undefined {
+    let claimed: ToolNotice | undefined;
     this.update(this.toolDomain(appId, openId, tool), value => {
       const last = value.toolNotices?.[reason];
       const now = this.now();
       const wait = !last ? 0 : last.count === 0 ? TOOL_NOTICE_RELOGIN_MS
         : last.count === 1 ? TOOL_NOTICE_REPEAT_MS : TOOL_NOTICE_DAILY_MS;
-      if (last && now >= last.at && now - last.at < wait) return value;
-      claimed = true;
-      return { ...value, toolNotices: { ...value.toolNotices, [reason]: { at: now, count: (last?.count ?? 0) + 1 } } };
+      if (last && now >= last.at && now - last.at < wait) {
+        if (last.retryAt === undefined || now < last.retryAt) return value;
+        // Past the provider's 1h dedup window the retry is a new message: restart
+        // the interval, or the regular reminder could follow minutes later.
+        claimed = { at: now - last.at < TOOL_NOTICE_RETRY_WINDOW_MS ? last.at : now, count: last.count };
+      } else claimed = { at: now, count: (last?.count ?? 0) + 1 };
+      return { ...value, toolNotices: { ...value.toolNotices, [reason]: claimed } };
     });
     return claimed;
+  }
+  /** The claimed notice failed to send. Only the claim still in the slot may
+   *  open a retry: a newer claim or a login since then has superseded it. */
+  toolNoticeFailed(appId: string, openId: string, tool: string, reason: ToolNoticeReason, claimed: ToolNotice): void {
+    this.update(this.toolDomain(appId, openId, tool), value => {
+      const last = value.toolNotices?.[reason];
+      if (!last || last.at !== claimed.at || last.count !== claimed.count) return value;
+      const now = this.now();
+      const retryAt = now + Math.max(TOOL_NOTICE_RETRY_MS, now - last.at);
+      if (retryAt - last.at >= TOOL_NOTICE_RETRY_WINDOW_MS) return value;
+      return { ...value, toolNotices: { ...value.toolNotices, [reason]: { ...last, retryAt } } };
+    });
   }
   /** The person logged in again, so a later logout is news, not a repeat.
    *  `expiring` stays: automatic renewal alone makes it come and go. */
@@ -99,7 +123,7 @@ export class ModelCredentialHealthStore {
     if (!this.readStored(domain).toolNotices?.['needs-login']?.count) return;
     this.update(domain, value => {
       const last = value.toolNotices?.['needs-login'];
-      return last ? { ...value, toolNotices: { ...value.toolNotices, 'needs-login': { ...last, count: 0 } } } : value;
+      return last ? { ...value, toolNotices: { ...value.toolNotices, 'needs-login': { at: last.at, count: 0 } } } : value;
     });
   }
   claimNotice(domain: string, appId: string, openId: string): boolean {
