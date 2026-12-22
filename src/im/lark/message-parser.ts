@@ -1692,12 +1692,38 @@ const COMPACT_DURATION_SOURCE = [
   '\\d+m(?:\\d+s)?',
   '\\d+s',
 ].join('|');
-// 生产页脚里计时段顺序固定为等待 ⏳ 在前、执行 ⏱ 在后，其后只可能再跟 sid 段。
-const COMPACT_TIMING_FOOTER_RE = new RegExp(
-  `^(?:⏳\\s*(?:${COMPACT_DURATION_SOURCE})(?:\\s*·\\s*⏱\\s*(?:${COMPACT_DURATION_SOURCE}))?|⏱\\s*(?:${COMPACT_DURATION_SOURCE}))`
-  + '(?:\\s*·\\s*sid:\\s*[A-Za-z0-9_-]+)?$',
-  'i',
-);
+const COMPACT_DURATION_RE = new RegExp(`^(?:${COMPACT_DURATION_SOURCE})$`, 'u');
+// 与 reply-card-render.ts 的 replyFooterShortSessionId 字符集保持一致
+// （Unicode 字母/数字、Extended_Pictographic、. _ : -），不要收窄成 ASCII。
+const COMPACT_SHORT_ID_RE = /^[\p{L}\p{N}\p{Extended_Pictographic}._:-]+$/u;
+const COMPACT_AT_TAGS_RE = /^(?:<at\s+id=[^>\s]+><\/at>)(?:\s+<at\s+id=[^>\s]+><\/at>)*$/;
+
+/** Judge whether a flattened single-text carrier-fallback paragraph is a real
+ * compact reply-footer timing line. The first segment must be a symbol-led
+ * strict duration (the anchor that rejects prose like "⏳ Queued"); every later
+ * " · "-separated segment must be a known production tail (twin timer, session
+ * id, delimiter-wrapped session name, or recipient at-tag). Free text anywhere
+ * fails, so an ordinary body paragraph is preserved. */
+function isCompactTimingFooterLine(raw: string): boolean {
+  const segments = raw.trim().split('·').map(segment => segment.trim());
+  if (segments.length === 0 || segments[0] === '') return false;
+  const first = /^(⏳|⏱)\s*(.+)$/u.exec(segments[0]);
+  if (!first || !COMPACT_DURATION_RE.test(first[2]!)) return false;
+  for (let i = 1; i < segments.length; i++) {
+    const segment = segments[i]!;
+    if (segment === '') continue; // 尾部悬空的 "·"（收件人节点被平铺到别处）
+    const timer = /^(?:⏳|⏱)\s*(.+)$/u.exec(segment);
+    if (timer && COMPACT_DURATION_RE.test(timer[1]!)) continue;
+    const sid = /^sid:\s*(.+)$/u.exec(segment);
+    if (sid && COMPACT_SHORT_ID_RE.test(sid[1]!)) continue;
+    // 定界符包裹的会话名段（名字已做清洗，不含 U+2063 / <>）。
+    if (/^\u2063\u2063[^\u2063<>]+\u2063\u2063$/u.test(segment)) continue;
+    // 收件人段：一个或多个 <at id=...></at> 以空格连接；紧凑模式无「发送给：」前缀。
+    if (COMPACT_AT_TAGS_RE.test(segment)) continue;
+    return false;
+  }
+  return true;
+}
 
 /** Recognize a Format A last paragraph whose sole signature evidence is a
  * trailing non-media purpose carrier (12–14× U+2063) stamped by
@@ -1742,10 +1768,14 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
     if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
       return true;
     }
-    if (COMPACT_TIMING_FOOTER_RE.test(text)) {
+    if (isCompactTimingFooterLine(text)) {
       return true;
     }
-    if (/^(?:sid:\s*[A-Za-z0-9_-]+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
+    const sidOnly = /^sid:\s*(.+)$/u.exec(text);
+    if (sidOnly && COMPACT_SHORT_ID_RE.test(sidOnly[1]!)) {
+      return true;
+    }
+    if (/^(?:(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
       return true;
     }
     return false;

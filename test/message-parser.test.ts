@@ -1395,6 +1395,41 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     expect(parseApiMessage(makeMsg('interactive', card)).content).toContain(bodyText);
   });
 
+  // 用真实 card builder 产出完整页脚，再模拟「目的载体是唯一签名证据」的 Format A
+  // 单文本平铺，防止手写尾段枚举与生产组合漂移（复审 R2）。
+  it.each([
+    ['execution timer + recipient', { executionDurationMs: 60_000 }],
+    ['wait + execution timer + recipient', { waitingDurationMs: 6_000, executionDurationMs: 60_000 }],
+    ['timer + dot/colon sid + recipient', { executionDurationMs: 6_000, shortSessionId: 'abc.def-' }],
+    ['timer + unicode sid + recipient', { executionDurationMs: 6_000, shortSessionId: '接口改造-res' }],
+    ['timer + emoji sid + recipient', { executionDurationMs: 6_000, shortSessionId: '😀abcdef' }],
+  ])('builder-generated carrier fallback strips the full compact tail: %s', (_label, timing) => {
+    const raw = buildCanonicalFinalReplyCard({
+      markdown: '正文内容',
+      brand: '',
+      recipientOpenId: 'ou_test',
+      executionDurationMs: timing.executionDurationMs,
+      waitingDurationMs: timing.waitingDurationMs,
+      presentation: {
+        footerPreferences: { replyFooterCompact: true, replyFooterSession: true },
+        shortSessionId: timing.shortSessionId,
+      },
+    }) as string;
+    const marked = JSON.parse(markGroupContextCardPurpose(raw, 'message') as string);
+    const footer = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    // 只移除一次独立的四段签名标记，完整保留尾部目的载体，再平铺成单文本段。
+    const flattened = footer.content
+      .replace(REPLY_CARD_FOOTER_MARKER, '')
+      .replace(/<\/?font[^>]*>/g, '');
+    const formatA = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [{ tag: 'text', text: flattened }],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(formatA))).toBe('正文内容');
+  });
+
   it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {
     const card = {
       elements: [
