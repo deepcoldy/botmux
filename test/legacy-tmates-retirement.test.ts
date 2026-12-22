@@ -4,6 +4,8 @@ import {
   LEGACY_TMATES_WRAPPER,
   isLegacyTMatesWrapper,
   legacyTMatesRemoteTaskId,
+  legacyTMatesRemoteTaskIds,
+  legacyTMatesResidualForRow,
   legacyTMatesResidualClause,
   legacyTMatesStartupNoticeText,
   sessionIsLegacyTMates,
@@ -78,6 +80,36 @@ describe('legacy TMates recognition (strict, session-scoped)', () => {
     })).toBeUndefined();
     expect(legacyTMatesRemoteTaskId({ remoteBackendState: { provider: 'tmates' } })).toBeUndefined();
     expect(legacyTMatesRemoteTaskId({})).toBeUndefined();
+  });
+
+  it('collects every distinct real run id from rebuild receipts', () => {
+    const session = {
+      remoteBackendState: {
+        provider: 'tmates',
+        remoteSessionId: 'runner-uuid',
+        agentThreadId: '123456',
+        providerState: {
+          receipts: [
+            { turnId: 'om_new', runId: '123456' },
+            { turnId: 'om_old', runId: '4242' },
+          ],
+        },
+      },
+    };
+    expect(legacyTMatesRemoteTaskIds(session)).toEqual(['123456', '4242']);
+    // A singular id cannot name multiple runs; the permanent residual lists all.
+    expect(legacyTMatesRemoteTaskId(session)).toBeUndefined();
+    expect(legacyTMatesResidualForRow({
+      legacyTMatesResidual: { remoteTaskIds: ['123456', '4242'], retiredAt: '2026-01-01T00:00:00Z' },
+    })).toEqual({ reason: LEGACY_TMATES_RESIDUAL_REASON, taskId: '123456, 4242' });
+  });
+
+  it('replays an R2 single-id pending marker as a residual even before migration', () => {
+    expect(legacyTMatesResidualForRow({
+      legacyTMatesRetirementNotice: {
+        remoteTaskId: '4242', noticePending: true, retiredAt: '2026-01-01T00:00:00Z',
+      },
+    })).toEqual({ reason: LEGACY_TMATES_RESIDUAL_REASON, taskId: '4242' });
   });
 
   it('uses the stable residual reason', () => {

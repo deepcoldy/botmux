@@ -194,7 +194,7 @@ import {
   type PrincipalLaneStartupNotice,
 } from './principal-lane-recovery.js';
 import {
-  legacyTMatesRemoteTaskId,
+  legacyTMatesRemoteTaskIds,
   sessionIsLegacyTMates,
   type LegacyTMatesRetirementStartupNotice,
 } from './legacy-tmates.js';
@@ -4421,8 +4421,16 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // prior crash/IM failure). Runs even when there are no ACTIVE sessions to
   // restore, because the marker lives on a closed row. Delivery is confirmed by
   // the daemon, which clears the marker; until then it is retried each boot.
-  const collectLegacyTMatesNotices = (): LegacyTMatesRetirementStartupNotice[] =>
-    sessionStore.listSessions().flatMap(s => {
+  const collectLegacyTMatesNotices = (): LegacyTMatesRetirementStartupNotice[] => {
+    const sessions = sessionStore.listSessions();
+    // Keep the ordinary restore path free of migration work. The write is only
+    // needed when a pending R2 marker (or a plural marker lacking its permanent
+    // residual) actually exists.
+    if (sessions.some(row => row.legacyTMatesRetirementNotice
+      && (!row.legacyTMatesResidual || row.legacyTMatesRetirementNotice.remoteTaskId !== undefined))) {
+      sessionStore.migrateLegacyTMatesRetirementNotices();
+    }
+    return sessions.flatMap(s => {
       const marker = s.legacyTMatesRetirementNotice;
       if (!marker || marker.noticePending !== true) return [];
       return [{
@@ -4431,9 +4439,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         ...(s.larkAppId ? { larkAppId: s.larkAppId } : {}),
         ...(s.chatId ? { chatId: s.chatId } : {}),
         ...(s.rootMessageId ? { rootMessageId: s.rootMessageId } : {}),
-        ...(marker.remoteTaskId ? { remoteTaskId: marker.remoteTaskId } : {}),
+        ...(s.ownerOpenId ? { ownerOpenId: s.ownerOpenId } : {}),
+        ...(marker.remoteTaskIds?.length ? { remoteTaskIds: [...marker.remoteTaskIds] } : {}),
       }];
     });
+  };
 
   if (active.length === 0) {
     logger.info('No active sessions to restore');
@@ -4474,7 +4484,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // The close is idempotent: a crash before commit leaves the row active and
     // this retries next boot; after commit status=closed and the row is filtered.
     if (sessionIsLegacyTMates(session)) {
-      const remoteTaskId = legacyTMatesRemoteTaskId(session);
+      const remoteTaskIds = legacyTMatesRemoteTaskIds(session);
       try {
         const retired = await closeSession(session.sessionId);
         if (!retired?.ok) {
@@ -4488,7 +4498,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         } else {
           logger.warn(
             `[${session.sessionId.substring(0, 8)}] Restored legacy TMates session retired locally`
-            + ` (remote task not cancellable${remoteTaskId ? ` ${remoteTaskId}` : ''})`,
+            + ` (remote task not cancellable${remoteTaskIds.length ? ` ${remoteTaskIds.join(', ')}` : ''})`,
           );
         }
       } catch (err) {

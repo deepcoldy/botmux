@@ -376,7 +376,8 @@ import {
 import { closeResidualClause } from './close-residual.js';
 import {
   LEGACY_TMATES_RESIDUAL_REASON,
-  legacyTMatesRemoteTaskId,
+  legacyTMatesRemoteTaskIds,
+  legacyTMatesResidualForRow,
   sessionIsLegacyTMates,
 } from './legacy-tmates.js';
 import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
@@ -14523,7 +14524,7 @@ type RemoteClosePreparation =
       taskId?: string;
       residual?: CloseResidual;
       /** Legacy TMates retirement outbox to atomically persist with the close. */
-      legacyTMatesRetirement?: { remoteTaskId?: string };
+      legacyTMatesRetirement?: { remoteTaskIds?: readonly string[] };
       /** Move this still-uncancellable lineage into the PARKED slot as part of the
        *  durable close, so the residual decision survives and replays. */
       parkMojoLineage?: string;
@@ -15579,8 +15580,18 @@ async function prepareRemoteRunnerExplicitClose(
   // and leave the row stuck active. Retire the LOCAL row deterministically and
   // report a REMOTE residual (the task may still run) instead. Keyed on the
   // persisted session signature only, so migrated bots' new sessions never match.
-  if (sessionIsLegacyTMates(session)) {
-    const taskId = legacyTMatesRemoteTaskId(session);
+  const legacyTMates = sessionIsLegacyTMates(session)
+    || (ds?.session && stored && ds.session !== stored && sessionIsLegacyTMates(stored));
+  if (legacyTMates) {
+    const remoteTaskIds = legacyTMatesRemoteTaskIds(session);
+    // A runtime alias can lag the durable row during rebuild/restore. Never
+    // drop run ids that only exist in the authoritative stored provider state.
+    if (ds?.session && stored && ds.session !== stored) {
+      for (const id of legacyTMatesRemoteTaskIds(stored)) {
+        if (!remoteTaskIds.includes(id)) remoteTaskIds.push(id);
+      }
+    }
+    const taskId = remoteTaskIds.length ? remoteTaskIds.join(', ') : undefined;
     logger.warn(
       `[${session.sessionId.substring(0, 8)}] Retiring legacy TMates session locally; `
       + `remote task cannot be cancelled by this version${taskId ? ` (${taskId})` : ''}`,
@@ -15594,7 +15605,7 @@ async function prepareRemoteRunnerExplicitClose(
       },
       // Persisted atomically with status=closed so the user-facing warning is
       // retried across crashes / IM failures until delivery is confirmed.
-      legacyTMatesRetirement: { ...(taskId ? { remoteTaskId: taskId } : {}) },
+      legacyTMatesRetirement: { remoteTaskIds },
     };
   }
   if (!ds || !ownsControl() || !remoteRunnerCloseWorkerReady(ds)) {
@@ -20010,6 +20021,14 @@ async function closeSessionBody(
           ? { clearRiffParentTaskId: true }
           : {}),
       });
+      const committedLegacyTMatesRow = sessionStore.getOwnedSession(sessionId);
+      if (ds && committedLegacyTMatesRow && ds.session !== committedLegacyTMatesRow) {
+        // closeSession commits through the canonical store object. Mirror the
+        // two new fields onto a distinct runtime alias so later metadata writes
+        // cannot carry a pre-park/pre-ack snapshot back over the durable row.
+        ds.session.legacyTMatesResidual = structuredClone(committedLegacyTMatesRow.legacyTMatesResidual);
+        ds.session.legacyTMatesRetirementNotice = structuredClone(committedLegacyTMatesRow.legacyTMatesRetirementNotice);
+      }
       if (ds?.queuedActivationTailReleaseRetryTimer) {
         clearTimeout(ds.queuedActivationTailReleaseRetryTimer);
         ds.queuedActivationTailReleaseRetryTimer = undefined;
@@ -20532,7 +20551,8 @@ async function closeSessionBody(
       ?? prepared.residual)
     // Keep the pre-existing remote-runner result shape unchanged except for the
     // legacy TMates retirement, whose remote residual must reach the caller.
-    : prepared.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON ? prepared.residual : undefined;
+    : legacyTMatesResidualForRow(sessionStore.getOwnedSession(sessionId) ?? stored ?? ds?.session)
+      ?? (prepared.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON ? prepared.residual : undefined);
   if (closeResidual) {
     return {
       ok: true,

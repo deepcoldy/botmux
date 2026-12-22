@@ -1174,6 +1174,7 @@ import {
   legacyTMatesStartupNoticeText,
   type LegacyTMatesRetirementStartupNotice,
 } from './core/legacy-tmates.js';
+import { deliverLegacyTMatesNoticeWithFallback } from './core/legacy-tmates-delivery.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -28377,20 +28378,30 @@ async function notifyLegacyTMatesRetirement(
     const session = sessionStore.getOwnedSession(notice.sessionId);
     const anchor = (session ? storedSessionAnchorId(session) : undefined)
       || notice.rootMessageId || notice.chatId || session?.chatId || '';
-    if (!anchor) return;
-    await reply(
-      anchor,
-      legacyTMatesStartupNoticeText(notice.remoteTaskId),
-      'text',
-      notice.larkAppId ?? larkAppId,
-    );
-    // Delivery confirmed: retire the durable outbox marker so the next boot does
-    // not re-notify. A throw above leaves noticePending set for retry.
-    sessionStore.clearLegacyTMatesRetirementNotice(notice.sessionId);
+    const appId = notice.larkAppId ?? larkAppId;
+    const content = legacyTMatesStartupNoticeText(notice.remoteTaskIds);
+    const ownerOpenId = session?.ownerOpenId ?? notice.ownerOpenId
+      ?? getOwnerOpenId(appId) ?? getConfiguredOwnerOpenId(appId);
+    const outcome = await deliverLegacyTMatesNoticeWithFallback({
+      primary: () => anchor ? reply(anchor, content, 'text', appId) : Promise.resolve(''),
+      // Private-intake/no-transport sessions must never clear on an empty reply.
+      // A direct message to the SAME app's authenticated owner is the permitted
+      // fallback; no open_id is copied across applications.
+      fallback: () => ownerOpenId ? sendUserMessage(appId, ownerOpenId, content, 'text') : Promise.resolve(''),
+      acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(notice.sessionId, {
+        remoteTaskIds: notice.remoteTaskIds ?? [],
+      }),
+      onError: error => logger.warn(
+        `[legacy-tmates] retirement delivery/ack issue session=${notice.sessionId.slice(0, 8)}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      ),
+    });
+    if (outcome === 'pending') {
+      logger.warn(`[legacy-tmates] retirement notice remains undelivered session=${notice.sessionId.slice(0, 8)}`);
+    }
   } catch (error) {
     // The local row is already closed atomically; a failed proactive ping must
-    // not disturb startup. The residual remains visible on the closed session
-    // and on a later /close.
+    // not disturb startup. The permanent residual remains on the closed row.
     logger.warn(
       `[legacy-tmates] retirement notice failed session=${notice.sessionId.slice(0, 8)}: `
       + `${error instanceof Error ? error.message : String(error)}`,

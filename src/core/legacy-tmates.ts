@@ -35,11 +35,22 @@ export interface LegacyTMatesSessionLike {
     remoteSessionId?: string | null;
     /** The real TMates run id (numeric); `remoteSessionId` is only a local runner UUID. */
     agentThreadId?: string | null;
-    providerState?: { runId?: unknown } | null;
+    providerState?: { runId?: unknown; receipts?: unknown } | null;
   } | null;
   cliLaunchSnapshot?: { wrapperCli?: string | null } | null;
   wrapperCli?: string | null;
   agentFrozen?: boolean;
+  legacyTMatesResidual?: {
+    remoteTaskIds?: string[];
+    retiredAt: string;
+  };
+  legacyTMatesRetirementNotice?: {
+    remoteTaskIds?: string[];
+    /** R2 single-id shape, accepted only for migration/replay. */
+    remoteTaskId?: string;
+    noticePending: true;
+    retiredAt: string;
+  };
 }
 
 /**
@@ -59,21 +70,70 @@ export function sessionIsLegacyTMates(session: LegacyTMatesSessionLike | null | 
   return isLegacyTMatesWrapper(session.wrapperCli);
 }
 
-/**
- * The user-meaningful TMates run id. The old provider set
- * `remoteSessionId = randomUUID()` (a local runner handle) but used
- * `agentThreadId` — a numeric TMates run id — for detail/input/stop. Never
- * surface the runner UUID as the cloud task id the operator must locate.
- */
+function validRunId(value: unknown): value is string {
+  return typeof value === 'string' && /^[1-9]\d{0,31}$/.test(value.trim());
+}
+
+/** All real run ids left by the old provider, including rebuild receipts. */
+export function legacyTMatesRemoteTaskIds(
+  session: LegacyTMatesSessionLike | null | undefined,
+): string[] {
+  const state = session?.remoteBackendState;
+  const providerState = state?.providerState;
+  const candidates: unknown[] = [state?.agentThreadId, providerState?.runId];
+  if (Array.isArray(providerState?.receipts)) {
+    for (const receipt of providerState.receipts) {
+      if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
+        candidates.push((receipt as { runId?: unknown }).runId);
+      }
+    }
+  }
+  const ids: string[] = [];
+  for (const candidate of candidates) {
+    if (!validRunId(candidate)) continue;
+    const id = candidate.trim();
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/** The single run id, or undefined when zero/multiple ids prevent a unique name. */
 export function legacyTMatesRemoteTaskId(
   session: LegacyTMatesSessionLike | null | undefined,
 ): string | undefined {
-  const state = session?.remoteBackendState;
-  const candidates = [state?.agentThreadId, state?.providerState?.runId];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
-  }
-  return undefined;
+  const ids = legacyTMatesRemoteTaskIds(session);
+  return ids.length === 1 ? ids[0] : undefined;
+}
+
+/** A display label that never discards additional runs left by a rebuild. */
+export function legacyTMatesRemoteTaskLabel(
+  session: LegacyTMatesSessionLike | null | undefined,
+): string | undefined {
+  const ids = legacyTMatesRemoteTaskIds(session);
+  return ids.length ? ids.join(', ') : undefined;
+}
+
+/** Rebuild the permanent residual even after its notification was acknowledged. */
+export function legacyTMatesResidualForRow(
+  row: Pick<LegacyTMatesSessionLike, 'legacyTMatesResidual' | 'legacyTMatesRetirementNotice'> | null | undefined,
+): { reason: typeof LEGACY_TMATES_RESIDUAL_REASON; taskId?: string } | undefined {
+  const residual = row?.legacyTMatesResidual;
+  const pending = row?.legacyTMatesRetirementNotice;
+  if (!residual && !pending) return undefined;
+  const remoteTaskIds = (residual?.remoteTaskIds ?? pending?.remoteTaskIds ?? [])
+    .concat(residual || !pending?.remoteTaskId ? [] : [pending.remoteTaskId])
+    .map(id => typeof id === 'string' ? id.trim() : '')
+    .filter((id, index, ids) => !!id && ids.indexOf(id) === index);
+  return {
+    reason: LEGACY_TMATES_RESIDUAL_REASON,
+    ...(remoteTaskIds.length ? { taskId: remoteTaskIds.join(', ') } : {}),
+  };
+}
+
+/** IDs represented by a CloseResidual task label (numeric ids never contain commas). */
+export function legacyTMatesResidualTaskIds(residual?: { taskId?: string }): string[] {
+  return (residual?.taskId ?? '').split(',').map(id => id.trim())
+    .filter((id, index, ids) => !!id && ids.indexOf(id) === index);
 }
 
 /**
@@ -109,16 +169,20 @@ export interface LegacyTMatesRetirementStartupNotice {
   larkAppId?: string;
   chatId?: string;
   rootMessageId?: string;
-  remoteTaskId?: string;
+  ownerOpenId?: string;
+  remoteTaskIds?: string[];
 }
 
 /**
  * The proactive notice delivered after a daemon startup auto-retires a legacy
  * row. Distinct framing from an explicit close but the same safety facts.
  */
-export function legacyTMatesStartupNoticeText(taskId?: string): string {
+export function legacyTMatesStartupNoticeText(remoteTaskIds?: readonly string[] | string): string {
+  const taskLabel = typeof remoteTaskIds === 'string'
+    ? remoteTaskIds.trim()
+    : (remoteTaskIds ?? []).map(id => id.trim()).filter(Boolean).join(', ');
   return '启动恢复：检测到一个旧的 TMates Managed Agent 会话。该集成已在当前版本移除，'
     + '我已把这个本地话题会话关闭并保留聊天记录，但本版本无法停止远端 TMates 任务'
-    + (taskId ? `（任务 ${taskId}）` : '')
+    + (taskLabel ? `（任务 ${taskLabel}）` : '')
     + '；若任务仍在运行，请前往 TMates 平台手动停止。请在 Bot 设置中把此 Bot 切换到其他 CLI 适配器后再使用。';
 }

@@ -48,7 +48,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -66,7 +66,8 @@ import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
-import { LEGACY_TMATES_RESIDUAL_REASON } from './legacy-tmates.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualTaskIds } from './legacy-tmates.js';
+import { deliverLegacyTMatesNoticeWithFallback } from './legacy-tmates-delivery.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
 import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
@@ -4640,14 +4641,25 @@ export async function handleCommand(
               + 'manual cleanup required',
             );
             if (isLegacyTMates) {
-              await sessionReply(
-                rootId,
-                '✅ 会话已在本地关闭，聊天记录保留。\n'
-                + `⚠️ ${closeResidualClause(closed.residual)}`,
-              );
-              // Immediate warning delivered: confirm the durable outbox so the
-              // next boot does not re-notify. A failed send leaves it pending.
-              sessionStore.clearLegacyTMatesRetirementNotice(targetSessionId);
+              const content = '✅ 会话已在本地关闭，聊天记录保留。\n'
+                + `⚠️ ${closeResidualClause(closed.residual)}`;
+              const ownerOpenId = closed.current.session.ownerOpenId
+                ?? getOwnerOpenId(closed.current.larkAppId)
+                ?? getConfiguredOwnerOpenId(closed.current.larkAppId);
+              const delivery = await deliverLegacyTMatesNoticeWithFallback({
+                primary: () => sessionReply(rootId, content),
+                fallback: () => ownerOpenId
+                  ? sendUserMessage(closed.current.larkAppId, ownerOpenId, content, 'text')
+                  : Promise.resolve(''),
+                acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(targetSessionId, {
+                  remoteTaskIds: legacyTMatesResidualTaskIds(closed.residual),
+                }),
+                onError: error => logger.warn(
+                  `[${logTag}] legacy TMates close delivery/ack issue: `
+                  + `${error instanceof Error ? error.message : String(error)}`,
+                ),
+              });
+              if (delivery === 'pending') logger.warn(`[${logTag}] legacy TMates close notice remains undelivered`);
               break;
             }
             await sessionReply(
@@ -5795,12 +5807,22 @@ export async function handleCommand(
                 logger.warn(`[${logTag}] Repo switch stopped: old session closed with `
                   + `${isLocal ? 'an unproven local host subtree' : 'an uncancelled remote lineage'}`);
                 if (legacyTMates) {
-                  await sessionReply(
-                    rootId,
-                    '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
+                  const content = '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
                     + `⚠️ ${closeResidualClause(switched.residual)}\n`
-                    + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。',
-                  );
+                    + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。';
+                  const appId = ds!.larkAppId;
+                  const ownerOpenId = ds!.session.ownerOpenId ?? getOwnerOpenId(appId) ?? getConfiguredOwnerOpenId(appId);
+                  await deliverLegacyTMatesNoticeWithFallback({
+                    primary: () => sessionReply(rootId, content),
+                    fallback: () => ownerOpenId ? sendUserMessage(appId, ownerOpenId, content, 'text') : Promise.resolve(''),
+                    acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(ds!.session.sessionId, {
+                      remoteTaskIds: legacyTMatesResidualTaskIds(switched.residual),
+                    }),
+                    onError: error => logger.warn(
+                      `[${logTag}] legacy TMates repo-switch delivery/ack issue: `
+                      + `${error instanceof Error ? error.message : String(error)}`,
+                    ),
+                  });
                 } else {
                 await sessionReply(
                   rootId,

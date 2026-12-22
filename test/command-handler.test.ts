@@ -251,6 +251,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  clearLegacyTMatesRetirementNotice: vi.fn(),
   createSessionWithOwnedMutation: vi.fn(),
   createSession: vi.fn((_chatId: string, _rootId: string, title: string, chatType: string, scope?: 'thread' | 'chat') => ({
     sessionId: 'new-session-123',
@@ -6723,6 +6724,45 @@ describe('handleCommand', () => {
       const reply = vi.mocked(deps.sessionReply).mock.calls[0]?.[1] as string;
       expect(reply).toContain('mojo-parked-9');
       expect(reply).toContain('未被取消');
+    });
+
+    it('delivers a legacy close warning through owner DM when the topic reply is suppressed', async () => {
+      const ds = makeDaemonSession();
+      ds.session.ownerOpenId = 'ou_session_owner';
+      const deps = makeDeps(ds);
+      deps.sessionReply.mockResolvedValueOnce('');
+      vi.mocked(closeSession).mockResolvedValueOnce({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+        alreadyClosed: false,
+        known: true,
+      } as never);
+
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+
+      expect(sendUserMessage).toHaveBeenCalledWith(LARK_APP_ID, 'ou_session_owner', expect.any(String), 'text');
+      expect(sessionStore.clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith('sess-001', { remoteTaskIds: ['123456'] });
+    });
+
+    it('does not turn a legacy close acknowledgement write failure into a command failure', async () => {
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+      deps.sessionReply.mockResolvedValueOnce('om_warning');
+      vi.mocked(closeSession).mockResolvedValueOnce({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+        alreadyClosed: false,
+        known: true,
+      } as never);
+      vi.mocked(sessionStore.clearLegacyTMatesRetirementNotice).mockImplementationOnce(() => {
+        throw new Error('store busy');
+      });
+
+      await expect(handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID)).resolves.toBeUndefined();
+      expect(sessionStore.clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith('sess-001', { remoteTaskIds: ['123456'] });
+      expect(sendUserMessage).not.toHaveBeenCalled();
     });
 
     it('a LOCAL-subtree residual on /close points at the host process, not a phantom remote (round-11 P1-2)', async () => {

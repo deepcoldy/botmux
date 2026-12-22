@@ -893,13 +893,23 @@ export interface Session {
   /** Pending notices are deliberately separate from the runnable FIFO. */
   principalLaneDispatchUnknownNotices?: PrincipalLaneDispatchUnknownNotice[];
   /**
+   * Permanent fact that this legacy TMates session was closed locally while its
+   * remote run(s) could not be cancelled by this version. Unlike the pending
+   * notification below, this residual is NEVER cleared by message delivery.
+   */
+  legacyTMatesResidual?: {
+    remoteTaskIds?: string[];
+    retiredAt: string;
+  };
+  /**
    * Durable outbox for a locally-retired legacy TMates session. Written in the
    * SAME close transaction as status='closed'; the boot/startup notice is
-   * retried until the IM send is confirmed, then the field is removed. The
-   * remote task id is the real numeric TMates run id (agentThreadId), never the
-   * local runner UUID.
+   * retried until a non-empty IM message id is returned, then ONLY this field
+   * is removed. `legacyTMatesResidual` remains available for idempotent closes.
    */
   legacyTMatesRetirementNotice?: {
+    remoteTaskIds?: string[];
+    /** R2 single-id shape, read only for migration to remoteTaskIds + residual. */
     remoteTaskId?: string;
     noticePending: true;
     retiredAt: string;

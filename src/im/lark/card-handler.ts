@@ -33,13 +33,14 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
-import { LEGACY_TMATES_RESIDUAL_REASON } from '../../core/legacy-tmates.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualTaskIds } from '../../core/legacy-tmates.js';
+import { deliverLegacyTMatesNoticeWithFallback } from '../../core/legacy-tmates-delivery.js';
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
-import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getConfiguredOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, submittedNextStepElement } from './next-step-card.js';
 import { serializeCardWrite } from '../../core/card-element-writes.js';
@@ -1310,20 +1311,35 @@ export async function commitRepoSelection(
         );
       } else if (switched.error === 'close_residual') {
         const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
-        await sessionReply(
-          rootId,
-          legacyTMates
-            ? '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
-              + `⚠️ ${closeResidualClause(switched.residual)}\n`
-              + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。'
-            : closeResidualIsLocal(switched.residual)
-            ? '⚠️ 原会话已在本地关闭、远端会话已取消，但**本机可能残留带凭证的子进程未确认终止**'
-              + `（${describeCloseResidual(switched.residual)}），请人工核查该主机进程。\n`
-              + '**未创建新会话** —— 请先确认该子进程已终止，再重新切换仓库。'
-            : '⚠️ 原会话已在本地关闭，但它的远端会话未能取消（控制面无法验证），'
-              + `需要人工清理：\`${switched.residual.taskId}\`。\n`
-              + '**未创建新会话** —— 请先处理遗留的远端会话，再重新切换仓库。',
-        );
+        if (legacyTMates) {
+          const content = '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
+            + `⚠️ ${closeResidualClause(switched.residual)}\n`
+            + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。';
+          const appId = ds.larkAppId;
+          const ownerOpenId = ds.session.ownerOpenId ?? getOwnerOpenId(appId) ?? getConfiguredOwnerOpenId(appId);
+          await deliverLegacyTMatesNoticeWithFallback({
+            primary: () => sessionReply(rootId, content),
+            fallback: () => ownerOpenId ? sendUserMessage(appId, ownerOpenId, content, 'text') : Promise.resolve(''),
+            acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, {
+              remoteTaskIds: legacyTMatesResidualTaskIds(switched.residual),
+            }),
+            onError: error => logger.warn(
+              `[${tag(ds)}] legacy TMates repo-switch delivery/ack issue: `
+              + `${error instanceof Error ? error.message : String(error)}`,
+            ),
+          });
+        } else {
+          await sessionReply(
+            rootId,
+            closeResidualIsLocal(switched.residual)
+              ? '⚠️ 原会话已在本地关闭、远端会话已取消，但**本机可能残留带凭证的子进程未确认终止**'
+                + `（${describeCloseResidual(switched.residual)}），请人工核查该主机进程。\n`
+                + '**未创建新会话** —— 请先确认该子进程已终止，再重新切换仓库。'
+              : '⚠️ 原会话已在本地关闭，但它的远端会话未能取消（控制面无法验证），'
+                + `需要人工清理：\`${switched.residual.taskId}\`。\n`
+                + '**未创建新会话** —— 请先处理遗留的远端会话，再重新切换仓库。',
+          );
+        }
       } else if (switched.error === 'close_refused') {
         // Without this the user taps the card and gets nothing back, while the old
         // session is still active and its remote session still running.

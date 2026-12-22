@@ -490,9 +490,101 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     // Durable outbox marker is atomic with the close.
     expect(row?.legacyTMatesRetirementNotice).toMatchObject({
       noticePending: true,
-      remoteTaskId: '123456',
+      remoteTaskIds: ['123456'],
     });
     expect(wake).not.toHaveBeenCalled();
+    expect(row?.legacyTMatesResidual).toMatchObject({ remoteTaskIds: ['123456'] });
+
+    // Notification acknowledgement clears only the outbox. An idempotent close
+    // still replays the permanent remote residual, never a false all-clear.
+    sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, { remoteTaskIds: ['123456'] });
+    const replay = await closeSession(ds.session.sessionId);
+    expect(replay).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesResidual).toMatchObject({ remoteTaskIds: ['123456'] });
+  });
+
+  it('merges runtime and durable run ids and refuses a stale ack after ids grow', async () => {
+    const { ds } = createFixture(false);
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    const runtimeAlias = structuredClone(durable);
+    ds.session = runtimeAlias;
+    runtimeAlias.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 2,
+      remoteSessionId: 'runner-old',
+      agentThreadId: '123456',
+    };
+    durable.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 3,
+      remoteSessionId: 'runner-new',
+      agentThreadId: '4242',
+      providerState: { receipts: [{ turnId: 'om_old', runId: '123456' }] },
+    };
+    sessionStore.updateSession(durable);
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456, 4242' },
+    });
+    const committed = sessionStore.getSession(ds.session.sessionId);
+    expect(committed?.legacyTMatesResidual?.remoteTaskIds).toEqual(['123456', '4242']);
+
+    // A notification built before 4242 was merged must not clear the newer notice.
+    expect(sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, {
+      remoteTaskIds: ['123456'],
+    })).toBe(false);
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice?.noticePending).toBe(true);
+    expect(sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, {
+      remoteTaskIds: ['123456', '4242'],
+    })).toBe(true);
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesResidual?.remoteTaskIds).toEqual(['123456', '4242']);
+  });
+
+  it('uses the committed merged residual for overlapping close results', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 1,
+      remoteSessionId: 'runner-old',
+      agentThreadId: '123456',
+    };
+    sessionStore.updateSession(ds.session);
+
+    const first = closeSession(ds.session.sessionId);
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    durable.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 2,
+      remoteSessionId: 'runner-new',
+      agentThreadId: '4242',
+      providerState: { receipts: [{ turnId: 'om_old', runId: '123456' }] },
+    };
+    sessionStore.updateSession(durable);
+    const second = closeSession(ds.session.sessionId);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    for (const result of [firstResult, secondResult]) {
+      expect(result).toMatchObject({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456, 4242' },
+      });
+    }
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesResidual?.remoteTaskIds)
+      .toEqual(['123456', '4242']);
   });
 
   it('retires a legacy tmates row identified by its frozen wrapper when provider state is gone', async () => {

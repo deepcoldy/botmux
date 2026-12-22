@@ -2476,7 +2476,7 @@ describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => 
   function mockRetireClose(remoteTaskId?: string) {
     vi.mocked(closeSession).mockImplementationOnce(async (sid: string) => {
       sessionStore.closeSession(sid, remoteTaskId
-        ? { parkLegacyTMatesRetirement: { remoteTaskId } }
+        ? { parkLegacyTMatesRetirement: { remoteTaskIds: [remoteTaskId] } }
         : { parkLegacyTMatesRetirement: {} });
       return {
         ok: true, outcome: 'closed_with_residual', alreadyClosed: false, known: true,
@@ -2498,11 +2498,11 @@ describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => 
     expect(forkWorker).not.toHaveBeenCalled();
     expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
     expect(sessionStore.getSession(s.sessionId)?.legacyTMatesRetirementNotice).toMatchObject({
-      noticePending: true, remoteTaskId: '123456',
+      noticePending: true, remoteTaskIds: ['123456'],
     });
     const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
     expect(legacy).toHaveLength(1);
-    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, chatId: 'oc_chat1', remoteTaskId: '123456' });
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, chatId: 'oc_chat1', remoteTaskIds: ['123456'] });
   });
 
   it('retires a wrapper-only legacy row and reports no remote id', async () => {
@@ -2515,7 +2515,7 @@ describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => 
     const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
     expect(legacy).toHaveLength(1);
     expect(legacy[0]).toMatchObject({ sessionId: s.sessionId });
-    expect((legacy[0] as { remoteTaskId?: string }).remoteTaskId).toBeUndefined();
+    expect((legacy[0] as { remoteTaskIds?: string[] }).remoteTaskIds).toBeUndefined();
   });
 
   it('still retires when a live runtime registered the row first (winner race)', async () => {
@@ -2536,13 +2536,13 @@ describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => 
   it('re-delivers a pending marker left by a prior crash/IM failure on a closed row', async () => {
     const s = seedLegacyTMates('om_tmates_leftover');
     // Close + park the outbox exactly like the atomic retirement transaction.
-    sessionStore.closeSession(s.sessionId, { parkLegacyTMatesRetirement: { remoteTaskId: 'run-old' } });
+    sessionStore.closeSession(s.sessionId, { parkLegacyTMatesRetirement: { remoteTaskIds: ['4242'] } });
     expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
 
     const notices = await restoreActiveSessions(new Map());
     const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
     expect(legacy).toHaveLength(1);
-    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, remoteTaskId: 'run-old' });
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, remoteTaskIds: ['4242'] });
     // No new close attempt for an already-closed row.
     expect(closeSession).not.toHaveBeenCalled();
   });
