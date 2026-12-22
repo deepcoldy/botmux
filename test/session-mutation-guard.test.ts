@@ -5,6 +5,7 @@ import {
   hasNonActivationSessionMutationOwnership,
   hasProtectedSessionMutationOwnership,
   protectedSessionMutationReasons,
+  restartBlockedMessage,
 } from '../src/core/session-mutation-guard.js';
 
 function session(overrides: Partial<Session> = {}): Session {
@@ -144,5 +145,43 @@ describe('parked Codex picker opening', () => {
     for (const change of changes) {
       expect(hasNonActivationSessionMutationOwnership({ ...parked, session: { ...parked.session, ...change } })).toBe(true);
     }
+  });
+});
+
+describe('restartBlockedMessage', () => {
+  it('words the refusal by the actual blocking owner', () => {
+    const queued = restartBlockedMessage(session({ queued: true }));
+    const repo = restartBlockedMessage(session({ pendingRepoSetup: { mode: 'picker', turnId: 't' } as never }));
+    expect(queued).toContain('排队');
+    expect(repo).toContain('仓库选择');
+    expect(queued).not.toContain('Codex App');
+  });
+
+  it('skips the exempt parked picker and names queued_todo', () => {
+    const parked = {
+      session: session({
+        cliId: 'codex',
+        queued: true,
+        queuedActivationPending: true,
+        queuedActivationToken: 'tok',
+        queuedActivationInput: { content: 'hi' } as never,
+        queuedActivationTurnId: 'turn',
+        pendingRepoSetup: { mode: 'picker', turnId: 'turn' } as never,
+      }),
+      crashDiagnosticParked: true,
+      cliStartupFailureReason: 'x',
+      workerReady: false,
+      cliReady: false,
+    };
+    expect(restartBlockedMessage(parked)).toContain('排队中的待办');
+    expect(restartBlockedMessage(parked)).not.toContain('仓库选择');
+  });
+
+  it('never says Codex App for a plain codex session', () => {
+    const msg = restartBlockedMessage(session({
+      cliId: 'codex',
+      codexAppDispatchLedger: { entries: [{ state: 'accepted' }] } as never,
+    }));
+    expect(msg).not.toContain('Codex App');
   });
 });

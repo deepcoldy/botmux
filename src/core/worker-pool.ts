@@ -40578,7 +40578,7 @@ function setupWorkerHandlers(
         // became ready (a model Claude Code will not take as an advisor exits
         // at launch): drop the choice so the restart below starts without it.
         if (msg.startupFailure) {
-          logger.warn(`[${t}] CLI startup exited (code=${msg.code ?? '?'}, hint=${startupExitHint(msg.logTail)})`);
+          logger.warn(`[${t}] CLI startup exited (code=${msg.code ?? '?'}, hint=${startupExitHint(msg.logTail, stderrRing.render({ maxLines: 10, maxChars: 1500 }))})`);
         }
         const advisorDropped = msg.startupFailure ? dropClaudeAdvisorAfterStartupFailure(ds, msg.logTail) : undefined;
         if (advisorDropped) {

@@ -78,12 +78,18 @@ const ACTIVATION_REPLAY_OWNERSHIP: ReadonlySet<ProtectedSessionMutationReason> =
 export function hasNonActivationSessionMutationOwnership(
   value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
 ): boolean {
+  return restartBlockingReasons(value).length > 0;
+}
+
+function restartBlockingReasons(
+  value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
+): ProtectedSessionMutationReason[] {
   const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
   const reasons = protectedSessionMutationReasons(value);
-  if (reasons.length === 0) return false;
+  if (reasons.length === 0) return [];
   // A bare start reservation or an unpromoted tail has no live proof observer to
   // replay. Only a real activation head may use the operator replay exemption.
-  if (session.queuedActivationPending !== true) return true;
+  if (session.queuedActivationPending !== true) return reasons;
   // After a failed first launch, the picker journal can still describe the
   // exact opening already owned by the activation head. Only an explicit
   // restart of that parked head may reuse it. Never release a second owner.
@@ -94,6 +100,29 @@ export function hasNonActivationSessionMutationOwnership(
     && !!session.queuedActivationToken?.trim() && !!session.queuedActivationInput?.content.trim()
     && !!session.queuedActivationTurnId?.trim() && setup?.mode === 'picker'
     && setup.turnId === session.queuedActivationTurnId && !setup.rawInput;
-  return reasons.some(reason => !ACTIVATION_REPLAY_OWNERSHIP.has(reason)
+  return reasons.filter(reason => !ACTIVATION_REPLAY_OWNERSHIP.has(reason)
     && !(reason === 'repository_setup' && parkedPicker));
+}
+
+const RESTART_BLOCKED_TEXT: Record<ProtectedSessionMutationReason, string> = {
+  codex_app_dispatch: '当前 Codex App 仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。',
+  queued_todo: '当前会话仍有排队中的待办消息，暂不能重启；请等待其处理完成或关闭会话。',
+  activation_head: '当前会话仍有待启动的首条消息，暂不能重启；请等待其处理完成或关闭会话。',
+  activation_tail: '当前会话仍有待启动的排队消息，暂不能重启；请等待其处理完成或关闭会话。',
+  principal_lane_tail: '当前会话仍有排队中的消息，暂不能重启；请等待其处理完成或关闭会话。',
+  repository_setup: '当前会话正在等待仓库选择，暂不能重启；请先完成仓库选择或关闭会话。',
+  initial_start: '当前会话正在首次启动，暂不能重启；请等待启动完成或关闭会话。',
+};
+
+/** Restart refusal wording for the first reason that actually blocks restart. */
+export function restartBlockedMessage(
+  value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
+): string {
+  const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
+  const reason = restartBlockingReasons(value)[0];
+  if (!reason) return '当前会话仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。';
+  if (reason === 'codex_app_dispatch' && session.cliId !== 'codex-app') {
+    return '当前会话仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。';
+  }
+  return RESTART_BLOCKED_TEXT[reason];
 }
