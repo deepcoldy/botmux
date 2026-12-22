@@ -172,39 +172,91 @@ export function createGroupsMatrixSnapshot(
   const retryMs = options.retryMs ?? 5_000;
   const now = options.now ?? Date.now;
   let cached: CachedMatrix | null = null;
-  let inFlight: Promise<GroupsMatrix> | null = null;
+  let inFlight: { generation: number; promise: Promise<GroupsMatrix> } | null = null;
+  let trailingRefresh: Promise<GroupsMatrix> | null = null;
+  let retryAfter = 0;
   let generation = 0;
-  let inFlightGeneration = 0;
+  // Set by an explicit write-driven invalidate(). Unlike TTL soft expiry, a
+  // mutation is a read-your-writes barrier: the next read must await a
+  // current-generation build instead of serving the pre-write matrix.
+  let hardInvalidated = false;
 
-  const get = async (getOptions: { force?: boolean } = {}): Promise<GroupsMatrix> => {
-    if (!getOptions.force && cached && cached.validUntil > now()) return cached.matrix;
-    if (inFlight) {
-      if (inFlightGeneration === generation) return inFlight;
-      await inFlight;
-      return get(getOptions);
-    }
-
+  const startRefresh = (): Promise<GroupsMatrix> => {
     const startedGeneration = generation;
-    inFlightGeneration = startedGeneration;
-    inFlight = build()
+    // Wrap the loader so a synchronous throw becomes a rejected promise and
+    // flows through the fallback `.catch` (last-good snapshot) instead of
+    // escaping the read call.
+    let loaded: Promise<GroupsMatrix>;
+    try {
+      loaded = Promise.resolve(build());
+    } catch (error) {
+      loaded = Promise.reject(error);
+    }
+    const promise: Promise<GroupsMatrix> = loaded
       .then((matrix) => {
         cached = {
           matrix,
           presentationByChatId: presentationMap(matrix),
           validUntil: startedGeneration === generation ? now() + ttlMs : 0,
         };
+        if (startedGeneration === generation) {
+          retryAfter = 0;
+          hardInvalidated = false;
+        }
         return matrix;
       })
       .catch((error: unknown) => {
         options.onRefreshError?.(error);
         if (!cached) throw error;
-        cached.validUntil = now() + retryMs;
+        // Failure never renews the cached value's freshness. Throttle only the
+        // next ordinary refresh attempt; invalidation and force remain immediate.
+        if (startedGeneration === generation) retryAfter = now() + retryMs;
         return cached.matrix;
       })
       .finally(() => {
-        inFlight = null;
+        if (inFlight?.promise === promise) inFlight = null;
       });
-    return inFlight;
+    inFlight = { generation: startedGeneration, promise };
+    return promise;
+  };
+
+  const ensureCurrentGenerationRefresh = (): Promise<GroupsMatrix> => {
+    if (inFlight?.generation === generation) return inFlight.promise;
+    if (trailingRefresh) return trailingRefresh;
+    if (inFlight) {
+      // Do not fan out a second daemon-wide build concurrently. All readers that
+      // arrive after invalidation share one trailing build at the latest generation.
+      const startTrailing = () => {
+        trailingRefresh = null;
+        return ensureCurrentGenerationRefresh();
+      };
+      const trailing = inFlight.promise.then(startTrailing, startTrailing);
+      trailingRefresh = trailing;
+      return trailing;
+    }
+    return startRefresh();
+  };
+
+  const get = async (getOptions: { force?: boolean } = {}): Promise<GroupsMatrix> => {
+    if (!getOptions.force && cached && cached.validUntil > now()) return cached.matrix;
+
+    // A write-driven invalidation is a read-your-writes barrier: await the
+    // current-generation build. TTL soft expiry below still serves stale.
+    if (!getOptions.force && hardInvalidated) return ensureCurrentGenerationRefresh();
+
+    if (!cached || getOptions.force) return ensureCurrentGenerationRefresh();
+    if (now() < retryAfter) return cached.matrix;
+
+    // Stale-while-revalidate: warm readers never wait for daemon fan-out. Cold
+    // readers still share the authoritative build, and force readers await it.
+    // Defer even the loader's synchronous section so it cannot block or throw
+    // through an otherwise immediately serviceable warm read.
+    const refresh = Promise.resolve().then(() => ensureCurrentGenerationRefresh());
+    void refresh.catch(() => {
+      // The last-success fallback normally absorbs this; keep background refreshes
+      // best-effort even if the error reporter itself throws.
+    });
+    return cached.matrix;
   };
 
   return {
@@ -216,6 +268,8 @@ export function createGroupsMatrixSnapshot(
     },
     invalidate() {
       generation += 1;
+      retryAfter = 0;
+      hardInvalidated = true;
       if (cached) cached.validUntil = 0;
     },
     peekPresentation() {

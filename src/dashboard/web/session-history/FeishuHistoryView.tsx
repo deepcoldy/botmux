@@ -19,7 +19,6 @@ import {
   type UserBridgeInfo,
   type UserBridgeReplyTarget,
 } from './types.js';
-import './session-history.css';
 
 interface MergeForwardOverlayState {
   messageId: string;

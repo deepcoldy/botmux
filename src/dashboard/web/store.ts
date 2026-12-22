@@ -1,6 +1,7 @@
 // Reactive client cache + SSE consumer for the botmux dashboard SPA.
 import { isWecomSource } from './providers/registry.js';
 import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, type SessionTitleMode } from '../../core/session-title-mode.js';
+import { SESSIONS_PACKED_ACCEPT, unpackSessionPageResponse } from '../session-list-transport.js';
 
 type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
@@ -108,8 +109,34 @@ export function mergeSessionUpdatePatch(
   return next;
 }
 
+const SESSION_PREVIEW_FIELDS = ['previewUserText', 'previewUserFullText', 'previewBotText', 'previewBotFullText'] as const;
+const SESSION_PREVIEW_OBSERVATION_FIELDS = new Set<string>([
+  ...SESSION_PREVIEW_FIELDS,
+  'previewUserAt', 'previewBotAt', 'previewBotState', 'previewUserAvailable', 'previewBotAvailable',
+]);
+
+function sessionPreviewSignature(row: Record<string, unknown>, observation: number): string {
+  return JSON.stringify([row.previewUserAt ?? null, row.previewBotAt ?? null, row.previewBotState ?? null,
+    row.previewUserAvailable ?? null, row.previewBotAvailable ?? null, observation]);
+}
+
+function sessionPreviewNeedsHydration(row: Record<string, unknown>): boolean {
+  // The list keeps the compact one-line snippets but omits the full transcripts.
+  // Hydrate whenever a preview signal exists and the full text is absent; an
+  // explicit `null` (cleared by SSE) is not `undefined` and must not refetch.
+  const userSignal = !!(row.previewUserAt || row.previewUserAvailable || row.previewUserText);
+  const botSignal = !!(row.previewBotAt || row.previewBotAvailable || row.previewBotText);
+  const userMissingFull = userSignal && row.previewUserFullText === undefined;
+  const botMissingFull = botSignal && row.previewBotFullText === undefined;
+  return userMissingFull || botMissingFull;
+}
+
 export class Store {
-  constructor(private readonly request: (path: string) => Promise<Response> = path => fetch(path)) {}
+  constructor(private readonly request: (path: string) => Promise<Response> = path => (
+    path.includes('view=closed')
+      ? fetch(path, { headers: { accept: SESSIONS_PACKED_ACCEPT } })
+      : fetch(path)
+  )) {}
   sessions = new Map<string, Session>();
   schedules = new Map<string, Schedule>();
   online = true;
@@ -125,6 +152,10 @@ export class Store {
   private providerSessionIds: Set<string> | null = null;
   private providerAvailabilityGeneration = 0;
   private sessionReads = new Map<string, Promise<number | typeof STALE_PAGE>>();
+  private previewReads = new Map<string, { signature: string; generation: number; promise: Promise<void> }>();
+  private previewHydrated = new Map<string, string>();
+  private previewObservationSeq = 0;
+  private previewObservations = new Map<string, number>();
   private historyLoad: Promise<void> | null = null;
   private sessionReadEvents = new Set<Array<{ type: string; body: Record<string, unknown> }>>();
   /** Monotonic sequence of page reads (pagination/search/deep-link) in start order. */
@@ -240,6 +271,10 @@ export class Store {
     return true;
   }
 
+  private notePreviewObservation(sessionId: string): void {
+    this.previewObservations.set(sessionId, ++this.previewObservationSeq);
+  }
+
   private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.sessionGeneration += 1;
     if (Array.isArray(history?.wecomSessionIds)) { this.providerSessionIds = new Set(history.wecomSessionIds); this.providerAvailabilityGeneration++; }
@@ -257,6 +292,8 @@ export class Store {
     // Snapshot replacement is generation-arbitrated and installs authoritative
     // rows; freshness ordering bookkeeping for the old map no longer applies.
     this.rowFreshnessSeq.clear();
+    this.previewHydrated.clear();
+    this.previewObservations.clear();
     for (const row of rows) this.sessions.set(row.sessionId, row);
     for (const row of keptClosed) {
       if (!this.sessions.has(row.sessionId)) this.sessions.set(row.sessionId, row);
@@ -290,6 +327,48 @@ export class Store {
         ? null
         : `/api/sessions?view=single&sessionId=${encodeURIComponent(sessionId)}`
     ), false).then(() => undefined);
+  }
+
+  /** Hydrate only the exchange preview for a visible card. The list projection
+   * deliberately omits these fields; a full single row supplies them on demand. */
+  ensureSessionPreview(sessionId: string): Promise<void> {
+    const current = this.sessions.get(sessionId);
+    if (!current) return this.ensureSession(sessionId)
+      .then(() => this.sessions.has(sessionId) ? this.ensureSessionPreview(sessionId) : undefined);
+    if (!sessionPreviewNeedsHydration(current)) return Promise.resolve();
+    const generation = this.sessionGeneration;
+    const signature = sessionPreviewSignature(current, this.previewObservations.get(sessionId) ?? 0);
+    if (this.previewHydrated.get(sessionId) === signature) return Promise.resolve();
+    const existing = this.previewReads.get(sessionId);
+    // An in-flight read from an older snapshot generation must not be reused by
+    // the new generation even when its signature is identical: the old response
+    // is discarded by the generation guard, which would leave the new row
+    // unhydrated until a third call.
+    if (existing?.signature === signature && existing.generation === generation) return existing.promise;
+    const path = `/api/sessions?view=single&sessionId=${encodeURIComponent(sessionId)}`;
+    const promise = (async () => {
+      const response = await this.request(path);
+      if (!response.ok) throw new Error('session_preview_unavailable');
+      const page = unpackSessionPageResponse<SessionPageResponse>(await response.json());
+      const detail = page.sessions.find(row => row.sessionId === sessionId);
+      const latest = this.sessions.get(sessionId);
+      if (!detail || !latest || generation !== this.sessionGeneration
+        || sessionPreviewSignature(latest, this.previewObservations.get(sessionId) ?? 0) !== signature) return;
+      const next = { ...latest };
+      for (const key of SESSION_PREVIEW_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(detail, key)) next[key] = detail[key];
+        else delete next[key];
+      }
+      this.sessions.set(sessionId, next);
+      this.previewHydrated.set(sessionId, signature);
+      this.emit();
+    })().finally(() => {
+      // Identity-based cleanup: an old-generation read must not delete a
+      // newer-generation entry that replaced it under the same session id.
+      if (this.previewReads.get(sessionId)?.promise === promise) this.previewReads.delete(sessionId);
+    });
+    this.previewReads.set(sessionId, { signature, generation, promise });
+    return promise;
   }
 
   /**
@@ -381,7 +460,7 @@ export class Store {
     const request = (async (): Promise<number | typeof STALE_PAGE> => {
       const response = await this.request(path);
       if (!response.ok) throw new Error('session_page_unavailable');
-      const page: SessionPageResponse = await response.json();
+      const page = unpackSessionPageResponse<SessionPageResponse>(await response.json());
       if (!Array.isArray(page.sessions)) throw new Error('invalid_session_page');
       if (generation !== this.sessionGeneration || (accept && !accept(page))) return STALE_PAGE;
       // A current history page may discover a newly added source. Never let an
@@ -445,9 +524,16 @@ export class Store {
     }
     if (type === 'session.spawned') {
       this.sessions.set(body.session.sessionId, body.session);
+      this.notePreviewObservation(String(body.session.sessionId));
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
+      if (cur) {
+        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
+        if (body.patch && typeof body.patch === 'object'
+          && Object.keys(body.patch).some(key => SESSION_PREVIEW_OBSERVATION_FIELDS.has(key))) {
+          this.notePreviewObservation(String(body.sessionId));
+        }
+      }
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
       if (cur) {
@@ -700,11 +786,11 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
           // 会话快照是**必需**资源：它失败仍然让 bootstrap reject，EventSource
           // 保持打开、下一次 open 重试（见文件末尾注释与对应测试）。排程是**可选**
           // 资源：拿不到只是这一块降级，绝不能反过来吃掉会话快照。
-          const sessions = fetch('/api/sessions?view=board');
+          const sessions = fetch('/api/sessions?view=board', { headers: { accept: SESSIONS_PACKED_ACCEPT } });
           const schedules = canReadSchedules() ? fetchSchedulesSnapshot() : Promise.resolve(null);
           const response = await sessions;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
-          const s = await response.json();
+          const s = unpackSessionPageResponse<Record<string, any>>(await response.json());
           targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
           options.onSessionSnapshot?.(s, 'board');
           sessionsReady = true;
