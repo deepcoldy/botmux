@@ -20,6 +20,20 @@ const LIST_OMITTED_FIELDS = new Set([
   'previewBotFullText',
 ]);
 
+// Must match the capped short bounds produced by buildSessionMessagePreview
+// (USER_PREVIEW_LENGTH / BOT_PREVIEW_LENGTH). Some providers (e.g. WeCom)
+// historically put raw text in the short field, so enforce the bound at this
+// shared list boundary before packing; `view=single` still returns full text.
+const USER_SHORT_LIMIT = 120;
+const BOT_SHORT_LIMIT = 220;
+
+function capShortPreview(value: unknown, limit: number): unknown {
+  if (typeof value !== 'string') return value;
+  const chars = Array.from(value);
+  if (chars.length <= limit) return value;
+  return `${chars.slice(0, limit - 1).join('')}…`;
+}
+
 /** Full rows remain available through view=single and the daemon detail route. */
 export function projectSessionRowsForList<T extends Record<string, unknown>>(
   rows: T[],
@@ -29,6 +43,12 @@ export function projectSessionRowsForList<T extends Record<string, unknown>>(
   return rows.map(row => {
     const projected: Record<string, unknown> = { ...row };
     for (const key of LIST_OMITTED_FIELDS) delete projected[key];
+    if (typeof projected.previewUserText === 'string') {
+      projected.previewUserText = capShortPreview(projected.previewUserText, USER_SHORT_LIMIT);
+    }
+    if (typeof projected.previewBotText === 'string') {
+      projected.previewBotText = capShortPreview(projected.previewBotText, BOT_SHORT_LIMIT);
+    }
     // Providers such as WeCom do not carry Lark preview timestamps. Preserve a
     // content-free availability marker so their visible cards can still hydrate
     // the full single row on demand instead of losing the preview hotspot.

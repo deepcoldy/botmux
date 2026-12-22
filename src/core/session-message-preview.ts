@@ -51,7 +51,10 @@ export const CLEARED_SESSION_MESSAGE_PREVIEW: SessionMessagePreview = {
   previewBotState: null,
 };
 
-function compactText(value: unknown, limit: number): string {
+/** Whitespace-collapsed, single-line bound used for the card short preview.
+ * Exported so non-Lark producers (e.g. WeCom) populate `preview*Text` with the
+ * same capped contract instead of putting raw full text in the short field. */
+export function compactText(value: unknown, limit: number): string {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;

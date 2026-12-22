@@ -44,6 +44,40 @@ describe('session list transport', () => {
     expect(projected[0]).toEqual({ sessionId: 's1' });
   });
 
+  it('caps uncapped provider short previews (WeCom) at the list boundary while single keeps full text', () => {
+    // WeCom's mapper historically put the raw transcript in BOTH short and full.
+    // Reproduce the provider->projection->packed shape from the review probe.
+    const longUser = '用'.repeat(4_000);
+    const longBot = 'B'.repeat(4_000);
+    const wecomRow = {
+      sessionId: 'w1', provider: 'wecom', status: 'idle',
+      previewUserText: longUser, previewUserFullText: longUser,
+      previewBotText: longBot, previewBotFullText: longBot,
+    };
+    const projected = projectSessionRowsForList([wecomRow], 'board')[0] as Record<string, unknown>;
+    expect([...String(projected.previewUserText)].length).toBe(120);
+    expect([...String(projected.previewBotText)].length).toBe(220);
+    expect(String(projected.previewUserText).endsWith('…')).toBe(true);
+    expect(projected).not.toHaveProperty('previewUserFullText');
+    expect(projected).not.toHaveProperty('previewBotFullText');
+    expect(projected.previewUserAvailable).toBe(true);
+
+    // view=single / detail must retain the uncapped full text.
+    const single = projectSessionRowsForList([wecomRow], 'single')[0];
+    expect(single.previewUserText).toBe(longUser);
+    expect(single.previewUserFullText).toBe(longUser);
+
+    // A fleet of long WeCom rows stays bounded after packing.
+    const fleet = Array.from({ length: 100 }, (_, i) => ({
+      ...wecomRow, sessionId: `w${i}`,
+      previewUserText: `${longUser}${i}`, previewBotText: `${longBot}${i}`,
+    }));
+    const packed = packSessionRows(projectSessionRowsForList(fleet, 'board') as Array<Record<string, unknown>>);
+    const packedBytes = Buffer.byteLength(JSON.stringify(packed));
+    const rawBytes = Buffer.byteLength(JSON.stringify(fleet));
+    expect(packedBytes).toBeLessThan(rawBytes * 0.08);
+  });
+
   it('round-trips nested values, nulls, negative numbers, absent fields and marker-shaped objects', () => {
     const rows = [{
       sessionId: 's1', title: '重复', nullable: null, negative: -42, zero: 0, enabled: false,
