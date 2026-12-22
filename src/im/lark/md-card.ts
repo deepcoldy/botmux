@@ -1352,7 +1352,7 @@ export function buildReplyCardFooterElements(
       controls.push({ tag: 'markdown', text_size: 'notation', content: `<font color='grey'>${runtime}</font>` });
     }
     const effort = runtimeEffortLabel(opts.usage.reasoningEffort, opts.usage.reasoningEffortSource,
-      opts.locale, false, policy.effortSource);
+      opts.locale, false, policy.effortSource, policy.compact);
     controls.push({
       tag: 'select_static', type: 'text',
       placeholder: { tag: 'plain_text', content: effort || t('card.effort.select', undefined, opts.locale) },
