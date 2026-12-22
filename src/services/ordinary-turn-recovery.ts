@@ -581,11 +581,14 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     this.cancelTimer();
     this.settleAfterBusy = false;
     this.state = { ...state };
-    // Only an actual process restore loses the old process's local fences.
-    // begin() also re-syncs from the durable row to accept type-ahead input;
-    // that in-process read must not be mistaken for a restart.
-    this.restoredRunningWithoutRecoveryAuthority = processRestart && state.status === 'running'
-      && this.deps.resumeRecoveryOnRestore === false;
+    if (processRestart) {
+      // Only an actual process restore loses the old process's local fences.
+      this.restoredRunningWithoutRecoveryAuthority = state.status === 'running'
+        && this.deps.resumeRecoveryOnRestore === false;
+    }
+    // An in-process re-sync (beginOrdinaryTurnRecovery before type-ahead) must
+    // preserve an existing restart fence. begin() clears it only when a genuinely
+    // new logical owner commits (or a persist failure retains the fence).
     if (this.state.status === 'backoff') this.armBackoff();
   }
 

@@ -16127,6 +16127,29 @@ function readAntigravityNativeExecutorError(): AntigravityNativeExecutorError | 
   return currentAntigravityNativeExecutorError(state, writtenInput);
 }
 
+/** Read the native log exactly once and derive both the correlated executor
+ *  error and quota refusal from that same immutable snapshot. The quiet-tick
+ *  settlement must not call the two readers separately: an external agy write
+ *  between the reads could mix an old retryable error with a newer quota/cancel
+ *  state and settle a torn combination. */
+function readAntigravityNativeExecutorSnapshot(): {
+  executorError?: AntigravityNativeExecutorError;
+  quota?: AntigravityNativeQuotaRefusal;
+} {
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return {};
+  const writtenInput = currentAntigravityWrittenInput();
+  if (writtenInput === undefined) return {};
+  antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
+  const state = antigravityNativeQuotaLog.read();
+  const executorError = currentAntigravityNativeExecutorError(state, writtenInput);
+  const quotaSupported = cliAdapter?.id === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !isRemoteBackendType(effectiveBackendType)
+    && supportsAntigravityReadyFooterQuota(lastInitConfig?.cliVersion);
+  const quota = quotaSupported ? currentAntigravityNativeQuota(state, writtenInput) : undefined;
+  return { executorError, quota };
+}
+
 /** Resolve the live Antigravity transcript strictly through double-birth-checked
  *  local process attestation (matching daemon settlement fail-closed semantics,
  *  with zero fallback to `codexBridgeRolloutPath` or `storedId` on missing,
@@ -29562,14 +29585,16 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       && typeof readAntigravityNativeExecutorError === 'function'
       && typeof evaluateAntigravityExecutorErrorSettlement === 'function'
     ) {
-      const executorError = readAntigravityNativeExecutorError();
+      const logSnapshot = typeof readAntigravityNativeExecutorSnapshot === 'function'
+        ? readAntigravityNativeExecutorSnapshot()
+        : { executorError: readAntigravityNativeExecutorError() };
+      const executorError = logSnapshot.executorError;
       if (executorError) {
         const adoptMode = lastInitConfig?.adoptMode === true;
         const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
           && lastWrittenCliInput?.turnId === owner.turnId
           && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt;
-        const hasQuotaRefusal = typeof readAntigravityNativeQuota === 'function'
-          && Boolean(readAntigravityNativeQuota());
+        const hasQuotaRefusal = Boolean(logSnapshot.quota);
         const programStatusBlocked = !!idleDetector?.programStatusBlock();
         const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
         const reconciledOrphanedPending = reconcileOrphanedPendingForQuietSettlement();
@@ -29616,6 +29641,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           ...(typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
             ? { writtenAtMs: lastWrittenCliInputAtMs }
             : {}),
+          observedAtMs: Date.now(),
           hasProvisionalFinal: false,
           hasDeliveredFinalMarker,
           screenBusy: busy === true,

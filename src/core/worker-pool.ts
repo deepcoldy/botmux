@@ -5572,6 +5572,40 @@ function disposeIneligibleOrdinaryTurnRecovery(
       }
       if (!current.warningDispatched) notifyOrdinaryTurnRecoveryFailure(ds, cancelled, botCfg);
     }
+
+    // Window-paced providerRecovery CLIs (Claude Code / managed terminal
+    // Antigravity) can also become ineligible at runtime — e.g. the Bot transport
+    // is switched to ACP/remote/adopt while a backoff is pending. The runtime
+    // timer is disposed in finally below; settle the durable row to
+    // attention_required and notify once so it cannot linger as an orphaned
+    // backoff with no timer and no card.
+    const providerCliId = sessionCliId(ds, botCfg);
+    if (
+      !codexCapacityRecoveryCli(providerCliId)
+      && isProviderRecoveryCli(providerCliId)
+      && !ordinaryTurnRecoveryEligible(ds, botCfg)
+      && ordinaryTurnRecoveryStillOwnsSession(ds)
+      && current
+      && (['backoff', 'dispatching'].includes(current.status)
+        || (current.status === 'running' && current.currentTurnId === failedOwnedTurnId))
+    ) {
+      const settled = {
+        ...current,
+        status: 'attention_required' as const,
+        nextAttemptAt: undefined,
+        lastErrorCode: 'recovery_disabled',
+        ...(current.causeErrorCode ?? failedErrorCode ? { causeErrorCode: current.causeErrorCode ?? failedErrorCode } : {}),
+        alertSentAt: current.alertSentAt ?? Date.now(),
+        warningDispatched: true,
+        failureNoticeOwed: true as const,
+      };
+      ds.session.ordinaryTurnRecovery = settled;
+      try { sessionStore.updateSession(ds.session); }
+      catch (error) {
+        logger.error(`[${tag(ds)}] Could not persist ineligible provider recovery settlement: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!current.warningDispatched) notifyOrdinaryTurnRecoveryFailure(ds, settled, botCfg);
+    }
   } finally {
     ds.codexRecoveryOwnedCodes = undefined;
     ds.preparingInteractiveTurn = undefined;

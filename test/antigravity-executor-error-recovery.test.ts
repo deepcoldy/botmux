@@ -241,6 +241,56 @@ describe('Antigravity native log executor error correlation', () => {
     })).toEqual({ settle: 'none' });
   });
 
+  it.each([
+    ['generic 429', EXECUTOR_GENERIC_429_LINE('E1221 08:01:03.000000')],
+    ['local tool failure', 'E1221 08:01:03.000000 93393 errorreport.go:271] agent executor error: local tool execution failed: ENOENT missing'],
+    ['auth 401', 'E1221 08:01:03.000000 93393 errorreport.go:271] agent executor error: generating and executing: transport error (Unauthenticated, HTTP 401): token expired'],
+  ])('keeps the per-input recovery fence monotonic after %s then a retryable 503', (_label, firstLine) => {
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
+    ingestAntigravityNativeLogLine(state, firstLine, refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_503_LINE('generating and executing: transport error (Unavailable, HTTP 503): late'), refNow);
+    // A later retryable classifier result must not re-arm recovery for the input.
+    expect(currentAntigravityNativeExecutorError(state, 'task A')).toMatchObject({ retryable: false });
+
+    // Only the next HandleUserInput opens a fresh recovery authority.
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task B'), refNow);
+    ingestAntigravityNativeLogLine(state, 'E1221 08:02:09.000000 93393 errorreport.go:271] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): new input', refNow);
+    expect(currentAntigravityNativeExecutorError(state, 'task B')?.retryable).toBe(true);
+  });
+
+  it('withholds a late quota refusal from the quota state machine after cancellation', () => {
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_CANCEL_LINE('E1221 08:01:15.000000'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_QUOTA_LINE('E1221 08:01:19.000000', '2h'), refNow);
+    // The diagnostic may remain, but quota ownership must not be handed back.
+    expect(currentAntigravityNativeQuota(state, 'task A')).toBeUndefined();
+    expect(state.quota).toBeDefined();
+  });
+
+  it('rejects a closest-year future-mapped old log through the cross-generation freshness bound', () => {
+    const readNow = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    // January glog timestamps carry no year; closest-year maps them to 2027 when
+    // read in December 2026, which must not count as a fresh post-write input.
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('old', 'I0101 00:00:01.000000'), readNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_404_LINE('E0101 00:00:02.000000'), readNow);
+    const error = currentAntigravityNativeExecutorError(state, 'old')!;
+    expect(error.inputOccurredAtMs).toBeGreaterThan(readNow); // demonstrates the mapping
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      executorError: error,
+      consumedEpisodeKeys: new Set<string>(), hasQuotaRefusal: false, adoptMode: false,
+      restoredFromJournal: false, ownerMatchesWrittenTurn: true,
+      minLogGeneration: 99, writtenAtMs: readNow - 1000, observedAtMs: readNow,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    })).toEqual({ settle: 'none' });
+  });
+
   it('blocks automatic recovery without discarding the provider diagnostic when a later executor error is unclassified/local', () => {
     const state: AntigravityNativeLogState = { inputSequence: 0 };
     const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);

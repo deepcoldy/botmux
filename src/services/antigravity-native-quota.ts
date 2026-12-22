@@ -81,15 +81,30 @@ export interface AntigravityNativeQuotaRefusal {
   readonly refusalAtMs?: number;
 }
 
+/** Why an input's ordinary providerRecovery is closed for the remainder of that
+ *  input. The fence is monotonic within an inputSequence: a later retryable
+ *  classifier result must never re-arm auto-recovery. Reset on HandleUserInput. */
+export type AntigravityRecoveryFenceReason =
+  | 'cancel'
+  | 'quota'
+  | 'non_retryable'
+  | 'unclassified';
+
+const RECOVERY_FENCE_RANK: Record<AntigravityRecoveryFenceReason, number> = {
+  unclassified: 1,
+  non_retryable: 2,
+  quota: 3,
+  cancel: 4,
+};
+
 export interface AntigravityNativeLogState {
   inputSequence: number;
   latestInput?: { readonly sequence: number; readonly text: string; readonly occurredAtMs?: number };
   quota?: AntigravityNativeQuotaRefusal;
   executorError?: AntigravityNativeExecutorError;
-  /** Input sequence for which a user-cancel executor line was observed. A late
-   *  provider error on that same input must not re-arm automatic recovery.
-   *  Reset on the next HandleUserInput. */
-  cancelledInputSequence?: number;
+  /** Monotonic per-input recovery fence. When its sequence matches the current
+   *  input, subsequent executor errors stay non-retryable until the next input. */
+  recoveryFence?: { readonly sequence: number; readonly reason: AntigravityRecoveryFenceReason };
 }
 
 function normalizeLineEndings(text: string): string {
@@ -268,25 +283,37 @@ export function ingestAntigravityNativeLogLine(
     };
     state.quota = undefined;
     state.executorError = undefined;
-    state.cancelledInputSequence = undefined;
+    state.recoveryFence = undefined;
     return;
   }
 
-  // Latch a user cancellation for the current input. The classifier excludes
-  // cancellations, so detect them directly before the error/quota branches. A
-  // late classified provider error on the same input must not re-arm recovery.
   const markerIdx = line.indexOf(EXECUTOR_ERROR_MARKER);
-  if (
-    markerIdx >= 0
-    && state.inputSequence > 0
-    && CANCELED_ERROR_RE.test(line.slice(markerIdx + EXECUTOR_ERROR_MARKER.length).trim())
-  ) {
-    state.cancelledInputSequence = state.inputSequence;
+  const markerDetail = markerIdx >= 0
+    ? line.slice(markerIdx + EXECUTOR_ERROR_MARKER.length).trim()
+    : undefined;
+  const currentSeq = state.inputSequence;
+  const fenceForCurrentInput = (reason: AntigravityRecoveryFenceReason): void => {
+    if (currentSeq <= 0) return;
+    const existing = state.recoveryFence;
+    if (existing && existing.sequence === currentSeq
+      && RECOVERY_FENCE_RANK[existing.reason] >= RECOVERY_FENCE_RANK[reason]) {
+      return;
+    }
+    state.recoveryFence = { sequence: currentSeq, reason };
+  };
+  const inputFenced = (sequence: number): boolean =>
+    state.recoveryFence?.sequence === sequence;
+
+  // A user cancellation is the strongest stop intent. The classifier excludes
+  // cancellations, so detect them directly before the error/quota branches.
+  if (markerDetail !== undefined && CANCELED_ERROR_RE.test(markerDetail)) {
+    fenceForCurrentInput('cancel');
   }
 
-  const quota = parseNativeQuotaRefusal(line, state.inputSequence, nowMs);
+  const quota = parseNativeQuotaRefusal(line, currentSeq, nowMs);
   if (quota) {
     state.quota = quota;
+    fenceForCurrentInput('quota');
     // Quota handling continues independently. Keep any provider diagnostic for
     // the unresolved main owner, but never use it for an automatic continuation.
     if (state.executorError?.retryable) {
@@ -303,33 +330,26 @@ export function ingestAntigravityNativeLogLine(
   );
   if (executorError) {
     let nextError = executorError;
-    // A cancellation observed for this input fences any late provider error so
-    // a lost native terminal cannot turn the user's stop into a resume.
-    if (
-      state.cancelledInputSequence !== undefined
-      && nextError.inputSequence === state.cancelledInputSequence
-    ) {
-      nextError = { ...nextError, retryable: false };
-    }
-    // Quota owns the recovery policy for this input until the next HandleUserInput.
-    // A later non-quota executor line only supplements the diagnostic; it must
-    // not erase quota ownership or convert the input into ordinary retryable recovery.
-    if (state.quota && state.quota.inputSequence === nextError.inputSequence) {
+    // A classified non-retryable outcome closes recovery authority for this input.
+    if (!nextError.retryable) fenceForCurrentInput('non_retryable');
+    // Monotonic fence: cancel / quota / an earlier fail-closed result must keep a
+    // later retryable error (e.g. 503 after 429/local/401/cancel) non-retryable.
+    if (inputFenced(nextError.inputSequence)) {
       nextError = { ...nextError, retryable: false };
     }
     state.executorError = nextError;
+    // Do not clear state.quota here: quota owns the policy until the next
+    // HandleUserInput. A later non-quota error only supplements the diagnostic.
     return;
   }
 
-  // Later executor lines carry no turn/task correlation, including cancellation
-  // and generic 429. Keep the provider diagnostic for an unresolved main owner,
-  // but fence automatic continuation until a native owner terminal settles it.
-  if (
-    state.inputSequence > 0
-    && state.executorError?.retryable
-    && line.includes(EXECUTOR_ERROR_MARKER)
-  ) {
-    state.executorError = { ...state.executorError, retryable: false };
+  // An unclassified/local/generic-429 executor line is a fail-closed signal even
+  // when no prior error exists (local ENOENT -> later 503 must not re-arm).
+  if (markerDetail !== undefined) {
+    fenceForCurrentInput('unclassified');
+    if (state.executorError?.retryable) {
+      state.executorError = { ...state.executorError, retryable: false };
+    }
   }
 }
 
@@ -342,6 +362,14 @@ export function currentAntigravityNativeQuota(
   const { quota, latestInput } = state;
   if (!quota || !latestInput) return undefined;
   if (quota.inputSequence !== latestInput.sequence) return undefined;
+  // A user cancellation owns the stop: a late quota refusal on the same input
+  // must not hand ownership back to the quota cooldown/rotation state machine.
+  if (
+    state.recoveryFence?.sequence === quota.inputSequence
+    && state.recoveryFence.reason === 'cancel'
+  ) {
+    return undefined;
+  }
   if (
     currentInput !== undefined
     && normalizeLineEndings(latestInput.text) !== normalizeLineEndings(currentInput)
@@ -385,6 +413,10 @@ export interface AntigravityExecutorErrorSettlementInput {
   readonly minLogGeneration?: number;
   /** Wall-clock ms when this turn was written to the CLI PTY. */
   readonly writtenAtMs?: number;
+  /** Wall-clock ms when the log snapshot was observed. Bounds the closest-year
+   *  glog timestamp heuristic so a previous-year record cannot map into the
+   *  future and pass the cross-generation freshness proof. Defaults to now. */
+  readonly observedAtMs?: number;
   readonly hasProvisionalFinal: boolean;
   readonly hasDeliveredFinalMarker: boolean;
   readonly screenBusy: boolean;
@@ -421,10 +453,15 @@ export function evaluateAntigravityExecutorErrorSettlement(
     // a new generation, including into a previously empty sample. Require the
     // associated input itself to be at/after the physical write. Timestamps are
     // ordering evidence here, never assumed to be unique occurrence ids.
+    // glog lines carry no year and closest-year mapping can place a stale
+    // previous-year record in the future; reject timestamps beyond the read
+    // instant plus skew so such replay cannot masquerade as a fresh input.
+    const observedAtMs = input.observedAtMs ?? Date.now();
     if (
       input.writtenAtMs === undefined
       || executorError.inputOccurredAtMs === undefined
       || executorError.inputOccurredAtMs < input.writtenAtMs
+      || executorError.inputOccurredAtMs > observedAtMs + EXECUTOR_ERROR_WRITE_CLOCK_SKEW_MS
     ) {
       return { settle: 'none' };
     }

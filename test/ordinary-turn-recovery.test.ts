@@ -213,6 +213,35 @@ describe('OrdinaryTurnRecoveryCoordinator', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
+  it('preserves the post-restart recovery fence across an in-process type-ahead re-sync', () => {
+    // A real attach under resumeRecoveryOnRestore:false marks the running owner
+    // unverified. A later type-ahead admission re-syncs via restore(state,false)
+    // and only queues the successor; that in-process read must NOT clear the
+    // fence, or the old owner's late failure re-opens backoff and enqueues.
+    const scheduled: Array<() => void> = [];
+    const enqueue = vi.fn(() => true);
+    const coordinator = new OrdinaryTurnRecoveryCoordinator({
+      schedule: (_delayMs, run) => { scheduled.push(run); return scheduled.length; },
+      cancel: vi.fn(), persist: vi.fn(), retain: vi.fn(), enqueue, warn: vi.fn(),
+      now: () => 1_000, randomId: () => 'after-restart', backoffMs: [2_000],
+      resumeRecoveryOnRestore: false,
+    } as any);
+
+    const running = state({ logicalTurnId: 'om_old', currentTurnId: 'om_old', status: 'running' });
+    coordinator.restore(running, true);
+    // beginOrdinaryTurnRecovery re-syncs the durable row in-process before admit.
+    coordinator.restore(running, false);
+    coordinator.begin('om_next', {});
+
+    const out = coordinator.onTerminal(
+      { ...running, queuedLogicalTurnIds: ['om_next'] },
+      { turnId: 'om_old', status: 'failed', errorCode: 'provider_server_error', retryable: true },
+    );
+    expect(out.status).not.toBe('backoff');
+    expect(scheduled).toHaveLength(0);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
   it('stopping the owner keeps a queued successor recoverable with its own input', () => {
     const warn = vi.fn();
     const coordinator = new OrdinaryTurnRecoveryCoordinator({
