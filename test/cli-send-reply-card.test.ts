@@ -92,6 +92,7 @@ describe('real CLI send into a running reply card', () => {
           timeout: 30_000,
         });
         expect(result.status, String(result.stderr)).toBe(0);
+        if (cliId === 'codex-app') expect(String(result.stderr)).not.toContain('--response-kind final');
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
@@ -103,6 +104,7 @@ describe('real CLI send into a running reply card', () => {
     { cliId: 'traex', timing: 'first', unified: true },
     { cliId: 'traex', timing: 'final', unified: true },
     { cliId: 'codex', timing: 'final', unified: true },
+    { cliId: 'codex-app', timing: 'final', unified: true },
     { cliId: 'codex', timing: 'final', unified: true, notify: true },
     { cliId: 'claude-code', timing: 'final', unified: false },
   ])('keeps a bare send as progress and attaches Oncall to the final answer ($cliId/$timing/$unified notify=$notify)', async ({ cliId, timing, unified, notify }) => {
@@ -137,6 +139,8 @@ describe('real CLI send into a running reply card', () => {
       else {
         expect(String(unclassified.stdout)).not.toContain('CAPTURE_REPLY=');
         expect(String(unclassified.stdout)).toContain('"delivered":false');
+        if (cliId === 'codex-app') expect(String(unclassified.stderr)).not.toContain('--response-kind final');
+        else expect(String(unclassified.stderr)).toContain('--response-kind final');
       }
       if (!unified) return;
       expect(store.read(key)).toMatchObject({ progress: ['A complete answer.'] });
