@@ -434,21 +434,26 @@ export class TurnSendLedger {
    *  queued duplicate turn's inbound message arrived, so that turn cannot
    *  later post a contradictory "no reply needed" receipt. */
   listFinalsForSession(filter: { larkAppId: string; sessionId: string }): TurnSendLedgerRecord[] {
-    let directory: string;
-    try { directory = this.sessionDirectory(filter.sessionId); } catch { return []; }
-    if (!existsSync(directory)) return [];
-    const directoryStat = lstatSync(directory);
-    if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return [];
     const records: TurnSendLedgerRecord[] = [];
-    for (const file of readdirSync(directory).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
-      try {
-        const record = this.readPath(join(directory, file));
-        if (record.larkAppId !== filter.larkAppId || record.sessionId !== filter.sessionId || !record.final) continue;
-        records.push(record);
-      } catch {
-        // A torn or foreign record must not hide a valid final for another turn.
+    const collect = (directory: string): void => {
+      let directoryStat;
+      try { directoryStat = lstatSync(directory); } catch { return; }
+      if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return;
+      for (const file of readdirSync(directory).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+        try {
+          const record = this.readPath(join(directory, file));
+          if (record.larkAppId !== filter.larkAppId || record.sessionId !== filter.sessionId || !record.final) continue;
+          records.push(record);
+        } catch {
+          // A torn or foreign record must not hide a valid final for another turn.
+        }
       }
-    }
+    };
+    // Current per-session layout.
+    try { collect(this.sessionDirectory(filter.sessionId)); } catch { /* unsafe path */ }
+    // Legacy flat layout (<ledger-root>/<hash>.json): readFinalForAttempt still
+    // reads it via legacyPath, so the cross-turn matcher must see it too.
+    collect(this.directory);
     return records;
   }
 

@@ -2063,6 +2063,90 @@ describe('independent turn terminal receipt', () => {
     expect(reachedActualWrite).toBe(false);
   });
 
+  it('patches a late own-final footer as completed rather than silent after the drain', async () => {
+    const ds = makeDs();
+    const turnId = 'om_footer_late_final_race_5937';
+    const root = 'om_exact_root_footer_race_5937';
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    // Hold the turn drain until the late final and its card carrier land.
+    const releaseDrain = beginFinalOutputDelivery(ds, turnId);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId,
+    }, 'final', 'late answer', async () => 'om_late_footer_card', {
+      sentAtMs: Date.now(),
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetRootMessageId: root,
+        targetSessionId: ds.session.sessionId,
+        content: 'late answer',
+      },
+    });
+    ds.turnTerminalCarriers ??= new Map();
+    ds.turnTerminalCarriers.set(turnId, {
+      kind: 'standard_reply_card',
+      messageId: 'om_late_footer_card',
+    } as any);
+
+    releaseDrain();
+    await settle(ds);
+
+    await vi.waitFor(() => expect(patchCardStreamElement).toHaveBeenCalled());
+    const contents = vi.mocked(patchCardStreamElement).mock.calls.map(call => (call[3] as { content?: string })?.content);
+    expect(contents).toContain('brand terminal:completed');
+    expect(contents).not.toContain('brand terminal:silent');
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('clears the silent idle label when a sibling final answers the position during the drain', async () => {
+    const ds = makeDs();
+    const turnId = 'om_idle_sibling_race_5937';
+    const root = 'om_exact_root_idle_race_5937';
+    bindMention(ds, turnId, true);
+    ds.session.turnReplyContexts![turnId]!.target = { mode: 'thread', rootMessageId: root };
+    const arrivedAt = Date.now() - 60_000;
+    ds.session.replyTargets = {
+      ...(ds.session.replyTargets ?? {}),
+      [turnId]: { updatedAt: new Date(arrivedAt).toISOString() },
+    };
+    ds.streamCardId = 'om_stream_card_idle_race_5937';
+    ds.lastScreenStatus = 'idle';
+    const releaseDrain = beginFinalOutputDelivery(ds, turnId);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_other_turn_idle_race',
+    }, 'final', 'sibling answered', async () => 'om_idle_sibling_final', {
+      sentAtMs: arrivedAt + 1_000,
+      marker: {
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        targetChatId: ds.chatId,
+        targetRootMessageId: root,
+        targetSessionId: ds.session.sessionId,
+        content: 'sibling answered',
+      },
+    });
+    releaseDrain();
+    await settle(ds);
+
+    expect(ds.silentIdleTurnId).toBeUndefined();
+  });
+
   it('treats an exact delivered final as an answer instead of a silent turn', async () => {
     botConfig.disableStreamingCard = true;
     const ds = makeDs();
