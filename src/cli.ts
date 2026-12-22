@@ -9017,12 +9017,17 @@ async function readCardUsageSnapshotForSend(
         const body = await response.json() as { usage?: unknown };
         const normalized = normalizeCardUsageSnapshot(body.usage);
         if (normalized) {
-          // A current daemon already projected + merged extensions; a legacy
-          // daemon may return full metrics without extensionSegments. Enrich and
-          // re-project through the same gate as the offline fallback so a legacy
-          // `/usage` response cannot leak context/quota or drop `{extension}`.
-          // Runtime identity on the snapshot is preserved by the helper.
-          const withExtension = mergeSendBotExtension(normalized, larkAppId || session.larkAppId);
+          // A current daemon already projected + merged extensions. Its
+          // extensionSegments are authoritative: if the raw payload carried the
+          // field (even an empty array), do NOT let a warm CLI-side producer
+          // cache overwrite them. Only a missing field means a legacy daemon,
+          // which we enrich locally. Then re-project through the same gate as
+          // the offline fallback so a legacy `/usage` response cannot leak
+          // context/quota or drop `{extension}`. Runtime identity is preserved.
+          const daemonProvidedExtension = daemonUsageHasExtensionField(body.usage);
+          const withExtension = daemonProvidedExtension
+            ? normalized
+            : mergeSendBotExtension(normalized, larkAppId || session.larkAppId);
           return projectSendUsageSnapshot(withExtension, configuredRuntime, {
             fullUsage: showFooterUsage,
             includeTokens: showFooterTokens && Boolean(withExtension.tokens),
@@ -12809,7 +12814,7 @@ import { loadCompanionSecret } from './dashboard/companion-api.js';
 import { applyCompanionStartupOptions } from './cli/companion-startup-options.js';
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
-import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
+import { daemonUsageHasExtensionField, normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
 import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
 import { sessionTraexHome } from './services/transcript-resolver.js';
