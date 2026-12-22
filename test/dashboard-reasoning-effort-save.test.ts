@@ -462,3 +462,32 @@ describe('R2 inherited-effort reconciliation on the Dashboard API', () => {
     expect(stored()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
   });
 });
+
+describe('R3 empty-model (CLI default) reconciliation', () => {
+  async function seedTierLegacyAndServer() {
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-r3-emptymodel-'));
+    configPath = join(dir, 'bots.json');
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    return `http://127.0.0.1:${server.port}`;
+  }
+
+  it.each(['', undefined])('keeps recoverable effort when model is cleared (%s)', async modelValue => {
+    const base = await seedTierLegacyAndServer();
+    const body: Record<string, unknown> = { cliId: 'antigravity' };
+    if (modelValue !== undefined) body.model = modelValue;
+    const res = await originalFetch(`${base}/api/bot-agent`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(200);
+    expect(stored().model).toBeUndefined();
+    // CLI default model supports low/medium/high, so high is recoverable.
+    expect(stored().reasoningEffort).toBe('high');
+  });
+});

@@ -17901,7 +17901,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       if (!reasoningEffortFieldPresent && selected.cliId === 'antigravity'
           && nextReasoningEffort) {
         const inheritedEffort = nextReasoningEffort;
-        const targetModelForEffort = model || entryModel;
+        // The final model write below sets entry.model = model only when non-empty
+        // and otherwise deletes it (CLI default). Judge capability against the same
+        // final model, not the old entryModel: clearing the model must not make a
+        // recoverable high look incompatible with the previous tier id.
+        const targetModelForEffort = model || undefined;
         if (!cliModelSupportsReasoningEffort('antigravity', targetModelForEffort, inheritedEffort)) {
           nextReasoningEffort = undefined;
           const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(inheritedEffort);

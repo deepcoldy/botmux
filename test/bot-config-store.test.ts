@@ -2028,6 +2028,86 @@ describe('bot-config store', () => {
     }
   });
 
+  it('does not let a delayed modelBackendVariant value write overwrite a newer value commit', async () => {
+    // R3-P2-1 value->value: A writes max and is held after its real lock release;
+    // B writes standard; releasing A must not roll live memory back to max.
+    const { registry, store } = await loaded({ cliId: 'traex', modelBackendVariant: 'standard' });
+    const appId = 'app_default';
+    const variantSpec = store.findConfigField('modelBackendVariant')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aMax = store.applyConfigField(appId, variantSpec, 'max');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      const bStandard = await store.applyConfigField(appId, variantSpec, 'standard');
+      expect(bStandard.ok).toBe(true);
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+
+      releaseA();
+      await aMax;
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
+  it('does not let a delayed modelBackendVariant clear overwrite a newer value commit', async () => {
+    // R3-P2-1 clear->value: A clears the variant and is held; B writes standard;
+    // releasing A must not clear the newer live value.
+    const { registry, store } = await loaded({ cliId: 'traex', modelBackendVariant: 'standard' });
+    const appId = 'app_default';
+    const variantSpec = store.findConfigField('modelBackendVariant')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aClear = store.applyConfigField(appId, variantSpec, null);
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      expect(readConfig().modelBackendVariant).toBeUndefined();
+      const bStandard = await store.applyConfigField(appId, variantSpec, 'standard');
+      expect(bStandard.ok).toBe(true);
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+
+      releaseA();
+      await aClear;
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
   it('rejects reserved env keys (BOTMUX_*/GROK_HOME/CODEX_HOME) instead of silent drop', async () => {
     const { store } = await loaded();
     const spec = store.findConfigField('env')!;

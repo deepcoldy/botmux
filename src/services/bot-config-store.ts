@@ -1251,7 +1251,7 @@ async function applyConfigFieldInternal(
       syncModelMemory = true;
     }
     if (clearedRemoteOptions.modelBackendVariant || spec.configKey === 'modelBackendVariant') {
-      committedModelBackendVariant = entry.modelBackendVariant;
+      committedModelBackendVariant = entry.modelBackendVariant ?? undefined;
       syncModelBackendVariantMemory = true;
     }
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
@@ -1354,10 +1354,11 @@ async function applyConfigFieldInternal(
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
-      && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model') {
-    // qoderPermissionMode / reasoningEffort / model memory is published in commit
-    // order via onCommitted. A delayed older write must not resurrect a value a
-    // newer concurrent commit already changed.
+      && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model'
+      && spec.configKey !== 'modelBackendVariant') {
+    // qoderPermissionMode / reasoningEffort / model / modelBackendVariant memory
+    // is published in commit order via onCommitted. A delayed older write must
+    // not resurrect a value a newer concurrent commit already changed.
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     if (spec.configKey === 'replyCardRecap') {
@@ -1381,6 +1382,10 @@ async function applyConfigFieldInternal(
     // The committed model is published in commit order via onCommitted
     // (committedModel); a delayed older model write must not clobber a newer
     // base/tier switch in live memory after the lock releases.
+  } else if (spec.configKey === 'modelBackendVariant') {
+    // The committed backend variant is likewise published only via onCommitted
+    // (committedModelBackendVariant); a post-lock enum/null assignment here
+    // could invert a newer value/clear commit (TraeX/remote-runner interleaving).
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
