@@ -1314,6 +1314,22 @@ describe('one reply card per turn', () => {
     expect(buildTurnReplyCard(store.read(key)!, presentation)).not.toContain(silentReceipt());
   });
 
+  it('shrinks the card to a receipt once the answer went out apart, keeping progress in the collapsed activity', () => {
+    const base = { ...key, version: 1 as const, mode: 'unified' as const, chatId: 'oc_test', rootId: 'om_root', createdAtMs: 1,
+      phase: 'completed' as const, durationMs: 3000, progress: ['earlier note', 'latest note'], tools: [], externalFinal: true };
+    const elements = (over: object) => JSON.parse(buildTurnReplyCard({ ...base, ...over } as any,
+      { showProcess: true, showToolResults: false, canStop: false })).body.elements as any[];
+    const receipt = elements({ answerApart: true });
+    expect(receipt.map(e => e.element_id).filter((id: string) => id?.startsWith('botmux_turn_')))
+      .toEqual(['botmux_turn_status', 'botmux_turn_process']);
+    expect(receipt.find(e => e.element_id === 'botmux_turn_process')).toMatchObject({ expanded: false });
+    expect(JSON.stringify(receipt)).toContain('latest note');
+    // Still running, or another reason for the separate message: unchanged.
+    for (const over of [{ answerApart: true, phase: 'working' }, {}]) {
+      expect(elements(over).find(e => e.element_id === 'botmux_turn_progress_0')?.content).toContain('latest note');
+    }
+  });
+
   it('does not set a refresh flag when externalFinal is marked before the terminal settles', async () => {
     await store.update(key, { kind: 'start' }, io);
     await store.noteExternalFinal(key, input.chatId);

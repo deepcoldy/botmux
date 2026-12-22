@@ -557,6 +557,60 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 
+  it.each([
+    { option: true, shown: true, apart: true },
+    { option: false, shown: true, apart: false },
+    // Nothing on screen yet: the answer card itself is the new message.
+    { option: true, shown: false, apart: false },
+  ])('sends the final apart only when asked to and a card is already on screen ($option/$shown)', async ({ option, shown, apart }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-apart-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessage: option,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      if (shown) await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      const send = (kind: string, text: string) => runCaptureCli(['send', '--no-mention', '--response-kind', kind, text], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      if (shown) {
+        // Progress keeps updating the card either way.
+        const progress = await send('progress', 'Still working');
+        expect(progress.status, String(progress.stderr)).toBe(0);
+        expect(store.read(key)!.lastCard).toContain('Still working');
+      }
+      const result = await send('final', 'The answer');
+      expect(result.status, String(result.stderr)).toBe(0);
+      const sent = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      expect(sent).toHaveLength(1);
+      expect(sent[0].includes('"method":"PATCH"')).toBe(shown && !apart);
+      const record = store.read(key)!;
+      if (apart) {
+        expect(sent[0]).toContain('The answer');
+        expect(record).toMatchObject({ messageId: 'om_shown', externalFinal: true, answerApart: true });
+        expect(record.finalCard).toBeUndefined();
+        expect(record.lastCard).not.toContain('The answer');
+      } else {
+        expect(record).toMatchObject({ finalDelivered: true, finalText: 'The answer' });
+        expect(record.externalFinal).toBeUndefined();
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 150_000);
+
   it('sends a Claude answer card with only the steps of its own turn', async () => {
     const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));
     const dataDir = join(root, 'data');

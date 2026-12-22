@@ -465,10 +465,10 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
-import { ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
@@ -49694,6 +49694,33 @@ function deliverFinalOutput(
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
             ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
+      const { replyCardFinalAsNewMessage } = getBot(ds.larkAppId).config;
+      let answerApart = false;
+      let answeredMessageId: string | undefined;
+      if (replyCardFinalAsNewMessage && !managedReceiver && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
+        && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+        try {
+          const record = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+          answerApart = replyCardAnswerGoesApart({ replyCardFinalAsNewMessage }, record);
+          // The answer is already out as its own message (often the model's own send):
+          // neither send it again nor edit it into the card.
+          // Receipts stay on that message; without its id, the card stands in, and a card
+          // whose own id is unknown leaves the send ledger.
+          const priorMessageId = record?.externalFinal
+            ? record.externalFinalMessageId ?? record.messageId
+              ?? new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+                larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+              })?.messageId
+            : undefined;
+          if (answerApart && priorMessageId) {
+            answerApart = false;
+            answeredMessageId = priorMessageId;
+          }
+        } catch (error) {
+          // The answer may be out already; if not, the card update below reports this itself.
+          logger.warn(`[${t}] reply-card record: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       const sendFinal = (content: string) => scopedReply(
         content,
         providerOutput.msgType,
@@ -49751,7 +49778,7 @@ function deliverFinalOutput(
           const recoveredTransport = outputControl.readTransport?.(`text:${fallbackMentionlessUuid}`)
             ?? outputControl.readTransport?.(`text:${fallbackTextUuid}`);
           if (recoveredTransport?.msgType === 'text') {
-            const fromUnifiedCard = !handoff && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+            const fromUnifiedCard = !answerApart && !handoff && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy';
             activePlainTextFallback = {
               text: recoveredTransport.content,
               uuid: recoveredTransport.providerUuid,
@@ -49770,7 +49797,7 @@ function deliverFinalOutput(
         && knownUnifiedReceiptRecord?.messageId === knownFinalReceipt.messageId
         && knownUnifiedReceiptRecord.finalDelivered === true
         && replyCardIsTerminal(knownUnifiedReceiptRecord);
-      const willTryUnifiedReply = !activePlainTextFallback
+      const willTryUnifiedReply = !activePlainTextFallback && !answerApart && !answeredMessageId
         && !(recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff || substituteOwnerDelivery)
         && !managedReceiver && (!msg.kind || msg.kind === 'bridge')
         && (!knownFinalReceipt || canReuseKnownUnifiedRecord);
@@ -49801,7 +49828,7 @@ function deliverFinalOutput(
             : undefined;
           // Unified cards persist their own image downgrade. Managed VC replies
           // retain their audited payload; only legacy replies use this fallback.
-          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
+          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? answeredMessageId ?? await (managedReceiver
             ? sendFinal(providerOutput.content)
             : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
         } catch (cardErr) {
@@ -49947,6 +49974,12 @@ function deliverFinalOutput(
             logger.warn(`[${t}] Could not reconcile unified reply card after plain-text fallback: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
           }
         }
+      }
+      // A replay repeats this: the first attempt may have died before the card was settled.
+      if ((answerApart || answeredMessageId) && messageId) {
+        await closeReplyCardForSeparateAnswer(ds, msg, messageId, isStillOwned).catch(error => {
+          logger.warn(`[${t}] reply-card receipt: ${error instanceof Error ? error.message : String(error)}`);
+        });
       }
       // Only the main card can carry effortMenu. Background recovery builds a
       // separate auxiliary card, and file / plain-text replies have no interactive

@@ -73,6 +73,12 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** This turn's final went out as a separate message in the same chat (for
    * example to notify others), so a completed turn needs no summary card. */
   externalFinal?: boolean;
+  /** That separate message is this bot's policy (`replyCardFinalAsNewMessage`), so
+   * the card is only a receipt: earlier progress stays in the collapsed activity. */
+  answerApart?: boolean;
+  /** The automatic answer sent apart. A replayed final keeps its receipts on this
+   * message, not on the card. */
+  externalFinalMessageId?: string;
   chatId: string;
   rootId: string;
   phase: ReplyCardPhase;
@@ -231,6 +237,16 @@ export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>):
 /** Task-progress boundary of this card's own turn; admission time until it starts. */
 export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'startedAtMs' | 'createdAtMs'>): number {
   return record.startedAtMs ?? record.createdAtMs;
+}
+
+/** Editing a card notifies nobody. With `replyCardFinalAsNewMessage` an answer
+ * therefore skips a card that is already on screen; a card not sent yet is itself
+ * a new message, and one that already holds the answer keeps it. */
+export function replyCardAnswerGoesApart(
+  config: { replyCardFinalAsNewMessage?: boolean }, record: TurnReplyCardRecord | undefined,
+): boolean {
+  return config.replyCardFinalAsNewMessage === true && !!record && !record.withdrawn
+    && (!!record.messageId || !!record.pendingCreate) && !record.finalCard;
 }
 
 export interface TurnReplyCardTransport {
@@ -395,13 +411,15 @@ export class TurnReplyCardStore {
    * produces identical text (an unresolved Ask makes externalFinal a no-op for
    * the body). Dropping it would let recover skip the PATCH and clear the
    * evidence, so preserve the intent as forceRepublish. */
-  async noteExternalFinal(key: TurnReplyCardKey, chatId: string): Promise<boolean> {
+  async noteExternalFinal(key: TurnReplyCardKey, chatId: string, answerApart = false, messageId?: string): Promise<boolean> {
     if (!this.read(key)) return false;
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
       if (!record || record.chatId !== chatId || record.finalCard || record.withdrawn) return false;
       if (record.externalFinal) return true;
       record.externalFinal = true;
+      if (answerApart) record.answerApart = true;
+      if (messageId) record.externalFinalMessageId = messageId;
       if (record.messageId && replyCardIsTerminal(record)) {
         if (record.pendingPatch && record.pendingPatch.content === record.lastCard) {
           record.forceRepublish = true;
@@ -538,8 +556,13 @@ export class TurnReplyCardStore {
         let reconciledDeliveredFinal = false;
         const reconcilablePhase = record.failureFinal !== true
           && (record.phase === 'ambiguous' || record.phase === 'queued'
-            || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
-        if (event.finalDelivery || (record.finalDelivered === true && record.finalCard && reconcilablePhase)) {
+            || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase))
+            // The model sent the answer apart itself and the turn's end was never seen:
+            // no answer will land on this card, so it would read as working for good.
+            || (record.phase === 'working' && record.answerApart === true && event.finalDelivery === 'external'));
+        // On the card itself, or as the separate message whose id is on record.
+        const answerDelivered = (record.finalDelivered === true && !!record.finalCard) || !!record.externalFinalMessageId;
+        if (event.finalDelivery || (answerDelivered && reconcilablePhase)) {
           if (event.finalDelivery === 'external') record.externalFinal = true;
           if ((event.finalDelivery === 'card' || record.finalDelivered === true) && record.finalCard) {
             record.finalDelivered = true;

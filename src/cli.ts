@@ -297,7 +297,7 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardAnswerGoesApart, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
@@ -7981,9 +7981,14 @@ async function noteTurnFinalOutsideReplyCard(
   chatId: string, reachesTurn: boolean,
 ): Promise<boolean> {
   if (!reachesTurn) return false;
+  let answerApart = false;
+  try {
+    const { getBot } = await import('./bot-registry.js');
+    answerApart = getBot(key.larkAppId).config.replyCardFinalAsNewMessage === true;
+  } catch { /* an early replay runs before bots are loaded; the plain mark is enough */ }
   try {
     const store = new TurnReplyCardStore(resolveDataDir());
-    if (!await store.noteExternalFinal(key, chatId)) return false;
+    if (!await store.noteExternalFinal(key, chatId, answerApart)) return false;
     const record = store.read(key);
     return !!record?.messageId && !!record.publishPending && replyCardIsTerminal(record);
   } catch (error) {
@@ -19051,7 +19056,9 @@ async function cmdSend(
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
         && !containsLarkAtTag(customCardPayload)
         && (effectiveResponseKind === 'final' || (imageKeys.length === 0 && files.length === 0 && videoAttachments.length === 0));
-      const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
+      const turnRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
+      const replyRecord = effectiveResponseKind === 'final' && replyCardAnswerGoesApart(getBot(appId).config, turnRecord)
+        ? undefined : turnRecord;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
         // 本轮卡片（上一次 send 建的）只有在可证明仍落在本会话自己的话题时，才登记为

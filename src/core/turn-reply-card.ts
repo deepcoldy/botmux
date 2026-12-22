@@ -907,6 +907,16 @@ export async function repaintAnsweredReplyCard(
     { dispatchAttempt: msg.dispatchAttempt, owns, settledEarlier: true });
 }
 
+/** The answer just went out as its own message: turn the card into its receipt. A
+ * running turn repaints it at its terminal; one that already ended needs it now. */
+export async function closeReplyCardForSeparateAnswer(
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number }, answerMessageId: string, owns: () => boolean,
+): Promise<void> {
+  const marked = await new TurnReplyCardStore(config.session.dataDir)
+    .noteExternalFinal(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, true, answerMessageId);
+  if (marked) await repaintAnsweredReplyCard(ds, msg, owns);
+}
+
 /** UI retirement never asserts native task failure or changes task settlement. */
 export async function retireReplyCardDisplay(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; message?: string; silent?: boolean; preserveCot?: boolean;
