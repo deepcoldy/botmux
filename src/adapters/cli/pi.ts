@@ -144,18 +144,25 @@ export function piTurnBoundaryExtensionFileName(source: string = PI_TURN_BOUNDAR
   return `pi-turn-boundary-extension.${hash}.js`;
 }
 
+/** Ownership trust shared by directory-chain and leaf checks: the entry must be
+ *  owned by this effective uid OR by the trusted superuser (root). A root-owned
+ *  read-only extension is safe to load even when the loader runs as another uid
+ *  (e.g. a root-materialized 0444 file read by an unprivileged process). */
+export function ownerIsTrusted(ownerUid: number, uid: number | undefined): boolean {
+  return uid === undefined || ownerUid === uid || ownerUid === 0;
+}
+
 /** Whether the materialized leaf is a trusted real file holding exactly the
- *  embedded source. It must be a non-symlink regular file owned by this process
- *  uid and have no group/other write bit: a correct-content leaf owned by another
- *  user (or world-writable) can be rewritten after we return and before pi loads
- *  it, so content alone is insufficient. Fail closed for any mismatch. */
+ *  embedded source. It must be a non-symlink regular file with no group/other
+ *  write bit, owned by this effective uid or root. A correct-content leaf owned
+ *  by another non-root user (or world-writable) can be rewritten after we return
+ *  and before pi loads it, so content alone is insufficient. Fail closed. */
 function isVerifiedExtensionLeaf(extPath: string): boolean {
   try {
     const st = lstatSync(extPath); // lstat: never follow a symlink at the leaf
     if (!st.isFile() || st.isSymbolicLink()) return false;
     if (readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) return false;
-    const uid = effectiveProcessUid();
-    if (uid !== undefined && st.uid !== uid) return false;
+    if (!ownerIsTrusted(st.uid, effectiveProcessUid())) return false;
     if ((st.mode & 0o022) !== 0) return false;
     return true;
   } catch {
@@ -188,7 +195,7 @@ function directoryTrust(st: Stats, uid: number | undefined): 'ok' | 'untrusted' 
   if (!st.isDirectory() || st.isSymbolicLink()) return 'untrusted';
   // Ownership first: a foreign owner can always rename/chmod entries in its own
   // directory, so mode bits alone cannot make it safe. Root is the trusted superuser.
-  if (uid !== undefined && st.uid !== uid && st.uid !== 0) return 'untrusted';
+  if (!ownerIsTrusted(st.uid, uid)) return 'untrusted';
   const groupOtherWritable = (st.mode & 0o022) !== 0;
   if (!groupOtherWritable) return 'ok';
   // Group/other write is acceptable only for a sticky directory (rename/delete
@@ -221,7 +228,10 @@ const MAX_CHAIN_DEPTH = 1024;
  * (HOME, custom root, `pi-skills`, OS dirs) is validate-only: an untrusted
  * ancestor makes us refuse without chmod'ing user/system directories.
  */
-function ensureTrustedExtensionDir(extDir: string): ChainResult {
+function ensureTrustedExtensionDir(
+  extDir: string,
+  mkdirImpl: typeof mkdirSync = mkdirSync,
+): ChainResult {
   const uid = effectiveProcessUid();
   const abs = resolve(extDir);
   if (!abs.startsWith(sep)) return 'untrusted';
@@ -248,11 +258,18 @@ function ensureTrustedExtensionDir(extDir: string): ChainResult {
     } catch {
       // Missing component: every ancestor already verified → create just this one.
       try {
-        mkdirSync(cur, { mode: 0o755 });
+        mkdirImpl(cur, { mode: 0o755 });
+      } catch (err) {
+        // A concurrent creator may have won the race between lstat and mkdir
+        // (EEXIST). That is not an unwritable root: re-stat and run the same
+        // trust check on the entry the other creator produced.
+        if ((err as NodeJS.ErrnoException | null)?.code !== 'EEXIST') return 'unwritable';
+      }
+      try {
+        st = lstatSync(cur);
       } catch {
         return 'unwritable';
       }
-      continue;
     }
     if (directoryTrust(st, uid) === 'ok') continue;
     // The botmux-self-built final extensions DIRECTORY may be tightened when it is
@@ -307,12 +324,14 @@ function writeAndVerifyExtension(extDir: string, fileName: string, writeExtensio
  *  boundary, not a degraded timeout-backstop path). */
 export function materializePiTurnBoundaryExtension(
   writeExtension: ExtensionWriter = atomicWriteFileSync,
+  deps?: { mkdir?: typeof mkdirSync },
 ): string | undefined {
+  const mkdirImpl = deps?.mkdir ?? mkdirSync;
   const fileName = piTurnBoundaryExtensionFileName();
 
   const primaryHome = canonicalPiHomeDir();
   const primaryDir = join(primaryHome, 'pi-skills', 'extensions');
-  const primaryTrust = ensureTrustedExtensionDir(primaryDir);
+  const primaryTrust = ensureTrustedExtensionDir(primaryDir, mkdirImpl);
   if (primaryTrust === 'ok') {
     const primary = writeAndVerifyExtension(primaryDir, fileName, writeExtension);
     if (primary) return primary;
@@ -323,11 +342,22 @@ export function materializePiTurnBoundaryExtension(
   // Availability fallback: a botmux-managed pi-skills tree under the data root.
   const dataRoot = canonicalSessionDataDir();
   const fallbackDir = join(dataRoot, 'pi-skills', 'extensions');
-  if (ensureTrustedExtensionDir(fallbackDir) === 'ok') {
+  if (ensureTrustedExtensionDir(fallbackDir, mkdirImpl) === 'ok') {
     const fallback = writeAndVerifyExtension(fallbackDir, fileName, writeExtension);
     if (fallback) return fallback;
   }
   return undefined;
+}
+
+/** Per-spawn read-only root for the EXACT extension directory that was selected
+ *  and verified. The worker feeds this through `CliAdapter.sandboxReadonlyPaths`,
+ *  so the sandbox authorizes/binds only this concrete path (pi/omp only) instead
+ *  of a broad static `<sessionDataDir>/pi-skills` rule that a pre-planted symlink
+ *  could redirect to a secret target even when the fallback is unused. Returns an
+ *  empty list when no verified extension could be resolved (buildArgs then throws). */
+export function piTurnBoundaryExtensionReadonlyRoots(): string[] {
+  const ext = piTurnBoundaryExtensionPath();
+  return ext ? [dirname(ext)] : [];
 }
 
 /**
@@ -596,6 +626,10 @@ export function createPiAdapter(
     authPaths: ['~/.pi/agent'],
     resolvedBin: bin,
     detectModels: discoverPiLocalModels,
+    // Grant only the concretely selected + verified extension directory for this
+    // spawn (covers the data-root fallback without a broad static <sd>/pi-skills
+    // rule that a symlink could redirect).
+    sandboxReadonlyPaths: () => piTurnBoundaryExtensionReadonlyRoots(),
 
     buildArgs({
       sessionId,

@@ -57,7 +57,7 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
@@ -3178,6 +3178,18 @@ describe('pi buildArgs', () => {
     }
   });
 
+  it('trusts root-owned entries for any effective uid but rejects foreign non-root owners', () => {
+    // Leaf/dir ownership rule is shared: root (uid 0) is the trusted superuser,
+    // so a root-owned 0444 extension is loadable by an unprivileged loader; a
+    // foreign non-root owner (e.g. nobody) is never trusted even with mode 0755.
+    expect(ownerIsTrusted(0, 65534)).toBe(true);
+    expect(ownerIsTrusted(0, 1000)).toBe(true);
+    expect(ownerIsTrusted(1000, 1000)).toBe(true);
+    expect(ownerIsTrusted(65534, 0)).toBe(false);
+    expect(ownerIsTrusted(65534, 1000)).toBe(false);
+    expect(ownerIsTrusted(1000, undefined)).toBe(true);
+  });
+
   it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
     // Kimi finding: an ancestor-walk capped at 64 iterations could stop before the
     // filesystem root and miss a world-writable ancestor ~72 levels up, letting
@@ -3203,10 +3215,12 @@ describe('pi buildArgs', () => {
     }
   });
 
-  it('grants the data-root fallback pi-skills path read-only in the sandbox policy', () => {
+  it('does not statically grant <data>/pi-skills (avoids a pre-planted symlink bind)', () => {
+    // A broad unconditional <sessionDataDir>/pi-skills rule would bind a
+    // pre-planted symlink target for every CLI even when the fallback is unused.
     const fence = process.env.__TEST_DATA_DIR_FENCE;
     expect(fence).toBeTruthy();
-    const customRoot = mkdtempSync(join(fence!, 'pi-fallback-policy-'));
+    const customRoot = mkdtempSync(join(fence!, 'pi-no-static-grant-'));
     const dataDir = join(customRoot, 'data');
     const policy = buildFsPolicy({
       platform: 'linux',
@@ -3215,14 +3229,95 @@ describe('pi buildArgs', () => {
       botmuxHome: customRoot,
       defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
       sessionDataDir: dataDir,
-      sessionId: 'sess-pi-fallback',
-      workingDir: join(fence!, 'pi-fallback-proj'),
+      sessionId: 'sess-pi-nostatic',
+      workingDir: join(fence!, 'pi-nostatic-proj'),
       currentAppId: 'cli_self',
       botHome: join(customRoot, 'bots', 'cli_self'),
       cliId: 'pi',
     } as Parameters<typeof buildFsPolicy>[0]);
-    const fallbackExt = join(dataDir, 'pi-skills', 'extensions', 'x.js');
-    expect(accessForPath(policy.rules, fallbackExt).access).toBe('readOnly');
+    // No broad readOnly rule: the path is either unmatched ('none') or denied by
+    // a deeper data-root rule — in neither case is it bind-readable as a dir.
+    const access = accessForPath(policy.rules, join(dataDir, 'pi-skills', 'extensions', 'x.js')).access;
+    expect(access).not.toBe('readOnly');
+  });
+
+  it('grants only the adapter-declared verified extension dir via readonlyRoots', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-precise-grant-'));
+    const dataDir = join(customRoot, 'data');
+    // Simulate the precise path the pi adapter declares for this spawn.
+    const verifiedDir = join(dataDir, 'pi-skills', 'extensions');
+    mkdirSync(verifiedDir, { recursive: true });
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: customRoot,
+      osUserHomeDir: customRoot,
+      botmuxHome: customRoot,
+      defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+      sessionDataDir: dataDir,
+      sessionId: 'sess-pi-precise',
+      workingDir: join(fence!, 'pi-precise-proj'),
+      currentAppId: 'cli_self',
+      botHome: join(customRoot, 'bots', 'cli_self'),
+      cliId: 'pi',
+      readonlyRoots: [verifiedDir],
+    } as Parameters<typeof buildFsPolicy>[0]);
+    expect(accessForPath(policy.rules, join(verifiedDir, 'x.js')).access).toBe('readOnly');
+  });
+
+  it('pi/omp adapters declare only the resolved extension directory as a sandbox readonly root', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-adapter-roots-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      const pi = createPiAdapter('/bin/pi');
+      const resolved = piTurnBoundaryExtensionPath()!;
+      const roots = pi.sandboxReadonlyPaths?.() ?? [];
+      expect(roots.length).toBe(1);
+      // Exactly the directory of the selected+verified extension (source runtime
+      // resolves to the sibling src/adapters/cli dir; compiled to pi-skills).
+      expect(roots[0]).toBe(dirname(resolved));
+      expect(isAbsolute(roots[0])).toBe(true);
+
+      const omp = createOhMyPiAdapter('/bin/omp');
+      const ompRoots = omp.sandboxReadonlyPaths?.() ?? [];
+      expect(ompRoots.length).toBe(1);
+      expect(ompRoots[0]).toBe(dirname(resolved));
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies mkdir EEXIST as a won race and re-validates instead of unwritable', () => {
+    // Deterministic fault injection via the mkdir seam: the lstat→mkdir gap loses
+    // to a concurrent creator. The injected mkdir really creates the entry then
+    // throws EEXIST, so the function must re-stat and run the same trust check and
+    // still succeed (rather than classifying EEXIST as an unwritable root).
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-eexist-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const eexistMkdir = ((p: string, opts?: Parameters<typeof mkdirSync>[1]) => {
+      try { mkdirSync(p, opts); } catch { /* the concurrent creator made it */ }
+      const err = new Error('EEXIST') as NodeJS.ErrnoException;
+      err.code = 'EEXIST';
+      throw err;
+    }) as typeof mkdirSync;
+    try {
+      const result = materializePiTurnBoundaryExtension(undefined, { mkdir: eexistMkdir });
+      expect(result).toBeTruthy();
+      expect(existsSync(result!)).toBe(true);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
   });
 
   it('falls back to the data-root pi-skills when the home root is not writable (non-root)', () => {

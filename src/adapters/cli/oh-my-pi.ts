@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { resolveCommand } from './registry.js';
 import type { CliAdapter, PtyHandle, StructuredBridgeSpec } from './types.js';
@@ -237,6 +237,12 @@ export function createOhMyPiAdapter(
     bridgeSpec: ompBridgeSpec,
     authPaths: ['~/.omp/agent'],
     resolvedBin: bin,
+    // Precise per-spawn grant for the selected + verified extension dir (same
+    // rationale as the pi adapter: no broad static <sd>/pi-skills symlink exposure).
+    sandboxReadonlyPaths: () => {
+      const ext = resolveExtensionPath();
+      return ext ? [dirname(ext)] : [];
+    },
     async detectModels(options) {
       return detectModelsViaExec(
         bin,
