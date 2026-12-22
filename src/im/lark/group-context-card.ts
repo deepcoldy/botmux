@@ -1,5 +1,5 @@
 import { REPLY_CARD_FOOTER_ELEMENT_ID, REPLY_CARD_FOOTER_MARKER } from './reply-card-footer-signature.js';
-import { REPLY_FOOTER_SESSION_NAME_DELIMITER } from '../../services/reply-card-render.js';
+import { REPLY_FOOTER_SESSION_NAME_DELIMITER, repairReplyFooterSessionName } from '../../services/reply-card-render.js';
 import { messages as zhMessages } from '../../i18n/zh.js';
 import { messages as enMessages } from '../../i18n/en.js';
 
@@ -63,7 +63,7 @@ export function hasTrailingGroupContextMediaPurposeMarker(value: string): boolea
  * B→A flattening cannot distinguish an arbitrary custom-brand footer from an
  * ordinary footerless body paragraph carrying the same purpose. */
 function stampFooterPurposeCarrier(value: string, marker: string): string {
-  const content = value.replace(PURPOSE_CARRIER, '');
+  const content = repairReplyFooterSessionName(value).replace(PURPOSE_CARRIER, '');
   const closing = /<\/font>\s*$/.exec(content);
   const end = closing?.index ?? content.length;
   let head = content.slice(0, end);
