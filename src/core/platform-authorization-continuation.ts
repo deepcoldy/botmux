@@ -95,6 +95,11 @@ export function createPlatformAuthorizationContinuation(deps: {
   const keyOf = (wait: Pick<Wait, 'ds' | 'turnId' | 'requestId'>) =>
     JSON.stringify([wait.ds.larkAppId, wait.ds.session.sessionId, wait.turnId, wait.requestId]);
 
+  function sameTurn(a: Wait, b: Wait): boolean {
+    return a.ds.larkAppId === b.ds.larkAppId && a.ds.session.sessionId === b.ds.session.sessionId
+      && a.turnId === b.turnId;
+  }
+
   function retire(key: string, state: RetiredContinuationState, submitted = false): void {
     if (closed) return;
     const previous = retired.get(key);
@@ -210,8 +215,9 @@ export function createPlatformAuthorizationContinuation(deps: {
       // Refresh resumed after the wait left the map. Only its own deadline
       // retirement may still produce the uncertain card; replacement by a newer
       // request (or another supersession) stays silent.
-      if (wait.deadlineRetired) await finishWait(wait, 'unconfirmed');
-      else drop(wait, 'terminated');
+      if (wait.deadlineRetired && ![...waits.values()].some(other => sameTurn(other, wait))) {
+        await finishWait(wait, 'unconfirmed');
+      }
       return;
     }
     // Still the owner but the boundary passed: report the uncertain result.
@@ -325,7 +331,7 @@ export function createPlatformAuthorizationContinuation(deps: {
           if (deferStart) (existing.pendingDeliveries ??= new Set<object>()).add(input);
           return true;
         }
-        drop(existing, 'terminated');
+        expireWait(existing);
         return false;
       }
       const prev = retired.get(key);
@@ -334,8 +340,7 @@ export function createPlatformAuthorizationContinuation(deps: {
         || !wait.isCurrent()) return false;
       // 仅按需绑定的 Lark 请求保留同轮未覆盖的等待，其他入口沿用原替换逻辑。
       for (const other of [...waits.values()]) {
-        if (other.ds.larkAppId === wait.ds.larkAppId && other.ds.session.sessionId === wait.ds.session.sessionId
-          && other.turnId === wait.turnId) {
+        if (sameTurn(other, wait)) {
           const tools = wait.tools;
           if (wait.preserveWiderWait && tools && other.tools?.some(tool => !tools.includes(tool)) && current(other)) return false;
           // A different request id supersedes this wait. Its deadlineRetired

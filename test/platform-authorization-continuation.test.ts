@@ -139,6 +139,36 @@ describe('platform authorization continuation', () => {
     expect(controller.size()).toBe(0);
   });
 
+  it('settles a refreshed wait when a duplicate registration crosses the deadline after the sweep', async () => {
+    const now = vi.fn(() => Date.now());
+    controller = createPlatformAuthorizationContinuation({ now, continueAfter: continueAfter as any });
+    continueAfter.mockResolvedValue('turn_in_progress');
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(completeCard).not.toHaveBeenCalled();
+
+    // The sweep sees a live wait, but the same-key lookup reaches its deadline.
+    now.mockReturnValueOnce(399_999).mockReturnValue(400_000);
+    expect(register(async () => ready())).toBe(false);
+    expect(completeCard).toHaveBeenCalledExactlyOnceWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('keeps a late refresh silent if a new request owns the turn after expiry', async () => {
+    let release!: (ok: boolean) => void;
+    refresh.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(controller.size()).toBe(0);
+
+    expect(register(async () => pending(), { requestId: 'cr_2', deferStart: true })).toBe(true);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(1);
+  });
+
   it('reports an uncertain completion when retryable dispatch lasts until the wait window expires', async () => {
     continueAfter.mockResolvedValue('turn_in_progress');
     const status = vi.fn(async () => ready());
