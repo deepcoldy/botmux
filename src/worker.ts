@@ -2,7 +2,7 @@
 import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
 import { isTMatesSelection } from './adapters/tmates/selection.js';
 import { resolveRunnerPath } from './adapters/cli/runner-path.js';
-import { isStandaloneBinary, resolveCliSpawn } from './core/self-spawn.js';
+import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -216,7 +216,7 @@ import {
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
 import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
-import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
+import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
 import { pluginsHome } from './core/plugins/paths.js';
@@ -51045,9 +51045,11 @@ async function spawnCliBody(
     } catch { /* The optional artifact directory must not gate CLI startup. */ }
     return undefined;
   })();
-  const botmuxInstallRoot = isStandaloneBinary()
-    ? undefined
-    : canonicalPolicyPath(dirname(dirname(fileURLToPath(import.meta.url))));
+  const sandboxInstallLayout = resolveSandboxInstallLayout({
+    workerModuleUrl: import.meta.url,
+    canonicalize: canonicalPolicyPath,
+  });
+  const botmuxInstallRoot = sandboxInstallLayout.installRoot;
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
     : '';
@@ -54608,8 +54610,21 @@ async function spawnCliBody(
     };
     userPaths.readWrite = filterUserAllowsAgainstAtomcodeSeal(userPaths.readWrite, 'readWrite');
     userPaths.readOnly = filterUserAllowsAgainstAtomcodeSeal(userPaths.readOnly, 'readOnly');
+    // Standalone: an adapter whose resolvedBin IS the botmux binary
+    // (codex-app/dsh/… self-running runners) must not re-grant its parent dir —
+    // the binary is already granted as the exact installRoot file. Drop that
+    // self entry before dirname() so unrelated siblings stay hidden; genuine
+    // second-stage CLI bins survive.
+    const selfFilteredExecEntries = filterSelfBinaryExecEntries(
+      [cliAdapter.resolvedBin, ...sandboxInstallLayout.parentDirExecPaths, ...adapterExtraExecPaths],
+      {
+        standaloneBinary: sandboxInstallLayout.standaloneBinary,
+        installRoot: botmuxInstallRoot,
+        canonicalize: canonical,
+      },
+    );
     const execDirs = execEntriesWithCliIdentityShell(
-      [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths],
+      selfFilteredExecEntries,
       childEnv,
     )
       .filter((p): p is string => typeof p === 'string' && !!p)
@@ -54625,11 +54640,25 @@ async function spawnCliBody(
         if (!deniedHostCliRoots.length) return true;
         return !deniedHostCliRoots.some(root => dir === root || dir.startsWith(`${root}/`));
       });
+    // qodercli/codex-app are self-running adapters whose resolvedBin IS the
+    // botmux binary. The ~/.qoder/bin tree carve must follow the REAL
+    // second-stage CLI binary (sandboxExtraExecPaths), not the self binary: if
+    // a standalone botmux is installed under ~/.qoder/bin, deriving the carve
+    // from resolvedBin would re-open that whole directory and expose unrelated
+    // siblings. When the self binary is the only candidate, pass '' so the
+    // tree carve is empty (qoderIsolationPlan below still handles real layouts).
+    const carveSourceBin = selectCliExecutableCarveBin({
+      standaloneBinary: sandboxInstallLayout.standaloneBinary,
+      installRoot: botmuxInstallRoot,
+      resolvedBin: cliAdapter.resolvedBin,
+      extraExecPaths: adapterExtraExecPaths,
+      canonicalize: canonical,
+    });
     const execCarve = [
       ...buildCliExecutableReadCarveOuts({
         homeDir: sandboxHome,
         cliId: cliAdapter.id,
-        resolvedBin: canonical(cliAdapter.resolvedBin),
+        resolvedBin: carveSourceBin,
       }).map(canonical),
       ...(qoderIsolationPlan?.readOnlyCarveOutPaths ?? []),
     ];
@@ -54662,14 +54691,13 @@ async function spawnCliBody(
       try { mkdirSync(outbox, { recursive: true }); } catch { /* best-effort; prepareDirectSandbox retries */ }
     }
 
-    // The botmux install/checkout root (dir containing dist/ + node_modules).
-    // This module compiles to <checkout>/dist/worker.js, so `../../` from here is
-    // the checkout root. Exposed readOnly so `botmux` + claude hooks can exec
-    // `node <checkout>/dist/cli.js`.
-    // A development worktree may share dependencies through a node_modules
-    // symlink. Seatbelt resolves that link before matching policy rules, so the
-    // checkout grant alone does not cover the canonical dependency tree.
-    const botmuxDependencyRoot = botmuxInstallRoot ? canonical(join(botmuxInstallRoot, 'node_modules')) : undefined;
+    // Source/npm: expose the checkout root (dist/ + node_modules) readOnly so
+    // `node <checkout>/dist/cli.js` and hooks can load. A development worktree
+    // may share dependencies through a node_modules symlink; Seatbelt resolves
+    // that link before matching policy rules, so the checkout grant alone does
+    // not cover the canonical dependency tree. Standalone: installRoot is the
+    // exact real binary file, with no dependency directory or parent-bin grant.
+    const botmuxDependencyRoot = sandboxInstallLayout.dependencyRoot;
 
     // Pre-create the OWN writable dirs/files the sandboxed CLI creates on
     // demand, so they EXIST at spawn and survive the existence-filter below
@@ -55002,12 +55030,12 @@ async function spawnCliBody(
     // Non-code entries of a git checkout install root (.env, bots configs,
     // login state, .git, …) — hidden even though the root itself is read-only.
     const installRootMasksStartedAt = Date.now();
-    const installRootMasks = botmuxInstallRoot ? botmuxInstallRootMaskPaths(botmuxInstallRoot) : { paths: [] };
+    const installRootMasks = botmuxInstallRootMaskPaths(botmuxInstallRoot);
     const installRootMasksMs = Date.now() - installRootMasksStartedAt;
-    if (botmuxInstallRoot && installRootMasksMs >= 500) {
+    if (installRootMasksMs >= 500) {
       log(`[file-sandbox] listing untracked files of ${botmuxInstallRoot} took ${installRootMasksMs}ms`);
     }
-    if (botmuxInstallRoot && installRootMasks.fallbackReason) {
+    if (installRootMasks.fallbackReason) {
       log(`[file-sandbox] could not list untracked files of ${botmuxInstallRoot} (${installRootMasks.fallbackReason}); `
         + `masking the well-known credential names only`);
     }
