@@ -44,45 +44,53 @@ export function normalizeReplyFooterSessionName(value: unknown): string | undefi
     : text;
 }
 
+/** 页脚短 ID：原始 ID 和 IPC 快照共用此入口，禁止控制字符、页脚标记和 Markdown 注入。 */
+export function replyFooterShortSessionId(sessionId: unknown): string | undefined {
+  if (typeof sessionId !== 'string') return undefined;
+  const id = sessionId.trim();
+  if (/\p{Cc}/u.test(sessionId) || !/^[\p{L}\p{N}\p{Extended_Pictographic}._:-]+$/u.test(id)) return undefined;
+  return truncateUtf16WellFormed(id, 8);
+}
+
 export function replyFooterPresentation(
   footerPreferences: ReplyFooterPreferences, sessionId: unknown, sessionName?: unknown,
 ): ReplyCardPresentation {
   const presentation: ReplyCardPresentation = { footerPreferences };
   if (footerPreferences.replyFooterSession !== true) return presentation;
-  if (typeof sessionId === 'string') {
-    // 原始 ID 和 IPC 快照共用此入口，禁止控制字符、页脚标记和 Markdown 注入。
-    const id = sessionId.trim();
-    if (!/\p{Cc}/u.test(sessionId) && /^[\p{L}\p{N}\p{Extended_Pictographic}._:-]+$/u.test(id)) {
-      presentation.shortSessionId = truncateUtf16WellFormed(id, 8);
-    }
-  }
+  const shortSessionId = replyFooterShortSessionId(sessionId);
+  if (shortSessionId) presentation.shortSessionId = shortSessionId;
   const name = normalizeReplyFooterSessionName(sessionName);
   if (name) presentation.sessionName = name;
   return presentation;
 }
 
 /** 页脚里会话名两侧的不可见定界符。名字清洗时已去掉全部格式字符，定界符不会出现在名字里；
- *  它与 4 个 U+2063 的页脚签名标记之间总隔着空格或括号，不会连成签名。 */
+ *  它与 4 个 U+2063 的页脚签名标记之间总隔着空格，不会连成签名。名字紧挨页脚末尾的签名或
+ *  12 个以上 U+2063 的上下文标记时，右定界符后面跟着的是 4 个以上 U+2063，仍能认出。 */
 export const REPLY_FOOTER_SESSION_NAME_DELIMITER = '\u2063\u2063';
-const SESSION_NAME_SEGMENT_RE = /(?<!\u2063)\u2063\u2063(?!\u2063)[^\u2063]+\u2063\u2063 \(sid: ([^)]*)\)/g;
+// 名字两侧各 2 个 U+2063；名字里的 < > 已换成全角，不会跨出所在的 font 标签。
+// 兼容旧格式「名字 (sid: 短ID)」：已发出的卡片再次更新时照样能去名。
+const SESSION_NAME_SEGMENT_RE = /( · )?(?<!\u2063)\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)|(?=\u2063{4}|[^\u2063]|$))/g;
 const SESSION_NAME_SEGMENT_PROBE_RE = new RegExp(SESSION_NAME_SEGMENT_RE.source);
 
-/** 页脚会话段：名字必须和短 ID 一起出现，出口兜底才能只凭格式把名字去掉。 */
+/** 页脚会话段：有名字只显示名字，没有名字才显示短 ID。名字两侧带不可见定界符，
+ *  出口兜底凭它把名字换回短 ID。没有短 ID（会话 ID 不合规）时整段不显示。 */
 export function replyFooterSessionSegment(sessionName: string | undefined, shortSessionId: string | undefined): string {
   if (!shortSessionId) return '';
   if (!sessionName || sessionName === shortSessionId) return `sid: ${shortSessionId}`;
   const d = REPLY_FOOTER_SESSION_NAME_DELIMITER;
-  return `${d}${sessionName}${d} (sid: ${shortSessionId})`;
+  return `${d}${sessionName}${d}`;
 }
 
-/** 出口兜底：卡片要发到本会话所在群和话题以外时，把页脚元素里的会话名去掉、只留短 ID。
- *  只改 element_id 为 botmux_reply_footer 的元素；不是卡片 JSON 的内容原样返回。 */
-/** 只认带短 ID 的会话名标记；普通带签名的页脚（4 个 U+2063）不算。 */
+/** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。 */
 export function hasReplyFooterSessionName(content: string): boolean {
   return SESSION_NAME_SEGMENT_PROBE_RE.test(content);
 }
 
-export function stripReplyFooterSessionName(content: string): string {
+/** 出口兜底：卡片要发到本会话所在群和话题以外时，把页脚元素里的会话名换成短 ID
+ *  （旧格式自带短 ID；新格式用调用方给的 fallbackShortSessionId，没给就连同前面的分隔符整段去掉）。
+ *  只改 element_id 为 botmux_reply_footer 的元素；不是卡片 JSON 的内容原样返回。 */
+export function stripReplyFooterSessionName(content: string, fallbackShortSessionId?: string): string {
   if (!hasReplyFooterSessionName(content)) return content;
   let card: unknown;
   try { card = JSON.parse(content); } catch { return content; }
@@ -92,7 +100,10 @@ export function stripReplyFooterSessionName(content: string): string {
     if (!node || typeof node !== 'object') return;
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
-      const next = record.content.replace(SESSION_NAME_SEGMENT_RE, (_m, id: string) => `sid: ${id}`);
+      const next = record.content.replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
+        const shortId = id ?? fallbackShortSessionId;
+        return shortId ? `${sep ?? ''}sid: ${shortId}` : '';
+      });
       if (next !== record.content) { record.content = next; changed = true; }
     }
     for (const value of Object.values(record)) visit(value);

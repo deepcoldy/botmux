@@ -1274,7 +1274,7 @@ export function buildReplyCardFooter(opts: {
         { duration: duration(durationMs) }, opts.locale));
   }
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
-  // 名字可重复，总和短 ID 一起显示；名字等于短 ID 时只显示一次。
+  // 有名字只显示名字，没有名字退回短 ID；发出本会话话题时由出口兜底换回短 ID。
   const sessionSeg = replyFooterSessionSegment(
     policy.session ? normalizeReplyFooterSessionName(opts.presentation?.sessionName) : undefined,
     shortSessionId || undefined);

@@ -8,18 +8,26 @@ import {
 
 const card = buildCanonicalFinalReplyCard({ brand: "", markdown: "答复",
   presentation: replyFooterPresentation({ replyFooterSession: true }, "a1b2c3d4-rest", "接口改造") });
-const kept = (content: string) => content.includes("接口改造") && content.includes("sid: a1b2c3d4");
+const kept = (content: string) => content.includes("接口改造") && !content.includes("sid:");
 const stripped = (content: string) => !content.includes("接口改造") && content.includes("sid: a1b2c3d4");
 
 afterEach(() => clearReplyFooterSessionHome());
 
 describe("outbound reply-footer session name backstop", () => {
+  it("drops the name entirely when the registered session has no usable short ID", () => {
+    setReplyFooterSessionHome("oc_home", ["om_root"]);
+    const out = guardReplyFooterSessionName({ chatId: "oc_other" }, card, "interactive");
+    expect(out).not.toContain("接口改造");
+    expect(out).not.toContain("sid:");
+    expect(kept(guardReplyFooterSessionName({ chatId: "oc_home" }, card, "interactive"))).toBe(true);
+  });
+
   it("passes content through when no session home is registered (daemon)", () => {
     expect(guardReplyFooterSessionName({ chatId: "oc_other" }, card, "interactive")).toBe(card);
   });
 
   it("keeps the name only for the session chat and its known messages", () => {
-    setReplyFooterSessionHome("oc_home", ["om_root", undefined, "om_turn"]);
+    setReplyFooterSessionHome("oc_home", ["om_root", undefined, "om_turn"], "a1b2c3d4-rest");
     expect(kept(guardReplyFooterSessionName({ chatId: "oc_home" }, card, "interactive"))).toBe(true);
     expect(kept(guardReplyFooterSessionName({ messageId: "om_root" }, card, "interactive"))).toBe(true);
     expect(kept(guardReplyFooterSessionName({ messageId: "om_turn" }, card, "interactive"))).toBe(true);
@@ -31,7 +39,7 @@ describe("outbound reply-footer session name backstop", () => {
   });
 
   it("treats a message newly created in the session chat as home", () => {
-    setReplyFooterSessionHome("oc_home", ["om_root"]);
+    setReplyFooterSessionHome("oc_home", ["om_root"], "a1b2c3d4-rest");
     noteReplyFooterHomeMessage("oc_other", "om_elsewhere");
     noteReplyFooterHomeMessage("oc_home", "om_new_topic");
     expect(kept(guardReplyFooterSessionName({ messageId: "om_new_topic" }, card, "interactive"))).toBe(true);
@@ -39,7 +47,7 @@ describe("outbound reply-footer session name backstop", () => {
   });
 
   it("treats a reply to a home message, or one placed in the home chat, as home", () => {
-    setReplyFooterSessionHome("oc_home", ["om_root"]);
+    setReplyFooterSessionHome("oc_home", ["om_root"], "a1b2c3d4-rest");
     noteReplyFooterHomeReply("om_root", "om_card");
     noteReplyFooterHomeReply("om_foreign", "om_foreign_reply");
     noteReplyFooterHomeReply("om_foreign", "om_home_chat_reply", "oc_home");
@@ -51,7 +59,7 @@ describe("outbound reply-footer session name backstop", () => {
   });
 
   it("does not mistake an ordinary signed footer for a session name", () => {
-    setReplyFooterSessionHome("oc_home", []);
+    setReplyFooterSessionHome("oc_home", [], "a1b2c3d4-rest");
     const signed = buildCanonicalFinalReplyCard({ brand: "", markdown: "答复", executionDurationMs: 5000,
       presentation: replyFooterPresentation({ replyFooterSession: true }, "a1b2c3d4-rest") });
     expect(signed).toContain("\u2063\u2063\u2063\u2063");

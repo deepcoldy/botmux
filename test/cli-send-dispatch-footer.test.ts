@@ -398,12 +398,13 @@ describe('footer session name stays inside the session thread', () => {
     ['--into another topic', ['--into', 'om_other_root'], false],
   ];
   for (const [label, extra, keepsName] of cases) {
-    it(`${label}: ${keepsName ? 'name and short ID' : 'short ID only'}`, () => {
+    it(`${label}: ${keepsName ? 'name only' : 'short ID only'}`, () => {
       const { card } = runSend({ args: [...extra, '--no-mention', '公告正文'], binding: 'absent',
         replyFooterSession: true, sessionTitle: '接口改造' });
       const footer = footerText(card).replaceAll('\u2063', '');
       if (keepsName) {
-        expect(footer).toContain(`接口改造 (sid: ${sid})`);
+        expect(footer).toContain('接口改造');
+        expect(footer).not.toContain('sid:');
       } else {
         expect(footer).toContain(`sid: ${sid}`);
         expect(footer).not.toContain('接口改造');
@@ -468,7 +469,8 @@ describe('footer session name stays out of scheduled result targets and quoted c
     expect(JSON.stringify(quoted)).not.toContain(NAME);
     // 同一会话不带 --quote 时照常显示名字，确认上面的断言不是因为名字本来就没有。
     const plain = runSessionSend(session, turn, ['--no-mention', 'hello']);
-    expect(JSON.stringify(plain).replaceAll('\u2063', '')).toContain(`${NAME} (sid: sid_chat)`);
+    expect(JSON.stringify(plain)).toContain(`\u2063\u2063${NAME}\u2063\u2063`);
+    expect(JSON.stringify(plain)).not.toContain('sid_chat');
   }, 90_000);
 });
 
@@ -524,7 +526,7 @@ describe("unified reply card keeps the session name across progress and final", 
     };
     return { root, dataDir, turn, run };
   }
-  const named = (request: { body: unknown }) => JSON.stringify(request.body).replaceAll("\u2063", "").includes("接口改造 (sid: sid_u)");
+  const named = (request: { body: unknown }) => JSON.stringify(request.body).includes("\u2063\u2063接口改造\u2063\u2063");
 
   it("a final PATCH of the turn card created by an earlier progress send keeps the name", async () => {
     const env = unifiedEnv();

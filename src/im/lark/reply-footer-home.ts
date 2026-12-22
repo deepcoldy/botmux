@@ -1,20 +1,21 @@
-import { hasReplyFooterSessionName, stripReplyFooterSessionName } from '../../services/reply-card-render.js';
+import { hasReplyFooterSessionName, replyFooterShortSessionId, stripReplyFooterSessionName } from '../../services/reply-card-render.js';
 
 /**
  * Outbound backstop for the reply-footer session name. A `botmux send`
  * process registers where its session lives (its chat and the message IDs
  * known to sit in its own chat or topic). Every card leaving through
  * sendMessage / replyMessage / updateMessage / sendUserMessage to anywhere
- * else has the name removed from its footer element, keeping the short ID.
+ * else has the name in its footer element replaced by the session's short ID.
  * Unregistered processes (the daemon serves many sessions) pass content
  * through unchanged; their cross-destination route is sendPrivateReply,
  * which strips on its own.
  */
-interface ReplyFooterSessionHome { chatId: string; messageIds: Set<string> }
+interface ReplyFooterSessionHome { chatId: string; messageIds: Set<string>; shortSessionId?: string }
 let home: ReplyFooterSessionHome | undefined;
 
-export function setReplyFooterSessionHome(chatId: string, messageIds: Iterable<string | undefined>): void {
-  home = { chatId, messageIds: new Set([...messageIds].filter((id): id is string => typeof id === 'string' && id.length > 0)) };
+export function setReplyFooterSessionHome(chatId: string, messageIds: Iterable<string | undefined>, sessionId?: string): void {
+  home = { chatId, messageIds: new Set([...messageIds].filter((id): id is string => typeof id === 'string' && id.length > 0)),
+    shortSessionId: replyFooterShortSessionId(sessionId) };
 }
 
 export function clearReplyFooterSessionHome(): void {
@@ -32,7 +33,7 @@ function isHome(destination: ReplyFooterDestination): boolean {
 
 export function guardReplyFooterSessionName(destination: ReplyFooterDestination, content: string, msgType: string): string {
   if (!home || msgType !== 'interactive' || !hasReplyFooterSessionName(content)) return content;
-  return isHome(destination) ? content : stripReplyFooterSessionName(content);
+  return isHome(destination) ? content : stripReplyFooterSessionName(content, home.shortSessionId);
 }
 
 /** A message created in the home chat (e.g. a deferred topic root) is home too. */

@@ -100,7 +100,7 @@ describe('reply footer display policy', () => {
     expect(replyFooterPresentation(prefs, '123456😀z').shortSessionId).toBe('123456😀');
   });
 
-  it('shows the session name with the short ID, freezing both across the IPC snapshot', () => {
+  it('shows only the session name when there is one, freezing it across the IPC snapshot', () => {
     const prefs = { replyFooterSession: true };
     const presentation = replyFooterPresentation(prefs, 'a1b2c3d4-5678', '接口改造·v2');
     expect(presentation).toEqual({ footerPreferences: prefs, shortSessionId: 'a1b2c3d4', sessionName: '接口改造·v2' });
@@ -108,14 +108,16 @@ describe('reply footer display policy', () => {
     expect(snapshot.sessionName).toBe('接口改造·v2');
     const footer = buildReplyCardFooter({ ...opts, presentation: snapshot })!;
     const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
-    expect(visible).toContain(` · ${D}接口改造·v2${D} (sid: a1b2c3d4) · `);
+    expect(visible).toContain(` · ${D}接口改造·v2${D} · `);
+    expect(visible).not.toContain('sid:');
     expect(visible.indexOf('接口改造·v2')).toBeLessThan(visible.indexOf('<at id=ou_test>'));
-    // 名字必须和短 ID 一起出现（出口兜底按这个格式去名）；没有短 ID 时不显示名字。
+    // 有名字只显示名字；会话 ID 不合规、拿不到短 ID 时连名字也不显示（出口兜底要靠短 ID 换回）。
     expect(buildReplyCardFooter({ brand: '', presentation: replyFooterPresentation(prefs, undefined, '接口改造') })).toBeNull();
     const nameWithId = buildReplyCardFooter({ brand: '', presentation: snapshot })!;
-    expect(nameWithId.content).toBe(`<font color='grey'>${D}接口改造·v2${D} (sid: a1b2c3d4)${REPLY_CARD_FOOTER_MARKER}</font>`);
+    expect(nameWithId.content).toBe(`<font color='grey'>${D}接口改造·v2${D}${REPLY_CARD_FOOTER_MARKER}</font>`);
     const compact = buildReplyCardFooter({ ...opts, presentation: { ...snapshot, footerPreferences: { ...prefs, replyFooterCompact: true } } })!;
-    expect(compact.content).toContain(`${D}接口改造·v2${D} (sid: a1b2c3d4)`);
+    expect(compact.content).toContain(`${D}接口改造·v2${D}`);
+    expect(compact.content).not.toContain('sid:');
     // 名字和短 ID 相同时只显示一次。
     const same = buildReplyCardFooter({ brand: '', presentation: replyFooterPresentation(prefs, 'a1b2c3d4-5678', 'a1b2c3d4') })!;
     expect(same.content).toBe(`<font color='grey'>sid: a1b2c3d4${REPLY_CARD_FOOTER_MARKER}</font>`);
@@ -147,11 +149,32 @@ describe('reply footer display policy', () => {
     const snapshot = normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: { replyFooterSession: true }, sessionName: raw })!;
     expect(snapshot.sessionName).toBe(name);
     const footer = buildReplyCardFooter({ brand: '', presentation: { footerPreferences: { replyFooterSession: true }, shortSessionId: 'a1b2c3d4', sessionName: raw } })!;
-    expect(footer.content).toBe(`<font color='grey'>${D}${name}${D} (sid: a1b2c3d4)${REPLY_CARD_FOOTER_MARKER}</font>`);
+    expect(footer.content).toBe(`<font color='grey'>${D}${name}${D}${REPLY_CARD_FOOTER_MARKER}</font>`);
     expect(footer.content.split(REPLY_CARD_FOOTER_MARKER)).toHaveLength(2);
   });
 
-  it('strips only the footer session name from outbound cards, leaving the short ID and body intact', () => {
+  it('recognizes the name next to trailing invisible carriers and the legacy name-with-ID format', () => {
+    const footer = (content: string) => JSON.stringify({ body: { elements: [{ tag: 'markdown', element_id: 'botmux_reply_footer', content }] } });
+    const read = (card: string) => JSON.parse(card).body.elements[0].content as string;
+    const carrier = '\u2063'.repeat(13);
+    // 名字在页脚最后、后面紧跟上下文标记（12 个以上 U+2063）。
+    expect(read(stripReplyFooterSessionName(footer(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} ${D}接口改造${D}${carrier}</font>`), 'a1b2c3d4')))
+      .toBe(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} sid: a1b2c3d4${carrier}</font>`);
+    // 名字后面还有收件人。
+    expect(read(stripReplyFooterSessionName(footer(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} ${D}接口改造${D} · <at id=ou_x></at></font>`), 'a1b2c3d4')))
+      .toBe(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} sid: a1b2c3d4 · <at id=ou_x></at></font>`);
+    // 没给短 ID：名字连同前面的分隔符一起去掉。
+    expect(read(stripReplyFooterSessionName(footer(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} ⏱ 3s · ${D}接口改造${D}</font>`))))
+      .toBe(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} ⏱ 3s</font>`);
+    // 旧格式自带短 ID，照旧换回。
+    expect(read(stripReplyFooterSessionName(footer(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} ${D}接口改造${D} (sid: a1b2c3d4)</font>`), 'zzzzzzzz')))
+      .toBe(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} sid: a1b2c3d4</font>`);
+    // 签名标记和上下文标记本身不算会话名。
+    const signedOnly = footer(`<font color='grey'>ctx 1% ·${REPLY_CARD_FOOTER_MARKER} sid: a1b2c3d4${carrier}</font>`);
+    expect(stripReplyFooterSessionName(signedOnly, 'a1b2c3d4')).toBe(signedOnly);
+  });
+
+  it('replaces only the footer session name with the short ID on outbound cards, leaving the body intact', () => {
     const prefs = { replyFooterSession: true };
     const presentation = replyFooterPresentation(prefs, 'a1b2c3d4-5678', '接口改造');
     const sid = replyFooterPresentation(prefs, 'a1b2c3d4-5678');
@@ -166,7 +189,11 @@ describe('reply footer display policy', () => {
       ];
       for (const [named, plain] of cards) {
         expect(named).toContain('接口改造');
-        expect(JSON.parse(stripReplyFooterSessionName(named))).toEqual(JSON.parse(plain));
+        expect(JSON.parse(stripReplyFooterSessionName(named, 'a1b2c3d4'))).toEqual(JSON.parse(plain));
+        const bare = stripReplyFooterSessionName(named);
+        expect(bare).not.toContain('接口改造</font>');
+        expect(JSON.parse(bare)).not.toEqual(JSON.parse(named));
+        expect(bare.match(/botmux_reply_footer[^}]*/)![0]).not.toContain('接口改造');
       }
     }
     // 没有会话名、不是卡片 JSON、正文里自带定界符的内容都原样返回。

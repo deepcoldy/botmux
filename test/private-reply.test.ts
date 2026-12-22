@@ -228,13 +228,13 @@ describe('durable private output', () => {
 
 describe("outbound session-name backstop", () => {
   const named = (): string => buildCanonicalFinalReplyCard({ brand: "", markdown: "答复",
-    presentation: replyFooterPresentation({ replyFooterSession: true }, "a1b2c3d4-rest", "接口改造") });
+    presentation: replyFooterPresentation({ replyFooterSession: true }, "session_group", "接口改造") });
 
   it("drops the footer session name before a private reply to the asker", async () => {
     writeRoleReplyPrivately(APP, GROUP, true);
     await sendPrivateReply(session(), "turn_a", named(), "interactive", "uuid_card");
     const sent = String(vi.mocked(sendUserMessage).mock.calls[0][2]);
-    expect(sent).toContain("sid: a1b2c3d4");
+    expect(sent).toContain("sid: session_");
     expect(sent).not.toContain("接口改造");
   });
 
@@ -246,7 +246,7 @@ describe("outbound session-name backstop", () => {
     const calls = [...vi.mocked(sendMessage).mock.calls, ...vi.mocked(sendUserMessage).mock.calls];
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) {
-      expect(String(call[2])).toContain("sid: a1b2c3d4");
+      expect(String(call[2])).toContain("sid: session_");
       expect(String(call[2])).not.toContain("接口改造");
     }
   });

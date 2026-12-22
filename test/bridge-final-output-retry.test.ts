@@ -7415,7 +7415,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.session.title = '改过的名字';
     await vi.advanceTimersByTimeAsync(5000);
     expect(sessionReply).toHaveBeenCalledTimes(2);
-    expect(sessionReply.mock.calls[0][1].replaceAll('\u2063', '')).toContain(`接口改造·v2 (sid: ${ds.session.sessionId.slice(0, 8)})`);
+    expect(sessionReply.mock.calls[0][1]).toContain('\u2063\u2063接口改造·v2\u2063\u2063');
+    expect(sessionReply.mock.calls[0][1]).not.toContain(`sid: ${ds.session.sessionId.slice(0, 8)}`);
     expect(sessionReply.mock.calls[1][1]).toBe(sessionReply.mock.calls[0][1]);
     expect(sessionReply.mock.calls[1][1]).not.toContain('改过的名字');
   });

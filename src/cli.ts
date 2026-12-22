@@ -15515,14 +15515,14 @@ async function cmdSend(
         frozenTurnDispatch,
       })
     : undefined;
-  // 出口兜底（im/lark/reply-footer-home）：登记本会话的落点，发往别处的卡片页脚只留短 ID。
+  // 出口兜底（im/lark/reply-footer-home）：登记本会话的落点和短 ID，发往别处的卡片页脚把会话名换回短 ID。
   // 只认确定落在本会话里的消息：话题根、本轮收到的消息；跟随别群话题的轮次不认本轮消息。
   setReplyFooterSessionHome(s.chatId, currentTurnCrossChatOrigin ? [s.rootMessageId] : [
     s.rootMessageId,
     currentTurnId?.startsWith('om_') ? currentTurnId : undefined,
     s.turnReplyContexts?.[currentTurnId ?? '']?.sourceMessageId,
     s.turnReplyContexts?.[currentTurnId ?? '']?.quoteTargetId,
-  ]);
+  ], s.sessionId);
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
   const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
     && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
