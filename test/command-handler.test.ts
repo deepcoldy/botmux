@@ -8286,6 +8286,31 @@ describe('handleCommand', () => {
       expect(requestSessionRestart).not.toHaveBeenCalled();
     });
 
+    it('words the promoted pre-ACK window as the pending first message, not a repo pick', async () => {
+      // After queuedForkSnapshot promotion: queued=false, activation head pending,
+      // initialStartPending=true, pendingRepoSetup retained until adapter ACK.
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: true,
+        worker: null,
+        hasHistory: false,
+        initialStartPending: true,
+        workingDir: '/tmp',
+        session: makeSession({
+          queued: false,
+          queuedActivationPending: true,
+          pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), deps, LARK_APP_ID);
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('首条消息');
+      expect(said[0]).not.toContain('仓库选择');
+      expect(requestSessionRestart).not.toHaveBeenCalled();
+    });
+
     it('should prompt to run /repo first when index given but no cached scan', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);

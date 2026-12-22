@@ -237,4 +237,26 @@ describe('restartBlockedMessage', () => {
     expect(msg).not.toContain('仓库选择');
     expect(msg).toContain('排队');
   });
+
+  it.each(['picker', 'auto_worktree'] as const)(
+    'names the pending first message in the promoted pre-ACK window (%s)',
+    (mode) => {
+      // Real activation promotion (worker-pool queuedForkSnapshot) flips queued
+      // to false and queuedActivationPending to true but keeps pendingRepoSetup
+      // until the adapter ACK clears the journal. The activation head/start
+      // reasons are replay-filtered, leaving only repository_setup; the repo is
+      // already chosen, so the wording must not ask for a pick again.
+      const promoted = {
+        session: session({
+          queued: false,
+          queuedActivationPending: true,
+          pendingRepoSetup: { mode, turnId: 'turn-1', prompt: 'first prompt' } as never,
+        }),
+        initialStartPending: true,
+      };
+      const msg = restartBlockedMessage(promoted);
+      expect(msg).toContain('首条消息');
+      expect(msg).not.toContain('仓库选择');
+    },
+  );
 });

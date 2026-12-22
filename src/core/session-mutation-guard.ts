@@ -114,17 +114,25 @@ const RESTART_BLOCKED_TEXT: Record<ProtectedSessionMutationReason, string> = {
   initial_start: '当前会话正在首次启动，暂不能重启；请等待启动完成或关闭会话。',
 };
 
-/** Choose the owner whose wording tells the operator what to act on. In the
- *  pre-activation staging regime (no promoted activation head), a staged repo
- *  picker and its queued opening are the same unstarted opening: name the
- *  actionable repo choice instead of the incidental queued marker. Once an
- *  activation head is pending, keep canonical order so the in-flight and
- *  parked-picker wording is unchanged. Independent live owners stay specific. */
+/** Choose the owner whose wording tells the operator what to act on.
+ *  - Promotion-to-ACK window: activation is pending and the retained repo setup
+ *    is the sole replay-filtered survivor; the repo is already chosen, so name
+ *    the pending first message rather than asking for a pick again.
+ *  - Pre-activation staging manual picker: the picker and its queued opening are
+ *    one unstarted opening; name the actionable repo choice.
+ *  - auto_worktree staging and the activation-in-flight/parked cases keep the
+ *    canonical first reason (queued wording). Independent live owners stay specific. */
 function pickRestartBlockReason(
   reasons: ProtectedSessionMutationReason[],
   session: ProtectedSessionMutationState,
 ): ProtectedSessionMutationReason | undefined {
   if (reasons.length === 0) return undefined;
+  // reasons is the replay-filtered blocking list. In the promoted pre-ACK state
+  // queued is false and the activation head/start reasons were filtered out, so
+  // repository_setup is reasons[0] even though the repo is already chosen.
+  if (session.queuedActivationPending === true && reasons[0] === 'repository_setup') {
+    return 'activation_head';
+  }
   if (
     session.queuedActivationPending !== true
     // Only a manual picker still needs the operator to choose a directory. An
