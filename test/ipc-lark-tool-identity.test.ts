@@ -2716,6 +2716,20 @@ describe('Owner read delegation for collaborating workers', () => {
     expect(managedTokenCalls()).toEqual([]);
   });
 
+  it.each([
+    { shape: 'union', initial: { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION] }, replacement: 'on_replacement_owner' },
+    { shape: 'open', initial: { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] }, replacement: 'ou_replacement_owner' },
+  ])('revokes an explicit $shape Owner removed from the resolved allowlist', async ({ initial, replacement }) => {
+    Object.assign(managedConfig, initial);
+    managedConfig.allowedUsers = [replacement];
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([replacement]),
+      admins: ['on_replacement_owner'], exact: true, owner: 'on_replacement_owner', updatedAt: Date.now() });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
   it('resolves an ownerOpenId-only managed profile with the managed app itself', async () => {
     Object.assign(managedConfig, { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] });
     const response = await post({ mode: 'user', ownerReadOnly: true });
@@ -2822,6 +2836,27 @@ describe('Owner read delegation for collaborating workers', () => {
       path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
     await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
     Object.assign(managedConfig, { ownerUnionId: 'on_replacement_owner', allowedUsers: [OWNER_UNION, 'on_replacement_owner'] });
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+  });
+
+  it.each([
+    { shape: 'union', initial: { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION] }, replacement: 'on_replacement_owner' },
+    { shape: 'open', initial: { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] }, replacement: 'ou_replacement_owner' },
+  ])('rechecks explicit $shape Owner allowlist membership after a deferred token lookup', async ({ initial, replacement }) => {
+    Object.assign(managedConfig, initial);
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    managedConfig.allowedUsers = [replacement];
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([replacement]),
+      admins: ['on_replacement_owner'], exact: true, owner: 'on_replacement_owner', updatedAt: Date.now() });
     releaseToken('managed-owner-token');
     const response = await pending;
     expect(response.status).toBe(409);

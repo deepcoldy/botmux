@@ -7439,14 +7439,26 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!managedConfig) return { ok: false, reason: 'profile_not_configured' };
     try {
       syncHostedOAuthTransport(managedConfig);
+      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers);
+      const rawAllowedUsers = managedConfig.allowedUsers ?? [];
       const explicitOpenId = managedConfig.ownerOpenId;
       const explicitUnionId = managedConfig.ownerUnionId;
       if (explicitOpenId || explicitUnionId) {
-        // Explicit fields are authoritative. Never fall through to mere admin
-        // membership when either one names somebody other than the requester.
+        // Explicit fields select the Owner only while that person remains in the
+        // managed app's resolved allowlist. They never override removal itself.
         if (explicitUnionId && explicitUnionId !== identity.ownerUnionId) {
           return { ok: false, reason: 'profile_owner_mismatch' };
         }
+        let targetAttempted = false;
+        let targetOpenId: string | undefined;
+        const resolveTargetOpenId = async (): Promise<string | undefined> => {
+          if (!targetAttempted) {
+            targetAttempted = true;
+            const resolved = await resolveTargetAppOpenIdWithConfig(managedConfig, identity.ownerUnionId);
+            if (resolved.status === 'resolved') targetOpenId = resolved.openId;
+          }
+          return targetOpenId;
+        };
         let managedOwnerOpenId = explicitOpenId;
         if (managedOwnerOpenId) {
           // Resolve with the managed application itself: open_id is app-scoped.
@@ -7455,16 +7467,25 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
             return { ok: false, reason: 'profile_owner_mismatch' };
           }
         } else {
-          const resolved = await resolveTargetAppOpenIdWithConfig(managedConfig, identity.ownerUnionId);
-          if (resolved.status !== 'resolved') return { ok: false, reason: 'profile_owner_mismatch' };
-          managedOwnerOpenId = resolved.openId;
+          managedOwnerOpenId = await resolveTargetOpenId();
         }
         if (!managedOwnerOpenId) return { ok: false, reason: 'profile_owner_mismatch' };
+        const directOpenAllowed = rawAllowedUsers.includes(managedOwnerOpenId);
+        const snapshotAllowed = adminSnapshot?.admins.has(identity.ownerUnionId) === true;
+        let directUnionAllowed = rawAllowedUsers.includes(identity.ownerUnionId);
+        if (directUnionAllowed && !directOpenAllowed && !snapshotAllowed) {
+          // A raw union entry is positive proof only after it resolves back to
+          // the selected open_id in this same app. Transient misses fail closed.
+          directUnionAllowed = (await resolveTargetOpenId()) === managedOwnerOpenId;
+        }
+        if (!directOpenAllowed && !snapshotAllowed && !directUnionAllowed) {
+          return { ok: false, reason: 'profile_owner_mismatch' };
+        }
         return { ok: true, managedConfig, managedOwnerOpenId, configSnapshot: JSON.stringify(managedConfig) };
       }
       // Without explicit fields, only a current-fingerprint published Owner is
       // accepted. Being present in allowedUsers is not proof of ownership.
-      const managedOwnerUnion = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers)?.owner;
+      const managedOwnerUnion = adminSnapshot?.owner;
       if (!managedOwnerUnion || managedOwnerUnion !== identity.ownerUnionId) {
         return { ok: false, reason: 'profile_owner_mismatch' };
       }
