@@ -170,32 +170,74 @@ export function seedIsolatedCodexHome(opts: {
       }
     });
     if (!instructionEntryPresent) {
-      for (const file of [CODEX_AGENTS_FILE, CODEX_AGENTS_OVERRIDE_FILE]) {
-        seedIsolatedCodexAgents(codexHome, hostCodexAgentsPath(opts.hostHome, file), file, opts.log);
-      }
+      const baseTarget = join(codexHome, CODEX_AGENTS_FILE);
+      // Publish the lower-precedence base first and remember whether WE created
+      // it from the matching host file. The override is higher precedence
+      // (Codex returns the first non-empty override and never falls back), so it
+      // may only be auto-published next to a base this same seed published. A
+      // foreign/custom or concurrently-appearing base is a barrier that wins.
+      const baseResult = seedIsolatedCodexAgents(
+        codexHome, hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_FILE), CODEX_AGENTS_FILE, opts.log,
+      );
+      const baseOwnedBySeed = baseResult === 'seeded';
+      seedIsolatedCodexAgents(
+        codexHome, hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_OVERRIDE_FILE), CODEX_AGENTS_OVERRIDE_FILE, opts.log,
+        {
+          // Re-check after staging (the long write window) and immediately
+          // before the atomic link: a manual AGENTS.md may have landed here.
+          // The check and link run synchronously back-to-back, so no other
+          // in-process seed/resync can interleave; a purely out-of-band edit in
+          // the same micro-instant is the strict group-atomicity case a shared
+          // lock would address.
+          blockedAfterStage: () => !baseOwnedBySeed && pathEntryExists(baseTarget),
+        },
+      );
     }
   }
   return codexHome;
 }
 
-function seedIsolatedCodexAgents(codexHome: string, hostPath: string, file: string, log: (message: string) => void): void {
+function pathEntryExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+type SeedInstructionResult =
+  | 'seeded' | 'present' | 'host_absent' | 'host_not_file' | 'host_unreadable' | 'blocked';
+
+interface SeedPublishGuard {
+  /** Re-evaluated once the staged file is complete, immediately before link. */
+  blockedAfterStage?: () => boolean;
+}
+
+function seedIsolatedCodexAgents(
+  codexHome: string,
+  hostPath: string,
+  file: string,
+  log: (message: string) => void,
+  guard: SeedPublishGuard = {},
+): SeedInstructionResult {
   // Non-blocking open + regular-file check: a host FIFO (e.g. a miscreated
   // AGENTS.override.md) must not block the synchronous cold-start provisioning
   // on a reader that never arrives. Mirrors the re-sync reader.
   const host = withHostAgentsFile(hostPath, fd => readFileSync(fd));
-  if (host === null) return;
+  if (host === null) return 'host_absent';
   if (host === 'host_agents_not_file') {
     log(`[codex-config] WARN host ${hostPath} is not a regular file; ${file} not seeded`);
-    return;
+    return 'host_not_file';
   }
   if (host === 'host_agents_unreadable') {
     log(`[codex-config] WARN host ${hostPath} is unreadable; ${file} not seeded`);
-    return;
+    return 'host_unreadable';
   }
   const target = join(codexHome, file);
   try {
     lstatSync(target);
-    return;
+    return 'present';
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
@@ -204,15 +246,21 @@ function seedIsolatedCodexAgents(codexHome: string, hostPath: string, file: stri
   const staged = join(codexHome, `.${file}.${randomUUID()}.seed`);
   try {
     atomicWriteFileSync(staged, host, { mode: 0o600, followTargetSymlink: false });
-    try { linkSync(staged, target); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+    if (guard.blockedAfterStage?.()) {
+      log(`[codex-config] skip ${file} seed: a customization barrier appeared during publish`);
+      return 'blocked';
+    }
+    try {
+      linkSync(staged, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return 'present';
       throw error;
     }
   } finally {
     try { unlinkSync(staged); } catch { /* best-effort staging cleanup */ }
   }
   log(`[codex-config] seeded ${target} from ${hostPath}`);
+  return 'seeded';
 }
 
 /** The host file is the operator's own (often a dotfiles symlink): following it is fine. */
