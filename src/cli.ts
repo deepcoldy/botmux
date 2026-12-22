@@ -203,7 +203,7 @@ import {
 import { interactiveSelect, pickChoice, pickCliSelection } from './setup/interactive-select.js';
 import { buildPreset, serializePreset, presetFilename } from './setup/agent-preset.js';
 import { scopeImportFileNameForBrand, writeScopeImportFile } from './utils/lark-scope-catalog.js';
-import type { CliId } from './adapters/cli/types.js';
+import { isCodexAppCliId, type CliId } from './adapters/cli/types.js';
 import { validateCliLaunchModeConfig, type CliLaunchMode } from './core/cli-launch-mode.js';
 import type { CodexAppDispatchLedgerEntry } from './types.js';
 import {
@@ -14073,6 +14073,8 @@ async function cmdSend(
   const originSession = originSessionId
     ? sessionsForOrigin.get(originSessionId)
     : undefined;
+  // Codex App forwards its own final even when the optional transcript bridge is off.
+  const codexAppReply = isCodexAppCliId(originSession?.cliLaunchSnapshot?.cliId ?? originSession?.cliId);
   let effectiveResponseKind: TurnSendKind = argValue(rest, '--response-kind') === 'final' ? 'final' : 'progress';
   const scheduledOrigin = authoritativeOriginTurnCtx?.sessionId === originSession?.sessionId
     ? originSession : undefined;
@@ -18693,7 +18695,7 @@ async function cmdSend(
         }
         unifiedReplyUsed = true;
         if (!replyDelivery.messageId) {
-          console.error(undeliveredProgressHint);
+          if (!codexAppReply) console.error(undeliveredProgressHint);
           console.log(JSON.stringify({ success: true, accepted: true, delivered: false, sessionId: sid, turnId: currentTurnId }));
           return;
         }
@@ -19135,7 +19137,7 @@ async function cmdSend(
     const completionHintKey = finalQueueTransitionDeferred
       ? null
       : sendCompletionHintKey(effectiveResponseKind, unifiedReplyUsed, advancedNextTurnId,
-      replyDeliveryFromEnv(process.env));
+        codexAppReply ? 'transcript' : replyDeliveryFromEnv(process.env));
     if (completionHintKey) {
       console.error(t(completionHintKey, undefined, sendLocale));
     }

@@ -1204,6 +1204,9 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
       sharedServerMode: ctx.sharedServerMode,
+      ...(ctx.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: ctx.sharedTurnOverlapSinceMs }
+        : {}),
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),

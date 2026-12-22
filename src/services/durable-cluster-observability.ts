@@ -247,7 +247,8 @@ export interface ClusterScheduleClaimsListResult {
 
 export interface ClusterLocalFallbackInput {
   localReplicaId: string;
-  versionTag?: string;
+  /** Static tag or lazy reader; resolved only when the local snapshot is built. */
+  versionTag?: string | (() => string);
   startedAt: number;
   listLocalBots(): Array<{
     larkAppId: string;
@@ -721,6 +722,9 @@ function buildLocalReplicaSnapshot(
   botAppIdFilter?: string,
 ): DurableReplicaClusterSnapshot {
   const host = localFallback.sampleHostMetrics?.();
+  const versionTag = typeof localFallback.versionTag === 'function'
+    ? localFallback.versionTag()
+    : localFallback.versionTag;
   const nodes: DurableReplicaNodeState[] = localFallback.listLocalBots().map(bot => ({
     version: 1,
     type: 'botmux.replica-pool.node',
@@ -731,7 +735,7 @@ function buildLocalReplicaSnapshot(
     claimPausedReason: 'none',
     activeSessions: bot.activeSessions,
     activeTurns: bot.activeTurns,
-    ...(localFallback.versionTag ? { versionTag: localFallback.versionTag } : {}),
+    ...(versionTag ? { versionTag } : {}),
     startedAt: localFallback.startedAt,
     heartbeatAt: now,
     expiresAt: now + 60_000,
@@ -749,7 +753,7 @@ function buildLocalReplicaSnapshot(
     ...(host?.cpuPercent !== undefined ? { cpuPercent: host.cpuPercent } : {}),
     ...(host?.memoryUsedBytes !== undefined ? { memoryUsedBytes: host.memoryUsedBytes } : {}),
     ...(host?.memoryLimitBytes !== undefined ? { memoryLimitBytes: host.memoryLimitBytes } : {}),
-    ...(localFallback.versionTag ? { versionTag: localFallback.versionTag } : {}),
+    ...(versionTag ? { versionTag } : {}),
     startedAt: localFallback.startedAt,
     heartbeatAt: now,
     expiresAt: now + 60_000,
