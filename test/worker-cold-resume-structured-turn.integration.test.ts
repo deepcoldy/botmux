@@ -1,7 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
@@ -55,7 +54,7 @@ function grokUpdate(sessionId: string, update: object, timestamp: number): strin
 
 describe('structured bridge cold-resume ownership', () => {
   it('drops only the journal-restored turn when Grok accepts a new argv prompt during recovery', async () => {
-    root = mkdtempSync(join(tmpdir(), 'botmux-cold-resume-grok-'));
+    root = mkdtempSync('/tmp/botmux-cold-resume-grok-');
     const sessionDataDir = join(root, 'session');
     const workDir = join(root, 'work');
     const grokHome = join(root, '.grok');
@@ -184,7 +183,7 @@ setInterval(() => {}, 1_000);
   }, 30_000);
 
   it('releases the restored stale turn when its boundary is outside the 16MB restart-scan tail', async () => {
-    root = mkdtempSync(join(tmpdir(), 'botmux-cold-resume-grok-tail-'));
+    root = mkdtempSync('/tmp/botmux-cold-resume-grok-tail-');
     const sessionDataDir = join(root, 'session');
     const workDir = join(root, 'work');
     const grokHome = join(root, '.grok');
@@ -292,7 +291,7 @@ setInterval(() => {}, 1_000);
   }, 45_000);
 
   it('binds a fresh Grok argv catalog at its exact user record and suppresses it on the next cold resume', async () => {
-    root = mkdtempSync(join(tmpdir(), 'botmux-grok-argv-catalog-'));
+    root = mkdtempSync('/tmp/botmux-grok-argv-catalog-');
     const sessionDataDir = join(root, 'session');
     const workDir = join(root, 'work');
     const grokHome = join(root, '.grok');
@@ -413,7 +412,7 @@ setInterval(() => {}, 1_000);
   }, 60_000);
 
   it('binds an MTR argv catalog only after its real SQLite opening user record arrives', async () => {
-    root = mkdtempSync(join(tmpdir(), 'botmux-mtr-argv-catalog-'));
+    root = mkdtempSync('/tmp/botmux-mtr-argv-catalog-');
     const sessionDataDir = join(root, 'session');
     const workDir = join(root, 'work');
     const botmuxSessionId = randomUUID();
