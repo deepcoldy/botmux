@@ -1190,30 +1190,38 @@ function withDaemonModelDisplayName(ds: DaemonSession, snapshot: CardUsageSnapsh
 }
 
 /** Shared gate for reply-card and streaming-card usage snapshots: return the
- *  full snapshot when `showUsage` is true, cost-only when `costDisplay` is on
- *  without leaking hidden context/quota/token metrics, or empty without I/O. */
+ *  full snapshot when `showUsage` is true, cost/tokens-only when `costDisplay`
+ *  or `includeTokens` is on without leaking hidden context/quota metrics, or
+ *  empty without I/O. */
 function selectCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId: CliId | undefined,
   showUsage: boolean,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean },
 ): CardUsageSnapshot {
   if (showUsage) {
     return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
   }
   let costDisplay: CostDisplayMode = DEFAULT_COST_DISPLAY;
   try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
-  if (costDisplay !== 'off') {
+  const includeTokens = opts?.includeTokens === true;
+  if (costDisplay !== 'off' || includeTokens) {
     const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
-    return { context: null, tokens: null, ...(full.cost ? { cost: full.cost } : {}) };
+    return {
+      context: null,
+      tokens: includeTokens ? full.tokens : null,
+      ...(costDisplay !== 'off' && full.cost ? { cost: full.cost } : {}),
+    };
   }
   return { context: null, tokens: null };
 }
 
-/** Reply-card usage is shown in footer mode; when `costDisplay` is enabled,
- *  session cost is surfaced on reply footers even under default `streaming` or
- *  `off` usageDisplay without leaking context/quota metrics. Runtime identity
- *  is always retained, including in frozen snapshots used by retries. */
+/** Reply-card usage is shown in footer mode; when `costDisplay`,
+ *  `replyFooterTokens`, or `replyFooterTemplate` requests specific metrics,
+ *  session cost and/or cumulative tokens are surfaced on reply footers even
+ *  under default `streaming` or `off` usageDisplay without leaking hidden
+ *  context/quota metrics. Runtime identity is always retained, including in
+ *  frozen snapshots used by retries. */
 export function getDaemonReplyCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
@@ -1221,8 +1229,11 @@ export function getDaemonReplyCardUsageSnapshot(
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
-  const base = selectCardUsageSnapshot(ds, effectiveCliId, showUsage, {
-    ...opts, preferTranscriptCost: opts?.preferTranscriptCost ?? true,
+  let footerPolicy = resolveReplyFooterPolicy();
+  try { footerPolicy = resolveReplyFooterPolicy(normalizeReplyFooter(getBot(ds.larkAppId).config)); } catch { /* offline default */ }
+  const effectiveShowUsage = showUsage || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
+  const base = selectCardUsageSnapshot(ds, effectiveCliId, effectiveShowUsage, {
+    ...opts, preferTranscriptCost: opts?.preferTranscriptCost ?? true, includeTokens: footerPolicy.tokens,
   });
   return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), base, effectiveCliId));
 }
@@ -1241,12 +1252,15 @@ export function getDaemonReplyCardRenderSnapshot(
   } = {},
   effectiveCliId?: CliId,
 ): ReplyCardRenderSnapshot {
-  let cfg: { showReplyTiming?: boolean } = {};
+  let cfg: { showReplyTiming?: boolean } & ReplyFooterPreferences = {};
   try { cfg = getBot(ds.larkAppId).config; } catch { /* offline defaults */ }
+  const footerPrefs = normalizeReplyFooter(cfg);
+  const footerPolicy = resolveReplyFooterPolicy(footerPrefs);
   const observation = options.turnId ? ds.replyExecutionStarts?.get(JSON.stringify([options.turnId, options.dispatchAttempt ?? null])) : undefined;
   const startedAtMs = options.finalTiming ? options.finalTiming.executionStartedAtMs
     : observation?.workerGeneration === ds.workerGeneration ? observation?.startedAtMs : undefined;
-  const timing = cfg.showReplyTiming === true ? measureReplyTiming({
+  const wantsTiming = cfg.showReplyTiming === true || (footerPolicy.enabled && footerPolicy.templateReqs.needsTiming);
+  const timing = wantsTiming ? measureReplyTiming({
     startedAtMs,
     // The in-memory admission timestamp is ambiguous for numbered attempts;
     // the matched prepared ledger entry's durable enqueue time is not.
@@ -1265,8 +1279,8 @@ export function getDaemonReplyCardRenderSnapshot(
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
   }
-  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId,
-    footerSessionNameForTurn(ds, normalizeReplyFooter(cfg), options.footerTurnId ?? options.turnId)),
+  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(footerPrefs, ds.session.sessionId,
+    footerSessionNameForTurn(ds, footerPrefs, options.footerTurnId ?? options.turnId)),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
@@ -7072,7 +7086,7 @@ function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefine
 function footerSessionNameForTurn(
   ds: DaemonSession, preferences: ReplyFooterPreferences, turnId: string | undefined,
 ): string | undefined {
-  if (preferences.replyFooterSession !== true) return undefined;
+  if (!resolveReplyFooterPolicy(preferences).session) return undefined;
   try {
     if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return undefined;
     // 没拿到卡片轮次时，当前轮次若改投别处也不带名字（多判一次只会少显示名字）。

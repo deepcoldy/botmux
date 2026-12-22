@@ -8995,11 +8995,18 @@ async function readCardUsageSnapshotForSend(
   // Old/offline daemon fallback. Sandboxed panes receive these per-bot values
   // explicitly from the worker because bots.json is intentionally unreadable.
   // This send path renders into the reply-card FOOTER, so usage metrics only
-  // surface under `usageDisplay: 'footer'`; when `costDisplay` is enabled,
-  // session cost still surfaces on the footer without leaking context/quota.
-  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer';
+  // surface under `usageDisplay: 'footer'`; when `costDisplay`,
+  // `replyFooterTokens`, or `replyFooterTemplate` requests specific metrics,
+  // session cost and/or cumulative tokens still surface without leaking hidden
+  // context/quota.
+  const footerPolicy = larkAppId
+    ? resolveReplyFooterPolicy(resolveReplyFooterPreferences(larkAppId))
+    : resolveReplyFooterPolicy();
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer'
+    || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
+  const showFooterTokens = footerPolicy.tokens;
   const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
-  if (!showFooterUsage && costDisplay === 'off') {
+  if (!showFooterUsage && costDisplay === 'off' && !showFooterTokens) {
     return configuredRuntime;
   }
 
@@ -9065,7 +9072,8 @@ async function readCardUsageSnapshotForSend(
     if (!showFooterUsage) {
       return {
         ...configuredRuntime,
-        ...(merged.cost ? { cost: merged.cost } : {}),
+        ...(showFooterTokens && merged.tokens ? { tokens: merged.tokens } : {}),
+        ...(costDisplay !== 'off' && merged.cost ? { cost: merged.cost } : {}),
       };
     }
     return { ...configuredRuntime, ...merged };
@@ -9920,6 +9928,7 @@ const SEND_HELP_BODY = [
   '       --layout result|progress|risk|blocked|handoff',
   '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
   '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
+  '       --footer-extra <文本>           可选；向本条回复页脚追加单行自定义信息（模板中对应 {extra}，≤128 字）',
   '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
   '       --completion-proposal-file <path>  仅限标准 final；附一个 requester-only 的二选一可选后续动作',
   '       --expected-link <url>           要求最终渲染正文原样包含该 URL（可重复）；缺失时在任何外部副作用前拒发',
@@ -12747,7 +12756,7 @@ import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFoote
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
-import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
+import { normalizeReplyFooterExtra, parseReplyFooterEnv, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy } from './services/reply-footer.js';
 import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
@@ -12994,7 +13003,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -14207,6 +14216,16 @@ async function cmdSend(
   }
   if (flagPresentButValueMissing(rest, '--plugin-card-action')) {
     console.error('botmux send: --plugin-card-action 需要 plugin id');
+    process.exit(2);
+  }
+  if (flagPresentButValueMissing(rest, '--footer-extra')) {
+    console.error('botmux send: --footer-extra 需要文本参数');
+    process.exit(2);
+  }
+  const footerExtraRaw = argValue(rest, '--footer-extra');
+  const footerExtra = footerExtraRaw !== undefined ? normalizeReplyFooterExtra(footerExtraRaw) : undefined;
+  if (footerExtraRaw !== undefined && !footerExtra) {
+    console.error(`botmux send: --footer-extra 无效或超出长度上限（≤${REPLY_FOOTER_EXTRA_MAX_CHARS} 字符）`);
     process.exit(2);
   }
   if (flagPresentButValueMissing(rest, '--completion-proposal-file', true)) {
@@ -18206,8 +18225,9 @@ async function cmdSend(
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
       const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-      return replyRenderSnapshot = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+      const trimmed = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
+      return replyRenderSnapshot = footerExtra ? { ...trimmed, footerExtra } : trimmed;
     };
     // Keep an exact requester's notification visible when recipient footers are hidden.
     const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0

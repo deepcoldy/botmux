@@ -492,6 +492,41 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
     const streamingDisabled = getDaemonStreamingCardUsageSnapshot(ds, 'codex');
     expect(streamingDisabled.cost).toBeUndefined();
     expect(usageSpy).toHaveBeenCalledWith(expect.objectContaining({ pricing: undefined }));
+
+    // 5. usageDisplay='off' + replyFooterTokens / replyFooterTemplate:
+    //    Retains requested tokens/context without leaking unrequested metrics
+    const getBotSpy = vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTokens: true },
+    } as any);
+    try {
+      usageDisplaySpy.mockReturnValue('off');
+      costDisplaySpy.mockReturnValue('usd');
+      const replyTokensAndCost = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTokensAndCost.context).toBeNull();
+      expect(replyTokensAndCost.tokens).toMatchObject({ in: 100_000, out: 10_000 });
+      expect(replyTokensAndCost.cost).toEqual({ amount: 0.225, currency: 'usd' });
+
+      costDisplaySpy.mockReturnValue('off');
+      const replyTokensOnly = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTokensOnly.context).toBeNull();
+      expect(replyTokensOnly.tokens).toMatchObject({ in: 100_000, out: 10_000 });
+      expect(replyTokensOnly.cost).toBeUndefined();
+
+      getBotSpy.mockReturnValue({
+        config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTemplate: '{model} · {tokensRaw} ({cacheHitPct})' },
+      } as any);
+      const replyTemplateTokens = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTemplateTokens.context).toBeNull();
+      expect(replyTemplateTokens.tokens).toMatchObject({ in: 100_000, out: 10_000 });
+
+      getBotSpy.mockReturnValue({
+        config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTemplate: '{model} · {context}' },
+      } as any);
+      const replyTemplateContext = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTemplateContext.context?.percentUsed).toBe(20);
+    } finally {
+      getBotSpy.mockRestore();
+    }
   });
 });
 

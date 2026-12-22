@@ -629,7 +629,9 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
 | `replyFooterConsole` | on | Platform console entry in the footer; appears only with remote access on, a bound central platform, and the brand signature shown. Turning it off does not affect remote terminal access |
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
-| `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
+| `replyFooterUsage` | on | Usage in the footer; shows with `usageDisplay: "footer"` (or alongside `costDisplay` / `replyFooterTokens` / `replyFooterTemplate`) |
+| `replyFooterTokens` | off | Show session-cumulative token usage (`Total ↑… ↓…`) and cache hit rate (`Cache hit …%`) in reply footers; independent of `usageDisplay` without leaking context or quota metrics, still governed by `replyFooterEnabled` / `replyFooterUsage` |
+| `replyFooterTemplate` | unset (default layout) | Custom reply footer template (≤256 chars) supporting `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{inputTokens}`, `{outputTokens}`, `{cacheHit}`, `{cacheHitPct}`, `{context}`, `{quota}`, `{credits}`, `{extension}`, `{waiting}`, `{duration}`, `{timing}`, `{usage}`, `{session}`, `{brand}`, `{console}`, and `{extra}` (from `botmux send --footer-extra`); empty segments and empty brackets collapse automatically, and recipients always stay last |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterSession` | off | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |

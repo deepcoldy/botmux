@@ -278,6 +278,8 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterConsole` | 平台控制台链接；仅宿主机开启远程访问并绑定中心平台、且显示品牌签名时出现，关闭后只隐藏该链接 | 开 |
 | `replyFooterModel` | 模型名、思考强度、后端规格 | 开 |
 | `replyFooterUsage` | 用量信息 | 开 |
+| `replyFooterTokens` | 会话累计 Token 消耗与缓存命中率（独立于 `usageDisplay`，不显示上下文占用） | 关 |
+| `replyFooterTemplate` | 自定义页脚模板（支持 `{model}` / `{cost}` / `{tokensRaw}` / `{cacheHitPct}` / `{waiting}` / `{duration}` / `{extra}` 等占位符；配合 `botmux send --footer-extra` 可传入单条回复自定义信息；收件人固定在末尾） | 关 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
 | `replyFooterSession` | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 | 关 |
 | `replyFooterVoice` | 语音总结按钮 | 开 |

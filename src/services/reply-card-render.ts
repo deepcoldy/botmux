@@ -1,6 +1,6 @@
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
-import { normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { normalizeReplyFooter, normalizeReplyFooterExtra, replyFooterTemplateRequirements, type ReplyFooterPreferences } from './reply-footer.js';
 
 /** Display decisions and measured timing are separate from native usage facts. */
 export interface ReplyCardPresentation {
@@ -11,6 +11,8 @@ export interface ReplyCardPresentation {
   sessionName?: string;
   /** Host-selected, credential-free console entry, frozen for delivery retries. */
   consoleUrl?: string;
+  /** Sanitized per-reply custom footer text (`botmux send --footer-extra`). */
+  footerExtra?: string;
   timing?: ReplyCardTiming;
 }
 export interface ReplyCardTiming {
@@ -57,7 +59,9 @@ export function replyFooterPresentation(
   footerPreferences: ReplyFooterPreferences, sessionId: unknown, sessionName?: unknown,
 ): ReplyCardPresentation {
   const presentation: ReplyCardPresentation = { footerPreferences };
-  if (footerPreferences.replyFooterSession !== true) return presentation;
+  const wantsSession = footerPreferences.replyFooterSession === true
+    || replyFooterTemplateRequirements(footerPreferences.replyFooterTemplate).needsSession;
+  if (!wantsSession) return presentation;
   const shortSessionId = replyFooterShortSessionId(sessionId);
   if (shortSessionId) presentation.shortSessionId = shortSessionId;
   const name = normalizeReplyFooterSessionName(sessionName);
@@ -145,8 +149,11 @@ export function normalizeReplyCardPresentation(value: unknown): ReplyCardPresent
   }
   if (out.executionDurationMs !== undefined && timing.executionInProgress === true) out.executionInProgress = true;
   const consoleUrl = normalizeReplyConsoleUrl(raw.consoleUrl);
+  const footerExtra = normalizeReplyFooterExtra(raw.footerExtra);
   return { ...replyFooterPresentation(normalizeReplyFooter(raw.footerPreferences), raw.shortSessionId, raw.sessionName),
-    ...(consoleUrl ? { consoleUrl } : {}), ...(Object.keys(out).length ? { timing: out } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(footerExtra ? { footerExtra } : {}),
+    ...(Object.keys(out).length ? { timing: out } : {}) };
 }
 
 /** Use only observed native starts/completions. Never count queue time as execution. */

@@ -465,3 +465,137 @@ describe('compact reply layout', () => {
     expect(done.content).not.toContain(t('worker.turn_terminal_receipt.awaiting_authorization', undefined, 'en'));
   });
 });
+
+describe('reply footer tokens, custom template, and per-reply extra', () => {
+  const tokenUsage: CardUsageSnapshot = {
+    context: null,
+    tokens: { in: 2_600_000, out: 12_700, cacheReadTokens: 2_450_000, cacheCreateTokens: 150_000 },
+    turnTokens: { in: 120_000, out: 1_500 },
+    cost: { amount: 0.93, currency: 'usd' },
+    model: 'GPT-6.1-Sol',
+    reasoningEffort: 'high',
+    reasoningEffortSource: 'selected',
+  };
+
+  it('shows cumulative tokens and cache hit rate only when replyFooterTokens is enabled, omitting per-turn delta', () => {
+    const defaultFooter = buildReplyCardFooter({
+      brand: '', locale: 'zh', usage: tokenUsage, executionDurationMs: 405_800, waitingDurationMs: 9_800,
+    })!;
+    expect(defaultFooter.content).toContain('$0.93');
+    expect(defaultFooter.content).not.toContain('累计');
+    expect(defaultFooter.content).not.toContain('缓存命中');
+
+    for (const locale of ['zh', 'en'] as const) {
+      const prefs = { replyFooterTokens: true, replyFooterEffortSource: false };
+      const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify({
+        usage: tokenUsage,
+        footerPreferences: prefs,
+        timing: { executionDurationMs: 405_800, waitingDurationMs: 9_800, executionInProgress: true },
+      })))!;
+      expect(snapshot.footerPreferences.replyFooterTokens).toBe(true);
+      const footer = buildReplyCardFooter({ brand: '', locale, usage: snapshot.usage, presentation: snapshot })!;
+      const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
+      expect(visible).toContain('$0.93');
+      expect(visible).toContain(`${t('card.usage.total', undefined, locale)} ↑2.6M ↓12.7K`);
+      expect(visible).toContain(`${t('card.usage.cache_hit', undefined, locale)} 94%`);
+      expect(visible).not.toContain(t('card.usage.turn', undefined, locale));
+    }
+
+    const hiddenByUsage = buildReplyCardFooter({
+      brand: '', locale: 'zh', usage: tokenUsage,
+      presentation: { footerPreferences: { replyFooterTokens: true, replyFooterUsage: false } },
+    })!;
+    expect(hiddenByUsage.content).not.toContain('累计');
+    expect(hiddenByUsage.content).not.toContain('$0.93');
+    expect(hiddenByUsage.content).toContain('GPT-6.1-Sol');
+
+    expect(buildReplyCardFooter({
+      brand: '', locale: 'zh', usage: tokenUsage,
+      presentation: { footerPreferences: { replyFooterTokens: true, replyFooterEnabled: false } },
+    })).toBeNull();
+  });
+
+  it('renders custom replyFooterTemplate with arbitrary order, separators, atomic placeholders, and {extra}', () => {
+    const prefs = normalizeReplyFooter({
+      replyFooterEffortSource: false,
+      replyFooterTemplate: '{model} · {cost} · {tokensRaw} (缓存 {cacheHitPct}) · {waiting} · {duration} · {extra}',
+    });
+    const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify({
+      usage: tokenUsage,
+      footerPreferences: prefs,
+      footerExtra: '版本 18cfb7187b0c',
+      timing: { executionDurationMs: 405_800, waitingDurationMs: 9_800, executionInProgress: true },
+    })))!;
+    expect(snapshot.footerPreferences.replyFooterTemplate).toBe(prefs.replyFooterTemplate);
+    expect(snapshot.footerExtra).toBe('版本 18cfb7187b0c');
+
+    const footer = buildReplyCardFooter({
+      brand: 'IGNORED_BRAND',
+      locale: 'zh',
+      usage: snapshot.usage,
+      recipientOpenIds: ['ou_owner'],
+      presentation: snapshot,
+    })!;
+    const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
+    expect(visible).toContain('**GPT-6.1-Sol** high · $0.93 · ↑2.6M ↓12.7K (缓存 94%) · 等待 9.8 秒 · 执行至回复 6 分 45.8 秒 · 版本 18cfb7187b0c');
+    expect(visible).not.toContain('IGNORED_BRAND');
+    expect(footer.content.indexOf(REPLY_CARD_FOOTER_MARKER)).toBeLessThan(footer.content.indexOf('<at id=ou_owner>'));
+  });
+
+  it('collapses empty segments and empty bracketed sub-clauses cleanly in replyFooterTemplate', () => {
+    const noCacheUsage: CardUsageSnapshot = {
+      context: null,
+      tokens: { in: 50_000, out: 2_000 },
+      model: 'GPT-6.1-Sol',
+      reasoningEffort: 'high',
+    };
+    const prefs = normalizeReplyFooter({
+      replyFooterTemplate: '{model} | {cost} | {tokensRaw} (缓存 {cacheHitPct}) | {waiting} | {duration} | {extra}',
+    });
+    const footer = buildReplyCardFooter({
+      brand: '',
+      locale: 'zh',
+      usage: noCacheUsage,
+      executionDurationMs: 5_000,
+      presentation: { footerPreferences: prefs },
+    })!;
+    const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
+    expect(visible).toBe("<font color='grey'>**GPT-6.1-Sol** high | ↑50K ↓2K | 执行耗时 5.0 秒</font>");
+    expect(visible).not.toContain('缓存');
+    expect(visible).not.toContain('| |');
+  });
+
+  it('sanitizes raw tags and marker characters in replyFooterTemplate and footerExtra, and strips {session} outside home', () => {
+    const hostile = normalizeReplyFooter({
+      replyFooterTemplate: `{model} · <at id=ou_evil></at>\n${REPLY_CARD_FOOTER_MARKER} · {session} · {extra}`,
+    });
+    expect(hostile.replyFooterTemplate).not.toContain('<at');
+    expect(hostile.replyFooterTemplate).not.toContain(REPLY_CARD_FOOTER_MARKER);
+    expect(hostile.replyFooterTemplate).not.toContain('\n');
+
+    const presentation = replyFooterPresentation(hostile, 'a1b2c3d4-5678', '排查会话');
+    const card = buildCanonicalFinalReplyCard({
+      markdown: 'BODY',
+      brand: '',
+      locale: 'zh',
+      usage: tokenUsage,
+      presentation: { ...presentation, footerExtra: '<at id=ou_x></at> 版本 1' },
+    });
+    expect(card).not.toContain('<at id=ou_x>');
+    expect(card).not.toContain('<at id=ou_evil>');
+    expect(card).toContain('版本 1');
+
+    const stripped = stripReplyFooterSessionName(card, 'a1b2c3d4');
+    expect(stripped).toContain('sid: a1b2c3d4');
+    expect(stripped).not.toContain('排查会话');
+
+    // Per-reply footerExtra also works in the default footer (without a custom template).
+    const defaultWithExtra = buildReplyCardFooter({
+      brand: '',
+      locale: 'zh',
+      usage: { context: null, tokens: null, model: 'GPT-6.1-Sol' },
+      presentation: { footerPreferences: {}, footerExtra: '版本 abc' },
+    })!;
+    expect(defaultWithExtra.content.replace(REPLY_CARD_FOOTER_MARKER, '')).toContain('版本 abc');
+  });
+});

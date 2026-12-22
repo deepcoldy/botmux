@@ -69,7 +69,7 @@ import { readOncallBusinessName, readOncallChoices } from '../services/oncall-pl
 import { ModelPinBusyError, modelPinClearError } from './model-pin.js';
 import { botModelPins, clearModelPins } from './model-pin-store.js';
 import { normalizeCodexProfile, scanCodexProfiles, validateCodexProfile, CodexProfileError } from '../services/codex-profiles.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
@@ -16732,6 +16732,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterModel?: unknown;
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
+    replyFooterTokens?: unknown;
+    replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
     replyFooterVoice?: unknown;
@@ -16763,7 +16765,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }>(req, res);
   if (body === BAD_JSON) return;
 
-  const patch: ReplyFooterPreferences & {
+  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & {
+    replyFooterTemplate?: string | null;
     showReplyTiming?: boolean;
     thinkingCardToolResult?: boolean;
     cotShowThinking?: boolean;
@@ -16794,6 +16797,21 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     if (body[key] !== undefined) {
       if (typeof body[key] !== 'boolean') return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
       patch[key] = body[key];
+    }
+  }
+  if (body.replyFooterTemplate !== undefined) {
+    if (body.replyFooterTemplate === null) {
+      patch.replyFooterTemplate = null;
+    } else if (typeof body.replyFooterTemplate === 'string') {
+      if (body.replyFooterTemplate.trim() === '') {
+        patch.replyFooterTemplate = null;
+      } else {
+        const normalized = normalizeReplyFooterTemplate(body.replyFooterTemplate);
+        if (!normalized) return jsonRes(res, 400, { ok: false, error: 'invalid_replyFooterTemplate' });
+        patch.replyFooterTemplate = normalized;
+      }
+    } else {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_replyFooterTemplate' });
     }
   }
   if (body.usageDisplay === 'streaming' || body.usageDisplay === 'footer' || body.usageDisplay === 'off') patch.usageDisplay = body.usageDisplay;
