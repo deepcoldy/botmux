@@ -287,7 +287,6 @@ function buildSpawnScope(opts: {
     wrapperIdentityTokens,
     wrapperLaunchEnv,
     locateOnEffectiveChildPath: (b: string) => b,
-    isTMatesSelection: () => false,
     validateCodexConfigHome: () => undefined,
     ensureCliSkills: noop,
     applyCodexInstanceEnv: noop,

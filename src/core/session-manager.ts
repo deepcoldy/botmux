@@ -1,4 +1,3 @@
-import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
@@ -1680,14 +1679,13 @@ function credentialBoundaryForPrompt(
   resume: boolean,
   locale?: Locale,
   speakers?: ReadonlyArray<{ openId: string; name?: string }>,
-  localTools = true,
 ): string {
   if (!larkAppId) return '';
   try {
     const policy = getBot(larkAppId).config.triggerUserAuth;
     return buildManagedLarkToolPromptBlocks(
       policy,
-      localTools ? managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume) : undefined,
+      managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume),
       locale,
       sessionIsNoTransport(larkAppId, chatId),
       speakers,
@@ -1741,35 +1739,6 @@ function replyDeliveryFor(
   try {
     return effectiveReplyDelivery(larkAppId, cliId, promptInjection, { sessionSandbox, sessionEnv });
   } catch { return 'send'; }
-}
-
-// File paths in the local workspace are meaningless on an isolated agent.
-// Preserve the fact that files were attached without telling it to read them.
-function remoteAttachmentNotice(files?: LarkAttachment[]): string {
-  return files?.length ? `<attachments count="${files.length}" available="false" />` : '';
-}
-
-// A durable TMates close fence left by a daemon/worker crash inside the remote
-// stop/exit transaction. The host must complete that close via the normal
-// close-control orchestration before any ordinary reattach. Returns the valid
-// step, or undefined for non-TMates / corrupt / absent fences.
-function tmatesPendingCloseStep(session: Session): 'checking' | 'stop' | 'exit' | undefined {
-  const state = normalizeRemoteRunnerBackendState(session.remoteBackendState);
-  if (state?.provider !== 'tmates') return undefined;
-  const step = (state.providerState as { closingStep?: unknown } | undefined)?.closingStep;
-  return step === 'checking' || step === 'stop' || step === 'exit' ? step : undefined;
-}
-
-// Managed Agents return a final over the runner protocol. They cannot invoke
-// the local botmux CLI. A frozen null wrapper explicitly means no wrapper.
-function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: string): boolean {
-  if (cliId && cliId !== 'remote-runner') return false;
-  try {
-    const selected = session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? cliId;
-    const frozen = session?.cliLaunchSnapshot || session?.agentFrozen || session?.wrapperCli;
-    const bot = !frozen && appId ? getBot(appId).config : undefined;
-    return isTMatesSelection(selected ?? bot?.cliId, sessionWrapperCli(session, bot?.wrapperCli));
-  } catch { return false; }
 }
 
 /** 已存活会话续轮用的冻结沙箱（无 session 行 / store poisoned → undefined，
@@ -2102,8 +2071,7 @@ export function buildNewTopicBlocks(
   // transcript + solo，首轮同样去壳。
   const noTransport = noTransportOpening;
   const session = sessionStore.getSession(sessionId);
-  const tmates = isTMatesPrompt(session, cliId, opts?.larkAppId);
-  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : opts?.preview?.replyDelivery ?? replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || session?.substituteTranscriptDelivery === true);
+  const replyDelivery: ReplyDelivery = noTransport ? 'send' : opts?.preview?.replyDelivery ?? replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || session?.substituteTranscriptDelivery === true);
   const attentionSupported = opts?.preview?.attentionSendSupported ?? attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -2129,7 +2097,7 @@ export function buildNewTopicBlocks(
   const sessionKind: WorkflowSessionKind = opts?.workflowNodeSession ? 'botNode' : 'ordinary';
   // cliId only adds the Cursor background-task note (#1504); every other CLI's
   // hint list is unchanged.
-  const hints = tmates || adapter.injectsSessionContext
+  const hints = adapter.injectsSessionContext
     ? []
     : compactTraexRpcContext
       ? buildCompactTraexRoutingHints(locale, noTransport, replyDelivery, attentionSupported)
@@ -2154,7 +2122,7 @@ export function buildNewTopicBlocks(
   // A native gateway's core offers no built-in skills (builtinSkillsOffered):
   // no catalog and no help pointer either.
   let skillBlock = '';
-  const remoteRunnerSkillCatalog = !tmates && (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
+  const remoteRunnerSkillCatalog = (cliId === 'remote-runner' || opts?.sessionBackendType === 'remote-runner') && !noTransport;
   if (opts?.preview?.nativeGateway || !builtinSkillsOffered()) {
     // Only the ask hint, for a CLI that used to learn about `botmux ask` from
     // this catalog / help pointer or from an ask skill file in its plugin or
@@ -2240,7 +2208,7 @@ export function buildNewTopicBlocks(
     omitSteward: hookMode,
   });
   const stewardBlock = hookMode ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId) : '';
-  const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
+  const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
     replyDelivery,
@@ -2251,7 +2219,7 @@ export function buildNewTopicBlocks(
     enabledOverride: opts?.preview?.whiteboard,
     metaOverride: opts?.preview && opts.whiteboardId ? { id: opts.whiteboardId } : undefined,
   });
-  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale, opts?.preview ? {
+  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, locale, opts?.preview ? {
     enabled: opts.preview.summaryMemory,
     path: opts.preview.summaryMemoryPath,
   } : undefined);
@@ -2285,7 +2253,7 @@ export function buildNewTopicBlocks(
   // 理由同 follow-up：会话发现主防线是 collectBotmuxSessionIdentities 按文件名排除，
   // 标题提取有 ?? rawContent 兜底。inline 且非 bare 时保持原样。
   const userBlock = bare
-    ? buildBridgeInputContent(mergedMessage, { attachments: tmates ? undefined : attachments, mentions, selfMention: opts?.selfMention, locale })
+    ? buildBridgeInputContent(mergedMessage, { attachments, mentions, selfMention: opts?.selfMention, locale })
     : hookMode ? mergedMessage : `<user_message>\n${mergedMessage}\n</user_message>`;
   const blocks: Array<{ key: NewTopicBlockKey; text: string }> = [];
 
@@ -2295,7 +2263,7 @@ export function buildNewTopicBlocks(
   // context (a tool/usage hint for this round), so it goes before the user's
   // message — same position as in follow-ups — not after it, where it could be
   // misread as part of the user's text.
-  if (!adapter.injectsSessionContext && !tmates) {
+  if (!adapter.injectsSessionContext) {
     if (routingBlock) blocks.push({ key: 'routing', text: routingBlock });
     if (skillBlock) blocks.push({ key: 'skill', text: skillBlock });
     if (identityBlock) blocks.push({ key: 'identity', text: identityBlock });
@@ -2333,7 +2301,7 @@ export function buildNewTopicBlocks(
         sessionId,
         opts?.chatId,
         opts?.larkToolResume !== false,
-        locale, undefined, !tmates,
+        locale,
       );
     if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     blocks.push({ key: 'sessionId', text: `<session_id>${xmlEscape(sessionId)}</session_id>` });
@@ -2359,14 +2327,13 @@ export function buildNewTopicBlocks(
   const senderNote = bare ? '' : renderCursorSenderNote(cliId, !!senderBlock, locale);
   if (senderNote) blocks.push({ key: 'senderNote', text: senderNote });
 
-  const attachHint = tmates ? remoteAttachmentNotice(attachments)
-    : bare ? '' : formatAttachmentsHint(attachments, locale, cliId);
+  const attachHint = bare ? '' : formatAttachmentsHint(attachments, locale, cliId);
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
   // CLIs with injectsSessionContext (Claude Code) get Lark routing/identity
   // and session ID via system prompt, so skip those blocks here.
   if (mentionBlock && !bare) blocks.push({ key: 'mentions', text: mentionBlock });
-  if (!tmates && botBlock) blocks.push({ key: 'availableBots', text: botBlock });
+  if (botBlock) blocks.push({ key: 'availableBots', text: botBlock });
   // The per-session skill catalog block is appended later in the worker-pool
   // fork path (prepareSessionSkillPrompt), which also writes the manifest and
   // resolves delivery — keeping a single injection site avoids double-rendering.
@@ -2798,11 +2765,9 @@ export function buildFollowUpBlocks(
   // transcript（next-session-only 改动），但这个 worker 仍在 scratch overlay 里、
   // 采集关闭，按 live 改口不 send 会静默（见 replyDeliveryFor 注释）。
   const noTransport = opts?.preview?.noTransport ?? sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
-  const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
-  const transcript = tmates
-    || (!noTransport && (opts?.preview
-      ? opts.preview.replyDelivery === 'transcript'
-      : replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript'));
+  const transcript = !noTransport && (opts?.preview
+    ? opts.preview.replyDelivery === 'transcript'
+    : replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript');
   const roleCliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
   const traexRpcContext = opts?.traexRpcContext ?? (roleCliId === 'traex' && !opts?.isAdoptMode
     ? traexRpcContextForInput(sessionId, session) : undefined);
@@ -2819,7 +2784,7 @@ export function buildFollowUpBlocks(
     omitSteward: hookMode,
   });
   const stewardBlock = hookMode ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId) : '';
-  const whiteboardBlock = tmates ? '' : renderWhiteboardBlock({
+  const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport,
     replyDelivery: transcript ? 'transcript' : 'send',
@@ -2830,7 +2795,7 @@ export function buildFollowUpBlocks(
     enabledOverride: opts?.preview?.whiteboard,
     metaOverride: opts?.preview && opts.whiteboardId ? { id: opts.whiteboardId } : undefined,
   });
-  const summaryMemoryBlock = tmates ? '' : renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale, opts?.preview ? {
+  const summaryMemoryBlock = renderSummaryMemoryBlock(opts?.larkAppId, opts?.locale, opts?.preview ? {
     enabled: opts.preview.summaryMemory,
     path: opts.preview.summaryMemoryPath,
   } : undefined);
@@ -2870,7 +2835,7 @@ export function buildFollowUpBlocks(
         : '';
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
       else if (speakers) blocks.push({ key: 'credentials', text: buildTurnSpeakersBlock(speakers, opts?.locale) });
-    } else if (!tmates && noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
+    } else if (noTransport && needsInlineCredentialBoundary && managedLarkToolAppIdForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume)) {
       const credentialBoundary = credentialBoundaryForPrompt(opts?.larkAppId, sessionId, opts?.chatId, resume, opts?.locale, speakers);
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
     } else if (speakers) {
@@ -2935,7 +2900,7 @@ export function buildFollowUpBlocks(
   // spawn-time gating. Supported turns stay byte-for-byte unchanged; noTransport
   // already has its own no-send contract. Hook mode deliberately keeps this
   // block in PTY text (outside ENVELOPE_KEYS), so it cannot be stripped.
-  if (!tmates && !noTransport && !attentionSupported) {
+  if (!noTransport && !attentionSupported) {
     blocks.push({
       key: 'attentionPolicy',
       text: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, opts?.locale)}</botmux_reminder>`,
@@ -2952,7 +2917,7 @@ export function buildFollowUpBlocks(
     key: 'userMessage',
     text: bare
       ? buildBridgeInputContent(content, {
-        attachments: tmates ? undefined : opts?.attachments,
+        attachments: opts?.attachments,
         mentions: opts?.mentions,
         selfMention: opts?.selfMention,
         locale: opts?.locale,
@@ -2975,8 +2940,9 @@ export function buildFollowUpBlocks(
   const senderNote = bare ? '' : renderCursorSenderNote(opts?.cliId, !!senderBlock, opts?.locale);
   if (senderNote) blocks.push({ key: 'senderNote', text: senderNote });
 
-  const attachHint = tmates ? remoteAttachmentNotice(opts?.attachments)
-    : bare ? '' : formatAttachmentsHint(opts?.attachments, opts?.locale, opts?.cliId);
+  const attachHint = !bare && opts?.attachments && opts.attachments.length > 0
+    ? formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId)
+    : '';
   if (attachHint) blocks.push({ key: 'attachments', text: attachHint });
 
   const mentionBlock = bare ? '' : renderMentionBlock(opts?.mentions);
@@ -5267,53 +5233,6 @@ async function restoreActiveSessionsBeforeCapacityReady(
       }
       continue;
     }
-    // TMates crash recovery: a durable closingStep means the previous daemon died
-    // inside the remote stop/exit transaction. Complete that exact close through
-    // the existing close-control orchestration (forks a close-control worker,
-    // sends cancel/stop/exit, commits the local row and reaps the worker) BEFORE
-    // this session joins the ordinary reattach/fork list. Otherwise a generic
-    // reattach parks the provider in 'closing' and rejects every new turn.
-    const tmatesCloseStep = tmatesPendingCloseStep(session);
-    if (tmatesCloseStep) {
-      let recoveredClose: Awaited<ReturnType<typeof closeSession>> | undefined;
-      try {
-        recoveredClose = await closeSession(session.sessionId);
-      } catch (err) {
-        logger.error(
-          `[${session.sessionId.substring(0, 8)}] TMates close recovery threw during restore: `
-          + `${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (recoveredClose?.ok) {
-        logger.info(
-          `[${session.sessionId.substring(0, 8)}] Recovered interrupted TMates close `
-          + `(step=${tmatesCloseStep}) during restore`,
-        );
-        continue;
-      }
-      // Recovery did not converge. Keep the runtime owner REGISTERED (do not
-      // delete it) so a later explicit /close can resolve the same ds and wake a
-      // close-control worker; deleting it makes closeSession() see only the
-      // stored row and return remote_runner_worker_missing with wakeCalls=0.
-      // Skip the ordinary reattach/fork list (continue before push), persist the
-      // quarantine marker and retain closingStep. Any lazy normal reattach is
-      // rejected by the provider's tmates_close_recovery_required guard, so a new
-      // turn cannot enter the model until an explicit close converges.
-      logger.error(
-        `[${session.sessionId.substring(0, 8)}] TMates close recovery not converged `
-        + `(step=${tmatesCloseStep}, error=${recoveredClose?.error ?? 'unknown'}); keeping registered fence for explicit close retry`,
-      );
-      session.restoreQuarantinedAt ??= new Date().toISOString();
-      try {
-        sessionStore.updateSession(session);
-      } catch (err) {
-        logger.error(
-          `[${session.sessionId.substring(0, 8)}] Could not persist TMates close-recovery fence: `
-          + `${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      continue;
-    }
     restoredByThisInvocation.push(ds);
     announceSessionRow(ds, bulkDashboardRowOptions);
 
@@ -5861,11 +5780,7 @@ function activeCanonicalTakeoverUnsupportedReason(
   }
   let requiredCapabilities: readonly string[] | undefined;
   try {
-    const bot = getBot(session.larkAppId).config;
-    requiredCapabilities = remoteRunnerForLaunch(
-      session.cliLaunchSnapshot?.cliId ?? session.cliId ?? bot.cliId,
-      sessionWrapperCli(session, bot.wrapperCli), bot.remoteRunner,
-    )?.requiredCapabilities;
+    requiredCapabilities = getBot(session.larkAppId).config.remoteRunner?.requiredCapabilities;
   } catch {
     return 'canonical Session application is not configured on this replica';
   }

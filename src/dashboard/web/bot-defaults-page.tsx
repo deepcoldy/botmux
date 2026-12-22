@@ -6658,9 +6658,7 @@ export function BotAgentSection(props: {
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
-  const options = providerOf(bot) === 'lark' && !bot.apiOnly
-    ? cliState.options : cliState.options.filter(option => option.id !== 'tmates');
-  const cliOptions = botCliDisplayOptions(options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
+  const cliOptions = botCliDisplayOptions(cliState.options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
   const dynamicSkillOptions = [
     { value: 'dynamic', label: tr('botDefaults.skillInjectionDynamic') },
   ];

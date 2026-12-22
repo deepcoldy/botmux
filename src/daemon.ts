@@ -1,4 +1,3 @@
-import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from './adapters/tmates/selection.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -33105,9 +33104,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
-  const tmatesOpening = isTMatesSelection(botCfg.cliId, botCfg.wrapperCli);
-  // A listener observed the sender. That person did not request a TMates run.
-  if (tmatesOpening && messageListener) return;
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
@@ -33257,7 +33253,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
   const progressOnly = groupContextBlocksHistory(larkAppId, chatId);
-  const codexAppQuoteContext = progressOnly || tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
+  const codexAppQuoteContext = progressOnly || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
@@ -33274,7 +33270,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
   // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
   // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (!progressOnly && !tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
+  const topicThreadContext = (!progressOnly && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
     ? buildTopicThreadContext(localeForBot(larkAppId))
     : '';
   // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
@@ -35834,14 +35830,6 @@ async function handleThreadReplyAdmittedInner(
   const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
   const foreignBotName = isForeignBot ? lookupForeignBotName(senderOpenIdForPrefix!, larkAppId, senderUnionIdForPrefix) : undefined;
   const inputSession = activeSessions.get(runtimeSessionKey);
-  const usesTMates = (session?: Pick<Session, 'cliLaunchSnapshot' | 'cliId' | 'agentFrozen' | 'wrapperCli'>) => {
-    const live = getBot(larkAppId).config;
-    return isTMatesSelection(session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? live.cliId,
-      sessionWrapperCli(session, live.wrapperCli));
-  };
-  // Reject before charging quota or remembering a listener execution. A closed
-  // topic can still resume with its own frozen selection below.
-  if (ctx.messageListener && (inputSession || scope === 'chat') && usesTMates(inputSession?.session)) return;
   const zeroInjection = zeroPromptInjectionForBot(larkAppId, undefined,
     inputSession ? sessionPromptInjection(inputSession) : undefined);
   const botSenderPrefix = isForeignBot && !zeroInjection
@@ -36727,12 +36715,7 @@ async function handleThreadReplyAdmittedInner(
   }
 
   const ds = dsPre;
-  // Continuity can change the target. Only now can a fresh opening consume
-  // the entry selection. Neither quoted nor report hints work on TMates.
-  const tmatesReply = !!(ctx.messageListener || quoteHint || reportHint)
-    && usesTMates(ds?.session ?? { cliLaunchSnapshot: getOpeningSnapshot() });
-  if (tmatesReply && ctx.messageListener) return;
-  const baseQuoteAndBotContext = tmatesReply ? botSenderPrefix : quoteHint + botSenderPrefix + reportHint;
+  const baseQuoteAndBotContext = quoteHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
   const promptContent = workflowPrompt !== undefined
@@ -40622,13 +40605,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   if (botIndex !== undefined) {
     cfg = reloadExactDaemonBotConfig(idx, selectedAppId, loadBotConfigAtIndex);
   }
-  const launchRunner = remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner);
   if (REMOTE_SHUTDOWN_MODE === 'handoff') {
     if (durableCoordinationRuntime?.mode !== 'primary') {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires durable coordination primary mode');
     }
     const usesRemoteRunner = cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner';
-    if (usesRemoteRunner && !launchRunner?.requiredCapabilities?.includes('turn_recovery')) {
+    if (usesRemoteRunner && !cfg.remoteRunner?.requiredCapabilities?.includes('turn_recovery')) {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires remoteRunner turn_recovery');
     }
   }
@@ -44411,7 +44393,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           durablePrimaryEventRuntimes.push(eventRuntime);
           durablePrimaryRuntimeByApp.set(cfg.larkAppId, primaryRuntime);
           if ((cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner')
-              && remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner)?.requiredCapabilities?.includes('orphan_reconciliation')) {
+              && cfg.remoteRunner?.requiredCapabilities?.includes('orphan_reconciliation')) {
             const recentActivityMs = durableRemoteOrphanRecentActivityMs();
             const reconciler = startDurableRemoteOrphanReconciler({
               store: durableCoordinationRuntime.store,

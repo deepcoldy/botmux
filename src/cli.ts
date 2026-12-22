@@ -25695,11 +25695,6 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
-if (command === 'tmates-runner') {
-  logger.setSilent(true);
-  await (await import('./tmates-runner.js')).runTMates();
-  process.exit(0);
-}
 
 let sendPreflight: SendPreflight | undefined;
 if (command === 'send') {

@@ -670,7 +670,6 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { isTtadkWrapper, resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
-import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
@@ -17735,13 +17734,6 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         entry, selected.cliId, entry.backendType, config.daemon.backendType, currentBotConfigInvariantContext(),
       );
       if (backendError) return { write: false, result: { error: backendError } };
-      // TMates binds one Feishu/Lark human principal. apiOnly entries are local
-      // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
-      // matching Lark caller; reject at the shared write boundary so the Agent
-      // profile sync / direct API cannot bypass the onboarding platform gate.
-      if (isTMatesSelection(selected.cliId, selected.wrapperCli) && entry.apiOnly) {
-        return { write: false, result: { error: 'tmates_requires_lark', message: 'TMates Managed Agent 仅支持飞书/Lark 机器人' } };
-      }
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
