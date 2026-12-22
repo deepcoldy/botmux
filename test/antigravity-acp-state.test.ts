@@ -399,21 +399,24 @@ describe('Antigravity topic state', () => {
     expect(existsSync(backup)).toBe(false);
   });
 
-  it('commitDetachedTokenLink preserves a concurrent publisher that wins the EEXIST', () => {
+  it('commitDetachedTokenLink keeps a usable concurrent publisher and drops the backup', () => {
     const { home } = fixture();
     const source = join(home, 'host-token');
     const target = join(home, 'isolated-token');
     const backup = join(home, '.backup');
+    const concurrentToken = JSON.stringify({ id_token_email: 'new@x.test', token: { refresh_token: 'RT-NEW' } });
     writeFileSync(source, 'host');
     writeFileSync(target, 'old-detached');
-    // Simulate a concurrent writer publishing a new regular file at target in
-    // the move-aside -> symlink window.
+    // Simulate a concurrent writer publishing a VALID new regular token at target
+    // in the move-aside -> symlink window.
     const ops = {
+      lstat: lstatSync,
       stat: statSync,
+      read: readFileSync,
       rename: renameSync,
       unlink: unlinkSync,
       symlink: ((linkTarget: string, path: string) => {
-        writeFileSync(path, 'concurrent-new-credential');
+        writeFileSync(path, concurrentToken);
         const err = new Error('EEXIST') as NodeJS.ErrnoException;
         err.code = 'EEXIST';
         throw err;
@@ -422,7 +425,36 @@ describe('Antigravity topic state', () => {
     const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
     expect(outcome).toBe('aborted');
     expect(lstatSync(target).isFile()).toBe(true);
-    expect(readFileSync(target, 'utf8')).toBe('concurrent-new-credential');
+    expect(readFileSync(target, 'utf8')).toBe(concurrentToken);
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink restores the backup when the EEXIST winner is a dangling link', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    const detachedRaw = JSON.stringify({ id_token_email: 'a@x.test', token: { refresh_token: 'RT-ONLY' } });
+    writeFileSync(source, 'host');
+    writeFileSync(target, detachedRaw);
+    // The EEXIST winner is another prepare's dangling symlink (host logged out).
+    const ops = {
+      lstat: lstatSync,
+      stat: statSync,
+      read: readFileSync,
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        symlinkSync('gone-host', path);
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('restored-detached');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(detachedRaw);
     expect(existsSync(backup)).toBe(false);
   });
 
@@ -560,7 +592,7 @@ describe('Antigravity topic state', () => {
     const { home } = fixture();
     const file = 'antigravity-oauth-token-unified';
     const target = join(home, file);
-    const backup = join(home, `.${file}.backup-uuid`);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
     writeFileSync(backup, 'credential-only-copy');
     const outcome = recoverDetachedTokenBackup(home, file);
     expect(outcome).toBe('restored');
@@ -573,7 +605,7 @@ describe('Antigravity topic state', () => {
     const { home } = fixture();
     const file = 'antigravity-oauth-token';
     const target = join(home, file);
-    const backup = join(home, `.${file}.backup-uuid`);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
     writeFileSync(backup, 'backed-up');
     symlinkSync('missing-host', target);
     const outcome = recoverDetachedTokenBackup(home, file);
@@ -587,7 +619,7 @@ describe('Antigravity topic state', () => {
     const file = 'antigravity-oauth-token';
     const target = join(home, file);
     const host = join(home, 'host');
-    const backup = join(home, `.${file}.backup-uuid`);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
     writeFileSync(host, 'host-content');
     symlinkSync('host', target);
     writeFileSync(backup, 'redundant');
@@ -601,7 +633,7 @@ describe('Antigravity topic state', () => {
     const { home } = fixture();
     const file = 'antigravity-oauth-token';
     const target = join(home, file);
-    const backup = join(home, `.${file}.backup-uuid`);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
     writeFileSync(target, 'concurrent-new');
     writeFileSync(backup, 'older');
     expect(() => recoverDetachedTokenBackup(home, file)).toThrow(/refusing to overwrite/);
@@ -610,9 +642,18 @@ describe('Antigravity topic state', () => {
   it('recoverDetachedTokenBackup fails closed on multiple backups', () => {
     const { home } = fixture();
     const file = 'antigravity-oauth-token';
-    writeFileSync(join(home, `.${file}.backup-a`), 'a');
-    writeFileSync(join(home, `.${file}.backup-b`), 'b');
+    writeFileSync(join(home, `.${file}.backup-22222222-2222-4222-9222-222222222222`), 'a');
+    writeFileSync(join(home, `.${file}.backup-33333333-3333-4333-a333-333333333333`), 'b');
     expect(() => recoverDetachedTokenBackup(home, file)).toThrow(/Multiple/);
+  });
+
+  it('recoverDetachedTokenBackup leaves non-UUID manual backups untouched', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token';
+    const manual = join(home, `.${file}.backup-before-account-switch`);
+    writeFileSync(manual, 'manual-keep');
+    expect(recoverDetachedTokenBackup(home, file)).toBe('none');
+    expect(readFileSync(manual, 'utf8')).toBe('manual-keep');
   });
 
   it('commitDetachedTokenLink propagates failure to move a mismatched inode back', () => {

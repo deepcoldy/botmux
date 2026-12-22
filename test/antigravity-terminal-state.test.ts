@@ -781,7 +781,7 @@ describe('Antigravity terminal topic state isolation', () => {
       id_token_email: 'same@example.test',
       token: { access_token: 'AT-D', refresh_token: 'RT-ONLY-COPY', expiry: '2099-02-01T00:00:00+08:00' },
     });
-    writeFileSync(join(root, '.antigravity-oauth-token-unified.backup-crash'), credential, { mode: 0o600 });
+    writeFileSync(join(root, '.antigravity-oauth-token-unified.backup-44444444-4444-4444-8444-444444444444'), credential, { mode: 0o600 });
     rmSync(target, { force: true });
 
     // Next prepare must recover the backup before linking/ready.

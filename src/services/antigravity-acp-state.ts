@@ -320,18 +320,63 @@ export function createFirstLinkBounded(
 export type DetachedCommitOutcome = 'committed' | 'aborted' | 'restored-detached';
 
 interface DetachedCommitOps {
+  lstat: typeof lstatSync;
   stat: typeof statSync;
+  read: typeof readFileSync;
   symlink: typeof symlinkSync;
   rename: typeof renameSync;
   unlink: typeof unlinkSync;
 }
 
 const DEFAULT_COMMIT_OPS: DetachedCommitOps = {
+  lstat: lstatSync,
   stat: statSync,
+  read: readFileSync,
   symlink: symlinkSync,
   rename: renameSync,
   unlink: unlinkSync,
 };
+
+/** Canonical lowercase v4 UUID produced by randomUUID(). */
+const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Exact owned-backup filename for a shared basename: `.file.backup-<uuid>`. */
+function ownedBackupNamePattern(file: string): RegExp {
+  return new RegExp(`^\\.${escapeRegExp(file)}\\.backup-${UUID_PATTERN}$`);
+}
+
+/**
+ * Whether the surviving `target` after an EEXIST is a usable credential: a
+ * regular file that parses as a token, or a symlink resolving to a regular
+ * file. A dangling link, directory, unreadable or invalid content is not
+ * usable, so the backed-up detached credential must be restored instead of
+ * deleted.
+ */
+function survivingTargetUsable(target: string, ops: DetachedCommitOps): boolean {
+  let st: Stats;
+  try {
+    st = ops.lstat(target);
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      return ops.stat(target).isFile();
+    } catch {
+      return false;
+    }
+  }
+  if (!st.isFile()) return false;
+  try {
+    return parseAntigravityTokenRaw(ops.read(target, 'utf8')).ok;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Replace a detached regular token `target` with a relative symlink to `source`
@@ -405,8 +450,15 @@ export function commitDetachedTokenLink(input: {
       try { ops.rename(input.backup, input.target); } catch { /* backup retained */ }
       throw err;
     }
-    try { ops.unlink(input.backup); } catch { /* cleanup */ }
-    return 'aborted';
+    // Keep the backup only when the surviving target is a usable credential.
+    // If the winner is a dangling link / directory / invalid content, our
+    // backup may be the sole good copy: restore it over the bad target.
+    if (survivingTargetUsable(input.target, ops)) {
+      try { ops.unlink(input.backup); } catch { /* cleanup */ }
+      return 'aborted';
+    }
+    ops.rename(input.backup, input.target);
+    return 'restored-detached';
   }
 
   // 4. Link must resolve to the host regular file.
@@ -434,11 +486,6 @@ export function commitDetachedTokenLink(input: {
   return 'restored-detached';
 }
 
-/** Backup filename prefix for a given shared basename. */
-function tokenBackupPrefix(file: string): string {
-  return `.${file}.backup-`;
-}
-
 type BackupRecoveryOps = Pick<DetachedCommitOps, 'stat' | 'rename' | 'unlink'> & {
   lstat: typeof lstatSync;
   readdir: typeof readdirSync;
@@ -455,13 +502,16 @@ const DEFAULT_BACKUP_RECOVERY_OPS: BackupRecoveryOps = {
 export type BackupRecoveryOutcome = 'none' | 'restored' | 'removed-stale';
 
 /**
- * Recover an owned `.${file}.backup-*` left by a process that died inside the
- * move-aside commit (or whose restore failed). Runs before normal linking on
- * every prepare/sync so a durable backup is never orphaned while the credential
- * is unavailable.
+ * Recover an owned `.${file}.backup-<canonical-uuid>` left by a process that
+ * died inside the move-aside commit (or whose restore failed). Runs before
+ * normal linking on every prepare/sync so a durable backup is never orphaned
+ * while the credential is unavailable.
  *
- * Fail-closed rules (the backup may be the only copy of a credential):
- *  - more than one backup for the same basename -> throw (ambiguous);
+ * Only Botmux-generated UUID names are considered; a manual
+ * `.file.backup-before-*` file is left untouched. Fail-closed rules (the backup
+ * may be the only copy of a credential):
+ *  - more than one owned backup for the same basename -> throw (ambiguous);
+ *  - an owned backup leaf is not a regular non-symlink file -> throw;
  *  - target absent or a dangling symlink -> atomically restore the backup;
  *  - target is a valid resolving link -> the commit had completed, drop backup;
  *  - target is a regular file alongside a backup -> ambiguous/concurrent writer,
@@ -472,20 +522,32 @@ export function recoverDetachedTokenBackup(
   file: string,
   ops: BackupRecoveryOps = DEFAULT_BACKUP_RECOVERY_OPS,
 ): BackupRecoveryOutcome {
-  const prefix = tokenBackupPrefix(file);
+  const owned = ownedBackupNamePattern(file);
   let names: string[];
   try {
     names = ops.readdir(root) as string[];
   } catch {
     return 'none';
   }
-  const backups = names.filter(name => name.startsWith(prefix));
+  const backups = names.filter(name => owned.test(name));
   if (backups.length === 0) return 'none';
   if (backups.length > 1) {
     throw new Error(`Multiple Antigravity token backups found for ${file}; refusing to choose a credential`);
   }
   const backup = join(root, backups[0]!);
   const target = join(root, file);
+
+  // An owned backup must be a regular file we moved aside; a symlink at this
+  // name is foreign/suspicious and must not be followed or deleted.
+  let backupSt: Stats;
+  try {
+    backupSt = ops.lstat(backup);
+  } catch {
+    return 'none';
+  }
+  if (backupSt.isSymbolicLink() || !backupSt.isFile()) {
+    throw new Error(`Antigravity token backup ${backups[0]} is not a regular file; refusing to touch it`);
+  }
 
   let targetSt: Stats | undefined;
   try {
