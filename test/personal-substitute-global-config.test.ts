@@ -29,6 +29,7 @@ describe('personalSubstitute global persistence', () => {
   it('atomically replaces known fields while preserving future and unrelated keys', () => {
     const written = writePersonalSubstituteConfig({
       enabled: true,
+      transport: 'platform',
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
       triggerPrefixes: ['/ai', '!ai'],
@@ -40,6 +41,7 @@ describe('personalSubstitute global persistence', () => {
     const raw = JSON.parse(readFileSync(path, 'utf-8'));
     expect(raw.unknownTopLevel).toEqual({ keep: true });
     expect(raw.personalSubstitute.futureNested).toEqual({ keep: true });
+    expect(raw.personalSubstitute.transport).toBe('platform');
   });
 
   it('retains the valid unique target when a later hand edit is semantically invalid', () => {

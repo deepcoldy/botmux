@@ -36,4 +36,10 @@ describe('startup exit log categories', () => {
   ])('emits only a fixed label for %s', (line, expected) => {
     expect(startupExitHint(line && line + ' private-value')).toBe(expected);
   });
+  it('falls back to the stderr ring only when the tail is blank', () => {
+    expect(startupExitHint('  ', 'x: no space left on device')).toBe('storage_full');
+    expect(startupExitHint(undefined, 'database is locked')).toBe('database_busy');
+    expect(startupExitHint('', '  ')).toBe('no_output');
+    expect(startupExitHint('prompt text', 'database is locked')).toBe('unclassified');
+  });
 });

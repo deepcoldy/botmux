@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import { pruneReplyTargets, replyTargetPinnedTurnIds } from './reply-target.js';
+import { commitReplyTargetPrune, replyTargetPinnedTurnIds } from './reply-target.js';
 
 // Turn-exact suppression of the daemon-rendered final_output for loud external
 // triggers whose owner opted into "no trailing final notice" (connector
@@ -51,11 +51,7 @@ export function inheritTriggerReplyAnchor(
     ...(anchor.quoteOnly ? { quoteOnly: true } : {}),
     ...(anchor.substitute ? { substitute: true } : {}),
   };
-  ds.session.replyTargetsPrunedThrough = pruneReplyTargets(
-    targets,
-    ds.session.replyTargetsPrunedThrough,
-    replyTargetPinnedTurnIds(ds),
-  );
+  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
   ds.session.replyTargets = targets;
   return true;
 }

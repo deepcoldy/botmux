@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
 import { handleReplicaPoolApi, type ReplicaPoolApiDeps } from '../src/dashboard/replica-pool-api.js';
@@ -211,5 +211,60 @@ describe('dashboard replica pool API', () => {
     }
 
     await store.close();
+  });
+
+  it('never resolves the lazy versionTag thunk for routes the handler declines', async () => {
+    const versionTag = vi.fn(() => '3.60.0');
+    const deps: ReplicaPoolApiDeps = {
+      coordinationMode: 'disabled',
+      localReplicaId: 'local-host',
+      localFallback: {
+        localReplicaId: 'local-host',
+        versionTag,
+        startedAt: 1_000,
+        now: () => 5_000,
+        listLocalBots: () => [{ larkAppId: 'cli_local', activeSessions: 1, activeTurns: 0 }],
+      },
+      isAdminAuthorized: () => true,
+      enforceControlCsrf: () => true,
+      readJsonBody: async () => ({}),
+      isBodyTooLarge: error => error instanceof TestJsonBodyTooLargeError,
+      jsonRes: () => {},
+    };
+
+    // Ordinary request to an unrelated path: the handler declines without
+    // touching the thunk (this is the P0 shape — deps are built per request).
+    const handled = await handleReplicaPoolApi(
+      makeReq('GET'),
+      {} as ServerResponse,
+      new URL('http://127.0.0.1/api/schedules'),
+      deps,
+    );
+    expect(handled).toBe(false);
+    expect(versionTag).not.toHaveBeenCalled();
+
+    // A path under /api/replicas that matches neither the collection nor the
+    // action regex is also a miss and must not resolve the thunk.
+    const actionMiss = await handleReplicaPoolApi(
+      makeReq('GET'),
+      {} as ServerResponse,
+      new URL('http://127.0.0.1/api/replicas/pod-1/unknown'),
+      deps,
+    );
+    expect(actionMiss).toBe(false);
+    expect(versionTag).not.toHaveBeenCalled();
+
+    // Positive control: the matched local-fallback GET resolves the thunk
+    // exactly once and embeds the tag in the snapshot.
+    const out = captureResponse();
+    await handleReplicaPoolApi(
+      makeReq('GET'),
+      out.res,
+      new URL('http://127.0.0.1/api/replicas'),
+      { ...deps, jsonRes: out.jsonRes },
+    );
+    expect(out.status).toBe(200);
+    expect(versionTag).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(out.body)).toContain('"versionTag":"3.60.0"');
   });
 });

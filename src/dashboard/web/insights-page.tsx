@@ -1802,13 +1802,13 @@ function InsightsPage() {
     })();
   }, [detailView.convo]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     const read = ++summaryRead.current;
     setRefreshing(true);
     setSummaryReadFailed(false);
     setStatusText(tr('insights.loading'));
     try {
-      const overviewNext = await fetchInsightsSummary();
+      const overviewNext = await fetchInsightsSummary({ force });
       if (read !== summaryRead.current) return;
       const nextRecords = overviewNext.sessions.map(toRecord);
       setOverviewData(overviewNext);
@@ -2076,7 +2076,7 @@ function InsightsPage() {
         </label>
         <button type="button" id="insight-clear" className="ins-clear" onClick={clearFilters}>{tr('insights.clear')}</button>
         <div className="insight-head-acts">
-          <RefreshIconButton id="insight-refresh" label={tr('insights.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void refresh()} />
+          <RefreshIconButton id="insight-refresh" label={tr('insights.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void refresh(true)} />
         </div>
       </form>
       <div className="insight-panel" role="tabpanel" data-tabpanel="overview" hidden={tab !== 'overview'}>
