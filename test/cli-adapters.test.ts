@@ -2705,6 +2705,27 @@ describe('pi buildArgs', () => {
     expect(extPath!.endsWith('pi-turn-boundary-extension.js')).toBe(true);
   });
 
+  it('materializes a real file instead of a /$bunfs path when running as a compiled binary', () => {
+    // Bun 1.5.0 compiled binaries inline the module graph under `/$bunfs/`:
+    // existsSync succeeds on the virtual sibling, but the external pi child
+    // cannot see it (`Failed to load extension … Extension path does not
+    // exist`, exit 1). The compiled form must skip the sibling probe and hand
+    // pi the materialized real file instead.
+    const realArgv1 = process.argv[1];
+    process.argv[1] = '/$bunfs/root/cli.js';
+    try {
+      expect(isInsideDir(PI_PLUGIN_DIR, process.env.__TEST_DATA_DIR_FENCE)).toBe(true);
+      const extPath = piTurnBoundaryExtensionPath();
+      expect(extPath).toBeTruthy();
+      expect(extPath).not.toContain('$bunfs');
+      expect(isAbsolute(extPath!)).toBe(true);
+      expect(extPath).toBe(join(PI_PLUGIN_DIR, 'extensions', 'pi-turn-boundary-extension.js'));
+      expect(existsSync(extPath!)).toBe(true);
+    } finally {
+      process.argv[1] = realArgv1;
+    }
+  });
+
   it('pins the configured model instead of inheriting Pi defaults', () => {
     const args = adapter.buildArgs({
       sessionId: 'sess-pi',

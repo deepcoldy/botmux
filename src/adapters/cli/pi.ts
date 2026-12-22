@@ -17,6 +17,7 @@ import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
 import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
+import { isStandaloneBinary } from '../../core/self-spawn.js';
 import { drainPiTranscript, findPiTranscriptBySessionId, findPiTranscriptByPid, piSessionUsesBotmuxDir } from '../../services/pi-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered, nativeGatewayAskHintBlock } from '../../skills/injection-mode.js';
@@ -50,13 +51,20 @@ const piThinkingLevels = new Set<string>(PI_REASONING_EFFORTS);
  *  a real path on disk inside `PI_PLUGIN_DIR/extensions/` (which is whitelisted
  *  as read-only in fs-policy). */
 export function piTurnBoundaryExtensionPath(): string | undefined {
-  const here = dirname(fileURLToPath(import.meta.url));
-  for (const candidate of [
-    resolve(here, 'pi-turn-boundary-extension.js'),
-    resolve(here, 'pi-turn-boundary-extension.mjs'),
-    resolve(here, 'pi-turn-boundary-extension.ts'),
-  ]) {
-    if (existsSync(candidate)) return candidate;
+  // Inside a `bun build --compile` binary the module graph lives in the virtual
+  // `/$bunfs/` root: `existsSync` succeeds there, but the path exists ONLY in
+  // this process, so an external `pi` child fails to load it (exit 1). Skip the
+  // sibling probes entirely in compiled form and materialize the embedded
+  // source to a real file on disk instead.
+  if (!isStandaloneBinary()) {
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const candidate of [
+      resolve(here, 'pi-turn-boundary-extension.js'),
+      resolve(here, 'pi-turn-boundary-extension.mjs'),
+      resolve(here, 'pi-turn-boundary-extension.ts'),
+    ]) {
+      if (existsSync(candidate)) return candidate;
+    }
   }
 
   // Inside a compiled binary, materialize the embedded extension source
