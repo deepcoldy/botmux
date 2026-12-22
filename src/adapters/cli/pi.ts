@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +18,7 @@ import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
 import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
 import { drainPiTranscript, findPiTranscriptBySessionId, findPiTranscriptByPid, piSessionUsesBotmuxDir } from '../../services/pi-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
@@ -48,8 +50,8 @@ const piThinkingLevels = new Set<string>(PI_REASONING_EFFORTS);
  *  `/$bunfs/` root, so `__dirname`-derived candidates resolve to paths that exist
  *  only inside this process. To ensure external `pi` processes and sandboxes can
  *  load the extension in compiled form, we materialize the embedded JS source to
- *  a real path on disk inside `PI_PLUGIN_DIR/extensions/` (which is whitelisted
- *  as read-only in fs-policy). */
+ *  a real path on disk inside `<botmuxHome>/pi-skills/extensions/` (the same
+ *  `pi-skills` tree fs-policy grants read-only). */
 export function piTurnBoundaryExtensionPath(): string | undefined {
   // Inside a `bun build --compile` binary the module graph lives in the virtual
   // `/$bunfs/` root: `existsSync` succeeds there, but the path exists ONLY in
@@ -67,24 +69,48 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
     }
   }
 
-  // Inside a compiled binary, materialize the embedded extension source
-  // to a real path on disk that the child process can load and the file-sandbox permits.
+  // Inside a compiled binary (or a layout with no sibling source), materialize
+  // the embedded extension source to a real path the child can load and the
+  // file-sandbox permits.
   return materializePiTurnBoundaryExtension();
 }
 
+/** The botmux home whose `pi-skills` tree the sandbox policy grants read-only.
+ *  Must stay identical to the worker's `configuredBotmuxHome`: an explicit
+ *  SESSION_DATA_DIR contributes its parent directory, otherwise the default
+ *  `~/.botmux`. Read at call time (not module load) because the data dir can be
+ *  set after import. Without this coupling a custom `session.dataDir` makes the
+ *  policy deny the hard-coded `~/.botmux/pi-skills` target. */
+export function piBotmuxHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const dataDir = env.SESSION_DATA_DIR?.trim();
+  return dataDir ? dirname(dataDir) : join(homedir(), '.botmux');
+}
+
+/** Content-addressed materialized file name. A hash suffix lets botmux versions
+ *  sharing one home (an upgrade overlap, or multiple checkouts) keep their own
+ *  extension file instead of truncating the same fixed path for each other. */
+export function piTurnBoundaryExtensionFileName(source: string = PI_TURN_BOUNDARY_EXTENSION_SOURCE): string {
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `pi-turn-boundary-extension.${hash}.js`;
+}
+
 /** Materializes the embedded turn-boundary extension JS file into
- *  `PI_PLUGIN_DIR/extensions/pi-turn-boundary-extension.js`. */
+ *  `<botmuxHome>/pi-skills/extensions/pi-turn-boundary-extension.<hash>.js`.
+ *  Writes are atomic (temp file + rename) so a concurrent `pi` spawn can only
+ *  ever observe the complete previous or new content. */
 export function materializePiTurnBoundaryExtension(): string | undefined {
-  const extDir = join(PI_PLUGIN_DIR, 'extensions');
-  const extPath = join(extDir, 'pi-turn-boundary-extension.js');
+  const extDir = join(piBotmuxHomeDir(), 'pi-skills', 'extensions');
+  const extPath = join(extDir, piTurnBoundaryExtensionFileName());
   try {
     if (!existsSync(extPath) || readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) {
       mkdirSync(extDir, { recursive: true, mode: 0o755 });
-      writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { encoding: 'utf8', mode: 0o644 });
+      atomicWriteFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644 });
     }
     return extPath;
   } catch {
-    // If writing fails (e.g. read-only mount) but a readable copy is already present on disk, use it
+    // If writing fails (e.g. read-only mount / ENOSPC) but a complete readable
+    // copy is already present on disk, use it. Atomic replacement means a
+    // leftover target is always a full prior version, never a partial write.
     if (existsSync(extPath)) {
       try {
         readFileSync(extPath, 'utf8');

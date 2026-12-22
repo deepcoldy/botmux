@@ -10,7 +10,7 @@ import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
@@ -57,7 +57,9 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
+import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
 import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR, parseOmpModelsJson } from '../src/adapters/cli/oh-my-pi.js';
@@ -2696,35 +2698,100 @@ describe('pi buildArgs', () => {
     expect(args).toEqual(['--session-id', 'sess-pi']);
   });
 
-  it('materializes turn-boundary extension to ~/.botmux/pi-skills/extensions for compiled binaries', () => {
-    // 写入目标 PI_PLUGIN_DIR 在模块加载时由 homedir() 推导：只在它落在本文件的测试围栏里时才写。
-    expect(isInsideDir(PI_PLUGIN_DIR, process.env.__TEST_DATA_DIR_FENCE)).toBe(true);
+  it('materializes the extension to a content-hashed file under the env-derived botmux home', () => {
+    // 写入根必须落在本文件的测试围栏里（SESSION_DATA_DIR 指向围栏 data 时，
+    // piBotmuxHomeDir 取其父目录）。
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
     const extPath = materializePiTurnBoundaryExtension();
     expect(extPath).toBeTruthy();
     expect(existsSync(extPath!)).toBe(true);
-    expect(extPath!.endsWith('pi-turn-boundary-extension.js')).toBe(true);
+    expect(isInsideDir(extPath!, fence!)).toBe(true);
+    expect(extPath!.endsWith(piTurnBoundaryExtensionFileName())).toBe(true);
+    expect(readFileSync(extPath!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
   });
 
-  it('materializes a real file instead of a /$bunfs path when running as a compiled binary', () => {
+  it('names materialized files by content hash so concurrent versions do not overwrite each other', () => {
+    const nameA = piTurnBoundaryExtensionFileName('source-a');
+    const nameB = piTurnBoundaryExtensionFileName('source-b');
+    expect(nameA).toMatch(/^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/);
+    expect(nameA).not.toBe(nameB);
+    // Same content → same immutable file name.
+    expect(piTurnBoundaryExtensionFileName('source-a')).toBe(nameA);
+    expect(piTurnBoundaryExtensionFileName(PI_TURN_BOUNDARY_EXTENSION_SOURCE))
+      .toBe(piTurnBoundaryExtensionFileName());
+  });
+
+  it('skips sibling probes and materializes a real hashed file instead of a /$bunfs path when compiled', () => {
     // Bun 1.5.0 compiled binaries inline the module graph under `/$bunfs/`:
     // existsSync succeeds on the virtual sibling, but the external pi child
     // cannot see it (`Failed to load extension … Extension path does not
     // exist`, exit 1). The compiled form must skip the sibling probe and hand
     // pi the materialized real file instead.
     const realArgv1 = process.argv[1];
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    delete process.env.SESSION_DATA_DIR; // fall back to the HOME-derived default ~/.botmux
     process.argv[1] = '/$bunfs/root/cli.js';
     try {
-      expect(isInsideDir(PI_PLUGIN_DIR, process.env.__TEST_DATA_DIR_FENCE)).toBe(true);
       const extPath = piTurnBoundaryExtensionPath();
       expect(extPath).toBeTruthy();
       expect(extPath).not.toContain('$bunfs');
       expect(isAbsolute(extPath!)).toBe(true);
-      expect(extPath).toBe(join(PI_PLUGIN_DIR, 'extensions', 'pi-turn-boundary-extension.js'));
+      expect(extPath).toBe(join(PI_PLUGIN_DIR, 'extensions', piTurnBoundaryExtensionFileName()));
       expect(existsSync(extPath!)).toBe(true);
     } finally {
       process.argv[1] = realArgv1;
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
     }
   });
+
+  it.each(['linux', 'darwin'] as const)(
+    'materializes under the custom data root the sandbox policy grants (%s)',
+    platform => {
+      // A custom session.dataDir makes the worker's botmuxHome the PARENT of
+      // SESSION_DATA_DIR; the policy then grants `<botmuxHome>/pi-skills`, not
+      // the hard-coded HOME `~/.botmux/pi-skills`. The extension must follow
+      // that root or the sandbox denies the read and pi exits 1.
+      const fence = process.env.__TEST_DATA_DIR_FENCE;
+      expect(fence).toBeTruthy();
+      const customRoot = mkdtempSync(join(fence!, 'pi-custom-root-'));
+      const dataDir = join(customRoot, 'data');
+      const prevDataDir = process.env.SESSION_DATA_DIR;
+      const realArgv1 = process.argv[1];
+      process.env.SESSION_DATA_DIR = dataDir;
+      process.argv[1] = '/$bunfs/root/cli.js'; // force the compiled/materialize branch
+      try {
+        expect(piBotmuxHomeDir()).toBe(customRoot);
+        const extPath = piTurnBoundaryExtensionPath();
+        expect(extPath).toBe(join(customRoot, 'pi-skills', 'extensions', piTurnBoundaryExtensionFileName()));
+        expect(existsSync(extPath!)).toBe(true);
+
+        const policy = buildFsPolicy({
+          platform,
+          homeDir: customRoot,
+          osUserHomeDir: customRoot,
+          botmuxHome: customRoot,
+          defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+          sessionDataDir: dataDir,
+          sessionId: 'sess-pi-custom',
+          workingDir: join(fence!, 'pi-custom-proj'),
+          currentAppId: 'cli_self',
+          botHome: join(customRoot, 'bots', 'cli_self'),
+          cliId: 'pi',
+        } as Parameters<typeof buildFsPolicy>[0]);
+        expect(accessForPath(policy.rules, extPath!).access).toBe('readOnly');
+        // The legacy hard-coded HOME location is not granted under the custom root.
+        const legacyPath = join(dirname(PI_PLUGIN_DIR), 'pi-skills', 'extensions', 'pi-turn-boundary-extension.js');
+        expect(accessForPath(policy.rules, legacyPath).access).toBe('deny');
+      } finally {
+        process.argv[1] = realArgv1;
+        if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = prevDataDir;
+        rmSync(customRoot, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('pins the configured model instead of inheriting Pi defaults', () => {
     const args = adapter.buildArgs({
