@@ -30,6 +30,8 @@ vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(),
   replyMessage: vi.fn(),
   getMessageDetail: vi.fn(),
+  resolveCardKitId: vi.fn(async () => 'card_original'),
+  replaceCardElement: vi.fn(async () => {}),
   isHumanOpenId: vi.fn(() => true),
   MessageWithdrawnError: class MessageWithdrawnError extends Error {},
 }));
@@ -79,6 +81,13 @@ import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { t } from '../src/i18n/index.js';
 import { nextStepIo } from '../src/core/next-step-io.js';
 import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
+import { getMessageDetail, replaceCardElement, updateMessage } from '../src/im/lark/client.js';
+import { NEXT_STEP_ELEMENT_ID } from '../src/im/lark/next-step-card.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { withCardWriteLock } from '../src/core/card-element-writes.js';
+import { noteNextStepCard, noteNextStepSuggestion, noteNextStepTurnStarted, nextStepIdle, type NextStepIo } from '../src/core/next-step-suggestion.js';
 
 const APP = 'cli_app_next';
 const ROOT = 'om_thread_root';
@@ -154,6 +163,9 @@ beforeEach(() => {
   mocks.canOperate.mockReset().mockReturnValue(true);
   mocks.sendWorkerInput.mockReset().mockReturnValue(true);
   mocks.sendMessage.mockClear();
+  vi.mocked(getMessageDetail).mockReset();
+  vi.mocked(replaceCardElement).mockReset().mockResolvedValue(undefined);
+  vi.mocked(updateMessage).mockReset().mockResolvedValue(undefined);
 });
 
 describe('next-step button click', () => {
@@ -249,6 +261,217 @@ function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
 }
 
 describe('editable Codex next step', () => {
+  function originalCard(row: unknown) {
+    vi.mocked(getMessageDetail).mockResolvedValue({ items: [{ chat_id: 'oc_chat', msg_type: 'interactive',
+      body: { content: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'answer' }, row] } }) } }] } as any);
+  }
+
+  it('freezes only the submitted form after delivery and preserves the edited prompt', async () => {
+    const { deps, sessionReply } = setup();
+    const prompt = '保留 **原文** <at id=all>内容</at>';
+    const { row, data } = editableClick(prompt);
+    originalCard(row);
+    const accepted = await handleCardAction(data, deps, APP);
+    expect(replaceCardElement).not.toHaveBeenCalled();
+    await accepted.afterAck(false);
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(replaceCardElement).toHaveBeenCalledOnce();
+    const [app, cardId, elementId, element, sequence, uuid, messageId] = vi.mocked(replaceCardElement).mock.calls[0];
+    expect([app, cardId, elementId, messageId]).toEqual([APP, 'card_original', NEXT_STEP_ELEMENT_ID, 'om_reply_card']);
+    expect(element).toMatchObject({ tag: 'collapsible_panel', element_id: NEXT_STEP_ELEMENT_ID, expanded: true });
+    expect(JSON.stringify(element)).not.toMatch(/"tag":"(?:input|button|form)"/);
+    expect(JSON.stringify(element)).toContain('原文');
+    expect(JSON.stringify(element)).not.toContain('<at');
+    expect(sequence).toBeGreaterThan(1);
+    expect(uuid).toBeTruthy();
+    expect(sessionReply).toHaveBeenCalledWith(ROOT, expect.stringContaining('保留 **原文**'), 'text', APP);
+    await click(data, deps);
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(replaceCardElement).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the form editable on delivery failure and freezes it on a successful retry', async () => {
+    const { deps } = setup();
+    const { row, data } = editableClick('retry me');
+    originalCard(row);
+    mocks.sendWorkerInput.mockReturnValue(false);
+    await click(data, deps);
+    expect(replaceCardElement).not.toHaveBeenCalled();
+    mocks.sendWorkerInput.mockReturnValue(true);
+    await click(data, deps);
+    expect(replaceCardElement).toHaveBeenCalledOnce();
+  });
+
+  it('still confirms delivery when freezing the form fails, without replaying the task', async () => {
+    const { deps, sessionReply } = setup();
+    const { row, data } = editableClick('send once');
+    originalCard(row);
+    vi.mocked(replaceCardElement).mockRejectedValue(new Error('PATCH unavailable'));
+    await click(data, deps);
+    expect(sessionReply).toHaveBeenCalledWith(ROOT, expect.stringContaining('send once'), 'text', APP);
+    await click(data, deps);
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replace a newer suggestion or a card from another chat', async () => {
+    for (const wrongChat of [false, true]) {
+      const { deps } = setup();
+      const { row, data } = editableClick('send once');
+      originalCard(row);
+      const detail = await getMessageDetail(APP, 'om_reply_card');
+      if (wrongChat) (detail as any).items[0].chat_id = 'oc_other';
+      else (detail as any).items[0].body.content = (detail as any).items[0].body.content.replace(data.action.value.sig, 'new-sig');
+      vi.mocked(getMessageDetail).mockResolvedValue(detail);
+      await click(data, deps);
+    }
+    expect(replaceCardElement).not.toHaveBeenCalled();
+  });
+
+  it('waits for an older element write before freezing the form', async () => {
+    const { deps } = setup();
+    const { row, data } = editableClick('send once');
+    originalCard(row);
+    let release!: () => void;
+    const pending = withCardWriteLock('om_reply_card', () => new Promise<void>(resolve => { release = resolve; }));
+    await Promise.resolve();
+    const accepted = await handleCardAction(data, deps, APP);
+    const running = accepted.afterAck(false);
+    await vi.waitFor(() => expect(mocks.sendWorkerInput).toHaveBeenCalledOnce());
+    expect(replaceCardElement).not.toHaveBeenCalled();
+    release();
+    await pending;
+    await running;
+    expect(replaceCardElement).toHaveBeenCalledOnce();
+  });
+
+  it('freezes the persisted unified card so later recovery cannot restore its input', async () => {
+    const { deps } = setup();
+    const { data } = editableClick('edited for unified');
+    const next = { text: 'draft', payload: data.action.value.payload, sig: data.action.value.sig, editable: true as const };
+    const key = { larkAppId: APP, sessionId: SID, turnId: 'om_unified' };
+    const store = new TurnReplyCardStore(mocks.dataDir);
+    await store.prepare(key, { mode: 'unified', chatId: 'oc_chat', rootId: ROOT });
+    const io = {
+      beforeEffect: () => {}, isWithdrawn: () => false,
+      send: async () => 'om_reply_card',
+      patch: async () => {},
+      render: (record: any) => buildTurnReplyCard(record, { showProcess: true, showToolResults: false, locale: 'zh' }),
+    };
+    await store.update(key, { kind: 'final', card: buildCanonicalFinalReplyCard({ markdown: 'answer' }), text: 'answer', source: 'explicit' }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    try {
+      await click(data, deps);
+      expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited for unified', sent: true });
+      expect(updateMessage).toHaveBeenCalledOnce();
+      expect(replaceCardElement).not.toHaveBeenCalled();
+      expect(vi.mocked(updateMessage).mock.calls[0][2]).not.toContain('botmux_next_step_prompt');
+      await store.update(key, { kind: 'recover' }, io);
+      expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    } finally {
+      rmSync(join(store.directory, `${store.id(key)}.json`), { force: true });
+    }
+  });
+
+  it.each(['legacy', 'unified'] as const)('preserves the submitted row through real next-turn cleanup (%s)', async mode => {
+    const { ds, deps, beginNewTurn } = setup();
+    const { data } = editableClick('confirmed');
+    data.context.open_message_id = 'om_reply_card_' + mode;
+    let body = JSON.stringify({ schema: '2.0', body: { elements: [] } });
+    let token: { payload: string; sig: string } = data.action.value;
+    const io: NextStepIo = { ...nextStepIo, enabled: () => true, locale: () => 'zh',
+      issue: () => token, requestSuggestion: () => false,
+      readCard: async () => body, cardId: async () => 'card_original',
+      insert: async (_ds, _id, _msg, _placement, element) => { body = JSON.stringify({ schema: '2.0', body: { elements: [element] } }); },
+      replace: async (_ds, _id, _msg, element) => { body = JSON.stringify({ schema: '2.0', body: { elements: [element] } }); },
+      remove: vi.fn(async () => { body = JSON.stringify({ schema: '2.0', body: { elements: [] } }); }),
+    };
+    const store = new TurnReplyCardStore(mocks.dataDir);
+    const key = { larkAppId: APP, sessionId: SID, turnId: 'om_completed', dispatchAttempt: mode === 'unified' ? 99 : 98 };
+    const transport = { beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_reply_card_' + mode,
+      patch: async (_id: string, content: string) => { body = content; },
+      render: (record: any) => buildTurnReplyCard(record, { showProcess: true, showToolResults: false, locale: 'zh' }),
+    };
+    if (mode === 'unified') {
+      await store.prepare(key, { mode: 'unified', chatId: ds.chatId, rootId: ROOT });
+      await store.update(key, { kind: 'final', card: buildCanonicalFinalReplyCard({ markdown: 'answer' }), text: 'answer', source: 'explicit' }, transport);
+      await store.update(key, { kind: 'terminal', phase: 'completed' }, transport);
+    }
+    noteNextStepTurnStarted(ds, 'om_completed', io);
+    noteNextStepSuggestion(ds, 'om_completed', 'draft', io, true);
+    noteNextStepCard(ds, 'om_completed', mode === 'legacy' ? { kind: 'legacy', messageId: data.context.open_message_id }
+      : { kind: 'unified', publish: async next => { await store.update(key, { kind: 'next_step', nextStep: next }, transport); } }, io);
+    await nextStepIdle(ds);
+    if (mode === 'unified') data.context.open_message_id = 'om_reply_card_unified';
+    beginNewTurn.mockImplementation((_ds: any, _prompt: any, turnId: string) => noteNextStepTurnStarted(ds, turnId, io));
+    vi.mocked(getMessageDetail).mockImplementation(async () => ({ items: [{ chat_id: ds.chatId, msg_type: 'interactive', body: { content: body } }] }) as any);
+    vi.mocked(replaceCardElement).mockImplementation(async (_app, _id, _elementId, element) => { body = JSON.stringify({ schema: '2.0', body: { elements: [element] } }); });
+    vi.mocked(updateMessage).mockImplementation(async (_app, _id, content) => { body = content; });
+    try {
+      await click(data, deps);
+      if (mode === 'unified') {
+        await expect(store.update(key, { kind: 'recap', markdown: 'latest recap' }, { ...transport,
+          patch: async () => { throw new Error('recap PATCH failed'); } })).rejects.toThrow('recap PATCH failed');
+        const next = store.read(key)!.nextStep!;
+        await store.update(key, { kind: 'next_step_sent', messageId: data.context.open_message_id,
+          payload: next.payload, sig: next.sig, prompt: 'confirmed' }, transport);
+        expect(body).toContain('latest recap');
+      }
+      await nextStepIdle(ds);
+      expect(body).toContain('confirmed');
+      expect(body).not.toContain('botmux_next_step_prompt');
+      expect(io.remove).not.toHaveBeenCalled();
+      expect(mocks.sendWorkerInput).toHaveBeenCalledOnce();
+    } finally {
+      if (mode === 'unified') rmSync(join(store.directory, `${store.id(key)}.json`), { force: true });
+    }
+  });
+
+  it('invalidates an unacknowledged row retry already waiting when the prompt is submitted', async () => {
+    const { ds, deps, beginNewTurn } = setup();
+    const { row, data } = editableClick('confirmed during retry');
+    data.context.open_message_id = 'om_racing_retry';
+    let body = JSON.stringify({ schema: '2.0', body: { elements: [row] } });
+    let waiting = false;
+    let loseAck = true;
+    let resume!: (json: string) => void;
+    const reading = new Promise<string>(resolve => { resume = resolve; });
+    const io: NextStepIo = { ...nextStepIo, enabled: () => true, locale: () => 'zh', requestSuggestion: () => false,
+      issue: () => data.action.value, cardId: async () => 'card_original',
+      readCard: async () => { if (waiting) return reading; return body; },
+      insert: async () => {},
+      replace: vi.fn(async (_ds, _card, _msg, element) => {
+        body = JSON.stringify({ schema: '2.0', body: { elements: [element] } });
+        if (loseAck) throw new Error('ACK lost');
+      }),
+      remove: vi.fn(async () => { body = JSON.stringify({ schema: '2.0', body: { elements: [] } }); }),
+    };
+    noteNextStepTurnStarted(ds, 'om_completed', io);
+    noteNextStepSuggestion(ds, 'om_completed', 'draft', io, true);
+    noteNextStepCard(ds, 'om_completed', { kind: 'legacy', messageId: data.context.open_message_id }, io);
+    await nextStepIdle(ds);
+    waiting = true; loseAck = false;
+    const originalRead = io.readCard;
+    let markReading!: () => void;
+    const started = new Promise<void>(resolve => { markReading = resolve; });
+    io.readCard = async (...args) => { markReading(); return originalRead(...args); };
+    noteNextStepCard(ds, 'om_completed', { kind: 'legacy', messageId: data.context.open_message_id }, io);
+    await started;
+    const before = body;
+    const priorWrites = vi.mocked(io.replace).mock.calls.length;
+    vi.mocked(getMessageDetail).mockImplementation(async () => ({ items: [{ chat_id: ds.chatId, msg_type: 'interactive', body: { content: body } }] }) as any);
+    vi.mocked(replaceCardElement).mockImplementation(async (_app, _card, _id, element) => { body = JSON.stringify({ schema: '2.0', body: { elements: [element] } }); });
+    beginNewTurn.mockImplementation((_ds: any, _prompt: any, turnId: string) => noteNextStepTurnStarted(ds, turnId, io));
+    await click(data, deps);
+    resume(before);
+    await nextStepIdle(ds);
+    expect(body).toContain('confirmed during retry');
+    expect(body).not.toContain('botmux_next_step_prompt');
+    expect(io.replace).toHaveBeenCalledTimes(priorWrites);
+    expect(io.remove).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).toHaveBeenCalledOnce();
+  });
+
   it('accepts a current suggestion until its 24-hour deadline and rejects it at the deadline', async () => {
     const { deps } = setup();
     const start = Date.now();

@@ -554,6 +554,45 @@ describe('one reply card per turn', () => {
     expect(cards.size).toBe(1);
   });
 
+  it('persists a sent next-step through failed publication and recovery without restoring the form', async () => {
+    const next = { text: 'draft', payload: 'p', sig: 's', editable: true as const };
+    await store.update(key, finalEvent('answer'), io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    const messageId = store.read(key)!.messageId!;
+    expect(store.findByMessageId(key.larkAppId, messageId)).toMatchObject(key);
+    expect(store.findByMessageId('other-app', messageId)).toBeUndefined();
+    const patch = io.patch;
+    io.patch = vi.fn(async () => { throw new Error('ACK lost'); });
+    await expect(store.update(key, { kind: 'next_step_sent', messageId, payload: 'p', sig: 's', prompt: 'edited' }, io))
+      .rejects.toThrow('ACK lost');
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    io.patch = vi.fn(patch);
+    await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
+    expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    expect(store.read(key)?.lastCard).toContain('edited');
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    await store.update(key, { kind: 'next_step' }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a submission for a different message or signed suggestion', async () => {
+    const next = { text: 'draft', payload: 'p', sig: 's', editable: true as const };
+    await store.update(key, finalEvent('answer'), io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    const messageId = store.read(key)!.messageId!;
+    vi.mocked(io.patch).mockClear();
+    for (const overrides of [{ messageId: 'other' }, { payload: 'other' }, { sig: 'other' }]) {
+      await store.update(key, { kind: 'next_step_sent', messageId, payload: 'p', sig: 's', prompt: 'edited', ...overrides }, io);
+    }
+    expect(store.read(key)?.nextStep).toEqual(next);
+    expect(io.patch).not.toHaveBeenCalled();
+  });
+
   it('sets and clears the next-step row after completion, never by overflowing the answer', async () => {
     const next = { text: 'CI 绿了就合', payload: 'p', sig: 's' };
     await store.update(key, { kind: 'start' }, io);

@@ -136,13 +136,14 @@ describe('next-step row placement', () => {
     const gate = new Promise<void>(resolve => { release = resolve; });
     const { io, writes } = fakeIo();
     const insert = io.insert;
-    io.insert = async (...args) => { await gate; return insert(...args); };
+    let started = false;
+    io.insert = async (...args) => { started = true; await gate; return insert(...args); };
     noteNextStepTurnStarted(ds, 'turn-1', io);
     noteNextStepSuggestion(ds, 'turn-1', '继续盯 MR 到合入', io);
     await nextStepIdle(ds);
     // The card settles last: its single write is the only one queued.
     noteNextStepCard(ds, 'turn-1', { kind: 'legacy', messageId: 'om_one' }, io);
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+    await vi.waitFor(() => expect(started).toBe(true));
     noteNextStepTurnStarted(ds, 'turn-2', io);
     release();
     await nextStepIdle(ds);
