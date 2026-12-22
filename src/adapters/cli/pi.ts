@@ -349,23 +349,30 @@ export function materializePiTurnBoundaryExtension(
   return undefined;
 }
 
-/** Extract the `--extension <path>` value from the FINAL argv the adapter built.
- *  The argv is the single source of truth for what Pi/OMP will actually open, so
- *  policy/Darwin grants must be derived from it rather than re-resolving (which
- *  could diverge for an injected/non-deterministic resolver). Supports both
- *  `--extension p` and `--extension=p`. */
-export function extractPiExtensionArgvPath(args: readonly string[]): string | undefined {
+/** Extract EVERY `--extension <path>` / `--extension=<path>` value from the FINAL
+ *  argv. The argv is the single source of truth for what Pi/OMP will actually
+ *  open, so policy/Darwin grants must be derived from it rather than re-resolving
+ *  (which could diverge for an injected/non-deterministic resolver). */
+export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[] {
+  const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--extension') {
       const value = args[i + 1];
-      if (value && !value.startsWith('-')) return value;
-    }
-    if (arg.startsWith('--extension=')) {
-      return arg.slice('--extension='.length);
+      if (value !== undefined && !value.startsWith('-')) {
+        out.push(value);
+        i++;
+      }
+    } else if (arg.startsWith('--extension=')) {
+      out.push(arg.slice('--extension='.length));
     }
   }
-  return undefined;
+  return out;
+}
+
+/** First `--extension` value (see extractAllPiExtensionArgvPaths). */
+export function extractPiExtensionArgvPath(args: readonly string[]): string | undefined {
+  return extractAllPiExtensionArgvPaths(args)[0];
 }
 
 const HASHED_EXTENSION_RE = /^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/;
@@ -391,6 +398,25 @@ export function classifyVerifiedExtensionDir(extPath: string | undefined): strin
   if (ensureTrustedExtensionDir(dir) !== 'ok') return undefined;
   if (!isVerifiedExtensionLeaf(extPath)) return undefined;
   return dir;
+}
+
+/** Resolve the per-spawn verified extension roots from the FINAL argv. This is the
+ *  single authorization source the worker feeds to fs-policy and the Darwin carve.
+ *  Repeated identical `--extension` values are deduped; MORE THAN ONE DISTINCT
+ *  path is a fail-closed error because botmux owns the turn-boundary extension and
+ *  Pi loads every `--extension` (an extra user one could make the effective
+ *  extension ambiguous or ungranted). Non-managed / untrusted paths yield no
+ *  verified root (they remain on the ordinary install-root / user channels). */
+export function resolveVerifiedPiExtensionRoots(args: readonly string[]): string[] {
+  const distinct = [...new Set(extractAllPiExtensionArgvPaths(args))];
+  if (distinct.length > 1) {
+    throw new Error(
+      'Multiple distinct --extension arguments are not supported for Pi/OMP; '
+      + 'remove the extra --extension from CLI_EXTRA_ARGS (botmux supplies its own turn-boundary extension).',
+    );
+  }
+  const dir = classifyVerifiedExtensionDir(distinct[0]);
+  return dir ? [dir] : [];
 }
 
 /**

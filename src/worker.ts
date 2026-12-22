@@ -868,7 +868,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, extractPiExtensionArgvPath, classifyVerifiedExtensionDir } from './adapters/cli/pi.js';
+import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -53399,20 +53399,6 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
-  // Single source of truth for the Pi/OMP extension grant: derive it ONCE from the
-  // final argv `--extension` (the path buildArgs actually passes), classify it
-  // as a trust-verified materialized directory, then reuse the SAME value for the
-  // fs-policy verified channel and the Darwin RO-only final carve. This avoids
-  // re-resolving (which could diverge for an injected/non-deterministic resolver)
-  // and never grants an arbitrary source/custom path.
-  const piExtensionVerifiedRoots: string[] =
-    cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
-      ? (() => {
-          const extPath = extractPiExtensionArgvPath(args);
-          const dir = classifyVerifiedExtensionDir(extPath);
-          return dir ? [dir] : [];
-        })()
-      : [];
   if (isolatedAtomcodeHome) {
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
@@ -53449,6 +53435,14 @@ async function spawnCliBody(
     log(`Ignoring CLI_EXTRA_ARGS for fixed-contract adapter ${cliAdapter.id}`);
   }
   if (cliExtraArgs.length) args.push(...cliExtraArgs);
+  // Derive the Pi/OMP extension grant from the FINAL argv only AFTER
+  // CLI_EXTRA_ARGS are appended. The helper extracts every --extension, dedupes,
+  // fail-closes on distinct paths, and classifies only trust-verified materialized
+  // dirs. The same array feeds fs-policy verified roots and the Darwin RO carve.
+  const piExtensionVerifiedRoots: string[] =
+    cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
+      ? resolveVerifiedPiExtensionRoots(args)
+      : [];
   if (dshProcessAttestation?.retryTimer) clearTimeout(dshProcessAttestation.retryTimer);
   dshProcessAttestation = cfg.cliId === 'dsh' && cfg.dshRuntime !== 'tui'
     ? { generation: cliSpawnGeneration, executable: cliAdapter.resolvedBin, args: [...args] }

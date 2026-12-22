@@ -57,7 +57,7 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractPiExtensionArgvPath, classifyVerifiedExtensionDir, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractPiExtensionArgvPath, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
 import { buildMacScratchProfile } from '../src/adapters/backend/scratch-sandbox-darwin.js';
@@ -3310,12 +3310,26 @@ describe('pi buildArgs', () => {
     expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
   });
 
-  it('extracts the --extension value from the final argv in both forms', () => {
+  it('extracts the --extension value(s) from the final argv in both forms', () => {
     expect(extractPiExtensionArgvPath(['--session-id', 's', '--extension', '/x/h.js'])).toBe('/x/h.js');
     expect(extractPiExtensionArgvPath(['--extension=/x/h.js', '--other'])).toBe('/x/h.js');
     expect(extractPiExtensionArgvPath(['--session-id', 's'])).toBeUndefined();
     // A dangling --extension at the end must not be treated as a path.
     expect(extractPiExtensionArgvPath(['--extension'])).toBeUndefined();
+    // Every flag (including a user-supplied second one appended after extras).
+    expect(extractAllPiExtensionArgvPaths([
+      '--extension', '/a.js', '--extension=/b.js',
+    ])).toEqual(['/a.js', '/b.js']);
+    expect(extractAllPiExtensionArgvPaths(['--extension', '/a.js', '--extension', '/a.js'])).toEqual(['/a.js', '/a.js']);
+  });
+
+  it('dedupes identical extension paths but refuses two distinct ones', () => {
+    // Same path repeated → one verified root (or none for a non-managed path).
+    expect(resolveVerifiedPiExtensionRoots(['--extension', '/tmp/x.js', '--extension', '/tmp/x.js'])).toEqual([]);
+    // Two distinct paths → fail closed (the worker must not pick the wrong grant).
+    expect(() => resolveVerifiedPiExtensionRoots([
+      '--extension', '/tmp/boundary.js', '--extension', '/tmp/other.js',
+    ])).toThrow(/Multiple distinct --extension/);
   });
 
   it('classifies only a trust-verified hashed materialized dir as verified; rejects arbitrary/source paths', () => {
