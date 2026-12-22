@@ -1506,6 +1506,72 @@ describe('buildStreamingCard', () => {
     }
   });
 
+  describe('busy close confirmation', () => {
+    const closeFor = (
+      status: Parameters<typeof buildStreamingCard>[5],
+      label?: unknown,
+      locale?: 'zh' | 'en',
+      adoptMode = false,
+    ) => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', status, 'claude-code', 'hidden',
+        undefined, undefined, adoptMode, false, locale, undefined, undefined, false,
+        undefined, undefined, undefined, label as any,
+      ));
+      return allButtons(card).find((button: any) => ['close', 'disconnect'].includes(button.value?.action));
+    };
+
+    it.each(['idle', 'limited'] as const)('keeps %s close one-click with no native dialog', status => {
+      const close = closeFor(status);
+      expect(close.value.action).toBe('close');
+      expect(close.value.confirm_busy).toBeUndefined();
+      expect(close.confirm).toBeUndefined();
+    });
+
+    it.each(['starting', 'working', 'analyzing', 'stalled'] as const)(
+      'adds native confirmation and the backend marker for %s', status => {
+        const close = closeFor(status);
+        expect(close.value).toMatchObject({ action: 'close', confirm_busy: '1' });
+        expect(close.confirm.title).toEqual({ tag: 'plain_text', content: '确认关闭忙态会话？' });
+        expect(close.confirm.text.content).toContain('当前会话正在执行任务');
+        expect(close.confirm.text.content).toContain('确认关闭');
+      },
+    );
+
+    it('protects idle cards with live background tasks and includes their count', () => {
+      const close = closeFor('idle', { backgroundTasks: 2 });
+      expect(close.value.confirm_busy).toBe('1');
+      expect(close.confirm.text.content).toContain('仍有 2 个后台子任务运行中');
+      expect(close.confirm.text.content).not.toContain('当前会话正在执行任务');
+    });
+
+    it('describes simultaneous main-turn and background work in English', () => {
+      const close = closeFor('working', { backgroundTasks: 3 }, 'en');
+      expect(close.confirm.text.content).toContain('currently running a task');
+      expect(close.confirm.text.content).toContain('3 background subtasks');
+      expect(close.confirm.title.content).toBe('Close this busy session?');
+    });
+
+    it('uses English main-turn copy and treats zero background tasks as no extra reason', () => {
+      const close = closeFor('starting', { backgroundTasks: 0 }, 'en');
+      expect(close.confirm.text.content).toContain('currently running a task');
+      expect(close.confirm.text.content).not.toContain('background subtasks');
+    });
+
+    it('also protects a card snapshot that explicitly carries queued input', () => {
+      const close = closeFor('idle', { activity: 'working', elapsedSeconds: 1, queuedMessages: 2 });
+      expect(close.value.confirm_busy).toBe('1');
+      expect(close.confirm.text.content).toContain('仍有排队输入等待执行');
+    });
+
+    it('does not put a kill-session dialog on non-destructive adopt disconnect', () => {
+      const disconnect = closeFor('working', { backgroundTasks: 2 }, 'zh', true);
+      expect(disconnect.value.action).toBe('disconnect');
+      expect(disconnect.value.confirm_busy).toBeUndefined();
+      expect(disconnect.confirm).toBeUndefined();
+    });
+  });
+
   // ── Header / status / template color ───────────────────────────────────
 
   describe('header status and color', () => {

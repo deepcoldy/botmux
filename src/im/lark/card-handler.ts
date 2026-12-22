@@ -211,6 +211,9 @@ import {
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
+import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
+import { busyCloseCancelRequested, closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
+import { buildBusyCloseConfirmCard } from './close-busy-confirm.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
@@ -4985,6 +4988,26 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // 会话」却静默无反应会让人以为按钮坏了，给一条失败 toast（成功路径不弹，已关卡即反馈）。
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
+      if (busyCloseCancelRequested(value)) {
+        // Private ephemeral cards cannot be PATCHed; withdraw the confirmation.
+        // A visible fallback reply may have the same private visibility marker,
+        // so fall back to the ordinary message delete when ephemeral delete is
+        // unavailable. Public/inline confirmations restore the live card instead.
+        if (value.visibility === 'private') {
+          if (cardMessageId) {
+            const deleted = await deleteEphemeralCard(ds.larkAppId, cardMessageId, { acceptWithdrawn: true })
+              .catch(() => false);
+            if (!deleted) await deleteMessage(ds.larkAppId, cardMessageId).catch(() => false);
+          }
+          return {};
+        }
+        return {
+          card: {
+            type: 'raw' as const,
+            data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)),
+          },
+        };
+      }
       // Historical cards can still carry the old `close` action. A shared
       // adopt must never interpret it as permission to terminate the source
       // conversation; treat it as "disconnect BotMux" just like /close does.
@@ -5042,6 +5065,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           candidate => candidate.session.sessionId === targetSessionId,
         );
         if (!current) return undefined;
+        // The clicked card may predate a new turn, queued input, or background
+        // tasks. Re-read all live evidence AFTER admissions have drained; the
+        // native dialog's marker and the existing menu confirmation are the only
+        // exemptions. Shared-adopt disconnects take the separate non-destructive
+        // branch above and never need this kill-session confirmation.
+        const busy = closeBusyAlreadyConfirmed(value) ? undefined : sessionCloseBusyNow(current);
+        if (busy) return { status: 'busy_confirmation_required' as const, current, busy };
         const botCfg = getBot(current.larkAppId).config;
         // Build the closed card BEFORE closeWorkerPoolSession — it reads the
         // live session's identity off `current`.
@@ -5095,6 +5125,37 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const closed = mutation.value;
       if (!closed) {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
+      }
+      if (closed.status === 'busy_confirmation_required') {
+        const { current, busy } = closed;
+        const loc = localeForBot(current.larkAppId);
+        const binding = {
+          sessionId: current.session.sessionId,
+          rootId: sessionAnchorId(current),
+          larkAppId: current.larkAppId,
+          chatId: current.chatId,
+          cliId: sessionCliId(current),
+        };
+        // A principal-lane callback is authenticated by the clicked message's
+        // trusted provenance. Keep the two-step card on that same message; a
+        // separate ephemeral message would fail the existing authority fence.
+        if (current.session.principalLane) {
+          return {
+            card: {
+              type: 'raw' as const,
+              data: JSON.parse(buildBusyCloseConfirmCard(binding, busy, loc)),
+            },
+          };
+        }
+        const cardJson = buildBusyCloseConfirmCard({ ...binding, visibility: 'private' }, busy, loc);
+        await deliverEphemeralOrReply(
+          current,
+          operatorOpenId,
+          cardJson,
+          'interactive',
+          () => sessionReply(binding.rootId, cardJson, 'interactive'),
+        );
+        return {};
       }
       if (closed.status === 'teardown_failed') {
         return {
