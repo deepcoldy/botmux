@@ -218,8 +218,9 @@ async function ask(
   args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[],
   d: Deps,onDispatch:()=>void, forcePlatformDm = false,
   /** Frozen authority snapshot carried into the platform-DM fallback so a
-   * revocation during its re-resolution cannot re-baseline the epoch fence. */
-  frozenAuthority?: { epoch: number; unionEpoch: number },
+   * revocation or machine rebind during its re-resolution cannot re-baseline
+   * the epoch/binding fence. */
+  frozenAuthority?: { epoch: number; unionEpoch: number; bindingKey: string | undefined },
 ): Promise<PlatformAuthorizationRequestResult> {
   const unionId = args.unionId ?? (args.openId ? await d.unionIdFor(args.botConfig.larkAppId, args.openId) : null);
   if (!unionId) return unavailable('sender union_id unresolved');
@@ -231,18 +232,27 @@ async function ask(
     return { kind: 'unavailable' };
   }
   const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
-  const bindingKey = activePlatformCredentialBindingKey(selectedPlatformUrl);
+  // The DM fallback re-enters this frame: pin the first frame's binding key so
+  // a machine rebind during its second union lookup cannot become the baseline.
+  const bindingKey = frozenAuthority ? frozenAuthority.bindingKey : activePlatformCredentialBindingKey(selectedPlatformUrl);
   const epoch = frozenAuthority?.epoch ?? readCliAuthEpoch(args.openId ?? '');
   const unionEpoch = frozenAuthority?.unionEpoch ?? readCliAuthEpoch(unionId);
   const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
     && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
   // The DM fallback re-enters ask() after the in-place card threw. Re-check
   // the original frozen snapshot after its re-resolution and before issuing
-  // the skipDm=false request; otherwise a revocation inside the fallback's
-  // second union lookup is read as the new baseline and the DM bypasses the
-  // fence. The first request is already gated by its delivery checks.
-  if (forcePlatformDm && (!callerAllowed(args) || !authorityStillCurrent())) {
-    return { kind: 'unavailable', guardRefused: true };
+  // the skipDm=false request; otherwise a revocation/rebind inside the
+  // fallback's second union lookup is read as the new baseline and the DM
+  // bypasses the fence. The first request is already gated by its delivery checks.
+  if (forcePlatformDm) {
+    // For a frozen fallback, compare the binding exactly: a missing baseline
+    // must not relax into a binding that appeared during the fallback await.
+    const bindingCurrent = frozenAuthority
+      ? bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl)
+      : !bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl);
+    if (!callerAllowed(args) || !bindingCurrent || !authorityStillCurrent()) {
+      return { kind: 'unavailable', guardRefused: true };
+    }
   }
   onDispatch();
   const result = await d.request({
@@ -288,10 +298,10 @@ async function ask(
           if (!deliveryAllowed()) return { kind: 'unavailable', guardRefused: true };
           // The platform deduplicates this person/app/tools/scopes request for
           // ten minutes, so the second call reuses requestId and adds its DM.
-          // Carry the first frame's frozen epochs; the recursive ask re-checks
-          // them before the skipDm=false request (see forcePlatformDm guard).
+          // Carry the first frame's frozen epochs and binding key; the
+          // recursive ask re-checks them before the skipDm=false request.
           return await ask({ ...args, inPlaceDelivery: undefined }, tools, scopes, d, onDispatch, true,
-            { epoch, unionEpoch });
+            { epoch, unionEpoch, bindingKey });
         }
       }
       case 'ready': {

@@ -312,6 +312,44 @@ describe('direct platform authorization card', () => {
     }
   });
 
+  it.each([true, false])('keeps the original binding key across the DM fallback re-resolution (rebound=%s)', async rebound => {
+    const { controller, getStatus } = realContinuation();
+    vi.spyOn(people, 'personOf').mockReturnValue({ unionId: 'on_sender', appId: APP });
+    ephemeral.mockRejectedValueOnce(new Error('card unavailable'));
+    const skipDm: boolean[] = [];
+    let unionCalls = 0;
+    const send = vi.fn(async (req: { skipDm?: boolean }) => {
+      skipDm.push(req.skipDm === true);
+      return { ok: true as const, status: 'sent' as const, deduped: false, requestId: 'cr_direct', authorizeUrl: URL };
+    });
+    const result = await askPlatformToAuthorize({
+      botConfig: config, openId: 'ou_alice', tools: ['lark-cli'], sessionId: SESSION, turnId: TURN,
+      inPlaceDelivery: delivery({ boundLarkOnDemand: true, continuation: controller, getStatus }),
+    }, {
+      unionIdFor: async () => {
+        unionCalls += 1;
+        // A machine rebind lands inside the fallback's second union resolution.
+        if (rebound && unionCalls === 2) {
+          writePlatformBinding({
+            platformUrl: 'https://platform.example.test', machineId: 'machine-2',
+            machineToken: 'machine-secret-2', name: 'Other host',
+          });
+        }
+        return 'on_sender';
+      },
+      request: send as any,
+    });
+    if (rebound) {
+      expect(skipDm).toEqual([true]);
+      expect(result).toEqual({ kind: 'unavailable', guardRefused: true });
+      expect(controller.size()).toBe(0);
+    } else {
+      // Positive control: unchanged binding still completes the DM fallback.
+      expect(skipDm).toEqual([true, false]);
+      expect(result).toMatchObject({ kind: 'sent' });
+    }
+  });
+
   it('keeps the request union snapshot when the person was unknown at construction', async () => {
     const { controller, getStatus } = realContinuation();
     vi.spyOn(people, 'personOf').mockReturnValue(undefined);
