@@ -171,7 +171,13 @@ function normalizeSandbox(raw: unknown): NormalizeResult<AgentSandboxConfig> {
 
 function normalizeBackend(raw: unknown): NormalizeResult<AgentBackendConfig> {
   if (!isRecord(raw)) return { ok: false, error: 'invalid_backend' };
-  const backendType = str(raw.backendType);
+  let backendType = str(raw.backendType);
+  // `pty` was a released backend spelling. Map it to hc instead of rejecting
+  // the whole profile: the read-modify-write store would otherwise persist the
+  // filtered document and permanently erase the profile (and its bot links).
+  // Inline on purpose: this model is shared with the browser bundle and must
+  // not pull in the logger-backed core normalizer.
+  if (backendType.trim().toLowerCase() === 'pty') backendType = 'hc';
   if (backendType && !(AGENT_BACKEND_TYPES as readonly string[]).includes(backendType)) {
     return { ok: false, error: 'invalid_backend_type' };
   }

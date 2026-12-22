@@ -10,7 +10,7 @@ import { parseAgentAliases, type AgentAlias } from './core/agent-template-select
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
-import { normalizeBackendType } from './core/backend-type.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -2188,6 +2188,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** LEGACY: extra read-deny paths — auto-migrated into sandboxPaths.deny. */
   readDenyExtraPaths?: string[];
   backendType?: BackendType;
+  /**
+   * Transient migration origin: set in memory when a bots.json/config entry still
+   * spells the retired `pty` backend (which normalizes to `hc`). Never written
+   * back to bots.json. Lets the spawn path preserve the legacy OSC-CLI → tmux
+   * preference after the spelling has been normalized away.
+   */
+  backendTypeMigratedFrom?: 'pty';
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
   /**
@@ -5555,6 +5562,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       cliId: entryCliId,
       model,
       backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5866,6 +5874,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
       backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),

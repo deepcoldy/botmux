@@ -20,6 +20,28 @@ export function warnLegacyPtyBackendOnce(): void {
   logger.warn("[backend] backendType/BACKEND_TYPE=pty 已移除，本次已自动映射为 hc（herdr-core）；请更新配置，不要再使用 pty");
 }
 
+/** True only for the retired spelling (case/space tolerant). Used to preserve
+ * the migration origin through layers that normalize the value to `hc`. */
+export function isLegacyPtyBackend(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  return value.trim().toLowerCase() === 'pty';
+}
+
+/**
+ * The worker's legacy-pty compatibility branch must stay reachable even though
+ * every config/session read normalizes `pty` to `hc` before the init message is
+ * built. Aggregate the surviving origin signals at the spawn chokepoint.
+ */
+export function legacyPtyMigrationSignal(input: {
+  sessionMigratedFrom?: string;
+  botMigratedFrom?: string;
+  envBackendType?: string;
+}): boolean {
+  return input.sessionMigratedFrom === 'pty'
+    || input.botMigratedFrom === 'pty'
+    || isLegacyPtyBackend(input.envBackendType);
+}
+
 /** Deserialize current or historical configuration. Unknown non-empty strings
  * remain visible to the existing validation/selection layer instead of being
  * silently replaced by a valid default. */

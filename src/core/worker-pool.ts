@@ -528,6 +528,7 @@ import {
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
 import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { legacyPtyMigrationSignal } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
@@ -31177,6 +31178,14 @@ function forkWorkerPrepared(
     botCfg.backendType,
     config.daemon.backendType,
   );
+  // The normalization above collapses the retired `pty` spelling to `hc`; carry
+  // the origin explicitly so the worker can keep its OSC-CLI → tmux migration
+  // preference instead of hard-failing on hc's lossy hidden-OSC path.
+  const legacyPtyBackend = legacyPtyMigrationSignal({
+    sessionMigratedFrom: ds.session.backendTypeMigratedFrom,
+    botMigratedFrom: botCfg.backendTypeMigratedFrom,
+    envBackendType: process.env.BACKEND_TYPE,
+  });
   // External launches and managed credential sources own their environment.
   if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
     || ds.session.adoptedFrom || existingAppServerEndpoint || sharedServer || agentCfg.cliLaunchMode
@@ -31750,6 +31759,7 @@ function forkWorkerPrepared(
     // getSessionPersistentBackendType). A brand-new session (no stamp) resolves
     // from live config, so a dashboard backend switch only affects NEW sessions.
     backendType: resolvedBackendType,
+    ...(legacyPtyBackend ? { legacyPtyBackend: true as const } : {}),
     hcHerdrTabTitle: resolvedBackendType === 'hc' && botCfg.hcHerdrTabs === true ? ds.session.title : undefined,
     herdrIdlePollMaxMs: resolvedBackendType === 'herdr' ? botCfg.herdrIdlePollMaxMs : undefined,
     // Shared Herdr is not derivable from sessionId: preserve the exact host +

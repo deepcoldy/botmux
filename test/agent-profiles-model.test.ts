@@ -124,6 +124,24 @@ describe('agent profile normalization', () => {
     expect(dropped).toEqual(['bad id', 'ag_good1', 'ag_badsec']);
     expect(agentLinkedBots(doc, 'ag_good1')).toEqual(['cli_a']);
   });
+
+  it('migrates a legacy pty backend to hc instead of dropping the profile or its links', () => {
+    // Regression: the strict enum rejected `pty`, so decode dropped the whole
+    // profile and the read-modify-write store persisted that deletion on edit.
+    const { doc, dropped } = normalizeAgentProfilesDoc({
+      version: 1,
+      agents: [
+        { id: 'ag_pty1', name: 'legacy pty', backend: { backendType: 'pty' } },
+        { id: 'ag_pty2', name: 'legacy pty spelling', backend: { backendType: ' PTY ' } },
+      ],
+      links: { cli_pty: 'ag_pty1' },
+    });
+    expect(dropped).toEqual([]);
+    expect(doc.agents.map(agent => agent.id)).toEqual(['ag_pty1', 'ag_pty2']);
+    expect(doc.agents[0]?.backend).toMatchObject({ backendType: 'hc' });
+    expect(doc.agents[1]?.backend).toMatchObject({ backendType: 'hc' });
+    expect(doc.links).toEqual({ cli_pty: 'ag_pty1' });
+  });
 });
 
 describe('bot projection and drift', () => {

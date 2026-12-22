@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  isLegacyPtyBackend,
+  legacyPtyMigrationSignal,
   normalizeBackendType,
   parseEditableBackendType,
   resetLegacyBackendWarningForTests,
@@ -46,6 +48,21 @@ describe('removed pty configuration compatibility', () => {
       larkAppId: 'app_legacy', larkAppSecret: 'secret', backendType: 'pty', cliId: 'claude-code',
     }]));
     expect(bot?.backendType).toBe('hc');
+    // The origin must survive normalization so the spawn path can preserve the
+    // OSC-CLI → tmux migration preference.
+    expect(bot?.backendTypeMigratedFrom).toBe('pty');
+  });
+
+  it('detects the legacy pty spelling and aggregates the migration origin', () => {
+    expect(isLegacyPtyBackend('pty')).toBe(true);
+    expect(isLegacyPtyBackend('  PTY ')).toBe(true);
+    expect(isLegacyPtyBackend('hc')).toBe(false);
+    expect(isLegacyPtyBackend(undefined)).toBe(false);
+    expect(legacyPtyMigrationSignal({})).toBe(false);
+    expect(legacyPtyMigrationSignal({ sessionMigratedFrom: 'pty' })).toBe(true);
+    expect(legacyPtyMigrationSignal({ botMigratedFrom: 'pty' })).toBe(true);
+    expect(legacyPtyMigrationSignal({ envBackendType: 'PTY' })).toBe(true);
+    expect(legacyPtyMigrationSignal({ envBackendType: 'tmux' })).toBe(false);
   });
 
   it('maps a durable session row to hc on every session-store read', () => {

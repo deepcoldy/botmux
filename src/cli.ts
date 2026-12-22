@@ -769,9 +769,12 @@ async function cmdServe(args: string[]): Promise<void> {
   const cli = getOpt('--cli') ?? process.env.BOTMUX_CORE_CLI;
   const workingDir = getOpt('--working-dir') ?? process.env.BOTMUX_CORE_WORKING_DIR;
   const stateDir = getOpt('--state-dir') ?? process.env.BOTMUX_CORE_STATE_DIR;
-  const backend = getOpt('--backend') ?? process.env.BOTMUX_CORE_BACKEND;
+  let backend = getOpt('--backend') ?? process.env.BOTMUX_CORE_BACKEND;
+  // Keep the retired `pty` spelling working for embedders/systemd units: the
+  // child entry normalizes it to hc anyway, so accept the alias at this boundary.
+  if (typeof backend === 'string' && backend.trim().toLowerCase() === 'pty') backend = 'hc';
   if (backend !== undefined && backend !== 'tmux' && backend !== 'hc') {
-    console.error(`botmux serve --api-only: --backend must be tmux or hc; got: ${backend}`);
+    console.error(`botmux serve --api-only: --backend must be tmux or hc (legacy pty maps to hc); got: ${backend}`);
     process.exit(2);
   }
 
@@ -2110,9 +2113,9 @@ async function promptEditBotConfig(
   }
 
   printInputHelp('会话后端 backendType', [
-    '可选。pty 更轻量；tmux 支持 adopt 和 Web Terminal 附着；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
-    'hc 基于 herdr-core 运行持久会话，需显式选用，本机要有 herdr-core >= 0.1.19（Linux / macOS，botmux 不自动安装）。',
-    '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；接受 pty / tmux / herdr / zellij / zmx / hc。',
+    '可选。tmux 支持 adopt 和 Web Terminal 附着，是默认后端；hc 基于 herdr-core 运行持久会话，tmux 不可用时会自动准备固定版本兜底；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
+    'hc 需要 herdr-core >= 0.1.19（Linux / macOS）；botmux 会自动释放内嵌版本或下载固定的 0.1.23 到数据目录，也可用 BOTMUX_HC_BIN 指定绝对路径。',
+    '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；新输入接受 tmux / hc / herdr / zellij / zmx；旧配置里的 pty 会自动迁移为 hc。',
   ]);
   input.backendType = await ask(rl, `会话后端 backendType [${formatOptionalValue(bot.backendType)}]: `);
 
