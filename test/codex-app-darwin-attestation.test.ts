@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 import { codexAppEngineHasExited, captureAttachedCodexAppProcessIdentity, captureCodexAppProcessIdentity, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
 import { DARWIN_SZOMB, __setDarwinLibprocProviderForTest, __setForceNodeBunBridgeForTest, parseDarwinPipeFdIdentity, darwinReadProcessStdioIdentity, type DarwinLibprocProvider } from '../src/utils/darwin-libproc.js';
@@ -10,9 +10,13 @@ let reads = 0;
 let reuse = false;
 const provider: DarwinLibprocProvider = {
   listAllPids: () => [...nodes.keys()],
-  readProcessBsdInfo: pid => {
+  readProcessBsdInfo: (pid, includeZombie = false) => {
     const n = nodes.get(pid);
     if (!n) return undefined;
+    // Model XNU's arg gate: with arg 0 proc_find misses a zombie and the kernel
+    // returns ESRCH (proc_find_zombref only runs when arg is nonzero), so the
+    // FFI wrapper yields undefined. The exit proof must thread includeZombie.
+    if (n.zombie && !includeZombie) return undefined;
     const birth = reuse && pid === 70 && ++reads > 1 ? n.birth + 1n : n.birth;
     return { pid, ppid: n.parent, uid: 501, status: n.zombie ? DARWIN_SZOMB : 2, comm: 'runtime', name: 'runtime', startTvsec: birth, startTvusec: 1n };
   },
@@ -98,10 +102,22 @@ describe('macOS signed Codex App process proof', () => {
     new DataView(wrongLayout.buffer).setBigUint64(176, 123n, true);
     expect(parseDarwinPipeFdIdentity(wrongLayout)).toBeUndefined();
   });
-  it('treats an unreaped zombie engine as exited on macOS', () => {
+  it('threads the zombie proc arg and classifies an unreaped zombie as exited', () => {
     expect(codexAppEngineHasExited(identity)).toBe(false);
     nodes.get(70)!.zombie = true;
-    expect(codexAppEngineHasExited(identity)).toBe(true);
+    // A real zombie still answers kill(pid, 0) successfully. If the nonzero
+    // proc_pidinfo arg is not forwarded, the kernel read yields nothing and the
+    // kill fallback wrongly reports the zombie as alive.
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((pid: number) => pid === 70) as typeof process.kill);
+    const bsdSpy = vi.spyOn(provider, 'readProcessBsdInfo');
+    try {
+      expect(codexAppEngineHasExited(identity)).toBe(true);
+      expect(bsdSpy).toHaveBeenCalledWith(70, true);
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      bsdSpy.mockRestore();
+      killSpy.mockRestore();
+    }
   });
   it('admits only fresh tools after the signed native root is published', () => {
     nodes.set(90, { parent: 1, path: '/bin/botmux', argv: ['botmux'], birth: 90n, endpoints: [] });
@@ -128,12 +144,20 @@ describe('macOS signed Codex App process proof', () => {
     nodes.get(70)!.birth = 71n;
     expect(check(102)).toBeNull();
   });
-  it.skipIf(platform.value !== 'darwin')('uses the same socket identity through the Bun and Node bridge', () => {
+  it.skipIf(platform.value !== 'darwin')('uses the same pipe/socket identity through the Bun and Node bridge', () => {
     Object.defineProperty(process, 'platform', platform);
     __setDarwinLibprocProviderForTest(null);
-    const direct = darwinReadProcessStdioIdentity(process.pid, 1);
+    // fd 1 is a pipe/socket under captured CI output but can be a TTY or regular
+    // file under an interactive shell; find any inherited pipe/socket endpoint.
+    let fd = -1;
+    let direct: string | undefined;
+    for (let candidate = 0; candidate <= 64; candidate++) {
+      const identity = darwinReadProcessStdioIdentity(process.pid, candidate);
+      if (identity) { fd = candidate; direct = identity; break; }
+    }
+    if (fd < 0) return; // no pipe/socket endpoint in this environment; nothing to compare
     __setForceNodeBunBridgeForTest(true);
-    const bridged = darwinReadProcessStdioIdentity(process.pid, 1);
+    const bridged = darwinReadProcessStdioIdentity(process.pid, fd);
     expect(direct).toBeDefined(); expect(bridged).toEqual(direct);
   });
 });

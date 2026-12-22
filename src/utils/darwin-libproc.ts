@@ -35,9 +35,11 @@ export const DARWIN_PROC_REGIONWITHPATHINFO_SIZE = 1272;
 export const DARWIN_CTL_KERN = 1;
 export const DARWIN_KERN_PROCARGS2 = 49;
 
-// A nonzero proc_pidinfo argument includes zombies, so strict parent enumeration
-// can distinguish SZOMB from an unreadable live process.
-const SHORTBSD_INCLUDE_ZOMBIES = 1n;
+// A nonzero proc_pidinfo argument makes XNU look up zombies for
+// PROC_PIDTBSDINFO / PROC_PIDT_SHORTBSDINFO (bsd/kern/proc_info.c:
+// `if (arg) findzomb = 1` then `proc_find_zombref`). With arg 0 a zombie fails
+// `proc_find` and the call returns ESRCH, so exit proofs must pass this flag.
+const PROC_PIDINFO_INCLUDE_ZOMBIES = 1n;
 const LIBSYSTEM_DYLIB_PATH = '/usr/lib/libSystem.B.dylib';
 export const DARWIN_MAX_PID_BUFFER_BYTES = 4 * 1024 * 1024;
 export const DARWIN_MAX_FD_BUFFER_BYTES = 8 * 1024 * 1024;
@@ -106,7 +108,9 @@ export interface DarwinLibprocProvider {
   listAllPids(): number[] | undefined;
   listUserPids?(uid: number): number[] | undefined;
   readExecutableVnode?(pid: number): DarwinExecutableVnode | undefined;
-  readProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined;
+  /** `includeZombie` forwards the nonzero proc_pidinfo arg the kernel needs to
+   *  resolve SZOMB processes; the default arg 0 makes a zombie return ESRCH. */
+  readProcessBsdInfo(pid: number, includeZombie?: boolean): DarwinProcessBsdInfo | undefined;
   /**
    * PROC_PIDT_SHORTBSDINFO is readable across UIDs and used for complete parent enumeration.
    * Returns `'gone'` only when the kernel confirms `ESRCH` (process exited and was reaped);
@@ -595,13 +599,13 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       return got === regionScratch.length ? parseDarwinExecutableVnode(regionScratch) : undefined;
     },
 
-    readProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined {
+    readProcessBsdInfo(pid: number, includeZombie = false): DarwinProcessBsdInfo | undefined {
       if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
       bsdScratch.fill(0);
       const got = ffi.proc_pidinfo(
         pid,
         DARWIN_PROC_PIDTBSDINFO,
-        0n,
+        includeZombie ? PROC_PIDINFO_INCLUDE_ZOMBIES : 0n,
         ffi.ptr(bsdScratch),
         DARWIN_PROC_BSDINFO_SIZE,
       );
@@ -616,7 +620,7 @@ function createBunInProcessProvider(ffi: BunFfiSymbols): DarwinLibprocProvider {
       const got = ffi.proc_pidinfo(
         pid,
         DARWIN_PROC_PIDT_SHORTBSDINFO,
-        SHORTBSD_INCLUDE_ZOMBIES,
+        PROC_PIDINFO_INCLUDE_ZOMBIES,
         ffi.ptr(shortBsdScratch),
         DARWIN_PROC_BSDSHORTINFO_SIZE,
       );
@@ -777,9 +781,12 @@ const listPids = (type = 1, typeinfo = 0) => {
   }
 };
 const bsdBuf = new Uint8Array(136);
-const readBsd = (pid) => {
+const readBsd = (pid, includeZombie) => {
   bsdBuf.fill(0);
-  if (lib.symbols.proc_pidinfo(pid, 3, 0n, ptr(bsdBuf), 136) !== 136) return null;
+  // Nonzero arg makes the kernel resolve zombies (proc_find_zombref); arg 0
+  // returns ESRCH for a zombie and this read yields null.
+  const zarg = includeZombie ? ${PROC_PIDINFO_INCLUDE_ZOMBIES}n : 0n;
+  if (lib.symbols.proc_pidinfo(pid, 3, zarg, ptr(bsdBuf), 136) !== 136) return null;
   const dv = new DataView(bsdBuf.buffer);
   return {
     pid,
@@ -796,7 +803,7 @@ const shortBsdBuf = new Uint8Array(64);
 const readParent = (pid) => {
   shortBsdBuf.fill(0);
   if (errnoView) errnoView[0] = 0;
-  const got = lib.symbols.proc_pidinfo(pid, 13, ${SHORTBSD_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64);
+  const got = lib.symbols.proc_pidinfo(pid, 13, ${PROC_PIDINFO_INCLUDE_ZOMBIES}n, ptr(shortBsdBuf), 64);
   const err = got <= 0 && errnoView ? errnoView[0] : 0;
   if (got !== 64) return got <= 0 && err === ${DARWIN_ESRCH} ? { status: 'gone' } : { status: 'error' };
   const dv = new DataView(shortBsdBuf.buffer);
@@ -825,7 +832,7 @@ if (op === 'stdio') {
   }
   console.log(JSON.stringify(identity));
 } else if (op === 'bsd') {
-  console.log(JSON.stringify(readBsd(Number(process.argv[2]))));
+  console.log(JSON.stringify(readBsd(Number(process.argv[2]), process.argv[3] === '1')));
 } else if (op === 'path') {
   const pid = Number(process.argv[2]);
   const pb = new Uint8Array(4096);
@@ -1159,11 +1166,11 @@ export function darwinReadLiveProcessBsdInfo(
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   const provider = getInProcessDarwinProvider();
   if (provider) {
-    const info = provider.readProcessBsdInfo(pid);
+    const info = provider.readProcessBsdInfo(pid, options?.includeZombie === true);
     return info && (options?.includeZombie || info.status !== DARWIN_SZOMB) ? info : undefined;
   }
   if (options?.allowNodeBridge === false) return undefined;
-  const raw = runNodeBunBridgeSync(['bsd', String(pid)]) as {
+  const raw = runNodeBunBridgeSync(['bsd', String(pid), options?.includeZombie ? '1' : '0']) as {
     pid: number;
     ppid: number;
     uid: number;
