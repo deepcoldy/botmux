@@ -188,6 +188,8 @@ export interface CurrentDeferredSubmitConfirmationSettlement {
   /** Deferred consumption probe reported by the recheck (see SubmitRecheckResult). */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** The CLI may still hold the input in its own queue (see SubmitRecheckResult). */
+  maybeQueued?: boolean;
   recheckError?: unknown;
   lifecycle: 'confirmed' | 'verification-finished' | 'unchanged';
 }
@@ -277,6 +279,7 @@ export async function settleDeferredSubmitConfirmation(
   let ownershipProven = false;
   let proveConsumed: (() => { cliSessionId?: string } | undefined) | undefined;
   let settleConsumed: (() => void) | undefined;
+  let maybeQueued = false;
   let recheckError: unknown;
   if (input.recheck) {
     try {
@@ -295,6 +298,7 @@ export async function settleDeferredSubmitConfirmation(
       settleConsumed = proveConsumed && typeof result === 'object' && typeof result.settleConsumed === 'function'
         ? result.settleConsumed
         : undefined;
+      maybeQueued = !recheckSubmitted && typeof result === 'object' && result?.maybeQueued === true;
     } catch (err) {
       recheckError = err;
     }
@@ -335,6 +339,7 @@ export async function settleDeferredSubmitConfirmation(
     ...(unprovenCliSessionId ? { unprovenCliSessionId } : {}),
     ...(proveConsumed ? { proveConsumed } : {}),
     ...(settleConsumed ? { settleConsumed } : {}),
+    ...(maybeQueued ? { maybeQueued: true } : {}),
     ...(recheckError !== undefined ? { recheckError } : {}),
     lifecycle,
   };

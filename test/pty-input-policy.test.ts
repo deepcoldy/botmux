@@ -6,6 +6,7 @@ import { decideHardTimeoutAction, shouldWriteNow } from '../src/utils/input-gate
 import { pendingInputAllowsTypeAhead, shouldStopPendingBatch } from '../src/utils/pending-input-queue.js';
 import {
   inspectPostTerminalComposer,
+  isTypeAheadBlockedByAntigravitySharedServer,
   isTypeAheadBlockedByBypass,
   resolvePtyInputPolicy,
 } from '../src/utils/pty-input-policy.js';
@@ -79,6 +80,45 @@ describe('resolvePtyInputPolicy', () => {
     // Restricted antigravity bot falls back to mark-ready on first-prompt hard timeout.
     expect(decideHardTimeoutAction(bypassed.supportsTypeAhead)).toBe('flush');
     expect(decideHardTimeoutAction(restricted.supportsTypeAhead)).toBe('mark-ready');
+  });
+
+  it('disables type-ahead and back-to-back writes for Antigravity shared Server (agy-connect) without affecting standalone or other CLIs', () => {
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const claudeAdapter = createClaudeCodeAdapter('/bin/claude');
+    expect(isTypeAheadBlockedByAntigravitySharedServer(agyAdapter, undefined)).toBe(false);
+    expect(isTypeAheadBlockedByAntigravitySharedServer(agyAdapter, 'agy-connect')).toBe(true);
+    expect(isTypeAheadBlockedByAntigravitySharedServer(claudeAdapter, 'agy-connect')).toBe(false);
+
+    const standalone = resolvePtyInputPolicy(agyAdapter, true, false, {
+      disableCliBypass: false,
+      sharedServerTransport: undefined,
+    });
+    const shared = resolvePtyInputPolicy(agyAdapter, true, false, {
+      disableCliBypass: false,
+      sharedServerTransport: 'agy-connect',
+    });
+    const otherCli = resolvePtyInputPolicy(claudeAdapter, true, false, {
+      disableCliBypass: false,
+      sharedServerTransport: 'agy-connect',
+    });
+    expect(standalone).toEqual({ supportsTypeAhead: true, allowBackToBackWrites: true });
+    expect(shared).toEqual({ supportsTypeAhead: false, allowBackToBackWrites: false });
+    expect(otherCli).toEqual({ supportsTypeAhead: true, allowBackToBackWrites: true });
+
+    // While busy: shared Server holds queued messages instead of type-ahead flushing.
+    expect(pendingInputAllowsTypeAhead(shared.supportsTypeAhead, false, { content: 'follow-up' })).toBe(false);
+    expect(shouldWriteNow({
+      isPromptReady: false, isFlushing: false,
+      supportsTypeAhead: shared.supportsTypeAhead, awaitingFirstPrompt: false,
+    })).toBe(false);
+    // Once idle: flushes turn 2, then stops the batch so turn 3 waits for turn 2's idle.
+    expect(shouldWriteNow({
+      isPromptReady: true, isFlushing: false,
+      supportsTypeAhead: shared.supportsTypeAhead, awaitingFirstPrompt: false,
+    })).toBe(true);
+    expect(shouldStopPendingBatch({ content: 'turn 2' }, { content: 'turn 3' }, shared.allowBackToBackWrites)).toBe(true);
+    expect(shouldStopPendingBatch({ content: 'turn 2' }, { content: 'turn 3' }, standalone.allowBackToBackWrites)).toBe(false);
+    expect(decideHardTimeoutAction(shared.supportsTypeAhead)).toBe('mark-ready');
   });
 
   it('does not take type-ahead away from other adapters when disableCliBypass is on', () => {

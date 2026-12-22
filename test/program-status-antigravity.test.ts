@@ -797,6 +797,29 @@ describe('Antigravity quiet-flush fireIdle decision (flushedCandidateFinal guard
     })).toBe(false);
   });
 
+  it('fires idle without heldWorking for the consumed-early-idle shared-predecessor redrive', () => {
+    // Early OSC idle was consumed by the blocked write cycle; the transcript
+    // final is the only remaining release signal.
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+    })).toBe(true);
+    // The redrive exception still cannot override live work or an empty flush.
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+      hasPendingTasks: true,
+    })).toBe(false);
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+      flushedCandidateFinal: false,
+    })).toBe(false);
+  });
+
   it('real bridge queue: an unfinished started turn vetoes the idle release even after the candidate flushed', () => {
     let now = 0;
     const queue = new CodexBridgeQueue(() => now);
@@ -1194,5 +1217,16 @@ describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasPendingBackgroundWork: true })).toBe(false);
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, ownerSettled: false })).toBe(false);
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, heldWorking: false })).toBe(false);
+    // Consumed/lost early idle + armed shared-predecessor redrive releases even
+    // without heldWorking, but every successor/background veto still applies.
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true,
+    })).toBe(true);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true, hasUnresolvedBridgeTurn: true,
+    })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true, hasSuccessorIdentity: true,
+    })).toBe(false);
   });
 });
