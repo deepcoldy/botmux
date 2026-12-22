@@ -137,7 +137,9 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
+vi.mock('../src/bot-registry.js', () => ({
+  effectiveDefaultWorkingDir: (cfg: { defaultWorkingDir?: string }) => cfg.defaultWorkingDir,
+  normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBotClient: vi.fn(() => ({})),
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
@@ -365,6 +367,7 @@ import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js'
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { spawnTsEval } from './helpers/ts-runner.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { repinSessionWorkingDir } from '../src/core/session-cwd.js';
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { getBot, getLoadedConfigPath, getOwnerOpenId } from '../src/bot-registry.js';
@@ -13055,10 +13058,13 @@ describe('forkWorker session agent config freeze', () => {
 // are the correctness boundary — keep them covered.
 describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', () => {
   let tmp = '';
-  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'botmux-backfill-')); });
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'botmux-backfill-'));
+    tmuxProbeMock.mockReturnValue('missing');
+  });
   afterEach(() => { rmSync(tmp, { recursive: true, force: true }); });
 
-  function initPool(getSessionWorkingDir: () => string) {
+  function initPool(getSessionWorkingDir: (ds?: DaemonSession) => string) {
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir, getActiveCount: () => 1, closeSession: vi.fn() });
   }
 
@@ -13069,6 +13075,110 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
     forkWorker(ds, 'hi', false);
     expect(ds.session.workingDir).toBe(tmp);
     expect(vi.mocked(sessionStore.updateSession)).toHaveBeenCalledWith(ds.session);
+  });
+
+  function deployment(revision: string, bot = 'assistant', root = tmp) {
+    const dir = join(root, 'versions', revision.repeat(40), 'bots', bot);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function coldLaunch(ds: DaemonSession, current: string, expected: string, reattach = false) {
+    initPool((live?: DaemonSession) => live?.workingDir ?? current);
+    forkMock.mockClear();
+    forkWorker(ds, '', true, { reattachLiveBackend: reattach });
+    expect(forkMock.mock.calls[0]?.[2]).toMatchObject({ cwd: expected });
+    expect(ds.initConfig).toMatchObject({ workingDir: expected, sessionId: ds.session.sessionId });
+    expect(ds.session.workingDir).toBe(expected);
+  }
+
+  it.each(['codex', 'traex'])('cold-resumes a legacy %s topic in the current deployment after the old one was pruned', cliId => {
+    const old = deployment('a');
+    const next = deployment('b');
+    rmSync(old, { recursive: true });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId, wrapperCli: undefined, workingDir: next }));
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, cliId, cliSessionId: 'native-id', creationSource: 'ordinary-feishu' });
+    coldLaunch(ds, next, next);
+    expect(ds.initConfig?.resumeInWorkingDir).toBe(true);
+    expect(ds.session.cliSessionId).toBe('native-id');
+    expect(ds.session.workingDirSource).toBe('bot-default');
+    expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('persists a fallback as a default, tracks a later release and honors /cd to that very same directory', () => {
+    const first = makeDs({ workingDir: undefined });
+    first.session.workingDir = undefined;
+    first.session.workingDirSource = 'pinned';
+    initPool(() => tmp);
+    forkWorker(first, 'hi', false);
+    const restart = (ds: DaemonSession) => makeDs({
+      session: JSON.parse(JSON.stringify(ds.session)), workingDir: ds.session.workingDir, hasHistory: true,
+    });
+    const second = restart(first);
+    const next = deployment('b');
+    coldLaunch(second, next, next);
+    repinSessionWorkingDir(second, next);
+    coldLaunch(restart(second), deployment('c'), next);
+  });
+
+  it('preserves other bots, other installations, subdirectories, and arbitrary user checkouts', () => {
+    const next = deployment('b');
+    const child = join(deployment('a'), 'project');
+    mkdirSync(child);
+    for (const old of [deployment('a', 'sibling'), deployment('a', 'assistant', join(tmp, 'other')), child, tmp]) {
+      const ds = makeDs({ workingDir: old, hasHistory: true });
+      ds.session.workingDir = old;
+      coldLaunch(ds, next, old);
+    }
+  });
+
+  it('leaves the backing process in its original directory when reattaching', () => {
+    const old = deployment('a');
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, workingDirSource: 'bot-default' });
+    coldLaunch(ds, deployment('b'), old, true);
+  });
+
+  it.each(['exists', 'unknown'] as const)('does not migrate a retry when the pane probe returns %s', probe => {
+    const old = deployment('a');
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, workingDirSource: 'bot-default', backendType: 'tmux' });
+    tmuxProbeMock.mockReturnValue(probe);
+    coldLaunch(ds, deployment('b'), old);
+    expect(ds.initConfig?.resumeInWorkingDir).toBeUndefined();
+  });
+
+  it('re-resolves the default after a failed directory write and store rollback', () => {
+    const old = deployment('a');
+    const next = deployment('b');
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, workingDirSource: 'bot-default' });
+    initPool(live => live?.workingDir ?? next);
+    vi.mocked(sessionStore.updateSession).mockImplementation(row => {
+      if (row.workingDir !== next) return;
+      row.workingDir = old;
+      throw new Error('write failed');
+    });
+    expect(() => forkWorker(ds, '', true)).toThrow('write failed');
+    expect(ds.workingDir).toBe(old);
+    const latest = deployment('c');
+    coldLaunch(ds, latest, latest);
+  });
+
+  it('allows terminal cold wake after pruning the old release, but honors a manual pin to the removed path', async () => {
+    const { terminalWakeMissingWorkingDir } = await vi.importActual<typeof import('../src/core/session-manager.js')>(
+      '../src/core/session-manager.js',
+    );
+    const old = deployment('a');
+    const next = deployment('b');
+    rmSync(old, { recursive: true });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ workingDir: next }));
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    ds.session.workingDir = old;
+    expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
+    repinSessionWorkingDir(ds, old);
+    expect(terminalWakeMissingWorkingDir(ds)).toBe(old);
   });
 
   it('NEVER overwrites an already-pinned session.workingDir', () => {

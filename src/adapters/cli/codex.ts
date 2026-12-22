@@ -394,7 +394,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       };
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, resumeInWorkingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection }) {
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(dataHome(), 'skills'));
       }
@@ -537,11 +537,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // semantics vs the worker's lexical bridge/state tracking.
       //
       // Pre-trust the cwd we are about to pin (see codexCwdTrustOverrideArgs).
-      // Only on FRESH launches: a real `resume`/`fork` below runs without -C in
-      // the thread's original directory, whose trust decision was already
-      // persisted when that session first started — injecting trust for a cwd we
-      // are not pinning would be meaningless; the worker's text-matching Enter
-      // stays the fail-safe for any untrusted resume cwd.
+      // Only on fresh launches. A native resume may redirect the working
+      // root to the current bot default, but must not grant it new trust.
       const cwdTrustArgs = codexCwdTrustOverrideArgs(workingDir, {
         configPath: join(dataHome(), 'config.toml'),
         profile: codexProfile,
@@ -572,7 +569,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       }
       return [...rootConfigArgs,
         ...(quietResume && !forkSession ? ['-c', 'tui.auto_recap=false'] : []),
-        forkSession ? 'fork' : 'resume', ...subcommandArgs, codexSessionId];
+        forkSession ? 'fork' : 'resume', ...subcommandArgs,
+        ...(resumeInWorkingDir && workingDir && !forkSession ? ['-C', workingDir] : []),
+        codexSessionId];
     },
 
     buildResumeCommand({ sessionId, cliSessionId }) {

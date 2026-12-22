@@ -1,3 +1,4 @@
+import { bindSessionWorkingDir } from './session-working-dir.js';
 import { codexAppExecutionLine } from './stream-card-activity.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
@@ -5335,7 +5336,7 @@ export async function handleCommand(
             if (!current || current !== ds || !current.pendingRepo) return false;
             if (selection) {
               current.workingDir = selection.path;
-              current.session.workingDir = selection.path;
+              bindSessionWorkingDir(current.session, selection.path);
               current.session.riffRepoDirs = selection.riffRepoDirs;
               sessionStore.updateSession(current.session);
             }
@@ -5637,7 +5638,7 @@ export async function handleCommand(
                 const predecessorRevision = current.session.sessionRuntimeContract?.session.revision ?? 0;
                 const anchor = current.scope === 'chat' ? oldSession.rootMessageId : rootId;
                 const setReplacementFields = (session: DaemonSession['session']) => {
-                  session.workingDir = selectedPath;
+                  bindSessionWorkingDir(session, selectedPath);
                   session.larkAppId = current.larkAppId;
                   if (sessionContractPrimary(current.larkAppId)) {
                     session.durablePrimaryPredecessor = {

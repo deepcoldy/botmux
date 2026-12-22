@@ -1208,6 +1208,16 @@ describe('codex buildArgs', () => {
     expect(args).not.toContain('-C');
   });
 
+  it('resumes the original Codex id in the current default without granting trust', () => {
+    const args = adapter.buildArgs({
+      sessionId: 'sess-4', resume: true, resumeSessionId: 'codex-sess-1',
+      resumeInWorkingDir: true, workingDir: '/srv/new root',
+    });
+    expect(args).toContain('resume');
+    expect(args.slice(-3)).toEqual(['-C', '/srv/new root', 'codex-sess-1']);
+    expect(args.some(a => a.startsWith('projects='))).toBe(false);
+  });
+
   it('omits the cwd trust override on fork (same resumed cwd semantics as resume)', () => {
     const args = adapter.buildArgs({
       sessionId: 'sess-4', resume: true, resumeSessionId: 'codex-sess-1',
