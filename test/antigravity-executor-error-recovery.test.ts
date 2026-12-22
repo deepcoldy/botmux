@@ -1056,6 +1056,38 @@ describe('worker quiet tick Antigravity executor error integration', () => {
     expect(drainedTerminals).toHaveLength(1);
   });
 
+  it('R8 closes the old head ambiguous when B was physically written but its bridge queue mark has not landed yet', () => {
+    // Kimi R8 blocker: noteCliInputWritten(B) has already replaced the global
+    // latest-write identity, but codexBridgeQueue has no B turn yet (the mark /
+    // durable enqueue is still in flight). The queue-only newerOpenTurnAhead
+    // signal misses this window, so ambiguous_unverified was unreachable and A
+    // wedged the FIFO. The current-generation write identity must still unblock.
+    const { queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
+      sessionId: 'sess-typeahead-write-only',
+      logContent: `${INPUT_LINE('task A')}\n${INPUT_LINE('task B')}\n${EXECUTOR_404_LINE()}\n`,
+      turnId: 'om_A',
+      inputText: 'task A',
+      markTimeMs: 1_700_000_000_000,
+      minInputSequence: 1,
+      // No `successor` queue mark: B exists only as the latest written input.
+      latestWritten: { turnId: 'om_B', content: 'task B' },
+      ownerWatermark: { preWriteInputSequence: 0, writtenAtMs: 0 },
+    });
+
+    // Queue still contains only A at this instant.
+    expect(queue.peek().map(t => t.turnId)).toEqual(['om_A']);
+    maybeFlush();
+
+    expect(drainedTerminals).toHaveLength(1);
+    expect(drainedTerminals[0]).toMatchObject({
+      turnId: 'om_A',
+      status: 'ambiguous',
+      errorCode: 'antigravity_attribution_unverified',
+    });
+    // A is drained; B has not been enqueued yet but will be admitted on its own.
+    expect(queue.peek()).toHaveLength(0);
+  });
+
   it('R7#1 suppresses a main-turn failure settlement when a background episode was latched for the owner', () => {
     const { queue, drainedTerminals, maybeFlush } = buildQuietTickHarness({
       sessionId: 'sess-background-latch',

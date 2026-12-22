@@ -29652,11 +29652,25 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
         // A different, still-open turn after the head is the type-ahead
         // successor that owns the current latest write. Exclude passed/
         // superseded remnants that are waiting on their own abort.
-        const newerOpenTurnAhead = codexBridgeQueue.peek().some(turn =>
+        const queueSuccessorAhead = codexBridgeQueue.peek().some(turn =>
           turn !== owner
           && turn.turnId !== owner.turnId
           && turn.finalText === undefined
           && turn.passedBySuccessor !== true);
+        // R8: the successor may already be the authoritative latest written
+        // input while its bridge queue mark / durable enqueue is still in flight
+        // (noteCliInputWritten runs before codexBridgeMarkPendingTurn). Detect it
+        // from the write identity using the same generation guards
+        // currentAntigravityWrittenInput applies, so the ambiguous closure stays
+        // reachable and the old head cannot wedge the FIFO in that window.
+        const latestWriteGenerationValid = !!lastWrittenCliInput
+          && webTerminalSubmitGeneration <= lastWrittenCliInputWebSubmitGen
+          && rawInputWriteGeneration <= lastWrittenCliInputRawGen
+          && lastWrittenCliInputSpawnGen === cliSpawnGeneration;
+        const writtenSuccessorAhead = latestWriteGenerationValid
+          && lastWrittenCliInput?.turnId !== undefined
+          && lastWrittenCliInput.turnId !== owner.turnId;
+        const newerOpenTurnAhead = queueSuccessorAhead || writtenSuccessorAhead;
         const backgroundActivityObserved = typeof antigravityOwnerBackgroundObserved !== 'undefined'
           && antigravityOwnerBackgroundObserved.has(owner);
         const hasQuotaRefusal = Boolean(logSnapshot.quota);
