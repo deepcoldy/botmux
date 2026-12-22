@@ -3090,6 +3090,33 @@ describe('pi buildArgs', () => {
     }
   });
 
+  it('rejects a foreign-owned 0755 extensions directory (owner write is independent of group/other bits)', () => {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) return;
+    const foreignUid = nobodyUid();
+    if (foreignUid === undefined) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-foreign-0755-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    chownSync(extDir, foreignUid, -1);
+    chmodSync(extDir, 0o755); // no group/other write, but the foreign owner has rwx
+    const hashPath = join(extDir, piTurnBoundaryExtensionFileName());
+    try {
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+      expect(existsSync(hashPath)).toBe(false);
+    } finally {
+      chmodSync(extDir, 0o755);
+      chownSync(extDir, process.getuid!(), -1);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
   it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
     // Kimi finding: an ancestor-walk capped at 64 iterations could stop before the
     // filesystem root and miss a world-writable ancestor ~72 levels up, letting

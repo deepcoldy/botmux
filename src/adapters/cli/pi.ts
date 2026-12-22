@@ -166,17 +166,22 @@ function currentProcessUid(): number | undefined {
 }
 
 /** Trust verdict for one directory entry.
- *  - `ok`: not group/other-writable, OR writable+sticky with a trusted owner.
- *  - `untrusted`: symlink/non-directory, or group/other-writable without sticky,
- *    or a sticky writable dir owned by a foreign uid (its owner can rename our
- *    entry even though sticky blocks everyone else). */
+ *  - `ok`: a real directory owned by this euid (or the trusted root) whose
+ *    group/other write is absent, or present only under sticky with a trusted owner.
+ *  - `untrusted`: symlink/non-directory; foreign owner (the owner can chmod/rename
+ *    entries regardless of the group/other bits — a foreign-owned 0755 dir is
+ *    still writable by its owner); or group/other-writable without sticky; or a
+ *    sticky writable dir owned by a foreign uid. */
 function directoryTrust(st: Stats, uid: number | undefined): 'ok' | 'untrusted' {
   if (!st.isDirectory() || st.isSymbolicLink()) return 'untrusted';
-  if ((st.mode & 0o022) === 0) return 'ok';
-  const sticky = (st.mode & 0o1000) !== 0;
-  const ownerTrusted = uid === undefined || st.uid === uid || st.uid === 0;
-  if (sticky && ownerTrusted) return 'ok';
-  return 'untrusted';
+  // Ownership first: a foreign owner can always rename/chmod entries in its own
+  // directory, so mode bits alone cannot make it safe. Root is the trusted superuser.
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) return 'untrusted';
+  const groupOtherWritable = (st.mode & 0o022) !== 0;
+  if (!groupOtherWritable) return 'ok';
+  // Group/other write is acceptable only for a sticky directory (rename/delete
+  // restricted to the entry owner / directory owner / root), e.g. /tmp.
+  return (st.mode & 0o1000) !== 0 ? 'ok' : 'untrusted';
 }
 
 /** Result of preparing a materialization directory. `ok` means the chain exists
@@ -211,7 +216,17 @@ function ensureTrustedExtensionDir(extDir: string): ChainResult {
   const segments = abs.split(sep).filter(Boolean);
   if (segments.length > MAX_CHAIN_DEPTH) return 'untrusted';
 
-  let cur: string = sep; // filesystem root; audited as the first component
+  // Audit the filesystem root itself (the comment above claims the whole chain is
+  // checked; the segment loop below starts at /<first>).
+  let rootSt: Stats;
+  try {
+    rootSt = lstatSync(sep);
+  } catch {
+    return 'untrusted';
+  }
+  if (directoryTrust(rootSt, uid) === 'untrusted') return 'untrusted';
+
+  let cur: string = sep;
   for (let i = 0; i < segments.length; i++) {
     cur = i === 0 ? join(sep, segments[0]) : join(cur, segments[i]);
     const isFinal = i === segments.length - 1;
