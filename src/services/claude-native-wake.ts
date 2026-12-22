@@ -18,7 +18,15 @@ export function isClaudeNativeWakeHook(input: {
     && marker === input.prompt_id + ':' + createHash('sha256').update(input.prompt).digest('hex');
 }
 
-/** The scoped environment bridge has been verified on these native releases. */
+/**
+ * The scoped environment bridge was introduced in the verified 2.1.332 line.
+ * Patch releases keep the Mod API contract; a new minor/major still requires a
+ * real compatibility check. Missing/changed Mod APIs produce no marker, so the
+ * classic hook and worker retain their ordinary fail-closed wake path.
+ */
 export function supportsClaudeNativeWakeMod(version: string | undefined): boolean {
-  return /^2\.1\.(332|333|336|337)(?: \(Claude Code\))?$/.test(version?.trim() ?? '');
+  const match = /^2\.1\.(0|[1-9]\d*)(?: \(Claude Code\))?$/.exec(version?.trim() ?? '');
+  if (!match) return false;
+  const patch = Number(match[1]);
+  return Number.isSafeInteger(patch) && patch >= 332;
 }

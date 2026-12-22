@@ -139,7 +139,8 @@ describe('buildStreamingCard: restart button', () => {
         expect(index).toBeGreaterThanOrEqual(0);
         expect(actions[index + 1]?.value?.action).toBe('close');
         expect(actions[index].type).toBe('default');
-        expect(actions[index].value).toEqual({ ...actions[index + 1].value, action: 'restart' });
+        const { confirm_busy: _closeConfirmation, ...closeIdentity } = actions[index + 1].value;
+        expect(actions[index].value).toEqual({ ...closeIdentity, action: 'restart' });
         expect(actions[index].value).toMatchObject({ root_id: ROOT, session_id: SID, cli_id: cliId, card_nonce: 'nonce-restart' });
       }
     }
@@ -348,6 +349,21 @@ describe('buildStreamingCard: primary control row narrow-screen layout', () => {
     expect(mods).toHaveLength(1);
     expect(mods[0]).toMatchObject({ tag: 'action', layout: 'flow' });
     expect(ids(mods[0])).toEqual(expected);
+  });
+
+  it('pins the compact terminal button at the first primary-row position', () => {
+    const card = build({ status: 'working', cliId: 'claude-code', locale: 'zh' });
+    const mods = primaryModules(card);
+    expect(mods).toHaveLength(1);
+    const first = mods[0].actions[0];
+    expect(first).toMatchObject({ tag: 'button', type: 'primary', text: { content: '🖥️ 终端' } });
+    expect(first.multi_url.url).toBe(URL);
+  });
+
+  it('uses the compact English terminal label', () => {
+    const card = build({ status: 'working', cliId: 'claude-code', locale: 'en' });
+    const mods = primaryModules(card);
+    expect(mods[0].actions[0].text.content).toBe('🖥️ Terminal');
   });
 
   it('applies the same layout to adopt cards (takeover / disconnect stay in the same module)', () => {

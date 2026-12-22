@@ -299,6 +299,87 @@ describe('doubao session capture', () => {
     expect(findDoubaoSessionForSubmit('只回复 OK', since, [root])).toBeUndefined();
   });
 
+  it('matches the exact delivered fingerprint and does not try an undelivered form', () => {
+    // The writeInput caller passes the bytes actually delivered: the literal
+    // path sends Tab-expanded spaces. The finder matches only that one form.
+    const root = makeSessionsRoot();
+    const since = Date.now() - 1000;
+    writeAssignment(root, SID, 'plain   fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBe(SID);
+    // The raw-Tab form is a different byte sequence; the finder no longer bridges
+    // it internally (the adapter owns Tab expansion before calling).
+    expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBeUndefined();
+  });
+
+  it('does not bind a delivered fingerprint to a peer with different whitespace', () => {
+    const root = makeSessionsRoot();
+    const since = Date.now() - 1000;
+    // "plain<Tab>fresh" delivers three tab-stop spaces; a peer with one space
+    // is a genuinely different line.
+    writeAssignment(root, OTHER_SID, 'plain fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBeUndefined();
+  });
+
+  it('anchors the fingerprint to the end of the assignment line', () => {
+    const since = Date.now() - 1000;
+
+    let root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, 'not plain   fresh at all', since + 100);
+    // Candidate occurs mid-line inside a longer peer sentence → reject.
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, 'foo\nbar', since + 100);
+    // A single-line fingerprint cannot match a two-line peer (no newline fold).
+    expect(findDoubaoSessionForSubmit('foo bar', since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, 'prefix plain   fresh', since + 100);
+    // For a short prompt the fingerprint is the whole line; a prefix is a
+    // different line even though it shares the suffix.
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, SID, 'plain   fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBe(SID);
+  });
+
+  it('treats an exact-200-char last line as the whole line, not a truncation suffix', () => {
+    const since = Date.now() - 1000;
+    const full200 = 'A'.repeat(200);
+
+    let root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, `prefix-${full200}`, since + 100);
+    // The source line is exactly 200 chars (not truncated); a peer that only has
+    // the candidate as a suffix with a prefix must not bind.
+    expect(findDoubaoSessionForSubmit(full200, since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, SID, full200, since + 100);
+    expect(findDoubaoSessionForSubmit(full200, since, [root])).toBe(SID);
+
+    // A genuinely >200 line is truncated to its last 200 chars, so a prefix is
+    // allowed for the suffix window.
+    const longLine = 'P'.repeat(50) + full200;
+    root = makeSessionsRoot();
+    writeAssignment(root, SID, longLine, since + 100);
+    expect(findDoubaoSessionForSubmit(longLine, since, [root])).toBe(SID);
+  });
+
+  it('matches a fingerprint against assignment lines with NBSP / ideographic-space trailing padding', () => {
+    const since = Date.now() - 1000;
+    for (const trailing of ['\u00A0', '\u3000']) {
+      const root = makeSessionsRoot();
+      writeAssignment(root, SID, `plain fresh${trailing}`, since + 100);
+      expect(findDoubaoSessionForSubmit('plain fresh', since, [root])).toBe(SID);
+    }
+    // Truncated (>200) suffix path must also trim Unicode trailing padding.
+    const longLine = 'L'.repeat(220) + 'tail-marker';
+    const root = makeSessionsRoot();
+    writeAssignment(root, SID, `${longLine}\u3000`, since + 100);
+    expect(findDoubaoSessionForSubmit(longLine, since, [root])).toBe(SID);
+  });
+
   it('parses the owning botmux session id from the prompt envelope', () => {
     expect(doubaoSessionMarkerFromContent('<session_id>bmx-first</session_id>\n正文')).toBe('bmx-first');
     expect(doubaoSessionMarkerFromContent('plain prompt without envelope')).toBeUndefined();
@@ -435,7 +516,11 @@ describe('doubao session capture', () => {
     const roots = doubaoSessionRoots(dataRoot);
     expect(roots).toEqual([root]);
     expect(findDoubaoSessionForSubmit(envelope, since, roots)).toBe(SID);
-    expect(findDoubaoSessionForSubmit('request', since, roots)).toBe(SID);
+    // The bare fingerprint is line-anchored: it no longer substring-matches inside
+    // the XML-wrapped envelope line (`<user_message>request</user_message>`). Such
+    // envelope submissions resolve through the capture-id/marker branch above,
+    // so this cross-shape loose match is not a production fingerprint path.
+    expect(findDoubaoSessionForSubmit('request', since, roots)).toBeUndefined();
     // Each site on its own: the account-level file reaches the scan only if
     // the root filter keeps it.
     expect(findDoubaoSessionForSubmit(envelope, since, [...roots, join(dataRoot, 'agent_mode', '.DS_Store', 'workspace', '.sessions')]))
@@ -927,6 +1012,9 @@ describe('doubao writeInput', () => {
 
   it('never sends Enter after a paste the backend did not confirm', async () => {
     const rule = '─'.repeat(40);
+    // Tab is expanded to spaces before the gate (2.41.1 fix), so this paste
+    // branch is exercised with another control byte that still forces a frame.
+    const controlText = 'hi\u0001there';
     for (const [composer, expected] of [
       // Nothing landed: a definite non-submission the user hears about at once.
       ['❯  Ask Doubao to do anything', { submitted: false, failureReason: expect.stringContaining('Enter was not sent') }],
@@ -942,8 +1030,8 @@ describe('doubao writeInput', () => {
         sendSpecialKeys: (...keys) => { log.push(`keys:${keys.join(',')}`); },
         captureViewportAsync: async () => [rule, log.length ? composer : '❯ Ask Doubao to do anything', rule].join('\n'),
       };
-      expect(await adapter.writeInput(pty, 'hi\tthere')).toEqual(expected);
-      expect(log).toEqual(['paste:hi\tthere']);
+      expect(await adapter.writeInput(pty, controlText)).toEqual(expected);
+      expect(log).toEqual([`paste:${controlText}`]);
     }
   });
 

@@ -19,6 +19,8 @@ import { botInjectedEnv } from '../src/core/env-policy.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
+const compactPrompt = (role: string, text: string, epoch: number) =>
+  `<role inject="compact" compact_epoch="${epoch}" context="group">${role}</role>\n\n<user_message>${text}</user_message>`;
 
 type SendTurnOpts = { onDispatch?: () => void } | undefined;
 /** A healthy app-server: the frame leaves (onDispatch) and turn/start is ACKed. */
@@ -128,6 +130,15 @@ describe('actual worker TraeX RPC write edge', () => {
     }));
   });
 
+  it('does not replay a conditional frozen role after switching to zero injection', async () => {
+    const h = rpcHarness();
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    h.scope.lastInitConfig.promptInjection = 'none';
+    h.scope.pendingMessages[0].content = compactPrompt('ROLE', 'hi', 1);
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toBe('<user_message>hi</user_message>');
+  });
+
   it('publishes accepted context only after the native ACK', async () => {
     const h = rpcHarness();
     h.scope.pendingMessages[0].content = prompt('A', 'hello');
@@ -161,7 +172,7 @@ describe('actual worker TraeX RPC write edge', () => {
     await flushing;
     expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
       .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
-        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: false },
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: false }, dispatchAttempt: 1,
       }]);
   });
 
@@ -311,13 +322,13 @@ describe('actual worker TraeX RPC write edge', () => {
     expect(h.scope.pendingMessages).toHaveLength(0);
   });
 
-  it('resends the role after native compaction invalidates an accepted receipt', async () => {
+  it.each(['accepted', 'unknown'] as const)('resends the role after native compaction invalidates a %s receipt', async status => {
     const h = rpcHarness();
     h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
-      context.prepareTraexNativeContext(prompt('A', 'first'), 'thread'), 'om_first', 'accepted',
+      context.prepareTraexNativeContext(prompt('A', 'first'), 'thread'), 'om_first', status,
     );
     h.scope.invalidateTraexNativeContextReceipt('other-thread');
-    expect(h.scope.lastInitConfig.traexNativeContextReceipt.status).toBe('accepted');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBeUndefined();
 
     h.scope.invalidateTraexNativeContextReceipt('thread');
     expect(h.scope.lastInitConfig.traexNativeContextReceipt).toMatchObject({ nativeThreadId: 'thread', status: 'unknown' });
@@ -325,9 +336,204 @@ describe('actual worker TraeX RPC write edge', () => {
       type: 'traex_native_context_receipt',
       receipt: expect.objectContaining({ nativeThreadId: 'thread', status: 'unknown' }),
     });
-    h.scope.pendingMessages[0].content = prompt('A', 'after compaction');
+    h.scope.pendingMessages[0].content = compactPrompt('A', 'after compaction', 1);
     await h.flush();
-    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toBe(prompt('A', 'after compaction'));
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toBe(prompt('A', 'after compaction').replace('<role>', '<role context="group">'));
+  });
+
+  it('handles a native compaction before the first receipt and filters a frozen role after switching to none', async () => {
+    const h = rpcHarness();
+    h.scope.invalidateTraexNativeContextReceipt('other');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt).toBeUndefined();
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const marked = compactPrompt('latest', 'chat', 1);
+    expect(context.prepareTraexNativeContext(marked, 'thread', h.scope.lastInitConfig.traexNativeContextReceipt).content)
+      .toContain('latest');
+    h.scope.codexRpcEngine = undefined;
+    h.scope.lastInitConfig.promptInjection = 'none';
+    h.scope.pendingMessages[0].content = marked;
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput.mock.calls[0]?.[1]).toBe('<user_message>chat</user_message>');
+  });
+
+  it('retries a post-compaction role after an ambiguous write, then stops on native ACK', async () => {
+    const h = rpcHarness();
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const marked = compactPrompt('latest', 'chat', 1);
+    h.scope.pendingMessages[0].content = marked;
+    h.scope.codexRpcEngine.sendTurn = ambiguousSendTurn();
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toContain('latest');
+    const receipt = h.scope.lastInitConfig.traexNativeContextReceipt;
+    expect(receipt).toMatchObject({ status: 'unknown', compacted: true });
+    const retry = context.prepareTraexNativeContext(marked, 'thread', receipt);
+    expect(retry.content).toContain('latest');
+    const accepted = context.settleTraexNativeContextReceipt(retry, 'retry', 'accepted');
+    expect(context.prepareTraexNativeContext(marked, 'thread', accepted).content).not.toContain('latest');
+  });
+
+  it('matches a compaction against the active thread even if a stale receipt survived a refork', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'old-thread'), 'first', 'accepted',
+    );
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    h.scope.pendingMessages[0].content = compactPrompt('latest', 'chat', 1);
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).toContain('latest');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt).toMatchObject({ nativeThreadId: 'thread', status: 'accepted' });
+  });
+
+  it('does not let an older RPC ACK overwrite a compaction observed after dispatch', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'thread'), 'first', 'accepted',
+    );
+    const marked = compactPrompt('latest', 'chat', 0);
+    h.scope.pendingMessages[0].content = '<project_group_mode>new</project_group_mode>\n\n' + marked;
+    h.scope.codexRpcEngine.sendTurn = vi.fn(async (_text: string, _id: unknown, opts?: SendTurnOpts) => {
+      opts?.onDispatch?.();
+      h.scope.invalidateTraexNativeContextReceipt('thread');
+      return { nativeTurnId: 'native' };
+    });
+    await h.flush();
+    expect(h.scope.codexRpcEngine.sendTurn.mock.calls[0][0]).not.toContain('latest');
+    const receipt = h.scope.lastInitConfig.traexNativeContextReceipt;
+    expect(context.prepareTraexNativeContext(compactPrompt('latest', 'chat', 1), 'thread', receipt).content).toContain('latest');
+  });
+
+  it('keeps a compaction pending through a roleless RPC turn with a parked catalog', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'thread'), 'first', 'accepted',
+    );
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    Object.assign(h.scope.pendingMessages[0], {
+      content: '<project_group_mode>group</project_group_mode>\n\n<user_message>job</user_message>',
+      traexSkillCatalog: '<botmux_skills>catalog</botmux_skills>',
+    });
+    await h.flush();
+    const receipt = h.scope.lastInitConfig.traexNativeContextReceipt;
+    expect(receipt).toMatchObject({ status: 'accepted', compacted: true });
+    const marked = compactPrompt('latest', 'chat', 1);
+    const next = context.prepareTraexNativeContext(marked, 'thread', receipt);
+    expect(next.content).toBe(prompt('latest', 'chat').replace('<role>', '<role context="group">'));
+    const accepted = context.settleTraexNativeContextReceipt(next, 'chat', 'accepted');
+    expect(context.prepareTraexNativeContext(marked, 'thread', accepted).content).toBe('<user_message>chat</user_message>');
+  });
+
+  it('keeps a newer ordinary RPC role eligible after a legacy payload writes first', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('ROLE_A', 'opening'), 'thread'), 'opening', 'accepted',
+    );
+    const old = { turnId: 'legacy-every', content: prompt('ROLE_A', 'old user').replace('<role>', '<role context="group">') };
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const current = {
+      turnId: 'current-every',
+      content: '<role compact_epoch="1" context="group">ROLE_B</role>\n\n<user_message>new user</user_message>',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, old, current);
+    await h.flush();
+    h.scope.isPromptReady = true;
+    await h.flush();
+
+    const sent = h.scope.codexRpcEngine.sendTurn.mock.calls.map(call => call[0]);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe('<user_message>old user</user_message>');
+    expect(sent[1]).toBe('<role context="group">ROLE_B</role>\n\n<user_message>new user</user_message>');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt).toMatchObject({
+      turnId: 'current-every', status: 'accepted', compactionEpoch: 1,
+    });
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBeUndefined();
+  });
+
+  it('keeps a newer ordinary paste role eligible after a legacy payload writes first', async () => {
+    const h = rpcHarness();
+    h.scope.codexRpcEngine = undefined;
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('ROLE_A', 'opening'), 'thread'), 'opening', 'accepted',
+    );
+    const old = { turnId: 'legacy-paste-every', content: prompt('ROLE_A', 'old paste').replace('<role>', '<role context="group">') };
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const current = {
+      turnId: 'current-paste-every',
+      content: '<role compact_epoch="1" context="group">ROLE_B</role>\n\n<user_message>new paste</user_message>',
+    };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, old, current);
+    await h.flush();
+    h.scope.isPromptReady = true;
+    await h.flush();
+
+    const sent = h.scope.cliAdapter.writeInput.mock.calls.map(call => call[1]);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe('<user_message>old paste</user_message>');
+    expect(sent[1]).toBe('<role context="group">ROLE_B</role>\n\n<user_message>new paste</user_message>');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBeUndefined();
+  });
+
+  it('keeps a newer RPC role eligible after an older pre-compaction payload writes first', async () => {
+    const h = rpcHarness();
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('ROLE_A', 'opening'), 'thread'), 'opening', 'accepted',
+    );
+    const old = { turnId: 'old-queued', content: compactPrompt('ROLE_A', 'old user', 0) };
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const current = { turnId: 'new-after-compaction', content: compactPrompt('ROLE_B', 'new user', 1) };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, old, current);
+    await h.flush();
+    h.scope.isPromptReady = true;
+    await h.flush();
+
+    const sent = h.scope.codexRpcEngine.sendTurn.mock.calls.map(call => call[0]);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe('<user_message>old user</user_message>');
+    expect(sent[1]).toContain('ROLE_B');
+    expect(sent[1]).not.toContain('compact_epoch');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt).toMatchObject({
+      turnId: 'new-after-compaction', status: 'accepted', compactionEpoch: 1,
+    });
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBeUndefined();
+  });
+
+  it('keeps a newer paste role eligible after an older pre-compaction payload writes first', async () => {
+    const h = rpcHarness();
+    h.scope.codexRpcEngine = undefined;
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('ROLE_A', 'opening'), 'thread'), 'opening', 'accepted',
+    );
+    const old = { turnId: 'old-paste', content: compactPrompt('ROLE_A', 'old paste', 0) };
+    h.scope.invalidateTraexNativeContextReceipt('thread');
+    const current = { turnId: 'new-paste', content: compactPrompt('ROLE_B', 'new paste', 1) };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, old, current);
+    await h.flush();
+    h.scope.isPromptReady = true;
+    await h.flush();
+
+    const sent = h.scope.cliAdapter.writeInput.mock.calls.map(call => call[1]);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe('<user_message>old paste</user_message>');
+    expect(sent[1]).toContain('ROLE_B');
+    expect(sent[1]).not.toContain('compact_epoch');
+    expect(h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBeUndefined();
+  });
+
+  it.each([[false, true], [true, false], [true, true]])('removes internal role metadata from paste fallback (compacted=%s, submitted=%s)', async (compacted, submitted) => {
+    const h = rpcHarness();
+    h.scope.codexRpcEngine = undefined;
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted }));
+    h.scope.lastInitConfig.traexNativeContextReceipt = context.settleTraexNativeContextReceipt(
+      context.prepareTraexNativeContext(prompt('old', 'hello'), 'thread'), 'first', 'accepted',
+    );
+    if (compacted) h.scope.invalidateTraexNativeContextReceipt('thread');
+    const user = '<user_message>literal <role inject="compact" context="group">quoted</role></user_message>';
+    const role = '<role context="group">latest</role>\n\n';
+    h.scope.pendingMessages[0].content = role.replace('<role ', `<role inject="compact" compact_epoch="${compacted ? 1 : 0}" `) + user;
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput.mock.calls[0]?.[1]).toBe((compacted ? role : '') + user);
+    expect(!!h.scope.lastInitConfig.traexNativeContextReceipt.compacted).toBe(compacted && !submitted);
   });
 
   it('folds a catalog parked for RPC back into the text when the write falls back to paste', async () => {
@@ -458,6 +664,7 @@ function engageHarness(opts: {
     deferredPluginSkillCatalogDigest: 'catalog-version',
     deferredPluginSkillCatalogFingerprint: 'catalog-fingerprint',
     deliveredPluginSkillCatalogFingerprint: undefined,
+    noteDeliveredPromptCatalogDelivery: noop,
     pendingInitialSkillCatalogFingerprint: undefined,
     lastInitConfig: { cliId: 'traex', codexRpcInput: true },
     send: vi.fn(), log: vi.fn(),
@@ -701,8 +908,25 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
     expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
       .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
-        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' },
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' }, dispatchAttempt: 1,
       }]);
+  });
+
+  it('persists a fresh first-turn catalog for accepted delivery but never for an ambiguous frame', async () => {
+    const accepted = engageHarness({ firstOutcome: 'accepted' });
+    accepted.base.noteDeliveredPromptCatalogDelivery = vi.fn();
+    await expect(accepted.engage()).resolves.toBe('accepted');
+    expect(accepted.base.noteDeliveredPromptCatalogDelivery).toHaveBeenCalledExactlyOnceWith(
+      { cliId: 'traex', cliSessionId: 'thread-fresh' }, { skill: true, wiki: false },
+    );
+
+    const ambiguous = engageHarness({ firstOutcome: 'ambiguous' });
+    ambiguous.base.noteDeliveredPromptCatalogDelivery = vi.fn();
+    await expect(ambiguous.engage()).resolves.toBe('ambiguous');
+    expect(ambiguous.base.noteDeliveredPromptCatalogDelivery).not.toHaveBeenCalled();
+    // Ambiguous still retains the existing process-local anti-replay boundary.
+    expect(ambiguous.base.deliveredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
+    expect(ambiguous.base.deferredPluginSkillCatalog).toBeNull();
   });
 
   it('consumes the catalog with an accepted fresh first turn and fingerprints the sent text', async () => {

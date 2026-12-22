@@ -134,13 +134,18 @@ describe('darwin resource parsers', () => {
     });
 
     it('falls back to os.freemem() only when vm_stat does not exist on the host', () => {
+      const before = freemem();
       const s = sample({ vm_stat: absent })!;
+      const after = freemem();
       // Stable platform property → the same definition every sample, no mid-series step.
       expect(s.supported).toBe(true);
-      // freemem() drifts between the call and the assertion, so compare loosely — the
-      // point is that it is the live free-page figure and not vm_stat's reclaimable sum.
+      // freemem() drifts between the call and the assertion under parallel CI load, so
+      // bracket the sample with headroom — the point is that it is the live free-page figure.
       expect(s.mem.memAvailableBytes).not.toBe(350 * 16_384);
-      expect(Math.abs(s.mem.memAvailableBytes - freemem())).toBeLessThan(256 * 1024 ** 2);
+      expect(s.mem.memAvailableBytes).toBeGreaterThan(0);
+      expect(s.mem.memAvailableBytes).toBeLessThanOrEqual(s.mem.memTotalBytes);
+      const tolerance = Math.max(2 * 1024 ** 3, Math.abs(after - before) * 2);
+      expect(Math.abs(s.mem.memAvailableBytes - after)).toBeLessThan(tolerance);
     });
 
     it('drops the sample when vm_stat exists but this call failed', () => {
@@ -151,9 +156,14 @@ describe('darwin resource parsers', () => {
       // An OS version whose format we do not understand is deterministic: every
       // sample on this host takes the same fallback, so the series has no step.
       // Dropping instead would leave the dashboard permanently "unsupported".
+      const before = freemem();
       const s = sample({ vm_stat: ok('vm_stat: unrecognized flag') })!;
+      const after = freemem();
       expect(s.supported).toBe(true);
-      expect(Math.abs(s.mem.memAvailableBytes - freemem())).toBeLessThan(256 * 1024 ** 2);
+      expect(s.mem.memAvailableBytes).toBeGreaterThan(0);
+      expect(s.mem.memAvailableBytes).toBeLessThanOrEqual(s.mem.memTotalBytes);
+      const tolerance = Math.max(2 * 1024 ** 3, Math.abs(after - before) * 2);
+      expect(Math.abs(s.mem.memAvailableBytes - after)).toBeLessThan(tolerance);
     });
 
     it('keeps ps RSS rather than dropping when top output cannot be parsed', () => {

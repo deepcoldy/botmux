@@ -123,7 +123,7 @@ function groupHasLiveMember(pgid: number): boolean {
 }
 
 /** 等到整个 chain 进程组没有存活成员（zombie 不算），超时返回 false。 */
-async function waitGroupReaped(pgid: number, timeoutMs = 15_000): Promise<boolean> {
+async function waitGroupReaped(pgid: number, timeoutMs = 30_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!groupHasLiveMember(pgid)) return true;
@@ -458,7 +458,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 
   it('chain 忽略 SIGTERM 时，信号路径仍在宽限后 SIGKILL 整组并按原信号退出（不拆升级定时器）', async () => {
     const dataDir = makeDir();
@@ -466,7 +466,9 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     const env = baseEnv(dataDir, 'sess-sigterm-ignore');
     env.BOTMUX_CHAIN_PID_FILE = pidFile;
     // trap '' TERM 把 SIGTERM 置为忽略；exec 后忽略位跨 execve 保留，sleep 也不响应 TERM。
-    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 30';
+    // 寿命必须明显长于「1s 宽限 + waitGroupReaped 的 30s 轮询」：否则漏掉升级 SIGKILL 时，
+    // sleep 会在轮询窗口内自然退出，把「没杀成」误判成「已回收」（变异曾因此假绿）。
+    env.BOTMUX_STATUSLINE_CHAIN = 'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_PID_FILE"; trap "" TERM; exec sleep 60';
     const child = spawn('/bin/sh', ['-c', statuslineHookCommand()], { env, stdio: ['pipe', 'ignore', 'ignore'] });
     let chainPid: number | undefined;
     try {
@@ -497,7 +499,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 
   it('宽限期内第二次终止信号立即 KILL 整组（含抗 TERM 子孙），不等 1s 升级且按原信号退出', async () => {
     const dataDir = makeDir();
@@ -511,7 +513,8 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
     env.BOTMUX_STATUSLINE_CHAIN = [
       'trap "" TERM',
       'printf "%s\\n" "$$" > "$BOTMUX_CHAIN_LEADER_PID_FILE"',
-      'sleep 30 &',
+      // 寿命长于 30s 回收轮询，避免漏掉二次信号 KILL 时 sleep 自然退出造成假绿。
+      'sleep 60 &',
       'printf "%s\\n" "$!" > "$BOTMUX_CHAIN_CHILD_PID_FILE"',
       'wait',
     ].join('\n');
@@ -587,7 +590,7 @@ describe.skipIf(process.platform === 'win32')('statuslineHookCommand 实际执�
       if (leaderPid) { try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ } }
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
     }
-  }, 30_000);
+  }, 45_000);
 
   it('leader 提前正常退出但留下抗 TERM 后台子孙：有界宽限后整组 SIGKILL，透传退出码且 stdout EOF', async () => {
     const dataDir = makeDir();

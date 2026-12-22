@@ -1,4 +1,4 @@
-import { extractLarkBusinessCode, LARK_CODE_MESSAGE_INVISIBLE, LARK_CODE_MESSAGE_WITHDRAWN } from '../im/lark/lark-errors.js';
+import { extractLarkBusinessCode, LARK_CODE_MESSAGE_INVISIBLE, LARK_CODE_MESSAGE_WITHDRAWN, LARK_CODE_MESSAGE_DELETED, LARK_CODE_TOPIC_NOT_FOUND } from '../im/lark/lark-errors.js';
 import { getVisibleThreadMessage } from '../im/lark/visible-thread-fallback.js';
 
 export interface TopicMessageDetail {
@@ -57,8 +57,23 @@ async function readAvailableMessage(
   try { detail = await getMessage(appId, messageId); }
   catch (cause) {
     const error = cause as { name?: string };
-    if (error?.name === 'MessageWithdrawnError' || extractLarkBusinessCode(cause) === LARK_CODE_MESSAGE_WITHDRAWN) {
-      throw new TopicSendError('TOPIC_SEND_BLOCKED', `原话题 ${messageId} 已撤回，停止发送。不要重试或改发其他位置。`, { cause });
+    const code = extractLarkBusinessCode(cause);
+    // These provider codes are definitive "the target can never become
+    // readable again" states, so they classify as BLOCKED (terminal-gone), not
+    // ambiguous CHECK_FAILED: withdrawn, deleted, or the topic/thread itself is
+    // gone. The quiet scheduler fallback and stop-policy caller both key off
+    // this code. 230050 invisible is deliberately excluded: it may resolve via
+    // a remembered visible sibling and stays retryable/ambiguous.
+    let goneReason: string | undefined;
+    if (error?.name === 'MessageWithdrawnError' || code === LARK_CODE_MESSAGE_WITHDRAWN) {
+      goneReason = '已撤回';
+    } else if (code === LARK_CODE_MESSAGE_DELETED) {
+      goneReason = '已删除';
+    } else if (code === LARK_CODE_TOPIC_NOT_FOUND) {
+      goneReason = '话题/线程不存在';
+    }
+    if (goneReason) {
+      throw new TopicSendError('TOPIC_SEND_BLOCKED', `原话题 ${messageId} ${goneReason}，停止发送。不要重试或改发其他位置。`, { cause });
     }
     throw new TopicSendError('TOPIC_SEND_CHECK_FAILED', `查询原话题 ${messageId} 失败，暂停发送；不要改发顶层、跨群或新建话题。`, { cause });
   }

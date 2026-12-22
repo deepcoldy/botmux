@@ -63,7 +63,7 @@ vi.mock('../src/bot-registry.js', () => ({
   LARK_REQUEST_TIMEOUT_MS: 15000,
 }));
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),

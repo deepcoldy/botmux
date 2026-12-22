@@ -6,7 +6,7 @@
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync,
+  mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -144,7 +144,16 @@ export function startScenario(options: { autoAck?: boolean } = {}) {
       await pause(50);
     }
   };
-  const control = (name: string, content = '') => writeFileSync(join(ctlDir, name), content);
+  // Write control files atomically via tmp+rename so the shared fake TUI's
+  // poller never observes an empty newly-truncated `finish-<n>` file and
+  // falls back to the default `ANSWER_<n>` content (#5756).
+  let controlSeq = 0;
+  const control = (name: string, content = '') => {
+    const target = join(ctlDir, name);
+    const tmp = join(ctlDir, `.${name}.tmp.${process.pid}.${++controlSeq}`);
+    writeFileSync(tmp, content);
+    renameSync(tmp, target);
+  };
   const clear = (name: string) => { try { unlinkSync(join(ctlDir, name)); } catch { /* absent */ } };
   const finals = (turnId: string) => messages.filter(msg => msg.type === 'final_output' && msg.turnId === turnId);
   const notices = (turnId: string) => messages.filter(msg => msg.type === 'user_notify'

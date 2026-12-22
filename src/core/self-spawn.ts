@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
+// Substituted by Bun.build; source/Node execution has no such global.
+declare const __BOTMUX_AOT__: boolean | undefined;
+
 /**
  * Spawn one of botmux's own entry modules (daemon / core-only / worker /
  * supervisor / dashboard / utility helpers) as a child process, transparently
@@ -31,15 +34,15 @@ import { pathToFileURL } from 'node:url';
 
 export type BotmuxEntry =
   | 'core-only' | 'daemon' | 'worker' | 'supervisor' | 'dashboard' | 'topic-indexer' | 'topic-search-query'
-  | 'plugin-supervisor' | 'sandbox-network-runner' | 'sandbox-mount-launcher' | 'program-status-relay' | 'background-execution-runner'
+  | 'plugin-supervisor' | 'plugin-supervisor-swap' | 'sandbox-network-runner' | 'sandbox-mount-launcher' | 'program-status-relay' | 'background-execution-runner'
   | 'zellij-socket-probe' | 'reply-file-sanitizer'
   // CLI-adapter runners. Unlike the entries above these are not fleet processes:
   // an adapter spawns one as the CLI session itself (`resolvedBin` is
   // process.execPath and the runner is argv[0]). They need the same treatment for
   // the same reason — see RUNNER_ENTRIES below.
   | 'codex-app-runner' | 'dsh-runner' | 'mira-runner' | 'mir-runner'
-  | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'onlyloops-runner' | 'lark-tool-runner' | 'cli-identity-runner'
-  | 'bytedcli-exec-runner' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
+  | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'onlyloops-runner' | 'linbo-runner' | 'doubao-runner' | 'lark-tool-runner' | 'cli-identity-runner'
+  | 'bytedcli-exec-runner' | 'bytedcli-audit-runner' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
 
 /** Hidden CLI subcommand that runs a given entry inline (see cli.ts dispatch). */
 const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
@@ -51,6 +54,7 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'topic-indexer': '__topic-indexer',
   'topic-search-query': '__topic-search-query',
   'plugin-supervisor': '__plugin-supervisor',
+  'plugin-supervisor-swap': '__plugin-supervisor-swap',
   'sandbox-network-runner': '__sandbox-network-runner',
   'sandbox-mount-launcher': '__sandbox-mount-launcher',
   'program-status-relay': '__program-status-relay',
@@ -66,9 +70,12 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'qoder-runner': '__qoder-runner',
   'antigravity-runner': '__antigravity-runner',
   'onlyloops-runner': '__onlyloops-runner',
+  'linbo-runner': '__linbo-runner',
+  'doubao-runner': '__doubao-runner',
   'lark-tool-runner': '__lark-tool-runner',
   'cli-identity-runner': '__cli-identity-runner',
   'bytedcli-exec-runner': '__bytedcli-exec-runner',
+  'bytedcli-audit-runner': '__bytedcli-audit-runner',
   'oncall-trace-bytedcli-runner': '__oncall-trace-bytedcli-runner',
   'trae-login-runner': '__trae-login-runner',
 };
@@ -83,6 +90,7 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'topic-indexer': 'index-topic-indexer.js',
   'topic-search-query': 'index-topic-search-query.js',
   'plugin-supervisor': 'index-plugin-supervisor.js',
+  'plugin-supervisor-swap': 'index-plugin-supervisor-swap.js',
   'sandbox-network-runner': 'sandbox-network-runner.js',
   'sandbox-mount-launcher': 'sandbox-mount-launcher.js',
   'program-status-relay': 'program-status-relay.js',
@@ -98,9 +106,12 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'qoder-runner': 'qoder-runner.js',
   'antigravity-runner': 'antigravity-runner.js',
   'onlyloops-runner': 'onlyloops-runner.js',
+  'linbo-runner': 'linbo-runner.js',
+  'doubao-runner': 'doubao-runner.js',
   'lark-tool-runner': 'lark-tool-runner.js',
   'cli-identity-runner': 'cli-identity-runner.js',
   'bytedcli-exec-runner': 'bytedcli-exec-runner.js',
+  'bytedcli-audit-runner': 'bytedcli-audit-runner.js',
   'oncall-trace-bytedcli-runner': 'oncall-trace-bytedcli-runner.js',
   'trae-login-runner': 'trae-login-runner.js',
 };
@@ -124,7 +135,7 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
  */
 export const RUNNER_ENTRIES: readonly BotmuxEntry[] = [
   'codex-app-runner', 'dsh-runner', 'mira-runner', 'mir-runner', 'minimax-runner',
-  'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'lark-tool-runner', 'cli-identity-runner',
+  'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'linbo-runner', 'doubao-runner', 'lark-tool-runner', 'cli-identity-runner',
 ] as const;
 
 /**
@@ -168,6 +179,14 @@ export function isStandaloneBinary(): boolean {
   return typeof entry === 'string' && entry.startsWith('/$bunfs/');
 }
 
+/** True only for Bun's AOT standalone form. AOT has no Bun CLI, so BUN_BE_BUN
+ * and runtime flags such as --no-env-file cannot launch external JavaScript.
+ * The value is baked by scripts/build-bun-binary.mjs; it is deliberately not
+ * read from process.env, where an operator or plugin could spoof it. */
+export function isAotBinary(): boolean {
+  return isStandaloneBinary() && typeof __BOTMUX_AOT__ !== 'undefined' && __BOTMUX_AOT__ === true;
+}
+
 /**
  * Resolve the command + leading args to launch a botmux entry.
  * @param entry   which entry module to run
@@ -178,7 +197,9 @@ export function isStandaloneBinary(): boolean {
 /** Core credentials are handed over in env. Bun must not evaluate project
  * dotenv/bunfig preloads before index-core-only can scrub that env. */
 function coreOnlyBunBoundaryArgs(entry: BotmuxEntry): string[] {
-  if (entry !== 'core-only' || typeof (globalThis as { Bun?: unknown }).Bun === 'undefined') return [];
+  // AOT is built with dotenv/bunfig autoload disabled and does not expose Bun
+  // CLI parsing; passing these flags would reach Botmux as ordinary argv.
+  if (entry !== 'core-only' || isAotBinary() || typeof (globalThis as { Bun?: unknown }).Bun === 'undefined') return [];
   const emptyConfig = process.platform === 'win32' ? 'NUL' : '/dev/null';
   return ['--no-env-file', `--config=${emptyConfig}`];
 }

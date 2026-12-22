@@ -120,6 +120,63 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.firstPromptTimeoutRestartGeneration).toBeUndefined();
   });
 
+  it('rejects delayed old-turn ready and only closes the current native submission episode', () => {
+    const h = harness();
+    const episodeId = 'native-wake:ready-revision';
+    Object.assign(h, {
+      activeNativeWakeEpisodeId: episodeId,
+      activeNativeWakeReadinessRevision: 7,
+      promptReadinessRevision: 7,
+      currentBotmuxTurnId: undefined,
+      currentBotmuxDispatchAttempt: undefined,
+      awaitingFirstPrompt: false,
+      classifyUsageLimitWithNativeEvidence: () => ({ status: 'idle' }),
+    });
+    const ready = loadWorkerFunction('markPromptReady', h);
+
+    ready('screen');
+    expect(h.isPromptReady).toBe(false);
+    expect(h.activeNativeWakeEpisodeId).toBe(episodeId);
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'screen_update' }));
+
+    ready('screen', { nativeWakeReadyEvidence: { episodeId, revision: 6 } });
+    expect(h.isPromptReady).toBe(false);
+    expect(h.activeNativeWakeEpisodeId).toBe(episodeId);
+
+    // Busy evidence during the native run advances the lifecycle revision, but
+    // does not change which submission owns the next fresh idle callback.
+    h.promptReadinessRevision = 8;
+    const evidence = loadWorkerFunction('currentNativeWakeReadyEvidence', h)();
+    expect(evidence).toEqual({ episodeId, revision: 7 });
+    // An idle callback captured before the busy/write invalidation is stale even
+    // though the episode itself is still current; a fresh callback may close it.
+    expect(loadWorkerFunction('idleReadinessEvidenceIsCurrent', h)(7, evidence)).toBe(false);
+    expect(loadWorkerFunction('idleReadinessEvidenceIsCurrent', h)(8, evidence)).toBe(true);
+    ready('screen', { nativeWakeReadyEvidence: evidence });
+    expect(h.isPromptReady).toBe(true);
+    expect(h.activeNativeWakeEpisodeId).toBeUndefined();
+    const closing = h.send.mock.calls.map(call => call[0]).find(message => message.type === 'screen_update');
+    expect(closing).toMatchObject({ status: 'idle', directSubmitId: episodeId });
+  });
+
+  it('allows current ready after a named terminal closes the native episode', () => {
+    const h = harness();
+    Object.assign(h, {
+      activeNativeWakeEpisodeId: 'native-wake:terminal-close',
+      activeNativeWakeReadinessRevision: 7,
+      promptReadinessRevision: 7,
+      currentBotmuxTurnId: undefined,
+      awaitingFirstPrompt: false,
+      classifyUsageLimitWithNativeEvidence: () => ({ status: 'idle' }),
+    });
+    const evidence = loadWorkerFunction('currentNativeWakeReadyEvidence', h)();
+    // emitTurnTerminal clears the episode before its readiness recovery.
+    h.activeNativeWakeEpisodeId = undefined;
+    expect(loadWorkerFunction('idleReadinessEvidenceIsCurrent', h)(7, evidence)).toBe(true);
+    loadWorkerFunction('markPromptReady', h)('screen', { nativeWakeReadyEvidence: evidence });
+    expect(h.isPromptReady).toBe(true);
+  });
+
   it('does not retire the started carry at the deferred settle evidence edge', () => {
     // R5 regression: the idle edge inside settleThenFlush is deferred
     // (isSettlingFirstFlush) and the later settle-completion markReady may still
@@ -378,7 +435,7 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
       queue.beginSubmitVerification(turnId, now, attempt);
       queue.finishSubmitVerification(turnId, now, attempt);
       Object.assign(h, {
-        effectiveBackendType: 'pty',
+        effectiveBackendType: 'hc',
         codexBridgeQueue: queue,
         rpcTurnsAwaitingActivation: new Map(),
         rpcLifecycleFailClosedOwners: new Map(),

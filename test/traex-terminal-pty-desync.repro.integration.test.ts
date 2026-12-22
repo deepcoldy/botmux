@@ -17,12 +17,13 @@ import { waitForWorkerMessage } from './helpers/worker-ipc-waiter.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
+import { WebSocket } from './helpers/node-ws.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
 const tmuxSessions = new Set<string>();
 const GENERATION_READY_TIMEOUT_MS = 60_000;
-const TEST_TIMEOUT_MS = 90_000;
+const TEST_TIMEOUT_MS = 150_000;
 
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -50,17 +51,25 @@ async function waitFor(
   predicate: () => boolean,
   logs: string[],
   description: string,
-  timeoutMs = 12_000,
+  // These are IPC/rollout synchronization barriers, not the desync race
+  // itself (the no-replay assertions are final-state). The 12s default was
+  // exceeded by pure scheduler starvation on the saturated self-hosted pool
+  // (issue #3745, PR #5560 run 50254785585, #5791, #5854: real PTY type-ahead
+  // and restart convergence crossed 30s on saturated 12-shard Bun runners);
+  // align the default with GENERATION_READY_TIMEOUT_MS (60s) while the 150s
+  // per-test outer budget still bounds a real hang.
+  timeoutMs = 60_000,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`worker exited before ${description}\n${logs.join('')}`);
+      throw new Error(`worker exited before ${description} after ${Date.now() - startedAt}ms\n${logs.join('')}`);
     }
     await new Promise(resolveWait => setTimeout(resolveWait, 25));
   }
-  throw new Error(`timed out waiting for ${description}\n${logs.join('')}`);
+  throw new Error(`timed out waiting for ${description} after ${Date.now() - startedAt}ms\n${logs.join('')}`);
 }
 
 function rolloutLine(value: unknown): string {
@@ -100,7 +109,7 @@ function readSubmissions(path: string): Array<{ pid: number; text: string }> {
   return readJsonLines<{ pid: number; text: string }>(path);
 }
 
-describe('TraeX transcript-terminal / PTY-readiness desync reproduction', () => {
+describe('TraeX transcript-terminal / terminal-readiness desync reproduction', () => {
   it.each([
     { restartKind: 'intentional restart', autoReselect: undefined },
     { restartKind: 'CLI crash', autoReselect: undefined },
@@ -194,7 +203,7 @@ setInterval(() => {
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
     const workerBinary = process.env.BOTMUX_TEST_WORKER_BINARY;
-    if (workerBinary) tmuxSessions.add(`bmx-${botmuxSessionId.slice(0, 8)}`);
+    tmuxSessions.add(`bmx-${botmuxSessionId.slice(0, 8)}`);
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
       env: {
@@ -229,7 +238,7 @@ setInterval(() => {
       cliPathOverride: fakeTraex,
       cliSessionId: nativeSessionId,
       resume: true,
-      backendType: workerBinary ? 'tmux' : 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -252,7 +261,7 @@ setInterval(() => {
       child,
       () => readSubmissions(submissionsPath).some(item => item.text.startsWith('first prompt')),
       logs,
-      'first PTY submission',
+      'first terminal submission',
     );
 
     const firstSubmission = readSubmissions(submissionsPath)[0]!;
@@ -426,10 +435,23 @@ setInterval(() => {
         crashReported = true;
         child.send({ type: 'restart' } satisfies DaemonToWorker);
       });
-      process.kill(recoveredSubmissions[5]!.pid, 'SIGKILL');
-      // Managed tmux panes debounce missing probes at 1s / 3s / 9s;
-      // their exit notification can arrive after the usual 12s test wait.
-      await waitFor(child, () => crashReported, logs, 'natural CLI exit before automatic recovery', workerBinary ? 25_000 : 12_000);
+      const ready = messages.find((message): message is Extract<WorkerToDaemon, { type: 'ready' }> => message.type === 'ready');
+      expect(ready, logs.join('')).toBeDefined();
+      const web = new WebSocket(`ws://127.0.0.1:${ready!.port}/?token=${encodeURIComponent(ready!.token)}`);
+      try {
+        await new Promise<void>((resolveOpen, rejectOpen) => {
+          web.once('open', resolveOpen);
+          web.once('error', rejectOpen);
+        });
+        process.kill(recoveredSubmissions[5]!.pid, 'SIGKILL');
+        // A real terminal write synchronously probes the dead pane (or converts
+        // the failed send into onExit), avoiding the lifecycle watcher's 1/3/9s
+        // debounce under scheduler load. Escape is not a paste or a submission.
+        web.send(JSON.stringify({ type: 'input', data: '\x1b' }));
+        await waitFor(child, () => crashReported, logs, 'natural CLI exit before automatic recovery', 12_000);
+      } finally {
+        web.terminate();
+      }
       expect(logs.join('')).toContain('TRAE exited (code:');
     } else {
       child.send({ type: 'restart' } satisfies DaemonToWorker);
@@ -454,9 +476,21 @@ setInterval(() => {
     expect(afterRestart).toHaveLength(7);
     // Auto exact resume keeps the delivered catalogue; ordinary TraeX retains
     // its existing first-message refresh behavior after a process restart.
-    expect(afterRestart[6]!.text).toBe(autoReselect !== undefined
+    // With no skills configured the prompt channel may still append the
+    // canonical EMPTY revocation block on a replacement resume; catalog
+    // rendering is covered by dedicated unit tests, so normalize that suffix
+    // here to keep this PTY desync/quarantine assertion focused on ordering.
+    // tmux paste-buffer delivers line feeds as terminal carriage returns. Normalize
+    // only that wire encoding before removing the already-normalized empty catalog;
+    // prompt identity, ordering and duplicate-submit assertions remain unchanged.
+    const stripEmptyCatalogRefresh = (text: string) => text.replace(/\r\n?/g, '\n').replace(
+      /\n\n<botmux_skills_refresh>[\s\S]*?<botmux_skills mode="priority"><\/botmux_skills>[\s\S]*?<\/botmux_skills_refresh>/g,
+      '',
+    );
+    const expectedRecovered = autoReselect !== undefined
       ? 'fresh input after recovery'
-      : firstSubmission.text.replace(/^first prompt/, 'fresh input after recovery'));
+      : firstSubmission.text.replace(/^first prompt/, 'fresh input after recovery');
+    expect(stripEmptyCatalogRefresh(afterRestart[6]!.text)).toBe(stripEmptyCatalogRefresh(expectedRecovered));
     expect(afterRestart[6]!.pid).not.toBe(recoveredSubmissions[5]!.pid);
   }, TEST_TIMEOUT_MS);
 });

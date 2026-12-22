@@ -36,7 +36,7 @@ import {
   type WorkflowViewerMembership,
 } from '../src/core/workflow-sidebar-membership.js';
 import { parseWorkflowSidebarHash } from '../src/core/workflow-sidebar-link.js';
-import { cleanupBotRuns, trackTempDir } from './helpers/v3-external-harness.js';
+import { cleanupBotRuns, COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS, trackTempDir } from './helpers/v3-external-harness.js';
 import { NODE_GOAL, PENDING_GOAL, SECRET_REASON, SIDEBAR_CHAT, SIDEBAR_MAIN, sidebarRun } from './helpers/workflow-sidebar-fixture.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -64,7 +64,8 @@ afterEach(async () => {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
   await cleanupBotRuns();
-});
+  // server.close 可能等 keep-alive 连接；与清理预算合计仍需越过全局 30s hookTimeout。
+}, COMPOSITE_CLEANUP_HOOK_TIMEOUT_MS);
 
 /** code → identity the fake Feishu exchanger returns. */
 const PEOPLE: Record<string, { openId: string; unionId?: string }> = {

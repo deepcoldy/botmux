@@ -146,6 +146,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('lark-tool-binding'),
   // lark-user-owner-fallback：`{ enabled: boolean }`（没有发起人时 --as user 用主人的飞书身份）。
   putBotConfig('lark-user-owner-fallback'),
+  // session-key-proof：`{ enabled: boolean }`（默认关；开启后同 UID 即同一信任域）。
+  putBotConfig('session-key-proof'),
   putBotConfig('lark-bot-document-delivery', { kind: 'json', maxBytes: 1024 }),
   putBotConfig('auto-avoid-approval'),
   {
@@ -171,7 +173,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('sandbox'),
   // read-isolation：`{ enabled: boolean }`。
   putBotConfig('read-isolation'),
-  // backend-type：`{ backendType: 'pty'|'tmux'|'herdr'|'zellij'|'zmx'|'hc'|'' }`（''/'auto' 清除覆盖）。
+  // backend-type：`{ backendType: 'tmux'|'hc'|'herdr'|'zellij'|'zmx'|'' }`（''/'auto' 清除覆盖）。
   putBotConfig('backend-type'),
   putBotConfig('hc-herdr-tabs'),
   // card-prefs：任意子集的 per-bot 行为布尔 / prompt 字符串。

@@ -39,7 +39,8 @@ export interface TriggerUserToolStatus {
   basis: TriggerUserAuthBasis;
   /** Present only when this store records an expiry. */
   expiresAt?: string;
-  /** Legacy user-token refresh expiry. Absent for a device-login file. */
+  /** When renewal without the person stops: bytedcli login or legacy user-token
+   *  refresh expiry. Absent for a device-login file. */
   refreshExpiresAt?: string;
   authorizedAt?: string;
   lastUsedAt?: string;

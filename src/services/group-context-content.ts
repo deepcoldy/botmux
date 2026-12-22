@@ -20,9 +20,41 @@ function hasCanonicalCardContent(record: GroupContextContentRecord): boolean {
   return record.cardContentVersion === 1;
 }
 
+/** A legacy bot card whose entire body is a single process/status envelope
+ *  (e.g. `💭 处理中 · 12.0s`). It carries no substantive reply, so counting
+ *  can safely skip it instead of treating the card as unresolved forever. */
 function isLegacyRuntimeEnvelope(record: GroupContextContentRecord): boolean {
   return record.senderType === 'bot' && record.msgType === 'interactive' && !hasCanonicalCardContent(record)
     && (LEGACY_TURN_STATUS.test(record.text.trim()) || LEGACY_DESKTOP_STATUS.test(record.text.trim()));
+}
+
+const PURE_LEGACY_STATUS_LINE = /^(?:⏳ \*\*(?:等待执行|等待响应|Queued|Waiting for a response)|💭 \*\*(?:处理中|Working)|🙋 \*\*(?:等待你确认|Waiting for your response)|⏹️? \*\*(?:正在停止|已停止|Stopping|Stopped)|✅ \*\*(?:已完成|Completed)|❌ \*\*(?:执行失败|Failed)|⚠️? \*\*(?:执行状态待确认|Interrupted))(?: · \d+(?:\.\d+)?s)?\*\*$/u;
+
+/** True only when the WHOLE card body is a single known process/status line
+ *  (plus optional authored `[卡片:]`/`[标签:]` prefix lines), i.e. there is no
+ *  substantive reply below it. A status prefix followed by real answer text is
+ *  NOT pure and must still go through projection/ambiguity handling. */
+export function isPureLegacyRuntimeStatus(record: GroupContextContentRecord): boolean {
+  if (record.senderType !== 'bot' || record.msgType !== 'interactive' || hasCanonicalCardContent(record)) return false;
+  const lines = record.text.trim().split(/\r?\n/u);
+  while (lines.length > 1 && /^\[(?:卡片|标签):/u.test(lines[0] ?? '')) lines.shift();
+  return lines.length === 1 && PURE_LEGACY_STATUS_LINE.test(lines[0] ?? '');
+}
+
+// Compact terminal label (card.btn.terminal, #5921) flattened as a markdown
+// link `[<label>](<url>)`. It must be matched by its exact link label, never as
+// a bare substring: ordinary bot cards can legitimately contain the words
+// 「终端 / Terminal」 in their title or body prose.
+const MARKDOWN_LINK_RE = /\[([^\[\]]*)\]\s*\(/gu;
+function stripLeadingEmoji(value: string): string {
+  return value.replace(/^[\s\uFE0F\u200D\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]+/u, '').trim();
+}
+function hasCompactTerminalControl(text: string): boolean {
+  for (const match of text.matchAll(MARKDOWN_LINK_RE)) {
+    const label = stripLeadingEmoji(match[1] ?? '');
+    if (label === '终端' || label === 'Terminal') return true;
+  }
+  return false;
 }
 
 /** Presentation-only: deleted records must still be persisted to prevent resurrection. */
@@ -33,7 +65,10 @@ export function isGroupContextNoise(record: GroupContextContentRecord): boolean 
   if (record.msgType === 'post' && (text === 'Working' || text === 'Completed') && !record.resourceRefs?.length) return true;
   return Boolean(record.deleted && isLegacyRuntimeEnvelope(record))
     || record.msgType === 'interactive' && !hasCanonicalCardContent(record) && text.startsWith('[卡片: 🖥️')
-      && ['打开 Web 终端', 'Web terminal', '获取操作链接', '关闭会话'].some((action) => text.includes(action));
+      // 完整按钮短语保留给旧卡 / 其它卡片表面；精简文案只认精确的终端链接标签，
+      // 不能用裸「终端 / Terminal」includes 整张卡，否则正文/标题里的普通用词会误吞。
+      && (['打开 Web 终端', 'Web terminal', '获取操作链接', '关闭会话'].some((action) => text.includes(action))
+        || hasCompactTerminalControl(text));
 }
 
 export function isUnavailableGroupContextCard(record: GroupContextContentRecord): boolean {

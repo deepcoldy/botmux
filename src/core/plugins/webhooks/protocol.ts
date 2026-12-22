@@ -25,8 +25,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /**
  * Validate a strict HTTP path string for webhook declarations or incoming
  * subpaths. Enforces visible ASCII (preventing ERR_UNESCAPED_CHARACTERS and
- * control/whitespace injection), rejects `//`, `\`, `?`, `#`, malformed percent
+ * control/whitespace injection), rejects `//`, `\`, raw `?`, `#`, malformed percent
  * encoding, encoded `/` or `\`, and any raw or decoded `.` / `..` segment.
+ * Percent-encoded `?` / `#` (`%3F` / `%23`) are rejected too: after decoding they
+ * are parser-differential delimiter forms, and `canonicalizePluginCallbackPath`
+ * fails closed on them, so accepting them here would let a declared route be
+ * silently blocked at runtime.
  */
 export function validateStrictPluginHttpPath(
   raw: unknown,
@@ -79,6 +83,8 @@ export function validateStrictPluginHttpPath(
       || decoded === '..'
       || decoded.includes('/')
       || decoded.includes('\\')
+      || decoded.includes('?')
+      || decoded.includes('#')
       || CONTROL_CHAR_RE.test(decoded)
     ) {
       throw new Error(options.errorCode);
@@ -133,19 +139,27 @@ function readWebhookRouteEntry(raw: unknown): PluginWebhookRouteEntry {
 /**
  * Canonicalize a plugin callback path for case-insensitive, percent-decoded
  * prefix overlap comparison. Returns `null` on malformed encoding, backslash,
- * or `..` segments so callers fail closed.
+ * query/fragment delimiters, or `.` / `..` segments so callers fail closed.
  */
 export function canonicalizePluginCallbackPath(rawPath: string): string | null {
   if (typeof rawPath !== 'string' || !rawPath.startsWith('/')) return null;
+  if (rawPath.includes('?') || rawPath.includes('#')) return null;
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawPath);
   } catch {
     return null;
   }
-  if (decoded.includes('\\') || CONTROL_CHAR_RE.test(decoded)) return null;
+  if (
+    decoded.includes('\\')
+    || decoded.includes('?')
+    || decoded.includes('#')
+    || CONTROL_CHAR_RE.test(decoded)
+  ) {
+    return null;
+  }
   const parts = decoded.split('/');
-  if (parts.some(part => part === '..')) return null;
+  if (parts.some(part => part === '.' || part === '..')) return null;
   const collapsed = decoded.replace(/\/+/g, '/').toLowerCase();
   if (collapsed === '/') return '/';
   return collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed;
@@ -159,9 +173,10 @@ export function pathMatchesBlockedPrefix(normalizedPath: string, normalizedPrefi
 export function collectReservedPluginCallbackEndpoints(contributions?: {
   cardActions?: { endpoint: string };
   commands?: { endpoint: string };
-  imUserBridge?: { endpoints?: { status?: string; send?: string; react?: string } };
+  imUserBridge?: { endpoints?: { status?: string; send?: string; react?: string; inboundPoll?: string } };
   substituteIntent?: { endpoint: string };
   observations?: { endpoint?: string };
+  cognitionTelemetry?: { endpoint?: string } | null;
 }): string[] {
   const endpoints: string[] = [...PLUGIN_RESERVED_HOST_CALLBACK_PREFIXES];
   if (contributions?.cardActions) endpoints.push(contributions.cardActions.endpoint);
@@ -174,6 +189,7 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
     } else {
       endpoints.push(bridgeEndpoints.status as string, bridgeEndpoints.send as string);
       if (bridgeEndpoints.react !== undefined) endpoints.push(bridgeEndpoints.react as string);
+      if (bridgeEndpoints.inboundPoll !== undefined) endpoints.push(bridgeEndpoints.inboundPoll as string);
     }
   }
   if (contributions?.substituteIntent) endpoints.push(contributions.substituteIntent.endpoint);
@@ -184,6 +200,34 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
       endpoints.push('/');
     } else {
       endpoints.push(obsEndpoint);
+    }
+  }
+  if (
+    contributions
+    && Object.hasOwn(contributions, 'cognitionTelemetry')
+    && contributions.cognitionTelemetry !== undefined
+  ) {
+    const rawTelemetry = contributions.cognitionTelemetry as unknown;
+    const telemetryEndpoint = isPlainObject(rawTelemetry) && Object.hasOwn(rawTelemetry, 'endpoint')
+      ? rawTelemetry.endpoint
+      : undefined;
+    let validEndpoint: string | undefined;
+    if (typeof telemetryEndpoint === 'string' && !telemetryEndpoint.includes('%')) {
+      try {
+        validEndpoint = validateStrictPluginHttpPath(telemetryEndpoint, {
+          allowRoot: false,
+          allowTrailingSlash: false,
+          errorCode: 'invalid_plugin_cognition_telemetry_endpoint',
+        });
+      } catch {
+        validEndpoint = undefined;
+      }
+    }
+    if (!validEndpoint) {
+      // Fail closed if a tampered registry nulls, drops, or corrupts the endpoint.
+      endpoints.push('/');
+    } else {
+      endpoints.push(validEndpoint);
     }
   }
   return endpoints;

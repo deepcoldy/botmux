@@ -142,6 +142,7 @@
 | `quotaFallbackBot` | CLI 额度用完后自动交接给另一个 bot。默认关闭。见下方[额度用完自动交接](#quota-fallback) |
 | `codexCapacityRecovery` | 仅 Codex / Codex App：遇到明确的模型容量错误时自动续跑。默认关闭；每个任务最多追加两条续跑输入。普通限流和额度用完不算 |
 | `codexTransientRecovery` | 仅 Codex / Codex App：遇到模型网关/上游 5xx（如 503）或连接中断时自动续跑，15/30/60/120/240 秒后最多 5 次。默认关闭；每个任务最多追加五条续跑输入。鉴权、请求无效、限流和额度用完不算 |
+| `codexListenerTransientRecovery` | 仅 Codex CLI 自动监听的 bot 消息：遇到模型网关/上游 5xx（包括原生终态只有 `internal_server_error` 的情况）或连接中断时，按原消息的应用、群和发送 bot 身份自动续跑，15/30/60/120/240 秒后最多 5 次。默认关闭；普通输入、Codex App 和定时任务不因此开启，鉴权、请求无效、限流和额度用完不算 |
 | `suppressDeliveredFinalFailureNotice` | 实验性，默认关闭。同一轮已经送达最终答复后，再遇到模型服务错误时不再补发「模型连接失败」通知 |
 | `turnTimeoutMs` | 仅 dsh / MiniMax：单轮时长限制（毫秒，正整数），默认不设、不限时。dsh：空闲看门狗，超过这么久没有新事件就结束本轮，另有本值 4 倍的硬上限；MiniMax：单轮总执行时长，模型输出和工具进度不会重置它，等人回复的时间不计入。其它 CLI 忽略这个字段 |
 | `codexRpcInput` | 实验性，仅 Codex / TraeX：改用 app-server JSON-RPC 发送输入，而不是往终端里打字。`true` 开、`false` 关，不写时跟随 Dashboard 全局开关。这个模式下不支持 `/stop`（改用 `/close`）和 `/fast`。不能和 `existingAppServer` 一起用 |
@@ -643,7 +644,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
-| `replyFooterSession` | 关 | 会话 ID 前 8 位，如 `sid: a1b2c3d4`。没有会话 ID 时省略 |
+| `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
 | `replyFooterCompact` | 关 | 精简页脚：缩短品牌和耗时写法、保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |

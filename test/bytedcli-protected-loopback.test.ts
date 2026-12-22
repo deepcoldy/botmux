@@ -25,6 +25,21 @@ describe('ByteCloud through the protected loopback relay', () => {
   it('verifies the original peer without authorizing the host proxy process', async () => {
     expect(await resolveProtectedExecutionPeer(request(), body, 'session-a', service.id, () => ds)).toMatchObject({ ok: true, peer });
   });
+  it.each(['current-actor', 'current-execution-identity'])('binds the session access key to the %s relay signature', async serviceId => {
+    const target = bytedcliLoopbackServices(7950).find(item => item.id === serviceId)!;
+    const signedHeaders = { ...headers, 'x-botmux-lark-session': 'fixture-access-key' };
+    const token = createProtectedLoopbackProxyAttestation(secret, {
+      sessionId: 'session-a', serviceId, workerGeneration: 7, turnId: 'turn-a', dispatchAttempt: 3,
+      peer, method: 'POST', path: target.path, headers: signedHeaders, body,
+    });
+    const req = { method: 'POST', url: target.path, headers: { ...signedHeaders, [PROTECTED_LOOPBACK_ATTESTATION_HEADER]: token },
+      socket: { remoteAddress: '127.0.0.1' } } as IncomingMessage;
+    expect(await resolveProtectedExecutionPeer(req, body, 'session-a', serviceId, () => ds)).toMatchObject({ ok: true, peer });
+    req.headers['x-botmux-lark-session'] = 'changed-access-key';
+    expect((await resolveProtectedExecutionPeer(req, body, 'session-a', serviceId, () => ds)).ok).toBe(false);
+    delete req.headers['x-botmux-lark-session'];
+    expect((await resolveProtectedExecutionPeer(req, body, 'session-a', serviceId, () => ds)).ok).toBe(false);
+  });
   it.each(['body', 'session', 'generation', 'turn', 'path', 'signature', 'worker'])(
     'rejects changed %s without falling back to a direct loopback peer', async change => {
       const req = request();
@@ -50,7 +65,7 @@ describe('ByteCloud through the protected loopback relay', () => {
     const facts = { platform: 'linux' as const, binding: true, sandboxEngaged: true, loopbackShared: false };
     expect(resolveIdentityStorageModel(facts)).toBe('single');
     expect(resolveIdentityStorageModel({ ...facts, attestedLoopback: true })).toBe('proven');
-    const launch = { platform: 'linux', backendType: 'pty', cliId: 'codex', sandbox: 'oncall', loopbackShared: false, identityModel: 'proven' };
+    const launch = { platform: 'linux', backendType: 'tmux', cliId: 'codex', sandbox: 'oncall', loopbackShared: false, identityModel: 'proven' };
     expect(() => assertBytedcliLaunchSupported(launch)).toThrow();
     expect(() => assertBytedcliLaunchSupported({ ...launch, attestedLoopback: true })).not.toThrow();
     expect(() => assertBytedcliLaunchSupported({ ...launch, attestedLoopback: true, sharedAuthentication: true })).toThrow();

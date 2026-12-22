@@ -264,14 +264,10 @@ try {
 } catch { /* best effort; the exec below will surface a real problem */ }
 
 // Do not activate a platform package merely because npm selected the right
-// os/cpu/libc tuple. That metadata cannot express a glibc symbol-version floor:
-// a binary built on Ubuntu 24.04 is still "linux-x64 + glibc", yet its embedded
-// node-pty native may require GLIBC_2.34 and die on Debian 10 (glibc 2.28).
-//
-// Probe the exact candidate before touching the shared launcher. `--version`
-// loads the complete compiled module graph (including node-pty), but starts no
-// daemon and writes no bot data. A failed global npm update can then roll back
-// while every already-running daemon and every shell keeps using the old launcher.
+// os/cpu/libc tuple. Probe the exact candidate before touching the shared
+// launcher: `--version` loads the complete compiled module graph but starts no
+// daemon and writes no bot data. A failed update can then roll back while every
+// already-running daemon and every shell keeps using the old launcher.
 const probe = spawnSync(binary, ['--version'], {
   encoding: 'utf-8',
   timeout: 30_000,

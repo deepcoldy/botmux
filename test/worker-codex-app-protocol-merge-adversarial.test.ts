@@ -27,7 +27,7 @@ async function fixture() {
   const proof = { pid: child.pid!, procStart: readProcessStartIdentity(child.pid!)! };
   const queue = new CodexAppTurnDispatchQueue();
   const entry = { state: 'prepared', dispatchId: 'd-original', turnId: 'om_original', dispatchAttempt: 3,
-    codexAppSteerable: true as const, replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: false };
+    codexAppSteerable: true as const, requesterOpenId: 'ou_original', requesterIsBot: false };
   queue.restore([entry]);
   const authority = new ActiveTurnAuthority();
   const root: { pid: number | undefined } = { pid: process.pid };

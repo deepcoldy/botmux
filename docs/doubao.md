@@ -2,7 +2,7 @@
 
 [English](doubao.en.md) · [返回 README](../README.md)
 
-Botmux 的 `cliId: "doubao"` 桥接本机 **Doubao CLI 的交互式 TUI**，不是直接调用模型 API，也不使用 `-p` 作为日常会话入口。模型、工具、登录态与原生会话由 Doubao CLI 管理；Botmux 负责消息输入、终端展示、最终回复回收和精确续聊。
+Botmux 的 `cliId: "doubao"` 默认桥接本机 **Doubao CLI 的交互式 TUI**，也提供显式 opt-in 的 ACP 协议模式。它不会把日常会话改成直接调用模型 API，也不使用 `-p` 作为会话入口。模型、工具、登录态与原生会话由 Doubao CLI 管理；Botmux 负责消息输入、终端展示、最终回复回收和精确续聊。除「可选 ACP transport」一节明确说明的差异外，本文其余内容描述默认 `terminal` 模式。
 
 > 需要包含 Doubao 适配器的 Botmux 构建。若 `botmux setup` 没有 Doubao，或 `/cli doubao` 提示未知 CLI，请先安装包含本次改动的版本；仅安装 Doubao CLI 不会给旧 Botmux 增加适配器。本次实机验收为 macOS 上的 Doubao CLI 2.31.0，不承诺未验证版本的兼容性。
 
@@ -69,6 +69,41 @@ botmux restart
 ```
 
 重启会影响该部署的 Bot，会话配置也不一定改写已启动 CLI 的参数；需要验证新模型/新 CLI 时请新建会话。若运行的是源码 checkout，遵循[仓库运行规范](../AGENTS.md)，不要把另一安装位置的 `botmux` 当成当前 checkout。
+
+## 2.1 可选 ACP transport（默认关闭）
+
+Doubao CLI **2.38.4 及以上**内置 ACP v1 stdio 服务；当前适配与协议边界按 **2.41.1** 验证。先执行 `doubao --version` 确认版本，再在目标 Bot 的 `env` 中显式开启：
+
+```json
+{
+  "cliId": "doubao",
+  "env": {
+    "DOUBAO_BOTMUX_TRANSPORT": "acp"
+  }
+}
+```
+
+可选值只有 `terminal`（缺省）和 `acp`；空串或其它值会明确报错，不会静默回退。此设置**不是全局推荐值**：未设置的 Bot 完全沿用原有 TUI + 双文件 transcript 路径。
+
+**先为新话题开启，再开始第一轮。** 每个 Botmux 会话会持久化自己的 transport；已有 native ID、存活 pane 或历史标记的会话在冷重启/热重连时必须保持原 transport。 terminal 与 ACP 虽然使用同一套 Doubao 原生数字会话，本机仍可用 `doubao --resume <数字ID>` 手动续聊，但不能把一个存活 TUI 当成 ACP runner 重连，也不能反向注入帧。需要切换时请新建话题，不要在同一会话上反复改该环境变量。
+
+ACP 模式的工作方式：
+
+- 常驻 `doubao-runner` 接收长度受限、带 turn ID 的帧化输入；每轮启动独立的 `doubao acp serve` 子进程，结束后回收。下一轮按已保存的精确数字 ID 执行 `session/load`，子进程异常退出不会触发“最近会话”猜测，也不会自动降级成 `session/new`。
+- `initialize` 必须携带非空 `clientInfo.name`。首轮 `session/new` 返回的数字 ID 立即成为权威 ID 并交给 Botmux 持久化，不再扫描 `assignment.md`，也不向正文追加 `botmux_input_id`。
+- `agent_message_chunk` 直接形成最终回复；工具调用后的新消息段取代中间旁白。`agent_thought_chunk`、`tool_call`、`tool_call_update` 与 `plan` 进入 CoT/执行过程和 observe 进度事件。最终回复不再等待 `--export`，也不会把工具状态行拼进正文。
+- `end_turn` 才是成功终态；`cancelled` 按取消结算，`max_tokens`、`refusal` 与未知 stop reason 按失败结算。卡片 ⏹、`/stop` 与 runner 的 ^C 使用 `session/cancel`，并给对端一个有限窗口返回取消终态，再回收本轮子进程。
+- `model` 与 `reasoningEffort` 分别经原生 `--model`、`--effort` 透传，继续复用既有模型目录探测；同时注入 `DOUBAO_CLI_NO_UPDATE_CHECK=1`。
+- ACP 启动使用 `--permission-mode bypass_permissions`，**不额外使用 `-y`**。如果 2.41.1 仍发出 `session/request_permission`，无头 runner 只选择协议明确提供的 `allow_once`（其次 `allow_always`）option ID；没有允许项时返回 cancelled，不根据本地化文案猜审批。`disableCliBypass: true` 与 ACP 不兼容，会在启动前明确报错；需要交互权限时继续使用 terminal。
+
+`replyDelivery` 仍缺省 `transcript`，但收取权威回复的是 runner final，而不是 `trajectory.jsonl`；同一 ACP 会话不会启动旧 disk bridge。oncall 沙箱语义不变。由于 runner final 走控制帧、无需读取宿主文件，**ACP + `sandbox: "scratch"` 可以继续使用 transcript，也允许零注入**；这与 terminal + scratch 必须回落 `send` 的规则刻意不同。远程后端、自定义 wrapper 与 `startupCommands` 不支持 ACP；图片文件的宿主读取限制不因 ACP 放宽。
+
+2.41.1 的当前边界：
+
+- `promptCapabilities.image` 为 false，因此 prompt 只发送 text block。最终文本中的 `RichMediaCard` / `MediaCard` 与 Markdown 图片仍复用现有 `normalizeDoubaoReplyImages` 和上传链路，但目录、数量、大小与沙箱限制不变。
+- `session/new` 不传 `systemPrompt`。目前未确认该字段在 2.41.1 中是追加还是覆盖语义；在确认不会覆盖 Doubao 内置 system prompt 之前，Botmux 按常规首轮上下文输入，不冒覆盖风险。
+- ACP 的 stdio `mcpServers` 可以表达本地子进程服务，但 Doubao 适配器目前没有已验证的 Botmux stdio MCP gateway 配置可复用，因此显式传空列表，不猜测映射，也不启用 HTTP/SSE MCP。
+- 不支持 `session/fork`、`usage_update`；`interaction.ask` 没有独立 ACP 回调。原生权限/问卷不要假定会出现飞书选择卡。
 
 ## 3. 日常对话、打断与续聊
 
@@ -177,6 +212,8 @@ JSON
 bun run test -- test/doubao-adapter.test.ts test/doubao-transcript.test.ts \
   test/structured-bridge-clis.test.ts test/structured-bridge-spec.test.ts \
   test/cli-id-roster-derivation.test.ts test/local-cli-opener.test.ts
+bun run test -- test/doubao-acp.test.ts test/doubao-transport.test.ts \
+  test/doubao-runner.test.ts test/worker-doubao-acp.integration.test.ts
 bun run build
 BOTMUX_DOUBAO_E2E=1 bun run test:e2e -- \
   test/doubao-input.e2e.ts test/doubao-worker.e2e.ts

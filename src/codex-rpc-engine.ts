@@ -36,6 +36,8 @@ import {
   CODEX_CONNECTION_ERROR_CODE,
   CODEX_UPSTREAM_ERROR_CODE,
   codexTaskFailureCode,
+  codexModelUnavailableErrorCode,
+  codexStructuredInternalServerErrorCode,
   isCodexCapacityError,
   isExactCodexOutputLimitError,
 } from './services/codex-transcript.js';
@@ -57,17 +59,22 @@ type Json = Record<string, any>;
 type LogFn = (msg: string) => void;
 
 function rpcTurnErrorCode(error: unknown, fallback = 'rpc_turn_failed'): string {
+  const modelUnavailable = codexModelUnavailableErrorCode(error);
+  if (modelUnavailable) return modelUnavailable;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   if (isExactCodexOutputLimitError(error)) return CODEX_OUTPUT_LIMIT_ERROR_CODE;
   // Promote gateway-5xx / dropped-connection errors to the shared stable
   // taxonomy even when the native RPC record carries a generic code (e.g.
   // code=stream_error) that would otherwise shadow the transient message.
-  // Only the two transient codes are promoted; every other error keeps the
-  // historical code/message fallback below (auth, rate limit, unknown, …).
+  // A structured codex_error_info=internal_server_error may likewise omit the
+  // HTTP status. Only these transient signals are promoted; every other error
+  // keeps the historical code/message fallback below (auth, rate limit, …).
   const classified = codexTaskFailureCode(error);
   if (classified === CODEX_UPSTREAM_ERROR_CODE || classified === CODEX_CONNECTION_ERROR_CODE) {
     return classified;
   }
+  const structuredUpstream = codexStructuredInternalServerErrorCode(error, classified);
+  if (structuredUpstream) return structuredUpstream;
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
     const code = String(record.code ?? '').trim();

@@ -115,7 +115,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops' || id === 'linbo') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -3172,6 +3172,7 @@ describe('oh-my-pi buildArgs', () => {
       nativeKind: 'claude-plugin',
       supportsScopedSession: true,
       supportsExclusive: false,
+      supportsHistoricalCatalogSystemPrompt: true,
     });
 
     const env: Record<string, string> = {};
@@ -3182,6 +3183,7 @@ describe('oh-my-pi buildArgs', () => {
       botOpenId: 'ou_omp123',
       locale: 'zh',
       skillPluginDir: '/tmp/session-skills/claude-plugin',
+      skillSystemPrompt: 'NATIVE_HISTORY_REVOCATION',
       env,
     });
 
@@ -3200,6 +3202,7 @@ describe('oh-my-pi buildArgs', () => {
 
     expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain('omp-bot');
     expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain('ou_omp123');
+    expect(env.BOTMUX_APPEND_SYSTEM_PROMPT).toContain('NATIVE_HISTORY_REVOCATION');
   });
 
   it('throws when turnBoundaryExtension cannot be resolved or materialized for OMP', () => {
@@ -4432,6 +4435,18 @@ describe('readyPattern', () => {
     expect(adapter.readyPattern!.test('? for shortcuts')).toBe(true);
     expect(adapter.busyPattern).toBeDefined();
     expect(adapter.busyPattern!.test('esc to cancel')).toBe(true);
+    expect(adapter.busyPattern!.test('  esc to cancel · 1 task(s)')).toBe(true);
+    expect(adapter.busyPattern!.test('────────\nesc to cancel\n')).toBe(true);
+    // Prose mentioning "esc to cancel" inside a reply must not trigger busyPattern.
+    const idleReplyQuotingBusy = [
+      'Only mark idle when the footer returns to ? for shortcuts (not esc to cancel).',
+      '',
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '───────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                         auto · Gemini Neon',
+    ].join('\n');
+    expect(adapter.busyPattern!.test(busyProbeRegion(idleReplyQuotingBusy))).toBe(false);
     expect(typeof adapter.isSessionBusy).toBe('function');
     expect(adapter.supportsTypeAhead).toBe(true);
     const bypassedPolicy = resolvePtyInputPolicy(adapter, true, false, isTypeAheadBlockedByBypass(adapter, false));

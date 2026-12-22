@@ -26,6 +26,14 @@ export const WIKI_DIR_TO_PAGE_TYPE: Readonly<Record<string, WikiPageType>> = {
   patterns: 'pattern',
 };
 
+export const WIKI_PAGE_STATUSES = [
+  'active',
+  'superseded',
+  'deprecated',
+] as const;
+
+export type WikiPageStatus = (typeof WIKI_PAGE_STATUSES)[number];
+
 export const WIKI_INBOX_KINDS = [
   'entity',
   'topic',
@@ -60,12 +68,36 @@ export interface CompiledWikiConfig {
   maxIndexBytes?: number;
 }
 
-export interface WikiFrontmatter {
+export interface WikiFrontmatterV2Fields {
+  aliases?: string[];
+  status?: WikiPageStatus;
+  superseded_by?: string;
+  assumptions?: string[];
+  review_after?: string;
+  owners?: string[];
+  scope?: string;
+}
+
+export interface WikiFrontmatter extends WikiFrontmatterV2Fields {
   title: string;
   type: WikiPageType;
   updated: string;
   summary: string;
   sources?: string[];
+}
+
+export function formatWikiStatusPrefix(
+  status: WikiPageStatus | undefined,
+  supersededBy?: string,
+): string {
+  if (status === 'superseded') {
+    const target = typeof supersededBy === 'string' ? supersededBy.trim() : '';
+    return target.length > 0 ? `[superseded -> ${target}] ` : '[superseded] ';
+  }
+  if (status === 'deprecated') {
+    return '[deprecated] ';
+  }
+  return '';
 }
 
 export interface WikiInboxNoteInput {
@@ -84,6 +116,39 @@ export interface WikiInboxNoteResult {
   filename: string;
   lineCount: number;
   truncated: boolean;
+  /** Full SHA-256 hex digest of the exact rendered UTF-8 Markdown file written to disk. */
+  contentSha256?: string;
+}
+
+export interface RenderedWikiInboxNote {
+  content: string;
+  markdown: string;
+  sha256: string;
+  lineCount: number;
+  headerLineCount: number;
+  maxLines: number;
+  truncated: boolean;
+  datePrefix: string;
+  baseStem: string;
+}
+
+export interface WriteWikiInboxNoteOptions {
+  publishLink?: (tmpPath: string, candidatePath: string) => void;
+  /**
+   * When `false`, fail closed instead of recreating a missing wiki root directory.
+   * Defaults to `true` for standalone CLI/store compatibility.
+   */
+  createRoot?: boolean;
+  /**
+   * Expected identity of the canonical wiki root directory. If the opened root
+   * does not match or changes before staging, publication, or cleanup, fail
+   * closed without mutating the mismatched directory.
+   */
+  expectedRoot?: { canonicalPath: string; dev: number; ino: number };
+  /** Additional host policy guard evaluated against the canonical root after pinning. */
+  validateRoot?: (canonicalRoot: string) => boolean;
+  /** Optional hook invoked after staging the temp file and before publish identity re-verification. */
+  beforePublish?: (ctx: { inboxDir: string; tmpPath: string }) => void;
 }
 
 export interface WikiInitResult {

@@ -9,6 +9,7 @@ import { buildRecoveryFailedCard, type RecoveryFailedCardOpts } from '../src/im/
 import { t } from '../src/i18n/index.js';
 import { formatClockTime } from '../src/utils/clock-time.js';
 import { CODEX_CAPACITY_ERROR_CODE } from '../src/services/codex-transcript.js';
+import { RECOVERY_PREPARE_TIMEOUT } from '../src/services/ordinary-turn-recovery.js';
 import {
   buildRecoveryRetryContent,
   recoveryCauseI18nKey,
@@ -139,6 +140,7 @@ describe('cause classification', () => {
       'provider_server_error', 'provider_unexpected_eof', 'provider_no_model_reply', 'provider_rate_limited',
       'provider_authentication_failed', 'provider_invalid_request', CODEX_CAPACITY_ERROR_CODE,
       'provider_image_too_small', 'recovery_outcome_unverified', 'recovery_restart_unverified', 'recovery_enqueue_failed',
+      'codex_upstream_error', 'codex_connection_failed', RECOVERY_PREPARE_TIMEOUT,
       'recovery_persist_failed', 'recovery_disabled', 'something_new', undefined,
     ];
     const keys = codes.map(code => recoveryCauseI18nKey(code));
@@ -149,6 +151,20 @@ describe('cause classification', () => {
     expect(new Set(keys.slice(0, 8)).size).toBe(8);
     // An unknown code falls back to the generic sentence, never echoes itself.
     expect(t(recoveryCauseI18nKey('something_new'), undefined, 'zh')).not.toContain('something_new');
+  });
+  it('classifies prepare timeout as a continuation that was never submitted', () => {
+    expect(recoveryCauseI18nKey('codex_upstream_error')).toBe('card.recovery_failed.cause.provider_unreachable');
+    expect(recoveryCauseI18nKey('codex_connection_failed')).toBe('card.recovery_failed.cause.provider_disconnected');
+    const causeKey = recoveryCauseI18nKey(RECOVERY_PREPARE_TIMEOUT);
+    const outcomeKey = recoveryOutcomeI18nKey({
+      errorCode: RECOVERY_PREPARE_TIMEOUT, recoveryStatus: 'attention_required', continuations: 1,
+    });
+    expect(causeKey).toBe('card.recovery_failed.cause.enqueue_failed');
+    expect(outcomeKey).toBe('card.recovery_failed.outcome.not_submitted');
+    for (const locale of ['zh', 'en'] as const) {
+      expect(t(causeKey, undefined, locale)).not.toBe(causeKey);
+      expect(t(outcomeKey, undefined, locale)).not.toBe(outcomeKey);
+    }
   });
 });
 

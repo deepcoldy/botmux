@@ -994,15 +994,16 @@ export function readSessionTaskProgress(opts: {
   brand?: Brand;
   fresh?: boolean;
   turnReceivedAtMs?: number;
+  planSinceMs?: number | null;
 }): SessionTaskProgressSnapshot {
-  const todos = readSessionOpenTodos({
+  const todos = opts.planSinceMs === null ? null : readSessionOpenTodos({
     cliId: opts.cliId,
     sessionId: opts.sessionId,
     cliSessionId: opts.cliSessionId,
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-  });
+  }, opts.planSinceMs);
 
   const subtopics = opts.dataDir && opts.localAppIds
     ? collectDispatchedSubtopicProgress({

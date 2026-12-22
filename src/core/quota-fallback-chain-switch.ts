@@ -204,6 +204,7 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   const s = ds.session;
   s.cliLaunchSnapshot = snapshot;
   s.cliSessionId = undefined;
+  s.deliveredPromptCatalog = undefined;
   s.pendingForkSession = undefined;
   s.pendingSharedResumeImport = undefined;
   s.pendingSharedResumeImportGeneration = undefined;
@@ -214,6 +215,7 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   s.codexModelSelection = undefined;
   s.traexAutoModelRuntime = undefined;
   s.traexNativeContextReceipt = undefined;
+  s.compactRoleReceipt = undefined;
   s.terminalEffortPreferenceEdit = undefined;
   s.topicReasoningEffort = undefined;
   s.qoderEffortIntent = undefined;
@@ -226,6 +228,7 @@ function buildInput(ds: DaemonSession, plan: PlannedSwitch, prompt: string, turn
   if (!snapshot) {
     const input = buildFollowUpCliInput(prompt, ds.session.sessionId, {
       larkAppId: ds.larkAppId, chatId: ds.chatId, cliId: plan.next.cliId, locale, turnId,
+      promptInjection: sessionPromptInjection(ds),
     });
     // The native conversation already has the attachments. Retain only their
     // daemon-side replay metadata so a later fresh-CLI hop can still use them.
@@ -256,8 +259,8 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 /** Launch decisions and native ids the switch rewrites; restored if the new CLI never starts. */
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
-  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId',
-  'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
+  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId', 'deliveredPromptCatalog',
+  'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt', 'compactRoleReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];
 

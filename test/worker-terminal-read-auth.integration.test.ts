@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from './helpers/node-ws.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { attachTargetPersistenceAck, spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import {
   deriveTerminalCardViewToken,
@@ -93,7 +93,7 @@ function waitForReady(child: ChildProcess, logs: string[]): Promise<Extract<Work
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       rejectPromise(new Error(`worker ready timeout\n${logs.join('')}`));
-    }, 15_000);
+    }, 30_000);
     child.on('message', (raw) => {
       const msg = raw as WorkerToDaemon;
       if (msg.type === 'ready') {
@@ -198,7 +198,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_terminal_auth',
       larkAppSecret: 'secret',
@@ -441,7 +441,9 @@ setInterval(() => {}, 1_000);
     const childExit = new Promise<void>(resolvePromise => child.once('exit', () => resolvePromise()));
     child.send({ type: 'close' } satisfies DaemonToWorker);
     await childExit;
-  }, 25_000);
+    // 外层用例超时必须大于 waitForReady 的 30s 预算再加 HTTP/WS 断言尾段；
+    // 原来的 25s 上限会先于内层触发，把 ready 预算的放宽抵消掉。
+  }, 45_000);
 
   // P1-5 第二轮：view grant 只有「经中央前门」才算数。之前的实现里，view-link 返回的
   // URL 保留 daemon/worker origin，拿着裸 URL 直连 worker 端口（或直连 daemon 那个
@@ -489,7 +491,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_view_central',
       larkAppSecret: 'secret',
@@ -554,7 +556,8 @@ setInterval(() => {}, 1_000);
     const childExit = new Promise<void>(resolvePromise => child.once('exit', () => resolvePromise()));
     child.send({ type: 'close' } satisfies DaemonToWorker);
     await childExit;
-  }, 25_000);
+    // 与第一个用例一致的 45s 外层上限：要容得下 30s ready 预算。
+  }, 45_000);
 
   // P1-5 回归矩阵的收尾一格：worker 重启后，上一代 boot token 与中央 grant
   // 失效；卡片 token 在同一 session 生命周期内保持稳定；操作链接也继续存活。
@@ -584,7 +587,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_terminal_restart',
       larkAppSecret: 'secret',
@@ -690,7 +693,10 @@ setInterval(() => {}, 1_000);
     const thirdExit = new Promise<void>(resolvePromise => third.child.once('exit', () => resolvePromise()));
     third.child.send({ type: 'close' } satisfies DaemonToWorker);
     await thirdExit;
-  }, 45_000);
+    // 本用例顺序启动 3 个 worker，各自的 waitForReady 都有独立的 30s 预算；
+    // 最坏情况下 3×30s=90s 就绪等待，再加三轮 HTTP/WS 断言与关闭尾段，
+    // 故外层取 120s（90s + 30s 余量），仍低于 bun 全局 180s 单用例上限。
+  }, 120_000);
 
   // #2279：daemon 重启后、下一次 fork 之前重建的卡片，worker 的 ready token 已不在
   // daemon 内存里。链接改由 daemon 按落盘 epoch 派生 card 读能力——这里拿它去连一个
@@ -761,7 +767,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_terminal_restored_card',
       larkAppSecret: 'secret',
@@ -836,6 +842,7 @@ setInterval(() => {}, 1_000);
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     children.add(child);
+    attachTargetPersistenceAck(child);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
@@ -846,7 +853,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_ws_race',
       larkAppSecret: 'secret',

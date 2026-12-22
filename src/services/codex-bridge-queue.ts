@@ -278,6 +278,13 @@ export interface CodexPendingTurn {
   /** Inputs folded into this native execution by a confirmed same-turn steer.
    * Their send attribution must retire with the single native terminal. */
   supersededTurns?: Array<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>>;
+  /** Queue-proven Antigravity fold lineage, rooted at the first turn/attempt.
+   * Distinct from supersededTurns: managed Antigravity folds often have no
+   * native sourceTurnId, so same-native steer evidence cannot represent them. */
+  antigravityFoldedChainId?: string;
+  /** Explicit abort UUID cited by this turn's user record. Retained even when
+   * its link is missing so a later abort cannot re-root a broken lineage. */
+  antigravityFoldedFrom?: string;
   /** This input reached the CLI as a confirmed same-turn steer: Codex pulled
    * it into the execution already running, so the model answers it in the
    * middle of that work (see CodexMidTurnReplyCollector). */
@@ -388,6 +395,16 @@ export class CodexMidTurnReplyCollector {
   }
 }
 
+/** Bridge-minted turns that have no Lark IM capacity/accepted-input contract
+ *  and must never be settled via `turn_input_superseded`. `local-*` covers
+ *  `local-headless-*`; Codex's own synth turn is `codex-local-*`. */
+export function isLocalOrScheduledBridgeTurnId(turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  return turnId.startsWith('local-')
+    || turnId.startsWith('codex-local-')
+    || turnId.startsWith('scheduled-');
+}
+
 export class CodexBridgeQueue {
   private seen = new Set<string>();
   private seenNativeUserMessages = new Map<string, true>();
@@ -412,10 +429,19 @@ export class CodexBridgeQueue {
    *  after the owning local turn has already drained; without this tombstone
    *  those stable-id events could fall back onto a newer id-less turn. */
   private closedNativeTurns: Array<{ sourceSessionId?: string; sourceTurnId: string }> = [];
+  /** Non-local turns removed via HOL drop or stripped from `supersededTurns`
+   *  without a surviving successor carrying them to `drainEmittable()`.
+   *  Drained by the worker to emit `turn_input_superseded` so daemon
+   *  `acceptedInputTurns` and `executing_session_capacity.inFlight` do not leak. */
+  private droppedUnattachedTurns: Array<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>> = [];
+  /** Superseded abort UUID → exact successor user UUID + fold lineage. The
+   * transcript writes both directions; a missing/mismatched half fails closed.
+   * Bounded eviction only removes optional suppression/batching evidence. */
+  private antigravityFoldedLinks = new Map<string, { successorUuid: string; chainId: string }>();
   /** Cosmetic observer for 'cot' events attributed to the collecting turn —
    *  feeds the native CoT (thinking process) message. Never affects
    *  attribution or lifecycle; exceptions are swallowed at the call site. */
-  private cotObserver?: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void;
+  private cotObserver?: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn, exitCode?: CodexBridgeEvent['cotExitCode']) => void;
   /** A steer can retire a collecting turn without producing its terminal or
    * any CoT on the successor. Let the UI close that exact abandoned timeline;
    * this notification is not evidence that the work completed. */
@@ -454,12 +480,44 @@ export class CodexBridgeQueue {
    *  "live" local input. Typically set to the moment adopt was wired up. */
   private localLowerBoundMs = 0;
   private static readonly CLOSED_NATIVE_TURNS_MAX = 4_096;
+  private static readonly ANTIGRAVITY_FOLDED_LINKS_MAX = 256;
 
   constructor(
     private readonly now: () => number = Date.now,
     private readonly onLocalTurnStarted?: (turn: CodexPendingTurn) => void,
     private readonly onUnstartedTurnDropped?: (turn: CodexPendingTurn, hashes: readonly string[]) => void,
   ) {}
+
+  private inheritAntigravityFoldedChain(turn: CodexPendingTurn, ev: CodexBridgeEvent): void {
+    const from = ev.antigravityFoldedFrom;
+    if (!from) return;
+    // Keep the broken-link marker even when evidence is unavailable. If this
+    // turn is superseded later, its own successor must not start a fresh chain
+    // that appears to prove coverage for an unknown predecessor.
+    turn.antigravityFoldedFrom = from;
+    const link = this.antigravityFoldedLinks.get(from);
+    if (link?.successorUuid === ev.uuid) turn.antigravityFoldedChainId = link.chainId;
+  }
+
+  private recordAntigravityFoldedAbort(ev: CodexBridgeEvent, target: CodexPendingTurn): void {
+    const successorUuid = ev.antigravityFoldedTo;
+    if (!successorUuid) return;
+    // A folded turn whose own incoming link could not be resolved has no proven
+    // root. Never re-root it at itself and accidentally lend its final to an
+    // unknown earlier chain after partial replay/recovery.
+    if (target.antigravityFoldedFrom !== undefined
+      && target.antigravityFoldedChainId === undefined) return;
+    const chainId = target.antigravityFoldedChainId
+      ?? JSON.stringify([target.turnId, target.dispatchAttempt ?? null]);
+    target.antigravityFoldedChainId = chainId;
+    this.antigravityFoldedLinks.delete(ev.uuid);
+    this.antigravityFoldedLinks.set(ev.uuid, { successorUuid, chainId });
+    while (this.antigravityFoldedLinks.size > CodexBridgeQueue.ANTIGRAVITY_FOLDED_LINKS_MAX) {
+      const oldest = this.antigravityFoldedLinks.keys().next().value;
+      if (oldest === undefined) break;
+      this.antigravityFoldedLinks.delete(oldest);
+    }
+  }
 
   private matchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
     if (event.verifiedCursorHcInput) {
@@ -738,6 +796,34 @@ export class CodexBridgeQueue {
     if (this.collecting === turn) this.collecting = null;
   }
 
+  private recordDroppedSupersededTurns(
+    turns?: ReadonlyArray<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>>,
+  ): void {
+    if (!turns?.length) return;
+    for (const entry of turns) {
+      if (!entry.turnId || entry.dispatchAttempt !== undefined) continue;
+      if (isLocalOrScheduledBridgeTurnId(entry.turnId)) continue;
+      this.droppedUnattachedTurns.push({ turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt });
+    }
+  }
+
+  private recordDroppedUnattachedTurn(
+    turn: Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt' | 'isLocal' | 'supersededTurns'>,
+  ): void {
+    this.recordDroppedSupersededTurns(turn.supersededTurns);
+    if (turn.isLocal || !turn.turnId || turn.dispatchAttempt !== undefined) return;
+    if (isLocalOrScheduledBridgeTurnId(turn.turnId)) return;
+    this.droppedUnattachedTurns.push({ turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt });
+  }
+
+  /** Drain ordinary turns dropped from the queue without a surviving
+   *  `supersededTurns` owner so the worker can settle them via
+   *  `turn_input_superseded` even on ticks with no ready turn. */
+  takeDroppedUnattachedTurns(): Array<Pick<CodexPendingTurn, 'turnId' | 'dispatchAttempt'>> {
+    if (this.droppedUnattachedTurns.length === 0) return [];
+    return this.droppedUnattachedTurns.splice(0);
+  }
+
   private hasRolledBackTaskStart(): boolean {
     return this.queue.some(turn => !turn.started
       && turn.finalText === undefined
@@ -805,6 +891,7 @@ export class CodexBridgeQueue {
       // above stays available; if X never terminates, its turn may stay pending.
       && !this.queue.some(turn => turn !== fallback && turn.started && turn.finalText === undefined)) {
       this.rememberClosedNativeTurn(fallback);
+      this.recordDroppedSupersededTurns(fallback.supersededTurns);
       fallback.sourceTurnId = ev.sourceTurnId;
       fallback.supersededTurns = undefined;
       return fallback;
@@ -1096,6 +1183,8 @@ export class CodexBridgeQueue {
     this.bufferedUnmatched = [];
     this.codexRolloutHandoff = undefined;
     this.recentlyDroppedInputs.length = 0;
+    this.droppedUnattachedTurns.length = 0;
+    this.antigravityFoldedLinks.clear();
     this.lastClosedAssistantFinalTimeMs = undefined;
     this.lastTranscriptEventTimeMs = undefined;
     return dropped;
@@ -1129,6 +1218,11 @@ export class CodexBridgeQueue {
     );
     if (index < 0) return null;
     const [dropped] = this.queue.splice(index, 1);
+    // The missing-final watchdog and other allowStarted removals delete an owner
+    // that may still carry folded predecessors. Record only those nested members
+    // (not the owner: its own expiry/terminal path owns its settlement) so they
+    // are emitted as turn_input_superseded instead of leaking inFlight.
+    this.recordDroppedSupersededTurns(dropped?.supersededTurns);
     if (dropped && !dropped.started && dropped.finalText === undefined) {
       // A cancelled or expired input can still reach the transcript. Retain
       // its whole-input digests as short-lived conflict evidence only.
@@ -1575,7 +1669,7 @@ export class CodexBridgeQueue {
   }
 
   /** Register the CoT observer (see field doc). */
-  setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void): void {
+  setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn, exitCode?: CodexBridgeEvent['cotExitCode']) => void): void {
     this.cotObserver = fn;
   }
 
@@ -1769,6 +1863,7 @@ export class CodexBridgeQueue {
     // provider execution (or missing proof) cannot inherit its send credit.
     if (turn.supersededTurns?.length && (turn.sourceTurnId !== ev.sourceTurnId
       || turn.sourceSessionId !== ev.sourceSessionId)) {
+      this.recordDroppedSupersededTurns(turn.supersededTurns);
       turn.supersededTurns = undefined;
       turn.steeredMidTurn = undefined;
     }
@@ -1996,7 +2091,7 @@ export class CodexBridgeQueue {
       }
       if (this.cotObserver && ev.cotEntries && ev.cotEntries.length > 0) {
         if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
-        try { this.cotObserver(ev.cotEntries, target); } catch { /* cosmetic channel — never break attribution */ }
+        try { this.cotObserver(ev.cotEntries, target, ev.cotExitCode); } catch { /* cosmetic channel — never break attribution */ }
       }
       return;
     }
@@ -2125,17 +2220,20 @@ export class CodexBridgeQueue {
         && !isDistinctNativeTurn
         && ev.preserveCollecting !== true) {
         const superseded = this.collecting;
+        let attachedToSuccessor = false;
         if (willStartNext && ev.sourceTurnId && ev.sourceTurnId === superseded.sourceTurnId
           && ev.sourceSessionId === superseded.sourceSessionId
           && this.sourceSessionsCompatible(superseded.sourceSessionId, ev.sourceSessionId)) {
           next!.supersededTurns = [...(superseded.supersededTurns ?? []),
             { turnId: superseded.turnId, dispatchAttempt: superseded.dispatchAttempt }];
           next!.steeredMidTurn = true;
+          attachedToSuccessor = true;
         }
         const idx = this.queue.indexOf(superseded);
         if (idx >= 0) this.queue.splice(idx, 1);
         this.collecting = null;
         if (idx >= 0) {
+          if (!attachedToSuccessor) this.recordDroppedUnattachedTurn(superseded);
           try { this.cotSupersededObserver?.(superseded); } catch { /* cosmetic only */ }
         }
       }
@@ -2200,6 +2298,7 @@ export class CodexBridgeQueue {
         } else {
           next!.markTimeMs = Math.max(next!.markTimeMs, ev.timestampMs);
         }
+        this.inheritAntigravityFoldedChain(next!, ev);
         this.collecting = next!;
         try { this.turnStartObserver?.(next!, { exactUserInputMatch }); } catch { /* observer only */ }
       } else if (willSynthLocal) {
@@ -2286,6 +2385,7 @@ export class CodexBridgeQueue {
       target.finalText = '';
       target.terminalStatus = ev.terminalStatus ?? 'ambiguous';
       target.terminalErrorCode = ev.terminalErrorCode ?? 'structured_turn_aborted';
+      this.recordAntigravityFoldedAbort(ev, target);
       this.rememberClosedNativeTurn(target);
       if (this.collecting === target) this.collecting = null;
       this.lastClosedAssistantFinalTimeMs = ev.timestampMs;

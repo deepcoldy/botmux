@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +36,7 @@ function prepare(runId: string): ExecutionCapacityPreparation {
     attemptDir: join(runDir, 'work#001/attempts/001'), input: 'native input', snapshot: { attachment: '/fixture/original.png' } });
 }
 const binding = (p: ExecutionCapacityPreparation) => ({ runId: p.subject.runId!, attemptId: p.subject.attemptId!, attemptDir: p.subject.attemptDir! });
-const rawLedger = () => db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string };
+const rawLedger = () => ({ value: JSON.stringify(readIndependentCapacityLedger(db)) });
 function ordinary() {
   const row = store.createSession('oc_schema', 'om_schema', 'schema control', 'group');
   const request = { id: 'head', kind: 'input' as const, turnId: 'head', payload: { content: 'head' }, state: 'prepared' as const, admittedAt: Date.now() };

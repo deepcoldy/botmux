@@ -16,11 +16,14 @@ import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
-import { waitForCodexLauncherProcessReady, spawnSleepWorkerAfter } from './helpers/codex-launcher-process-ready.js';
-import { standaloneSleep } from './helpers/standalone-sleep.js';
+import { codexTestLeaf, waitForCodexLauncherProcessReady, spawnSleepWorkerAfter } from './helpers/codex-launcher-process-ready.js';
 
-const sleepBin = standaloneSleep();
-if (process.platform === 'linux' && !sleepBin.path) console.warn(`[codex-launcher-overlap] SKIP: ${sleepBin.reason}`);
+const supported = process.platform === 'linux' || process.platform === 'darwin';
+if (supported && !codexTestLeaf.path) console.warn(`[codex-launcher-overlap] SKIP: ${codexTestLeaf.reason}`);
+// CI must keep a foreign-name-capable sleep (see test/helpers/standalone-sleep.ts): fail loudly instead of skipping.
+if (process.env.CI && supported && !codexTestLeaf.path) {
+  throw new Error(`codex-launcher-overlap real-process cases must not be skipped in CI: ${codexTestLeaf.reason}`);
+}
 
 const children: ChildProcess[] = [];
 const roots: string[] = [];
@@ -37,13 +40,13 @@ async function fixture(restored = true) {
   const sid = randomUUID(); const sessions = join(root, 'sessions'); mkdirSync(sessions);
   const rollout = join(sessions, `rollout-2026-11-30T00-00-00-${sid}.jsonl`);
   writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: sid, source: 'cli', thread_source: 'user' } }) + '\n');
-  const native = join(root, 'codex'); copyFileSync(sleepBin.path!, native);
+  const native = join(root, 'codex'); copyFileSync(codexTestLeaf.path!, native);
   const pidFile = join(root, 'leaf.json');
   const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
   symlinkSync(script, executable);
   writeFileSync(script, `const fs = require('node:fs'); const {spawn} = require('node:child_process');
 const fd = fs.openSync(${JSON.stringify(rollout)}, 'r');
-const child = spawn(${JSON.stringify(native)}, ['120'], {stdio:['ignore','ignore','ignore',fd]});
+const child = spawn(${JSON.stringify(native)}, ${JSON.stringify(codexTestLeaf.args)}, {stdio:['ignore','ignore','ignore',fd]});
 fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({pid:child.pid}));
 child.on('exit', () => process.exit());`);
   const launcher = spawn(resolveNodeExecutable()!, [script], { stdio: 'ignore' }); children.push(launcher);
@@ -54,7 +57,7 @@ child.on('exit', () => process.exit());`);
   }
   expect(leafPid).toBeDefined();
   await waitForCodexLauncherProcessReady(launcher.pid!, leafPid!, sid);
-  const workerProcess = await spawnSleepWorkerAfter(readProcessStartIdentity(leafPid!)!, children);
+  const workerProcess = await spawnSleepWorkerAfter(leafPid!, children);
   const runtime = { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const, executable, update: { provider: 'none' as const } };
   const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`, proof: 'process_start' as const, nativeSessionId: sid };
   const leafIdentity = { ...oldIdentity, physicalId: `${leafPid}:${readProcessStartIdentity(leafPid!)}` };
@@ -76,7 +79,7 @@ child.on('exit', () => process.exit());`);
   return { root, ref, store, ds, controller, oldWorker, source, worker, current, execution, leafIdentity };
 }
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['cancel', 'suspend'] as const)('does not bridge authority during %s, and safely retries after rejection', async kind => {
+it.skipIf(!supported || !codexTestLeaf.path).each(['cancel', 'suspend'] as const)('does not bridge authority during %s, and safely retries after rejection', async kind => {
 
   const s = await fixture(); vi.useFakeTimers();
   const operation = s.controller.beginControl(kind, undefined, kind === 'cancel' ? s.execution : undefined).operation;
@@ -93,7 +96,7 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['cancel', 'suspe
   expect(s.store.execution(s.ref, s.execution.executionId)?.runtime).toEqual(s.source);
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rejects changed runtime configuration rather than grafting the old turn onto it', async () => {
+it.skipIf(!supported || !codexTestLeaf.path)('rejects changed runtime configuration rather than grafting the old turn onto it', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const changed = join(s.root, 'changed'); mkdirSync(changed);
@@ -105,7 +108,7 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rejects changed runti
   expect(s.store.authorizeExecutionObserver(s.ref, s.worker, s.execution)).toBe(false);
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rolls back a recovery link and its checkpoint on a half-write, then recovers after reopening', async () => {
+it.skipIf(!supported || !codexTestLeaf.path)('rolls back a recovery link and its checkpoint on a half-write, then recovers after reopening', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const revision = s.store.read(s.ref)!.revision;
@@ -129,7 +132,7 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rolls back a recovery
   expect(scope.canSubmit(s.execution.turnId)).toBe(false);
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path)('retries a failed host checkpoint without releasing an early observer decision or replaying input', async () => {
+it.skipIf(!supported || !codexTestLeaf.path)('retries a failed host checkpoint without releasing an early observer decision or replaying input', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const send = vi.fn(); s.ds.worker.send = send;
@@ -151,7 +154,7 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path)('retries a failed host
   expect(s.store.execution(s.ref, s.execution.executionId)).toMatchObject({ phase: 'reconciling', runtime: s.source });
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path)('retains the recovery grant across a second worker replacement without reusing the original producer', async () => {
+it.skipIf(!supported || !codexTestLeaf.path)('retains the recovery grant across a second worker replacement without reusing the original producer', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   s.controller.recoverConfiguredCodexLauncher(s.worker);
@@ -191,7 +194,7 @@ it.each(['retired', 'superseded'] as const)('a delayed grant cannot republish a 
   expect(publish).not.toHaveBeenCalled();
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['restored', 'in-process'] as const)('interrupts the exact $0 turn through current-runtime IPC and accepts its current-scope receipt', async mode => {
+it.skipIf(!supported || !codexTestLeaf.path).each(['restored', 'in-process'] as const)('interrupts the exact $0 turn through current-runtime IPC and accepts its current-scope receipt', async mode => {
 
   const s = await fixture(mode === 'restored'); vi.useFakeTimers();
   if (mode === 'restored') {
@@ -222,9 +225,10 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['restored', 'in-
   workerEnv.send = (message: any) => { const payload = metadata(message); receipt(payload); emitter.emit('message', payload); };
   workerEnv.handleExactTurnInterrupt = loadWorkerFunction('handleExactTurnInterrupt', workerEnv);
   const handle = loadWorkerMessageHandler('interrupt_turn', workerEnv);
+  let ipcHandled: Promise<void> = Promise.resolve();
   emitter.send = vi.fn((message: any) => {
     expect(admitSessionCommand(message.type, message.sessionCommand, binding.runtime).allowed).toBe(true);
-    void scope.run(binding, () => handle(message), message.sessionCommand.execution, message.sessionCommand.operationId);
+    ipcHandled = scope.run(binding, () => handle(message), message.sessionCommand.execution, message.sessionCommand.operationId);
     return true;
   });
   const interrupt = loadWorkerPoolFunction<(ds: any, turn: string) => Promise<any>>('interruptExactWorkerTurn', {
@@ -233,6 +237,9 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['restored', 'in-
     afterWorkerIpcBootstrap: (_worker: any, fn: any) => { fn(); return true; },
   });
   const pending = interrupt(s.ds, s.execution.turnId);
+  // The IPC case is async: observe its rejection in this test instead of
+  // discarding the scoped promise and racing the receipt assertions.
+  await ipcHandled;
   await vi.advanceTimersByTimeAsync(1);
   expect(emitter.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'interrupt_turn',
     sessionCommand: expect.objectContaining({ runtime: s.current.ref, execution: s.execution }) }));
@@ -245,7 +252,7 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path).each(['restored', 'in-
   expect(s.store.execution(s.ref, s.execution.executionId)).toMatchObject({ phase: mode === 'restored' ? 'reconciling' : 'accepted', runtime: s.source });
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rejects an old-runtime or different-execution interrupt receipt without confirming cancellation', async () => {
+it.skipIf(!supported || !codexTestLeaf.path)('rejects an old-runtime or different-execution interrupt receipt without confirming cancellation', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   s.controller.recoverConfiguredCodexLauncher(s.worker);
@@ -270,7 +277,7 @@ it.skipIf(process.platform !== 'linux' || !sleepBin.path)('rejects an old-runtim
   expect(s.store.read(s.ref)?.activeOperationId).toBe(operation.operationId);
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path)('periodic transcript drains hold successors during a delayed recovery grant and emit each turn once', async () => {
+it.skipIf(!supported || !codexTestLeaf.path)('periodic transcript drains hold successors during a delayed recovery grant and emit each turn once', async () => {
 
   const s = await fixture(); vi.useFakeTimers();
   const next = s.controller.admitInput('om_successor'); s.store.bindQueuedExecution(s.ref, next, s.current.ref);

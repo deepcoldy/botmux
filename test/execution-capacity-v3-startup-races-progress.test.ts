@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,8 +13,8 @@ import type { ExecutionCapacityPort, ExecutionCapacityPreparation, AttemptLeaseB
 
 // Real receiver process boot (native receiver + sqlite) can exceed the default
 // unit 30s test timeout on a contended GitHub-hosted runner. The setup ready-IPC
-// bound is 60s; give the outer test room without changing strict semantic race
-// windows or explicit per-it timeouts (e.g. 5s/20s).
+// bound is 60s; give the outer test room while positive fixture waits retain
+// their own bounds and negative race-observation windows stay fixed.
 vi.setConfig({ testTimeout: 120_000 });
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
@@ -59,7 +60,7 @@ let executions: Array<{ request: RunNodeRequest; finish(status?: RunNodeResult['
 let captureLabel: string;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
-async function ready(predicate: () => boolean, why: string, bound = 5000) {
+async function ready(predicate: () => boolean, why: string, bound = 30_000) {
   const end = Date.now() + bound;
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
@@ -69,9 +70,7 @@ async function ready(predicate: () => boolean, why: string, bound = 5000) {
 // the positive-timeout flake the condition wait removes.
 const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
-  if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
-  return row ? JSON.parse(row.value) : undefined;
+  return readIndependentCapacityLedger(db);
 }
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {
@@ -462,7 +461,7 @@ async function restartReceiverForRestore(expected: CapacityGrant): Promise<Execu
   const retired = child!, output = childOutput, exit = childExit!;
   observerB!.close(); observerB = undefined;
   retired.send({ kind: 'stop' });
-  const end = await Promise.race([exit, sleep(5000).then(() => undefined)]);
+  const end = await Promise.race([exit, sleep(30_000).then(() => undefined)]);
   if (!end) { retired.kill('SIGKILL'); await exit; throw new Error('owned receiving process restart did not join'); }
   const dir = evidenceDir(`${runId}-receiver-retired`)!;
   if (dir) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'receiver-process.json'), JSON.stringify({ ...end, pid: retired.pid, spawnargs: retired.spawnargs, ...output }, null, 2)); }
@@ -545,7 +544,7 @@ async function independentReceiverQuery() {
     };
     const timer = setTimeout(() => {
       receiverChild.off('message', onMessage); reject(new Error('independent native query setup bound'));
-    }, 5000);
+    }, 30_000);
     receiverChild.on('message', onMessage);
     receiverChild.send({ kind: 'independent-capacity-query', id });
   });
@@ -562,7 +561,7 @@ describe('scheduler withdrawal retry ownership', () => {
       await ready(() => hit, 'real committed create ACK');
       const prepared = aPrepared()!, before = hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')));
       writer = openDatabaseSyncOrThrow(join(receiver.sqliteDir, 'sessions.db'));
-      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${grant.token}') > 0 AND instr(NEW.value, '${grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
+      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON execution_capacity_records WHEN OLD.token = '${grant.token}' AND NEW.token IS NULL BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
       cut('cancel'); release();
       await ready(() => events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit');
       const duty = join(prepared.subject.attemptDir!, `execution-capacity-rollback-${hash(grant.token)}.json`);
@@ -621,19 +620,24 @@ describe('per-node remote acknowledgement progress', () => {
 describe('restored prefix visibility during periodic wake', () => {
   for (const kind of ['cancel', 'proposal'] as const) {
     it(`RESTORE-QUERY-${kind}: physically closed no-dispatch original must be observable as reconciliation rather than an active startup`, async () => {
-      let release!: () => void, hit = false, original!: CapacityGrant;
+      let release!: () => void, original!: CapacityGrant;
       let prepared!: ExecutionCapacityPreparation, acquisition!: LeaseAcquisition;
       const barrier = new Promise<void>(resolve => { release = resolve; });
+      const restoredOriginal = Promise.withResolvers<void>();
       enableRealRestorePrefix((grant, lease) => { original = grant; acquisition = lease; });
       reserveDelivery = async (p, grant) => {
         if (!grant.restoredLease) return;
-        prepared = p; hit = true; await barrier;
+        prepared = p; restoredOriginal.resolve(); await barrier;
       };
       let binding: AttemptLeaseBinding | undefined;
       try {
         const { runNode, provider } = await fixture(`independent0ef-query-${kind}`, ['A'], { hold: false, swapReceivers: true });
         const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'independent real receiver restored original lease');
+        // This event includes a real receiver stop and cold restart, unlike the
+        // in-process conditions guarded by ready()'s 5s default. Await the event
+        // itself under this test's existing 20s deadline instead of inventing a
+        // second, shorter process-startup budget.
+        await restoredOriginal.promise;
         binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
         const file = join(binding.attemptDir, 'execution-capacity-request.json');
         const inputHash = hash(readFileSync(file));
@@ -667,6 +671,6 @@ describe('restored prefix visibility during periodic wake', () => {
         release?.();
         if (binding && existsSync(join(binding.attemptDir, 'native-capacity-external-lease.json'))) closeNativeExternalLease(binding);
       }
-    }, 20000);
+    });
   }
 });

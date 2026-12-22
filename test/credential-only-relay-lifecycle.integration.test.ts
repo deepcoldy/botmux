@@ -204,6 +204,41 @@ console.log('Ready >'); process.stdout.write('❯ '); setInterval(() => {}, 1 <<
   return lab;
 }
 
+type Lab = ReturnType<typeof createLab>;
+type StartedWorker = ReturnType<Lab['start']>;
+
+/** Start a fresh pane, tolerating only a transient host bwrap probe refusal.
+ * A concurrent scratch-sandbox mount can make bwrap's recursive root bind
+ * fail before this worker has launched any CLI. Retry only after the same real
+ * host probe recovers; every lifecycle and relay assertion below still runs on
+ * one successful fresh launch, and all other startup failures remain fatal. */
+async function startFresh(lab: Lab, bootId: string, turn?: string): Promise<StartedWorker> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const started = lab.start(bootId, turn);
+    await vi.waitFor(() => {
+      expect(
+        lab.reports().length > 0 || started.worker.exitCode !== null || started.worker.signalCode !== null,
+        started.logs(),
+      ).toBe(true);
+    }, { timeout: 30_000 });
+    if (lab.reports().length === 1) return started;
+    const logs = started.logs();
+    const transientBwrapRefusal = started.worker.exitCode !== null
+      && logs.includes('[sandbox] bubblewrap cannot establish the required user/mount/PID namespaces or devices')
+      && logs.includes('[device-credential-isolation] refusing to start')
+      && logs.includes('bubblewrap is unavailable');
+    if (!transientBwrapRefusal || attempt === 2) {
+      expect(lab.reports().length, logs).toBe(1);
+    }
+    await lab.stop(started.worker, 'close');
+    await vi.waitFor(() => {
+      const probe = probeHostCredentialIsolationMechanism();
+      expect(probe.supported, probe.supported ? '' : probe.reason).toBe(true);
+    }, { timeout: 15_000, interval: 100 });
+  }
+  throw new Error('unreachable fresh-start retry state');
+}
+
 const cases = [
   { label: 'managed Claude Code pane', cliId: 'claude-code', version: '2.1.0 (Claude Code)', existingAppServer: false },
   // The external-App-Server remote TUI takes an EARLIER shutdown branch (it
@@ -218,8 +253,7 @@ describe('credential-only relay across a real worker lifecycle (tmux)', () => {
       const lab = createLab({ flavour: 'credential-only', cliId, version, existingAppServer });
       try {
         // 1. Fresh credential-only spawn: the CLI sees the relay, the host has it.
-        const first = lab.start('boot-1');
-        await vi.waitFor(() => expect(lab.reports().length, first.logs()).toBe(1), { timeout: 30_000 });
+        const first = await startFresh(lab, 'boot-1');
         expect(lab.reports()[0]!.relay).toBe(lab.outbox);
         await vi.waitFor(() => expect(existsSync(lab.capabilityLeaf), first.logs()).toBe(true), { timeout: 10_000 });
         await vi.waitFor(() => expect(readFileSync(isolationPaneMarkerPath(lab.dataDir, lab.sessionId), 'utf8'), first.logs())
@@ -276,8 +310,7 @@ describe('in-flight chat-scope turn across a daemon restart (tmux)', () => {
       async () => {
         const lab = createLab({ flavour, cliId: 'claude-code', version: '2.1.0 (Claude Code)', chatScope: true });
         try {
-          const first = lab.start('boot-1', 'om_turn_live');
-          await vi.waitFor(() => expect(lab.reports().length, first.logs()).toBe(1), { timeout: 30_000 });
+          const first = await startFresh(lab, 'boot-1', 'om_turn_live');
           // The turn is executing in the CLI, not still queued in the worker
           // (an unwritten input would reach the successor through the
           // unsent-input handoff instead).
@@ -321,8 +354,7 @@ describe('in-flight chat-scope turn across a daemon restart (tmux)', () => {
     async () => {
       const lab = createLab({ flavour: 'off', cliId: 'claude-code', version: '2.1.0 (Claude Code)', chatScope: true });
       try {
-        const first = lab.start('boot-1', 'om_turn_live');
-        await vi.waitFor(() => expect(lab.reports().length, first.logs()).toBe(1), { timeout: 30_000 });
+        const first = await startFresh(lab, 'boot-1', 'om_turn_live');
         await vi.waitFor(() => expect(lab.typed(), first.logs()).toContain('hello'), { timeout: 45_000 });
         await vi.waitFor(() => expect(lab.sendTurnIdentity(), first.logs()).toBe('om_turn_live'), { timeout: 15_000 });
         await lab.stop(first.worker, 'SIGTERM');

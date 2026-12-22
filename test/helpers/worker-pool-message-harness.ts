@@ -24,6 +24,13 @@ import { sessionAnchorId } from '../../src/core/types.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import {
+  confirmDeliveryAdmission,
+  deliveryAttemptCurrent,
+  noteDeliveryAdmissionAttempt,
+  observeDelivery,
+  rollbackDeliveryAdmissionAttempt,
+} from '../../src/core/message-delivery.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 // Compiled wrapper factories are cached by their generated clause code (see
@@ -38,6 +45,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // cases need a no-op default; tests asserting trigger timing inject a spy.
   if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
   if (!('scheduleStreamingCardTitlePatch' in scope)) scope.scheduleStreamingCardTitlePatch = () => false;
+  if (!('latestWorkerRestartEpisodes' in scope)) scope.latestWorkerRestartEpisodes = new WeakMap();
+  if (!('isPreRestartExit' in scope)) scope.isPreRestartExit = loadWorkerPoolFunction('isPreRestartExit', scope);
+  if (!('noteWorkerRestartEpisode' in scope)) scope.noteWorkerRestartEpisode = loadWorkerPoolFunction('noteWorkerRestartEpisode', scope);
   // The local_process_attestation clause shares the card launch-model resolver;
   // extracted clauses cannot see worker-pool's module imports, so wire the real
   // pure helper like the other src bindings below.
@@ -79,6 +89,15 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
   if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  if (!('observeDelivery' in scope)) scope.observeDelivery = observeDelivery;
+  if (!('deliveryAttemptCurrent' in scope)) scope.deliveryAttemptCurrent = deliveryAttemptCurrent;
+  // The turn_input_rejected sliced branch rolls back the admission identity via
+  // rollbackDeliveryAdmissionAttempt; the admission note is referenced by sliced
+  // send boundaries. Both are module imports invisible to the raw `with(scope)`
+  // clause, so wire the real implementations like deliveryAttemptCurrent.
+  if (!('rollbackDeliveryAdmissionAttempt' in scope)) scope.rollbackDeliveryAdmissionAttempt = rollbackDeliveryAdmissionAttempt;
+  if (!('noteDeliveryAdmissionAttempt' in scope)) scope.noteDeliveryAdmissionAttempt = noteDeliveryAdmissionAttempt;
+  if (!('confirmDeliveryAdmission' in scope)) scope.confirmDeliveryAdmission = confirmDeliveryAdmission;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
   // (#4501). Sliced clauses run outside that closure and these fixtures carry

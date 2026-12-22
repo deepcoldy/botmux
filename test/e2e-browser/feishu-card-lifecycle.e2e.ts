@@ -46,10 +46,12 @@ export function registerMidsceneSuites(): void {
       // Wait for bot to respond, open thread panel, handle repo selection
       await waitForStreamingCard(agent, { timeoutMs: 90_000, msgHint: msg, page });
 
-      // --- Step 1: Verify the card's main row; the output toggle is folded under 更多操作 ---
+      // --- Step 1: Verify the card's main row; the terminal entry is first and
+      //     the output toggle is folded under 更多操作 ---
       await agent.aiAssert(
-        '主内容区正在显示的测试话题里，当前会话的流式卡片主行有"打开 Web 终端"和"关闭会话"按钮，' +
-          '按钮下方有可以展开的"更多操作"',
+        '主内容区正在显示的测试话题里，当前会话的流式卡片主行第一个按钮是"🖥️ 终端"（精简文案，' +
+          '即打开 Web 终端的入口），主行还有"关闭会话"等操作按钮；' +
+          '按钮下方有可以展开的"更多操作"面板，"显示输出"等低频操作收在面板内',
       );
 
       // --- Step 2: Turn the output on from 更多操作 ---

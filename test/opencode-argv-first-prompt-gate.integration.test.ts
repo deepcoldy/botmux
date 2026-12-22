@@ -2,9 +2,12 @@ import { type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { publishCliSessionIdToDaemon } from '../src/core/cli-session-id-publisher.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 // Regression for the OpenCode argv-baked first-prompt false sequence observed
@@ -135,7 +138,10 @@ const FAKE_OPENCODE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const phaseFile = process.env.FAKE_PHASE_FILE;
 const inputFile = process.env.FAKE_INPUT_FILE;
-fs.writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
+const argvFile = process.env.FAKE_ARGV_FILE;
+const argvTmp = argvFile + '.tmp.' + process.pid;
+fs.writeFileSync(argvTmp, JSON.stringify(process.argv.slice(2)));
+fs.renameSync(argvTmp, argvFile);
 fs.writeFileSync(inputFile, '');
 process.stdin.on('data', chunk => fs.appendFileSync(inputFile, chunk));
 const startup = [
@@ -156,6 +162,11 @@ const running = [
 let painted = '';
 let phaseSeen = false;
 process.on('SIGHUP', () => process.exit(0));
+process.on('SIGINT', () => {
+  // The managed CLI accepted interrupt but its process remains alive. A late
+  // argv DB commit must not resurrect the interrupted opening turn.
+  if (process.env.FAKE_SIGINT_FILE) fs.writeFileSync(process.env.FAKE_SIGINT_FILE, 'seen');
+});
 process.stdin.on('end', () => process.exit(0));
 setInterval(() => {
   let phase = '';
@@ -170,12 +181,14 @@ setInterval(() => {
   painted = phase;
   if (phase === 'startup') process.stdout.write(startup);
   if (phase === 'running') process.stdout.write('\\n' + running);
+  if (process.env.FAKE_PAINT_ACK_FILE) fs.writeFileSync(process.env.FAKE_PAINT_ACK_FILE, phase);
 }, 20);
 `;
 
 describe('OpenCode argv-baked first prompt start gate', () => {
-  it.each(['durable', 'normal', 'slow', 'same-text', 'unmatched', 'interrupted', 'long', 'long-durable'])('attributes the --prompt reply once: %s', async scenario => {
-    const dispatchAttempt = scenario === 'durable' || scenario === 'long-durable' ? 1 : undefined;
+  it.each(['durable', 'normal', 'slow', 'same-text', 'unmatched', 'interrupted', 'long', 'long-durable', 'gate-race', 'gate-race-interrupted', 'term-action-interrupted', 'stale-interrupt', 'receipt-first'])('attributes the --prompt reply once: %s', async scenario => {
+    const dispatchAttempt = scenario === 'durable' || scenario === 'long-durable' || scenario.startsWith('gate-race')
+      || scenario === 'term-action-interrupted' || scenario === 'stale-interrupt' || scenario === 'receipt-first' ? 1 : undefined;
     const root = mkdtempSync(join(tmpdir(), 'opencode-argv-gate-'));
     tempDirs.add(root);
     const dataDir = join(root, 'session');
@@ -192,6 +205,12 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     chmodSync(fakeBin, 0o755);
 
     const longOpening = scenario === 'long' || scenario === 'long-durable';
+    const termActionInterrupted = scenario === 'term-action-interrupted';
+    const staleInterrupt = scenario === 'stale-interrupt';
+    const gateRace = scenario.startsWith('gate-race') || termActionInterrupted || staleInterrupt;
+    const gateRaceInterrupted = scenario === 'gate-race-interrupted' || termActionInterrupted;
+    const receiptFirst = scenario === 'receipt-first';
+    const deferredGateBarrier = join(root, 'deferred-gate-barrier');
     const prompt = '<session_id>sid-opencode-argv-gate</session_id>\n\n'
       + (longOpening ? '长'.repeat(4_100) : 'hello from argv');
     const messages: WorkerToDaemon[] = [];
@@ -207,10 +226,15 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       FAKE_PHASE_FILE: phaseFile,
       FAKE_ARGV_FILE: argvFile,
       FAKE_INPUT_FILE: inputFile,
+      ...(gateRaceInterrupted ? {
+        FAKE_SIGINT_FILE: join(root, 'sigint-seen'),
+        FAKE_PAINT_ACK_FILE: join(root, 'paint-ack'),
+      } : {}),
       ...(scenario === 'slow' || scenario === 'same-text' || scenario === 'unmatched' ? {
         BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '1800',
         BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS: scenario === 'unmatched' ? '2500' : '12000',
       } : {}),
+      ...(gateRace ? { BOTMUX_TEST_ARGV_DEFERRED_GATE_BARRIER: deferredGateBarrier } : {}),
       BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
       BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
       BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '150',
@@ -231,7 +255,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       workingDir: dataDir,
       cliId: 'opencode',
       cliPathOverride: fakeBin,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt,
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -243,8 +267,22 @@ describe('OpenCode argv-baked first prompt start gate', () => {
 
     // Let the fake paint the cold-start composer as soon as the CLI spawns.
     await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
-    await waitFor(() => existsSync(argvFile), Boolean, 5_000, 'fake opencode argv');
-    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    // 原子 rename 已消除半截文件窗口；这里仍等到成功解析为数组，作为对任何
+    // 读到瞬态内容的兜底（与同作者 #5884/#5589 的加固一致，预算对齐 30s）。
+    const argv = await waitFor(
+      () => {
+        if (!existsSync(argvFile)) return null;
+        try {
+          const parsed = JSON.parse(readFileSync(argvFile, 'utf8'));
+          return Array.isArray(parsed) ? parsed as string[] : null;
+        } catch {
+          return null;
+        }
+      },
+      (parsed): parsed is string[] => parsed !== null,
+      EVENT_TIMEOUT_MS,
+      'fake opencode argv',
+    );
     const promptArgIndex = argv.indexOf('--prompt');
     if (longOpening) {
       expect(promptArgIndex).toBe(-1);
@@ -256,32 +294,80 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     }
     const submittedPrompt = argv[promptArgIndex + 1]!;
     expect(submittedPrompt.startsWith(`${prompt}\n\n<botmux_opening_attempt>`)).toBe(true);
-    writeFileSync(phaseFile, 'startup');
+    // Receipt-first keeps the TUI unpainted until the deferred receipt has
+    // persisted the row, so no idle/start-gate evaluation can win the race.
+    if (!receiptFirst) writeFileSync(phaseFile, 'startup');
 
     if (dispatchAttempt !== undefined) {
-      // The startup-window quiescence idle must be caught by the start gate.
-      await waitForLog(logs, child, 'Argv-baked first prompt has not visibly started', 25_000);
+      if (receiptFirst) {
+        await waitForLog(logs, child, 'deferred 150ms recheck queued', BOOT_TIMEOUT_MS);
+        // Commit only after the deferred chain exists and before any TUI idle
+        // edge. The receipt itself must be the first native-id observer.
+        insertUserPart(dbPath, submittedPrompt, 'ses_test_opencode_1', dataDir);
+        await waitForLog(logs, child, 'Deferred recheck found submit', EVENT_TIMEOUT_MS);
+        expect(messages.filter(m => m.type === 'cli_session_id').map(m => m.cliSessionId))
+          .toEqual(['ses_test_opencode_1']);
+        expect(logs.join('')).not.toContain('argv first-turn gate recorded the user row');
+        writeFileSync(phaseFile, 'startup');
+      } else if (gateRace) {
+        // The deferred adapter receipt has now conclusively read "miss". Hold
+        // the callback here until the test commits the row; the very next start
+        // gate read must be the one that observes the new native identity.
+        await waitFor(() => existsSync(`${deferredGateBarrier}.receipt-missed`), Boolean,
+          10_000, 'deferred receipt miss barrier');
+      } else {
+        // The startup-window quiescence idle must be caught by the start gate.
+        await waitForLog(logs, child, 'Argv-baked first prompt has not visibly started', 25_000);
 
-      // Across several fast deferred rechecks the worker must NOT settle the turn
-      // or emit the false submit_unconfirmed terminal while the row is absent.
-      await delay(1_200);
-      expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
+        // Across several fast deferred rechecks the worker must NOT settle the turn
+        // or emit the false submit_unconfirmed terminal while the row is absent.
+        await delay(1_200);
+      }
+      if (!receiptFirst) expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
       expect(
         messages.some((m) => m.type === 'turn_terminal' && (m as { errorCode?: string }).errorCode === 'submit_unconfirmed'),
         JSON.stringify(messages),
       ).toBe(false);
       expect(logs.join('').includes('Deferred recheck still missing — notifying user')).toBe(false);
+      if (receiptFirst) {
+        // The late idle gate must observe the already-published id without a
+        // second native-id IPC, then release prompt_ready normally.
+        await waitFor(() => messages.some(m => m.type === 'prompt_ready'), Boolean,
+          10_000, 'receipt-first prompt_ready after late start gate');
+        await waitForLog(logs, child, 'Argv-baked first prompt completed', EVENT_TIMEOUT_MS);
+        expect(messages.filter(m => m.type === 'turn_execution_started' && m.turnId === 'om_turn')).toHaveLength(1);
+        expect(messages.filter(m => m.type === 'cli_session_id').map(m => m.cliSessionId))
+          .toEqual(['ses_test_opencode_1']);
+      }
     }
 
-    if (scenario === 'interrupted') {
-      await delay(450);
-      child.send({ type: 'interrupt_turn', turnId: 'om_turn', requestId: 'stop' } satisfies DaemonToWorker);
-      const interruptResult = await waitFor(
-        () => messages.find(m => m.type === 'turn_interrupt_result'),
+    if (scenario === 'interrupted' || gateRaceInterrupted) {
+      // The durable gate-race variants interrupt while the deferred callback is
+      // suspended after its receipt miss; the fake survives the actual SIGINT.
+      if (!gateRaceInterrupted) await delay(450);
+      if (termActionInterrupted) {
+        child.send({ type: 'term_action', key: 'ctrlc' } satisfies DaemonToWorker);
+      } else {
+        child.send({ type: 'interrupt_turn', turnId: 'om_turn', requestId: 'stop' } satisfies DaemonToWorker);
+        const interruptResult = await waitFor(
+          () => messages.find(m => m.type === 'turn_interrupt_result'),
+          m => m?.type === 'turn_interrupt_result',
+          5_000, 'turn_interrupt_result',
+        );
+        expect(interruptResult).toMatchObject({ delivered: true });
+      }
+      if (gateRaceInterrupted) {
+        await waitFor(() => existsSync(join(root, 'sigint-seen')), Boolean, 5_000, 'fake CLI SIGINT');
+      }
+    }
+    if (staleInterrupt) {
+      child.send({ type: 'interrupt_turn', turnId: 'om_stale', requestId: 'stale-stop' } satisfies DaemonToWorker);
+      const staleResult = await waitFor(
+        () => messages.find(m => m.type === 'turn_interrupt_result' && m.requestId === 'stale-stop'),
         m => m?.type === 'turn_interrupt_result',
-        5_000, 'turn_interrupt_result',
+        EVENT_TIMEOUT_MS, 'stale turn_interrupt_result',
       );
-      expect(interruptResult).toMatchObject({ delivered: true });
+      expect(staleResult).toMatchObject({ delivered: false, reason: 'stale_turn' });
     }
     if (scenario === 'slow' || scenario === 'same-text' || scenario === 'unmatched') {
       // Same-text models the old generation writing the same logical envelope
@@ -307,7 +393,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
           list => list.some(m => m.type === 'turn_terminal'
             && m.turnId === 'om_turn' && m.status === 'ambiguous'
             && m.errorCode === 'structured_start_timeout'),
-          10_000, 'structured_start_timeout terminal',
+          EVENT_TIMEOUT_MS, 'structured_start_timeout terminal',
         );
         expect(terminals).toMatchObject([{ turnId: 'om_turn', status: 'ambiguous', errorCode: 'structured_start_timeout' }]);
       }
@@ -316,10 +402,11 @@ describe('OpenCode argv-baked first prompt start gate', () => {
 
     // OpenCode finally consumes --prompt: the user row + session exist, and the
     // TUI redraws into the running frame.
-    insertUserPart(dbPath, submittedPrompt, 'ses_test_opencode_1', dataDir);
+    if (!receiptFirst) insertUserPart(dbPath, submittedPrompt, 'ses_test_opencode_1', dataDir);
+    if (gateRace) writeFileSync(`${deferredGateBarrier}.release`, '');
     writeFileSync(phaseFile, 'running');
 
-    if (scenario !== 'interrupted') {
+    if (scenario !== 'interrupted' && !gateRaceInterrupted) {
       // The next idle edge must now pass the gate and publish prompt_ready, and
       // the argv completion seed must run only AFTER the row landed.
       const deadline = Date.now() + EVENT_TIMEOUT_MS;
@@ -342,10 +429,20 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     } finally {
       db.close();
     }
-    if (scenario === 'unmatched' || scenario === 'interrupted') {
+    if (scenario === 'unmatched' || scenario === 'interrupted' || gateRaceInterrupted) {
+      if (gateRaceInterrupted) {
+        // Force a real post-interrupt busy→idle repaint. The late gate tick must
+        // see the committed row but refuse to publish or attach the old turn.
+        await waitFor(() => readFileSync(join(root, 'paint-ack'), 'utf8'), value => value === 'running',
+          5_000, 'post-interrupt running paint');
+        writeFileSync(phaseFile, 'startup');
+        await waitFor(() => readFileSync(join(root, 'paint-ack'), 'utf8'), value => value === 'startup',
+          5_000, 'post-interrupt idle paint');
+      }
       // A late database write cannot re-bind or deliver an expired request.
       await delay(2_200);
-      expect(messages.some(m => m.type === 'cli_session_id' || m.type === 'final_output')).toBe(false);
+      expect(messages.some(m => m.type === 'cli_session_id' || m.type === 'final_output'), JSON.stringify(messages)).toBe(false);
+      expect(messages.some(m => m.type === 'turn_terminal' && m.status === 'completed'), JSON.stringify(messages)).toBe(false);
       if (scenario === 'unmatched') expect(messages.filter(m => m.type === 'turn_terminal')).toHaveLength(1);
       return;
     }
@@ -353,11 +450,25 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       () => messages.filter(m => m.type === 'final_output'),
       list => list.some(m => m.type === 'final_output'
         && m.turnId === 'om_turn' && m.content === 'stored reply'),
-      8_000, 'final_output stored reply',
+      EVENT_TIMEOUT_MS, 'final_output stored reply',
     );
     expect(finals).toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
 
-    if (scenario === 'slow' || scenario === 'same-text') {
+    if (gateRace) {
+      expect(logs.join('')).toContain('Deferred recheck missed the receipt but the argv first-turn gate recorded the user row');
+      // The gate owns the first-id publication; finalization consumes that same
+      // proof without publishing the native identity a second time.
+      expect(messages.filter(m => m.type === 'cli_session_id').map(m => m.cliSessionId))
+        .toEqual(['ses_test_opencode_1']);
+    }
+
+    if (gateRace || receiptFirst) {
+      expect(messages.filter(m => m.type === 'turn_execution_started' && m.turnId === 'om_turn')).toHaveLength(1);
+    }
+
+    if (scenario === 'slow' || scenario === 'same-text' || gateRace || receiptFirst) {
+      // Let subsequent bridge ticks and any duplicated receipt run to quiescence;
+      // this is a post-delivery assertion, not the interleaving mechanism above.
       await delay(1_200);
       expect(messages.filter(m => m.type === 'final_output')).toHaveLength(1);
       expect(messages.filter(m => m.type === 'turn_terminal')).toMatchObject([{ turnId: 'om_turn', status: 'completed' }]);
@@ -370,4 +481,219 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       JSON.stringify(messages),
     ).toBe(false);
   }, CASE_TIMEOUT_MS);
+});
+
+describe('argv start gate native identity publication', () => {
+  it.each([
+    { label: 'observed id only', observed: 'ses-partial', configured: undefined, expectedPublishes: 1 },
+    { label: 'configured id only', observed: undefined, configured: 'ses-partial', expectedPublishes: 1 },
+    { label: 'both sides already published', observed: 'ses-partial', configured: 'ses-partial', expectedPublishes: 0 },
+  ])('repairs half-applied identity state before deduping: $label', ({ observed, configured, expectedPublishes }) => {
+    const h = workerSubmitHarness();
+    Object.assign(h.scope, {
+      spawnArgvNeedsWorkingSeed: true,
+      spawnArgvInitialPromptBusy: false,
+      spawnArgvTurnStartEvidenceSeen: false,
+      spawnArgvTurnStartRecordedCliSessionId: undefined,
+      spawnArgvTurnStartPublishedCliSessionId: expectedPublishes === 0 ? 'ses-partial' : undefined,
+      spawnArgvTurnStartCancelled: false,
+      spawnArgvTurnStartEvidenceDeadlineMs: Date.now() + 90_000,
+      lastSpawnArgvDurableInitialPrompt: true,
+      lastSpawnArgvDurableInitialPromptSubmission: { baseline: 100, content: 'hello from argv' },
+      lastPtyOutputAtMs: Date.now(),
+      SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS: 90_000,
+      SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS: 90_000,
+      spawnArgvSubmissionEvidence: undefined,
+      inputDeliveryObservedCliSessionId: observed,
+      lastInitConfig: { cliSessionId: configured },
+      persistCliSessionId: vi.fn(),
+    });
+    h.scope.cliAdapter.findInitialPromptArgSubmission = () => ({ submitted: true, cliSessionId: 'ses-partial' });
+    const evaluate = loadWorkerFunction<() => { holds: boolean }>('evaluateSpawnArgvTurnStartGate', h.scope);
+
+    expect(evaluate().holds).toBe(false);
+    expect(h.scope.persistCliSessionId).toHaveBeenCalledTimes(expectedPublishes);
+    if (expectedPublishes === 1) expect(h.scope.persistCliSessionId).toHaveBeenCalledWith('ses-partial');
+  });
+
+  it('refuses a cancelled argv proof before probing or publishing its late row', () => {
+    const h = workerSubmitHarness();
+    const find = vi.fn(() => ({ submitted: true, cliSessionId: 'ses-late-after-interrupt' }));
+    Object.assign(h.scope, {
+      spawnArgvTurnStartCancelled: true,
+      spawnArgvTurnStartEvidenceSeen: false,
+      persistCliSessionId: vi.fn(),
+    });
+    h.scope.cliAdapter.findInitialPromptArgSubmission = find;
+    const evaluate = loadWorkerFunction<() => { holds: boolean; confirmed?: unknown }>(
+      'evaluateSpawnArgvTurnStartGate',
+      h.scope,
+    );
+
+    expect(evaluate()).toEqual({ holds: false });
+    expect(find).not.toHaveBeenCalled();
+    expect(h.scope.persistCliSessionId).not.toHaveBeenCalled();
+  });
+
+  it('keeps the gate retryable when native-id IPC throws after local identity moved', () => {
+    const h = workerSubmitHarness();
+    const sent: WorkerToDaemon[] = [];
+    let throwOnce = true;
+    Object.assign(h.scope, {
+      spawnArgvNeedsWorkingSeed: true,
+      spawnArgvInitialPromptBusy: false,
+      spawnArgvTurnStartEvidenceSeen: false,
+      spawnArgvTurnStartRecordedCliSessionId: undefined,
+      spawnArgvTurnStartPublishedCliSessionId: undefined,
+      spawnArgvTurnStartCancelled: false,
+      spawnArgvTurnStartEvidenceDeadlineMs: Date.now() + 90_000,
+      lastSpawnArgvDurableInitialPrompt: true,
+      lastSpawnArgvDurableInitialPromptSubmission: { baseline: 100, content: 'hello from argv' },
+      lastPtyOutputAtMs: Date.now(),
+      SPAWN_ARGV_DURABLE_QUIET_FAILOPEN_MS: 90_000,
+      SPAWN_ARGV_TURN_START_EVIDENCE_GRACE_MS: 90_000,
+      spawnArgvSubmissionEvidence: undefined,
+      inputDeliveryObservedCliSessionId: undefined,
+      promptCatalogNativeIdentityEpoch: 0,
+      lastInitConfig: { cliId: 'opencode', cliSessionId: undefined },
+      publishCliSessionIdToDaemon,
+      publishDeliveredPromptCatalog: vi.fn(),
+      send: vi.fn((message: WorkerToDaemon) => {
+        if (message.type === 'cli_session_id' && throwOnce) {
+          throwOnce = false;
+          throw new Error('injected synchronous IPC failure');
+        }
+        sent.push(message);
+      }),
+    });
+    h.scope.cliAdapter.findInitialPromptArgSubmission = () => ({ submitted: true, cliSessionId: 'ses-ipc-retry' });
+    h.scope.persistCliSessionId = loadWorkerFunction('persistCliSessionId', h.scope);
+    const evaluate = loadWorkerFunction<() => { holds: boolean; confirmed?: { cliSessionId?: string } }>(
+      'evaluateSpawnArgvTurnStartGate',
+      h.scope,
+    );
+
+    expect(evaluate()).toEqual({ holds: true });
+    expect(h.scope.inputDeliveryObservedCliSessionId).toBe('ses-ipc-retry');
+    expect(h.scope.lastInitConfig.cliSessionId).toBe('ses-ipc-retry');
+    expect(h.scope.spawnArgvTurnStartEvidenceSeen).toBe(false);
+    expect(h.scope.spawnArgvTurnStartProofCliSessionId).toBe('ses-ipc-retry');
+    expect(h.scope.spawnArgvTurnStartPublishedCliSessionId).toBeUndefined();
+    expect(sent).toEqual([]);
+
+    expect(evaluate()).toEqual({ holds: false, confirmed: { cliSessionId: 'ses-ipc-retry' } });
+    expect(h.scope.spawnArgvTurnStartEvidenceSeen).toBe(true);
+    expect(h.scope.spawnArgvTurnStartPublishedCliSessionId).toBe('ses-ipc-retry');
+    expect(sent.filter(message => message.type === 'cli_session_id')).toHaveLength(1);
+  });
+});
+
+describe('argv native identity finalization fence', () => {
+  interface FenceState {
+    settled: boolean;
+    proofCliSessionId?: string;
+    executionStarted: boolean;
+  }
+  interface FenceInput {
+    transportIsCurrent: boolean;
+    writeEpoch: number;
+    currentEpoch: number;
+    willSettle: boolean;
+    cliSessionId?: string;
+    publishedCliSessionId?: string;
+    gateProofCliSessionId?: string;
+    observedCliSessionId?: string;
+    configuredCliSessionId?: string;
+  }
+
+  function loadFence() {
+    return loadWorkerFunction<(state: FenceState, input: FenceInput) => 'current' | 'same-proof' | 'stale'>(
+      'authorizeArgvNativeIdentityFinalization',
+      {},
+    );
+  }
+  function newState(): FenceState { return { settled: false, executionStarted: false }; }
+
+  const gateProof: FenceInput = {
+    transportIsCurrent: true,
+    writeEpoch: 7,
+    currentEpoch: 8,
+    willSettle: true,
+    cliSessionId: 'ses-from-this-argv',
+    publishedCliSessionId: 'ses-from-this-argv',
+    observedCliSessionId: 'ses-from-this-argv',
+    configuredCliSessionId: 'ses-from-this-argv',
+  };
+
+  it('consumes every complete settlement once, including the exact gate transition', () => {
+    const authorize = loadFence();
+    const state = newState();
+
+    expect(authorize(state, gateProof)).toBe('same-proof');
+    expect(state.settled).toBe(true);
+    expect(authorize(state, gateProof)).toBe('stale');
+  });
+
+  it('does not settle on a foreign id, dead transport, later epoch, or missing proof id', () => {
+    const authorize = loadFence();
+    const state = newState();
+
+    expect(authorize(state, { ...gateProof, cliSessionId: 'ses-abandoned-by-clear' })).toBe('stale');
+    expect(authorize(state, { ...gateProof, transportIsCurrent: false })).toBe('stale');
+    expect(authorize(state, { ...gateProof, currentEpoch: 9 })).toBe('stale');
+    expect(authorize(state, { ...gateProof, cliSessionId: undefined })).toBe('stale');
+    expect(state.settled).toBe(false);
+    expect(authorize(state, gateProof)).toBe('same-proof');
+  });
+
+  it('consumes a direct same-epoch settlement before a late gate or replay', () => {
+    const authorize = loadFence();
+    const state = newState();
+    const direct = { ...gateProof, currentEpoch: 7, publishedCliSessionId: undefined };
+
+    expect(authorize(state, direct)).toBe('current');
+    expect(state.settled).toBe(true);
+    expect(authorize(state, { ...direct, currentEpoch: 8 })).toBe('stale');
+  });
+
+  it('accepts an exact gate proof that remains unpublished after IPC failure', () => {
+    const authorize = loadFence();
+    const state = newState();
+    expect(authorize(state, {
+      ...gateProof,
+      publishedCliSessionId: undefined,
+      gateProofCliSessionId: 'ses-from-this-argv',
+    })).toBe('same-proof');
+    expect(authorize(state, gateProof)).toBe('stale');
+  });
+
+  it('allows only the same proof to retry after a synchronous publication failure', () => {
+    const authorize = loadFence();
+    const state = newState();
+    expect(authorize(state, { ...gateProof, currentEpoch: 7, publishedCliSessionId: undefined })).toBe('current');
+
+    // Finalizer's catch rolls back only the settlement latch. The failed
+    // publication retains its exact proof and the locally advanced identity.
+    state.settled = false;
+    state.proofCliSessionId = 'ses-from-this-argv';
+    expect(authorize(state, { ...gateProof, publishedCliSessionId: undefined })).toBe('same-proof');
+    state.settled = false;
+    expect(authorize(state, { ...gateProof, cliSessionId: 'ses-foreign-retry' })).toBe('stale');
+  });
+
+  it('keeps a no-id watcher confirmation provisional and fences a later clear', () => {
+    const authorize = loadFence();
+    const state = newState();
+    expect(authorize(state, { ...gateProof, currentEpoch: 7, willSettle: false, cliSessionId: undefined })).toBe('current');
+    expect(state.settled).toBe(false);
+
+    expect(authorize(state, {
+      ...gateProof,
+      currentEpoch: 9,
+      cliSessionId: 'ses-old-argv',
+      publishedCliSessionId: 'ses-old-argv',
+      observedCliSessionId: 'ses-after-clear',
+      configuredCliSessionId: 'ses-after-clear',
+    })).toBe('stale');
+  });
 });

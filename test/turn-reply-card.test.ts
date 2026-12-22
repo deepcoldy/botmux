@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import MarkdownIt from 'markdown-it';
@@ -37,6 +37,9 @@ it('keeps the initial answer compact while preserving stop and the final answer 
   const record: TurnReplyCardRecord = { ...key, ...input, version: 1, phase: 'working', createdAtMs: 1,
     nativeCot: true, progress: [], tools: [], usage: { context: null, tokens: null } };
   const initial = JSON.parse(buildTurnReplyCard(record, presentation));
+  const live = { ...presentation, executionLine: '工具执行中 · 本轮已运行 7 秒 · 排队 2 条' };
+  expect(buildTurnReplyCard(record, live)).toContain(live.executionLine);
+  expect(buildTurnReplyCard({ ...record, phase: 'completed' }, live)).not.toContain(live.executionLine);
   expect(initial.body.elements.some((e: any) => ['botmux_turn_status', 'botmux_turn_usage'].includes(e.element_id))).toBe(false);
   const controls = initial.body.elements.find((e: any) => e.element_id === 'botmux_reply_actions');
   const stop = controls.columns.flatMap((c: any) => c.elements).find((e: any) => e.tag === 'button');
@@ -72,6 +75,19 @@ describe('one reply card per turn', () => {
   });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
+  it('only repaints a live card on quiet transitions, never creates or reopens one', async () => {
+    const quiet = { kind: 'phase', phase: 'waiting', existingOnly: true } as const;
+    await store.update(key, quiet, io);
+    expect(io.send).not.toHaveBeenCalled();
+    await store.update(key, { kind: 'start' }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('waiting');
+    expect((await store.update(key, { ...quiet, phase: 'working' }, io)).record.phase).toBe('working');
+    expect(io.patch).toHaveBeenCalledTimes(2);
+    await store.update(key, { kind: 'phase', phase: 'stopping' }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('stopping');
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
   // Native thinking that the barrier confirmed live carries passive progress.
   // 'legacy' = an older daemon/CLI barrier that resolves without a visibility answer.
   const nativeTurn = async (turnId: string, liveThinking: boolean | 'legacy' = true) => {
@@ -93,6 +109,20 @@ describe('one reply card per turn', () => {
     const card = JSON.parse(buildTurnReplyCard(record, presentation));
     return card.body.elements.find((element: any) => element.tag === 'collapsible_panel').elements[0].content as string;
   };
+
+  it('keeps active questions visible and allows quiet updates after an answer', async () => {
+    const quiet = { kind: 'phase', phase: 'waiting', existingOnly: true } as const;
+    const entry = nativeAsk('question');
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, { kind: 'ask', entry }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('working');
+    await store.update(key, { kind: 'ask', entry: { ...entry, result: {
+      kind: 'answered', answers: [['yes']], by: 'ou_user', comment: null, timedOut: false,
+    } } }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('waiting');
+    await store.update(key, { kind: 'ask', entry: nativeAsk('next') }, io);
+    expect((await store.update(key, { ...quiet, phase: 'working' }, io)).record.phase).toBe('working');
+  });
 
   // Assert branch selection through the i18n key and card structure rather
   // than pinning user-facing wording.
@@ -119,6 +149,22 @@ describe('one reply card per turn', () => {
     expect(io.send).toHaveBeenCalledTimes(1);
     expect(io.beforeCreate).toHaveBeenCalledTimes(1);
     expect(reopened.read(nativeKey)).toMatchObject({ finalDelivered: true, phase: 'completed', finalText: 'Verified answer' });
+  });
+
+  it.each([true, false])('keeps a single provider progress surface and receipt (native live=%s)', async live => {
+    const nativeKey = await nativeTurn('om_provider_receipt', live);
+    await store.update(nativeKey, { kind: 'start' }, io);
+    const progress = await store.update(nativeKey, { kind: 'progress', text: 'Checking totals', requireMessageId: true }, io);
+    expect(progress.messageId).toEqual(expect.any(String));
+    const reopened = new TurnReplyCardStore(dir);
+    const record = reopened.read(nativeKey)!;
+    expect(record.nativeCotVisible).toBeFalsy();
+    if (live) expect(record.nativeCotHandedBack).toBe(true);
+    await reopened.update(nativeKey, { kind: 'tools', tools: [{ id: 'lookup', name: 'Lookup' }] }, io);
+    const final = await reopened.update(nativeKey, finalEvent('12 records'), io);
+    expect(final.messageId).toBe(progress.messageId);
+    expect(processPanelContent(final.record)).toContain('Lookup');
+    expect(io.send).toHaveBeenCalledTimes(1);
   });
 
   it.each([false, 'legacy'] as const)('keeps the answer card as the progress surface when native thinking is not live (barrier=%s)', async live => {
@@ -343,13 +389,172 @@ describe('one reply card per turn', () => {
     expect(io.send).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['failed', 'cancelled', 'superseded', 'ambiguous'] as const)('preserves a real %s terminal after final publication and display retirement', async phase => {
+  it.each(['failed', 'cancelled', 'superseded'] as const)('preserves a real %s terminal after final publication and display retirement', async phase => {
     await store.update(key, { kind: 'start' }, io);
     await store.update(key, { kind: 'terminal', phase }, io);
     await store.update(key, finalEvent('Partial answer'), io);
     await store.update(key, { kind: 'display_retired', notice: 'Capture unavailable' }, io);
     expect(store.read(key)?.phase).toBe(phase);
     expect(store.read(key)?.displayRetired).not.toBe(true);
+  });
+
+  it.each(['ambiguous', 'queued'] as const)('converges an interrupted %s card when an explicit final arrives later', async phase => {
+    const lateKey = { ...key, turnId: `om_late_final_${phase}` };
+    await store.prepare(lateKey, input);
+    if (phase === 'ambiguous') {
+      await store.update(lateKey, { kind: 'start' }, io);
+      await store.update(lateKey, { kind: 'terminal', phase, disconnected: true }, io);
+    } else {
+      // A queued zombie is already visible; an unpublished first final is the
+      // normal fast-turn shape and must not be treated as recovery evidence.
+      await store.update(lateKey, { kind: 'refresh' }, io);
+      expect(store.read(lateKey)?.messageId).toBeDefined();
+    }
+    await store.update(lateKey, finalEvent('Late recovered answer'), io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: 'Late recovered answer' });
+    expect(store.read(lateKey)?.disconnected).toBeUndefined();
+  });
+
+  it('keeps a later failed terminal authoritative when the first final arrives before start', async () => {
+    await store.update(key, finalEvent('Failure explanation'), io);
+    expect(store.read(key)?.phase).toBe('queued');
+    await store.update(key, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(key)?.phase).toBe('failed');
+  });
+
+  it('reconciles an already-delivered final on an ambiguous card during recovery', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, finalEvent('Answer already acknowledged'), io);
+    await store.update(key, { kind: 'terminal', phase: 'ambiguous' }, io);
+    expect(store.read(key)).toMatchObject({ phase: 'ambiguous', finalDelivered: true });
+    await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
+    expect(store.read(key)).toMatchObject({ phase: 'completed', finalDelivered: true });
+    expect(store.read(key)?.disconnected).toBeUndefined();
+  });
+
+  it('does not eagerly complete a queued card on a failure final; the failed terminal owns the outcome', async () => {
+    const failFinalKey = { ...key, turnId: 'om_failure_final' };
+    await store.prepare(failFinalKey, input);
+    await store.update(failFinalKey, { ...finalEvent('tool image upload failed'), failure: true }, io);
+    // The failure final is still recorded as the carrier, but must not flip the
+    // phase to completed before the authoritative failed terminal arrives.
+    const afterFinal = store.read(failFinalKey)!;
+    expect(afterFinal.finalDelivered).toBe(true);
+    expect(afterFinal.phase).toBe('queued');
+    await store.update(failFinalKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(failFinalKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('does not complete a failure final during recovery before its failed terminal', async () => {
+    const recoveryKey = { ...key, turnId: 'om_failure_final_recovery' };
+    await store.prepare(recoveryKey, input);
+    await store.update(recoveryKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'queued', finalDelivered: true, failureFinal: true });
+
+    await new TurnReplyCardStore(dir).update(recoveryKey, { kind: 'recover' }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'ambiguous', disconnected: true, finalDelivered: true, failureFinal: true });
+
+    await store.update(recoveryKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('lets an authoritative failed terminal settle an ambiguous failure-final card', async () => {
+    const ambiguousKey = { ...key, turnId: 'om_failure_final_ambiguous' };
+    await store.prepare(ambiguousKey, input);
+    await store.update(ambiguousKey, { kind: 'start' }, io);
+    await store.update(ambiguousKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(ambiguousKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    expect(store.read(ambiguousKey)).toMatchObject({ phase: 'ambiguous', finalDelivered: true });
+
+    await store.update(ambiguousKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(ambiguousKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('does not upgrade an ambiguous failure-final card to completed on a bare completed terminal', async () => {
+    const bareKey = { ...key, turnId: 'om_failure_final_bare_completed' };
+    await store.prepare(bareKey, input);
+    await store.update(bareKey, { kind: 'start' }, io);
+    await store.update(bareKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(bareKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    await store.update(bareKey, { kind: 'terminal', phase: 'completed' }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'ambiguous', failureFinal: true });
+
+    await store.update(bareKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'failed', failureFinal: true });
+  });
+
+  it('does not let a late normal final upgrade a failure-final card or mask its failed terminal', async () => {
+    const lateKey = { ...key, turnId: 'om_failure_final_late_normal' };
+    await store.prepare(lateKey, input);
+    await store.update(lateKey, { kind: 'start' }, io);
+    await store.update(lateKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(lateKey, { ...finalEvent('FAILURE-DIAGNOSTIC', 'bridge'), failure: true }, io);
+    await store.update(lateKey, finalEvent('delayed normal answer', 'bridge'), io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'ambiguous', failureFinal: true, finalText: 'FAILURE-DIAGNOSTIC' });
+
+    await store.update(lateKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'failed', failureFinal: true, finalText: 'FAILURE-DIAGNOSTIC' });
+  });
+
+  it('settles an authoritative failed terminal together with its queued-count update', async () => {
+    const queuedKey = { ...key, turnId: 'om_failure_with_queued_count' };
+    await store.prepare(queuedKey, input);
+    await store.update(queuedKey, { kind: 'start' }, io);
+    await store.update(queuedKey, { kind: 'terminal', phase: 'ambiguous', unprocessedQueuedCount: 1 }, io);
+    await store.update(queuedKey, {
+      kind: 'terminal', phase: 'failed', unprocessedQueuedCount: 2,
+      durationMs: 1_200, completedAtMs: 2_200,
+    }, io);
+    expect(store.read(queuedKey)).toMatchObject({
+      phase: 'failed', unprocessedQueuedCount: 2, durationMs: 1_200, completedAtMs: 2_200,
+    });
+  });
+
+  it('does not upgrade an ambiguous card to completed from a bare completed terminal without a final receipt', async () => {
+    const bareKey = { ...key, turnId: 'om_bare_completed_no_final' };
+    await store.prepare(bareKey, input);
+    await store.update(bareKey, { kind: 'start' }, io);
+    // The inactivity timeout settles ambiguous WITHOUT disconnected; that is the
+    // case the finalDelivered guard protects.
+    await store.update(bareKey, {
+      kind: 'terminal', phase: 'ambiguous', durationMs: 1000, completedAtMs: 2000,
+    }, io);
+    await store.update(bareKey, {
+      kind: 'terminal', phase: 'completed', durationMs: 1200, completedAtMs: 2200,
+    }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'ambiguous' });
+    expect(store.read(bareKey)?.finalDelivered).not.toBe(true);
+  });
+
+  it('keeps progressDelivered monotonic: an explicit false after real progress cannot downgrade it', async () => {
+    const monoKey = { ...key, turnId: 'om_progress_monotonic' };
+    await store.prepare(monoKey, input);
+    await store.update(monoKey, { kind: 'start' }, io);
+    await store.update(monoKey, { kind: 'progress', text: '已经完成一半分析' }, io);
+    await store.update(monoKey, { kind: 'terminal', phase: 'ambiguous', progressDelivered: true }, io);
+    expect(store.read(monoKey)?.progressDelivered).toBe(true);
+    // A repeated/replayed terminal whose daemon-side evidence read missed the
+    // progress must not flip the durable flag back to false.
+    await store.update(monoKey, { kind: 'terminal', phase: 'ambiguous', progressDelivered: false }, io);
+    expect(store.read(monoKey)?.progressDelivered).toBe(true);
+    const rendered = progressElements(store.read(monoKey)!);
+    expect(rendered.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_progress', undefined, 'zh'),
+    ))).toBe(true);
+    expect(rendered.some(element => String(element.content).includes('已经完成一半分析'))).toBe(true);
+  });
+
+  it('does not append the generic missing-final warning when the terminal carried its own notice', async () => {
+    const noticeKey = { ...key, turnId: 'om_terminal_notice' };
+    await store.prepare(noticeKey, input);
+    await store.update(noticeKey, { kind: 'start' }, io);
+    await store.update(noticeKey, {
+      kind: 'terminal', phase: 'ambiguous', notice: '⌛ 已按配置收敛并尝试中断',
+    }, io);
+    const rendered = progressElements(store.read(noticeKey)!);
+    expect(rendered.some(element => String(element.content).includes('已按配置收敛'))).toBe(true);
+    expect(rendered.some(element => String(element.content).includes('本轮未产出任何回复'))).toBe(false);
+    expect(rendered.some(element => String(element.content).includes('已发出阶段结果'))).toBe(false);
   });
 
   it('replays the same PATCH after its remote acceptance was not acknowledged', async () => {
@@ -363,6 +568,66 @@ describe('one reply card per turn', () => {
     await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
     expect(io.patch).toHaveBeenCalledExactlyOnceWith(store.read(key)!.messageId, pending.content);
     expect(cards.size).toBe(1);
+  });
+
+  it('persists a sent next-step through failed publication and recovery without restoring the form', async () => {
+    const next = { text: 'draft', payload: 'p', sig: 's', editable: true as const };
+    await store.update(key, finalEvent('answer'), io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    const messageId = store.read(key)!.messageId!;
+    expect(store.findByMessageId(key.larkAppId, messageId)).toMatchObject(key);
+    expect(store.findByMessageId('other-app', messageId)).toBeUndefined();
+    const patch = io.patch;
+    io.patch = vi.fn(async () => { throw new Error('ACK lost'); });
+    await expect(store.update(key, { kind: 'next_step_sent', messageId, payload: 'p', sig: 's', prompt: 'edited' }, io))
+      .rejects.toThrow('ACK lost');
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    io.patch = vi.fn(patch);
+    await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
+    expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    expect(store.read(key)?.lastCard).toContain('edited');
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    await store.update(key, { kind: 'next_step', nextStep: { ...next, text: 'late draft', payload: 'new-p', sig: 'new-s' } }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    await store.update(key, { kind: 'next_step' }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a corrupt earlier record when finding a valid card by message id', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    const corrupt = join(store.directory, '00000000000000000000000000000000.json');
+    writeFileSync(corrupt, '{broken');
+    expect(store.findByMessageId(key.larkAppId, store.read(key)!.messageId!)).toMatchObject(key);
+    expect(store.findByMessageId(key.larkAppId, 'missing')).toBeUndefined();
+  });
+
+  it('never follows a symlink while finding a card by message id', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    const original = store.read(key)!;
+    const otherKey = { ...key, turnId: 'om_symlink' };
+    const target = join(dir, 'outside.json');
+    writeFileSync(target, JSON.stringify({ ...original, ...otherKey, messageId: 'om_outside' }));
+    symlinkSync(target, join(store.directory, store.id(otherKey) + '.json'));
+    expect(store.findByMessageId(key.larkAppId, 'om_outside')).toBeUndefined();
+    expect(store.findByMessageId(key.larkAppId, original.messageId!)).toMatchObject(key);
+  });
+
+  it('ignores a submission for a different message or signed suggestion', async () => {
+    const next = { text: 'draft', payload: 'p', sig: 's', editable: true as const };
+    await store.update(key, finalEvent('answer'), io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    const messageId = store.read(key)!.messageId!;
+    vi.mocked(io.patch).mockClear();
+    for (const overrides of [{ messageId: 'other' }, { payload: 'other' }, { sig: 'other' }]) {
+      await store.update(key, { kind: 'next_step_sent', messageId, payload: 'p', sig: 's', prompt: 'edited', ...overrides }, io);
+    }
+    expect(store.read(key)?.nextStep).toEqual(next);
+    expect(io.patch).not.toHaveBeenCalled();
   });
 
   it('sets and clears the next-step row after completion, never by overflowing the answer', async () => {
@@ -984,6 +1249,36 @@ describe('one reply card per turn', () => {
     expect(buildTurnReplyCard(saved, presentation)).not.toContain(silentReceipt());
   });
 
+  it('shows the worktree preparation stage instead of a generic waiting label', async () => {
+    const stageKey = { ...key, turnId: 'om_worktree_stage' };
+    await store.prepare(stageKey, input);
+    await store.update(stageKey, { kind: 'stage', stage: 'worktree_preparing' }, io);
+    const saved = store.read(stageKey)!;
+    expect(saved).toMatchObject({ phase: 'working', stage: 'worktree_preparing' });
+    const bodies = progressElements(saved);
+    expect(bodies.some(element => String(element.content).includes(
+      t('worker.turn_reply_stage.worktree_preparing', undefined, 'zh'),
+    ))).toBe(true);
+  });
+
+  it('distinguishes delivered partial progress from a turn that produced no reply', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, { kind: 'progress', text: '已完成截图，正在上传' }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    const withProgress = progressElements(store.read(key)!);
+    expect(withProgress.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_progress', undefined, 'zh'),
+    ))).toBe(true);
+
+    const emptyKey = { ...key, turnId: 'om_no_progress_at_all' };
+    await store.prepare(emptyKey, input);
+    await store.update(emptyKey, { kind: 'terminal', phase: 'completed', progressDelivered: false }, io);
+    const withoutProgress = progressElements(store.read(emptyKey)!);
+    expect(withoutProgress.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_no_output', undefined, 'zh'),
+    ))).toBe(true);
+  });
+
   it('renders no reply-status body when the final was delivered as a separate message, even with a silent terminal', async () => {
     await store.update(key, { kind: 'start' }, io);
     // `botmux send` already delivered the answer externally (cli noteExternalFinal).
@@ -1298,6 +1593,30 @@ describe('one reply card per turn', () => {
     expect(thinking[0]).toMatchObject({ id: 'thinking:0', text: '同一段\n思考' });
     // The rendered panel shows the paragraph once, using the first occurrence.
     expect(processPanelContent()).toBe('💭 同一段\n思考');
+  });
+
+  it('strips stacked trailing citations and citation-before-sentinel in publicReplyCardActivity (#5562)', () => {
+    const oai = '<oai-mem-citation>\n<citation_entries>MEMORY.md:10</citation_entries>\n<rollout_ids>1</rollout_ids>\n</oai-mem-citation>';
+    const trae = '<trae-mem-citation>\n<citation_entries>MEMORY.md:12</citation_entries>\n<rollout_ids>2</rollout_ids>\n</trae-mem-citation>';
+
+    const activity = publicReplyCardActivity([
+      { kind: 'text', text: `${trae}\n\nBOTMUX_NOTHING_TO_SEND` },
+      { kind: 'text', text: `阶段一\n\n${oai}${trae}` },
+      { kind: 'text', text: `阶段二\n\n${trae}\n\nBOTMUX_NOTHING_TO_SEND` },
+    ], true, true);
+    expect(activity).toEqual([
+      { kind: 'thinking', id: 'thinking:1', text: '阶段一' },
+      { kind: 'thinking', id: 'thinking:2', text: '阶段二' },
+    ]);
+
+    // Adopt mode (stripSentinels=false) still removes stacked trailing envelopes
+    // while preserving literal sentinel lines verbatim.
+    const adoptActivity = publicReplyCardActivity([
+      { kind: 'text', text: `阶段三\n\nBOTMUX_NOTHING_TO_SEND\n\n${oai}\n${trae}` },
+    ], true, false);
+    expect(adoptActivity).toEqual([
+      { kind: 'thinking', id: 'thinking:0', text: '阶段三\n\nBOTMUX_NOTHING_TO_SEND' },
+    ]);
   });
 
   it('serializes independent publishers and fences progress after final delivery', async () => {

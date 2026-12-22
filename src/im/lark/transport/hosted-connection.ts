@@ -17,6 +17,10 @@ import {
   type HostedLarkEnvelope,
   type ParsedHostedLarkEnvelope,
 } from '../hosted/hosted-delivery.js';
+import {
+  hostedTunnelSnapshotConnected,
+  type HostedTunnelStateSnapshot,
+} from '../hosted/tunnel-state.js';
 
 const HOSTED_CARD_MACHINE_BUDGET_MS = 2_200;
 const HOSTED_CARD_OUTER_BUDGET_MS = 2_250;
@@ -51,8 +55,19 @@ export function hostedIngressTurnSourceRef(): string | undefined {
   return ingressObservation.getStore()?.turnSourceRef;
 }
 
+/**
+ * Run work that is not part of the current hosted delivery. An approver's grant
+ * card click replays the requester's held message; that message must not
+ * inherit the click's platform turn, which belongs to the approver.
+ */
+export function runOutsideHostedIngress<T>(work: () => T): T {
+  return ingressObservation.exit(work);
+}
+
 export interface HostedConnectionOptions {
   appId: string;
+  /** Exact hosted platform origin; snapshots for siblings are ignored. */
+  platformUrl: string;
   eventDispatcher: EventDispatcher;
   credentialProvider?: HostedCredentialProvider;
   generationProvider?: HostedGenerationProvider;
@@ -61,7 +76,12 @@ export interface HostedConnectionOptions {
   openApiBaseUrl?: string;
   lifecycle?: {
     onReady?: () => void;
-    onReconnecting?: () => void;
+    /**
+     * Optional only for hosted data-path outages; direct WS callers pass no argument.
+     * `connectedAnchor` is the last confirmed-connected state start, used by the
+     * ingress tracker only when no frame/checkpoint boundary is available.
+     */
+    onReconnecting?: (outageSince?: number, connectedAnchor?: number) => void;
     onReconnected?: () => void;
     onRestarting?: () => void;
   };
@@ -94,6 +114,17 @@ function innerEventAppId(event: Record<string, unknown>): unknown {
 
 export class HostedConnection implements LarkConnection {
   private closed = false;
+  private readonly platformUrl: string;
+  private tunnelSnapshot?: HostedTunnelStateSnapshot;
+  private everConnected = false;
+  private readyNotified = false;
+  private transportInterrupted = false;
+  /** Timestamp of the start of the current/last confirmed-connected episode. */
+  private connectedSince?: number;
+  /** Whether an interrupt boundary was already forwarded for this episode. */
+  private episodeBoundarySent = false;
+  /** Earliest boundary timestamp forwarded in the current interrupt episode. */
+  private episodeBoundarySince?: number;
   private activeDomain: string;
   private readonly startedAt: number;
   private lastInboundAt: number | null = null;
@@ -109,15 +140,13 @@ export class HostedConnection implements LarkConnection {
   constructor(private readonly options: HostedConnectionOptions) {
     this.now = options.now ?? Date.now;
     this.startedAt = this.now();
+    this.platformUrl = normalizeOpenApiBaseUrl(options.platformUrl);
     this.activeDomain = sdkDomain(options.brand ?? 'feishu', options.openApiBaseUrl);
-    this.health = { state: 'connected', since: this.startedAt, attempts: 1, lastInboundAt: null };
+    this.health = { state: 'connecting', since: this.startedAt, attempts: 0, lastInboundAt: null };
     this.unregisterHealth = registerLarkConnectionHealth(options.appId, () => ({ ...this.health }));
     hostedConnections.set(options.appId, this);
-    // The local ingress listener is ready synchronously. Platform registration
-    // controls whether deliveries arrive; no local Feishu socket is constructed.
-    queueMicrotask(() => {
-      if (!this.closed) options.lifecycle?.onReady?.();
-    });
+    // No synthetic ready edge: readiness must follow a real Dashboard snapshot.
+    // Otherwise startup recovery can finish while the hosted platform is offline.
   }
 
   getActiveDomain(): string {
@@ -134,11 +163,193 @@ export class HostedConnection implements LarkConnection {
   }
 
   getConnectionStatus(): WSConnectionStatus {
+    const state = this.closed
+      ? 'idle'
+      : this.health.state === 'connected'
+        ? 'connected'
+        : this.health.state === 'connecting'
+          ? 'connecting'
+          : this.health.state === 'failed'
+            ? 'failed'
+            : 'reconnecting';
     return {
-      state: this.closed ? 'idle' : 'connected',
-      reconnectAttempts: 0,
+      state,
+      reconnectAttempts: this.health.attempts,
       lastConnectTime: this.startedAt,
     };
+  }
+
+  applyTunnelState(snapshot: HostedTunnelStateSnapshot): 'applied' | 'stale' | 'wrong_platform' {
+    if (this.closed) return 'stale';
+    if (snapshot.platformUrl !== this.platformUrl) return 'wrong_platform';
+    const previous = this.tunnelSnapshot;
+    if (previous?.tunnelId === snapshot.tunnelId && snapshot.revision <= previous.revision) return 'stale';
+    const missedTransition = !!previous && (previous.tunnelId !== snapshot.tunnelId
+      || snapshot.revision > previous.revision + 1);
+    const wasConnected = previous ? hostedTunnelSnapshotConnected(previous) : false;
+    const connected = hostedTunnelSnapshotConnected(snapshot);
+    this.tunnelSnapshot = snapshot;
+
+    const contiguous = !missedTransition;
+
+    if (!previous) {
+      // A daemon can start long after the current tunnel. An initial online
+      // snapshot drives only the ordinary startup onReady pass. An initial
+      // offline snapshot must instead arm a startup outage so the first real
+      // registered/connected edge cannot silently skip that recovery window.
+      this.everConnected = connected;
+      this.transportInterrupted = false;
+      this.updateTunnelHealth(snapshot);
+      if (connected) this.notifyTunnelConnected();
+      else this.beginInterrupt(this.snapshotBoundary(snapshot) ?? this.startedAt);
+      return 'applied';
+    }
+
+    if (!connected) {
+      if (wasConnected) {
+        // Fresh connected -> offline edge.
+        this.markTunnelInterrupted(this.resolveInterruptBoundary(snapshot, contiguous));
+      } else {
+        // Offline -> offline: keep health current, but a later snapshot may reveal
+        // an earlier control/data outage start; merge that earlier evidence (min).
+        this.updateTunnelHealth(snapshot);
+        this.forwardBoundary(this.snapshotBoundary(snapshot));
+      }
+      return 'applied';
+    }
+
+    if ((this.everConnected || this.transportInterrupted) && (!wasConnected || missedTransition)) {
+      // If the disconnect POST was lost but a later connected replay arrived,
+      // reconstruct the edge before recovery. Otherwise ingress-gap sees only a
+      // no-op connected callback and has no outage window to scan.
+      if (!this.transportInterrupted) {
+        this.markTunnelInterrupted(this.resolveInterruptBoundary(snapshot, contiguous));
+      } else {
+        // Already interrupting: a recovery snapshot may carry earlier evidence.
+        this.forwardBoundary(this.snapshotBoundary(snapshot));
+      }
+      this.notifyTunnelConnected();
+      return 'applied';
+    }
+
+    this.everConnected = true;
+    this.transportInterrupted = false;
+    this.updateTunnelHealth(snapshot);
+    return 'applied';
+  }
+
+  /** Earliest authoritative outage timestamp carried by a snapshot. */
+  private snapshotBoundary(snapshot: HostedTunnelStateSnapshot): number | undefined {
+    const authoritative = [snapshot.controlOutageSince, snapshot.dataOutageSince]
+      .filter((x): x is number => typeof x === 'number');
+    return authoritative.length ? Math.min(...authoritative) : undefined;
+  }
+
+  /**
+   * Choose the boundary timestamp for an interrupt edge.
+   *
+   * A contiguous observed data outage with an explicit `dataOutageSince` keeps
+   * that precise start (avoid widening a quiet bot's window to its old connected
+   * anchor). In every ambiguous case (revision/tunnel gap, control-only disconnect
+   * without a data T) use the earliest reliable evidence: the revealed data T and
+   * the last confirmed-connected anchor. The anchor is immune to a late real-time
+   * delivery advancing the mutable `lastInboundAt` after the hidden disconnect.
+   */
+  private resolveInterruptBoundary(
+    snapshot: HostedTunnelStateSnapshot,
+    contiguous: boolean,
+  ): number | undefined {
+    const { controlOutageSince: controlT, dataOutageSince: dataT } = snapshot;
+    // The Dashboard-recorded control disconnect time is fixed in the payload and
+    // therefore immune to health/delivery IPC reordering. It is precise enough to
+    // suppress sub-2-minute blips even after a long connected episode; merge an
+    // overlapping earlier data outage start.
+    if (controlT !== undefined) {
+      return dataT !== undefined ? Math.min(controlT, dataT) : controlT;
+    }
+    // Older Dashboard without controlOutageSince: a contiguous pure-data edge keeps
+    // its precise data T. Control-only edges and ambiguous gaps stay conservative
+    // with the ordering-immune connected anchor, merging a revealed earlier data T.
+    if (contiguous && dataT !== undefined) return dataT;
+    const evidence = [dataT, this.connectedSince].filter((x): x is number => typeof x === 'number');
+    return evidence.length ? Math.min(...evidence) : undefined;
+  }
+
+  /**
+   * Forward an outage boundary to the dispatcher. The first edge always notifies
+   * (it also re-arms primary recovery); later evidence is forwarded only when it
+   * widens the window (strictly earlier), so redundant snapshots do not abort a
+   * running backfill. `connectedAnchor` is the last confirmed-connected start and
+   * is only used by the dispatcher when no frame/checkpoint boundary exists.
+   */
+  private forwardBoundary(since: number | undefined): void {
+    const anchor = this.connectedSince;
+    if (!this.episodeBoundarySent) {
+      this.episodeBoundarySent = true;
+      this.episodeBoundarySince = since;
+      this.options.lifecycle?.onReconnecting?.(since, anchor);
+      return;
+    }
+    if (since !== undefined
+      && (this.episodeBoundarySince === undefined || since < this.episodeBoundarySince)) {
+      this.episodeBoundarySince = since;
+      this.options.lifecycle?.onReconnecting?.(since, anchor);
+    }
+  }
+
+  /** First interrupt edge for an episode that had no prior connected snapshot. */
+  private beginInterrupt(outageSince?: number): void {
+    this.transportInterrupted = true;
+    this.health.attempts += 1;
+    this.updateTunnelHealth({ state: 'reconnecting', dataState: 'reconnecting', dataOutageSince: outageSince });
+    this.forwardBoundary(outageSince);
+  }
+
+  private notifyTunnelConnected(): void {
+    if (this.closed) return;
+    this.everConnected = true;
+    this.transportInterrupted = false;
+    this.connectedSince = this.now();
+    // Recovery closes the interrupt episode; a later outage starts fresh.
+    this.episodeBoundarySent = false;
+    this.episodeBoundarySince = undefined;
+    if (this.tunnelSnapshot) this.updateTunnelHealth(this.tunnelSnapshot);
+    if (!this.readyNotified) {
+      this.readyNotified = true;
+      this.options.lifecycle?.onReady?.();
+    } else {
+      this.options.lifecycle?.onReconnected?.();
+    }
+  }
+
+  private markTunnelInterrupted(outageSince?: number): void {
+    if (!this.transportInterrupted) {
+      this.transportInterrupted = true;
+      this.health.attempts += 1;
+      this.updateTunnelHealth({ state: 'reconnecting', dataState: 'reconnecting', dataOutageSince: outageSince });
+    }
+    this.forwardBoundary(outageSince);
+  }
+
+  private updateTunnelHealth(
+    snapshot: Pick<HostedTunnelStateSnapshot, 'state' | 'dataState' | 'dataOutageSince'>,
+  ): void {
+    const connected = hostedTunnelSnapshotConnected(snapshot);
+    const state: LarkConnectionHealth['state'] = connected
+      ? 'connected'
+      : snapshot.state === 'disconnected'
+        ? 'disconnected'
+        : snapshot.state === 'connecting' && !this.everConnected && !this.transportInterrupted
+          ? 'connecting'
+          : 'reconnecting';
+    if (this.health.state !== state) {
+      this.health.state = state;
+      this.health.since = this.now();
+    }
+    if (connected) {
+      this.everConnected = true;
+      this.health.attempts = Math.max(1, this.health.attempts);
+    }
   }
 
   close(_options?: { force?: boolean }): void {
@@ -288,6 +499,15 @@ export class HostedConnection implements LarkConnection {
 }
 
 const hostedConnections = new Map<string, HostedConnection>();
+
+/** Daemon IPC entry: versioned Dashboard health for this exact hosted origin. */
+export function updateHostedLarkTunnelState(
+  appId: string,
+  snapshot: HostedTunnelStateSnapshot,
+): 'applied' | 'stale' | 'wrong_platform' | 'not_found' {
+  const connection = hostedConnections.get(appId);
+  return connection ? connection.applyTunnelState(snapshot) : 'not_found';
+}
 
 /** Daemon IPC entry: the Dashboard has already verified the signed HTTP bytes. */
 export function deliverHostedLarkEnvelope(

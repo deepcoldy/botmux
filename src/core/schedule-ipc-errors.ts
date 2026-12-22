@@ -76,6 +76,41 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
     '你在本 bot 的定时任务已达上限（启用或暂停中的都算）；请先删除不再需要的任务。定时任务未创建。',
   schedule_assistant_owner_only:
     '这是个人助理模式的会话，只有助理的主人（或 bot 管理员）能在这里创建定时任务。定时任务未创建。',
+  schedule_delegation_disabled:
+    '本轮不是由本 bot 管理员（真人）直接发起的（例如由其他机器人的消息触发），这类回合需要宿主授权才能创建定时任务，'
+    + '而宿主没有开启可用的授权；定时任务未创建。可由管理员本人在会话里创建；或由宿主管理员配置 '
+    + 'scheduleDelegation.botTurnFollowUpGrants（让本 bot 在机器人触发的回合里给自己建一次性跟进），'
+    + '或开启跨 Bot 委托（createEnabled，只对携带委托的那次派单回合有效）。',
+  schedule_delegation_missing:
+    '本轮不是由本 bot 管理员（真人）直接发起的，也没有携带可用的 schedule:create 委托'
+    + '（委托只对携带它的那次派单回合有效，普通 @ 消息、回报和后续回合都不带）；定时任务未创建。'
+    + '需要在这类回合给自己建跟进时，请宿主管理员配置 scheduleDelegation.botTurnFollowUpGrants。',
+  schedule_delegation_target_identity_isolation_required:
+    '本 bot 没有启用完整的 triggerUserAuth 身份隔离（也不是完整原生模式），无法保证委托或跟进任务不继承旧会话的个人凭据；'
+    + '定时任务未创建。',
+  schedule_bot_turn_follow_up_disabled:
+    '创建期间宿主撤销或关闭了本 bot 的机器人回合跟进授权；定时任务未创建。',
+  schedule_bot_turn_follow_up_scope_invalid:
+    '机器人触发的回合只能给本 bot 建一次性跟进：当前群、当前话题（或群顶层）、与会话完全相同的工作目录；'
+    + '不支持跨群、新话题、跟随话题、本地投递、个人投递、日历、until-done 或通知设置。定时任务未创建。',
+  schedule_bot_turn_follow_up_requires_once:
+    '机器人触发的回合只能建一次性跟进（例如 "in 2h" 或具体时间），不接受 cron 或 interval。定时任务未创建。',
+  schedule_bot_turn_follow_up_in_past:
+    '跟进的执行时间已经过去；请换一个将来的时间。定时任务未创建。',
+  schedule_bot_turn_follow_up_horizon_exceeded:
+    '跟进超出宿主允许的最远时间（默认 24 小时，宿主可用 botTurnFollowUpMaxDelayMinutes 调整，最多 7 天）；'
+    + '请缩短延迟。定时任务未创建。',
+  schedule_bot_turn_follow_up_identity_unresolved:
+    '无法在本 bot 应用下解析跟进授权登记的控制人身份；定时任务未创建，请稍后重试或请宿主管理员核对授权配置。',
+  schedule_bot_turn_follow_up_managed_only:
+    '本 bot 处于完整原生模式；机器人回合跟进只在受管模式（完整 triggerUserAuth 身份隔离）下可用，'
+    + '因为原生模式会把控制人发布为执行人，而跟进必须匿名执行。定时任务未创建。',
+  schedule_bot_turn_follow_up_controller_denied:
+    '跟进授权登记的控制人已不是本 bot 管理员，或不在当前群里；定时任务未创建。',
+  schedule_bot_turn_follow_up_revoked:
+    '创建期间跟进授权被修改（换了授权或控制人）；本次没有创建任务，请重新执行。',
+  schedule_bot_turn_follow_up_task_limit:
+    '本轮创建的跟进已达上限（默认每轮 1 个，删除任务不会退回额度）；定时任务未创建。',
   silent_message_listener:
     '来源群已设置静默执行，不能把定时任务投到来源群；任务需要定时发往其他群时请显式指定 --chat-id。定时任务未创建。',
 };

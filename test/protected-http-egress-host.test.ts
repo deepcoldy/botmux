@@ -18,6 +18,9 @@ import {
   normalizeProtectedHttpEgressPolicy,
   protectedHttpEgressPolicyDigest,
 } from '../src/core/protected-http-egress.js';
+import { bytedcliLoopbackServices, resolveProtectedExecutionPeer } from '../src/core/bytedcli-protected-loopback.js';
+import type { IncomingMessage } from 'node:http';
+import type { DaemonSession } from '../src/core/types.js';
 
 const policy = normalizeProtectedHttpEgressPolicy({
   id: 'fixture.items.write.v1',
@@ -224,6 +227,15 @@ describe('session protected HTTP egress host', () => {
     expect(existsSync(authPath)).toBe(false);
   });
 
+  it('revokes its live proof as soon as close begins or another socket replaces it', async () => {
+    const {host}=await start();
+    expect(host.isLive()).toBe(true);
+    const closing=host.close();expect(host.isLive()).toBe(false);await closing;
+    const next=await start();expect(next.host.isLive()).toBe(true);
+    renameSync(next.host.socketPath,join(next.socketDir,'old.sock'));
+    expect(next.host.isLive()).toBe(false);
+  });
+
   it('preserves authentication already rotated by a successor', async () => {
     const { host } = await start();
     const authPath = protectedHttpEgressAuthTokenPath(host.socketPath);
@@ -340,6 +352,35 @@ describe('session protected HTTP egress host', () => {
       decision: 'deny',
       status: 403,
     });
+  });
+
+  it.each(['current-actor', 'current-execution-identity'])('forwards and authenticates the session access key for %s', async serviceId => {
+    const upstream = new HttpServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const result = await resolveProtectedExecutionPeer(req, Buffer.concat(chunks), 'session-a', serviceId, () => ds);
+      res.writeHead(result.ok ? 200 : 403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: result.ok, peer: result.ok ? result.peer : undefined,
+        accessKey: req.headers['x-botmux-lark-session'] }));
+    });
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>(resolve => upstream.close(() => resolve())));
+    const port = (upstream.address() as { port: number }).port;
+    const secret = 'ab'.repeat(32), peer = { pid: process.pid, procStart: '123456' };
+    const ds = { workerGeneration: 7, worker: { pid: 123, killed: false },
+      protectedLoopbackProxyAttestation: { secret, workerGeneration: 7 },
+      managedTurnOrigin: { turnId: 'turn-a', dispatchAttempt: 3 } } as unknown as DaemonSession;
+    const service = bytedcliLoopbackServices(port).find(item => item.id === serviceId)!;
+    const { host, auth } = await start({ loopbackServices: [service],
+      loopbackProxyAttestation: { secret, sessionId: 'session-a', workerGeneration: 7,
+        currentTurn: () => ({ turnId: 'turn-a', dispatchAttempt: 3 }) } });
+    const response = await unixHttpRequest(host.socketPath, 'POST', service.path, {
+      'content-type': 'application/json', 'x-botmux-egress-auth': auth,
+      'x-botmux-loopback-service': serviceId, 'x-botmux-lark-session': 'fixture-access-key',
+      'x-botmux-loopback-peer-pid': String(peer.pid), 'x-botmux-loopback-peer-start': peer.procStart,
+    }, Buffer.from('{"sessionId":"session-a"}'));
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body.toString())).toEqual({ ok: true, peer, accessKey: 'fixture-access-key' });
   });
 
   it('forwards only the configured local service route and its declared headers with a Darwin microsecond peer', async () => {

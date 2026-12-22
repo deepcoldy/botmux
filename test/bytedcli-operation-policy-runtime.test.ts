@@ -27,8 +27,8 @@ async function setup() {
  let onAudit:((record: any) => Promise<void>) | undefined;
  const dispatches:string[]=[], audit:any[]=[], invocations:string[][]=[];
  const start = readProcessStartIdentity(process.pid)!;
- const ds:any={session:{sessionId:'runtime',status:'active',backendType:'pty'},larkAppId:'cli_runtime',chatId:'oc_runtime',workerGeneration:1,
-  worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'pty',workerGeneration:1,cliPid:process.pid,cliProcStart:start},
+ const ds:any={session:{sessionId:'runtime',status:'active',backendType:'tmux'},larkAppId:'cli_runtime',chatId:'oc_runtime',workerGeneration:1,
+  worker:{pid:process.pid,killed:false},localProcessAttestation:{backendType:'tmux',workerGeneration:1,cliPid:process.pid,cliProcStart:start},
   managedTurnOrigin:{capability:'ca'.repeat(32),turnId:'turn',identityTurnId:'identity',trustedCaller:{senderType:'user',requestUserOpenId:'ou_person'},preexistingProcessIdentities:[`${process.pid}:${start}`]}};
  const deps:BytedcliAuthorityDependencies={daemonBootId:'boot',dataDir:root,findSession:id=>id==='runtime'?ds:undefined,policy:()=>policy,
   operationPolicy:reader,contains:()=>true,canTalk:()=>true,identity:async(_app,id)=>{identityLookups++;return {openId:id,type:'user',email:'person@example.test'};},unionIdentity:async()=>undefined,schedule:()=>undefined,authEpoch:()=>0,bindingKey:()=>undefined};
@@ -62,7 +62,7 @@ describe('hot host policy through real authority, credentials and executor', () 
   s.setCustom('bot',[{...declaration,effect:'write'}]);
   expect(await s.execute(parseBytedcliOperation(['codebase','repo','list']),'configured-write'))
    .toMatchObject({outcome:'completed',operationEffect:'write',effectiveIdentity:{kind:'machine'}});
-  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['result','read'],['intent','write'],['result','write']]);
+  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','read'],['result','read'],['intent','write'],['result','write']]);
  });
  it('denies configured native calls before mint when the original host identity rule forbids them',async()=>{
   const s=await setup();s.setGlobal({'codebase.repo.list':'deny'});
@@ -83,13 +83,13 @@ describe('hot host policy through real authority, credentials and executor', () 
   expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);expect(s.audit).toEqual([]);
   expect(await s.execute(parseBytedcliOperationForRequest(argv('HGET')),'cache-hget'))
    .toMatchObject({outcome:'completed',operationEffect:'read',effectiveIdentity:{kind:'machine'}});
-  expect(s.dispatches).toEqual(['machine']);expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['result','read']]);
+  expect(s.dispatches).toEqual(['machine']);expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','read'],['result','read']]);
 
   s.setCustom('bot',[{path:['rds','db','query'],rule:'machine',parameters:{flags:[{name:'--region',type:'string',required:true,choices:['cn']}],
    positionals:[{name:'database',type:'string',required:true},{name:'sql',type:'string',required:true}]},effect:'read'}]);
   expect(await s.execute(parseBytedcliOperationForRequest(['rds','db','query','--region','cn','ecom_market_pick','DELETE FROM items']),'rds-delete'))
    .toMatchObject({outcome:'rejected',errorCode:'unsupported_operation'});
-  expect(s.minted).toEqual(['machine']);expect(s.dispatches).toEqual(['machine']);expect(s.audit).toHaveLength(1);
+  expect(s.minted).toEqual(['machine']);expect(s.dispatches).toEqual(['machine']);expect(s.audit).toHaveLength(2);
  });
  it('audits an effect-only unknown declaration as write-like without replacing the native grammar',async()=>{
   const s=await setup();s.setCustom('bot',[{path:['codebase','repo','list'],rule:'machine',effect:'unknown'}]);
@@ -105,9 +105,9 @@ describe('hot host policy through real authority, credentials and executor', () 
   expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);
   const checked=await s.execute(parseBytedcliOperation(['new-service','inspect','--id','3','--check-only']),'checked');
   expect(checked).toMatchObject({outcome:'completed',operationEffect:'read',effectiveIdentity:{kind:'machine'}});
-  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['result','read']]);
+  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','read'],['result','read']]);
   expect(await s.execute(parseBytedcliOperation(['new-service','inspect','--id','3']),'submitted')).toMatchObject({outcome:'completed',operationEffect:'write'});
-  expect(s.audit.slice(1).map(r=>[r.phase,r.effect])).toEqual([['intent','write'],['result','write']]);
+  expect(s.audit.slice(2).map(r=>[r.phase,r.effect])).toEqual([['intent','write'],['result','write']]);
  });
  it('executes declared boolean true as a switch and false by omission without stray positionals',async()=>{
   const s=await setup();s.setCustom('bot',[schema]);
@@ -183,7 +183,7 @@ describe('hot host policy through real authority, credentials and executor', () 
  });
  it('actor-read uses the officially matched personal grant and cannot fall back',async()=>{
   const s=await setup();s.setGlobal({'codebase.mr.list':'actor'});const result=await s.execute();expect(result.outcome).toBe('completed');
-  expect(s.dispatches).toEqual(['person@example.test']);expect(s.identityLookups()).toBe(1);expect(s.audit).toHaveLength(1);expect(s.audit[0]).toMatchObject({effect:'read',phase:'result'});expect(s.audit.some(row=>row.phase==='intent')).toBe(false);
+  expect(s.dispatches).toEqual(['person@example.test']);expect(s.identityLookups()).toBe(1);expect(s.audit.map(row=>[row.phase,row.effect])).toEqual([['intent','read'],['result','read']]);
   s.grant(false);expect((await s.execute(read(),'no-grant')).errorCode).toBe('actor_auth_required');expect(s.dispatches).toHaveLength(1);
   s.grant(true);s.official('wrong@example.test');expect((await s.execute(read(),'wrong-account')).errorCode).toBe('actor_identity_unverified');expect(s.dispatches).toHaveLength(1);expect(s.minted).not.toContain('machine');
  });
@@ -211,11 +211,11 @@ describe('hot host policy through real authority, credentials and executor', () 
   const s=await setup();s.onRun(async()=>{s.setGlobal({'codebase.mr.close':'deny'});return {...empty,stdout:Buffer.from('secret-result')};});
   const result=await s.execute(write());expect(result.outcome).toBe('write_outcome_unknown');expect(result.stdoutBase64).toBe('');expect(s.dispatches).toHaveLength(1);
  });
- it('actor-read retains read concurrency, failed exit and timeout semantics without write intent',async()=>{
+ it('actor-read retains read concurrency, failed exit and timeout semantics with durable call intent',async()=>{
   const s=await setup();s.setBot({'codebase.mr.list':'actor'});const gate=deferred(),entered=deferred();let active=0;
   s.onRun(async()=>{if(++active===4)entered.release();await gate.promise;return {...empty,exitCode:9};});
   const pending=Array.from({length:4},(_,i)=>s.execute(read(),`read-${i}`));await entered.promise;gate.release();
-  expect((await Promise.all(pending)).every(result=>result.outcome==='failed'&&result.errorCode==='upstream_failed')).toBe(true);expect(s.audit.some(row=>row.phase==='intent')).toBe(false);
+  expect((await Promise.all(pending)).every(result=>result.outcome==='failed'&&result.errorCode==='upstream_failed')).toBe(true);expect(s.audit.filter(row=>row.phase==='intent')).toHaveLength(4);expect(s.audit.every(row=>row.effect==='read')).toBe(true);
   s.onRun(async()=>{throw new BytedcliBrokerError('timeout');});expect((await s.execute(read(),'timeout')).outcome).toBe('rejected');
  });
  it('rejects forged host write→machine and actor-read without verified actor before leases',async()=>{

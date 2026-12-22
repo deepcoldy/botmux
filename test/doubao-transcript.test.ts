@@ -32,9 +32,9 @@ import { legacyDoubaoReply, legacyReplySnapshot } from '../src/services/doubao-l
 import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/doubao-export-json.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
-import { CodexBridgeQueue, wholeInputHash } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, wholeInputHash, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
-import { readBridgeTurnJournal, writeBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
+import { readBridgeTurnJournal, writeBridgeTurnJournal, type DoubaoExportJournalCall } from '../src/services/bridge-turn-journal.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID = '38459999999999999';
@@ -150,6 +150,448 @@ describe('Doubao export recovery authority', () => {
     expect(stripDoubaoExportToolStatus('已完成以下改动\n- a\n\n结论', 1)).toBe('已完成以下改动\n- a\n\n结论');
     // Nothing left after the status lines: keep the original rather than send an empty reply.
     expect(stripDoubaoExportToolStatus('已使用相关工具\n\n   ', 1)).toBe('已使用相关工具\n\n   ');
+  });
+
+  it('recognises the description-less Doubao 2.41.1 built-in tool status lines', () => {
+    const statuses = [
+      '搜索 3 个关键词，参考 8 篇资料',
+      '已切换到设备 · dev-laptop',
+      '已查找文件内容 "quota" in /workspace/demo/src',
+      '读取文件片段',
+    ];
+    const answer = '最终回答第一行\n最终回答第二行';
+    expect(stripDoubaoExportToolStatus([...statuses, answer].join('\n\n'), statuses.length)).toBe(answer);
+
+    // Grep content search has the same literal dot-directory exemption as Glob.
+    for (const path of ['.', '..', '/workspace/demo/.', '/workspace/demo/..']) {
+      for (const suffix of ['', '  ']) {
+        const exported = `已查找文件内容 "quota" in ${path}${suffix}\n\n答`;
+        expect(stripDoubaoExportToolStatus(exported, 1)).toBe('答');
+      }
+    }
+    // Sentence punctuation still vetoes every newly broadened status shape,
+    // including when trailing spaces try to hide it from the end-of-line check.
+    for (const status of [
+      '搜索 3 个关键词，参考 8 篇资料。',
+      '已切换到设备 · dev-laptop.',
+      '已切换到设备 · dev。',
+      '已查找文件内容 "quota" in /workspace/demo/src。',
+      '已查找文件内容 "quota" in /workspace/demo/src.',
+      '已阅读内容: https://example.com/a。',
+      '读取文件片段。',
+    ]) {
+      for (const suffix of ['', '  ']) {
+        const exported = `${status}${suffix}\n\n真正的回答`;
+        expect(stripDoubaoExportToolStatus(exported, 1)).toBe(exported);
+        expect(stripDoubaoExportToolStatus(exported, 1, [], [{ id: 'status' }])).toBe(exported);
+      }
+    }
+  });
+
+  it('strips Doubao 2.41.1 verbatim tool descriptions using observed anchors', () => {
+    const d1 = '打印工作目录及相关环境变量名（只读）';
+    const d2 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
+    const d3 = '读取 package.json 的 version 字段（只读）';
+    const answer = '测试完成（全程只读）。\n\n结论：一切正常。';
+
+    // Single tool call.
+    const one = `${d1}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(one, 1, [d1])).toBe(answer);
+    // Multi tool call in call order, exactly the 2.41.1 export shape.
+    const many = `${d2}\n\n${d3}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(many, 2, [d2, d3])).toBe(answer);
+    // Count and descriptions agree; the descriptions are trimmed before compare.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${answer}`, 1, [`  ${d1}  `])).toBe(answer);
+    // Restored state: count is 0 but descriptions survive, so anchors alone bound it.
+    expect(stripDoubaoExportToolStatus(many, 0, [d2, d3])).toBe(answer);
+    // Duplicate descriptions from distinct call ids are both consumed.
+    const dup = `${d1}\n\n${d1}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(dup, 2, [d1, d1])).toBe(answer);
+    // Restart fallback (count 0) keeps per-call multiplicity: the value set is
+    // de-duplicated for membership, but the strip bound must still consume both
+    // identical paragraphs rather than leaking the second one.
+    expect(stripDoubaoExportToolStatus(dup, 0, [d1, d1])).toBe(answer);
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1}`, 0, [d1, d1])).toBe(`${d1}\n\n${d1}`);
+  });
+
+  it('strips restored-plus-live description paragraphs after a restart that keeps making calls', () => {
+    // Regression: restoreQuestions keeps restored descriptions but leaves
+    // liveCount at 0; a later distinct call raises the live count to 1. The
+    // whole-turn export still leads with BOTH paragraphs, so the worker must
+    // bound the strip by the unified total count (restored + live), not the
+    // live-only count. Covers distinct and equal description text.
+    const dRestored = '恢复前的只读检查';
+    const dLive = '恢复后的只读检查';
+    const answer = '最终回答';
+
+    for (const liveDescription of [dLive, dRestored]) {
+      const root = mkdtempSync(join(tmpdir(), 'doubao-restore-mix-'));
+      const trajectory = join(root, 'trajectory.jsonl');
+      const request = { role: 'user', content: '跑一个检查' };
+      const restoredCall = {
+        role: 'assistant', content: '',
+        tool_calls: [{ id: 'c-old', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ command: 'echo old', description: dRestored }) } }],
+      };
+      const content = [JSON.stringify(request), JSON.stringify(restoredCall), ''].join('\n');
+      writeFileSync(trajectory, content);
+      const old = new Date('2026-12-01T12:00:00Z');
+      utimesSync(trajectory, old, old);
+
+      const turn = { turnId: 't-restore-mix', started: true, nativeInputText: '跑一个检查' } as unknown as CodexPendingTurn;
+      const tools = new DoubaoTurnTools();
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content));
+      expect(tools.count(turn)).toBe(0);
+      expect(tools.totalCount(turn)).toBe(1);
+
+      // A new, distinct call observed after reattach.
+      tools.observe(turn, [
+        { kind: 'tool_call', id: 'c-new', name: 'Bash', args: '{}', toolDescription: liveDescription },
+      ]);
+      expect(tools.count(turn)).toBe(1);
+      expect(tools.totalCount(turn)).toBe(2);
+      expect(tools.descriptions(turn)).toEqual([dRestored, liveDescription]);
+
+      const exportResponse = `${dRestored}\n\n${liveDescription}\n\n${answer}`;
+      // Worker settle wiring passes totalCount; the live-only count would leak.
+      expect(stripDoubaoExportToolStatus(exportResponse, tools.totalCount(turn), tools.descriptions(turn))).toBe(answer);
+      expect(stripDoubaoExportToolStatus(exportResponse, tools.count(turn), tools.descriptions(turn))).not.toBe(answer);
+    }
+  });
+
+  it('isolates export counts to the current occurrence when the same request was finalized and repeated', () => {
+    // Regression: a prior turn with the identical request text already reached
+    // assistant_final, then the user submits the same request again and the
+    // current turn has one call. The restore window can contain both; the export
+    // strip bound must count only the current occurrence, otherwise the too-large
+    // count trips the all-or-nothing guard and leaks the current status line.
+    const root = mkdtempSync(join(tmpdir(), 'doubao-repeat-turn-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = { role: 'user', content: '同一个请求' };
+    const oldCall = {
+      role: 'assistant', content: '',
+      tool_calls: [{ id: 'c-old', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ description: '旧轮描述' }) } }],
+    };
+    const oldFinal = { role: 'assistant', content: '旧轮最终回答' };
+    const currentCall = {
+      role: 'assistant', content: '',
+      tool_calls: [{ id: 'c-cur', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ description: '当前轮描述' }) } }],
+    };
+    const rows = [JSON.stringify(request), JSON.stringify(oldCall), JSON.stringify(oldFinal),
+      JSON.stringify(request), JSON.stringify(currentCall), ''].join('\n');
+    writeFileSync(trajectory, rows);
+    const old = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, old, old);
+
+    const turn = { turnId: 't-repeat', started: true, nativeInputText: '同一个请求' } as unknown as CodexPendingTurn;
+    const tools = new DoubaoTurnTools();
+    tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(rows));
+
+    expect(tools.totalCount(turn)).toBe(1);
+    expect(tools.descriptions(turn)).toEqual(['当前轮描述']);
+    const currentExport = '当前轮描述\n\n当前轮最终回答';
+    expect(stripDoubaoExportToolStatus(currentExport, tools.totalCount(turn), tools.descriptions(turn))).toBe('当前轮最终回答');
+  });
+
+  it('restores full export metadata beyond the bounded question window without double counting', () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-checkpoint-window-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = '长回合检查';
+    const early = { kind: 'tool_call', id: 'early', name: 'Read', args: '{}', toolDescription: '早期描述' } as const;
+    const late = { kind: 'tool_call', id: 'late', name: 'Read', args: '{}', toolDescription: '后期描述' } as const;
+    const nativeCall = (entry: typeof early | typeof late) => JSON.stringify({
+      role: 'assistant', content: '', tool_calls: [{ id: entry.id, function: {
+        name: entry.name, arguments: JSON.stringify({ description: entry.toolDescription }),
+      } }],
+    }) + '\n';
+    const content = JSON.stringify({ role: 'user', content: request }) + '\n'
+      + nativeCall(early)
+      + JSON.stringify({ role: 'tool', tool_call_id: early.id, content: 'x'.repeat(2 * 1024 * 1024) }) + '\n'
+      + nativeCall(late);
+    writeFileSync(trajectory, content);
+    const old = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, old, old);
+    const turn = { turnId: 'long-turn', started: true, nativeInputText: request } as unknown as CodexPendingTurn;
+    const frontier = Buffer.byteLength(content);
+
+    const live = new DoubaoTurnTools();
+    live.observe(turn, [early, late]);
+    const checkpoint = live.exportCheckpoint(turn, frontier)!;
+    expect(checkpoint.calls).toEqual([
+      { id: early.id, description: early.toolDescription },
+      { id: late.id, description: late.toolDescription },
+    ]);
+
+    const restored = new DoubaoTurnTools();
+    restored.restoreQuestions(turn, trajectory, 0, frontier);
+    expect(restored.totalCount(turn)).toBe(1);
+    expect(restored.descriptions(turn)).toEqual([late.toolDescription]);
+    restored.restoreExport(turn, checkpoint, frontier);
+    expect(restored.totalCount(turn)).toBe(2);
+    expect(restored.descriptions(turn)).toEqual([early.toolDescription, late.toolDescription]);
+    const exported = `${early.toolDescription}\n\n${late.toolDescription}\n\n最终回答`;
+    expect(stripDoubaoExportToolStatus(exported, restored.totalCount(turn), restored.descriptions(turn))).toBe('最终回答');
+
+    // A replay after restore may pass the bounded `seen` map, but the durable
+    // whole-turn id set still prevents export count/description duplication.
+    restored.observe(turn, [early, late]);
+    expect(restored.totalCount(turn)).toBe(2);
+    expect(restored.descriptions(turn)).toEqual([early.toolDescription, late.toolDescription]);
+
+    const legacy = new DoubaoTurnTools();
+    legacy.restoreQuestions(turn, trajectory, 0, frontier);
+    legacy.restoreExport(turn, { ...checkpoint, trajectoryOffset: frontier - 1 }, frontier);
+    expect(legacy.totalCount(turn)).toBe(1);
+    expect(legacy.descriptions(turn)).toEqual([late.toolDescription]);
+  });
+
+  it.each(['request echo', 'native final'] as const)('durable export state survives a bounded-scan %s reset', boundary => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-checkpoint-boundary-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = '同一轮请求';
+    const call = { kind: 'tool_call', id: 'call-1', name: 'Read', args: '{}', toolDescription: '当前轮描述' } as const;
+    const content = JSON.stringify({ role: 'user', content: request }) + '\n'
+      + JSON.stringify({ role: 'assistant', content: '', tool_calls: [{ id: call.id, function: {
+        name: call.name, arguments: JSON.stringify({ description: call.toolDescription }),
+      } }] }) + '\n'
+      + (boundary === 'request echo'
+        ? JSON.stringify({ role: 'user', content: request }) + '\n'
+        : JSON.stringify({ role: 'assistant', content: 'native final awaiting export' }) + '\n');
+    writeFileSync(trajectory, content);
+    const old = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, old, old);
+    const turn = { turnId: boundary, started: true, nativeInputText: request } as unknown as CodexPendingTurn;
+    const frontier = Buffer.byteLength(content);
+    const live = new DoubaoTurnTools();
+    live.observe(turn, [call]);
+    const checkpoint = live.exportCheckpoint(turn, frontier)!;
+
+    const restored = new DoubaoTurnTools();
+    restored.restoreQuestions(turn, trajectory, 0, frontier, undefined, true);
+    expect(restored.totalCount(turn)).toBe(0);
+    restored.restoreExport(turn, checkpoint, frontier);
+    expect(restored.totalCount(turn)).toBe(1);
+    expect(restored.descriptions(turn)).toEqual([call.toolDescription]);
+    expect(stripDoubaoExportToolStatus(`${call.toolDescription}\n\n最终回答`,
+      restored.totalCount(turn), restored.descriptions(turn))).toBe('最终回答');
+  });
+
+  it('mixes exact 2.41.1 descriptions with legacy 2.39/2.40 template paragraphs', () => {
+    const d1 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
+    const mixed = `已使用相关工具\n\n${d1}\n\n正在阅读内容: https://example.com/a\n\n最终回答`;
+    // One paragraph per call: three status paragraphs, each proven either by
+    // the legacy regex or the exact observed description.
+    expect(stripDoubaoExportToolStatus(mixed, 3, [d1])).toBe('最终回答');
+    // Without the description anchor the free-form paragraph is not a legacy
+    // shape, so the all-or-nothing guard returns the whole response unchanged.
+    expect(stripDoubaoExportToolStatus(mixed, 3, [])).toBe(mixed);
+  });
+
+  it('never removes an answer paragraph that merely resembles an observed description', () => {
+    const d1 = '读取 package.json 的 version 字段（只读）';
+    // The first paragraph is unrelated to any observed description and is not a
+    // legacy status shape: nothing is stripped.
+    const unrelated = '这是模型的真实结论，与工具描述无关。\n\n第二段细节';
+    expect(stripDoubaoExportToolStatus(unrelated, 1, [d1])).toBe(unrelated);
+    // A prefix/substring match is not enough: the whole paragraph must equal.
+    const prefixOnly = `${d1}，请继续\n\n真实回答`;
+    expect(stripDoubaoExportToolStatus(prefixOnly, 1, [d1])).toBe(prefixOnly);
+    // A real answer that happens to equal a description exactly is accepted as
+    // an anchor only when it occupies a counted leading status position; the
+    // non-empty remainder guard still protects the body. Here the description
+    // paragraph is genuinely the export prefix.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1} 是版本号`, 1, [d1])).toBe(`${d1} 是版本号`);
+  });
+
+  it('falls back safely when only status paragraphs remain or anchors are invalid', () => {
+    const d1 = '打印工作目录及相关环境变量名（只读）';
+    // Only status lines, no answer after stripping: return the original.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1}`, 2, [d1, d1])).toBe(`${d1}\n\n${d1}`);
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n   `, 1, [d1])).toBe(`${d1}\n\n   `);
+    // Empty / non-string / over-long anchors are ignored.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n答`, 1, ['   ', '', 123 as unknown as string, 'x'.repeat(2001)])).toBe(`${d1}\n\n答`);
+    // No count and no usable anchors: legacy no-op.
+    expect(stripDoubaoExportToolStatus(`${d1}\n\n答`, 0, [])).toBe(`${d1}\n\n答`);
+  });
+
+  it('lets an exact description ending in sentence punctuation strip without the heuristic veto', () => {
+    // The sentence-end guard applies only to heuristic regex matches; an
+    // observed verbatim description is exact evidence even if it ends with 。.
+    const d = '已完成只读检查。';
+    expect(stripDoubaoExportToolStatus(`${d}\n\n真实回答`, 1, [d])).toBe('真实回答');
+  });
+
+  it('aligns all-local mixed built-in tools in order and preserves the exact answer suffix', () => {
+    const calls: DoubaoExportJournalCall[] = [
+      { id: 'bash', description: '查看构建配置（只读）' },
+      { id: 'search' },
+      { id: 'fetch', anchor: '已阅读内容: https://example.com/quota' },
+      { id: 'grep', anchor: '已查找文件内容 "quota" in /workspace/demo/src' },
+      { id: 'read' },
+      { id: 'environment', anchor: '已切换到设备 · dev-laptop' },
+    ];
+    const statuses = [
+      '查看构建配置（只读）',
+      '搜索 2 个关键词，参考 6 篇资料',
+      '已阅读内容: https://example.com/quota',
+      '已查找文件内容 "quota" in /workspace/demo/src',
+      '读取文件片段',
+      '已切换到设备 · dev-laptop',
+    ];
+    const answer = '最终回答第一行\n第二行\n\n\n最终回答第二段\n  保留缩进';
+    const exported = `${statuses.join('\n\n')}\n\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(exported, calls.length, [], calls)).toBe(answer);
+    // A restored checkpoint may have the full calls while the live count is 0.
+    expect(stripDoubaoExportToolStatus(exported, 0, [], calls)).toBe(answer);
+  });
+
+  it('fails closed across unrecorded remote-device holes and intermediate narration', () => {
+    const calls: DoubaoExportJournalCall[] = [
+      { id: 'local-first', description: '检查本机构建状态' },
+      { id: 'to-remote', anchor: '已切换到设备 · build-host' },
+      { id: 'to-local', anchor: '已切换到设备 · dev-laptop' },
+      { id: 'local-grep', anchor: '已查找文件内容 "quota" in /workspace/demo/src' },
+      { id: 'local-read' },
+    ];
+    const answer = '本地与远端检查均完成。\n\n配额配置有效。';
+    const exported = [
+      '检查本机构建状态',
+      '已切换到设备 · build-host',
+      '远端自定义只读步骤',
+      '搜索 4 个关键词，参考 9 篇资料',
+      '我先检查另一台设备，再回到本机汇总。',
+      '已切换到设备 · dev-laptop',
+      '已查找文件内容 "quota" in /workspace/demo/src',
+      '读取文件片段',
+      answer,
+    ].join('\n\n');
+    // Without a reliable export-side boundary, unknown remote output and a
+    // real answer are indistinguishable. Preserve the complete response.
+    expect(stripDoubaoExportToolStatus(exported, calls.length, [], calls)).toBe(exported);
+    const withoutSwitchAnchor = calls.map(call => call.id === 'to-local' ? { id: call.id } : call);
+    expect(stripDoubaoExportToolStatus(exported, calls.length, [], withoutSwitchAnchor)).toBe(exported);
+  });
+
+  it('fails closed instead of spending an exact-anchor call slot on a remote fixed status', () => {
+    const calls = [
+      { id: 'local', description: '本地步骤' },
+      { id: 'fetch', anchor: '已阅读内容: https://example.com/quota' },
+    ];
+    const answer = '最终回答';
+    const exported = [
+      '本地步骤',
+      '搜索 2 个关键词，参考 3 篇资料',
+      '已阅读内容: https://example.com/quota',
+      answer,
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(exported, 2, [], calls)).toBe(exported);
+  });
+
+  it('fails closed for initial gaps, anchor-less holes, missing calls, and empty remainders', () => {
+    const description = '检查本机构建状态';
+    const answer = '真正的最终回答';
+    const contiguous = [
+      { id: 'first', description },
+      { id: 'second', anchor: '已阅读内容: https://example.com/quota' },
+    ];
+    const valid = `${description}\n\n已阅读内容: https://example.com/quota\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(valid, 3, [], contiguous)).toBe(valid);
+    expect(stripDoubaoExportToolStatus(`中间旁白\n\n${description}\n\n${answer}`, 1, [], [
+      { id: 'first', description },
+    ])).toBe(`中间旁白\n\n${description}\n\n${answer}`);
+    expect(stripDoubaoExportToolStatus(`${description}\n\n${answer}`, 2, [], contiguous)).toBe(`${description}\n\n${answer}`);
+    expect(stripDoubaoExportToolStatus(`${description}\n\n   `, 1, [], [{ id: 'first', description }]))
+      .toBe(`${description}\n\n   `);
+
+    // A missing status plus a later answer quotation is indistinguishable from
+    // an evidence-free remote hole. Keep the whole response, including for an
+    // old checkpoint whose only exact anchors are `description` fields.
+    const quotedAnchor = '已阅读内容: https://example.com/quota';
+    const missingWithQuotation = [
+      description,
+      '真正结论：远端抓取失败，需要人工处理。',
+      quotedAnchor,
+      '补充：上一段只是正文引用，不是工具状态。',
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(missingWithQuotation, 2, [], [
+      { id: 'first', description }, { id: 'second', description: quotedAnchor },
+    ])).toBe(missingWithQuotation);
+    const missingWithRemoteEvidence = [
+      description,
+      '搜索 2 个关键词，参考 3 篇资料',
+      '真正结论：远端抓取失败，需要人工处理。',
+      quotedAnchor,
+      '补充：上一段只是正文引用，不是工具状态。',
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(missingWithRemoteEvidence, 2, [], [
+      { id: 'first', description }, { id: 'second', description: quotedAnchor },
+    ])).toBe(missingWithRemoteEvidence);
+    const duplicateMissing = [
+      description,
+      '真正的回答第一段',
+      description,
+      '真正的回答第二段',
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(duplicateMissing, 2, [], [
+      { id: 'first', description }, { id: 'second', description },
+    ])).toBe(duplicateMissing);
+
+    for (const calls of [
+      [{ id: 'first', description }, { id: 'search' }],
+      [{ id: 'first', description }, { id: 'read' }],
+    ]) {
+      const status = calls[1]!.id === 'search' ? '搜索 2 个关键词，参考 3 篇资料' : '读取文件片段';
+      const withHole = `${description}\n\n无法证明的中间旁白\n\n${status}\n\n${answer}`;
+      expect(stripDoubaoExportToolStatus(withHole, 2, [], calls)).toBe(withHole);
+    }
+    const ordinary = '普通回答第一段\n\n读取文件片段\n\n普通回答第二段';
+    expect(stripDoubaoExportToolStatus(ordinary, 1, [], [{ id: 'read' }])).toBe(ordinary);
+    const sentence = '搜索 3 个关键词，参考 8 篇资料。\n\n这是真实回答';
+    expect(stripDoubaoExportToolStatus(sentence, 1, [], [{ id: 'search' }])).toBe(sentence);
+    const extraRemoteStatus = '读取文件片段\n\n搜索 2 个关键词，参考 3 篇资料\n\n真正的回答';
+    expect(stripDoubaoExportToolStatus(extraRemoteStatus, 1, [], [{ id: 'read' }])).toBe(extraRemoteStatus);
+  });
+
+  it('consumes duplicate anchors by call multiplicity without eating later answer quotations', () => {
+    const description = '读取 /workspace/demo/package.json 的版本字段';
+    const calls = [{ id: 'one', description }, { id: 'two', description }];
+    const answer = `回答第一段\n\n${description}\n\n${description} 是刚才的步骤，不是本段结论\n\n回答第二段`;
+    const exported = `${description}\n\n${description}\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(exported, 2, [], calls)).toBe(answer);
+    // A normal answer cannot skip its first paragraph to reach a later quote.
+    expect(stripDoubaoExportToolStatus(answer, 1, [], [{ id: 'one', description }])).toBe(answer);
+  });
+
+  it('never jumps to an exact anchor across unknown paragraphs, even with fixed remote evidence', () => {
+    const description = '检查本机构建状态';
+    const anchor = '已阅读内容: https://example.com/quota';
+    const calls = [{ id: 'first', description }, { id: 'fetch', anchor }];
+    const answer = `回答第一段\n\n${anchor}\n\n回答第二段`;
+    const exported = [
+      description,
+      '远端未记录步骤',
+      '搜索 2 个关键词，参考 3 篇资料',
+      anchor,
+      answer,
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(exported, 2, [], calls)).toBe(exported);
+  });
+
+  it('records observed descriptions per turn in call order with call-id dedup', () => {
+    const tools = new DoubaoTurnTools();
+    const turn = { turnId: 't1', started: true } as unknown as CodexPendingTurn;
+    tools.observe(turn, [
+      { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{}', toolDescription: '描述一' },
+      { kind: 'tool_call', id: 'c2', name: 'Bash', args: '{}', toolDescription: '描述二' },
+    ]);
+    // Re-delivery of the same ids (replay) must not duplicate descriptions.
+    tools.observe(turn, [
+      { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{}', toolDescription: '描述一' },
+      { kind: 'tool_call', id: 'c3', name: 'Bash', args: '{}' },
+      { kind: 'tool_call', id: 'c4', name: 'Bash', args: '{}', toolDescription: '   ' },
+    ]);
+    expect(tools.count(turn)).toBe(4);
+    expect(tools.descriptions(turn)).toEqual(['描述一', '描述二']);
+    expect(tools.descriptions({ turnId: 'other' } as unknown as CodexPendingTurn)).toEqual([]);
   });
 
   it.each(['export-hang', 'export-held-pipes'])('bounds export settlement despite %s', async mode => {
@@ -1615,6 +2057,151 @@ describe('doubao transcript bridge', () => {
     // Second drain with committed state yields nothing.
     const r2 = doubaoBridgeSpec.drain(trajectory, r1.newOffset, { adoptMode: false, state: r1.state });
     expect(r2.events).toEqual([]);
+  });
+
+  it('extracts the 2.41.1 tool description from full arguments before CoT truncation', () => {
+    const root = join(tmpdir(), `doubao-bridge-desc-${process.pid}`);
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(assignment, '## [2026-12-18T05:40:07.661Z] 需求\n跑一个只读检查\n');
+    // The long command pushes description past the 600-char CoT args cap; the
+    // description must still be parsed from the untruncated JSON string.
+    const longCommand = 'echo ' + 'x'.repeat(700);
+    const argumentsJson = JSON.stringify({ command: longCommand, description: '打印工作目录及相关环境变量名（只读）' });
+    writeFileSync(trajectory, JSON.stringify({
+      role: 'assistant', content: '',
+      tool_calls: [{ id: 'd1', type: 'function', function: { name: 'Bash', arguments: argumentsJson } }],
+    }) + '\n');
+
+    const r = drainDoubaoTranscript(trajectory, 0);
+    const cot = r.events.find(e => e.kind === 'cot');
+    const call = cot?.cotEntries?.find(e => e.kind === 'tool_call');
+    expect(call).toMatchObject({ kind: 'tool_call', id: 'd1', name: 'Bash', toolDescription: '打印工作目录及相关环境变量名（只读）' });
+    // The CoT args preview itself is truncated, but the description anchor is intact.
+    expect(call && call.kind === 'tool_call' && call.args.endsWith('…')).toBe(true);
+
+    // Invalid descriptions are omitted rather than stored.
+    writeFileSync(trajectory, JSON.stringify({
+      role: 'assistant', content: '',
+      tool_calls: [
+        { id: 'd2', function: { name: 'Bash', arguments: JSON.stringify({ description: '   ' }) } },
+        { id: 'd3', function: { name: 'Bash', arguments: JSON.stringify({ description: 42 }) } },
+      ],
+    }) + '\n');
+    const r2 = drainDoubaoTranscript(trajectory, 0);
+    const calls = r2.events.flatMap(e => e.cotEntries ?? []).filter(e => e.kind === 'tool_call');
+    expect(calls).toHaveLength(2);
+    expect(calls.every(c => c.kind === 'tool_call' && c.toolDescription === undefined)).toBe(true);
+  });
+
+  it('extracts deterministic built-in anchors before truncation and restores their ordered checkpoint', () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-built-in-anchors-'));
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(assignment, '## [2026-12-18T05:40:07.661Z] 需求\n检查合成演示环境\n');
+    const longUrl = `https://example.com/quota?${'x'.repeat(700)}`;
+    const deviceResult = JSON.stringify({
+      data: { padding: 'x'.repeat(900), current: { device_name: 'dev-laptop' } },
+    });
+    writeFileSync(trajectory, [
+      JSON.stringify({ role: 'assistant', content: '', tool_calls: [
+        { id: 'fetch', function: { name: 'web_fetch', arguments: JSON.stringify({ url: longUrl }) } },
+        { id: 'grep', function: { name: 'Grep', arguments: JSON.stringify({ pattern: 'quota', path: '/workspace/demo/src' }) } },
+        { id: 'glob', function: { name: 'Glob', arguments: JSON.stringify({ pattern: '*.mjs', path: '/workspace/demo' }) } },
+        { id: 'environment', function: { name: 'manage_environment', arguments: JSON.stringify({ action: 'switch', env_id: 'env-demo' }) } },
+        { id: 'described', function: { name: 'Bash', arguments: JSON.stringify({ description: '人工描述优先', url: 'https://example.com/ignored' }) } },
+        { id: 'unrelated', function: { name: 'Bash', arguments: '{}' } },
+      ] }),
+      JSON.stringify({ role: 'tool', tool_call_id: 'environment', content: deviceResult }),
+      JSON.stringify({ role: 'tool', tool_call_id: 'unrelated', content: JSON.stringify({
+        data: { current: { device_name: 'build-host' } },
+      }) }),
+    ].join('\n') + '\n');
+
+    const drained = drainDoubaoTranscript(trajectory, 0);
+    const tools = new DoubaoTurnTools();
+    const turn = { turnId: 'built-ins', started: true } as unknown as CodexPendingTurn;
+    let pendingCheckpoint: ReturnType<DoubaoTurnTools['exportCheckpoint']> = undefined;
+    for (const event of drained.events) {
+      if (!event.cotEntries) continue;
+      tools.observe(turn, event.cotEntries);
+      if (event.cotEntries.some(entry => entry.kind === 'tool_call' && entry.id === 'environment')) {
+        pendingCheckpoint = tools.exportCheckpoint(turn, 0);
+      }
+    }
+    const expectedCalls: DoubaoExportJournalCall[] = [
+      { id: 'fetch', anchor: `已阅读内容: ${longUrl}` },
+      { id: 'grep', anchor: '已查找文件内容 "quota" in /workspace/demo/src' },
+      { id: 'glob', anchor: '已查找文件 "*.mjs" in /workspace/demo' },
+      { id: 'environment', anchor: '已切换到设备 · dev-laptop' },
+      { id: 'described', description: '人工描述优先' },
+      { id: 'unrelated' },
+    ];
+    expect(tools.exportCalls(turn)).toEqual(expectedCalls);
+    expect(tools.descriptions(turn)).toEqual(['人工描述优先']);
+    expect(pendingCheckpoint?.calls.find(call => call.id === 'environment'))
+      .toEqual({ id: 'environment', awaitingDeviceName: true });
+    const cotEntries = drained.events.flatMap(event => event.cotEntries ?? []);
+    const fetch = cotEntries.find(entry => entry.kind === 'tool_call' && entry.id === 'fetch');
+    expect(fetch && fetch.kind === 'tool_call' && fetch.args.endsWith('…')).toBe(true);
+    const environmentResult = cotEntries.find(entry => entry.kind === 'tool_result' && entry.id === 'environment');
+    expect(environmentResult?.kind === 'tool_result' && environmentResult.result.endsWith('…')).toBe(true);
+
+    // The call may be checkpointed before its result and reattached afterwards.
+    const pendingRestored = new DoubaoTurnTools();
+    pendingRestored.restoreExport(turn, pendingCheckpoint, 0);
+    pendingRestored.observe(turn, [{ kind: 'tool_result', id: 'environment', result: 'truncated',
+      toolExportAnchor: '已切换到设备 · dev-laptop' }]);
+    expect(pendingRestored.exportCalls(turn).find(call => call.id === 'environment'))
+      .toEqual({ id: 'environment', anchor: '已切换到设备 · dev-laptop' });
+
+    // A JSON round trip models the durable checkpoint. The complete ordered
+    // anchors still strip a consecutive all-local prefix after reattach.
+    const checkpoint = JSON.parse(JSON.stringify(tools.exportCheckpoint(turn, drained.newOffset)));
+    const restored = new DoubaoTurnTools();
+    restored.restoreExport(turn, checkpoint, drained.newOffset);
+    expect(restored.exportCalls(turn)).toEqual(expectedCalls);
+    const answer = '最终回答\n\n保留第二段';
+    const exported = [
+      `已阅读内容: ${longUrl}`,
+      '已查找文件内容 "quota" in /workspace/demo/src',
+      '已查找文件 "*.mjs" in /workspace/demo',
+      '已切换到设备 · dev-laptop',
+      '人工描述优先',
+      '已使用相关工具',
+      answer,
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(exported, 0, restored.descriptions(turn), restored.exportCalls(turn)))
+      .toBe(answer);
+  });
+
+  it('does not replace an explicitly present overlong description with a built-in anchor', () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-long-description-'));
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(assignment, '## [2026-12-18T05:40:07.661Z] 需求\n检查长描述边界\n');
+    const longDescription = '长'.repeat(2001);
+    const url = 'https://example.com/quota';
+    writeFileSync(trajectory, JSON.stringify({ role: 'assistant', content: '', tool_calls: [
+      { id: 'first', function: { name: 'Bash', arguments: JSON.stringify({ description: '第一步' }) } },
+      { id: 'fetch', function: { name: 'web_fetch', arguments: JSON.stringify({ url, description: longDescription }) } },
+    ] }) + '\n');
+    const drained = drainDoubaoTranscript(trajectory, 0);
+    const tools = new DoubaoTurnTools();
+    const turn = { turnId: 'long-description', started: true } as unknown as CodexPendingTurn;
+    for (const event of drained.events) if (event.cotEntries) tools.observe(turn, event.cotEntries);
+    expect(tools.exportCalls(turn)).toEqual([{ id: 'first', description: '第一步' }, { id: 'fetch' }]);
+
+    // The raw long description must remain anchor-less rather than being
+    // rewritten into a different built-in status by export metadata.
+    const exported = [
+      '第一步',
+      longDescription,
+      '真正的回答开头，必须保留。',
+      `已阅读内容: ${url}`,
+      '真正的回答结尾，必须保留。',
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(exported, tools.totalCount(turn),
+      tools.descriptions(turn), tools.exportCalls(turn))).toBe(exported);
+    expect(stripDoubaoExportToolStatus(exported, tools.totalCount(turn), tools.descriptions(turn)))
+      .toBe(exported);
   });
 
   it('incrementally picks up an appended second turn', () => {

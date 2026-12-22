@@ -570,10 +570,10 @@ describe('local-cli-opener', () => {
     }), { mode: 'attach', adapterFactory });
     expect(zellij).toMatchObject({ ok: false, error: 'unsupported_backend' });
 
-    const pty = buildLocalCliOpenCommand(ds({
-      session: { ...ds().session, backendType: 'pty', cliSessionId: 'native-ready' },
+    const unsupported = buildLocalCliOpenCommand(ds({
+      session: { ...ds().session, backendType: 'invalid-backend' as any, cliSessionId: 'native-ready' },
     }), { mode: 'attach', adapterFactory });
-    expect(pty).toMatchObject({ ok: false, error: 'unsupported_backend' });
+    expect(unsupported).toMatchObject({ ok: false, error: 'unsupported_backend' });
 
     const adoptedTmux = buildLocalCliOpenCommand(ds({
       adoptedFrom: { source: 'tmux', tmuxTarget: 'dev:1.2', cliId: 'codex', cwd: '/repo' },

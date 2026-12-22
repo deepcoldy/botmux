@@ -440,6 +440,10 @@ function exitHarness(cliId = 'pi') {
   });
   h.scope.observedBackend = h.scope.backend;
   h.scope.freshCliNeverReady = loadWorkerFunction('freshCliNeverReady', h.scope);
+  // The extracted backend-exit callback resets the runner-final receiver through
+  // this predicate (PR #5578 unified the cliId gate); bind the real pure helper
+  // so the slice eval resolves it like the worker module scope.
+  h.scope.hasMinimaxFinalControl = loadWorkerFunction('hasMinimaxFinalControl', h.scope);
   const transcript = loadWorkerFunction<(events: { kind: string }[]) => void>('noteSpawnArgvTurnStartTranscriptEvidence', h.scope);
   const consumed = loadWorkerFunction<(turnId: string, proof: string) => void>('acknowledgeNativeInputConsumed', h.scope);
   const onExit = loadBackendExit(h.scope);

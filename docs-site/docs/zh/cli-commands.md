@@ -322,6 +322,7 @@ botmux autostart status   # 查看状态
 | `botmux ask buttons --json ...` | stdout 输出一行 JSON：`selected`、`answers`、`by`、`comment`（在话题里打字作答的原文，可能多行）、`timedOut`，带 `--timeout-default` 时另有 `defaultApplied`。不加 `--json` 时 stdout 只有选项 key，打字作答时为空 |
 | `botmux ask buttons --title <文字> --template <颜色> --body-file <md> ...` | 自定义卡片外壳：标题（≤60 字纯文本，作答后保留，只换颜色）、顶条颜色（blue / wathet / turquoise / green / yellow / orange / red / carmine / violet / purple / indigo / grey）、问题上方的 Markdown 正文（UTF-8，≤8 KiB，其中的 `<at>` 会被去掉，只有 `--mention` 能 @ 人；不能与 `--diff` 同用） |
 | `botmux ask buttons --layout row --options "a,b" ...` | 选项排成底部一排按钮，点一下即提交（自动打开 `--quick`）。只用于单题单选；2–4 个选项、每个标签 ≤12 字，否则仍按竖排显示。不能与 `--multi`、`--questions-file` 同用 |
+| `botmux ask buttons --layout dropdown --questions-file form.json` | 在一张表单中显示单选下拉、多选下拉与输入，底部并排「提交」「取消」。表单须同时包含选项和输入。等待模式下点击取消返回 `cancelled: true`、`answers: null`，退出码为 `3` |
 | `botmux ask buttons --timeout <秒> --timeout-default <key> ...` | 超时没人答时按这个 key 处理：stdout 照样给出 key，但 JSON 里 `timedOut=true`、`defaultApplied=true`，退出码 125（没设默认时超时仍是 124）。key 必须在 `--options` 里，不能配 `--timeout 0` 或 `--multi`。**调用方必须看 `defaultApplied` 或退出码**，才能区分「本人选的」和「超时按默认」；默认项是「批准 / 发布 / 删除」这类动作时不要用自动超时 |
 | `botmux ask buttons --no-wait --request-id <id> ...` | 只登记卡片就返回；作答、超时（含按默认处理）或失效后，daemon 在原会话续跑，注入的结果带 `defaultApplied`。用相同参数和相同 `--request-id` 再跑一次，会直接拿到已记录的结果；参数（含上面的外壳参数）变了会报 identity conflict |
 | `botmux history [--limit N]` | 读当前会话的消息历史（JSON）。话题里读话题内，普通群读整个群 |

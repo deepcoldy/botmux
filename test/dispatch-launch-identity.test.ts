@@ -45,7 +45,7 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
   });
 
   it.each(ALL_CLI_IDS)('resolves the workspace and executable of registered adapter %s', cliId => {
-    const resolve = () => resolveDispatchLaunchIdentity(botConfig({ cliId, backendType: 'pty' }), true);
+    const resolve = () => resolveDispatchLaunchIdentity(botConfig({ cliId, backendType: 'tmux' }), true);
     if (isRemoteCliId(cliId)) {
       expect(resolve).toThrow();
     } else if (cliId === 'mira') {
@@ -53,16 +53,16 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
       // A path override supplies an otherwise missing executable, so rejection
       // must come from the remote workspace rather than executable discovery.
       expect(() => resolveDispatchLaunchIdentity(
-        botConfig({ cliId, backendType: 'pty', cliPathOverride: '/bin/true' }), true,
+        botConfig({ cliId, backendType: 'tmux', cliPathOverride: '/bin/true' }), true,
       )).toThrow();
     } else {
-      expect(resolve()).toMatchObject({ cliId, executable: rawCliExecutable(cliId), backendType: 'pty' });
+      expect(resolve()).toMatchObject({ cliId, executable: rawCliExecutable(cliId), backendType: 'tmux' });
     }
   });
 
   it('freezes effective adapter, launcher, and model backend variants', () => {
     expect(resolveDispatchLaunchIdentity(
-      botConfig({ cliId: 'dsh', dshRuntime: 'tui', backendType: 'pty' }), true,
+      botConfig({ cliId: 'dsh', dshRuntime: 'tui', backendType: 'tmux' }), true,
     )).toMatchObject({ cliId: 'dsh-tui', executable: 'dsh-tui' });
 
     const direct = resolveDispatchLaunchIdentity(

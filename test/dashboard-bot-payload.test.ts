@@ -7,6 +7,13 @@ import { botDefaultsPayload, botStatusPayload, botSummaryPayload, brandMapByAppI
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves group trace settings without enabling Oncall', () => {
+    const defaultOncall = { enabled: false, workingDir: '', traceDir: '/trace',
+      traceScope: 'all_chats' as const, traceIncludePrivate: true,
+      traceGroupNameRegexEnabled: false, traceGroupNameRegex: '^incident' };
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { defaultOncall }).defaultOncall).toEqual(defaultOncall);
+  });
+
   it('keeps saved document delivery choices in online and offline rows, defaulting missing or malformed values off', () => {
     for (const [saved, expected] of [[true, true], [false, false], [undefined, false], ['true', false], [null, false]]) {
       const raw = { larkBotDocumentDelivery: saved };
@@ -217,10 +224,11 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ autoboundChatCount: 1052, oncallChatCount: null });
   });
 
-  it('defaults foldBackgroundUpdates to false, passes true through, rejects non-booleans, and preserves it for offline bots', () => {
-    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).foldBackgroundUpdates).toBe(false);
+  it('defaults foldBackgroundUpdates to true, preserves explicit false, sanitizes non-booleans, and keeps sparse offline overrides', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).foldBackgroundUpdates).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: true }).foldBackgroundUpdates).toBe(true);
-    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: false }).foldBackgroundUpdates).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBe(true);
     expect(sparseOverridesFromRawBotConfig({ foldBackgroundUpdates: true }).foldBackgroundUpdates).toBe(true);
     expect(sparseOverridesFromRawBotConfig({ foldBackgroundUpdates: false }).foldBackgroundUpdates).toBe(false);
     expect(sparseOverridesFromRawBotConfig({}).foldBackgroundUpdates).toBeUndefined();

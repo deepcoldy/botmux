@@ -29,13 +29,15 @@ const hostnamePattern = /\b(?:[a-z0-9-]+\.)+(?:bytedance\.net|byted\.org)\b/gi;
 // Exact audited bytedcli API contracts and their evidence. Never a host-wide
 // exemption: the same hostname in any other file still fails this gate.
 const reviewedBytedcliHosts = new Map([
-  ['src/core/bytedcli-business-command-catalog.ts', ['slardar.bytedance.net', 'bits.bytedance.net']],
-  ['src/core/bytedcli-skill-api.ts', ['bits.bytedance.net', 'kibana-bytees.bytedance.net']],
-  ['src/core/bytedcli-skill-api-services.ts', ['selfdo.bytedance.net', 'cloud.bytedance.net', 'eops.bytedance.net']],
+  ['src/core/bytedcli-business-command-seed.json', ['slardar.bytedance.net', 'bits.bytedance.net']],
+  ['src/core/bytedcli-api-command-seed.json', ['bits.bytedance.net', 'kibana-bytees.bytedance.net', 'selfdo.bytedance.net', 'cloud.bytedance.net', 'eops.bytedance.net']],
   ['test/bytedcli-business-command-catalog.test.ts', ['slardar.bytedance.net', 'bits.bytedance.net']],
   ['test/bytedcli-exec-client.test.ts', ['slardar.bytedance.net']],
   ['test/bytedcli-skill-api.test.ts', ['slardar.bytedance.net']],
   ['test/bytedcli-skill-api-transport.test.ts', ['bits.bytedance.net']],
+  ['test/bytedcli-configured-skill-api.test.ts', ['selfdo.bytedance.net', 'cloud.bytedance.net']],
+  ['test/bytedcli-registry-control.test.ts', ['slardar.bytedance.net']],
+  ['test/bytedcli-broker-acceptance.test.ts', ['slardar.bytedance.net']],
   ['docs/bytedcli-business-command-catalog.md', ['slardar.bytedance.net']],
 ]);
 const allowedHostSuffixes = [];

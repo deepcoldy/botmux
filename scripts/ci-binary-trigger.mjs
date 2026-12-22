@@ -164,11 +164,12 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
   }),
   Object.freeze({
     id: 'native-loaders-and-embedded-assets',
-    description: 'node-pty / @napi-rs/canvas / darwin FFI / sqlite / qrcode vendor loaders, baked metadata, and embedded assets',
+    description: 'Bun.Terminal / herdr-core / @napi-rs/canvas / darwin FFI / sqlite / qrcode vendor loaders, baked metadata, and embedded assets',
     exact: Object.freeze([
       'src/utils/pty.ts',
-      'src/adapters/backend/pty-backend.ts',
-      'src/cli/pty-smoke.ts',
+      'src/adapters/backend/hc-backend.ts',
+      'src/cli/terminal-smoke.ts',
+      'src/cli/hc-smoke.ts',
       'src/cli/screenshot-smoke.ts',
       'src/utils/screenshot-renderer.ts',
       'src/utils/darwin-libproc.ts',
@@ -177,7 +178,9 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'src/services/topic-search/readonly-sqlite.ts',
       'src/services/feedback-snapshot.ts',
       'src/dashboard/bot-onboarding.ts',
-      'src/types/node-pty-utils.d.ts',
+      'src/setup/hc-prebuilt.ts',
+      'src/setup/hc-prebuilt-manifest.ts',
+      'src/setup/hc-embedded-asset.ts',
       'src/types/qrcode-terminal-vendor.d.ts',
       'src/utils/install-info.ts',
       'src/utils/runtime-build-id.ts',
@@ -290,9 +293,12 @@ export const VITEST_MAX_TARGETED_CHANGED_FILES = 20;
 
 /**
  * Maximum total targeted Vitest files allowed before automatically falling back
- * to `vitest_mode=full` (high fan-out guard).
+ * to `vitest_mode=full` (high fan-out guard). Calibrated against the real
+ * reverse-dependency graph for representative dashboard pages; the count grows
+ * as dashboard/history tests are added, so this is raised with headroom rather
+ * than letting a single new reachable test flip a leaf-page change to full.
  */
-export const VITEST_MAX_TARGETED_TESTS = 120;
+export const VITEST_MAX_TARGETED_TESTS = 140;
 
 /**
  * Conservative full-suite trigger rules for Vitest (`test (1..2/2)`).

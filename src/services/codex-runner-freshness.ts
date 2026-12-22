@@ -93,8 +93,11 @@ export class CodexRunnerFreshnessInputQueue<TNormal, TRaw> {
     this.raw.unshift(input);
   }
 
-  takeNormal(): TNormal | undefined {
-    if (shouldHoldCodexRunnerInput(this.getState())) return undefined;
+  takeNormal(steerOnlyHead?: TNormal): TNormal | undefined {
+    const state = this.getState();
+    const steerOnly = state === 'stale_waiting_idle' && steerOnlyHead !== undefined
+      && this.normal[0] === steerOnlyHead && !this.raw.length;
+    if (shouldHoldCodexRunnerInput(state) && !steerOnly) return undefined;
     return this.normal.shift();
   }
 

@@ -82,7 +82,7 @@ function harness() {
     nativeStatusRelayWitnessMatchesTarget,
     nativeStatusRelayProcessRetired,
     sessionStore: store,
-    logger: { warn: vi.fn() },
+    logger: { info: vi.fn(), warn: vi.fn() },
     scheduleActiveRuntimePatch: vi.fn(),
     t: 'relay checkpoint fixture',
   });
@@ -160,6 +160,25 @@ describe.skipIf(typeof process.getuid !== 'function')('daemon native program-sta
     handle({ type: 'persistent_backend_target', target, retiredNativeStatusRelayNonce: witness.relay.launchNonceDigest });
     expect(store.getSessionFresh(session.sessionId)?.persistentBackendTarget).toEqual(target);
     expect(store.getSessionFresh(session.sessionId)?.nativeStatusRelayWitness).toBeUndefined();
+  });
+
+  it('freezes an automatic tmux to hc fallback beside its exact persistent target', () => {
+    const { ds, handle } = harness();
+    ds.initConfig = { backendType: 'tmux' } as never;
+    const target = {
+      backendType: 'hc' as const,
+      sessionName: 'bmx-fallback',
+      hcSession: 'botmux',
+      socket: '/tmp/fallback-hc.sock',
+    };
+    handle({ type: 'persistent_backend_target', target });
+
+    expect(session.backendType).toBe('hc');
+    expect(ds.initConfig?.backendType).toBe('hc');
+    expect(session.persistentBackendTarget).toEqual(target);
+    expect(store.getSessionFresh(session.sessionId)).toMatchObject({
+      backendType: 'hc', persistentBackendTarget: target,
+    });
   });
 
   it('does not let a metadata writer introduce a missing checkpoint', () => {

@@ -34,8 +34,10 @@ export function isRemoteCliId(cliId: string | undefined): boolean {
  */
 export function reconcilePairedBackendId(cliId: string, resolved: string, defaultType: string): string {
   if (isRemoteBackendId(cliId)) return cliId;
-  if (isRemoteBackendId(resolved)) return !isRemoteBackendId(defaultType) ? defaultType : 'pty';
-  return resolved;
+  const localDefault = defaultType === 'pty' ? 'hc' : defaultType;
+  const localResolved = resolved === 'pty' ? 'hc' : resolved;
+  if (isRemoteBackendId(localResolved)) return !isRemoteBackendId(localDefault) ? localDefault : 'tmux';
+  return localResolved;
 }
 
 /**
@@ -52,5 +54,5 @@ export function resolvePairedBackendId(
   if (cliId && isRemoteBackendId(cliId)) return cliId;
   const resolved = override || daemonDefault || undefined;
   if (!resolved) return undefined;
-  return reconcilePairedBackendId(cliId ?? '', resolved, daemonDefault || 'pty');
+  return reconcilePairedBackendId(cliId ?? '', resolved, daemonDefault || 'tmux');
 }

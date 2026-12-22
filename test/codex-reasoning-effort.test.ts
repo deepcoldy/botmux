@@ -20,6 +20,40 @@ describe('Doubao CLI reasoning efforts', () => {
       expect(cliModelSupportsReasoningEffort('doubao', model, 'ultra')).toBe(false);
     }
   });
+
+  const catalog = [
+    { slug: '5', reasoningEfforts: ['low', 'medium', 'high'] },
+    { slug: '15760165378', reasoningEfforts: ['low', 'high', 'max'] },
+    { slug: '11252080386', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { slug: 'legacy', reasoningEfforts: undefined },
+  ];
+
+  it('narrows to the live per-model catalogue subset when provided', () => {
+    expect(reasoningEffortsForCliModel('doubao', '5', catalog)).toEqual(['low', 'medium', 'high']);
+    // Canonical BotMux ordering is applied to the advertised subset.
+    expect(reasoningEffortsForCliModel('doubao', '15760165378', catalog)).toEqual(['low', 'high', 'max']);
+    expect(reasoningEffortsForCliModel('doubao', '11252080386', catalog)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    // Case-insensitive slug match.
+    expect(reasoningEffortsForCliModel('doubao', 'DOUBAO-PRO', [{ slug: 'doubao-pro', reasoningEfforts: ['low'] }])).toEqual(['low']);
+    // A catalogue row without usable levels, a missing model or no catalogue
+    // all fall back to the static full set.
+    expect(reasoningEffortsForCliModel('doubao', 'legacy', catalog)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(reasoningEffortsForCliModel('doubao', 'unknown', catalog)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(reasoningEffortsForCliModel('doubao', '5', null)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+  });
+
+  it('validates against the catalog for supports and the keep-rule', () => {
+    expect(cliModelSupportsReasoningEffort('doubao', '15760165378', 'max', catalog)).toBe(true);
+    expect(cliModelSupportsReasoningEffort('doubao', '15760165378', 'medium', catalog)).toBe(false);
+    expect(cliModelSupportsReasoningEffort('doubao', '15760165378', 'xhigh', catalog)).toBe(false);
+    // The keep-rule forwards the catalog when one is available.
+    expect(cliModelMayKeepReasoningEffort('doubao', '15760165378', 'medium', catalog)).toBe(false);
+    expect(cliModelMayKeepReasoningEffort('doubao', '15760165378', 'low', catalog)).toBe(true);
+    // Without a catalog the static set remains the permissive fallback.
+    expect(cliModelMayKeepReasoningEffort('doubao', '15760165378', 'medium')).toBe(true);
+    // ultra is never accepted for Doubao even if a (future) catalog lists it.
+    expect(reasoningEffortsForCliModel('doubao', '5', [{ slug: '5', reasoningEfforts: ['low', 'ultra'] }])).toEqual(['low']);
+  });
 });
 
 describe('Kimi managed K3 reasoning efforts', () => {
@@ -202,6 +236,31 @@ describe('TraeX model-aware reasoning efforts', () => {
     expect(cliModelSupportsReasoningEffort('traex', model, 'max')).toBe(false);
     expect(cliModelSupportsReasoningEffort('traex', model, 'ultra')).toBe(false);
   });
+
+  it.each([
+    'GLM-5.4', 'glm-5.4',
+    'DeepSeek-V4.1-Flash', 'deepseek-v4.1-flash',
+    // Current 0.221 catalog slug with the dated revision suffix.
+    'DeepSeek-V4.1-Flash-1214', 'deepseek-v4.1-flash-1214',
+  ])(
+    'offers low/medium/high/max static TraeX levels for %s (#5428)',
+    model => {
+      expect(reasoningEffortsForCliModel('traex', model)).toEqual(['low', 'medium', 'high', 'max']);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'max')).toBe(true);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'xhigh')).toBe(false);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'ultra')).toBe(false);
+    },
+  );
+
+  it.each(['Seed-Code-UltraFast', 'Doubao-Seed-2.1-Lite', 'Doubao-Seed-Evolving'])(
+    'reports no static TraeX reasoning levels for non-reasoning catalog model %s (#5428)',
+    model => {
+      expect(reasoningEffortsForCliModel('traex', model)).toEqual([]);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'low')).toBe(false);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'medium')).toBe(false);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'high')).toBe(false);
+    },
+  );
 
   it('uses the TraeX catalog levels for known models and fails closed otherwise', () => {
     expect(reasoningEffortsForCliModel('traex', 'GPT-5.5')).toEqual(['low', 'medium', 'high', 'xhigh']);

@@ -27,7 +27,7 @@ import {
   cardContentHasUpgradeFallback,
   extractAudioMeta,
   extractResources,
-  isPureCardUpgradeFallback,
+  isUpgradeFallbackCardContent,
   parseApiMessage,
   postMentionRefs,
   resolveMergedCardContent,
@@ -42,7 +42,34 @@ import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-con
 import { REPLY_CARD_FOOTER_MARKER } from '../im/lark/reply-card-footer-signature.js';
 import { enrichHistorySenders, type HistoryMessage } from './history-senders.js';
 import { seedSessionHistoryIdentity, type SessionHistorySelfIdentity } from './session-history-identity.js';
-import { deleteCardSnapshot, getCardSnapshotEntry, type CardSnapshotEntry } from './session-history-card-cache.js';
+import {
+  deleteCardSnapshot,
+  getCardSnapshotEntry,
+  peekCardSnapshotRevision,
+  recordResolvedCardSnapshot,
+  type CardSnapshotEntry,
+} from './session-history-card-cache.js';
+import { getDaemonSessionHistoryCache, toProtectedProjection, type DaemonSessionHistoryCache } from './session-history-cache.js';
+import { config } from '../config.js';
+import { isSchedulePrivateSessionChatId } from '../core/types.js';
+import { InvalidLocalHistoryCursorError } from './session-history-local.js';
+import type { Session } from '../types.js';
+import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
+
+// Lazily shared default protection boundary for direct reaction/card probes
+// that do not inject a checker. Reads the same durable index the daemon writer
+// uses (config.session.dataDir). A read/construction failure is fail-closed by
+// the caller (the batch throws and every id is treated as protected).
+let defaultProtectionStore: ProtectedResultStore | undefined;
+function defaultProtectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
+  defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+  return defaultProtectionStore.protectedMessageIds(messageIds, chatId);
+}
+/** Synchronous authoritative re-redaction for the send-time finalize. */
+function defaultRedactMessage(raw: unknown, chatId?: string): unknown {
+  defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+  return defaultProtectionStore.redactMessage(raw as never, chatId);
+}
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
 
@@ -134,6 +161,22 @@ export interface StructuredHistoryMessage extends HistoryMessage {
   reactions?: HistoryReaction[];
   card?: HistoryCardData;
   children?: StructuredHistoryMessage[];
+  /**
+   * Observed through the live write-through path and not yet confirmed by a
+   * remote latest-page response. Used to retain concurrent tails that a stale
+   * remote page may omit; never derived from createTime ordering.
+   */
+  liveTail?: boolean;
+  /** The raw message was masked by the protected-result boundary. Card frames
+   * must not upgrade it back to raw card content. */
+  protectedRedacted?: boolean;
+  /** The mask came solely from a temporary chat-wide pending/unknown fence, not
+   *  a durable message/resource protection. An authoritative unflagged page
+   *  after the fence clears may replace the placeholder. */
+  protectionFence?: boolean;
+  /** Monotonic per-message card-frame fence used to order sync card frames
+   * against async invalidations. Bounded by the message/session lifetime. */
+  cardFence?: number;
 }
 
 export interface SessionHistorySessionRecord {
@@ -143,6 +186,11 @@ export interface SessionHistorySessionRecord {
   scope?: 'chat' | 'thread';
   ownerOpenId?: string;
   larkAppId?: string;
+  cliId?: Session['cliId'];
+  cliSessionId?: string;
+  workingDir?: string;
+  scheduledRun?: Session['scheduledRun'];
+  scheduledRuns?: Session['scheduledRuns'];
 }
 
 // ─── Constants & Validation ──────────────────────────────────────────────────
@@ -163,7 +211,9 @@ const REACTION_CONCURRENCY = 6;
 const REACTION_PER_REQUEST_TIMEOUT_MS = 2_500;
 const REACTION_TOTAL_BUDGET_MS = 4_000;
 const CARD_RESOLVE_CONCURRENCY = 5;
-const CARD_RESOLVE_TOTAL_BUDGET_MS = 5_000;
+const CARD_RESOLVE_FIRST_PAGE_BUDGET_MS = 800;
+const CARD_RESOLVE_BACKGROUND_BUDGET_MS = 2_500;
+const CARD_RESOLVE_FIRST_PAGE_LIMIT = 4;
 const CARD_CACHE_STALE_SKEW_MS = 10_000;
 
 const SAFE_INLINE_MIMES = new Set([
@@ -1232,11 +1282,13 @@ export function buildStructuredHistoryMessage(
     }
     if (!card && options.resolvedCard?.structuredContent) {
       const resolvedObj = tryParseCardJson(options.resolvedCard.structuredContent);
-      if (resolvedObj && !isPureCardUpgradeFallback(options.resolvedCard.structuredContent)) {
+      // Use the structural test so a JSON Schema 2.0 upgrade placeholder is not
+      // normalized into a "resolved" card (which would skip background hydration).
+      if (resolvedObj && !isUpgradeFallbackCardContent(options.resolvedCard.structuredContent)) {
         card = normalizeCardData(resolvedObj, 'merged', content) ?? undefined;
       }
     }
-    if (!card && liveObj && !isPureCardUpgradeFallback(rawContent)) {
+    if (!card && liveObj && !isUpgradeFallbackCardContent(rawContent)) {
       card = normalizeCardData(liveObj, 'live', content) ?? undefined;
     }
     parts = [{ type: 'card', ...(card ? { card } : {}), fallbackText: content }];
@@ -1307,6 +1359,12 @@ export function buildStructuredHistoryMessage(
     ...(updated ? { updated: true } : {}),
     ...(updateTime ? { updateTime } : {}),
     ...(card ? { card } : {}),
+    ...((rawMsg as { __protectedRedacted?: boolean } | null | undefined)?.__protectedRedacted === true
+      ? { protectedRedacted: true }
+      : {}),
+    ...((rawMsg as { __protectionFence?: boolean } | null | undefined)?.__protectionFence === true
+      ? { protectionFence: true }
+      : {}),
   };
 }
 
@@ -1716,6 +1774,7 @@ export interface SessionHistoryRouteDeps {
   readBotInfosRaw(): unknown;
   getSelfIdentity(appId: string): SessionHistorySelfIdentity | undefined;
   errorText(err: unknown): string;
+  readLocalHistory?(session: SessionHistorySessionRecord, params: URLSearchParams): Record<string, unknown>;
   listSessionMessagesPage?: typeof listSessionMessagesPage;
   resolveMergedCardContent?: typeof resolveMergedCardContent;
   listMessageReactions?: typeof listMessageReactions;
@@ -1726,6 +1785,41 @@ export interface SessionHistoryRouteDeps {
   getUserProfile?: typeof getUserProfile;
   listChatBotMembers?: typeof listChatBotMembers;
   accessRegistry?: SessionHistoryAccessRegistry;
+  historyCache?: DaemonSessionHistoryCache;
+  /**
+   * Protected-result boundary for background card hydration. Receives the
+   * resolved interactive raw message; returns a redacted placeholder (whose
+   * `msg_type` is `'text'`) when the card is protected. The cards route then
+   * omits the raw card so hydration cannot restore a secret the list path masked.
+   */
+  redactCardMessage?: (raw: {
+    message_id: string;
+    chat_id?: string;
+    msg_type: string;
+    body: { content: string };
+  }, chatId?: string) => unknown;
+  /**
+   * Synchronous authoritative message redactor used in the send-time finalize so
+   * a protection state transition (pending fence -> delivered durable, or a fence
+   * begun in an await gap) is captured without an async microtask window. When
+   * absent the default durable ProtectedResultStore on config dir is used.
+   */
+  redactMessage?: (raw: any, chatId?: string) => unknown;
+  /**
+   * Authoritative batch protection check for direct reaction probes. Returns the
+   * ids that must be withheld. When absent the handler uses the durable
+   * ProtectedResultStore on config.session.dataDir with a single index scan.
+   * A thrown error is fail-closed for the whole batch.
+   */
+  protectedMessageIds?: (messageIds: readonly string[], chatId?: string) =>
+    ReadonlySet<string> | string[] | Promise<ReadonlySet<string> | string[]>;
+  /**
+   * Whether a chat-wide pending/unknown protection fence is currently active.
+   * Used when projecting a fresh page into the cache so a pre-fence stale page
+   * cannot clear a fence mask while the fence is still up. A thrown error is
+   * fail-closed (treat the fence as active).
+   */
+  chatFenceActive?: (chatId?: string) => boolean | Promise<boolean>;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -1780,6 +1874,25 @@ function collectCardResourceKeys(card: HistoryCardData | undefined): string[] {
   return keys;
 }
 
+function registerHistoryAccess(
+  registry: SessionHistoryAccessRegistry,
+  session: SessionHistorySessionRecord,
+  messages: readonly StructuredHistoryMessage[],
+  threadId?: string,
+): void {
+  for (const message of messages) {
+    if (!message.messageId) continue;
+    const resourceKeys = [
+      ...collectPartResourceKeys(message.parts),
+      ...collectCardResourceKeys(message.card),
+    ];
+    for (const key of resourceKeys) {
+      registry.recordResource(session.sessionId, session.chatId, message.messageId, key, []);
+    }
+  }
+  registry.recordMessages(session.sessionId, session.chatId, messages.map(message => message.messageId), threadId);
+}
+
 /** `GET /api/sessions/:sessionId/history` */
 export async function handleSessionHistoryGet(
   req: IncomingMessage,
@@ -1789,6 +1902,15 @@ export async function handleSessionHistoryGet(
 ): Promise<void> {
   const session = deps.findSessionRecord(sessionId);
   if (!session) return sendJson(res, 404, { ok: false, error: 'session_not_found' });
+  if (isSchedulePrivateSessionChatId(session.chatId)) {
+    try {
+      return sendJson(res, 200, deps.readLocalHistory?.(session, new URL(req.url ?? '/', 'http://localhost').searchParams)
+        ?? { ok: true, source: 'local', messages: [], hasMore: false, hint: 'local_history_unavailable' });
+    } catch (error) {
+      return sendJson(res, error instanceof InvalidLocalHistoryCursorError ? 400 : 503,
+        { ok: false, error: error instanceof InvalidLocalHistoryCursorError ? 'invalid_page_token' : 'local_history_unavailable' });
+    }
+  }
   const appId = deps.resolveAppId(session);
   if (!appId) return sendJson(res, 422, { ok: false, error: 'no_lark_app' });
   if (!deps.isTransportEnabled(session, appId)) {
@@ -1800,13 +1922,57 @@ export async function handleSessionHistoryGet(
   const pageToken = url.searchParams.get('pageToken')?.trim() || undefined;
   const includeReactions = url.searchParams.get('includeReactions') === '1'
     || url.searchParams.get('includeReactions') === 'true';
+  const preferCache = !pageToken && url.searchParams.get('cache') === 'prefer';
+  const cacheOnly = !pageToken && url.searchParams.get('cache') === 'only';
+  const forceRefresh = !pageToken && !cacheOnly && url.searchParams.get('refresh') === '1';
+  const preload = url.searchParams.get('preload') === '1';
+  const resolveAllCards = !preload && url.searchParams.get('cardResolve') === 'all';
+  const historyCache = deps.historyCache ?? getDaemonSessionHistoryCache();
 
   const listPage = deps.listSessionMessagesPage ?? listSessionMessagesPage;
   const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;
   const fetchReactions = deps.listMessageReactions ?? listMessageReactions;
   const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
 
+  if (preferCache || cacheOnly) {
+    let cachedPage: Record<string, unknown> | undefined;
+    try {
+      const cached = await historyCache.read(session, appId);
+      if (cached && Array.isArray(cached.messages) && cached.messages.every(message => (
+        isPlainObject(message) && typeof message.messageId === 'string' && message.messageId
+      ))) {
+        const messages = cached.messages as StructuredHistoryMessage[];
+        registerHistoryAccess(registry, session, messages);
+        cachedPage = cached;
+      }
+    } catch {
+      // Any malformed cache projection is a miss, never a terminal history error.
+    }
+    if (cachedPage) {
+      sendJson(res, 200, cachedPage);
+      return;
+    }
+    if (cacheOnly) {
+      // A deliberate local miss is not an empty conversation. The browser leaves
+      // it uncached; only a later hover/foreground read may fall back to Feishu.
+      sendJson(res, 200, {
+        ok: true,
+        scope: session.scope ?? 'thread',
+        ownerOpenId: session.ownerOpenId,
+        messages: [],
+        hasMore: false,
+        cacheMiss: true,
+      });
+      return;
+    }
+  }
+
   try {
+    // Snapshot card fences before the slow Feishu fetch so a CardKit frame that
+    // lands in flight can win over the returned page's stale card (generation guard).
+    const cardFenceBaseline = typeof historyCache.captureCardFenceBaseline === 'function'
+      ? await historyCache.captureCardFenceBaseline(session, appId)
+      : undefined;
     const page = await listPage(appId, {
       scope: session.scope === 'chat' ? 'chat' : 'thread',
       chatId: session.chatId,
@@ -1818,10 +1984,12 @@ export async function handleSessionHistoryGet(
     // Inspect snapshots first, invalidating any entry superseded by a newer update_time.
     const snapshots = new Map<string, CardSnapshotEntry>();
     const cardResolveIds: string[] = [];
+    const messageUpdateTimeById = new Map<string, number>();
     for (const rawMsg of page.messages) {
       const msgId = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
       if (!msgId || rawMsg?.msg_type !== 'interactive' || rawMsg?.deleted === true) continue;
       const liveUpdateTime = Number(rawMsg?.update_time) || undefined;
+      if (liveUpdateTime !== undefined) messageUpdateTimeById.set(msgId, liveUpdateTime);
       const snap = getCardSnapshotEntry(msgId);
       if (snap && !isCardSnapshotStale(liveUpdateTime, snap)) {
         snapshots.set(msgId, snap);
@@ -1834,53 +2002,157 @@ export async function handleSessionHistoryGet(
       }
     }
 
-    // Bound cold-cache card resolution with a concurrency pool & time budget so a
-    // large page of bot cards never bursts Feishu QPS limits or stalls the modal.
+    // First paint resolves only the newest few cards inside a short budget.
+    // A foreground background-refresh can request the rest; idle preloads never
+    // spend Feishu QPS on cold card detail reads at all.
     const resolvedCards = new Map<string, { text: string; structuredContent: string; updateTime?: number } | null>();
-    if (cardResolveIds.length > 0) {
-      const deadline = Date.now() + CARD_RESOLVE_TOTAL_BUDGET_MS;
-      const workers = Math.min(CARD_RESOLVE_CONCURRENCY, cardResolveIds.length);
+    const fullyResolvedCardIds = new Set<string>();
+    const selectedCardIds = preload
+      ? []
+      : resolveAllCards
+        ? cardResolveIds
+        : cardResolveIds.slice(-CARD_RESOLVE_FIRST_PAGE_LIMIT);
+    if (selectedCardIds.length > 0) {
+      const budgetMs = resolveAllCards ? CARD_RESOLVE_BACKGROUND_BUDGET_MS : CARD_RESOLVE_FIRST_PAGE_BUDGET_MS;
+      const deadline = Date.now() + budgetMs;
+      const workers = Math.min(CARD_RESOLVE_CONCURRENCY, selectedCardIds.length);
       let cursor = 0;
       await Promise.all(Array.from({ length: workers }, async () => {
-        while (cursor < cardResolveIds.length && Date.now() < deadline) {
-          const mid = cardResolveIds[cursor++]!;
+        while (cursor < selectedCardIds.length && Date.now() < deadline) {
+          const mid = selectedCardIds[cursor++]!;
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 0) break;
           const signal = AbortSignal.timeout(remainingMs);
+          // Request-level CAS token: a concurrent resolution that writes first
+          // bumps the revision, so this stale write is rejected afterwards.
+          const expectedRevision = peekCardSnapshotRevision(mid);
           const resolved = await resolveCard(appId, mid, undefined, {
             timeoutMs: remainingMs,
             signal,
           }).catch(() => null);
-          resolvedCards.set(mid, resolved);
+          let accepted = false;
+          // Protected-result boundary for first-paint card resolution, mirroring
+          // /history/cards. A real A/B resolver can return the secret in the A-side
+          // visible `text` while B-side structuredContent is only an upgrade
+          // placeholder, so probe BOTH sides before adopting any resolver output.
+          // A masked/redactor-throw result withholds the whole descriptor (never
+          // take the "preserve A-side text" fallback).
+          let cardWithheld = false;
+          if (resolved && deps.redactCardMessage) {
+            if (resolved.structuredContent) {
+              try {
+                const cardProbe = deps.redactCardMessage({
+                  message_id: mid,
+                  ...(session.chatId ? { chat_id: session.chatId } : {}),
+                  msg_type: 'interactive',
+                  body: { content: resolved.structuredContent },
+                }, session.chatId);
+                if (cardProbe && typeof cardProbe === 'object'
+                  && (cardProbe as { msg_type?: string }).msg_type === 'text') {
+                  cardWithheld = true;
+                }
+              } catch {
+                cardWithheld = true;
+              }
+            }
+            // A-side plain-text summary: the general redactor returns the SAME
+            // raw reference when allowed and a fresh masked object when redacted.
+            if (!cardWithheld && typeof resolved.text === 'string' && resolved.text.length > 0) {
+              const textRaw = {
+                message_id: mid,
+                ...(session.chatId ? { chat_id: session.chatId } : {}),
+                msg_type: 'text',
+                body: { content: JSON.stringify({ text: resolved.text }) },
+              };
+              try {
+                const textProbe = deps.redactCardMessage(textRaw as never, session.chatId);
+                if (textProbe !== textRaw) cardWithheld = true;
+              } catch {
+                cardWithheld = true;
+              }
+            }
+          }
+          // Do not positively cache the upgrade placeholder (including its JSON
+          // B-face): pinning it would suppress later real resolution. Only a
+          // write that wins revision + version CAS may be used as a resolved card.
+          if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent) && !cardWithheld) {
+            accepted = recordResolvedCardSnapshot(mid, resolved.structuredContent, {
+              larkAppId: appId,
+              chatId: session.chatId,
+              ...(resolved.updateTime !== undefined
+                ? { messageUpdateTime: resolved.updateTime }
+                : messageUpdateTimeById.has(mid)
+                  ? { messageUpdateTime: messageUpdateTimeById.get(mid) }
+                  : {}),
+            }, expectedRevision);
+          }
+          if (accepted && resolved) {
+            fullyResolvedCardIds.add(mid);
+            resolvedCards.set(mid, resolved);
+          } else if (cardWithheld) {
+            // Never attach the redacted/secret resolved card; fall back to the
+            // already list-redacted raw projection and defer for /cards.
+            resolvedCards.set(mid, null);
+          } else {
+            // Preserve useful resolver A-side text, but never adopt a degraded or
+            // CAS-losing B-side card. The id remains deferred for /cards retry.
+            resolvedCards.set(mid, resolved ? { ...resolved, structuredContent: '' } : null);
+          }
         }
       }));
     }
+    // Cold cards the first-paint pass did not fully resolve. The client hydrates
+    // exactly these ids via /cards — including Format A cards that already carry a
+    // partial `card` — so the `!card` scan alone cannot skip them.
+    const deferredCardIds = cardResolveIds.filter(mid => !fullyResolvedCardIds.has(mid));
+    const deferredCardCount = deferredCardIds.length;
 
     const structured = page.messages.map((rawMsg: any) => {
       const msgId = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
-      const message = buildStructuredHistoryMessage(rawMsg, {
+      return buildStructuredHistoryMessage(rawMsg, {
         cardSnapshot: msgId ? snapshots.get(msgId) : undefined,
         resolvedCard: msgId ? (resolvedCards.get(msgId) ?? null) : null,
       });
-
-      if (msgId) {
-        const resKeys = [
-          ...collectPartResourceKeys(message.parts),
-          ...collectCardResourceKeys(message.card),
-        ];
-        for (const rk of resKeys) {
-          registry.recordResource(session.sessionId, session.chatId, msgId, rk, []);
-        }
-      }
-      return message;
     });
+    registerHistoryAccess(registry, session, structured, page.threadId);
 
-    registry.recordMessages(
-      session.sessionId,
-      session.chatId,
-      structured.map(m => m.messageId),
-      page.threadId,
-    );
+    // The slow first-paint card resolution / enrichment can span protection
+    // state transitions (pending fence -> delivered durable, or a fence begun in
+    // an await gap). Re-run the SYNCHRONOUS authoritative redactor over the raw
+    // page at the two latest points: before the reaction fetch (so operators are
+    // not requested for now-protected ids) and again in the send-time critical
+    // section. The final pass has no await before sendJson, so no microtask can
+    // open a check-then-act window, and it reuses the canonical projection (no
+    // mentions / parent / root / thread references survive).
+    const redactNow: (raw: any, chatId?: string) => unknown = deps.redactMessage ?? defaultRedactMessage;
+    const classifyLive = (rawMsg: any): { masked: boolean; redacted: any; fence: boolean } => {
+      try {
+        const redacted = redactNow(rawMsg, session.chatId);
+        const masked = redacted !== rawMsg;
+        return {
+          masked,
+          redacted: masked ? redacted : rawMsg,
+          fence: masked && (redacted as { __protectionFence?: boolean })?.__protectionFence === true,
+        };
+      } catch {
+        // Redactor unavailable: fail closed with a generic canonical mask.
+        return { masked: true, redacted: undefined, fence: false };
+      }
+    };
+
+    const preProtection = new Map<string, ReturnType<typeof classifyLive>>();
+    for (const rawMsg of page.messages) {
+      const mid = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
+      if (mid) preProtection.set(mid, classifyLive(rawMsg));
+    }
+
+    const reactionWithheldIds = new Set<string>([
+      ...structured.filter(m => m.protectedRedacted === true || m.protectionFence === true).map(m => m.messageId),
+      ...[...preProtection.entries()].filter(([, decision]) => decision.masked).map(([mid]) => mid),
+    ]);
+    const reactionIds = structured
+      .filter(m => !m.deleted && !reactionWithheldIds.has(m.messageId))
+      .map(m => m.messageId);
 
     const [enriched, reactionMap] = await Promise.all([
       enrichStructuredMessages(structured, {
@@ -1891,29 +2163,84 @@ export async function handleSessionHistoryGet(
         getUserProfile: deps.getUserProfile,
         listChatBotMembers: deps.listChatBotMembers,
       }),
-      includeReactions
+      includeReactions && reactionIds.length > 0
         ? fetchReactionsBatch(
-          structured.filter(m => !m.deleted).map(m => m.messageId),
+          reactionIds,
           (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
         )
         : Promise.resolve(null),
     ]);
 
-    const messages = reactionMap
-      ? enriched.map(m => ({
-        ...m,
-        reactions: reactionMap.get(m.messageId) ?? [],
-      }))
-      : enriched;
+    // Send-time critical section: re-classify every raw row synchronously and
+    // build the final rows with NO await between this loop and sendJson. A
+    // protection transition during the reaction/enrichment await is caught here;
+    // a transition scheduled after this synchronous block cannot alter the
+    // already-stringified response.
+    const enrichedById = new Map(enriched.map(m => [m.messageId, m]));
+    const messages: StructuredHistoryMessage[] = page.messages.map((rawMsg: any) => {
+      const mid = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
+      const decision = classifyLive(rawMsg);
+      if (decision.masked) {
+        let canonical: StructuredHistoryMessage;
+        if (decision.redacted && typeof decision.redacted === 'object') {
+          const built = buildStructuredHistoryMessage(decision.redacted, {
+            cardSnapshot: undefined,
+            resolvedCard: null,
+          });
+          canonical = toProtectedProjection(built, decision.fence);
+        } else {
+          canonical = toProtectedProjection({
+            messageId: mid,
+            senderId: '',
+            senderType: 'unknown',
+            msgType: 'text',
+            content: PROTECTED_RESULT_PLACEHOLDER,
+            createTime: typeof rawMsg?.create_time === 'string' ? Number(rawMsg.create_time) || undefined : undefined,
+            parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+          }, decision.fence);
+        }
+        return { ...canonical, reactions: [] };
+      }
+      const row = enrichedById.get(mid) ?? structured.find(m => m.messageId === mid)!;
+      if (reactionWithheldIds.has(mid)) return { ...row, reactions: [] };
+      if (reactionMap) {
+        // Explicit includeReactions=1: an absent map entry is a confirmed empty set.
+        return { ...row, reactions: reactionMap.get(mid) ?? [] };
+      }
+      // Reactions were not requested: preserve `reactions === undefined` so the
+      // browser's on-demand hydration still fires (do not fabricate an empty array).
+      return row;
+    });
 
-    sendJson(res, 200, {
+    const responseBody = {
       ok: true,
       scope: session.scope ?? 'thread',
       ownerOpenId: session.ownerOpenId,
       messages,
       hasMore: page.hasMore,
       ...(page.hasMore && page.pageToken ? { pageToken: page.pageToken } : {}),
-    });
+      ...(deferredCardCount > 0 ? { deferredCardCount, deferredCardIds } : {}),
+    };
+    sendJson(res, 200, responseBody);
+    if (!pageToken && (preferCache || forceRefresh)) {
+      // Projection and disk I/O happen after the response. The bounded memory
+      // copy is immediately visible to the next cache-preferred open. Resolve the
+      // current fence state at merge time so a pre-fence stale page cannot clear
+      // an active fence mask; a predicate failure is fail-closed (fence active).
+      void (async () => {
+        let fenceActive: boolean | undefined;
+        if (deps.chatFenceActive) {
+          try {
+            fenceActive = Boolean(await deps.chatFenceActive(session.chatId));
+          } catch {
+            fenceActive = true;
+          }
+        }
+        try {
+          await historyCache.storeRemote(session, appId, responseBody, { cardFenceBaseline, fenceActive });
+        } catch { /* cache projection must never change the history response */ }
+      })();
+    }
   } catch (err: unknown) {
     if (err instanceof InvalidSessionHistoryCursorError) {
       sendJson(res, 400, { ok: false, error: 'invalid_page_token' });
@@ -1959,13 +2286,44 @@ export async function handleSessionHistoryReactionsGet(
       authorizedIds.push(mid);
     }
   }
-  if (authorizedIds.length === 0) {
+  // Defense in depth for a direct /reactions probe: never return operator data
+  // for a message the cache has marked protected. Resolve the production global
+  // cache by default (the route deps omit historyCache in the real server), so a
+  // pre-warmed protected marker is honored even without an injected dep. A cache
+  // read failure is fail-closed: with protection state unreadable, serve no
+  // operators rather than risk leaking them.
+  const reactionCache = deps.historyCache ?? getDaemonSessionHistoryCache();
+  let protectedIds = new Set<string>();
+  try {
+    const snapshot = await reactionCache.read(session, appId);
+    const cachedMessages = Array.isArray(snapshot?.messages)
+      ? snapshot.messages as StructuredHistoryMessage[]
+      : [];
+    protectedIds = new Set(
+      cachedMessages.filter(m => m?.protectedRedacted === true).map(m => m.messageId),
+    );
+  } catch {
+    return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
+  }
+  const cacheSafeIds = authorizedIds.filter(id => !protectedIds.has(id));
+  // Cache miss/eviction must not imply "unprotected": consult the durable
+  // ProtectedResultStore boundary (or an injected batch checker) once for every
+  // remaining id. A checker error is fail-closed for the whole batch.
+  const batchCheck = deps.protectedMessageIds ?? defaultProtectedMessageIds;
+  let storeProtected = new Set<string>();
+  try {
+    storeProtected = new Set(await batchCheck(cacheSafeIds, session.chatId));
+  } catch {
+    storeProtected = new Set(cacheSafeIds);
+  }
+  const safeIds = cacheSafeIds.filter(id => !storeProtected.has(id));
+  if (safeIds.length === 0) {
     return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
   }
 
   const fetchReactions = deps.listMessageReactions ?? listMessageReactions;
   const map = await fetchReactionsBatch(
-    authorizedIds,
+    safeIds,
     (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
   );
   const reactionsByMessageId: Record<string, HistoryReaction[]> = {};
@@ -1973,6 +2331,127 @@ export async function handleSessionHistoryReactionsGet(
     reactionsByMessageId[mid] = list;
   }
   sendJson(res, 200, { ok: true, reactionsByMessageId });
+}
+
+/**
+ * `GET /api/sessions/:sessionId/history/cards?messageIds=om_1,om_2`
+ *
+ * Id-based background card hydration, symmetric to `/history/reactions`. The
+ * client resolves exactly the interactive messages that the bounded first paint
+ * left as fallback, across any loaded segment (including segments restored from
+ * the browser cache). Degraded upgrade-fallback payloads are neither returned as
+ * cards nor recorded as a positive snapshot.
+ */
+export async function handleSessionHistoryCardsGet(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+  deps: SessionHistoryRouteDeps,
+): Promise<void> {
+  const session = deps.findSessionRecord(sessionId);
+  if (!session) return sendJson(res, 404, { ok: false, error: 'session_not_found' });
+  const appId = deps.resolveAppId(session);
+  if (!appId) return sendJson(res, 422, { ok: false, error: 'no_lark_app' });
+  if (!deps.isTransportEnabled(session, appId)) {
+    return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
+  }
+
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const requestedIds = [...new Set(
+    (url.searchParams.get('messageIds') ?? '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(id => MESSAGE_ID_RE.test(id)),
+  )].slice(0, 80);
+  if (requestedIds.length === 0) {
+    return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
+  }
+
+  // Total budget starts before registry-miss verification so the ownership
+  // re-check cannot push resolution past the declared background deadline.
+  const deadline = Date.now() + CARD_RESOLVE_BACKGROUND_BUDGET_MS;
+
+  const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
+  // Fast path: ids already verified/registered by the history reads.
+  const authorizedIds = requestedIds.filter(mid => registry.hasMessage(session.sessionId, session.chatId, mid));
+  const missedIds = requestedIds.filter(mid => !registry.hasMessage(session.sessionId, session.chatId, mid));
+  // The in-memory registry can be empty after a daemon restart/TTL expiry while
+  // the browser still holds restored ids. Re-verify each miss against the current
+  // session binding (chat/thread) before resolving; never resolve an unverified id.
+  if (missedIds.length > 0) {
+    const verifyDeps: OwnershipVerifyDeps = {
+      accessRegistry: registry,
+      ...(deps.getMessageDetail ? { getMessageDetail: deps.getMessageDetail } : {}),
+      ...(deps.getMessageThreadId ? { getMessageThreadId: deps.getMessageThreadId } : {}),
+    };
+    const verifyWorkers = Math.min(CARD_RESOLVE_CONCURRENCY, missedIds.length);
+    let verifyCursor = 0;
+    await Promise.all(Array.from({ length: verifyWorkers }, async () => {
+      while (verifyCursor < missedIds.length) {
+        const mid = missedIds[verifyCursor++]!;
+        const ownership = await verifySessionMessageAccess(session, appId, mid, undefined, verifyDeps)
+          .catch(() => ({ ok: false as const }));
+        if (ownership.ok) authorizedIds.push(mid);
+      }
+    }));
+  }
+  if (authorizedIds.length === 0) {
+    return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
+  }
+
+  const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;
+  const cardsByMessageId: Record<string, { card: HistoryCardData; content: string }> = {};
+  const workers = Math.min(CARD_RESOLVE_CONCURRENCY, authorizedIds.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < authorizedIds.length && Date.now() < deadline) {
+      const mid = authorizedIds[cursor++]!;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const signal = AbortSignal.timeout(remainingMs);
+      const expectedRevision = peekCardSnapshotRevision(mid);
+      const resolved = await resolveCard(appId, mid, undefined, {
+        timeoutMs: remainingMs,
+        signal,
+      }).catch(() => null);
+      if (!resolved?.structuredContent) continue;
+      // Protected-result boundary: a masked card must never be returned by the
+      // hydration endpoint (which otherwise bypasses the list-path redaction).
+      // Fail closed when the redactor throws.
+      if (deps.redactCardMessage) {
+        try {
+          const probe = deps.redactCardMessage({
+            message_id: mid,
+            ...(session.chatId ? { chat_id: session.chatId } : {}),
+            msg_type: 'interactive',
+            body: { content: resolved.structuredContent },
+          }, session.chatId);
+          if (probe && typeof probe === 'object' && (probe as { msg_type?: string }).msg_type === 'text') {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+      // Skip the upgrade placeholder (JSON B-face included) but keep real cards
+      // that only mention the notice in passing (structural distinction).
+      if (isUpgradeFallbackCardContent(resolved.structuredContent)) continue;
+      const parsed = tryParseCardJson(resolved.structuredContent);
+      const card = parsed ? normalizeCardData(parsed, 'merged', resolved.text) : null;
+      if (!card) continue;
+      const stored = recordResolvedCardSnapshot(mid, resolved.structuredContent, {
+        larkAppId: appId,
+        chatId: session.chatId,
+        ...(resolved.updateTime !== undefined ? { messageUpdateTime: resolved.updateTime } : {}),
+      }, expectedRevision);
+      // A CAS loser must not reach the caller either: leave the id deferred so a
+      // later pass can read/resolve the currently winning version instead.
+      if (!stored) continue;
+      cardsByMessageId[mid] = { card, content: resolved.text };
+    }
+  }));
+
+  sendJson(res, 200, { ok: true, cardsByMessageId });
 }
 
 /** `GET /api/sessions/:sessionId/history/:messageId/merge-forward` */

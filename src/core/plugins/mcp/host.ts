@@ -15,7 +15,7 @@ import type {
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
 import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
-import { snapshotResultEgressPolicy, type GatewayResultEgressPolicy } from './result-egress-policy.js';
+import { snapshotResultEgressPolicy, type GatewayResultEgressPolicyInput } from './result-egress-policy.js';
 import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
 
 export interface SessionMcpGatewayHost {
@@ -73,7 +73,7 @@ export async function startSessionMcpGatewayHost(opts: {
   protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
   observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
   protectedResultDeliveryAvailable?: () => boolean;
-  resultEgressPolicy?: GatewayResultEgressPolicy;
+  resultEgressPolicy?: GatewayResultEgressPolicyInput;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
   requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy;

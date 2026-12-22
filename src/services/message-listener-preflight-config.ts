@@ -36,5 +36,5 @@ export function supportsListenerPreflight(bot: BotConfig): boolean {
     && !bot.cliRuntime && !bot.cliPathOverride && !bot.cliConfigDir && !bot.codexProfile
     && !bot.existingAppServer && !bot.codexInstancePool?.enabled && bot.codexAuthSync !== 'isolated'
     && !bot.triggerUserAuth?.enabled && !bot.startupCommands?.length
-    && (!bot.backendType || ['pty', 'tmux', 'hc', 'herdr'].includes(bot.backendType));
+    && (!bot.backendType || ['tmux', 'hc', 'herdr'].includes(bot.backendType));
 }

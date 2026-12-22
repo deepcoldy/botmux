@@ -1,9 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
+import { replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -22,6 +26,46 @@ function fixture() {
   const add = (text: string) => notePublicCommentary(ds, 'om_turn', 2, text);
   return { ds, config, execution, snapshot, add };
 }
+
+it.each(['codex-app', 'codex'] as const)('omits plans and notes without a display turn for %s', cli => {
+  const { ds, add } = fixture();
+  expect(add('previous turn')).toBe(true);
+  ds.currentTurnId = undefined;
+  ds.turnDispatchAttemptHighWater = undefined;
+  Object.assign(ds.session, { rootMessageId: undefined });
+  const snapshot = getDaemonStreamingCardUsageSnapshot(ds, cli);
+  expect(snapshot.commentary).toBeUndefined();
+  expect(snapshot.taskProgress?.todos).toBeFalsy();
+});
+
+it.each(['codex-app', 'codex', 'traex'] as const)('never summarizes a %s plan written while this attempt was still queued', cli => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-summary-'));
+  const key = cli === 'traex' ? 'TRAE_HOME' : 'CODEX_HOME';
+  const prior = process.env[key];
+  process.env[key] = home;
+  try {
+    const { ds, execution } = fixture();
+    const id = ds.session.cliSessionId = cli === 'traex' ? '00000000-0000-7000-8000-000000000016' : 'test-plan-' + cli;
+    const dir = join(home, cli === 'traex' ? 'cli' : '', 'sessions', '2026', '10', '02');
+    mkdirSync(dir, { recursive: true });
+    const write = (at: number, label: string) => appendFileSync(join(dir, `rollout-2026-10-02T12-00-00-${id}.jsonl`),
+      JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'response_item', payload: {
+        type: 'function_call', name: 'update_plan', arguments: { plan: [1, 2, 3].map(n => ({
+          step: label + n, status: 'pending',
+        })) },
+      } }) + '\n');
+    ds.turnReceivedAtMs = new Map([['om_turn', 1000]]);
+    execution.startedAtMs = 3000;
+    write(2000, 'old');
+    expect(getDaemonStreamingCardUsageSnapshot(ds, cli).taskProgress?.todos).toBeFalsy();
+    write(4000, 'fresh');
+    expect(getDaemonStreamingCardUsageSnapshot(ds, cli).taskProgress?.todos?.items[0].text).toBe('fresh1');
+  } finally {
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 it('keeps the latest public note visible and older notes folded on the same live card', () => {
   const { add, snapshot } = fixture();
@@ -87,6 +131,18 @@ it('rejects commentary whose authenticated execution source belongs to another t
   ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 2 };
   expect(add('matched-origin')).toBe(true);
   expect(snapshot().commentary).toEqual(['matched-origin']);
+});
+
+it('ignores the unified tool preference in legacy mode but honors the progress switch', () => {
+  const { config, execution, snapshot } = fixture();
+  const prefs = Object.assign(config, { replyCardMode: 'legacy', replyCardShowTools: false });
+  Object.assign(execution, { toolActivity: 'ci' });
+  expect(snapshot().toolActivity).toBe('ci');
+  config.taskProgressInCard = false;
+  expect(snapshot().toolActivity).toBeUndefined();
+  prefs.replyCardMode = 'unified';
+  prefs.taskProgressInCard = true;
+  expect(replyCardPresentation(prefs, 'oc_chat').showTools).toBe(false);
 });
 
 it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility at repaint', () => {

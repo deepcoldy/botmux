@@ -20,6 +20,7 @@ import {
 } from './paths.js';
 import {
   getOrCreatePluginCardActionToken,
+  getOrCreatePluginCognitionTelemetryToken,
   getOrCreatePluginImUserBridgeToken,
   getOrCreatePluginObservationsToken,
   getOrCreatePluginSubstituteIntentToken,
@@ -29,6 +30,11 @@ import {
   PLUGIN_CARD_ACTION_ENDPOINT_ENV,
   PLUGIN_CARD_ACTION_TOKEN_ENV,
 } from './card-actions/protocol.js';
+import {
+  parsePluginCognitionTelemetryContribution,
+  PLUGIN_COGNITION_TELEMETRY_ENDPOINT_ENV,
+  PLUGIN_COGNITION_TELEMETRY_TOKEN_ENV,
+} from './cognition-telemetry/protocol.js';
 import { PLUGIN_COMMANDS_ENDPOINT_ENV } from './commands/protocol.js';
 import { PLUGIN_IM_USER_BRIDGE_TOKEN_ENV } from './im-user-bridge/protocol.js';
 import {
@@ -46,12 +52,15 @@ import {
 } from '../native-gateway-contract.js';
 import { resolveNativeGatewayCoreLaunch } from './native-gateway-launch.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
+import { readStandalonePluginSupervisorSwapJournal } from './standalone-update-journal.js';
 import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
-  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
+  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME, type PluginServiceSpec,
 } from './supervisor-store.js';
-import { isStandaloneBinary } from '../self-spawn.js';
+import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
 
 export interface PluginServiceReport {
@@ -139,6 +148,7 @@ const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   || !!record.contributions?.webhooks
   || !!record.contributions?.imUserBridge
   || !!record.contributions?.observations
+  || !!record.contributions?.cognitionTelemetry
   || !!record.contributions?.dashboard?.some(entry => entry.summary !== undefined);
 
 const assertHostCallbackServicePort = (
@@ -153,6 +163,9 @@ const assertHostCallbackServicePort = (
     if (record.contributions?.webhooks) throw new Error(`plugin_webhooks_fixed_port_required:${record.id}`);
     if (record.contributions?.imUserBridge) throw new Error(`plugin_im_user_bridge_fixed_port_required:${record.id}`);
     if (record.contributions?.observations) throw new Error(`plugin_observations_fixed_port_required:${record.id}`);
+    if (record.contributions?.cognitionTelemetry) {
+      throw new Error(`plugin_cognition_telemetry_fixed_port_required:${record.id}`);
+    }
     if (record.contributions?.dashboard?.some(entry => entry.summary !== undefined)) {
       throw new Error(`plugin_dashboard_summary_fixed_port_required:${record.id}`);
     }
@@ -181,6 +194,8 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   delete env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV];
   delete env[PLUGIN_OBSERVATIONS_TOKEN_ENV];
   delete env[PLUGIN_OBSERVATIONS_ENDPOINT_ENV];
+  delete env[PLUGIN_COGNITION_TELEMETRY_TOKEN_ENV];
+  delete env[PLUGIN_COGNITION_TELEMETRY_ENDPOINT_ENV];
   // The launch descriptor is host-derived internal env, never a pm2.env value
   // that urls() can observe or a plugin can replace.
   if (record.manifest.service?.nativeGateway === 1) {
@@ -200,6 +215,14 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   }
   if (record.contributions?.observations) {
     env[PLUGIN_OBSERVATIONS_ENDPOINT_ENV] = record.contributions.observations.endpoint;
+  }
+  if (record.contributions?.cognitionTelemetry) {
+    try {
+      const validated = parsePluginCognitionTelemetryContribution(record.contributions.cognitionTelemetry);
+      env[PLUGIN_COGNITION_TELEMETRY_ENDPOINT_ENV] = validated.endpoint;
+    } catch {
+      // Never inject a tampered or malformed telemetry endpoint into service env.
+    }
   }
   if (fixedPort !== undefined) env.PORT = String(fixedPort);
   return env;
@@ -226,6 +249,9 @@ const definitionEnv = (record: InstalledPluginRecord, definition: PluginServiceD
   }
   if (record.contributions?.observations) {
     out[PLUGIN_OBSERVATIONS_TOKEN_ENV] = getOrCreatePluginObservationsToken(record.id);
+  }
+  if (record.contributions?.cognitionTelemetry && env[PLUGIN_COGNITION_TELEMETRY_ENDPOINT_ENV]) {
+    out[PLUGIN_COGNITION_TELEMETRY_TOKEN_ENV] = getOrCreatePluginCognitionTelemetryToken(record.id);
   }
   // Apply after every configurable env merge so neither pm2.env nor inherited
   // parent env can forge the host's launch path. This is only a path descriptor;
@@ -310,19 +336,24 @@ export function resolvePluginServiceSpec(
     ...baseEnv,
     BOTMUX_PLUGIN_LINKED: linked ? '1' : '0',
   };
-  // A standalone botmux executable contains the Bun runtime. BUN_BE_BUN runs
-  // the installed JS service with that runtime instead of entering botmux CLI.
+  // A standalone JIT executable contains the Bun CLI, so BUN_BE_BUN runs the
+  // installed JS service with that runtime. AOT has no CLI: enter through our
+  // hidden external-service module and require/import the disk entry instead.
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
-  // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
-  // Direct executables are derived separately on every spawn below.
-  if (javascript && envInheritance === 'system' && hostBun) {
-    runtimeArgs.push('--no-env-file');
-  }
-  if (javascript && standalone) {
-    env.BUN_BE_BUN = '1';
-    runtimeArgs.push('--preload', ensurePluginServicePreload());
+  if (javascript && isAotBinary()) {
+    runtimeArgs.push(AOT_EXTERNAL_SERVICE_SUBCOMMAND, envInheritance === 'system' ? '--no-dotenv' : '--dotenv');
+  } else {
+    // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
+    // Direct executables are derived separately on every spawn below.
+    if (javascript && envInheritance === 'system' && hostBun) {
+      runtimeArgs.push('--no-env-file');
+    }
+    if (javascript && standalone) {
+      env.BUN_BE_BUN = '1';
+      runtimeArgs.push('--preload', ensurePluginServicePreload());
+    }
   }
   const watchDelayMs = Number.isFinite(definition.pm2.watchDelayMs)
     ? Math.max(0, Number(definition.pm2.watchDelayMs))
@@ -331,6 +362,15 @@ export function resolvePluginServiceSpec(
     ? Math.max(0, Number(definition.pm2.killTimeoutMs))
     : undefined;
   const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
+  const jsRuntime = javascript
+    ? {
+        resolveOnSpawn: 'javascript' as const,
+        pluginId: record.id,
+        script,
+        args: [...(definition.pm2.args ?? [])],
+        baseConfigHash,
+      }
+    : undefined;
   const runtime = !javascript && envInheritance === 'system'
     ? {
         resolveOnSpawn: 'shebang' as const,
@@ -349,14 +389,21 @@ export function resolvePluginServiceSpec(
       cwd: definitionCwd(record, definition), env,
       ...(envInheritance === 'system' ? { envInheritance } : {}),
       ...(runtime ? { runtime } : {}),
+      ...(jsRuntime ? { jsRuntime } : {}),
       autorestart: definition.pm2.autorestart !== false,
       ...(killTimeoutMs !== undefined ? { killTimeoutMs } : {}),
       configHash: baseConfigHash,
     },
     ...(linked ? { watch: { path: linkedWatchPath(record), delayMs: watchDelayMs } } : {}),
   };
-  if (!runtime) return spec;
+  if (!runtime && !jsRuntime) return spec;
   const resolved = resolvePluginServiceRuntime(spec);
+  if (jsRuntime) {
+    // Keep the fully-resolved JIT BUN_BE_BUN launch environment in desired.json:
+    // a <= v3.83.1 supervisor ignores jsRuntime and must be able to run this
+    // command/argv directly. New supervisors delete and derive it on every spawn.
+    return resolved;
+  }
   const persistedEnv = { ...resolved.external.env };
   delete persistedEnv.BUN_BE_BUN;
   return {
@@ -572,10 +619,26 @@ function ensureBotmuxBinWrapperIfAbsent(): void {
   }
 }
 
+async function convergePluginSupervisorRuntime(): Promise<void> {
+  const journal = readStandalonePluginSupervisorSwapJournal();
+  const current = readPluginSupervisorResult();
+  const alive = current !== undefined && pluginSupervisorAlive(current);
+  if (!journal && (!alive || current.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME))) return;
+  // Reuse the durable compile-mode handoff so a crash between stop and resume
+  // cannot erase operator intent. The dynamic import avoids a module cycle:
+  // standalone-update-handoff uses this module's lifecycle lock.
+  const { prepareStandalonePluginSupervisorSwap } = await import('./standalone-update-handoff.js');
+  const resume = await prepareStandalonePluginSupervisorSwap({
+    requireCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME],
+  });
+  await resume();
+}
+
 export async function startPluginServices(
   pluginIds?: readonly string[],
   options: { autoOnly?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
+  await convergePluginSupervisorRuntime();
   return withPluginServiceLock(async () => {
     const records = selectedRecords(pluginIds, options.autoOnly === true);
     if (records.length > 0) ensureBotmuxBinWrapperIfAbsent();
@@ -659,10 +722,20 @@ export async function stopPluginServices(
       }
     }
     if (options.shutdownSupervisor) {
+      // When a handoff is pending, publish an explicit stop-all fence even if
+      // its projection already stopped every member. Otherwise a later resume
+      // from its own internal stops. No host is spawned solely for this fence.
+      let fenceError: unknown;
+      if (readStandalonePluginSupervisorSwapJournal()) {
+        try {
+          await changePluginService('', 'stop-all', undefined, { allowSupervisorLaunch: false });
+        } catch (error) { fenceError = error; }
+      }
       const failures = reports.filter(report => report.action === 'failed');
       if (failures.length > 0) {
         throw new Error(`plugin_service_stop_failed:${failures.map(report => `${report.pluginId}:${report.warning}`).join(';')}`);
       }
+      if (fenceError) throw fenceError;
       await shutdownPluginSupervisor();
     }
     return reports;

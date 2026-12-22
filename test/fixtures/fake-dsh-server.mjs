@@ -411,6 +411,18 @@ function handleLine(line) {
     }
     return;
   }
+  if (msg.method === 'botmux/test-barrier' && process.env.BOTMUX_TEST_READY_FLUSH_BARRIER === '1') {
+    if (typeof msg.params?.nonce !== 'string') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'nonce must be a string' } });
+      return;
+    }
+    // The runner serializes this request after the prompt ACK operation. Logging
+    // before the ACK gives the parent an exact downstream checkpoint: every
+    // earlier prompt on that chain has already been appended to this same log.
+    if (logPath) appendFileSync(logPath, JSON.stringify({ readyFlushBarrier: msg.params.nonce }) + '\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
   if (msg.method === 'session/prompt') {
     lastPrompt = msg;
     if (logPath) appendFileSync(logPath, JSON.stringify({ prompt: msg.params }) + '\n');

@@ -89,7 +89,7 @@ function fixture(extra: Partial<WecomOnboardingOptions> = {}) {
   const sendOnboardingTips = vi.fn(async () => true);
   const options: WecomOnboardingOptions = {
     root, preflight: async () => ({
-      appName: '显示名称', cliId: 'codex', workingDir: root, backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'qr'
+      appName: '显示名称', cliId: 'codex', workingDir: root, backend: 'hc', port: 19345, dirMode: 'fixed', mode: 'qr'
     }), authorize, pair, manager: connections(start), waitForReady: async () => readyTarget, sendOnboardingTips, ...extra
   };
   const service = new WecomOnboardingManager(options);
@@ -129,7 +129,7 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     const ack = deferred<boolean>();
     const f = fixture({
       preflight: async () => ({
-        appName: 'manual', cliId: 'codex', workingDir: tmpdir(), backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'manual',
+        appName: 'manual', cliId: 'codex', workingDir: tmpdir(), backend: 'hc', port: 19345, dirMode: 'fixed', mode: 'manual',
       }),
     });
     f.sendOnboardingTips.mockImplementation(() => ack.promise);
@@ -285,8 +285,11 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     expect(f.start).not.toHaveBeenCalled();
     expect(readdirSync(join(f.root, 'onboarding')).filter(file => file.endsWith('.secret'))).toHaveLength(1);
   });
+  it.each(['codex', 'definitely-unknown-cli'])('rejects the removed pty spelling before any CLI probe: %s', async cliId => {
+    await expect(preflightWecomOnboarding({ cliId, backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
+  });
   it('rejects Lark-only managed agents before registration', async () => {
-    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'pty' })).rejects.toThrow('wecom_cli_unavailable');
+    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'tmux' })).rejects.toThrow('wecom_cli_unavailable');
   });
   it('checks local inputs before producing any platform QR', async () => {
     await expect(preflightWecomOnboarding({
@@ -580,7 +583,7 @@ it('rejects malformed manual credentials without an orphan job and never substit
   const f = fixture();
   const options = {
     ...f.options, preflight: async () => ({
-      appName: 'manual', cliId: 'codex', workingDir: f.root, backend: 'pty' as const, port: 19345, dirMode: 'fixed' as const, mode: 'manual' as const
+      appName: 'manual', cliId: 'codex', workingDir: f.root, backend: 'hc' as const, port: 19345, dirMode: 'fixed' as const, mode: 'manual' as const
     })
   };
   const service = new WecomOnboardingManager(options);
@@ -742,7 +745,9 @@ describe('the stop a cancel owes the connection it started', () => {
   });
 
   it('outlives the Dashboard that accepted the cancel: the next one waits for the start command, then stops it once', async () => {
-    const command = spawnTsEval('setTimeout(() => {}, 1500);', { stdio: 'ignore' });
+    // Indefinite until released below: a fixed sleep can expire during the
+    // restart window under load and make the exitCode-null assertion flaky.
+    const command = spawnTsEval('setInterval(() => {}, 1000);', { stdio: 'ignore' });
     commands.push(command);
     const f = fixture({ manager: vanishingConnections(command), waitForReady: async () => new Promise(() => {}) });
     const job = await f.service.start({}, actor);
@@ -758,6 +763,8 @@ describe('the stop a cancel owes the connection it started', () => {
     expect(command.exitCode).toBeNull();
     expect(stop).not.toHaveBeenCalled();
 
+    // Release the start command now; the restarted Dashboard's owed stop may run.
+    command.kill('SIGTERM');
     await once(command, 'exit');
     await vi.waitFor(() => expect(stop).toHaveBeenCalledExactlyOnceWith(connectionId));
 
@@ -828,7 +835,11 @@ describe('the stop a cancel owes the connection it started', () => {
   });
 
   it('is taken back when the job is retried, even while it still waits for the start command', async () => {
-    const command = spawnTsEval('setTimeout(() => {}, 800);', { stdio: 'ignore' });
+    // The command stays alive until this test releases it. A fixed sleep can end
+    // before the retry under high CI load (issue #4413), which made the
+    // exitCode-null precondition flaky; an explicit release makes that
+    // precondition deterministic instead of just widening the race window.
+    const command = spawnTsEval('setInterval(() => {}, 1000);', { stdio: 'ignore' });
     commands.push(command);
     const stop = vi.fn(async (_id: string) => undefined);
     let starts = 0;
@@ -857,6 +868,9 @@ describe('the stop a cancel owes the connection it started', () => {
     await vi.waitFor(() => f.service.action(job.id, 'retry', actor));
     expect(command.exitCode).toBeNull();
     await settle(f.service, job.id, 'completed');
+    // The retry already took the owed stop back; end the command only now and
+    // let the owed-stop watcher observe the exit, then confirm it stops nothing.
+    command.kill('SIGTERM');
     await once(command, 'exit');
     await new Promise(done => setTimeout(done, 100));
     expect(stop).not.toHaveBeenCalled();

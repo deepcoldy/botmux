@@ -89,7 +89,8 @@ it.each([false, true])('Duty query uses detail API without native installation a
   const plan = native ? data.plan : data.results[0];
   expect(plan).toMatchObject({ name: 'demo-duty', period: 7, start_time_str: '2026-11-02 00:00:00', timezone: 'Asia/Shanghai', candidate_groups: [{ candidates: [{ primary: 'user.a', backups: ['user.b'] }] }] });
   expect(s.output).not.toMatch(/secret|token|metadata/);
-  expect(s.audits).toHaveLength(1);
+  expect(s.audits.filter(row => row.phase === 'result')).toHaveLength(1);
+  expect(s.audits.at(-1)).toMatchObject({ phase: 'result', executionIdentity: 'machine', dispatched: true, success: true });
 });
 it('uses the selected personal account rather than the machine or session sender as action user', async () => {
   const s = await execute(true, detail(), 'actor');

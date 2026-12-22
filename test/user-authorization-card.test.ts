@@ -43,6 +43,11 @@ import {
 import { handleCallbackUrlDetailed, reissueAuthorizationCodeWithLoopback } from '../src/utils/user-token.js';
 import type { UserAuthorizationRequest } from '../src/utils/user-token.js';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import {
+  BOTMUX_CALLBACK_MARKER_KEY,
+  stampBotmuxCallbackMarkers,
+} from '../src/im/lark/callback-button-marker.js';
+import { logger } from '../src/utils/logger.js';
 
 const APP = 'cli_card';
 const USER = 'ou_requester';
@@ -108,6 +113,61 @@ function action(name: string, state = STATE, openId = USER, form?: Record<string
   };
 }
 
+/**
+ * Simulate the real egress path: the card JSON handed to the mocked client is
+ * stamped by the production marker pass, then Feishu round-trips the button
+ * value in the callback. Walks the stamped card to recover the exact value the
+ * clicked button carried (Card 2.0 behaviors[0].value or legacy top-level value).
+ */
+function stampedButtonValue(cardJsonText: string, actionName: string): Record<string, any> {
+  const card = JSON.parse(stampBotmuxCallbackMarkers(cardJsonText)) as unknown;
+  const walk = (node: unknown): Record<string, any> | undefined => {
+    if (!node || typeof node !== 'object') return undefined;
+    const n = node as Record<string, any>;
+    const callbackBehavior = Array.isArray(n.behaviors)
+      ? n.behaviors.find((b: any) => b && typeof b === 'object' && b.type === 'callback')
+      : undefined;
+    const candidate = callbackBehavior?.value ?? n.value;
+    if (candidate && typeof candidate === 'object' && candidate.action === actionName) {
+      return candidate as Record<string, any>;
+    }
+    for (const child of Object.values(n)) {
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          const found = walk(item);
+          if (found) return found;
+        }
+      } else if (child && typeof child === 'object') {
+        const found = walk(child);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+  const value = walk(card);
+  if (!value) throw new Error(`stamped card has no callback button for ${actionName}`);
+  return value;
+}
+
+function stampedAction(
+  cardJsonText: string,
+  name: string,
+  markerShape: 1 | '1' | 'absent' = 1,
+  options: { openId?: string; messageId?: string; formValue?: Record<string, unknown> } = {},
+) {
+  const value = stampedButtonValue(cardJsonText, name);
+  if (markerShape === '1') value[BOTMUX_CALLBACK_MARKER_KEY] = '1';
+  else if (markerShape === 'absent') delete value[BOTMUX_CALLBACK_MARKER_KEY];
+  return {
+    operator: { open_id: options.openId ?? USER },
+    action: {
+      value,
+      ...(options.formValue ? { form_value: options.formValue } : {}),
+    },
+    context: { open_message_id: options.messageId ?? 'om_card' },
+  };
+}
+
 let cardDataDir: string;
 
 beforeEach(() => {
@@ -153,13 +213,16 @@ describe('user authorization Card 2.0', () => {
   });
 
   it('renders a required callback input and submit action in loopback mode', () => {
-    const body = JSON.stringify(buildUserAuthorizationCard({
+    const card = buildUserAuthorizationCard({
       appId: APP, botName: 'Test bot', openId: USER, authorization: authorization(STATE, true), locale: 'zh',
-    }));
-    expect(body).toContain('"tag":"form"');
-    expect(body).toContain('"name":"oauth_callback_url"');
-    expect(body).toContain('"required":true');
-    expect(body).toContain(USER_OAUTH_SUBMIT_ACTION);
+    });
+    const { elements } = card.body as { elements: { tag: string; elements?: Record<string, unknown>[] }[] };
+    const form = elements.find(el => el.tag === 'form');
+    const input = form?.elements?.find(el => el.name === 'oauth_callback_url');
+    expect(input).toMatchObject({ tag: 'input', required: true });
+    // Feishu rejects the entire card with 230099 / 11310 above this limit.
+    expect(input?.max_length).toBeLessThanOrEqual(1000);
+    expect(JSON.stringify(form)).toContain(USER_OAUTH_SUBMIT_ACTION);
   });
 
   it('delivers a group request only by interactive DM plus a link-free public hint', async () => {
@@ -806,5 +869,185 @@ describe('user authorization Card 2.0', () => {
     failDm(new Error('dm refused'));
     await pending;
     expect(sendEphemeralCard).not.toHaveBeenCalled();
+  });
+});
+
+describe('user authorization card egress marker round-trip (P0 regression)', () => {
+  it.each([1, '1'] as const)('accepts the real stamped marker %s on the loopback button', async (markerShape) => {
+    const original = authorization();
+    const replacement = authorization(NEXT_STATE, true);
+    vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(replacement);
+    sessionAuthRequests.set('request-marker-1', {
+      sessionId: 'session-1', appId: APP, callerOpenId: USER, identityTurnId: 'turn-1',
+      authorization: original, isCurrent: () => true, isValid: () => true,
+      status: 'pending', expiresAt: Date.now() + 60_000, poll: original.poll, dispose: vi.fn(),
+    });
+    const { replyCard } = await deliver(original);
+    const card = replyCard.mock.calls[0]?.[0] as string;
+    const result = await handleUserAuthorizationCardAction(
+      stampedAction(card, USER_OAUTH_LOOPBACK_ACTION, markerShape), APP,
+    );
+    expect(reissueAuthorizationCodeWithLoopback).toHaveBeenCalledWith(STATE, undefined);
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+  });
+
+  it('accepts the stamped marker on the callback submit button and completes the grant', async () => {
+    const auth = authorization(STATE, true);
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    vi.mocked(handleCallbackUrlDetailed).mockResolvedValue({ message: '✅ 授权成功' });
+    const { replyCard } = await deliver(auth);
+    const card = replyCard.mock.calls[0]?.[0] as string;
+    const url = `http://127.0.0.1:9768/callback?code=code&state=${STATE}`;
+    const result = await handleUserAuthorizationCardAction(
+      stampedAction(card, USER_OAUTH_SUBMIT_ACTION, 1, { formValue: { oauth_callback_url: url } }), APP,
+    );
+    expect(handleCallbackUrlDetailed).toHaveBeenCalledWith(url, { expectedAppId: APP });
+    expect(JSON.stringify(result.card.data)).toContain('✅ 授权已完成');
+  });
+
+  it.each([1, '1'] as const)('re-signs an in-process expired card through the stamped restart button (%s)', async (markerShape) => {
+    vi.useFakeTimers();
+    const auth = authorization(STATE, true);
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const replacement = authorization(NEXT_STATE, true);
+    const restart = vi.fn(async () => replacement);
+    await deliver(auth, restart);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const expiredCard = vi.mocked(updateMessage).mock.calls.at(-1)?.[2] as string;
+    expect(expiredCard).toContain(USER_OAUTH_RESTART_ACTION);
+
+    const result = await handleUserAuthorizationCardAction(
+      stampedAction(expiredCard, USER_OAUTH_RESTART_ACTION, markerShape), APP,
+    );
+    expect(restart).toHaveBeenCalledOnce();
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+  });
+
+  it('re-signs a cross-restart recovery card through the stamped restart button value', async () => {
+    vi.useFakeTimers();
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const replacement = authorization(NEXT_STATE);
+    recoveryRestart.mockResolvedValue(replacement);
+    const { cardId } = await deliverRecoverable(original);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const expiredCard = vi.mocked(updateMessage).mock.calls.at(-1)?.[2] as string;
+
+    const action = stampedAction(expiredCard, USER_OAUTH_RESTART_ACTION);
+    expect((action.action.value as Record<string, unknown>).card_id).toBe(cardId);
+    __testOnly_resetUserAuthorizationCards();
+
+    const result = await handleUserAuthorizationCardAction(action, APP);
+    expect(recoveryRestart).toHaveBeenCalledOnce();
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+    expect(readUserAuthorizationCardRecovery(cardId)?.state).toBe(NEXT_STATE);
+  });
+
+  it('still accepts an unstamped legacy card value (marker absent)', async () => {
+    const original = authorization();
+    const replacement = authorization(NEXT_STATE, true);
+    vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(replacement);
+    const { replyCard } = await deliver(original);
+    const card = replyCard.mock.calls[0]?.[0] as string;
+    const result = await handleUserAuthorizationCardAction(
+      stampedAction(card, USER_OAUTH_LOOPBACK_ACTION, 'absent'), APP,
+    );
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+  });
+
+  it.each([
+    ['extra scopes key', (v: Record<string, unknown>) => { v.scopes = ['im:feed_group_v1:write']; }],
+    ['extra open_id key', (v: Record<string, unknown>) => { v.open_id = 'ou_attacker'; }],
+    ['extra app_id key', (v: Record<string, unknown>) => { v.app_id = 'cli_other'; }],
+    ['constructor key', (v: Record<string, unknown>) => { (v as any).constructor = 'x'; }],
+    ['own __proto__ key', (v: Record<string, unknown>) => {
+      Object.defineProperty(v, '__proto__', { value: 'x', enumerable: true, configurable: true, writable: true });
+    }],
+    ['marker numeric 0', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = 0; }],
+    ['marker numeric 2', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = 2; }],
+    ['marker string 2', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = '2'; }],
+    ['marker boolean true', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = true; }],
+    ['marker null', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = null; }],
+    ['marker array', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = [1]; }],
+    ['marker object', (v: Record<string, unknown>) => { v[BOTMUX_CALLBACK_MARKER_KEY] = { v: 1 }; }],
+  ])('rejects %s on a stamped loopback payload', async (_label, mutate) => {
+    const original = authorization();
+    vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(authorization(NEXT_STATE, true));
+    const { replyCard } = await deliver(original);
+    const card = replyCard.mock.calls[0]?.[0] as string;
+    const data = stampedAction(card, USER_OAUTH_LOOPBACK_ACTION);
+    mutate(data.action.value as Record<string, unknown>);
+
+    const result = await handleUserAuthorizationCardAction(data, APP);
+    expect(result.toast.type).toBe('error');
+    expect(reissueAuthorizationCodeWithLoopback).not.toHaveBeenCalled();
+  });
+
+  it('logs sanitized denial reasons without state, URLs or credentials', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const { replyCard } = await deliver(authorization());
+      const card = replyCard.mock.calls[0]?.[0] as string;
+
+      const badKey = stampedAction(card, USER_OAUTH_LOOPBACK_ACTION);
+      (badKey.action.value as Record<string, unknown>).scopes = ['im:chat:read'];
+      await handleUserAuthorizationCardAction(badKey, APP);
+
+      const mismatch = stampedAction(card, USER_OAUTH_LOOPBACK_ACTION, 1, { openId: 'ou_other' });
+      await handleUserAuthorizationCardAction(mismatch, APP);
+
+      const badMarker = stampedAction(card, USER_OAUTH_LOOPBACK_ACTION);
+      (badMarker.action.value as Record<string, unknown>)[BOTMUX_CALLBACK_MARKER_KEY] = 9;
+      await handleUserAuthorizationCardAction(badMarker, APP);
+
+      const lines = warn.mock.calls.map(call => String(call[0]));
+      expect(lines.some(line => line.includes('reason=unexpected_value_key'))).toBe(true);
+      expect(lines.some(line => line.includes('reason=ownership_mismatch'))).toBe(true);
+      expect(lines.some(line => line.includes('reason=invalid_marker_value'))).toBe(true);
+      for (const line of lines) {
+        expect(line).not.toContain(STATE);
+        expect(line).not.toContain('https://');
+        expect(line).not.toContain('code=');
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('redacts URLs and credential parameters embedded in restart failure messages', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      vi.mocked(handleCallbackUrlDetailed).mockResolvedValue({ message: '❌ 授权失败：invalid_grant' });
+      const restart = vi.fn(async () => {
+        throw new Error([
+          `mint failed https://auth.example.test/cb?code=topsecret-code&state=${STATE}`,
+          `bare state=${STATE}`,
+          'client_assertion=JWTTOKENSECRET',
+          'id_token=IDTOKENSECRET',
+          `ENOENT: no such file, open '/tmp/oauth-pending/${STATE}.json'`,
+        ].join(' '));
+      });
+      await deliver(authorization(STATE, true), restart);
+      await handleUserAuthorizationCardAction(action(USER_OAUTH_SUBMIT_ACTION, STATE, USER, {
+        oauth_callback_url: `http://127.0.0.1:9768/callback?code=bad&state=${STATE}`,
+      }), APP);
+
+      const retried = await handleUserAuthorizationCardAction(action(USER_OAUTH_RESTART_ACTION), APP);
+      expect(retried.toast.type).toBe('error');
+      const lines = warn.mock.calls.map(call => String(call[0]));
+      const restartLine = lines.find(line => line.includes('reason=restart_failed:'));
+      expect(restartLine).toBeDefined();
+      expect(restartLine).toContain('[url]');
+      expect(restartLine).toContain('[redacted]');
+      expect(restartLine).toContain('[redacted-hex]');
+      for (const line of lines) {
+        expect(line).not.toContain('topsecret-code');
+        expect(line).not.toContain('JWTTOKENSECRET');
+        expect(line).not.toContain('IDTOKENSECRET');
+        expect(line).not.toContain(STATE);
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

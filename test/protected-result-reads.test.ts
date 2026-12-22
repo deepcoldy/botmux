@@ -10,6 +10,8 @@ vi.mock('../src/bot-registry.js', async importOriginal => ({
 }));
 import { config } from '../src/config.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../src/services/protected-result-store.js';
+import { deliverProtectedResult } from '../src/services/protected-result-delivery.js';
+import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../src/core/plugins/mcp/result-egress-policy.js';
 import { getMessageDetail, listChatMessages, downloadMessageResource } from '../src/im/lark/client.js';
 import { parseEventMessage, resolveMergedCardContent } from '../src/im/lark/message-parser.js';
 import { expandMergeForward } from '../src/im/lark/merge-forward.js';
@@ -50,6 +52,17 @@ describe('protected result reads through production IM clients', () => {
       expect(result.items[0].body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
       expect(result.items[0]).not.toHaveProperty('alternateRepresentation');
     }
+  });
+  it('batch-protects only registered message ids in a single index scan', () => {
+    const store = new ProtectedResultStore(root);
+    const protectedIds = store.protectedMessageIds(
+      ['om_primary', 'om_file', 'om_ordinary', 'om_not_registered'],
+      ctx.chatId,
+    );
+    expect([...protectedIds].sort()).toEqual(['om_file', 'om_primary']);
+    expect(store.protectedMessageIds([], ctx.chatId).size).toBe(0);
+    // Chat scope is carried for non-message objects; message ids are globally unique.
+    expect(store.protectedMessageIds(['om_primary'], 'oc_other_chat').has('om_primary')).toBe(true);
   });
   it('filters before full/index history search and raw card expansion, preserving ordinary text', async () => {
     request.mockResolvedValue({ code: 0, data: { items: [card(), message('om_ordinary', 'text', { text: 'ordinary message' })], has_more: false } });
@@ -144,6 +157,56 @@ describe('Data MCP card title projection', () => {
       expect(JSON.stringify(projected)).not.toContain(secret);
       expect(() => store.assertResourceReadable('om_data_card', 'file_data_title', ctx.chatId)).toThrow(/read_denied/);
     });
+  });
+
+  it('persists explicit false after migration without reviving legacy fallback or weakening pending fences', async () => {
+    const readProtection = protectedResultReadPolicy(protectedResultEgressPolicy(true, {
+      'data-mcp': { replaceHostDefaults: true, resourceOpaque: false, cardTitleOnly: false,
+        tools: { render_report: 'delivery' } },
+    }), 'data-mcp');
+    const context = { ...ctx, pluginId: 'data-mcp', turnId: 'om_migrated_turn', readProtection: readProtection! };
+    let card = '';
+    await deliverProtectedResult({
+      store: new ProtectedResultStore(root), context, deliveryId: 'migrated_delivery_001', markdown: secret,
+      files: [{ name: 'report.txt', data: Buffer.from(secret) }], assertAuthority: () => undefined,
+      upload: async () => 'file_migrated',
+      send: async (_content, type) => type === 'interactive' ? 'om_migrated_card' : 'om_migrated_attachment',
+      render: markdown => {
+        card = JSON.stringify({ header: { title: { tag: 'plain_text', content: 'Migrated report' } },
+          body: { elements: [{ tag: 'markdown', content: markdown }] } });
+        return card;
+      },
+    });
+    const restarted = new ProtectedResultStore(root);
+    const raw = message('om_migrated_card', 'interactive', JSON.parse(card));
+    const binding = { appId: 'cli_reader', userUnionId: 'on_migrated_reader', sessionId: 'reader_session',
+      taskId: 'om_migrated_request', chatId: ctx.chatId };
+    const authority = createProtectedResultReadAuthorizationHost({
+      resolveRequest: async () => ({ messageId: binding.taskId, senderType: 'user', userUnionId: binding.userUnionId,
+        chatId: binding.chatId, originalText: 'Analyze this exact migrated report', references: [
+          { kind: 'message', id: 'om_migrated_card', chatId: ctx.chatId },
+          { kind: 'resource', id: 'file_migrated', chatId: ctx.chatId },
+        ] }),
+      checkPermission: async () => true,
+    });
+    const proof = await authority.authorize(binding);
+    const old = dataCard();
+    runWithProtectedResultReadAuthorization(binding, proof, () => {
+      expect(restarted.redactMessage(raw)).toBe(raw);
+      expect(() => restarted.assertResourceReadable('om_migrated_card', 'file_migrated', ctx.chatId)).not.toThrow();
+      expect(restarted.redactMessage(old.raw).body.content).toContain('每日商户数：7 天');
+      expect(JSON.stringify(restarted.redactMessage(old.raw))).not.toContain(secret);
+      expect(() => restarted.assertResourceReadable('om_data_card', 'file_data_title', ctx.chatId)).toThrow(/read_denied/);
+    });
+
+    const pendingChat = 'oc_pending_migration';
+    const pendingContext = { ...context, chatId: pendingChat, turnId: 'om_pending_turn' };
+    restarted.begin(pendingContext, 'pending_delivery_001', 'b'.repeat(64));
+    restarted.update(pendingContext, 'pending_delivery_001', { resource: 'file_pending' });
+    restarted.update(pendingContext, 'pending_delivery_001', { status: 'unknown' });
+    const pendingRaw = message('om_pending_card', 'text', { text: 'ordinary' }, pendingChat);
+    expect(restarted.redactMessage(pendingRaw).body.content).toContain(PROTECTED_RESULT_PLACEHOLDER);
+    expect(() => restarted.assertResourceReadable('om_pending_card', 'file_pending', pendingChat)).toThrow(/read_denied/);
   });
 
   it('does not infer a missing title from the body or alter an ordinary message', () => {

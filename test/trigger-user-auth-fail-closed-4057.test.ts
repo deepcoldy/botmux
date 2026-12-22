@@ -28,9 +28,12 @@ import {
   missingManagedToolsAdvisory,
   prepareTriggerUserCliEnv,
   publishActiveTurn,
+  resolveBytedcliAuditRunnerRuntime,
   sessionIdentityBinDir,
   writeSessionIdentity,
 } from '../src/core/cli-identity.js';
+import { bytedcliInvocationRoot } from '../src/core/bytedcli-invocation-audit.js';
+import { bytedcliAuditCommitLockRoot } from '../src/core/bytedcli-audit-lock.js';
 import {
   accessForPath,
   buildFsPolicy,
@@ -612,8 +615,8 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
       sessionId,
       botHome,
       redirectedCliData: true,
-      execPaths: [realBin],
-      extraWritePaths: [scratchDir],
+      execPaths: [realBin, ...resolveBytedcliAuditRunnerRuntime().readOnlyPaths],
+      extraWritePaths: [scratchDir, bytedcliInvocationRoot(dataDir, sessionId), bytedcliAuditCommitLockRoot(dataDir)],
       maskHostBytedcliCredentials: { bytecloud: true, meego: false },
     });
     policy.rules = policy.rules.filter(r => r.access === 'deny' || existsSync(r.path));

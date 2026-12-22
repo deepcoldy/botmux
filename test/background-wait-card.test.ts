@@ -45,7 +45,12 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
-import { armSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
+import { armSilentScheduledTurn, noteNonSilentTurnActivity, retireSilentNextStep } from '../src/core/silent-schedule-turns.js';
+import { currentNextStepTurnId, noteReplyCardTurnOwner } from '../src/core/reply-card-turn-ownership.js';
+import {
+  isTurnBlocked, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteHumanTurnBlockResolved,
+  noteTurnBlockedAndSettle, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers,
+} from '../src/core/turn-outcome.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
 import { normalizeExecutionActivity } from '../src/core/execution-activity.js';
 import { sessionLastActivityAt } from '../src/dashboard/web/sessions.js';
@@ -371,7 +376,7 @@ describe('activity-triggered refresh boundaries', () => {
       const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
       const line = card.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
       expect(line).toContain(t('card.status.worker_alive', undefined, 'zh'));
-      expect(line).toContain(t('card.status.activity_elapsed', { seconds: 30 }, 'zh'));
+      expect(line).toContain(cliId === 'codex' ? '已运行 30 秒' : t('card.status.activity_elapsed', { seconds: 30 }, 'zh'));
       expect(streamCardLabel(ds)).not.toHaveProperty('progressAgeSeconds');
       vi.setSystemTime(firstPatchAt + 29_999);
       expect(sweep()).toBe(0);
@@ -405,7 +410,7 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
       const line = content.elements.find((element: any) => element.element_id === 'botmux_stream_activity').content;
-      expect(line).toContain(t('card.status.activity_progress_age', { seconds: 36 }, 'zh'));
+      expect(line).toContain('36 秒前有进展');
       expect(refreshElapsedCards(activeSessions)).toBe(0);
 
       registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'codex', usageDisplay: 'off' });
@@ -673,6 +678,63 @@ describe('activity-triggered refresh boundaries', () => {
         });
       } finally {
         stopView();
+      }
+    });
+  });
+
+  it('keeps the private preview separate from the worker prompt', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'off');
+      ds.chatType = 'p2p';
+      ds.streamCardReplyTargetKey = 'plain:oc_bg';
+      ds.session.turnReplyContexts = { om_preview: {
+        target: { mode: 'plain', chatId: 'oc_bg' }, requesterIsBot: false, requesterOpenId: 'ou_a',
+      } };
+      (worker as any).send.mockReturnValue(true);
+      const preview = 'send only this to the card';
+      expect(sendWorkerInput(ds, { content: 'internal prompt' }, 'om_preview', { deliveryPreview: preview })).toBe(true);
+      expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ preview: preview.slice(0, 20) }] });
+      expect(JSON.stringify((worker as any).send.mock.calls)).not.toContain(preview);
+    });
+  });
+
+  it.each(['codex-app', 'codex', 'traex'] as const)('repaints the original %s card from a real follow-up admission', async cli => {
+    await withActivityClock(async () => {
+      await beginActivity(cli, 'off');
+      (worker as any).send.mockReturnValue(true);
+      ds.streamCardReplyTargetKey = 'plain:oc_bg';
+      ds.session.turnReplyContexts = { om_next: {
+        target: { mode: 'plain', chatId: 'oc_bg' }, requesterIsBot: false, requesterOpenId: 'ou_a',
+      } };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1, mode: 'waiting-exact-turn', turnId: 'om_next' };
+      const message = { content: 'hidden instructions', displayText: 'private text' };
+      expect(sendWorkerInput(ds, message, 'om_next', { codexAppSteerable: true })).toBe(true);
+      const check = async (key: string) => {
+        await vi.waitFor(() => {
+          const call = mocks.patch.mock.calls.at(-1)?.[0];
+          expect(call?.path.message_id).toBe('om_card');
+          const body = call.data.content;
+          expect(body).not.toContain('hidden instructions');
+          expect(body).not.toContain('private text');
+          const lines = JSON.parse(body).elements.filter((e: any) => e.element_id === 'botmux_delivery');
+          expect(lines).toHaveLength(1);
+          expect(lines[0].content).toContain(t(key, undefined, 'zh'));
+          expect(patchedWaitingContent()).toBeUndefined();
+        });
+      };
+      await check('card.delivery.pending');
+      const receive = worker.listeners('message')[0];
+      await receive({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'w1' });
+      await receive({ type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'w1', delivery: { channel: 'adapter-write' } });
+      await check(cli === 'traex' ? 'card.delivery.queued' : 'card.delivery.written');
+      if (cli === 'codex-app') {
+        const dispatchId = ds.session.codexAppDispatchLedger?.find(e => e.turnId === 'om_next')?.dispatchId;
+        expect(dispatchId).toBeTruthy();
+        const event = { type: 'steer_progress', turnId: 'om_next', dispatchId, appTurnId: 'native' };
+        await receive({ ...event, phase: 'attempt' });
+        await check('card.delivery.steering');
+        await receive({ ...event, phase: 'fallback' });
+        await check('card.delivery.fallback');
       }
     });
   });
@@ -1295,6 +1357,35 @@ describe('background-wait label on the live card', () => {
     }
   });
 
+  it('keeps the Codex App queue count off a live Codex CLI card', async () => {
+    ds.session.cliId = 'codex';
+    ds.currentTurnId = 'om_live';
+    await worker.listeners('message')[0]({ type: 'capture_identity', revision: 1, turnId: 'om_live' });
+    await worker.listeners('message')[0]({ type: 'turn_execution_started', turnId: 'om_live', startedAtMs: Date.now() - 5000 });
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 2, oldestEnqueuedAt: null });
+    const label = streamCardLabel(ds);
+    expect(label).toHaveProperty('activity');
+    expect(label).not.toHaveProperty('queuedMessages');
+  });
+
+  it('shows only a known queue count on the live Codex App card', async () => {
+    ds.session.cliId = 'codex-app';
+    ds.currentTurnId = 'om_live';
+    await worker.listeners('message')[0]({ type: 'capture_identity', revision: 1, turnId: 'om_live' });
+    await worker.listeners('message')[0]({ type: 'turn_execution_started', turnId: 'om_live', startedAtMs: Date.now() - 5000 });
+    expect(streamCardLabel(ds)).not.toHaveProperty('queuedMessages');
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 2, oldestEnqueuedAt: null });
+    expect(streamCardLabel(ds)).toMatchObject({ queuedMessages: 2 });
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 0, oldestEnqueuedAt: null });
+    expect(streamCardLabel(ds)).not.toHaveProperty('queuedMessages');
+    await worker.listeners('message')[0]({ type: 'worker_queue_state', pendingCount: 1, oldestEnqueuedAt: null });
+    ds.lastScreenStatus = 'working';
+    expect(streamCardLabel(ds)).toMatchObject({ queuedMessages: 1 });
+    // The silent turn can start before it replaces the previous visible capture.
+    armSilentScheduledTurn(ds, 'schedule:poll:queue');
+    expect(streamCardLabel(ds) ?? {}).not.toHaveProperty('queuedMessages');
+  });
+
   it.each([undefined, 1])('uses exact native turn progress at attempt %s and drops it on a successor', async dispatchAttempt => {
     ds.session.cliId = 'traex';
     ds.currentTurnId = 'om_turn';
@@ -1374,6 +1465,367 @@ describe('away-summary pending on screen_update', () => {
     expect(ds.awaySummaryPending).toBe(true);
     await screenUpdate('idle', 1, { awaySummaryPending: false });
     expect(ds.awaySummaryPending).toBe(false);
+  });
+});
+
+describe('editable next step after a silent schedule', () => {
+  const turnId = 'schedule:poll:1';
+
+  function restoredOwner(session = sessionStore.getSessionFresh(ds.session.sessionId)!) {
+    return currentNextStepTurnId({ session, lastMessageAt: Date.parse(session.lastMessageAt!),
+      lastCliInputTurnId: session.lastCliInputTurnId } as DaemonSession);
+  }
+
+  function holdReply(replyTurnId = 'om_turn', runId = '1') {
+    const at = Date.now();
+    const scheduledTurnId = `schedule:poll:${runId}`;
+    ds.session.lastTurn = { turnId: replyTurnId, outcome: 'delivered', at: at - 1, startedAt: at - 2 };
+    ds.session.scheduledRun = { taskId: 'poll', runId, turnId: scheduledTurnId, silent: true };
+    ds.session.silentScheduleNextStep = { replyTurnId, scheduledTurnId, at, since: at };
+    ds.session.lastCliInputTurnId = scheduledTurnId;
+    ds.currentReplyTarget!.turnId = replyTurnId;
+    ds.lastMessageAt = at;
+    ds.session.lastMessageAt = new Date(at).toISOString();
+    sessionStore.updateSession(ds.session);
+    expect(currentNextStepTurnId(ds)).toBe(replyTurnId);
+    expect(restoredOwner()).toBe(replyTurnId);
+    return scheduledTurnId;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    holdReply();
+  });
+  afterEach(() => {
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    vi.useRealTimers();
+  });
+
+  it.each(['cancelled', 'failed', 'ambiguous'] as const)('does not restore %s as quiet success', async status => {
+    const result = await recordTurnOutcome(ds, { turnId, status, errorCode: 'codex_turn_aborted' },
+      { recoveryHandled: status === 'failed', isFinalDelivered: () => false });
+    expect(result?.outcome).toBe('no_output');
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each([0, 5000])('persists direct terminal takeover at +%i ms', async delay => {
+    vi.setSystemTime(ds.lastMessageAt + delay);
+    await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it('persists a final receipt before the terminal arrives', () => {
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each(['terminal', 'receipt'])('remembers a failed %s revocation across immediate store restart', async source => {
+    const id = ds.session.sessionId;
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    if (source === 'terminal') {
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    } else {
+      noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    }
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sessionStore.init(APP);
+    const restarted = sessionStore.getOwnedSession(id)!;
+    expect(restarted).not.toBe(ds.session);
+    expect(restoredOwner(restarted)).toBeUndefined();
+    sessionStore.updateSessionTag(id, tag => tag);
+    expect(restoredOwner()).toBeUndefined();
+    ds.session = restarted;
+    holdReply('om_new', '2');
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(id)!)).toBe('om_new');
+  });
+
+  it.each(['terminal', 'receipt', 'continuation', 'lineage'])('keeps a failed revocation through a fresh row write (%s)', async source => {
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    if (source !== 'receipt') {
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    } else {
+      noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    }
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    expect(restoredOwner()).toBe('om_turn');
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    if (source === 'continuation') {
+      ds.session.deploymentContinuation = { state: 'cancelled', turnId: 'om_turn' };
+      sessionStore.updateDeploymentContinuation(ds.session, undefined);
+    } else if (source === 'lineage') {
+      sessionStore.persistActiveRemoteLineageExact(ds.session.sessionId, 'remote');
+    } else {
+      sessionStore.updateSessionTag(ds.session.sessionId, tag => tag);
+    }
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('keeps the newest terminal takeover when an older fallback spans many replies', async () => {
+    const retireBatch = (prefix: string) => {
+      for (let i = 0; i < 300; i++) {
+        vi.setSystemTime(Date.now() + 60_000);
+        retireSilentNextStep(ds.session, `${prefix}_${i}`);
+      }
+    };
+    retireBatch('old');
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    retireBatch('new');
+    delete ds.session.scheduledRun;
+    ds.session.lastCliInputTurnId = ds.currentTurnId = ds.currentReplyTarget!.turnId = 'om_latest';
+    ds.session.lastTurn = { turnId: 'om_latest', outcome: 'delivered', at: Date.now(), startedAt: Date.now() - 1 };
+    sessionStore.updateSession(ds.session);
+    expect(restoredOwner()).toBe('om_latest');
+    await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'latest' });
+    expect(restoredOwner()).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each(['before', 'after', 'between replies'])('keeps revocation when the cached object changes %s', when => {
+    const id = ds.session.sessionId;
+    let current = turnId;
+    if (when === 'between replies') {
+      noteFinalOutputReceipt(ds, turnId, { text: 'first' });
+      vi.setSystemTime(Date.now() + 1000);
+      current = holdReply('om_later', '2');
+    }
+    const snapshot = sessionStore.getSessionFresh(id)!;
+    if (when !== 'after') sessionStore.updateSession(snapshot);
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, current, { text: 'visible' });
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    if (when === 'after') sessionStore.updateSession(sessionStore.getSessionFresh(id)!);
+    sessionStore.updateSessionTag(id, tag => tag);
+    if (when === 'after') sessionStore.updateSession(snapshot);
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('does not revive the held reply on re-entry into an existing shadow lane', () => {
+    const source = sessionStore.createSession('oc_parent', 'om_source', 'principal', 'group', 'thread');
+    Object.assign(source, { larkAppId: APP, ownerUnionId: 'on_source', ownerOpenId: 'ou_source', workingDir: config.session.dataDir });
+    sessionStore.updateSession(source);
+    expect(sessionStore.ensurePrincipalLaneSource({ sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' } }).status).toBe('ready');
+    const enter = () => sessionStore.ensureShadowPrincipalLane({ sourceSessionId: source.sessionId,
+      identity: { larkAppId: APP, unionId: 'on_b', openId: 'ou_b' } });
+    const lane = enter();
+    if (lane.status !== 'ready') throw new Error(lane.status);
+    ds.session = lane.session;
+    holdReply();
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    expect(enter()).toMatchObject({ status: 'ready', created: false });
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('ignores a delayed blocker sent before the held reply', () => {
+    const sentAt = Date.now() - 1000;
+    vi.setSystemTime(Date.now() + 30_000);
+    expect(noteTurnBlockedAndSettle(ds, 'om_older', 'om_old_block', sentAt)).toBe(true);
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_turn', 'om_turn']);
+  });
+
+  it.each(['result', 'human', 'late result', 'late human'])('does not revive a blocked reply after %s resolution', resolution => {
+    const at = Date.now() + (resolution.startsWith('late') ? -10 : 10);
+    vi.setSystemTime(Date.now() + 20);
+    expect(noteTurnBlockedAndSettle(ds, 'om_turn', 'om_block', at)).toBe(true);
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    if (resolution.endsWith('human')) {
+      expect(noteHumanTurnBlockResolved(ds, 'om_followup', Date.now(), 'om_turn')).toBe(true);
+    } else {
+      noteExplicitTaskReceipt(ds, { turnId: 'om_turn', taskDelivery: 'result',
+        responseKind: 'auxiliary', messageId: 'om_result', sentAtMs: Date.now() });
+    }
+    expect(isTurnBlocked(ds, 'om_turn')).toBe(false);
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each([-10, 0])('does not revive the held reply when recovering its blocker at offset %i and result from markers', offset => {
+    const dir = join(config.session.dataDir, 'turn-sends');
+    mkdirSync(dir, { recursive: true });
+    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const marker = { turnId: 'om_turn', deliveryKind: 'current_session_send', responseKind: 'auxiliary' };
+    writeFileSync(join(dir, `${session.sessionId}.jsonl`), [
+      JSON.stringify({ ...marker, messageId: 'om_block', taskDelivery: 'blocked', sentAtMs: Date.now() + offset }),
+      JSON.stringify({ ...marker, messageId: 'om_result', taskDelivery: 'result', sentAtMs: Date.now() + 1 }),
+    ].join('\n'));
+    expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(true);
+    expect(session.turnDeliveryBlocks?.om_turn?.resolvedBy).toBe('om_result');
+    sessionStore.updateSession(session);
+    expect(restoredOwner()).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each(['get', 'write'] as const)('recovers a takeover when SQLite fails to load on %s', async stage => {
+    sessionStore.init(APP);
+    sessionStore.__testOnly_setSqliteUnavailable(true);
+    try {
+      if (stage === 'get') {
+        await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'offline' });
+      } else {
+        retireSilentNextStep(ds.session);
+        expect(() => sessionStore.updateSession(ds.session)).toThrow();
+      }
+      expect(currentNextStepTurnId(ds)).toBeUndefined();
+    } finally {
+      sessionStore.__testOnly_setSqliteUnavailable(false);
+      sessionStore.init(APP);
+    }
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it('keeps the takeover when a stale snapshot also fails to load before restart', async () => {
+    const stale = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    retireSilentNextStep(stale, 'om_older');
+    sessionStore.init(APP);
+    sessionStore.__testOnly_setSqliteUnavailable(true);
+    try {
+      await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'offline' });
+      expect(() => sessionStore.updateSession(stale)).toThrow();
+    } finally {
+      sessionStore.__testOnly_setSqliteUnavailable(false);
+      sessionStore.init(APP);
+    }
+    const recovered = sessionStore.getOwnedSession(ds.session.sessionId)!;
+    expect(restoredOwner(recovered)).toBeUndefined();
+    expect(recovered.nextStepRevocations?.replyIds).toContain('om_older');
+  });
+
+  it('keeps a revocation through another failed session write before storage recovers', () => {
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    expect(() => sessionStore.updateSession(ds.session)).toThrow('offline');
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sessionStore.updateSession(ds.session);
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each(['direct_submit_started', 'screen_update', 'terminal_input'] as const)('rejects takeover via %s before the first fire even after restart', async type => {
+    delete ds.session.silentScheduleNextStep;
+    delete ds.session.scheduledRun;
+    ds.session.lastCliInputTurnId = ds.currentTurnId = ds.lastTurnTerminalTurnId = 'om_turn';
+    ds.lastTurnTerminalStatus = 'completed';
+    sessionStore.updateSession(ds.session);
+    expect(currentNextStepTurnId(ds)).toBe('om_turn');
+    vi.setSystemTime(Date.now() + 5000);
+    if (type === 'screen_update') await screenUpdate('working', undefined, { directSubmit: true, turnId: undefined });
+    else await worker.listeners('message')[0]({ type, directSubmitId: 'submit', at: Date.now(), submitted: true });
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each(['terminal_input', 'direct_submit_started', 'screen_update'] as const)(
+    'keeps a newer reply when the first observation of %s arrives late', async type => {
+      const at = Date.now();
+      vi.setSystemTime(at + 5000);
+      holdReply('om_new', '2');
+      const submit = { directSubmitId: 'unseen', at };
+      if (type === 'screen_update') await screenUpdate('working', undefined, { ...submit, directSubmit: true, turnId: undefined });
+      else await worker.listeners('message')[0]({ type, ...submit, submitted: true });
+      expect(currentNextStepTurnId(ds)).toBe('om_new');
+      sessionStore.init(APP);
+      expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBe('om_new');
+    },
+  );
+
+  it('keeps an ordinary reply when an earlier terminal input arrives before the first fire', async () => {
+    delete ds.session.silentScheduleNextStep;
+    delete ds.session.scheduledRun;
+    ds.session.lastCliInputTurnId = ds.currentTurnId = 'om_turn';
+    sessionStore.updateSession(ds.session);
+    await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() - 5000 });
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_turn', 'om_turn']);
+  });
+
+  it.each([-1, 0])('checks a hook at offset %i ms before the new reply settles', async offset => {
+    const startedAt = Date.now();
+    noteReplyCardTurnOwner(ds, 'om_retry');
+    await worker.listeners('message')[0]({ type: 'direct_submit_started', at: startedAt + offset, directSubmitId: 'retry' });
+    ds.session.lastCliInputTurnId = ds.currentReplyTarget!.turnId = 'om_retry';
+    ds.session.lastTurn = { turnId: 'om_retry', outcome: 'delivered', startedAt, at: startedAt + 1 };
+    sessionStore.updateSession(ds.session);
+    const expected = offset < 0 ? 'om_retry' : undefined;
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([expected, expected]);
+  });
+
+  it.each(['turn', 'submission'])('ignores a late direct-submit frame identified by its %s', async source => {
+    await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'old' });
+    vi.setSystemTime(Date.now() + 1000);
+    holdReply('om_new', '2');
+    await screenUpdate('working', undefined, { directSubmit: true,
+      ...(source === 'turn' ? { turnId: 'om_turn' } : { turnId: undefined, directSubmitId: 'old' }) });
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_new', 'om_new']);
+  });
+
+  it.each(['successful', 'failed'])('does not restore a stale snapshot after two %s revocations', async mode => {
+    const id = ds.session.sessionId;
+    const stale = sessionStore.getSessionFresh(id)!;
+    for (const run of ['1', '2']) {
+      if (run === '2') {
+        vi.setSystemTime(Date.now() + 1000);
+        holdReply('om_new', run);
+      }
+      if (mode === 'failed') sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+      noteFinalOutputReceipt(ds, `schedule:poll:${run}`, { text: 'visible' });
+      sessionStore.__testOnly_setBeforeRowPersist(undefined);
+      expect(currentNextStepTurnId(ds)).toBeUndefined();
+    }
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(id)!)).toBeUndefined();
+    sessionStore.updateSession(stale);
+    expect(restoredOwner()).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(id)!)).toBeUndefined();
+  });
+
+  it.each(['direct_submit_started', 'screen_update'] as const)('recognizes a direct submit via %s alone', async type => {
+    if (type === 'screen_update') await screenUpdate('working', undefined, { directSubmit: true, turnId: undefined });
+    else await worker.listeners('message')[0]({ type, directSubmitId: 'submit' });
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it('recovers only a current-session final marker when the receipt write was lost', () => {
+    const dir = join(config.session.dataDir, 'turn-sends');
+    mkdirSync(dir, { recursive: true });
+    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const path = join(dir, `${session.sessionId}.jsonl`);
+    const marker = { turnId, messageId: 'om_visible', responseKind: 'final', sentAtMs: Date.now() };
+    writeFileSync(path, JSON.stringify({ ...marker, deliveryKind: 'detoured_send' }));
+    expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(false);
+    writeFileSync(path, JSON.stringify({ ...marker, deliveryKind: 'current_session_send' }));
+    expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(true);
+    sessionStore.updateSession(session);
+    expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each(['terminal only', 'both', 'cancelled', 'direct input'])('persists revocation after SQLite rollback (%s)', async mode => {
+    const fail = () => { throw new Error('injected write failure'); };
+    if (mode !== 'terminal only') sessionStore.__testOnly_setBeforeRowPersist(fail);
+    if (mode === 'direct input') {
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    } else {
+      const status = mode === 'cancelled' ? 'cancelled' : 'completed';
+      if (status === 'completed') noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+      sessionStore.__testOnly_setBeforeRowPersist(fail);
+      expect(await recordTurnOutcome(ds, { turnId, status },
+        { recoveryHandled: false, isFinalDelivered: () => status === 'completed' })).toBeUndefined();
+    }
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    if (mode === 'terminal only') expect(restoredOwner()).toBeUndefined();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    sessionStore.updateSession(ds.session);
+    expect(restoredOwner()).toBeUndefined();
   });
 });
 

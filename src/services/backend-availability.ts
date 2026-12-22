@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import type { BackendType } from '../adapters/backend/types.js';
 import { hcCorePaths, hcRuntimeError } from '../adapters/backend/hc/core.js';
 import { detectPlatform } from '../setup/detect-platform.js';
-import { HC_MIN_VERSION, hcBotmuxRoot, probeHcAvailability } from '../setup/ensure-hc.js';
+import { HC_MIN_VERSION, ensureHc, hcBotmuxRoot, probeHcAvailability } from '../setup/ensure-hc.js';
 import { ensureHerdr, type HerdrResult } from '../setup/ensure-herdr.js';
 import { ensureTmux, type TmuxResult } from '../setup/ensure-tmux.js';
 import { probeZellijFunctional } from '../setup/ensure-zellij.js';
@@ -19,7 +19,7 @@ export interface BackendAvailabilityDeps {
   ensureHerdr(): Promise<HerdrResult>;
   probeZellijFunctional(): ReturnType<typeof probeZellijFunctional>;
   probeZmxFunctional(): ReturnType<typeof probeZmxFunctional>;
-  probeHcFunctional(): HcFunctionalProbe;
+  probeHcFunctional(): HcFunctionalProbe | Promise<HcFunctionalProbe>;
 }
 
 /**
@@ -43,7 +43,17 @@ const defaultDeps: BackendAvailabilityDeps = {
   ensureHerdr,
   probeZellijFunctional,
   probeZmxFunctional,
-  probeHcFunctional: () => probeHcFunctional(),
+  probeHcFunctional: async () => {
+    const availability = await ensureHc();
+    if (!availability.ok) return availability;
+    try {
+      const runtimeError = hcRuntimeError(hcCorePaths(process.env));
+      if (runtimeError) return { ok: false, reason: runtimeError };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+    return { ok: true, version: availability.version };
+  },
 };
 
 /**
@@ -57,13 +67,17 @@ export async function ensureBackendAvailable(
   overrides: Partial<BackendAvailabilityDeps> = {},
 ): Promise<BackendAvailabilityResult> {
   const deps = { ...defaultDeps, ...overrides };
-  if (backendType === 'pty') return { ok: true, backendType };
-
   if (backendType === 'tmux') {
     const result = await deps.ensureTmux();
-    return result.installed
-      ? { ok: true, backendType, version: result.version }
-      : { ok: false, backendType, reason: result.reason ?? 'tmux 不可用', manualCommand: result.manualCommand };
+    if (result.installed) return { ok: true, backendType, version: result.version };
+    const hc = await deps.probeHcFunctional();
+    if (hc.ok) return { ok: true, backendType: 'hc', version: hc.version };
+    return {
+      ok: false,
+      backendType,
+      reason: `tmux：${result.reason ?? '不可用'}；hc：${hc.reason}`,
+      manualCommand: result.manualCommand,
+    };
   }
 
   if (backendType === 'herdr') {
@@ -86,14 +100,14 @@ export async function ensureBackendAvailable(
   }
 
   if (backendType === 'hc') {
-    const result = deps.probeHcFunctional();
+    const result = await deps.probeHcFunctional();
     return result.ok
       ? { ok: true, backendType, version: result.version }
       : {
           ok: false,
           backendType,
           reason: result.reason,
-          manualCommand: `把 herdr-core >= ${HC_MIN_VERSION.join('.')} 放到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}，或用 BOTMUX_HC_BIN 指定其绝对路径（botmux 不会自动安装）`,
+          manualCommand: `botmux 会自动准备 herdr-core >= ${HC_MIN_VERSION.join('.')} 到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}；也可用 BOTMUX_HC_BIN 指定绝对路径`,
         };
   }
 

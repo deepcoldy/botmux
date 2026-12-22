@@ -1,3 +1,4 @@
+import { codexAppExecutionLine } from './stream-card-activity.js';
 import { attachOncallGroupButton, prepareNativeOncallCard, recordOncallGroupDelivery } from '../im/lark/oncall-group.js';
 import { oncallSourceEnabled, OncallGroupStore } from '../services/oncall-group-store.js';
 import { join } from 'node:path';
@@ -37,17 +38,27 @@ import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
-import { readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { supportsTaskSummary } from '../services/task-progress-activity.js';
+import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
-  type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
+  type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey, type TurnReplyCardRecord,
 } from '../services/turn-reply-card.js';
 import type { OutputSink } from '../services/output-delivery-journal.js';
 import {
   resolveSettledReplyCardProcess, settledReplyCardProcessAction, settledReplyCardProcessDelayFor, SETTLED_REPLY_CARD_PROCESS_CATCH_UP_MS,
   type SettledReplyCardProcessAction,
 } from '../services/settled-reply-card-process.js';
-import { isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
+import { isSubstituteTurn, resolveReplyCardTargetMessageId, frozenReplyContextForTurn, type SessionReplyTarget } from './reply-target.js';
+import { replyFooterHomeAnchorForRecord as replyFooterHomeAnchorForStoredRecord,
+  stripReplyFooterSessionNameForRecord as stripReplyFooterSessionNameForStoredRecord,
+  type ReplyFooterHomeAnchor } from '../im/lark/reply-footer-home.js';
+import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
+import { replyFooterShortSessionId, stripReplyFooterSessionName } from '../services/reply-card-render.js';
+import { hasProgressBridgeReplyMarker } from '../services/bridge-reply-marker.js';
+import { finalBridgeSendMarkerCoversOwnThread } from '../services/bridge-fallback-gate.js';
+import { TurnSendLedger, type TurnSendLedgerRecord } from '../services/turn-send-ledger.js';
+import { turnInactivityStageLabel } from '../i18n/turn-inactivity.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isHumanReplyCardTriggerTurn } from './turn-origin.js';
@@ -62,6 +73,24 @@ import { isDocNativeSession, larkTransportEnabled, sessionAnchorId, type DaemonS
 export type ReplyCardSender = (
   content: string, msgType: string, uuid: string, beforeWrite: () => void | Promise<void>,
 ) => Promise<string>;
+
+/** Shared by live, recovery and settled-process daemon publishers. An existing
+ * message always requires its persisted delivery proof; only a first create may
+ * use the current immutable target snapshot. */
+export function stripReplyFooterSessionNameForRecord(
+  record: TurnReplyCardRecord | undefined, anchor: ReplyFooterHomeAnchor, body: string,
+  createTarget?: SessionReplyTarget,
+): string {
+  return stripReplyFooterSessionNameForStoredRecord(record, anchor, body, createTarget);
+}
+
+/** Recovery has no DaemonSession. Restore the scope/root from its session row;
+ * a missing row deliberately degrades to thread/unknown and strips the name. */
+export function replyFooterHomeAnchorForRecord(record: TurnReplyCardRecord): ReplyFooterHomeAnchor {
+  const session = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
+  return replyFooterHomeAnchorForStoredRecord(record, session);
+}
+
 const modes = new WeakMap<DaemonSession, Map<string, TurnReplyCardMode>>();
 const processStartedAtMs = Date.now();
 
@@ -187,6 +216,12 @@ export function updateReplyCardNativeThinking(ds: DaemonSession, msg: ToolsUpdat
   }
 }
 
+/** A replacement worker must negotiate its own terminal_input capability. */
+export function remoteReplyCardCanStop(ds: DaemonSession): boolean {
+  return !!ds.worker && !ds.worker.killed && ds.activeTurnControls?.worker === ds.worker
+    && ds.activeTurnControls.interrupt;
+}
+
 export function replyCardDispatchAttempt(ds: DaemonSession, turnId: string): number | undefined {
   if (ds.managedTurnOrigin?.turnId === turnId) return ds.managedTurnOrigin.dispatchAttempt;
   if (ds.turnDispatchAttemptHighWater?.turnId === turnId) return ds.turnDispatchAttemptHighWater.dispatchAttempt;
@@ -232,15 +267,25 @@ export async function updateTurnReplyCard(
   ds: DaemonSession, turnId: string, event: TurnReplyCardEvent, send: ReplyCardSender,
   options: {
     dispatchAttempt?: number; owns?: () => boolean; forceVisible?: boolean;
+    /** Immutable visible destination for this turn; final_output supplies its frozen target. */
+    deliveredTarget?: SessionReplyTarget;
     onPublication?: (publication: {
       output: TurnResult['output'];
       receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'>;
     }) => void;
   } = {},
 ) {
-  const mode = replyCardModeFor(ds, turnId);
-  if (mode === 'legacy') return undefined;
+  if (event.kind === 'next_step_sent' && (privateReplyEnabled(ds.session) || replyCardSandboxBlocked(ds))) return undefined;
   const key = replyCardKey(ds, turnId, options.dispatchAttempt);
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  // A submitted row belongs to the already-published historical card, even
+  // after admission starts a new turn or the configured display mode changes.
+  const submittedRecord = event.kind === 'next_step_sent' ? store.read(key) : undefined;
+  if (event.kind === 'next_step_sent' && (!submittedRecord || submittedRecord.withdrawn
+    || submittedRecord.messageId !== event.messageId || submittedRecord.chatId !== ds.chatId
+    || submittedRecord.rootId !== sessionAnchorId(ds))) return undefined;
+  const mode = submittedRecord?.mode ?? replyCardModeFor(ds, turnId);
+  if (mode === 'legacy') return undefined;
   const acknowledged = new Map<string, 'primary' | 'attachment'>();
   const publication = (output: TurnResult['output'], status: TurnDeliveryReceipt['status'], reason?: string): void => {
     if (event.kind !== 'final') return;
@@ -253,15 +298,34 @@ export async function updateTurnReplyCard(
       });
     } catch {}
   };
-  const store = new TurnReplyCardStore(config.session.dataDir);
   const session = ds.session;
   const chatId = ds.chatId;
   const anchor = sessionAnchorId(ds);
+  // Freeze the actual per-turn destination before any await. A final_output
+  // caller may carry an older frozen target; all other daemon card events use
+  // the same immutable reply context as scopedReply.
+  const deliveredTarget = options.deliveredTarget ?? frozenReplyContextForTurn(ds, turnId).target;
+  // Existing cards keep their acknowledged route across PATCH-only calls. If a
+  // legacy record already has a message ID but no delivery proof, unknown stays
+  // unknown; only a first create may use this invocation's intent/receipt.
+  const priorRecord = store.read(key);
+  let actualDeliveredTarget = priorRecord?.messageId ? priorRecord.deliveredTarget : deliveredTarget;
+  const footerHomeAnchor = { chatId: ds.chatId, scope: ds.scope, rootMessageId: ds.session.rootMessageId };
+  /** Every daemon create/PATCH, including pending-body replay, crosses this
+   * privacy boundary. Existing messages require persisted delivery evidence;
+   * only a first create may use the frozen target because the store writes its
+   * deliveredTarget after the provider acknowledges the POST. */
+  const stripReplyFooterSessionNameUnlessHome = (body: string): string => {
+    let record: TurnReplyCardRecord | undefined;
+    try { record = store.read(key); } catch { return stripReplyFooterSessionName(body, replyFooterShortSessionId(ds.session.sessionId)); }
+    return stripReplyFooterSessionNameForRecord(record, footerHomeAnchor, body, deliveredTarget);
+  };
   const beforeEffect = () => {
     if (ds.session !== session || session.status === 'closed' || options.owns?.() === false
       || ds.larkAppId !== key.larkAppId || ds.session.sessionId !== key.sessionId
       || ds.chatId !== chatId || sessionAnchorId(ds) !== anchor
       || getBot(ds.larkAppId).config.apiOnly || isSilentScheduledTurn(ds, turnId)
+      || (event.kind === 'next_step_sent' && (privateReplyEnabled(session) || replyCardSandboxBlocked(ds)))
       || (ds.chatType !== 'p2p' && oncallPrivateIntakeEnabled(getBot(ds.larkAppId).config.oncallGroup, chatId))) {
       throw new Error('Reply-card turn no longer owns delivery');
     }
@@ -281,6 +345,7 @@ export async function updateTurnReplyCard(
     if (!oncallEnabled || !messageId) return;
     recordOncallGroupDelivery(config.session.dataDir, { appId: ds.larkAppId, chatId: ds.chatId, messageId,
       sessionId: session.sessionId, rootId: sessionAnchorId(ds), questionId: turnId, turnNumber: oncallTurn, dispatchAttempt: key.dispatchAttempt,
+      deliveredTarget: actualDeliveredTarget,
       answer: privateIntake ? '' : event.kind === 'final' ? event.text : '', card: JSON.parse(body), nativeLink: nativeOncallLink, privateIntake });
   };
   const groupContextAuthorOrigin = event.kind === 'final' ? readGroupContextAuthorOrigin({
@@ -373,11 +438,15 @@ export async function updateTurnReplyCard(
       cfg.modelDisplayNames,
     ),
     beforeEffect,
+    deliveredTarget: () => actualDeliveredTarget,
     beforeCreate: () => prepareReplyCardNativeThinking(ds, turnId, options.dispatchAttempt, options.owns),
     nativeThinkingLive: () => cotMessageCarriesTurn(ds, { turnId, dispatchAttempt: options.dispatchAttempt ?? replyCardDispatchAttempt(ds, turnId) }),
     send: async (body, uuid) => {
+      if (event.kind === 'next_step_sent') throw new Error('Submitted next step must not create a card');
+      body = stripReplyFooterSessionNameUnlessHome(body);
       body = prepareLocalAddressContent(body, 'interactive', localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       const messageId = await send(body, 'interactive', uuid, beforeEffect);
+      if (messageId) actualDeliveredTarget = takeLarkDeliveryTarget(ds.larkAppId, messageId) ?? actualDeliveredTarget;
       if (messageId) { acknowledged.set(messageId, 'primary'); indexOncall(messageId, body); }
       if (messageId && groupContextAuthorOrigin) await observeAcknowledgedGroupPublication(ds.larkAppId, {
         message_id: messageId, chat_id: ds.chatId, root_id: sessionAnchorId(ds), msg_type: 'interactive', body: { content: body },
@@ -385,6 +454,7 @@ export async function updateTurnReplyCard(
       return messageId;
     },
     patch: async (messageId, card) => {
+      card = stripReplyFooterSessionNameUnlessHome(card);
       card = prepareLocalAddressContent(card, 'interactive', localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       await patchReplyCardWithAuditRedaction(ds.larkAppId, card, `${event.kind} turn=${turnId.substring(0, 8)}`,
         body => patchPublishedGroupCard(ds.larkAppId, ds.chatId, messageId, body, sessionAnchorId(ds),
@@ -393,10 +463,14 @@ export async function updateTurnReplyCard(
     },
     isWithdrawn: error => error instanceof MessageWithdrawnError,
     forceVisible: options.forceVisible || ds.cotForced,
+    forcePatch: event.kind === 'next_step_sent',
     render: (record: import('../services/turn-reply-card.js').TurnReplyCardRecord) => {
       const cfg = getBot(ds.larkAppId).config;
       const presentation = replyCardPresentation(cfg, ds.chatId);
       const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
+      const planSinceMs = codexPlanStart(ds, cli, key);
+      const execution = typeof planSinceMs === 'number' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
+        ? ds.replyExecutionStarts?.get(JSON.stringify([turnId, key.dispatchAttempt ?? null])) : undefined;
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
@@ -405,12 +479,20 @@ export async function updateTurnReplyCard(
         cwd: ds.workingDir ?? ds.session.workingDir,
         fresh: event.kind === 'final' || event.kind === 'terminal',
         turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
+        planSinceMs,
       });
+      const locale = localeForBot(ds.larkAppId);
       const raw = buildTurnReplyCard(record, {
-        ...presentation, locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir,
+        ...presentation, locale, workingDir: ds.workingDir,
+        executionLine: cli === 'codex-app' && record.phase === 'working' && !record.finalCard
+          ? codexAppExecutionLine(ds, locale, record) : undefined,
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
-        canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
+        canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true
+          && (cli !== 'remote-runner' || remoteReplyCardCanStop(ds)),
+        toolActivity: execution?.completed ? undefined : execution?.toolActivity,
+        codexSummary: supportsTaskSummary(cli) && isBotTaskProgressEnabled(ds.larkAppId)
+          && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),
       });
       // A failed final can be published before its ordered terminal has recorded
@@ -479,6 +561,68 @@ export async function updateTurnReplyCard(
       await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 800 : 2000));
       beforeEffect();
     }
+  }
+}
+
+/** Publish a preparation sub-stage (worktree / CLI startup) to the exact
+ * turn's unified card. Cosmetic and best-effort: a missing/legacy card or a
+ * Lark error must never block the actual spawn. Returns whether a card update
+ * was visibly delivered, so callers can suppress a redundant text notice. */
+export async function updateTurnReplyPreparationStage(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  stage: ReplyCardStage,
+  anchor: string,
+): Promise<boolean> {
+  if (!turnId) return false;
+  try {
+    const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
+    const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite) => {
+      if (replyAnchor.startsWith('om_')) {
+        return replyMessage(ds.larkAppId, replyAnchor, content, msgType, true, uuid, undefined, { beforeWrite });
+      }
+      return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
+    };
+    const delivered = await updateTurnReplyCard(ds, turnId, { kind: 'stage', stage }, send, {
+      dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+    });
+    return delivered?.delivered === true;
+  } catch (error) {
+    logger.debug(`[reply-card] preparation stage ${stage} skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+/** Terminalize a preparation-stage card when session startup is refused before
+ *  any worker exists (for example an auto-worktree fail-closed policy). Without
+ *  this the card stays visually "preparing" forever because no worker terminal
+ *  will ever arrive. Best-effort; returns whether the card was updated. */
+export async function settleTurnReplyPreparationStage(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  anchor: string,
+  notice: string,
+  options: { phase?: 'failed' | 'ambiguous'; owns?: () => boolean } = {},
+): Promise<boolean> {
+  if (!turnId || !notice.trim()) return false;
+  try {
+    const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
+    const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite) => {
+      if (replyAnchor.startsWith('om_')) {
+        return replyMessage(ds.larkAppId, replyAnchor, content, msgType, true, uuid, undefined, { beforeWrite });
+      }
+      return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
+    };
+    const delivered = await updateTurnReplyCard(ds, turnId, {
+      kind: 'terminal', phase: options.phase ?? 'failed', notice,
+    }, send, {
+      dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+      owns: options.owns,
+    });
+    return delivered?.delivered === true;
+  } catch (error) {
+    logger.debug(`[reply-card] preparation stage terminal skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
   }
 }
 
@@ -673,13 +817,36 @@ export function cardTerminalForHistoricalReply<
 export async function settleTurnReplyCardTerminal(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
     outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
-    unprocessedQueuedCount?: number },
+    unprocessedQueuedCount?: number;
+    inactivity?: { idleMs: number; lastStage?: string } },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<void> {
   if (!owns() || replyCardModeFor(ds, msg.turnId) === 'legacy') return;
   await flushTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
     logger.warn(`[reply-card] terminal tool flush: ${error.message}`);
   });
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  // Progress evidence is attempt-specific. Never borrow the unattempted card:
+  // doing so would mark a retry with no output as having delivered progress.
+  const prior = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+  let progressDelivered = prior?.progress.some(text => text.trim().length > 0) === true;
+  if (!progressDelivered) {
+    try {
+      progressDelivered = hasProgressBridgeReplyMarker({
+        dataDir: config.session.dataDir,
+        sessionId: ds.session.sessionId,
+        turnId: msg.turnId,
+        ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+      });
+    } catch { /* unreadable journal = no positive progress evidence */ }
+  }
+  const locale = localeForBot(ds.larkAppId);
+  const inactivityNotice = msg.errorCode === 'turn_inactivity_timeout'
+    ? tr('worker.turn_inactivity.terminal_notice', {
+        secs: String(Math.max(1, Math.round((msg.inactivity?.idleMs ?? 0) / 1000))),
+        stage: turnInactivityStageLabel(msg.inactivity?.lastStage, locale),
+      }, locale)
+    : undefined;
   // Display-only mapping: an ambiguous terminal superseded by newer input
   // renders as superseded instead of an unconfirmed interruption, while
   // native/durable turn state keeps its original `ambiguous` status.
@@ -689,6 +856,8 @@ export async function settleTurnReplyCardTerminal(
   }) ? 'superseded' : msg.status;
   await updateTurnReplyCard(ds, msg.turnId, {
     kind: 'terminal', phase, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
+    progressDelivered,
+    ...(inactivityNotice && phase !== 'superseded' ? { notice: inactivityNotice } : {}),
     ...(msg.outputDisposition === 'nothing_to_send' ? { silent: true } : {}),
     ...(phase !== 'superseded' && msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
       ? { unprocessedQueuedCount: msg.unprocessedQueuedCount } : {}),
@@ -782,21 +951,63 @@ export async function settleTurnReplyCards(ds: DaemonSession): Promise<void> {
   ds.replyCardRunningTurnId = undefined;
 }
 
+/** Classify durable final evidence for recovery without crossing conversation
+ * or card identity. A detoured final cannot complete the source thread, and a
+ * separate final message cannot acknowledge an uncertain final on this card. */
+export function recoveryFinalDeliveryForRecord(
+  record: Pick<TurnReplyCardRecord, 'finalCard' | 'messageId' | 'sessionId' | 'chatId' | 'rootId'>,
+  final: TurnSendLedgerRecord['final'],
+): 'card' | 'external' | undefined {
+  if (!final) return undefined;
+  if (final.marker) {
+    const marker = {
+      ...final.marker,
+      messageId: final.messageId,
+      sentAtMs: final.sentAtMs ?? final.deliveredAtMs,
+      // The ledger row itself is already a final; older marker snapshots may
+      // omit responseKind without downgrading that durable fact.
+      responseKind: final.marker.responseKind ?? 'final' as const,
+    };
+    if (!finalBridgeSendMarkerCoversOwnThread({
+      sessionId: record.sessionId, chatId: record.chatId, rootMessageId: record.rootId,
+    }, marker)) return undefined;
+  }
+  if (record.finalCard) {
+    return final.messageId === record.messageId ? 'card' : undefined;
+  }
+  return 'external';
+}
+
 async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: import('../services/turn-reply-card.js').TurnReplyCardRecord, beforeMs?: number, workingDir?: string): Promise<void> {
   const beforeEffect = () => {
     if (getBot(record.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
   };
   // The record keeps the agent's raw text; a re-render is model output entering again.
   const localContext = localAddressContextForBot(record.larkAppId, workingDir);
+  let finalDelivery: 'card' | 'external' | undefined;
+  try {
+    const final = new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+      larkAppId: record.larkAppId,
+      sessionId: record.sessionId,
+      turnId: record.turnId,
+      ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}),
+    });
+    finalDelivery = recoveryFinalDeliveryForRecord(record, final);
+  } catch { /* unreadable ledger leaves the interrupted state unchanged */ }
   // The accepted model card keeps its link fields on re-render (see updateTurnReplyCard).
-  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs }, {
+  const footerHomeAnchor = replyFooterHomeAnchorForRecord(record);
+  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs, ...(finalDelivery ? { finalDelivery } : {}) }, {
     beforeEffect,
     getLiveAsk: getAskSnapshot,
     getDurableAskResult: (ask, messageId) => readExplicitAskCardResult(join(config.session.dataDir, 'explicit-ask-receipts'), ask, messageId),
     send: async () => { throw new Error('Recovery may only update an existing reply card'); },
-    // The persisted pendingPatch was vetted before this restart.
-    patch: (id, card) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, card,
-      `recover turn=${record.turnId.substring(0, 8)}`, body => patchPublishedGroupCard(record.larkAppId, record.chatId, id, body, record.rootId))),
+    // The persisted pendingPatch was vetted before this restart; its footer still
+    // follows the actual card destination, not the prepared home anchor.
+    patch: (id, card) => {
+      const safeCard = stripReplyFooterSessionNameForRecord(record, footerHomeAnchor, card);
+      return replayVettedBody(safeCard, 'interactive', () => patchReplyCardWithAuditRedaction(record.larkAppId, safeCard,
+        `recover turn=${record.turnId.substring(0, 8)}`, body => patchPublishedGroupCard(record.larkAppId, record.chatId, id, body, record.rootId)));
+    },
     sendOverflow: async (text, uuid) => {
       text = sanitizeLocalAddressText(text, localContext);
       const file = join(store.directory, `${store.id(record)}-reply.md`);
@@ -916,6 +1127,7 @@ export async function runSettledReplyCardProcess(
     if (getBot(key.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
   };
   const localContext = localAddressContextForBot(key.larkAppId, sessionWorkingDir(record.sessionId));
+  const footerHomeAnchor = replyFooterHomeAnchorForRecord(record);
   // 与恢复路径一致：已被接受的模型卡重绘时保留它的链接字段。
   // 按「撤回」的短延迟排上、到点却不再该撤（答复晚到）：退化判定和剩余时间都在存储锁内按最新记录算，
   // 不在短延迟点收起，按普通延迟的剩余时间重排。
@@ -928,9 +1140,12 @@ export async function runSettledReplyCardProcess(
       locale: localeForBot(key.larkAppId), canStop: false, workingDir: sessionWorkingDir(record.sessionId),
       showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
     }), 'interactive', localContext),
-    patch: (id, card) => replayVettedBody(card, 'interactive', () => patchReplyCardWithAuditRedaction(key.larkAppId, card,
-      `settle-process turn=${key.turnId.substring(0, 8)}`,
-      body => patchPublishedGroupCard(key.larkAppId, record.chatId, id, body, record.rootId))),
+    patch: (id, card) => {
+      const safeCard = stripReplyFooterSessionNameForRecord(record, footerHomeAnchor, card);
+      return replayVettedBody(safeCard, 'interactive', () => patchReplyCardWithAuditRedaction(key.larkAppId, safeCard,
+        `settle-process turn=${key.turnId.substring(0, 8)}`,
+        body => patchPublishedGroupCard(key.larkAppId, record.chatId, id, body, record.rootId)));
+    },
     recall: id => deleteMessage(key.larkAppId, id, { beforeWrite: beforeEffect, acceptWithdrawn: true }),
     isWithdrawn: error => error instanceof MessageWithdrawnError,
   }));

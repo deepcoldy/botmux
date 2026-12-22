@@ -26,6 +26,7 @@ import {
 } from './session-task-status.js';
 import { emitSessionTaskEvent } from './session-task-events.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
+import { isSilentScheduledTurn, retireSilentNextStep } from './silent-schedule-turns.js';
 import type { DaemonSession } from './types.js';
 
 /** 等本轮 daemon 兜底最终回复投递完成的上限，覆盖现有 0/5/15 秒重试序列。 */
@@ -90,7 +91,41 @@ function remember<V>(store: WeakMap<DaemonSession, Map<string, V>>, ds: DaemonSe
   while (map.size > FINAL_TEXT_MEMORY) map.delete(map.keys().next().value!);
 }
 
+// Overlapping silent fires can settle out of order. Once one has notified
+// the user, a later no-output terminal must not revive the old button.
+function invalidateScheduledNextStep(ds: DaemonSession, turnId?: string): boolean {
+  const held = ds.session.silentScheduleNextStep;
+  if (!held || turnId === held.replyTurnId) return false;
+  if (turnId !== undefined && turnId !== held.scheduledTurnId && !isSilentScheduledTurn(ds, turnId)) return false;
+  retireSilentNextStep(ds.session);
+  return true;
+}
+
+// Checking for a still-active row can itself fail before updateSession runs.
+function getSessionForTurnWrite(ds: DaemonSession) {
+  try { return sessionStore.getSession(ds.session.sessionId); }
+  catch (error) {
+    sessionStore.saveNextStepRevocations(ds.session);
+    throw error;
+  }
+}
+
+/** A final receipt or human takeover can precede terminal settlement indefinitely. */
+export function revokeScheduledNextStep(ds: DaemonSession, turnId?: string, directReplyId?: string): void {
+  const revoked = directReplyId ? retireSilentNextStep(ds.session, directReplyId) : invalidateScheduledNextStep(ds, turnId);
+  if (!revoked) return;
+  const { sessionId, status } = ds.session;
+  try {
+    if (status === 'active' && getSessionForTurnWrite(ds)?.status === 'active') {
+      sessionStore.updateSession(ds.session);
+    }
+  } catch (error) {
+    logger.warn(`[${sessionId.slice(0, 8)}] next step revocation save failed: ${String(error)}`);
+  }
+}
+
 function noteAnswered(ds: DaemonSession, turnId: string): void {
+  revokeScheduledNextStep(ds, turnId);
   if (turnId && !isTurnBlocked(ds, turnId)) remember(finalKinds, ds, turnId, { kind: 'answer' });
 }
 
@@ -134,7 +169,7 @@ function withTurnDeliveryBlock(
 function saveTurnDeliveryBlocks(ds: DaemonSession, previous: TurnDeliveryBlocks | undefined): boolean {
   const sessionId = ds.session.sessionId;
   try {
-    if (sessionStore.getSession(sessionId)?.status !== 'active') throw new Error('session is not active');
+    if (getSessionForTurnWrite(ds)?.status !== 'active') throw new Error('session is not active');
     sessionStore.updateSession(ds.session);
     dashboardEventBus.publish({
       type: 'session.update',
@@ -199,6 +234,10 @@ export function noteTurnBlocked(
     ...(terminalStatus ? { terminalStatus } : {}),
   };
   const next = withTurnDeliveryBlock(previous, turnId, block);
+  // Resolving a new blocker must not re-enable the pre-block suggestion,
+  // even if the blocker belongs to the original reply itself.
+  const held = ds.session.silentScheduleNextStep;
+  if (held && (turnId === held.replyTurnId || turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(ds.session);
   ds.session.turnDeliveryBlocks = next;
   let saved: boolean;
   if (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, opts.dispatchAttempt)
@@ -399,6 +438,16 @@ export function noteTurnInputActivity(ds: DaemonSession, turnId: string, order =
   remember(admittedInputs, ds, turnId, order);
   if (latest && latest.order > order) return;
   latestInput.set(ds, { turnId, order, displacedTurnId: ds.currentTurnId });
+  if (ds.session.silentScheduleNextStep && turnId !== ds.session.silentScheduleNextStep.replyTurnId) {
+    revokeScheduledNextStep(ds);
+  }
+}
+
+export function isTurnDisplacedByInput(ds: DaemonSession, turnId: string): boolean {
+  const latest = latestInput.get(ds);
+  if (!latest || latest.turnId === turnId) return false;
+  const admitted = admittedInputs.get(ds)?.get(turnId);
+  return latest.displacedTurnId === turnId || (admitted !== undefined && admitted < latest.order);
 }
 
 /** daemon 开始一轮（把输入交给 CLI）时调用。 */
@@ -532,9 +581,8 @@ function readSendMarkerTail(dataDir: string, sessionId: string): BridgeSendMarke
   }
 }
 
-/** Rehydrate the durable blocker overlay after a Session-store write failed.
- * The append-only send markers survive that failure; only the map is restored,
- * never a terminal outcome or delivery claim. */
+/** Recover blockers and retire superseded suggestions from send markers after
+ * a failed session write. Never infer a terminal outcome or delivery claim. */
 export function recoverTurnDeliveryBlocksFromMarkers(
   session: DaemonSession['session'],
   dataDir: string,
@@ -548,6 +596,12 @@ export function recoverTurnDeliveryBlocksFromMarkers(
     const at = marker.sentAtMs;
     if (!turnId || !messageId || typeof at !== 'number' || !Number.isFinite(at)
       || marker.deliveryKind !== 'current_session_send' || isMaintenanceTurnId(turnId)) continue;
+    const held = session.silentScheduleNextStep;
+    if (held && marker.responseKind === 'final'
+      && (turnId === held.scheduledTurnId || (at >= held.since && session.scheduledRuns?.[turnId]?.silent))) {
+      retireSilentNextStep(session);
+      changed = true;
+    }
     const old = blocks?.[turnId];
     if (marker.taskDelivery === 'blocked') {
       const differentAttempt = !!old && old.dispatchAttempt !== undefined && marker.dispatchAttempt !== undefined
@@ -557,6 +611,7 @@ export function recoverTurnDeliveryBlocksFromMarkers(
       if (!differentAttempt && old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) continue;
       if (session.lastTurn?.turnId === turnId && session.lastTurn.dispatchAttempt !== undefined
         && marker.dispatchAttempt !== undefined && session.lastTurn.dispatchAttempt > marker.dispatchAttempt) continue;
+      if (held && (turnId === held.replyTurnId || turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(session);
       const reason = marker.previewText?.replace(/\s+/g, ' ').trim().slice(0, 500);
       blocks = withTurnDeliveryBlock(blocks, turnId, {
         at, messageId,
@@ -624,9 +679,10 @@ function commitLastTurn(ds: DaemonSession, lastTurn: SessionLastTurn): boolean {
   const sessionId = ds.session.sessionId;
   // 等待期间会话可能已经关闭：用整行写回会把已关闭的行改回 active。
   let stored;
-  try { stored = sessionStore.getSession(sessionId); } catch { return false; }
+  try { stored = getSessionForTurnWrite(ds); } catch { return false; }
   if (ds.session.status !== 'active' || !stored || stored.status !== 'active') return false;
   const previous = ds.session.lastTurn;
+  if (lastTurn.outcome !== 'no_output' || lastTurn.errorCode) invalidateScheduledNextStep(ds, lastTurn.turnId);
   ds.session.lastTurn = lastTurn;
   try {
     sessionStore.updateSession(ds.session);
@@ -678,6 +734,9 @@ export async function recordTurnOutcome(
   const seq = (outcomeSeq.get(ds) ?? 0) + 1;
   outcomeSeq.set(ds, seq);
   remember(terminalStatuses, ds, terminal.turnId, terminal);
+  // Cancelled and recovery-handled turns can fold into no_output, or skip
+  // writing lastTurn altogether. Preserve the distinction across restart.
+  if (terminal.status !== 'completed') revokeScheduledNextStep(ds, terminal.turnId);
   const fallbackTurnId = opts.fallbackTurnId && opts.fallbackTurnId !== terminal.turnId
     ? opts.fallbackTurnId
     : undefined;
@@ -776,11 +835,7 @@ export function recordUnstartedTurnExpiry(
   const { turnId } = claim;
   if (isTurnOutcomeExcluded(ds, turnId)) return undefined;
   if (ds.currentTurnId !== turnId) return undefined;
-  const latest = latestInput.get(ds);
-  if (latest && latest.turnId !== turnId) {
-    const admitted = admittedInputs.get(ds)?.get(turnId);
-    if (latest.displacedTurnId === turnId || (admitted !== undefined && admitted < latest.order)) return undefined;
-  }
+  if (isTurnDisplacedByInput(ds, turnId)) return undefined;
   const currentAttempt = ds.turnDispatchAttemptHighWater?.turnId === turnId
     ? ds.turnDispatchAttemptHighWater.dispatchAttempt
     : undefined;

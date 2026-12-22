@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 
 it.skipIf(spawnSync('tmux', ['-V']).status !== 0)('Kimi effort reaches its pane without leaking into the next session', async () => {
   const root = mkdtempSync(join(tmpdir(), 'botmux-kimi-env-'));
@@ -64,7 +65,8 @@ it.skipIf(spawnSync('tmux', ['-V']).status !== 0)('Kimi effort reaches its pane 
       }
     }
   } finally {
-    spawnSync('tmux', ['kill-server'], { env, stdio: 'ignore' });
-    rmSync(root, { recursive: true, force: true });
+    // The fixture and worker can use separate servers under the same root.
+    const failures = cleanupPrivateTmuxRoot(root, env);
+    if (failures.length) throw new Error(failures.join('\n'));
   }
 }, 60000);

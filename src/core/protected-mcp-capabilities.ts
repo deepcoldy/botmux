@@ -19,9 +19,13 @@ const MAX_PROTECTED_SECRET_BYTES = 64 * 1024;
 
 export const PROTECTED_MCP_CONTAINMENT_PROFILE = 'local-stdio-secret-v1' as const;
 export const PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE = 'local-stdio-secret-egress-guard-v1' as const;
+/** Fixed host tasks have their own credential and caller policy. They may
+ * coexist with a descriptor-bound HTTP guard without receiving its secret. */
+export const PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE = 'local-stdio-host-task-v1' as const;
 export type ProtectedMcpContainmentProfile =
   | typeof PROTECTED_MCP_CONTAINMENT_PROFILE
-  | typeof PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE;
+  | typeof PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
+  | typeof PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE;
 export const PROTECTED_MCP_SECRET_FD_ENV = 'BOTMUX_PROTECTED_SECRET_FD' as const;
 export const PROTECTED_MCP_CHILD_SECRET_FD = 3;
 
@@ -125,7 +129,8 @@ function normalizeCapabilityConfig(raw: unknown): ProtectedMcpCapabilityConfig |
     || !isProtectedHomeRelativePath(raw.secret.path)) return undefined;
   if (raw.principal !== undefined && raw.principal !== 'verified-human-email') return undefined;
   if (raw.containmentProfile !== PROTECTED_MCP_CONTAINMENT_PROFILE
-    && raw.containmentProfile !== PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE) return undefined;
+    && raw.containmentProfile !== PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
+    && raw.containmentProfile !== PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE) return undefined;
 
   let isolation: ProtectedMcpCapabilityConfig['isolation'];
   if (raw.isolation !== undefined) {
@@ -367,25 +372,24 @@ export function prepareProtectedMcpWorkerProvisioning(
   for (const [id, capability] of Object.entries(config ?? {})) {
     if (!capability.enabled) continue;
     if (!capability.allowedPluginIds.some(pluginId => enabledPlugins.has(pluginId))) continue;
-    if (protectedHttpEgressPolicy) {
+    const hostTask = capability.containmentProfile === PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE;
+    if (protectedHttpEgressPolicy && !hostTask) {
       if (id !== protectedHttpEgressPolicy.capabilityId
         || capability.containmentProfile !== PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
         || !capability.allowedPluginIds.includes(protectedHttpEgressPolicy.pluginId)
         || !enabledPlugins.has(protectedHttpEgressPolicy.pluginId)) continue;
-    } else if (capability.containmentProfile !== PROTECTED_MCP_CONTAINMENT_PROFILE) {
+    } else if (!hostTask && capability.containmentProfile !== PROTECTED_MCP_CONTAINMENT_PROFILE) {
       continue;
     }
     const secret = protectedSecretFileValue(trustedHome, capability.secret);
     if (!secret) continue;
     workerPolicy.capabilities.push({
       id,
-      allowedPluginIds: protectedHttpEgressPolicy
+      allowedPluginIds: protectedHttpEgressPolicy && !hostTask
         ? [protectedHttpEgressPolicy.pluginId]
         : [...capability.allowedPluginIds],
       ...(capability.principal ? { principal: capability.principal } : {}),
-      containmentProfile: protectedHttpEgressPolicy
-        ? PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
-        : PROTECTED_MCP_CONTAINMENT_PROFILE,
+      containmentProfile: capability.containmentProfile,
     });
     secrets.set(id, secret);
   }
@@ -401,7 +405,7 @@ export function protectedMcpContainmentConfigured(input: {
   adopt: boolean;
 }): boolean {
   const structural = input.platform === 'linux'
-    && input.backendType === 'pty'
+    && (input.backendType === 'tmux' || input.backendType === 'hc')
     && input.sandboxMode === 'oncall'
     && !input.adopt;
   if (!structural) return false;
@@ -433,7 +437,8 @@ export function protectedMcpContainmentActive(input: {
     && input.mcpSocketMounted
     && input.pidNamespaceRetained;
   if (!common) return false;
-  if (input.containmentProfile === PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE) {
+  if (input.containmentProfile === PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE
+    || input.containmentProfile === PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE && input.expectedPolicyDigest !== undefined) {
     return input.egressSocketMounted === true
       && input.guardLive === true
       && !!input.expectedPolicyDigest

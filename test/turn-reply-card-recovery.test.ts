@@ -26,15 +26,33 @@ vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGro
 const key = { larkAppId: 'app_probe', sessionId: 'session_probe', turnId: 'om_probe' };
 const input = { mode: 'unified' as const, chatId: 'oc_probe', rootId: 'om_root' };
 
+const realSetTimeout = globalThis.setTimeout;
 // Let actual filesystem callbacks settle without entering the fake timer queue.
 async function yieldIO() { for (let i = 0; i < 10; i++) await stat(tmpdir()); }
 
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => resolve=r); return {promise,resolve}; }
+// Under high-load Bun shards, cached stat(tmpdir()) can burn 300 tight iterations
+// in ~100ms before concurrent file-lock threadpool I/O finishes (#4083). Keep a
+// zero-sleep fast path for the first 40 rounds, then interleave a 5ms real timer
+// yield bounded by a 15s real wall-clock deadline.
 async function drain<T>(p: Promise<T>): Promise<T> {
- let done=false; const watched=p.finally(()=>{done=true});
- for(let i=0;i<300 && !done;i++){ await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
- if(!done) throw new Error('probe clock drain timed out');
- return watched;
+  let done = false; const watched = p.finally(() => { done = true; });
+  const startedAt = performance.now();
+  const maxWallMs = 15_000;
+  let iterations = 0;
+  for (; iterations < 2_000 && !done; iterations++) {
+    await yieldIO();
+    await vi.advanceTimersByTimeAsync(50);
+    if (done) break;
+    if (iterations >= 40) {
+      if (performance.now() - startedAt >= maxWallMs) break;
+      await new Promise<void>(resolve => realSetTimeout(resolve, 5));
+    }
+  }
+  if (!done) {
+    throw new Error(`probe clock drain timed out (iterations=${iterations}, elapsedMs=${Math.round(performance.now() - startedAt)})`);
+  }
+  return watched;
 }
 describe('reply-card recovery under partial writes and overlapping writers', () => {
  let dir: string; let store: TurnReplyCardStore; let io: TurnReplyCardTransport;
@@ -314,6 +332,55 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
   });
   await expect(store.update(key, { kind: 'recover' },io)).rejects.toThrow('fsync');expect(remote).toBe(expected);expect(store.read(key)?.pendingPatch).toBeDefined();
   fail.mockRestore();await new TurnReplyCardStore(dir).update(key, { kind: 'recover' },io);expect(patches).toBe(2);expect(remote).toBe(expected);expect(store.read(key)?.pendingPatch).toBeUndefined();
+ });
+ it('settles a failure-final card as ambiguous rather than refreshing working with ledger card evidence',async()=>{
+  await store.update(key,{kind:'final',text:'FAILURE-DIAGNOSTIC',source:'bridge',failure:true,card:JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'FAILURE-DIAGNOSTIC'}]}})},io);
+  expect(store.read(key)).toMatchObject({phase:'working',failureFinal:true,finalDelivered:true});
+  await new TurnSendLedger(dir).execute(key,'final','FAILURE-DIAGNOSTIC',async()=>'om_existing',{marker:{
+   deliveryKind:'current_session_send',content:'FAILURE-DIAGNOSTIC',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'ambiguous',disconnected:true,failureFinal:true});
+ });
+ it('does not complete the source-thread card from a detoured ledger final',async()=>{
+  await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
+  await new TurnSendLedger(dir).execute(key,'final','detoured answer',async()=>'om_detoured_final',{marker:{
+   deliveryKind:'detoured_send',content:'detoured answer',responseKind:'final',targetChatId:'oc_other',targetRootMessageId:'om_other_root',targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'ambiguous'});
+  expect(store.read(key)?.externalFinal).not.toBe(true);
+ });
+ it('does not acknowledge an uncertain reply-card final from a separate final message',async()=>{
+  await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
+  io.patch=async()=>{throw Error('card PATCH uncertain')};
+  await expect(store.update(key,{kind:'final',text:'CARD-ONLY-ANSWER',source:'explicit',card:JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'CARD-ONLY-ANSWER'}]}})},io)).rejects.toThrow('card PATCH uncertain');
+  expect(store.read(key)?.finalDelivered).not.toBe(true);
+  await new TurnSendLedger(dir).execute(key,'final','separate answer',async()=>'om_separate_final',{marker:{
+   deliveryKind:'current_session_send',content:'separate answer',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  vi.mocked(updateMessage).mockImplementation(async()=>{throw Error('recovery PATCH still uncertain')});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)?.messageId).toBe('om_existing');
+  expect(store.read(key)?.finalDelivered).not.toBe(true);
+  expect(store.read(key)?.pendingPatch).toBeDefined();
+ });
+ it('accepts an own-thread external final during recovery',async()=>{
+  await store.update(key,{kind:'terminal',phase:'ambiguous',disconnected:true},io);
+  await new TurnSendLedger(dir).execute(key,'final','own-thread answer',async()=>'om_own_thread_final',{marker:{
+   deliveryKind:'current_session_send',content:'own-thread answer',responseKind:'final',targetChatId:input.chatId,targetRootMessageId:input.rootId,targetSessionId:key.sessionId,
+  }});
+  await sweepInterruptedReplyCards(key.larkAppId);
+  expect(store.read(key)).toMatchObject({phase:'completed',externalFinal:true});
+ });
+ it('does not inherit initial-attempt progress into a retry terminal',async()=>{
+  const initialKey={...key,turnId:'om_retry_progress'};const retryKey={...initialKey,dispatchAttempt:1};
+  await store.prepare(initialKey,input);await store.update(initialKey,{kind:'start'},io);
+  await store.update(initialKey,{kind:'progress',text:'initial attempt progress'},io);
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+   session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await drain(settleTurnReplyCardTerminal(ds,{turnId:retryKey.turnId,dispatchAttempt:1,status:'completed'},io.send,()=>true));
+  expect(store.read(retryKey)?.progressDelivered).toBe(false);
  });
 });
 

@@ -41,6 +41,76 @@ describe('current actor client contract', () => {
     });
   });
 
+  function writeRegistry(entries: Array<[string, string, number]>): string {
+    const dataDir = mkdtempSync(join(tmpdir(), 'actor-data-'));
+    mkdirSync(join(dataDir, 'dashboard-daemons'));
+    for (const [file, larkAppId, ipcPort] of entries) {
+      writeFileSync(join(dataDir, 'dashboard-daemons', file), JSON.stringify({
+        larkAppId, ipcPort, pid: 1, lastHeartbeat: Date.now(),
+      }));
+    }
+    return dataDir;
+  }
+
+  function writeSessionAncestors(dataDir: string): string {
+    const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
+    const env = {
+      BOTMUX: '1', BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'cli_app',
+      BOTMUX_DAEMON_IPC_PORT: '7956', SESSION_DATA_DIR: dataDir,
+    };
+    writeProcEnv(root, 20, 10, env);
+    writeProcEnv(root, 10, 1, env);
+    return root;
+  }
+
+  it.skipIf(process.platform !== 'linux')('routes to the port the bot daemon is online on after a fleet restart moved it', () => {
+    const dataDir = writeRegistry([['other.json', 'cli_other', 7956], ['app.json', 'cli_app', 7959]]);
+    const root = writeSessionAncestors(dataDir);
+    try {
+      expect(resolveBotmuxAncestorContext(20, root)).toEqual({
+        sessionId: 's1', larkAppId: 'cli_app', ipcPort: 7959, fallbackIpcPort: 7956,
+      });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps the ancestor env port when the online descriptor carries an invalid port', () => {
+    const dataDir = writeRegistry([['app.json', 'cli_app', 70_000]]);
+    const root = writeSessionAncestors(dataDir);
+    try {
+      expect(resolveBotmuxAncestorContext(20, root)).toEqual({
+        sessionId: 's1', larkAppId: 'cli_app', ipcPort: 7956,
+      });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('reads the daemon registry named by the ancestor env, never the caller env', () => {
+    const ancestorData = writeRegistry([['app.json', 'cli_app', 7959]]);
+    const callerData = writeRegistry([['app.json', 'cli_app', 36_225]]);
+    const root = writeSessionAncestors(ancestorData);
+    vi.stubEnv('SESSION_DATA_DIR', callerData);
+    vi.stubEnv('HOME', callerData);
+    try {
+      expect(resolveBotmuxAncestorContext(20, root)).toEqual({
+        sessionId: 's1', larkAppId: 'cli_app', ipcPort: 7959, fallbackIpcPort: 7956,
+      });
+      rmSync(join(ancestorData, 'dashboard-daemons', 'app.json'));
+      expect(resolveBotmuxAncestorContext(20, root)).toEqual({
+        sessionId: 's1', larkAppId: 'cli_app', ipcPort: 7956,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(ancestorData, { recursive: true, force: true });
+      rmSync(callerData, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('rejects conflicting routing for the same BotMux session', () => {
     const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
     writeProcEnv(root, 20, 10, {
@@ -50,6 +120,18 @@ describe('current actor client contract', () => {
       BOTMUX: '1', BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'cli_other', BOTMUX_DAEMON_IPC_PORT: '7951',
     });
     expect(() => resolveBotmuxAncestorContext(20, root)).toThrow(CurrentActorError);
+  });
+
+  it.skipIf(process.platform !== 'linux')('rejects conflicting ancestor data dirs for the same BotMux session', () => {
+    const root = mkdtempSync(join(tmpdir(), 'actor-env-'));
+    const env = {
+      BOTMUX: '1', BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'cli_app',
+      BOTMUX_DAEMON_IPC_PORT: '7951',
+    };
+    writeProcEnv(root, 20, 10, { ...env, SESSION_DATA_DIR: '/tmp/actor-data-a' });
+    writeProcEnv(root, 10, 1, { ...env, SESSION_DATA_DIR: '/tmp/actor-data-b' });
+    expect(() => resolveBotmuxAncestorContext(20, root)).toThrow(CurrentActorError);
+    rmSync(root, { recursive: true, force: true });
   });
 
   it.skipIf(process.platform !== 'linux')('skips a narrow tool shell and ignores an outer daemon session', () => {
@@ -201,6 +283,59 @@ describe('current actor client contract', () => {
       sessionId: 'sess-1',
       fetchImpl: vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 })) as typeof fetch,
     })).rejects.toThrow(CurrentActorError);
+  });
+
+  it('retries the ancestor env port once when the descriptor port cannot verify the actor', async () => {
+    const verified = {
+      schema: CURRENT_ACTOR_SCHEMA,
+      status: 'verified',
+      actor: { email: 'healthy@example.com' },
+      chatId: 'oc_chat',
+      turnId: 'om_turn',
+    };
+    const fetchImpl = vi.fn(async (url: string) => (url.includes(':7959/')
+      ? new Response('{}', { status: 403 })
+      : new Response(JSON.stringify(verified), { status: 200 })));
+
+    await expect(resolveCurrentActor({
+      ipcPort: 7959,
+      fallbackIpcPort: 7956,
+      sessionId: 'sess-1',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })).resolves.toEqual(verified);
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      'http://127.0.0.1:7959/api/current-actor',
+      'http://127.0.0.1:7956/api/current-actor',
+    ]);
+  });
+
+  it('keeps a verified descriptor-port answer without consulting the fallback', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+      schema: CURRENT_ACTOR_SCHEMA,
+      status: 'verified',
+      actor: { email: 'current.user@example.com' },
+      chatId: 'oc_chat',
+      turnId: 'om_turn',
+    }), { status: 200 }));
+
+    await resolveCurrentActor({
+      ipcPort: 7959,
+      fallbackIpcPort: 7956,
+      sessionId: 'sess-1',
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when both the descriptor port and the fallback refuse', async () => {
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 403 }));
+    await expect(resolveCurrentActor({
+      ipcPort: 7959,
+      fallbackIpcPort: 7956,
+      sessionId: 'sess-1',
+      fetchImpl: fetchImpl as typeof fetch,
+    })).rejects.toThrow(CurrentActorError);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it('fails closed when the daemon refuses the request', async () => {

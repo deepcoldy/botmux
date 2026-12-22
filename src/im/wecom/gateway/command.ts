@@ -11,6 +11,7 @@ import { WecomHttpCore } from './core-client.js';
 import { wecomCoreAttachmentsDir } from './media.js';
 import { closeResidualClause, parseCloseResidual } from '../../../core/close-residual.js';
 import { startWecomGatewayControl } from './gateway-control.js';
+import { startWecomSchedules } from './schedules.js';
 import { fetchDaemonIpc } from '../../../core/daemon-ipc-auth.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
@@ -302,6 +303,8 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
       // no writer of this file is alive to own an intermediate left next to it.
       removeStaleWecomStateTemps(stateFile);
       let stopService = () => {};
+      let connected = false;
+      let schedules: ReturnType<typeof startWecomSchedules> | undefined;
       const transport: WecomTransport = new WecomTransport({
         botId: config.botId,
         secret,
@@ -323,7 +326,10 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
             console.error(`[wecom] 连接或投递失败，等待重试${refusal ? `：${refusal}` : ''}`);
           }
         },
-        onConnectionState: connection => runtime.update({ connection }),
+        onConnectionState: connection => {
+          connected = connection === 'connected';
+          runtime.update({ connection });
+        },
         onInboundEvent: event => runtime.inbound(event),
         onTerminalDisconnect: reason => {
           terminalFailure = true;
@@ -475,6 +481,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
           return;
         }
         stopping = true;
+        schedules?.stop();
         profileSync?.stop();
         try {
           runtime.update({ phase: 'stopping' });
@@ -552,6 +559,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
             bridge,
             instanceId: runtime.instanceId,
             coreIdentity,
+            schedules: request => schedules?.request(request) ?? { ok: false, error: 'wecom_schedule_unavailable' },
             verifyCoreBoot: async boot => {
               const response = await fetchDaemonIpc(corePort, nativeGatewaySourceIdentityPath(), {
                 signal: AbortSignal.timeout(2000),
@@ -585,6 +593,14 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
           }
         }
         await transport.start(message => bridge.receive(message));
+        if (!stopping && config.managedCore && control) {
+          try {
+            schedules = startWecomSchedules(bridge, botRoot, () => connected);
+          } catch {
+            // Keep chat available, but never fall back to unauthenticated JSON tasks.
+            console.error('[wecom] 定时任务初始化失败，已停用此连接的定时任务');
+          }
+        }
         try {
           runtime.update({ phase: 'running' });
         } catch {
@@ -601,6 +617,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         }
       } finally {
         stopping = true;
+        schedules?.stop();
         profileSync?.stop();
         bridge.halt();
         clearTimeout(timer);

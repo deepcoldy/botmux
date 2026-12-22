@@ -6,6 +6,7 @@ import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budg
 import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 import { IDENTITY_ROUTE_TOOLS } from '../services/trigger-user-auth.js';
 import { isCliExecutionInfo, type CliExecutionInfo } from '../core/cli-execution-mode.js';
+import { sessionAccessKeyHeader } from '../core/lark-tool-binding.js';
 
 export const CURRENT_EXECUTION_SCHEMA = 'botmux.current-execution.v1' as const;
 export const CURRENT_EXECUTION_ROUTE = '/api/current-execution';
@@ -162,7 +163,7 @@ export function isCurrentExecutionIdentityDocument(value: unknown): value is Cur
  *  determines itself. Anything else a newer daemon sends maps to `unspecified`. */
 export const IDENTITY_REFUSAL_REASONS = [
   // daemon: before the caller's lineage is proven
-  'invalid_request', 'peer_unresolved', 'lineage_unproven',
+  'invalid_request', 'peer_unresolved', 'peer_scan_timeout', 'lineage_unproven',
   // daemon: caller proven, the session's identity model is not `proven`
   'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single',
   // daemon: caller proven, no identity material for the turn (HTTP 404)
@@ -266,7 +267,7 @@ export async function resolveCurrentExecutionIdentity(options: {
     // the credentials are on their way.
     response = await (options.fetchImpl ?? loopbackFetchImpl)(
       `http://127.0.0.1:${ipcPort}${CURRENT_EXECUTION_IDENTITY_ROUTE}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
+        method: 'POST', headers: { 'content-type': 'application/json', ...sessionAccessKeyHeader(options.sessionId) },
         body: JSON.stringify({
           sessionId: options.sessionId, tool: options.tool,
           ...(options.as ? { as: options.as } : {}),

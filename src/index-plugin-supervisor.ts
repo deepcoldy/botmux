@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import './core/plugins/aot-dotenv-bootstrap.js';
 import { mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { FleetSupervisor, pidAlive } from './core/fleet-supervisor.js';
+import { fleetProcessIdentityRuntime } from './core/fleet-process-identity.js';
 import { withFileLock } from './utils/file-lock.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { isLinuxZombie, readFleetDurableProcessIdentity } from './utils/process-identity.js';
@@ -16,6 +18,7 @@ import {
   pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
   readPluginSupervisorDesired, readPluginSupervisorState, type PluginServiceSpec,
   PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
 } from './core/plugins/supervisor-store.js';
 
 installStdioEpipeGuard();
@@ -86,6 +89,13 @@ async function main(): Promise<void> {
     const supervisor = new FleetSupervisor({
       statePath: pluginSupervisorStatePath(), distDir: '', cwd: botmuxHome(),
       daemonEnv: { ...process.env }, logDir: join(pluginSupervisorDir(), 'logs'),
+      // Match reapOrphans: a zombie can still answer kill(0) until its parent
+      // reaps it. Retaining that PID at start([]) blocks the stop-all revision
+      // because stopped plugins have no registered spec in the new supervisor.
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        pidExists: pid => fleetProcessIdentityRuntime.pidExists(pid) && !isLinuxZombie(pid),
+      },
       resolveExternalSpec: spec => resolvePluginServiceRuntime(spec as PluginServiceSpec),
     });
     // The lifetime owner lock above already excludes a second live owner.
@@ -102,6 +112,7 @@ async function main(): Promise<void> {
       capabilities: [
         PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
         PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+        PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
       ], ...(error ? { error } : {}),
     }), { mode: 0o600, followTargetSymlink: false });
     acknowledge('');

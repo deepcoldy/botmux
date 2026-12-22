@@ -1,4 +1,5 @@
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
+import type { DeliveryCardRow } from '../../core/message-delivery.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -10,6 +11,10 @@ import { adoptTargetKey, adoptTargetLabel, type AdoptableSession } from '../../c
 import type { ZellijAdoptableSession } from '../../core/zellij-adopt-discovery.js';
 import type { OrcaAdoptableSession } from '../../core/orca-adopt-discovery.js';
 import type { CodexAppThreadSummary } from '../../services/codex-app-threads.js';
+import {
+  antigravityConversationTitle,
+  type AntigravitySharedConversationSummary,
+} from '../../services/antigravity-shared-server.js';
 import type { DisplayMode, StreamStatus } from '../../types.js';
 import type { CliUsageLimitState } from '../../utils/cli-usage-limit.js';
 import { countHerdrTabGroups, herdrTabGroupKey, joinLiveTitle } from '../../utils/live-title.js';
@@ -46,9 +51,12 @@ import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
-import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { supportsTaskSummary } from '../../services/task-progress-activity.js';
+import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
+import { busyCloseNativeConfirm } from './close-busy-confirm.js';
+import type { SessionCloseBusyState } from '../../core/session-close-busy.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
 import {
@@ -57,6 +65,12 @@ import {
 } from '../../adapters/backend/remote-runner-protocol.js';
 import { remoteReopenHint, type RemoteReopenPlace } from '../../core/remote-runner-reopen.js';
 import { isLocalAddressUrl, redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-address-policy.js';
+import {
+  normalizeGrantTargetIdentity,
+  normalizeGrantTargetName,
+  shortGrantOpenId,
+  type GrantTarget,
+} from './grant-target.js';
 
 function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -507,6 +521,28 @@ export function getCliDisplayName(cliId: CliId): string {
   return CLI_DISPLAY_NAMES[cliId] ?? cliId;
 }
 
+export function buildGroupJoinStatusCard(
+  botName: string,
+  status: 'working' | 'completed' | 'incomplete',
+  locale?: Locale,
+  customBody?: string,
+): string {
+  const body = customBody || t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
+    undefined, locale);
+  return JSON.stringify(wideCard({
+    header: cardHeader(t(`card.group_join.${status}`, undefined, locale),
+      status === 'working' ? 'blue' : status === 'completed' ? 'green' : 'grey'),
+    elements: [{
+      tag: 'div',
+      text: {
+        tag: 'plain_text',
+        content: body.replaceAll('{botName}', () => botName),
+      },
+    }],
+    extraConfig: { update_multi: true },
+  }));
+}
+
 /** Escape Lark markdown special characters in user-controlled strings.
  *  `<`/`>` are escaped too so an attacker-controlled name (e.g. a foreign
  *  bot's app name surfaced in the grant card) cannot inject a literal
@@ -614,7 +650,7 @@ function localCliButton(
 /**
  * Build a Feishu interactive card with terminal button + action buttons.
  * @param showManageButtons - When true, include restart & close buttons (used in the private write-link card — delivered as a "visible-to-you" ephemeral card in plain groups, or DM'd as fallback).
- * @param adoptMode - When true, the danger button reads "⏏ 断开" with action `disconnect` (only tears down botmux's bridge worker, leaves the user's tmux pane / Claude process alone). Mutually exclusive with `showManageButtons` (DM management isn't surfaced for adopt sessions). Without this flag the card uses the original "❌ 关闭会话" button which closes the underlying CLI — wrong for adopt where we never owned the CLI in the first place.
+ * @param adoptMode - When true, the danger button reads "⏏ 断开" with action `disconnect` (only tears down botmux's bridge worker, leaves the user's tmux pane / Claude process alone). The 'shared-client' variant also permits restarting the local TUI. Without this flag the card uses the original "❌ 关闭会话" button which closes the underlying CLI — wrong for adopt where we never owned the CLI in the first place.
  */
 export function buildSessionCard(
   sessionId: string,
@@ -623,7 +659,7 @@ export function buildSessionCard(
   title: string,
   cliId?: CliId,
   showManageButtons?: boolean,
-  adoptMode?: boolean,
+  adoptMode?: boolean | 'shared-client',
   locale?: Locale,
   localCliReady = false,
   runtimeDisplayName?: string,
@@ -658,7 +694,7 @@ export function buildSessionCard(
   // rendered a live remote-destruction button on mojo cards (fourth-round
   // review, gate 1); the click handler also guards, this keeps the surface
   // honest.
-  if (showManageButtons && !adoptMode && !isRemoteCliId(effectiveCliId)) {
+  if (showManageButtons && adoptMode !== true && !isRemoteCliId(effectiveCliId)) {
     actions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
   }
   if (adoptMode) {
@@ -1131,13 +1167,16 @@ export type IdleCardLabel = 'silent' | 'completed' | 'failed';
  *  worker 既有规则决定），卡头一律显示「⏳ 主回合已结束 · 后台子任务运行中（N）」。 */
 export interface BackgroundWaitCardLabel {
   backgroundTasks: number;
+  deliveries?: readonly DeliveryCardRow[];
 }
 
 export interface ActivityCardLabel {
+  deliveries?: readonly DeliveryCardRow[];
   waiting?: SessionWaiting;
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  queuedMessages?: number;
   workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
@@ -1188,16 +1227,29 @@ export type StreamCardLabel =
   | RecoveryWaitCardLabel
   | StartupStageCardLabel
   | WorkingElapsedCardLabel
+  | { deliveries: readonly DeliveryCardRow[] }
   | WaitingCardLabel;
 
 /** #4053 等待原因标签（无执行活动时）；可与 Remote Runner TODO / idle 替代标签共存。 */
 export interface WaitingCardLabel {
+  deliveries?: readonly DeliveryCardRow[];
   waiting: SessionWaiting;
   todos?: RemoteRunnerTurnTodos;
   idleLabel?: IdleCardLabel;
 }
 
 const KNOWN_STARTUP_STAGES: ReadonlySet<string> = new Set(REMOTE_RUNNER_STARTUP_STAGES);
+
+function activityDuration(total: number, locale?: Locale): string {
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  const parts = [];
+  if (hours) parts.push(t('card.duration_hours', { hours }, locale));
+  if (minutes) parts.push(t('card.duration_minutes', { minutes }, locale));
+  if (seconds || !parts.length) parts.push(t('card.duration_seconds', { seconds }, locale));
+  return parts.join(' ');
+}
 
 function formatRemoteElapsed(ms: number | undefined, locale?: Locale): string | undefined {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 5_000) return undefined;
@@ -1287,6 +1339,25 @@ function backgroundWaitCount(status: StreamStatus, label: boolean | StreamCardLa
   return label.backgroundTasks;
 }
 
+/** Close protection rendered from the SAME status/label snapshot as the card.
+ *  Backend close handling independently re-evaluates the live DaemonSession,
+ *  so an old idle card cannot bypass a newly-started turn or queued input. */
+function streamingCloseBusyState(
+  status: StreamStatus,
+  label: boolean | StreamCardLabel | undefined,
+): SessionCloseBusyState | undefined {
+  const waiting = waitingCardLabel(status, label);
+  const objectLabel = label && typeof label === 'object' ? label : undefined;
+  const mainTurn = status === 'starting' || status === 'working' || status === 'analyzing' || status === 'stalled'
+    || waiting?.reason === 'previous_turn';
+  const queuedInput = waiting?.reason === 'activation'
+    || !!(objectLabel && 'queuedMessages' in objectLabel && (objectLabel.queuedMessages ?? 0) > 0)
+    || !!(objectLabel && 'followUpQueued' in objectLabel && objectLabel.followUpQueued === true);
+  const backgroundTasks = backgroundWaitCount(status, label) ?? 0;
+  if (!mainTurn && !queuedInput && backgroundTasks === 0) return undefined;
+  return { mainTurn, queuedInput, backgroundTasks };
+}
+
 /** 冻结卡（FrozenCard）回读 idle 标签：新字段 `idleLabel` 优先；旧盘只有
  *  `silentIdle: true` 时按 'silent' 处理。结构化参数，避免 card-builder 反向依赖 core。 */
 export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: boolean }): IdleCardLabel | undefined {
@@ -1366,6 +1437,27 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
  *  footnote, one step below the 12px usage line. */
 const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
+function pushDeliveryRows(elements: any[], rows: readonly DeliveryCardRow[], locale?: Locale): void {
+  const latest = rows.at(-1);
+  if (!latest) return;
+  const line = (row: DeliveryCardRow) => {
+    const text = row.preview && plainTitle(row.preview);
+    const preview = text ? ` · ${escapeMd(text)}` : '';
+    return { tag: 'markdown', text_size: 'notation_small_v2',
+      content: `#${row.ordinal} · ${formatClockTime(row.receivedAtMs, locale)}${preview} · ${t(`card.delivery.${row.state}`, undefined, locale)}` };
+  };
+  elements.push({ ...line(latest), element_id: 'botmux_delivery' });
+  if (rows.length > 1) elements.push({
+    tag: 'collapsible_panel', element_id: 'botmux_delivery_history', expanded: false,
+    header: {
+      title: { tag: 'plain_text', content: t('card.delivery.earlier', undefined, locale) },
+      icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
+      icon_position: 'right', icon_expanded_angle: -180,
+    },
+    elements: rows.slice(0, -1).reverse().map(line),
+  });
+}
+
 function pushStreamBody(
   elements: any[],
   opts: { hideRuntime?: boolean; cliId?: CliId; status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
@@ -1388,16 +1480,25 @@ function pushStreamBody(
       content: elapsed ? `${elapsed} · ${hint}` : hint });
   }
   if (hasActivity) {
-    const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
-    const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
-    const hint = (cliId === 'codex-app' || cliId === 'antigravity')
-      && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
-      ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
-      : '';
-    const progress = activity.progressAgeSeconds === undefined ? ''
-      : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
+    const codex = supportsTaskSummary(cliId);
+    const { elapsedSeconds, progressAgeSeconds: age } = activity;
+    const parts = [codex
+      ? t('card.status.codex_elapsed', { duration: activityDuration(elapsedSeconds, locale) }, locale)
+      : t('card.status.activity_elapsed', { seconds: elapsedSeconds }, locale)];
+    if (activity.workerAlive && (!codex || age === undefined)) parts.push(t('card.status.worker_alive', undefined, locale));
+    if (age !== undefined) {
+      if (!codex) parts.push(t('card.status.activity_progress_age', { seconds: age }, locale));
+      else if (age === 0) parts.push(t('card.status.codex_progress_now', undefined, locale));
+      else parts.push(t('card.status.codex_progress_age', { duration: activityDuration(age, locale) }, locale));
+    }
+    if (activity.queuedMessages !== undefined && activity.queuedMessages > 0) {
+      parts.push(t('card.status.queued_messages', { count: activity.queuedMessages }, locale));
+    }
+    if ((cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity') && (age ?? elapsedSeconds) >= 90) {
+      parts.push(t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale));
+    }
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}${hint}</font>` });
+      content: `<font color='grey'>${parts.join(' · ')}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1432,22 +1533,31 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
-  const notes = usage?.commentary;
-  if (notes?.length && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
+  const notes = usage?.commentary ?? [];
+  const supported = supportsTaskSummary(cliId);
+  const hasPlan = supported && !!usage?.taskProgress?.todos;
+  const paused = !!waiting && waiting.reason !== 'tool';
+  const tool = supported && !hasPlan && !paused && status === 'working' ? usage?.toolActivity : undefined;
+  if ((notes.length || tool) && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
     // Render model prose as literal text. Never resolve mentions, images or actions.
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+    const summary = supported && !hasPlan && (notes.length > 1 || tool)
+      ? buildCodexSummaryElements(notes, locale === 'en', TASK_PROGRESS_STREAM_ELEMENT_ID, tool, paused) : [];
+    const foldAll = hasPlan || summary.length > 0 || (supported && paused);
+    if (summary.length) elements.push(...summary);
+    else if (!foldAll && notes.length) elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
-    if (notes.length > 1) elements.push({
+    if (notes.length > (foldAll ? 0 : 1)) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
-        title: { tag: 'plain_text', content: locale === 'en' ? 'Earlier progress' : '此前进展' },
+        title: { tag: 'plain_text', content: foldAll ? (locale === 'en' ? 'All updates' : '完整进展')
+          : locale === 'en' ? 'Earlier progress' : '此前进展' },
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },
-      elements: notes.slice(0, -1).reverse().map(note),
+      elements: (foldAll ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
     });
   }
   if (usage?.taskProgress) {
@@ -1455,12 +1565,17 @@ function pushStreamBody(
     const planElements = buildTaskProgressElements(usage.taskProgress, {
       elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
       collapsed: settledIdle,
+      codexSummary: supportsTaskSummary(cliId) && status !== 'idle',
       locale: locale === 'en' ? 'en' : 'zh',
       schemaVersion: '1.0',
     });
     if (planElements.length > 0) {
       elements.push(...planElements);
     }
+  }
+  if (status === 'working' && (cliId === 'codex-app' || cliId === 'codex' || cliId === 'traex')
+    && activity && typeof activity === 'object' && 'deliveries' in activity && activity.deliveries) {
+    pushDeliveryRows(elements, activity.deliveries, locale);
   }
   // Native Context / Token usage line (grey, small) when this bot displays usage
   // on the streaming card. Missing metrics are omitted independently by
@@ -1519,7 +1634,7 @@ export function buildStreamingCard(
   displayMode: DisplayMode = 'hidden',
   cardNonce?: string,
   imageKey?: string,
-  adoptMode?: boolean,
+  adoptMode?: boolean | 'shared-client',
   showTakeover?: boolean,
   locale?: Locale,
   usageLimit?: CliUsageLimitState,
@@ -1568,8 +1683,10 @@ export function buildStreamingCard(
     ...(cardNonce ? { card_nonce: cardNonce } : {}),
   };
   const displayStatus = status === 'limited' && usageLimit?.retryReady ? 'retry_ready' : status;
+  const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
+  const closeBusy = streamingCloseBusyState(status, silentIdle);
 
   const elements: any[] = [];
 
@@ -1588,15 +1705,25 @@ export function buildStreamingCard(
   // 比 footer 少了绝对值。唯一不冗余的是「超阈值提醒」，已折进 footer 那一行
   // （见 cardUsageFooterSegment 的 compactHintThreshold）。
 
-  // ── Primary control row: high-frequency / dangerous actions only. The rest
-  //    move into the 「更多操作」 collapsible panel below, so narrow cards (e.g.
-  //    meeting chats) no longer render a dozen full-width buttons stacked into
-  //    one long vertical strip.
+  // ── Primary control row: the most important / high-frequency / dangerous
+  //    actions stay directly visible. The Web terminal entry is pinned to the
+  //    first position (product decision: it is the primary way to watch the
+  //    live CLI); its compact label keeps the row tight on narrow cards. The
+  //    remaining low-frequency controls move into the 「更多操作」 collapsible
+  //    panel below, so narrow cards (e.g. meeting chats) no longer render a
+  //    dozen full-width buttons stacked into one long vertical strip.
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
 
   if (terminalUrl && !hidden.has('terminal')) {
-    primaryActions.push(urlButton(t('card.btn.open_terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+    primaryActions.push(urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+  }
+  if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
+    const { token, count } = usage.executionDetails;
+    const label = count ? t('card.btn.execution_tools', { count }, locale) : t('card.btn.execution_details', undefined, locale);
+    primaryActions.push(callbackButton(label, 'default', {
+      action: 'open_execution_details', ...actionBase, detail_token: token,
+    }));
   }
   if (status === 'limited' && usageLimit?.retryReady) {
     primaryActions.push(callbackButton(
@@ -1633,7 +1760,7 @@ export function buildStreamingCard(
       }));
     });
   }
-  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+  if (adoptMode !== true && !isRemoteCliId(effectiveCliId)) {
     primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
   }
   if (adoptMode) {
@@ -1644,12 +1771,18 @@ export function buildStreamingCard(
       primaryActions.push(callbackButton(t('card.btn.disconnect', undefined, locale), 'danger', { action: 'disconnect', ...actionBase }));
     }
   } else if (!hidden.has('close')) {
-    primaryActions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+    primaryActions.push(callbackButton(
+      t('card.btn.close_session', undefined, locale),
+      'danger',
+      { action: 'close', ...actionBase, ...(closeBusy ? { confirm_busy: '1' } : {}) },
+      closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+    ));
   }
   // layout 是飞书 action 模块的「窄屏自适应布局方式」，只在窄屏（实测卡宽约 330px 以下）
   // 生效；不设时窄屏把每个按钮拉成整行竖排。flow 让按钮按文字宽度横排、放不下才折行：
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
-  // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
+  // 等分半宽列放不下「查看执行明细（N 条工具记录）」「重启 <CLI>」等标签，会被截断。
+  // 首位终端按钮刻意用精简文案「🖥️ 终端 / 🖥️ Terminal」，避免它成为最宽的那个标签。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
   // The Advisor note (latest `/advisor` result, shown while no picker choice
   // is saved) sits right under the button row. Plain text: in the non-bare
@@ -1754,12 +1887,17 @@ export function buildStreamingCard(
   }
   const hasEffortControl = !!effortControl && !effortControl.inline && effortControl.choices.length > 0;
   const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
+  const pinNotice = modelPinText(usage?.modelPin);
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
-    // Restore the pre-#3101 order without rebuilding callbacks: capability,
-    // visibility, nonce and durable desired-state guards remain identical.
+    // Classic (non-folded) layout keeps the historical flat ordering without
+    // rebuilding callbacks: capability, visibility, nonce and durable
+    // desired-state guards remain identical. The terminal entry is pinned to
+    // the first rank here too, matching the folded primary row's product rule
+    // (the Web terminal is the most important entry).
     const order = [
-      'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'terminal',
+      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
@@ -1771,7 +1909,7 @@ export function buildStreamingCard(
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
     if (advisorNote) elements.push(advisorNote);
-  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl) {
+  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl || !!pinNotice) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -2018,16 +2156,21 @@ export function buildStreamingCard(
     ], true));
   }
 
+  // Keep pin details next to the guarded action, including on pin-only panels.
+  if (pinNotice && usage?.modelPin) {
+    const target = foldedMorePanelElements ?? elements;
+    target.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
+    if (!adoptMode) {
+      const unpin = callbackButton('解除话题固定', 'default', {
+        action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage.modelPin.setAt,
+      });
+      target.push(foldedMorePanelElements ? { ...unpin, width: 'fill' } : { tag: 'action', actions: [unpin] });
+    }
+  }
+
   // Model auto-fallback notice — pinned as small yellow text at the very bottom of
   // the session card (never a separate message) for as long as the session
   // keeps running on the fallback model.
-  const pinNotice = modelPinText(usage?.modelPin);
-  if (pinNotice) {
-    elements.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
-    if (!adoptMode) elements.push({ tag: 'action', actions: [callbackButton('解除话题固定', 'default', {
-      action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage!.modelPin!.setAt,
-    })] });
-  }
   const modelFallbackNotice = cardModelFallbackNotice(usage?.modelFallback, locale);
   if (modelFallbackNotice) {
     elements.push({
@@ -2043,10 +2186,10 @@ export function buildStreamingCard(
     // are group-visible mutable UI, so this is part of their wire contract.
     extraConfig: { update_multi: true },
     header: cardHeader(
-      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
+      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${quietApp ? t('card.status.waiting_progress', undefined, locale) : streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
       backgroundWait ? BACKGROUND_WAIT_TEMPLATE
         : recoveryWait ? RECOVERY_WAIT_TEMPLATE
-          : STREAM_STATUS_TEMPLATE_MAP[displayStatus],
+          : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
     ),
     elements,
   });
@@ -2544,7 +2687,7 @@ export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: strin
 export interface GrantCardOpts {
   ownerOpenId: string;
   /** 待授权目标，支持一次 /grant @a @b 多目标；owner 点一次范围对全部生效。 */
-  targets: Array<{ openId: string; name: string }>;
+  targets: GrantTarget[];
   chatId: string;
   nonce: string;
   /** 'request' = 无权限者自助申请；'owner' = owner 主动 /grant。仅文案不同。 */
@@ -2561,27 +2704,41 @@ export interface GrantCardOpts {
 
 export type GrantCardDelivery = 'dm_p2p' | 'dm_group';
 
+/** 申请卡优先展示真实姓名且不 @ 申请人；只有确知真人且名字全无着落时才用原生 <at>。
+ *  unknown/bot 没有名字时保留纯文本缩略身份，避免为了一个占位名唤醒未知 bot。 */
+function renderGrantRequestTarget(target: GrantTarget): string {
+  const name = normalizeGrantTargetName(target.name, target.openId);
+  if (name) return `**${escapeMd(name)}**`;
+  if (target.identity === 'human') return `<at id=${target.openId}></at>`;
+  return `**${escapeMd(shortGrantOpenId(target.openId))}**`;
+}
+
 /** 授权卡片：有效期与消息额度并列展示，owner 一次提交两项限制。 */
 export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
-  const names = o.targets.map(t => `**${escapeMd(t.name)}**`).join('、');
+  const names = o.targets.map(renderGrantRequestTarget).join('、');
   const single = o.targets[0];
+  const singleName = single ? renderGrantRequestTarget(single) : '';
   const body = o.mode === 'request' && o.delivery === 'dm_p2p'
-    ? t('card.grant.body_request_p2p', { name: escapeMd(single?.name ?? '') }, locale)
+    ? t('card.grant.body_request_p2p', { name: singleName }, locale)
     : o.mode === 'request' && o.delivery === 'dm_group'
-    ? t('card.grant.body_request_remote', { name: escapeMd(single?.name ?? ''), chat: escapeMd(o.chatName ?? '') }, locale)
+    ? t('card.grant.body_request_remote', { name: singleName, chat: escapeMd(o.chatName ?? '') }, locale)
     : o.mode === 'request'
-    ? t('card.grant.body_request', { name: escapeMd(single?.name ?? ''), owner: o.ownerOpenId }, locale)
+    ? t('card.grant.body_request', { name: singleName, owner: o.ownerOpenId }, locale)
     : o.targets.length > 1
       ? t('card.grant.body_owner_multi', { names, owner: o.ownerOpenId }, locale)
-      : t('card.grant.body_owner', { name: escapeMd(single?.name ?? ''), owner: o.ownerOpenId }, locale);
+      : t('card.grant.body_owner', { name: singleName, owner: o.ownerOpenId }, locale);
   const durationMs = o.durationMs ?? DEFAULT_GRANT_DURATION_MS;
   // 夹取到卡片可提交区间：历史 messageQuota.defaultLimit（parser 无上限）若 >MAX，
   // 直接透传会让初值超过 normalize 上限 → owner 一点授权就报「参数无效」发不出。
   const quota = clampGrantQuotaForCard(o.quota ?? DEFAULT_GRANT_QUOTA);
-  // target_names 与 target_open_ids 同序：授权成功后据此把目标登记进 observed 花名册。
+  // target_names 与 target_open_ids 同序；未解析的名字留空，绝不把 masked open_id 当姓名持久化。
+  // target_identities 把入站 sender_type / 群成员等已确认事实带过审批回调；旧卡没有该字段时回调查询兼容。
+  const identities = o.targets.map(t => normalizeGrantTargetIdentity(t.identity));
+  const hasIdentityFacts = o.targets.some(t => t.identity !== undefined);
   const v = {
     target_open_ids: o.targets.map(t => t.openId),
-    target_names: o.targets.map(t => t.name),
+    target_names: o.targets.map(t => normalizeGrantTargetName(t.name, t.openId) ?? ''),
+    ...(hasIdentityFacts ? { target_identities: identities } : {}),
     chat_id: o.chatId,
     nonce: o.nonce,
     mode: o.mode,
@@ -3153,16 +3310,21 @@ function formatGrantExpiry(expiresAt: number, locale?: Locale): string {
   return new Date(expiresAt).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN', { hour12: false });
 }
 
-/** 被授权目标的 @ 渲染：bot 有名字用纯文本(不 <at> 免唤醒对方)，真人/无名字 bot 用 <at> 点名。 */
-type GrantTargetEntry = { openId: string; name?: string; isBot?: boolean };
+/** 被授权目标渲染：真人始终由飞书原生 <at> 显示真实姓名；确认的 bot 只用纯文本，绝不唤醒。
+ *  unknown 有真实名字时用纯文本（避免误 @ 潜在 bot）；连名字也没有时保留旧卡的 <at> 可读性兜底。
+ *  isBot 仅兼容既有调用方，新链路使用 identity 三态，不能把一次查询失败折叠成 bot。 */
+export type GrantTargetEntry = GrantTarget & { isBot?: boolean };
 function renderGrantAtMentions(target: string | string[] | GrantTargetEntry[]): string {
-  const entries = (Array.isArray(target) ? target : [target]).map(tt =>
-    typeof tt === 'string' ? { openId: tt, name: undefined as string | undefined, isBot: false } : tt);
-  return entries.map(e =>
-    e.isBot && e.name && e.name.length > 0
-      ? e.name
-      : `<at id=${e.openId}></at>`,
-  ).join(' ');
+  const entries: GrantTargetEntry[] = (Array.isArray(target) ? target : [target]).map(tt =>
+    typeof tt === 'string' ? { openId: tt } : tt);
+  return entries.map(e => {
+    // 未带任何身份字段的历史调用方沿用旧的真人/@ 默认；只有新回调明确给出 unknown 才是三态未知。
+    const identity = e.identity ?? (e.isBot === true ? 'bot' : 'human');
+    if (identity === 'human') return `<at id=${e.openId}></at>`;
+    const name = normalizeGrantTargetName(e.name, e.openId);
+    if (identity === 'bot') return name ?? shortGrantOpenId(e.openId);
+    return name ?? `<at id=${e.openId}></at>`;
+  }).join(' ');
 }
 
 /** 授权处置后的终态卡（无按钮，防重复点击）。授权成功(chat/global)时**就地 patch 原卡**即为
@@ -4538,6 +4700,42 @@ export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], 
             placeholder: { tag: 'plain_text', content: t('card.codex_app_thread.placeholder_select', undefined, locale) },
             options,
             value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '' },
+          },
+        ],
+      },
+    ],
+  });
+  return JSON.stringify(card);
+}
+
+export function buildAntigravitySharedConvSelectCard(
+  conversations: AntigravitySharedConversationSummary[],
+  rootMessageId?: string,
+  locale?: Locale,
+): string {
+  const options = conversations.map((conv) => {
+    const title = compactPlainText(antigravityConversationTitle(conv), 44);
+    const updated = formatThreadUpdatedAt(conv.updatedAtMs ?? conv.createdAtMs, locale);
+    const normalizedRunState = conv.runState?.replace(/^RUN_STATE_/i, '').trim();
+    const statePart = normalizedRunState ? ` · ${compactPlainText(normalizedRunState, 12)}` : '';
+    return {
+      text: { tag: 'plain_text' as const, content: `${title}${statePart} · ${updated}` },
+      value: JSON.stringify({ conversationId: conv.conversationId }),
+    };
+  });
+
+  const card = wideCard({
+    header: cardHeaderTemplateFirst('blue', t('card.antigravity_shared_conv.title', undefined, locale)),
+    elements: [
+      larkMdDiv(t('card.antigravity_shared_conv.subtitle', undefined, locale)),
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'select_static',
+            placeholder: { tag: 'plain_text', content: t('card.antigravity_shared_conv.placeholder_select', undefined, locale) },
+            options,
+            value: { key: 'antigravity_shared_conv_select', root_id: rootMessageId ?? '' },
           },
         ],
       },

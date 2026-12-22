@@ -103,7 +103,12 @@ function validateAgent(raw: unknown, deps: AgentProfilesApiDeps): Omit<AgentProf
   // 时由同步前的组合校验与各 Bot 的 daemon 把关（失败计入同步失败）。
   if (agent.promptInjection?.mode === 'none' && agent.exec) {
     const cliId = lookupCliSelection(agent.exec.cliId)!.cliId;
-    if (!supportsZeroPromptInjection(cliId, {
+    // Doubao + scratch depends on the target Bot's opt-in transport. Agent files
+    // deliberately have no transport field, so defer this combination to the
+    // Bot-aware conflict check and daemon write gates instead of rejecting ACP
+    // before a target is known. Other unsupported combinations fail up front.
+    const transportDependent = cliId === 'doubao' && agent.sandbox?.mode === 'scratch';
+    if (!transportDependent && !supportsZeroPromptInjection(cliId, {
       backendType: agent.backend?.backendType || undefined,
       sandbox: agent.sandbox?.mode,
     })) {

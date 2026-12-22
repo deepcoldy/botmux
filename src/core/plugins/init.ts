@@ -18,11 +18,54 @@ import { fileURLToPath } from 'node:url';
 import { assertValidPluginId, isValidPluginId } from './ids.js';
 import { readPluginRegistry } from '../../services/plugin-registry-store.js';
 import { redactChildEnv } from '../../utils/child-env.js';
+import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
 
 export const DEFAULT_PLUGIN_TEMPLATE_PACKAGE = '@botmux-ai/plugin-template';
 export const OFFICIAL_PLUGIN_SCOPE = '@botmux-ai';
 export const OFFICIAL_PLUGIN_PACKAGE_PREFIX = `${OFFICIAL_PLUGIN_SCOPE}/plugin-`;
 export const OFFICIAL_PLUGIN_REPO_PREFIX = 'botmux-plugin-';
+
+interface PluginBunRuntime {
+  command: string;
+  env?: Record<string, string>;
+}
+
+export interface PluginSelfTestPlan {
+  command: 'bun' | 'npm';
+  installArgs: string[];
+  testArgs: string[];
+}
+
+/** New templates declare their runtime explicitly. Legacy Node templates keep
+ * the npm path even on Bun hosts; a Bun template without any usable Bun fails
+ * before publishing a partially initialized project. */
+export function planPluginSelfTest(
+  manifest: Record<string, unknown>,
+  bunAvailable: boolean,
+): PluginSelfTestPlan {
+  const usesBun = typeof manifest.packageManager === 'string' && manifest.packageManager.startsWith('bun@');
+  if (usesBun && !bunAvailable) throw new Error('plugin_self_test_bun_unavailable');
+  return usesBun
+    ? { command: 'bun', installArgs: ['install'], testArgs: ['run', 'test'] }
+    : { command: 'npm', installArgs: ['install'], testArgs: ['test'] };
+}
+
+function detectBunRuntime(): PluginBunRuntime | undefined {
+  if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined' && !isAotBinary()) {
+    return {
+      command: process.execPath,
+      ...(isStandaloneBinary() ? { env: { BUN_BE_BUN: '1' } } : {}),
+    };
+  }
+  try {
+    execFileSync('bun', ['--version'], {
+      stdio: 'ignore', timeout: 5_000, env: redactChildEnv(process.env),
+    });
+    return { command: 'bun' };
+  } catch {
+    return undefined;
+  }
+}
 
 export interface PluginInitOptions {
   cwd?: string;
@@ -117,23 +160,31 @@ function findInstalledTemplatePackage(installRoot: string): string {
   return candidates[0];
 }
 
-function installTemplatePackage(source: string, targetDir: string, installRoot: string): void {
+function installTemplatePackage(
+  source: string,
+  targetDir: string,
+  installRoot: string,
+  bunRuntime: PluginBunRuntime | undefined,
+): void {
   mkdirSync(installRoot, { recursive: true });
   writeFileSync(join(installRoot, 'package.json'), JSON.stringify({ private: true }, null, 2) + '\n');
   try {
-    execFileSync('npm', [
-      'install',
-      '--ignore-scripts',
-      '--omit=dev',
-      '--omit=peer',
-      '--no-save',
-      '--no-package-lock',
-      '--prefix',
-      installRoot,
-      source,
-    ], {
+    const command = bunRuntime?.command ?? 'npm';
+    const args = bunRuntime
+      ? ['install', '--ignore-scripts', '--omit=dev', '--omit=peer', '--no-save', source]
+      : [
+          'install', '--ignore-scripts', '--omit=dev', '--omit=peer', '--no-save', '--no-package-lock',
+          '--prefix', installRoot, source,
+        ];
+    execFileSync(command, args, {
+      cwd: installRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
+      env: {
+        ...redactChildEnv(process.env),
+        ...(bunRuntime?.env ?? {}),
+        npm_config_audit: 'false',
+        npm_config_fund: 'false',
+      },
       timeout: 120_000,
     });
   } catch (error) {
@@ -144,7 +195,13 @@ function installTemplatePackage(source: string, targetDir: string, installRoot: 
   copyTemplateDirectory(findInstalledTemplatePackage(installRoot), targetDir);
 }
 
-function copyTemplateSource(source: string, targetDir: string, cwd: string, installRoot: string): void {
+function copyTemplateSource(
+  source: string,
+  targetDir: string,
+  cwd: string,
+  installRoot: string,
+  bunRuntime: PluginBunRuntime | undefined,
+): void {
   const localPath = resolveLocalTemplateSource(source, cwd);
   if (existsSync(localPath) && statSync(localPath).isDirectory()) {
     copyTemplateDirectory(localPath, targetDir);
@@ -153,7 +210,7 @@ function copyTemplateSource(source: string, targetDir: string, cwd: string, inst
   if (looksLikeLocalTemplateSource(source) && !existsSync(localPath)) {
     throw new Error(`plugin_template_not_found:${source}`);
   }
-  installTemplatePackage(source, targetDir, installRoot);
+  installTemplatePackage(source, targetDir, installRoot, bunRuntime);
 }
 
 type PluginTemplateVariables = Record<'pluginId' | 'packageName' | 'repoName' | 'displayName' | 'commandPrefix' | 'envPrefix', string>;
@@ -300,17 +357,26 @@ function runOptionalGitInit(targetDir: string): void {
   }
 }
 
-function runSelfTest(targetDir: string): void {
-  execFileSync('npm', ['install'], {
+function runSelfTest(targetDir: string, bunRuntime: PluginBunRuntime | undefined): void {
+  const manifest = JSON.parse(readFileSync(join(targetDir, 'package.json'), 'utf-8')) as Record<string, unknown>;
+  const plan = planPluginSelfTest(manifest, bunRuntime !== undefined);
+  const command = plan.command === 'bun' ? bunRuntime!.command : 'npm';
+  const env = {
+    ...redactChildEnv(process.env),
+    ...(plan.command === 'bun' ? bunRuntime?.env : {}),
+    npm_config_audit: 'false',
+    npm_config_fund: 'false',
+  };
+  execFileSync(command, plan.installArgs, {
     cwd: targetDir,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
+    env,
     timeout: 180_000,
   });
-  execFileSync('npm', ['test'], {
+  execFileSync(command, plan.testArgs, {
     cwd: targetDir,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
+    env,
     timeout: 180_000,
   });
 }
@@ -327,9 +393,10 @@ export function initPlugin(rawName: string, options: PluginInitOptions = {}): Pl
   const tmpTemplateInstall = join(tmpRoot, 'template-install');
   const tmpGenerated = join(tmpRoot, 'generated');
   try {
-    copyTemplateSource(templateSource, tmpTemplate, cwd, tmpTemplateInstall);
+    const bunRuntime = detectBunRuntime();
+    copyTemplateSource(templateSource, tmpTemplate, cwd, tmpTemplateInstall, bunRuntime);
     generatePluginProject(tmpTemplate, tmpGenerated, normalized);
-    if (!options.skipSelfTest) runSelfTest(tmpGenerated);
+    if (!options.skipSelfTest) runSelfTest(tmpGenerated, bunRuntime);
     cpSync(tmpGenerated, targetDir, { recursive: true });
     runOptionalGitInit(targetDir);
     return {

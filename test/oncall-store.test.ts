@@ -19,7 +19,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 });
 
 import * as registry from '../src/bot-registry.js';
+import * as managedDirs from '../src/services/managed-directory-retention.js';
 import * as store from '../src/services/oncall-store.js';
+import { FileLockTimeoutError } from '../src/utils/file-lock.js';
 
 async function freshModules() {
   registry.__testOnly_resetBotRegistry();
@@ -57,6 +59,132 @@ describe('default-oncall store persistence', () => {
   function readConfig(): any {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
+
+  const saveFilter = (pattern?: string, enabled?: boolean, dir = '/trace') =>
+    store.setOncallTraceSettings('app_default', dir, 0, () => true, undefined, undefined, undefined, pattern, enabled);
+
+  it('persists trace-only settings without a binding, a working directory or access to Oncall prompts', async () => {
+    writeConfig();
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    const saved = await saveFilter('  ^infra-告警  ', true);
+    expect(saved).toEqual({
+      enabled: false, workingDir: '', since: Date.now(), traceDir: '/trace',
+      traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: true,
+    });
+    expect(live.defaultOncall).toEqual(saved);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toEqual(saved);
+    expect(await store.ensureDefaultOncallBound('app_default', 'oc_new', 'group')).toBeUndefined();
+    expect(registry.findOncallChat('app_default', 'oc_new')).toBeUndefined();
+    expect(readConfig()).not.toHaveProperty('oncallChats');
+    const { prompts, revision } = store.getOncallTracePrompts('app_default');
+    await expect(store.setOncallTracePrompts('app_default', prompts, revision, () => true)).rejects.toThrow('oncall_required');
+    vi.advanceTimersByTime(1000);
+    await saveFilter(undefined, undefined, '');
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceDir');
+    expect(await saveFilter()).toEqual(saved);
+    await saveFilter(undefined, false);
+    for (const mode of ['default', 'oncall', 'off'] as const) {
+      await store.setWorkingDirMode('app_default', mode, '/repo');
+      expect(live.defaultOncall).toMatchObject({ enabled: mode === 'oncall',
+        traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: false });
+    }
+    await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '' });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({
+      traceGroupNameRegex: '^infra-告警', traceGroupNameRegexEnabled: false,
+    });
+    await saveFilter('   ', false);
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceGroupNameRegex');
+  });
+
+  it('rejects invalid, missing and unsafe filters atomically and never restores one from disk', async () => {
+    const prior = { enabled: false, workingDir: '/saved', since: 12 };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    for (const pattern of [undefined, '   ', '(', '(a+)+$', 'x'.repeat(257)]) {
+      await expect(saveFilter(pattern, true)).rejects.toThrow('invalid_trace_group_regex');
+    }
+    await expect(saveFilter('([a-z]+)+', false)).rejects.toThrow('invalid_trace_group_regex');
+    expect(readConfig().defaultOncall).toEqual(prior);
+    expect(registry.getBot('app_default').config.defaultOncall).toEqual(prior);
+    writeConfig({ defaultOncall: { ...prior, traceDir: '/trace', traceGroupNameRegex: '(a+)+$', traceGroupNameRegexEnabled: true } });
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceGroupNameRegex).toBeUndefined();
+  });
+
+  it('persists, validates and preserves traceScope and traceIncludePrivate across writes and reloads', async () => {
+    writeConfig();
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'bogus' as any))
+      .rejects.toThrow('invalid_trace_scope');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', 'yes' as any))
+      .rejects.toThrow('invalid_trace_include_private');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'group_regex'))
+      .rejects.toThrow('invalid_trace_group_regex');
+    expect(await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '', traceScope: 'bad' as any }))
+      .toEqual({ ok: false, reason: 'invalid_trace_scope' });
+    expect(await store.setWorkingDirMode('app_default', 'default', '/repo', false, undefined, undefined, undefined, undefined, 'bad' as any))
+      .toEqual({ ok: false, reason: 'invalid_trace_scope' });
+
+    const saved = await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', true);
+    expect(saved).toMatchObject({ enabled: false, traceDir: '/trace', traceScope: 'all_chats', traceIncludePrivate: true });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({ traceScope: 'all_chats', traceIncludePrivate: true });
+
+    for (const mode of ['default', 'oncall', 'off'] as const) {
+      await store.setWorkingDirMode('app_default', mode, '/repo');
+      expect(live.defaultOncall).toMatchObject({ enabled: mode === 'oncall', traceScope: 'all_chats', traceIncludePrivate: true });
+    }
+    await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '', traceScope: 'oncall_only', traceIncludePrivate: false });
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({ traceScope: 'oncall_only', traceIncludePrivate: false });
+
+    // Legacy regex-only toggle keeps an explicit oncall_only traceScope from shadowing it.
+    await saveFilter('^ops', true);
+    expect(live.defaultOncall).toMatchObject({ traceScope: 'group_regex', traceGroupNameRegex: '^ops', traceGroupNameRegexEnabled: true });
+
+    // Hand-edited invalid traceScope/traceIncludePrivate fail closed without falling back to legacy flags.
+    writeConfig({
+      defaultOncall: {
+        enabled: false, workingDir: '', since: 1, traceDir: '/trace',
+        traceScope: 'everywhere', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops', traceIncludePrivate: true,
+      },
+    });
+    const reparsed = registry.loadBotConfigs()[0].defaultOncall;
+    expect(reparsed).not.toHaveProperty('traceScope');
+    expect(reparsed).not.toHaveProperty('traceGroupNameRegexEnabled');
+    expect(reparsed).not.toHaveProperty('traceIncludePrivate');
+    expect(reparsed?.traceScopeInvalid).toBe(true);
+    // Saving with traceDir without repairing the invalid scope fails loudly.
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true))
+      .rejects.toThrow('invalid_trace_scope');
+    // Repairing with a valid scope clears traceScopeInvalid and derives the legacy boolean.
+    const repaired = await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats', true);
+    expect(repaired).toMatchObject({ traceScope: 'all_chats', traceGroupNameRegexEnabled: false, traceIncludePrivate: true });
+    expect(repaired).not.toHaveProperty('traceScopeInvalid');
+
+    // Conflicting traceScope and traceGroupNameRegexEnabled are rejected.
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, '^ops', false, 'group_regex'))
+      .rejects.toThrow('conflicting_trace_scope');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, '^ops', true, 'all_chats'))
+      .rejects.toThrow('conflicting_trace_scope');
+    await expect(store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, '^ops', true, 'oncall_only'))
+      .rejects.toThrow('conflicting_trace_scope');
+
+    // Legacy client operating on all_chats narrows to group_regex or oncall_only instead of staying all_chats.
+    await saveFilter('^ops', true);
+    expect(live.defaultOncall).toMatchObject({ traceScope: 'group_regex', traceGroupNameRegexEnabled: true });
+    await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, undefined, undefined, undefined, 'all_chats');
+    await saveFilter(undefined, false);
+    expect(live.defaultOncall).toMatchObject({ traceScope: 'oncall_only', traceGroupNameRegexEnabled: false });
+
+    // updateBotDefaultOncall and setWorkingDirMode enforce group_regex regex completeness.
+    writeConfig({ defaultOncall: { enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'oncall_only' } });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    expect(await store.updateBotDefaultOncall('app_default', { enabled: false, workingDir: '', traceScope: 'group_regex' }))
+      .toEqual({ ok: false, reason: 'invalid_trace_group_regex' });
+    expect(await store.setWorkingDirMode('app_default', 'default', '/repo', false, undefined, undefined, undefined, undefined, 'group_regex'))
+      .toEqual({ ok: false, reason: 'invalid_trace_group_regex' });
+    expect(readConfig().defaultOncall).toMatchObject({ traceScope: 'oncall_only' });
+  });
 
   it('updates only trace settings without advancing the group cutoff or applying a stale owner edit', async () => {
     const prior = { enabled: true, workingDir: '/repo', since: 123 };
@@ -709,5 +837,146 @@ describe('default-oncall store persistence', () => {
     expect(registry.getBot('app_default').config.oncallChats).toEqual([
       { chatId: 'oc_x', workingDir: '/repos/manual' },
     ]);
+  });
+
+  it('unbindOncall syncs bot.config.oncallChats and tombstone when post-commit managed-dir release times out (#5831)', async () => {
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_drop', workingDir: '/repos/a' },
+        { chatId: 'oc_keep', workingDir: '/repos/b' },
+      ],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Simulate a sibling process writing a tombstone on disk before our locked RMW,
+    // plus a registry reload replacing the live BotEntry before commit.
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_drop', workingDir: '/repos/a' },
+        { chatId: 'oc_keep', workingDir: '/repos/b' },
+      ],
+      defaultOncallAutoboundChats: ['oc_sibling_tombstone'],
+    });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Let writeRawConfigAtomic commit bots.json and run onAfterRename, then
+    // simulate managed-directory reservation release timing out after operation().
+    vi.spyOn(managedDirs, 'withManagedDirectoriesAsync').mockImplementation(async (_v, operation) => {
+      await operation();
+      throw new FileLockTimeoutError('/tmp/retention-state.json', process.pid, 5_000);
+    });
+
+    await expect(store.unbindOncall('app_default', 'oc_drop')).rejects.toBeInstanceOf(FileLockTimeoutError);
+
+    expect(readConfig().oncallChats).toEqual([{ chatId: 'oc_keep', workingDir: '/repos/b' }]);
+    expect(readConfig().defaultOncallAutoboundChats).toEqual(['oc_sibling_tombstone', 'oc_drop']);
+    // Direct reads of bot.config (without findOncallChat mtime reload) must already match disk.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_keep', workingDir: '/repos/b' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([
+      'oc_sibling_tombstone',
+      'oc_drop',
+    ]);
+  });
+
+  it('bindOncall and autoBindOncallFromDefault sync disk and memory on post-commit release timeout but stay untouched on rename failure (#5831)', async () => {
+    writeConfig({
+      defaultOncallAutoboundChats: ['oc_manual'],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Rename failure (right at the atomic commit boundary): neither disk nor memory may change.
+    const renameSpy = vi.spyOn(fsp, 'rename').mockRejectedValueOnce(new Error('ENOSPC'));
+    await expect(store.bindOncall('app_default', 'oc_manual', '/repos/manual')).rejects.toThrow('ENOSPC');
+    renameSpy.mockRestore();
+    expect(readConfig().oncallChats).toBeUndefined();
+    expect(readConfig().defaultOncallAutoboundChats).toEqual(['oc_manual']);
+    expect(registry.getBot('app_default').config.oncallChats).toBeUndefined();
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_manual']);
+
+    // Post-commit release timeout on bindOncall and autoBindOncallFromDefault.
+    vi.spyOn(managedDirs, 'withManagedDirectoriesAsync').mockImplementation(async (_v, operation) => {
+      await operation();
+      throw new FileLockTimeoutError('/tmp/retention-state.json', process.pid, 5_000);
+    });
+
+    await expect(store.bindOncall('app_default', 'oc_manual', '/repos/manual')).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(readConfig().oncallChats).toEqual([{ chatId: 'oc_manual', workingDir: '/repos/manual' }]);
+    expect(readConfig().defaultOncallAutoboundChats).toEqual([]);
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_manual', workingDir: '/repos/manual' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([]);
+
+    await expect(store.autoBindOncallFromDefault('app_default', 'oc_auto', '/repos/auto')).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(readConfig().oncallChats).toEqual([
+      { chatId: 'oc_manual', workingDir: '/repos/manual' },
+      { chatId: 'oc_auto', workingDir: '/repos/auto' },
+    ]);
+    expect(readConfig().defaultOncallAutoboundChats).toEqual(['oc_auto']);
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_manual', workingDir: '/repos/manual' },
+      { chatId: 'oc_auto', workingDir: '/repos/auto' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_auto']);
+  });
+
+  it('publishes loader-normalized lists in onCommitted so raw dirty entries never reach BotConfig (#5831 review)', async () => {
+    writeConfig({
+      oncallChats: [
+        { chatId: 'oc_a', workingDir: '/a', legacy: 'x', n: 1 },
+        null,
+        { chatId: 'oc_b' },
+        { workingDir: '/c' },
+      ],
+      defaultOncallAutoboundChats: ['oc_keep', 123, null, 'oc_other'],
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    // The loader already normalized the registered config.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_keep', 'oc_other']);
+
+    await store.unbindOncall('app_default', 'oc_new');
+
+    // The post-commit snapshot must go through the same normalization, not the
+    // raw JSON: invalid entries dropped, legacy keys stripped, tombstones strings only.
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+    ]);
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([
+      'oc_keep', 'oc_other', 'oc_new',
+    ]);
+    const dashboard = store.getBotDefaultOncall('app_default');
+    expect(dashboard.autoboundChats).toEqual(['oc_keep', 'oc_other', 'oc_new']);
+    expect(dashboard.autoboundChats.every(x => typeof x === 'string')).toBe(true);
+
+    // A subsequent bind also publishes a normalized full snapshot.
+    await store.bindOncall('app_default', 'oc_bound', '/b');
+    expect(registry.getBot('app_default').config.oncallChats).toEqual([
+      { chatId: 'oc_a', workingDir: '/a' },
+      { chatId: 'oc_bound', workingDir: '/b' },
+    ]);
+  });
+
+  it('bind publishes empty tombstones when the disk field is absent so stale memory is cleared (#5831 review)', async () => {
+    writeConfig({ defaultOncallAutoboundChats: ['oc_x'] });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual(['oc_x']);
+
+    // An external sibling/hand edit removes the optional field; the registry is
+    // not reloaded, so memory still holds the stale list.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app_default', larkAppSecret: 'secret', cliId: 'claude-code',
+    }], null, 2), 'utf-8');
+
+    await store.bindOncall('app_default', 'oc_x', '/d');
+    expect(registry.getBot('app_default').config.defaultOncallAutoboundChats).toEqual([]);
   });
 });

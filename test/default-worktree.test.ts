@@ -71,6 +71,7 @@ async function loadWithBot(
     env?: Record<string, string>;
     mojo?: Record<string, unknown>;
     defaultWorkingDirAutoWorktreeNotify?: boolean;
+    defaultWorkingDirAutoWorktreeFailClosed?: boolean;
     hideLocalAddresses?: boolean;
     allowedUsers?: string[];
   } = {},
@@ -85,6 +86,7 @@ async function loadWithBot(
     defaultWorkingDir: dir,
     ...(autoWorktree ? { defaultWorkingDirAutoWorktree: true } : {}),
     ...(agent.defaultWorkingDirAutoWorktreeNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: agent.defaultWorkingDirAutoWorktreeNotify } : {}),
+    ...(agent.defaultWorkingDirAutoWorktreeFailClosed !== undefined ? { defaultWorkingDirAutoWorktreeFailClosed: agent.defaultWorkingDirAutoWorktreeFailClosed } : {}),
     ...(agent.sandbox ? { sandbox: agent.sandbox } : {}),
     ...(agent.readIsolation ? { readIsolation: true } : {}),
     ...(agent.apiOnly ? { apiOnly: true } : {}),
@@ -140,6 +142,17 @@ describe('maybeCreateDefaultWorktree', () => {
     expect(notices[1]).toContain(result.dir);
   });
 
+  it('suppresses the duplicate explicit failure notice when the preparation card owns it', async () => {
+    const repo = makeRepo('explicit-card-failure');
+    await loadWithBot(repo, false);
+    const notify = vi.fn();
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(new Error('checkout failed'));
+    await expect(mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', force: true, suppressCreatingNotice: true, suppressFailureNotice: true, notify,
+    })).rejects.toThrow('checkout failed');
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('keeps the initial notice preference (%s) through an in-flight configuration change', async enabled => {
     const repo = makeRepo('notice-snapshot');
     await loadWithBot(repo, true, { defaultWorkingDirAutoWorktreeNotify: enabled });
@@ -180,6 +193,17 @@ describe('maybeCreateDefaultWorktree', () => {
     await expect(mod.maybeCreateDefaultWorktree('app_wt', repo, {
       isBotDefaultDir: true, locale: 'zh',
     })).rejects.toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+  });
+
+  it('refuses a Riff branch push failure under the bot fail-closed policy', async () => {
+    const repo = makeRepo('policy-push-failure');
+    await loadWithBot(repo, true, { cliId: 'riff', defaultWorkingDirAutoWorktreeFailClosed: true });
+    vi.spyOn(worktrees, 'pushWorktreeBranch').mockRejectedValueOnce(new Error('push denied'));
+    const error = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', notify: vi.fn(),
+    }).catch(actual => actual);
+    expect(error).toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+    expect(error).toMatchObject({ cause: 'bot_config', stage: 'push', reasonCode: 'git_failed', stderrSummary: 'push denied' });
   });
 
   it('still reports a Riff branch push failure when normal notices are off', async () => {
@@ -389,6 +413,81 @@ describe('maybeCreateDefaultWorktree', () => {
     // Only the "creating…" heads-up went out; NO fallback-to-real-dir notice.
     expect(notices).toHaveLength(1);
     expect(notices[0]).toContain('worktree');
+  });
+
+  it('policy fail-closed: a non-git default dir is refused with a structured precheck reason', async () => {
+    const plain = join(tempRoot, 'not-a-repo-policy');
+    mkdirSync(plain);
+    const { mod } = await loadWithBot(plain, true, { defaultWorkingDirAutoWorktreeFailClosed: true });
+    const error = await mod.maybeCreateDefaultWorktree('app_wt', plain, {
+      isBotDefaultDir: true, locale: 'zh',
+    }).catch(value => value);
+    expect(error).toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+    expect(error).toMatchObject({
+      cause: 'bot_config', stage: 'precheck', reasonCode: 'not_git',
+    });
+  });
+
+  it.each([
+    {
+      name: 'fetch timeout',
+      args: ['fetch', 'origin', 'master'],
+      stderr: 'fatal: unable to access remote: Connection timed out',
+      stage: 'fetch', reasonCode: 'fetch_failed',
+    },
+    {
+      name: 'branch conflict',
+      args: ['worktree', 'add', '-b', 'wt/demo', '/tmp/wt-demo', 'origin/master'],
+      stderr: "fatal: 'wt/demo' is already checked out at another worktree",
+      stage: 'worktree_add', reasonCode: 'branch_conflict',
+    },
+    {
+      name: 'new branch already exists',
+      args: ['branch', 'wt/demo', 'origin/master'],
+      stderr: "fatal: a branch named 'wt/demo' already exists",
+      stage: 'worktree_add', reasonCode: 'branch_conflict',
+    },
+    {
+      name: 'permission denied',
+      args: ['worktree', 'add', '/tmp/wt-demo', 'wt/demo'],
+      stderr: 'fatal: could not create leading directories: Permission denied',
+      stage: 'worktree_add', reasonCode: 'permission_denied',
+    },
+  ])('policy fail-closed: $name includes stage, code and raw stderr and never falls back', async ({ args, stderr, stage, reasonCode }) => {
+    const repo = makeRepo(`policy-${reasonCode}`);
+    const { mod } = await loadWithBot(repo, true, { defaultWorkingDirAutoWorktreeFailClosed: true });
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(
+      new worktrees.GitWorktreeCommandError(stderr, args, stderr),
+    );
+    const error = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh',
+    }).catch(value => value);
+    expect(error).toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+    expect(error).toMatchObject({
+      cause: 'bot_config', stage, reasonCode, stderrSummary: stderr,
+    });
+  });
+
+  it('policy fail-closed: a real fetch failure is surfaced instead of silently using the local ref', async () => {
+    const name = 'fetch-strict-policy';
+    const repo = makeRepo(name);
+    rmSync(join(tempRoot, `${name}-upstream`), { recursive: true, force: true });
+    const { mod } = await loadWithBot(repo, true, { defaultWorkingDirAutoWorktreeFailClosed: true });
+    const error = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh',
+    }).catch(value => value);
+    expect(error).toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+    expect(error).toMatchObject({ cause: 'bot_config', stage: 'fetch', reasonCode: 'fetch_failed' });
+  });
+
+  it('keeps the historical fallback when the per-bot fail-closed policy is absent', async () => {
+    const repo = makeRepo('policy-default-off');
+    const { mod } = await loadWithBot(repo, true);
+    vi.spyOn(worktrees, 'createRepoWorktree').mockRejectedValueOnce(new Error('checkout failed'));
+    const result = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh',
+    });
+    expect(result.dir).toBe(repo);
   });
 
   it('fail-closed: BOTMUX_SANDBOX=1 env also refuses even without the bot config flag', async () => {

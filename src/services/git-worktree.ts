@@ -11,9 +11,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { logger } from '../utils/logger.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { expandHomePath } from '../utils/working-dir.js';
@@ -47,6 +48,9 @@ export interface CreateRepoWorktreeOptions {
   /** Keep an explicit deterministic branch local even if a same-named remote
    * ref exists. Used for host-owned isolation identities, not user branches. */
   ignoreRemoteBranch?: boolean;
+  /** Surface a failed `git fetch` instead of the historical degrade-to-local-ref
+   * behavior. Only the per-bot fail-closed policy sets this. */
+  strictFetch?: boolean;
 }
 
 /**
@@ -69,13 +73,77 @@ export class WorktreePathError extends Error {
   }
 }
 
-async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
+/** A git failure with its argv and raw stderr attached. Auto-worktree uses the
+ * argv to report which phase failed without parsing localized git prose. */
+export class GitWorktreeCommandError extends Error {
+  readonly args: readonly string[];
+  readonly stderr: string;
+  constructor(message: string, args: readonly string[], stderr: string) {
+    super(message);
+    this.name = 'GitWorktreeCommandError';
+    this.args = [...args];
+    this.stderr = stderr;
+  }
+}
+
+function gitCommandError(e: any, args: string[]): GitWorktreeCommandError {
+  const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
+  const message = stderr || e?.message || String(e);
+  return new GitWorktreeCommandError(message, args, stderr);
+}
+
+function mergeGitEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
+  if (!extraEnv) return undefined;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+// POSIX locale categories other than LC_MESSAGES (which we force to C below).
+// LC_ALL overrides every one of these; when we remove LC_ALL so LC_MESSAGES=C
+// can win, each effective category must be materialized explicitly or checkout
+// hooks would silently fall back to LANG for sorting/number/time formatting.
+const LC_NON_MESSAGE_CATEGORIES = [
+  'CTYPE', 'COLLATE', 'NUMERIC', 'TIME', 'MONETARY',
+  'PAPER', 'NAME', 'ADDRESS', 'TELEPHONE', 'MEASUREMENT', 'IDENTIFICATION',
+] as const;
+
+function cMessagesEnv(): NodeJS.ProcessEnv {
+  // Force English git diagnostics for transient error classifiers. LC_ALL takes
+  // precedence over LC_MESSAGES, so it must be removed for the C override to
+  // take effect; materialize its value into every non-message category first
+  // so user post-checkout hooks keep their original effective locale. When
+  // LC_ALL is unset the inherited per-category/LANG resolution is untouched.
+  const env: NodeJS.ProcessEnv = {
+    // Remove the LC_ALL override so LC_MESSAGES=C wins.
+    LC_ALL: undefined,
+    LC_MESSAGES: 'C',
+    LANGUAGE: 'C',
+  };
+  const lcAll = process.env.LC_ALL;
+  if (lcAll) {
+    // LC_ALL overrode every category; materialize its value into each one so
+    // dropping it does not revert checkout hooks to LANG.
+    for (const category of LC_NON_MESSAGE_CATEGORIES) {
+      env[`LC_${category}`] = lcAll;
+    }
+  }
+  return env;
+}
+
+async function git(args: string[], cwd: string, timeoutMs = 10_000, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
   try {
-    const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
+    const env = mergeGitEnv(extraEnv);
+    const { stdout } = await execFileP('git', args, {
+      cwd, timeout: timeoutMs, encoding: 'utf-8',
+      ...(env ? { env } : {}),
+    });
     return stdout.trim();
   } catch (e: any) {
-    const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
-    throw new Error(stderr || e?.message || String(e));
+    throw gitCommandError(e, args);
   }
 }
 
@@ -92,8 +160,7 @@ async function gitRaw(args: string[], cwd: string, timeoutMs = 10_000): Promise<
     const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
     return stdout.replace(/\r?\n$/, '');
   } catch (e: any) {
-    const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
-    throw new Error(stderr || e?.message || String(e));
+    throw gitCommandError(e, args);
   }
 }
 
@@ -123,6 +190,16 @@ async function resolveBaseRef(repo: string): Promise<string> {
  *  spamming a creating→failed message pair on every new session. */
 export async function isGitWorkTree(dir: string): Promise<boolean> {
   return (await tryGit(['rev-parse', '--is-inside-work-tree'], resolve(dir), 5_000)) === 'true';
+}
+
+/** Like isGitWorkTree but retains the git error for fail-closed diagnostics. */
+export async function probeGitWorkTree(dir: string): Promise<{ isWorkTree: boolean; error?: unknown }> {
+  try {
+    const output = await git(['rev-parse', '--is-inside-work-tree'], resolve(dir), 5_000);
+    return output === 'true' ? { isWorkTree: true } : { isWorkTree: false };
+  } catch (error) {
+    return { isWorkTree: false, error };
+  }
 }
 
 /** Branch names may contain `/` etc. — flatten to a filesystem-safe suffix. */
@@ -285,22 +362,275 @@ async function reuseWorktreeForBranch(
   return reuseCompatibleWorktree(repo, registered.path, branch);
 }
 
-async function addWorktreeOrReuseAfterRace(
+/** Lock wait on top of one holder's worst case: two fetches plus naming,
+ * bounded null-HEAD fetch recovery, or a bounded failed-add cleanup. Checkout
+ * never runs under the repository lock. */
+const REPO_CREATION_LOCK_BASE_WAIT_MS = 180_000;
+const FETCH_TIMEOUT_MS = 30_000;
+const INITIALIZING_HEAD_RECOVERY_WAIT_MS = 5_000;
+const INITIALIZING_HEAD_RECOVERY_POLL_MS = 10;
+const TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS = 8;
+
+/** Concurrent `git worktree add` processes run outside the repository lock so
+ *  checkouts and hooks stay parallel. During a sibling add's brief metadata
+ *  registration prologue (between `mkdir .git/worktrees/<name>` and finishing
+ *  the `commondir` / `gitdir` / `HEAD` writes), another `worktree add` or
+ *  `worktree list` scan can observe an empty or half-written metadata file and
+ *  abort (`fatal: failed to read .git/worktrees/<name>/commondir: Success`). */
+function isTransientWorktreeMetadataReadError(error: unknown): boolean {
+  return error instanceof GitWorktreeCommandError
+    && /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](?:commondir|gitdir|HEAD):/m.test(error.stderr);
+}
+
+interface RepoCreationLock {
+  /** The repository's git common dir, shared by all of its worktrees. */
+  commonDir: string;
+  /** When this creation asked for the lock (before waiting for it). */
+  requestedAt: number;
+}
+
+/**
+ * Serialize the naming half of worktree creation per repository (keyed by its
+ * git common dir, so linked-worktree inputs and symlinked paths share one lock
+ * across every daemon process). Without it, concurrent automatic sessions with
+ * the same seed probe the same free `wt/<slug>` and race on `git worktree add`
+ * (the loser fails and silently falls back to the shared checkout), and
+ * concurrent `git fetch`es collide on the remote-tracking ref lock — a
+ * spurious failure under `strictFetch`.
+ *
+ * The lock covers fetch, naming and the reservation of the chosen name (see
+ * {@link WorktreeReservation}); the checkout itself, which runs hooks and can
+ * take minutes, happens after the lock is released, so a burst of sessions
+ * checks out in parallel instead of queueing behind one another.
+ */
+async function withRepoCreationLock<T>(repo: string, fn: (lock: RepoCreationLock) => Promise<T>): Promise<T> {
+  const requestedAt = Date.now();
+  const commonDir = resolve(repo, await git(['rev-parse', '--git-common-dir'], repo));
+  return withFileLock(join(commonDir, 'botmux-worktree-create'), () => fn({ commonDir, requestedAt }), {
+    maxWaitMs: REPO_CREATION_LOCK_BASE_WAIT_MS + resolveWorktreeCreateTimeoutMs(),
+  });
+}
+
+function fetchStampPath(commonDir: string, remoteBranch: string): string {
+  const key = createHash('sha256').update(remoteBranch).digest('hex').slice(0, 16);
+  return join(commonDir, `botmux-worktree-fetch-${key}`);
+}
+
+/**
+ * Git 2.39's `worktree add` publishes the per-worktree HEAD as the null OID
+ * before its internal symbolic-ref/update-ref child replaces it. A fetch in
+ * that window runs `rev-list --all --alternate-refs` and rejects that pseudo-ref
+ * as `fatal: bad object worktrees/<id>/HEAD`. Match that one ref, not generic
+ * fetch failures or other bad objects.
+ */
+function badInitializingWorktreeHead(error: unknown): string | undefined {
+  if (!(error instanceof GitWorktreeCommandError)) return undefined;
+  const match = /^fatal: bad object (worktrees\/([^\/\r\n]+)\/HEAD)\r?$/m.exec(error.stderr);
+  if (!match || match[2] === '.' || match[2] === '..') return undefined;
+  return match[1];
+}
+
+/**
+ * Wait only while the named HEAD still has Git's exact null-OID initialization
+ * contents. Retry once it resolves to a real commit, or when a failed add has
+ * removed the incomplete registration. Do not require the `locked` marker: a
+ * failed add unlinks it before its exit cleanup removes the null HEAD. No
+ * target or branch lock is acquired here: an add that fails must remain able to
+ * reach its repository-lock cleanup after this bounded wait ends.
+ */
+async function waitForInitializingWorktreeHead(
   repo: string,
-  worktreePath: string,
-  branch: string,
-  args: string[],
-  reuseExisting: boolean,
-): Promise<WorktreeCreation | null> {
-  try {
-    await git(args, repo, resolveWorktreeCreateTimeoutMs());
-    return null;
-  } catch (error) {
-    if (reuseExisting) {
-      const reused = await reuseWorktreeForBranch(repo, worktreePath, branch);
-      if (reused) return reused;
+  commonDir: string,
+  ref: string,
+  deadline: number,
+): Promise<boolean> {
+  const headPath = join(commonDir, ref);
+  for (;;) {
+    let contents: string;
+    try {
+      contents = readFileSync(headPath, 'utf8');
+    } catch (error) {
+      // Git removes the incomplete admin directory before a failed add returns.
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
     }
-    throw error;
+    if (!/^(?:0{40}|0{64})\r?\n$/.test(contents)) {
+      // A non-null placeholder is not sufficient: prove that the replacement
+      // HEAD and its object actually resolve before repeating the fetch.
+      return (await tryGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], repo)) !== null;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await new Promise(resolvePromise => setTimeout(
+      resolvePromise,
+      Math.min(INITIALIZING_HEAD_RECOVERY_POLL_MS, remaining),
+    ));
+  }
+}
+
+async function fetchWithInitializingHeadRecovery(
+  repo: string,
+  commonDir: string,
+  remoteBranch: string,
+): Promise<void> {
+  const args = ['fetch', 'origin', remoteBranch];
+  // The classifier matches English Git diagnostics. Pin both variables so a
+  // translated caller locale cannot hide the transient null-HEAD signature.
+  const cLocaleEnv = { LC_ALL: 'C', LANGUAGE: 'C' };
+  let recoveryDeadline = 0;
+  for (;;) {
+    try {
+      await git(args, repo, FETCH_TIMEOUT_MS, cLocaleEnv);
+      return;
+    } catch (error) {
+      const ref = badInitializingWorktreeHead(error);
+      if (!ref) throw error;
+      // Any number of healthy adds can be enumerated in one burst. Bound the
+      // recovery by one monotonic deadline, never by how many distinct HEADs
+      // were observed. Check both before waiting and immediately before retry.
+      if (!recoveryDeadline) recoveryDeadline = performance.now() + INITIALIZING_HEAD_RECOVERY_WAIT_MS;
+      if (performance.now() >= recoveryDeadline) throw error;
+      if (!await waitForInitializingWorktreeHead(repo, commonDir, ref, recoveryDeadline)) throw error;
+      if (performance.now() >= recoveryDeadline) throw error;
+    }
+  }
+}
+
+/**
+ * `git fetch origin <branch>`, skipped when a fetch of the same branch that
+ * STARTED after this creation asked for the lock has already succeeded: that
+ * fetch saw everything the remote had when this request was made, so a burst
+ * of queued creations costs one or two fetches instead of one each. Only
+ * called under the repository creation lock, which also orders the stamp.
+ */
+async function fetchOriginBranch(
+  repo: string,
+  lock: RepoCreationLock,
+  remoteBranch: string,
+  forceFetch = false,
+): Promise<void> {
+  const stamp = fetchStampPath(lock.commonDir, remoteBranch);
+  let lastStartedAt = 0;
+  try { lastStartedAt = Number(readFileSync(stamp, 'utf-8')) || 0; } catch { /* never fetched */ }
+  // A strict caller requires its own fetch. Besides enforcing the strict
+  // contract, this avoids treating wall-clock timestamps as a causal order
+  // across a system-clock correction. The non-strict burst optimization keeps
+  // its historical timestamp semantics.
+  if (!forceFetch && lastStartedAt > lock.requestedAt) return;
+  const startedAt = Date.now();
+  await fetchWithInitializingHeadRecovery(repo, lock.commonDir, remoteBranch);
+  try {
+    writeFileSync(stamp, String(startedAt));
+  } catch (e) {
+    logger.warn(`[git-worktree] could not record fetch of ${remoteBranch}: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+/** Compare paths the way git records them: symlinks resolved, even when the
+ *  final component (a removed worktree) no longer exists. */
+function canonicalPath(path: string): string {
+  return pathWithMissingRoot(resolve(path));
+}
+
+interface RegisteredWorktreesOptions {
+  /** Wall-clock deadline (Date.now() ms) bounding the listing and its transient
+   *  retries. The add-retry safety probe passes the creation deadline so a slow
+   *  registry scan cannot outrun the creation budget. */
+  deadline?: number;
+}
+
+async function registeredWorktrees(
+  repo: string,
+  options: RegisteredWorktreesOptions = {},
+): Promise<Array<{ path: string; branch?: string }>> {
+  // This listing also authorizes destructive cleanup. Never turn a transient
+  // read failure into an apparently empty registry and then delete unknown work.
+  for (let attempt = 1; ; attempt++) {
+    const remaining = options.deadline === undefined ? undefined : options.deadline - Date.now();
+    if (remaining !== undefined && remaining <= 0) {
+      throw new Error('worktree registry listing exceeded its deadline');
+    }
+    try {
+      const listTimeoutMs = remaining === undefined ? 10_000 : Math.max(1, Math.min(10_000, remaining));
+      const listing = await git(['worktree', 'list', '--porcelain'], repo, listTimeoutMs, cMessagesEnv());
+      return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+    } catch (error) {
+      if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
+        throw error;
+      }
+      const delayMs = Math.min(25 * 2 ** (attempt - 1), 400);
+      if (options.deadline !== undefined && options.deadline - Date.now() <= delayMs) throw error;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
+    }
+  }
+}
+
+async function registeredWorktreePaths(
+  repo: string,
+  options?: RegisteredWorktreesOptions,
+): Promise<Set<string>> {
+  return new Set((await registeredWorktrees(repo, options)).map(wt => wt.path));
+}
+
+/**
+ * What one creation claimed under the lock before releasing it: the target
+ * directory (created empty, so name probing elsewhere sees it taken) and, when
+ * the branch is new, the branch itself. Failure cleanup uses these ownership
+ * markers conservatively: registered targets stay untouched, and pre-existing
+ * or moved branches are never deleted.
+ */
+interface WorktreeReservation {
+  wtPath: string;
+  branch: string;
+  /** The target was already a registered worktree (e.g. missing but locked). */
+  registeredBefore: boolean;
+  /** This creation made the (empty) target directory. */
+  dirCreated: boolean;
+  /** Set when this creation made the branch: the commit it pointed at. */
+  createdBranchOid?: string;
+}
+
+interface PlannedWorktreeAdd {
+  reservation: WorktreeReservation;
+  /** Returned once `git worktree add` succeeds. */
+  creation: WorktreeCreation;
+  /** Describes the checkout for the success log line. */
+  description: string;
+}
+
+/**
+ * Best-effort rollback of an unregistered reservation. Git has no conditional
+ * worktree removal keyed by registration identity: even a unique lock token is
+ * separated from a later path-based remove by a replacement TOCTOU. Therefore a
+ * registered target is ALWAYS retained. Only a directory with no registration
+ * (or the empty directory we created under a pre-existing registration) can be
+ * removed, and a new branch is deleted only while no worktree uses it and its
+ * OID still matches this creation.
+ */
+async function releaseWorktreeReservation(
+  repo: string,
+  reservation: WorktreeReservation,
+): Promise<void> {
+  const { wtPath, branch } = reservation;
+  const target = canonicalPath(wtPath);
+  const emptyReservedDir = () => reservation.dirCreated && existsSync(wtPath) && readdirSync(wtPath).length === 0;
+  try {
+    const currentRegistration = (await registeredWorktrees(repo)).find(wt => wt.path === target);
+    if ((!currentRegistration || reservation.registeredBefore) && emptyReservedDir()) rmdirSync(wtPath);
+    if (reservation.createdBranchOid && !(await registeredWorktrees(repo)).some(wt => wt.branch === branch)) {
+      const deleted = await tryGit(['update-ref', '-d', `refs/heads/${branch}`, reservation.createdBranchOid], repo);
+      if (deleted === null && await localBranchExists(repo, branch)) {
+        logger.warn(`[git-worktree] branch ${branch} moved after a failed worktree add; left in place`);
+      } else if (deleted !== null) {
+        // `update-ref -d` does not remove branch.<name>.remote/merge written by
+        // `git branch --track`; do not leak them into a later same-named branch.
+        await tryGit(['config', '--remove-section', `branch.${branch}`], repo);
+      }
+    }
+    if (reservation.dirCreated && existsSync(wtPath)) {
+      logger.warn(`[git-worktree] failed worktree target left in place: ${wtPath}`);
+    }
+  } catch (e) {
+    logger.warn(`[git-worktree] cleanup after failed worktree add errored for ${wtPath}: ${e instanceof Error ? e.message : e}`);
   }
 }
 
@@ -319,26 +649,50 @@ async function addWorktreeOrReuseAfterRace(
  *
  * The base ref is fetched first so the worktree starts from the remote's
  * latest state; fetch failure degrades to the local (possibly stale) ref.
+ * Fetch, name probing and the reservation run under the per-repository
+ * creation lock ({@link withRepoCreationLock}); the checkout runs after it.
  */
 async function createRepoWorktreeUnlocked(
   repoPath: string,
   opts: CreateRepoWorktreeOptions = {},
+  lockedTarget?: string,
 ): Promise<WorktreeCreation> {
   const startDir = resolve(repoPath);
   await git(['rev-parse', '--git-dir'], startDir); // not a repo → throw early
   const repo = await resolveMainWorktree(startDir);
+  // Deterministic callers hold their target lock before planning; an automatic
+  // unnamed target takes it after planning and before add. Branch locks nest
+  // inside target locks in both forms.
+  const planned = await withRepoCreationLock(repo, lock => planWorktreeUnderLock(repo, opts, lock, lockedTarget));
+  if (!('reservation' in planned)) return planned;
+  const add = () => addReservedWorktree(repo, planned, !!opts.reuseExisting, !!opts.branch?.trim());
+  return opts.worktreePath || opts.branch?.trim()
+    ? add()
+    : withWorktreeTargetLock(planned.reservation.wtPath, add);
+}
 
+async function planWorktreeUnderLock(
+  repo: string,
+  opts: CreateRepoWorktreeOptions,
+  lock: RepoCreationLock,
+  lockedTarget?: string,
+): Promise<WorktreeCreation | PlannedWorktreeAdd> {
   const baseRef = await resolveBaseRef(repo);
   if (baseRef.startsWith('origin/')) {
     const remoteBranch = baseRef.slice('origin/'.length);
     try {
-      await git(['fetch', 'origin', remoteBranch], repo, 30_000);
+      await fetchOriginBranch(repo, lock, remoteBranch, opts.strictFetch === true);
     } catch (e) {
+      if (opts.strictFetch) throw e;
       logger.warn(`[git-worktree] fetch origin ${remoteBranch} failed, using local ref: ${e instanceof Error ? e.message : e}`);
     }
   }
 
   const repoBase = basename(repo);
+  const registered = await registeredWorktreePaths(repo);
+  // A registered worktree whose directory is gone (unmounted, or missing but
+  // locked) still owns its path: `worktree add` there would fail.
+  const occupied = (path: string) => existsSync(path) || registered.has(canonicalPath(path));
 
   let branch = opts.branch?.trim() ?? '';
   let wtPath: string;
@@ -348,7 +702,7 @@ async function createRepoWorktreeUnlocked(
   // rather than throwing or emitting an opaque hash.
   const slug = branch ? undefined : slugFromWorktreeText(opts.slug);
   if (branch) {
-    wtPath = explicitPath ?? worktreeTargetPath(repo, `${repoBase}-${dirSuffixForBranch(branch)}`);
+    wtPath = explicitPath ?? lockedTarget ?? worktreeTargetPath(repo, `${repoBase}-${dirSuffixForBranch(branch)}`);
     if (existsSync(wtPath) && !opts.reuseExisting) throw new WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath);
   } else if (slug) {
     if (explicitPath) {
@@ -369,7 +723,7 @@ async function createRepoWorktreeUnlocked(
         const candidateSlug = n === 1 ? slug : `${slug}-${n}`;
         const candidateBranch = `wt/${candidateSlug}`;
         const candPath = worktreeTargetPath(repo, `${repoBase}-${dirSuffixForBranch(candidateBranch)}`);
-        if (existsSync(candPath) ||
+        if (occupied(candPath) ||
           (await localBranchExists(repo, candidateBranch)) ||
           (await remoteBranchExists(repo, candidateBranch))) continue;
         branch = candidateBranch;
@@ -393,7 +747,7 @@ async function createRepoWorktreeUnlocked(
       for (;; n++) {
         if (n > 1000) throw new Error('no free wt/N slot under 1000');
         const candPath = worktreeTargetPath(repo, `${repoBase}-wt-${n}`);
-        if (existsSync(candPath) || (await localBranchExists(repo, `wt/${n}`))) continue;
+        if (occupied(candPath) || (await localBranchExists(repo, `wt/${n}`))) continue;
         branch = `wt/${n}`;
         wtPath = candPath;
         break;
@@ -410,51 +764,201 @@ async function createRepoWorktreeUnlocked(
   if (rootError) throw rootError;
   mkdirSync(dirname(wtPath), { recursive: true });
 
-  if (await localBranchExists(repo, branch)) {
-    // Existing branch: check it out as-is (git rejects it if the branch is
-    // already checked out in another worktree — surface that error verbatim).
-    const reused = await addWorktreeOrReuseAfterRace(
-      repo, wtPath, branch, ['worktree', 'add', wtPath, branch], !!opts.reuseExisting,
-    );
-    if (reused) return reused;
-    logger.info(`[git-worktree] created ${wtPath} on existing branch ${branch}`);
-    return { path: wtPath, branch, baseRef: branch };
+  // Reserve the target directory: from here on every other creation's name
+  // probe sees it taken, and `worktree add` accepts an existing empty dir.
+  try {
+    mkdirSync(wtPath);
+  } catch (e: any) {
+    if (e?.code === 'EEXIST') throw new WorktreePathError(`worktree target already exists: ${wtPath}`, wtPath);
+    throw e;
   }
+  const reservation: WorktreeReservation = {
+    wtPath,
+    branch,
+    registeredBefore: registered.has(canonicalPath(wtPath)),
+    dirCreated: true,
+  };
+  try {
+    const planned = await reserveBranch(repo, opts, lock, branch, baseRef);
+    if (planned.createdBranchOid) reservation.createdBranchOid = planned.createdBranchOid;
+    return {
+      reservation,
+      creation: { path: wtPath, branch, baseRef: planned.baseRef },
+      description: planned.description,
+    };
+  } catch (error) {
+    // No add was attempted; rollback still leaves any registration untouched.
+    await releaseWorktreeReservation(repo, reservation);
+    throw error;
+  }
+}
+
+async function createBranch(repo: string, branch: string, startRef: string, track: boolean): Promise<string> {
+  // The same `git branch` `worktree add -b` runs, so upstream defaults match.
+  // `--` keeps a requested name such as `-d` from being read as an option.
+  const branchArgs = ['branch', ...(track ? ['--track'] : []), '--', branch, startRef];
+  let startOid: string;
+  try {
+    // Resolve BEFORE creating the ref. Reading the new ref afterwards could
+    // capture somebody else's intervening update and authorize its deletion.
+    startOid = await git(['rev-parse', '--verify', startRef], repo);
+  } catch (error) {
+    // This read is part of branch creation; keep the existing user-facing
+    // failure stage instead of reclassifying it as a generic precheck.
+    if (error instanceof GitWorktreeCommandError) {
+      throw new GitWorktreeCommandError(error.message, branchArgs, error.stderr);
+    }
+    throw error;
+  }
+  await git(branchArgs, repo);
+  return startOid;
+}
+
+/** Pick (and, when new, create) the branch the reserved worktree checks out. */
+async function reserveBranch(
+  repo: string,
+  opts: CreateRepoWorktreeOptions,
+  lock: RepoCreationLock,
+  branch: string,
+  baseRef: string,
+): Promise<{ baseRef: string; createdBranchOid?: string; description: string }> {
+  // Existing branch: check it out as-is (git rejects it if the branch is
+  // already checked out in another worktree — surface that error verbatim).
+  const existing = { baseRef: branch, description: `on existing branch ${branch}` };
+  if (await localBranchExists(repo, branch)) return existing;
 
   if (opts.branch?.trim() && !opts.ignoreRemoteBranch) {
     try {
-      await git(['fetch', 'origin', branch], repo, 30_000);
+      await fetchOriginBranch(repo, lock, branch, opts.strictFetch === true);
     } catch (e) {
+      if (opts.strictFetch) throw e;
       logger.warn(`[git-worktree] fetch origin ${branch} failed, checking local remote ref: ${e instanceof Error ? e.message : e}`);
     }
+    // The fetch can take seconds: a branch someone made meanwhile is theirs to
+    // check out, never one this creation may delete on failure.
+    if (await localBranchExists(repo, branch)) return existing;
 
     const remoteRef = `origin/${branch}`;
     if (await remoteBranchExists(repo, branch)) {
-      const reused = await addWorktreeOrReuseAfterRace(
-        repo,
-        wtPath,
-        branch,
-        ['worktree', 'add', '-b', branch, '--track', wtPath, remoteRef],
-        !!opts.reuseExisting,
-      );
-      if (reused) return reused;
-      logger.info(`[git-worktree] created ${wtPath} tracking ${remoteRef}`);
-      return { path: wtPath, branch, baseRef: remoteRef };
+      return {
+        baseRef: remoteRef,
+        createdBranchOid: await createBranch(repo, branch, remoteRef, true),
+        description: `tracking ${remoteRef}`,
+      };
     }
   }
 
-  const reused = await addWorktreeOrReuseAfterRace(
-    repo,
-    wtPath,
-    branch,
-    ['worktree', 'add', '-b', branch, wtPath, baseRef],
-    !!opts.reuseExisting,
-  );
-  if (reused) return reused;
-  logger.info(`[git-worktree] created ${wtPath} (branch ${branch} from ${baseRef})`);
-  return { path: wtPath, branch, baseRef };
+  return {
+    baseRef,
+    createdBranchOid: await createBranch(repo, branch, baseRef, false),
+    description: `(branch ${branch} from ${baseRef})`,
+  };
 }
 
+async function addWorktreeWithTransientMetadataRetry(
+  repo: string,
+  wtPath: string,
+  branch: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const target = canonicalPath(wtPath);
+  let lastError: unknown;
+  for (let attempt = 1; ; attempt++) {
+    const remaining = deadline - Date.now();
+    // Once the creation budget is spent, never launch another add (which would
+    // otherwise run with a ~1ms timeout); surface the original metadata error.
+    if (remaining <= 0 && lastError !== undefined) throw lastError;
+    try {
+      await git(['worktree', 'add', wtPath, branch], repo, Math.max(1, remaining), cMessagesEnv());
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
+        throw error;
+      }
+      // Only retry when git aborted in its pre-checkout metadata scan before
+      // writing anything to our reserved directory or registering our worktree.
+      if (existsSync(wtPath) && readdirSync(wtPath).length > 0) throw error;
+      const delayMs = Math.min(25 * 2 ** (attempt - 1), 400);
+      if (deadline - Date.now() <= delayMs) throw error;
+      await new Promise(resolveDelay => setTimeout(resolveDelay, delayMs));
+      if (existsSync(wtPath) && readdirSync(wtPath).length > 0) throw error;
+      if (deadline - Date.now() <= 0) throw error;
+      let alreadyRegistered = false;
+      try {
+        // Bound the probe (and its own retries) by the same creation deadline.
+        alreadyRegistered = (await registeredWorktreePaths(repo, { deadline })).has(target);
+      } catch {
+        throw error;
+      }
+      if (alreadyRegistered) throw error;
+      if (deadline - Date.now() <= 0) throw error;
+    }
+  }
+}
+
+async function addReservedWorktree(
+  repo: string,
+  planned: PlannedWorktreeAdd,
+  reuseExisting: boolean,
+  branchLockHeld: boolean,
+): Promise<WorktreeCreation> {
+  const { reservation } = planned;
+  const { wtPath, branch } = reservation;
+  const run = async (): Promise<WorktreeCreation> => {
+    try {
+      await addWorktreeWithTransientMetadataRetry(repo, wtPath, branch, resolveWorktreeCreateTimeoutMs());
+    } catch (error) {
+      const handleFailure = async (): Promise<WorktreeCreation> => {
+        if (reuseExisting && existsSync(wtPath) && readdirSync(wtPath).length > 0) {
+          // A failed `worktree add` can still leave a complete, usable checkout
+          // (e.g. a post-checkout hook exited non-zero after the files were
+          // written). Preserve the historical reuseExisting salvage. Only a
+          // conclusively empty reservation may bypass this probe for cleanup:
+          // any repo/branch verification error on a non-empty target must keep
+          // the site intact rather than becoming destructive on unknown state.
+          const salvaged = await reuseWorktreeForBranch(repo, wtPath, branch);
+          if (salvaged) return salvaged;
+        }
+        // Repository cleanup is serialized with every later plan. The branch
+        // lock surrounding this whole add also prevents an earlier or later
+        // same-branch creator from having an unobserved outstanding add.
+        await withRepoCreationLock(repo, () => releaseWorktreeReservation(repo, reservation));
+        if (reuseExisting) {
+          const reused = await reuseWorktreeForBranch(repo, wtPath, branch);
+          if (reused) return reused;
+        }
+        throw error;
+      };
+      return handleFailure();
+    }
+    logger.info(`[git-worktree] created ${wtPath} ${planned.description}`);
+    return planned.creation;
+  };
+  return branchLockHeld ? run() : withWorktreeBranchLock(repo, branch, run);
+}
+
+
+/**
+ * Serialize one branch through its add and any failure cleanup. Explicit
+ * branches acquire this before planning; auto-named branches acquire it after
+ * planning and before add. The lock key lives in the common git dir, so linked
+ * checkouts and daemon processes share it. Lock order is target → branch →
+ * repository everywhere; no branch holder waits for a target while holding it.
+ */
+async function withWorktreeBranchLock<T>(
+  repoPath: string,
+  branch: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const repo = resolve(repoPath);
+  const commonDir = resolve(repo, await git(['rev-parse', '--git-common-dir'], repo));
+  const key = createHash('sha256').update(branch).digest('hex');
+  return withFileLock(join(commonDir, `botmux-worktree-branch-${key}`), () => fn(), {
+    maxWaitMs: REPO_CREATION_LOCK_BASE_WAIT_MS + resolveWorktreeCreateTimeoutMs(),
+  });
+}
 
 export function withWorktreeTargetLock<T>(
   worktreePath: string,
@@ -473,7 +977,7 @@ function lockExistingParent<T>(target: string, fn: () => Promise<T>): Promise<T>
 }
 
 async function withWorktreeCreationLock<T>(
-  repoPath: string, target: string, branch: string | undefined,
+  repoPath: string, target: string, branch: string | undefined, reuseExisting: boolean,
   run: (reused?: WorktreeCreation) => Promise<T>,
 ): Promise<T> {
   // The lock creates its parent directory before running the callback.
@@ -486,7 +990,7 @@ async function withWorktreeCreationLock<T>(
   // The same branch may already live on a healthy volume. Only reuse that
   // verified checkout, under its own lock. Never create the offline target.
   const repo = await resolveMainWorktree(resolve(repoPath));
-  const found = wantedBranch && await reuseWorktreeForBranch(repo, resolve(target), wantedBranch);
+  const found = reuseExisting && wantedBranch && await reuseWorktreeForBranch(repo, resolve(target), wantedBranch);
   if (!found) throw rootError;
   return lockExistingParent(found.path, async () => {
     const existing = await reuseCompatibleWorktree(repo, found.path, found.branch);
@@ -495,29 +999,53 @@ async function withWorktreeCreationLock<T>(
   });
 }
 
+async function createRepoWorktreeWithBranchLock(
+  repoPath: string,
+  opts: CreateRepoWorktreeOptions,
+): Promise<WorktreeCreation> {
+  const branch = opts.branch?.trim();
+  if (branch && !opts.worktreePath) {
+    // Freeze the computed target before acquiring locks so two branch spellings
+    // that flatten to one path still share it. Passing it through also prevents
+    // a concurrent worktreeRoot change from moving planning outside the lock.
+    const repo = await resolveMainWorktree(resolve(repoPath));
+    const target = worktreeTargetPath(repo, `${basename(repo)}-${dirSuffixForBranch(branch)}`);
+    return withWorktreeTargetLock(target, () => withWorktreeBranchLock(
+      repo,
+      branch,
+      () => createRepoWorktreeUnlocked(repoPath, opts, target),
+    ));
+  }
+  return branch
+    ? withWorktreeBranchLock(repoPath, branch, () => createRepoWorktreeUnlocked(repoPath, opts))
+    : createRepoWorktreeUnlocked(repoPath, opts);
+}
+
 export async function createRepoWorktreeAndCommit<T>(
   repoPath: string,
   opts: CreateRepoWorktreeOptions,
   commit: (creation: WorktreeCreation) => Promise<T>,
 ): Promise<{ creation: WorktreeCreation; result: T }> {
   const run = async (lockedWorktree?: WorktreeCreation) => {
-    const creation = lockedWorktree ?? await createRepoWorktreeUnlocked(repoPath, opts);
+    const creation = lockedWorktree ?? await createRepoWorktreeWithBranchLock(repoPath, opts);
     const finish = async () => {
       if (opts.ignoreRemoteBranch) {
         await tryGit(['branch', '--unset-upstream'], creation.path, 5_000);
       }
       return { creation, result: await commit(creation) };
     };
-    if (lockedWorktree || !opts.worktreePath || resolve(creation.path) === resolve(opts.worktreePath)) return finish();
-    // Reused by branch from an earlier root: cleanup locks that real path,
-    // not the requested one, and may have removed it before we got the lock.
+    const targetAlreadyLocked = lockedWorktree
+      || (!!opts.worktreePath && resolve(creation.path) === resolve(opts.worktreePath));
+    if (targetAlreadyLocked || (!opts.worktreePath && !opts.reuseExisting)) return finish();
+    // Reused by branch from an earlier root: cleanup locks that real path. This
+    // also covers an implicit requested target frozen under the new root.
     return withWorktreeTargetLock(creation.path, async () => {
       if (!existsSync(creation.path)) throw new WorktreePathError(`reused worktree was removed: ${creation.path}`, creation.path);
       return finish();
     });
   };
-  return opts.reuseExisting && opts.worktreePath
-    ? withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, run)
+  return opts.worktreePath
+    ? withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, opts.reuseExisting === true, run)
     : run();
 }
 
@@ -526,15 +1054,15 @@ export async function createRepoWorktree(
   opts: CreateRepoWorktreeOptions = {},
 ): Promise<WorktreeCreation> {
   const run = async (lockedWorktree?: WorktreeCreation) => {
-    const creation = lockedWorktree ?? await createRepoWorktreeUnlocked(repoPath, opts);
+    const creation = lockedWorktree ?? await createRepoWorktreeWithBranchLock(repoPath, opts);
     if (opts.ignoreRemoteBranch) {
       await tryGit(['branch', '--unset-upstream'], creation.path, 5_000);
     }
     return creation;
   };
-  return !opts.reuseExisting || !opts.worktreePath
-    ? run()
-    : withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, run);
+  return opts.worktreePath
+    ? withWorktreeCreationLock(repoPath, opts.worktreePath, opts.branch, opts.reuseExisting === true, run)
+    : run();
 }
 
 

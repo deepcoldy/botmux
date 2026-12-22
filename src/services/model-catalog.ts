@@ -553,6 +553,14 @@ export async function buildModelChoicesResponse(
           const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
           return enforced.length > 0 ? [entry.slug, [...enforced]] as const : null;
         }
+        if (selectedCliId === 'doubao') {
+          // Doubao 2.41.1+ advertises per-model subsets; only emit a map entry
+          // when the live catalogue speaks for the model, so the Dashboard
+          // narrows choices instead of offering the static full five levels.
+          if (!catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)) return null;
+          const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
+          return enforced.length > 0 ? [entry.slug, [...enforced]] as const : null;
+        }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);
         if (remoteCatalog) {

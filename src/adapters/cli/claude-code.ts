@@ -26,7 +26,8 @@ import { shellQuote } from '../../core/cli-launch-mode.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
-import { claudeCompactionHookCommand, claudeStopFailureHookCommand, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
+import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
+import { buildAuditedClaudeHooks } from '../hook-installer.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
 import {
   CLAUDE_STRIPPED_INVISIBLE_RE,
@@ -1103,10 +1104,7 @@ export interface ClaudeFamilyVariant {
  * transcripts all come from that dir and the global `~/.claude/settings.json`
  * (whose `env` and `model` outrank process env) is never read.
  *
- * Built through the same Claude-family variant seam relay/seed use, so every
- * path botmux derives from the data root — hook install target, transcripts,
- * pid state, `.claude.json` folder trust, MCP gateway entry — follows the
- * profile instead of silently pointing at `~/.claude`.
+ * 与 relay/seed 共用变体机制，hook、transcript、PID 状态、目录信任和旧网关清理都跟随 profile。
  */
 export function claudeConfigProfileVariant(configDir: string): Pick<ClaudeFamilyVariant, 'dataDir' | 'stateJsonPath' | 'spawnEnv' | 'authPaths' | 'resumeEnv'> {
   const dataDir = resolve(expandHomePath(configDir));
@@ -1125,19 +1123,14 @@ function expandHomePath(p: string): string {
 }
 
 /**
- * Strict MCP flags for an opted-in bot. The allowlist names servers defined
- * in the CLI config file (`mcpServers`); the botmux gateway server is always
- * added, from the installed entry when present, else synthesized from the
- * same definition the gateway installer writes. A named server with no
- * definition, or a malformed config file, throws: launching without it
- * would silently change which tools the session can reach.
+ * strict 模式的 botmux 是保留名，始终使用托管网关定义。
+ * 白名单里的其他 server 必须已定义，配置损坏或缺失定义时拒绝启动。
  */
 function strictMcpConfigArgs(
   stateJsonPath: string,
-  isolation: { strictMcpConfig?: boolean; allowedMcpServers?: string[] },
+  allowedMcpServers: string[] = [],
 ): string[] {
-  if (isolation.strictMcpConfig !== true) return [];
-  const names = [...new Set([...(isolation.allowedMcpServers ?? []).map((n) => n.trim()).filter(Boolean), 'botmux'])];
+  const names = [...new Set([...allowedMcpServers.map((n) => n.trim()).filter(Boolean), 'botmux'])];
   let installed: Record<string, unknown> = {};
   try {
     const parsed: unknown = JSON.parse(readFileSync(stateJsonPath, 'utf8'));
@@ -1160,6 +1153,10 @@ function strictMcpConfigArgs(
   // key instead of invoking Object.prototype's setter and vanishing from JSON.
   const servers: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const name of names) {
+    if (name === 'botmux') {
+      servers[name] = botmuxGatewayServerConfig();
+      continue;
+    }
     // Own-property check is required: reading installed["__proto__"] on a
     // config without that server inherits Object.prototype (an object), which
     // would otherwise look like a valid definition and emit a bogus entry
@@ -1170,8 +1167,6 @@ function strictMcpConfigArgs(
         throw new Error(`claude-code MCP isolation: server "${name}" in ${stateJsonPath} is not an object`);
       }
       servers[name] = entry;
-    } else if (name === 'botmux') {
-      servers[name] = botmuxGatewayServerConfig();
     } else {
       throw new Error(`claude-code MCP isolation: allowed server "${name}" has no definition in ${stateJsonPath}`);
     }
@@ -1225,6 +1220,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // their existing blocking-page policy. No permission mode is changed.
     ...(variant.id === 'claude-code' ? { stuckPageFamily: 'claude' as const } : {}),
     mcpGateway: {
+      delivery: variant.id === 'claude-code' ? 'session-flag' : 'global-config',
       configPath: variant.stateJsonPath,
       format: 'claude-json',
     },
@@ -1251,7 +1247,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // state file here had zero isolation benefit and only side-effected the (unrelated)
     // file sandbox — binding ~/.claude.json real+writable, weakening its write isolation.
     authPaths: variant.authPaths,
-    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false },
+    skillDelivery: { nativeKind: 'claude-plugin', supportsScopedSession: true, supportsExclusive: false, supportsHistoricalCatalogSystemPrompt: true },
 
     /** Prove the resume JSONL exists (or at least the project dir does, so the
      *  sessionId lookup will find it). Conservative: only returns true when we
@@ -1306,7 +1302,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation, mcpGatewayActive }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1364,6 +1360,16 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // 全局即足够：Claude（含 cjadk / aiden 等启动器跑的真 claude）默认读 ~/.claude/settings.json，
       // 与 askUserQuestion hook 同源同渠道，比进程级更稳（还覆盖 adopt / 剥 --settings 的场景）。
       const inlineSettings: Record<string, unknown> = {};
+      if (substituteReadOnly === true) {
+        // No user/project/local settings or lifecycle commands are inherited.
+        // Audited Botmux hooks live only in this process-level JSON; provider env
+        // is merged into the child environment by the worker instead of argv.
+        args.push('--setting-sources', '');
+        inlineSettings.hooks = buildAuditedClaudeHooks(
+          hookCommandFor(variant.id), sessionReadyHookCommand(), userPromptHookCommand(),
+          claudeStopFailureHookCommand(), claudeCompactionHookCommand(),
+        );
+      }
       if (!disableCliBypass) {
         inlineSettings.skipDangerousModePermissionPrompt = true;
         inlineSettings.permissions = { defaultMode: 'bypassPermissions' };
@@ -1374,7 +1380,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // 的 bot 供应商配置会被用户全局 settings 静默改写。--settings 优先级高于
       // 用户/项目 settings 文件，是能把 bot env 顶到最上面的最稳渠道。
       const { [CLAUDE_NATIVE_WAKE_MARKER]: _inheritedWakeMarker, ...claudeSettingsEnv } = settingsEnv ?? {};
-      const hasSettingsEnv = Object.keys(claudeSettingsEnv).length > 0;
+      const hasSettingsEnv = substituteReadOnly !== true && Object.keys(claudeSettingsEnv).length > 0;
       if (hasSettingsEnv) inlineSettings.env = claudeSettingsEnv;
       // statusLine（仅 claude-code）：Claude 把 context_window / rate_limits 等 JSON 喂给
       // 这条命令的 stdin，`botmux statusline` 落盘到 `<DATA_DIR>/statusline/<sid>/`，
@@ -1419,6 +1425,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // env 仍经进程 env 传递，与旧行为一致。
       }
       const disallowedTools = ['EnterPlanMode', 'ExitPlanMode'];
+      if (substituteReadOnly === true) {
+        // This is a hard CLI deny list, not prompt guidance. In particular Bash
+        // stays denied even when bypassPermissions is used for unattended reads.
+        disallowedTools.push(
+          'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit',
+          'Agent', 'Task', 'CronCreate', 'CronDelete', 'Workflow',
+        );
+      }
       if (process.env[GOAL_ENV.V3_MARKER] === '1') {
         disallowedTools.push('AskUserQuestion');
       }
@@ -1432,6 +1446,15 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // Guard plugin unavailable: fail closed rather than leave Bash unrestricted.
         if (!leadOnlyPluginDir) disallowedTools.push('Bash');
       }
+      // 紧随其后的 --disallowed-tools 结束 --mcp-config 的可变长参数列表。
+      if (variant.id === 'claude-code') {
+        if (substituteReadOnly === true || claudeCodeIsolation?.strictMcpConfig === true) {
+          const allowed = substituteReadOnly ? [] : claudeCodeIsolation?.allowedMcpServers;
+          args.push(...strictMcpConfigArgs(claudeStateJsonPath ?? variant.stateJsonPath, allowed));
+        } else if (mcpGatewayActive) {
+          args.push('--mcp-config', JSON.stringify({ mcpServers: { botmux: botmuxGatewayServerConfig() } }));
+        }
+      }
       args.push('--disallowed-tools', disallowedTools.join(','));
       // Enforcement is orthogonal to promptInjection: mount the guard plugin before the early return below.
       if (leadOnlyPluginDir) args.push('--plugin-dir', leadOnlyPluginDir);
@@ -1441,12 +1464,6 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (variant.id === 'claude-code' && supportsClaudeNativeWakeMod(cliVersion)) {
         const wakeMod = ensureClaudeWakeMod(CLAUDE_PLUGIN_DIR);
         if (wakeMod) args.push('--plugin-dir', wakeMod);
-      }
-      // Opt-in MCP isolation (bots.json `claudeCode.isolation`). Only for
-      // claude-code itself, never for family variants. The process-level
-      // --settings above is untouched: hooks still load from it.
-      if (variant.id === 'claude-code' && claudeCodeIsolation) {
-        args.push(...strictMcpConfigArgs(variant.stateJsonPath, claudeCodeIsolation));
       }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone
@@ -1460,7 +1477,11 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // replyDelivery=transcript：系统提示改口为「最终回复由 botmux 自动转发」。v3 workflow
       // 子会话（GOAL_ENV.V3_MARKER）的收口靠 botmux send，强制保持 send 措辞。
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
-      args.push('--append-system-prompt', buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' }));
+      const systemPrompt = buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' });
+      // Keep the latest Wiki at the tail so the stable Botmux system prefix
+      // remains cacheable across cold resume and Wiki edits. Native Skill
+      // revocation sits between the stable prefix and that latest Wiki block.
+      args.push('--append-system-prompt', [systemPrompt, skillSystemPrompt, wikiSystemPrompt].filter(Boolean).join('\n\n'));
       return args;
     },
 

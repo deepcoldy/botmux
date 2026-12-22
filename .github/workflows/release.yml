@@ -72,7 +72,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       - name: Sync version from git tag to package.json
@@ -401,7 +401,7 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       - name: Upgrade npm for Trusted Publishing
@@ -727,32 +727,15 @@ jobs:
     # Release once `release` has created it (keeping install.sh's
     # `botmux-<os>-<arch>` + `.sha256` asset names intact).
     #
-    # WHY a per-OS matrix instead of one cross-compile job: node-pty's native
-    # `pty.node` (and macOS `spawn-helper`) must match the target OS. Bun can
-    # cross-compile the JS + runtime, but the embedded `.node` has to be the one
-    # `bun install` compiled ON that OS. So we build each OS's binaries on its
-    # own native architecture. Linux compiles inside manylinux_2_28 so the embedded
-    # native stays compatible with Node 22's glibc floor; darwin uses macos-15
-    # (arm64; macos-14 images were retired on 2026-11-02).
+    # WHY a per-OS matrix: Bun and the optional canvas native must match the
+    # target libc. herdr-core is embedded from a separate, pinned upstream
+    # release for each OS/arch (static on Linux; signed on macOS).
+    # Linux compiles inside manylinux_2_28; darwin uses macos-15.
     needs: [preflight]
-    # WHY a per-OS **and per-arch** matrix: node-pty's native `pty.node` (and
-    # macOS `spawn-helper`) must match the target. Bun can cross-compile the JS +
-    # runtime, but the embedded `.node` has to be the one `bun install` produced
-    # for that platform.
-    #
-    # darwin: node-pty SHIPS prebuilds (`prebuilds/darwin-{x64,arm64}/`), so one
-    # macOS runner can emit both arches.
-    # linux: installs run with `npm_config_build_from_source=true` (so the glibc
-    # floor and musl gates inspect what we compiled, not node-pty's prebuilds), so
-    # node-pty's install script is `node-gyp rebuild`, which compiles
-    # `build/Release/pty.node` for the HOST arch only. So an x64 runner cannot
-    # produce a linux-arm64 binary: the build script fails closed ("node-pty native not found for linux-arm64") rather than
-    # shipping a binary with the wrong native. Because the compile step loops with
-    # `set -e`, that failure also discarded the successfully-built linux-x64 in the
-    # same leg — and with the release order inverted, `binary-subpackages` and
-    # `release` both `needs` this job, so the whole publish chain stalled.
-    # Hence linux-arm64 gets its own native arm64 runner (`ubuntu-24.04-arm`,
-    # GA and free for public repos), which runs the aarch64 manylinux container.
+    # WHY a per-arch matrix as well: the Bun/canvas native and the herdr-core
+    # file asset are both selected for the exact target architecture.
+    # darwin emits both arches on one runner; Linux uses native-arch containers
+    # so a foreign Bun or canvas binary can never be shipped accidentally.
     strategy:
       fail-fast: false
       matrix:
@@ -784,9 +767,9 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: matrix.glibc_baseline == ''
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       # Only the darwin leg installs here (linux installs inside the glibc-baseline
-      # container); node-pty's darwin prebuilds are what the embed plugin bundles.
+      # container). herdr-core is fetched and verified by the compile script.
       - if: matrix.glibc_baseline == ''
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
@@ -816,12 +799,19 @@ jobs:
       - name: Compile Bun single-file executables
         if: matrix.glibc_baseline == ''
         # Build each target this runner is responsible for. The script fails
-        # closed if a target's native (pty.node) is absent rather than shipping a
-        # broken binary.
+        # closed if the target's pinned herdr-core or canvas asset is absent or
+        # fails SHA256 verification rather than shipping a broken binary.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in ${{ matrix.targets }}; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Verify Mach-O signatures on every darwin binary
@@ -933,33 +923,12 @@ jobs:
 
   bun-binaries-musl:
     # The musl (Alpine) legs. The build runs inside Alpine via `docker run`; the
-    # job itself runs on the plain glibc runner.
+    # job itself runs on the plain glibc runner. Bun and optional canvas natives
+    # must match musl. herdr-core is fully static, so the same verified upstream
+    # Linux binary is embedded for glibc and musl without any source toolchain.
     #
-    # WHY A SEPARATE JOB: `pty.node` is embedded into the binary at build time, and
-    # node-pty's linux prebuilds are glibc-only — so musl needs a from-source
-    # compile, which links against whatever libc the builder runs on. Measured: on a
-    # glibc host the result is
-    # `NEEDED libc.so.6`; inside node:22-alpine it is `NEEDED libc.musl-x86_64.so.1`.
-    # Cross-compiling a musl target from the glibc runner would therefore embed a
-    # glibc native and fail at PTY spawn on Alpine — at RUNTIME, silently, not at
-    # build time. So the musl targets must be compiled on musl.
-    #
-    # WHY `docker run` AND NOT A JOB-LEVEL `container:` (this cost a failed release):
-    # with `container: node:22-alpine`, the arm64 leg died before running anything:
-    #   JavaScript Actions in Alpine containers are only supported on x64 Linux
-    #   runners. Detected Linux Arm64
-    # actions/checkout is a JS action, and GitHub cannot inject its Node runtime
-    # into a musl container on arm64. The x64 leg was unaffected, which is why the
-    # PR gate (x64-only) stayed green while the release failed. Running JS actions
-    # on the HOST and only the build inside `docker run` sidesteps the limitation
-    # entirely and keeps both arches on one code path.
-    #
-    # Verified end-to-end: inside node:22-alpine, building with
-    # scripts/build-bun-binary.mjs --target bun-linux-x64-musl and then running the
-    # result spawned a real PTY (`PTY_OK_FROM_MUSL`). That check matters because a
-    # binary that merely STARTS proves nothing — a libc mismatch fails at the moment
-    # the native module loads. The bind-mount writeback (artifact readable back on
-    # the host for upload-artifact) was verified with the same shape.
+    # `docker run` (rather than a job-level `container:`) keeps JavaScript
+    # actions on the HOST, which works on both x64 and arm64 runners.
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
@@ -981,13 +950,10 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Build the musl binary inside Alpine
-        # Every musl-side step in one container invocation: toolchain, bun, install
-        # (this is what compiles pty.node against musl), the fail-closed linkage
-        # check, version stamp, build, compile, and the shared smoke script.
-        #
+        # Toolchain, bun, frozen install, version stamp, build, compile and smoke
+        # all run on musl. herdr-core comes from its static pinned release.
         # `--platform` is deliberately NOT passed: the image resolves to the
-        # runner's own architecture, which is the whole point — the native must be
-        # built for the arch it will ship on, not emulated.
+        # runner's own architecture, which Bun and canvas must match.
         run: |
           docker run --rm \
             -v "$PWD:/work" -w /work \
@@ -995,28 +961,17 @@ jobs:
             -e MATRIX_TARGETS="${{ matrix.targets }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             node:22-alpine sh -euc '
-              apk add --no-cache python3 make g++ libstdc++ binutils >/dev/null
+              # python3 supplies the single-CPU affinity fallback for AOT on Alpine;
+              # libstdc++ supports optional canvas and binutils supplies readelf.
+              # No node-gyp / native PTY toolchain is required.
+              apk add --no-cache python3 libstdc++ binutils >/dev/null
 
               # setup-bun does not support musl, and npm ships musl builds of bun
               # (@oven/bun-linux-{x64,aarch64}-musl), so npm is the way in.
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
-              # Compiles node-pty against MUSL — the whole point of this job.
-              # build_from_source makes node-pty'"'"'s install script delete its
-              # (glibc) prebuilds and run node-gyp. It only takes effect when
-              # node-pty is actually (re)installed — a clean checkout here.
-              npm_config_build_from_source=true node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-
-              # Fail closed rather than shipping a glibc native inside a musl
-              # binary: that mistake survives the build and only surfaces when the
-              # native is loaded, on a user machine.
-              f=node_modules/node-pty/build/Release/pty.node
-              test -f "$f" || { echo "node-pty native missing at $f"; exit 1; }
-              if ! readelf -d "$f" | grep -q "libc\.musl"; then
-                echo "REFUSING: $f is not musl-linked:"; readelf -d "$f" | grep NEEDED; exit 1
-              fi
-              echo "ok: $(readelf -d "$f" | grep NEEDED | tr -s " ")"
+              node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
               npm version "${RELEASE_TAG#v}" --no-git-tag-version --allow-same-version
               bun run build
@@ -1033,6 +988,7 @@ jobs:
               BIN="dist-bin/botmux-linux-${HOST_ARCH}-musl"
               if [ ! -x "$BIN" ]; then echo "musl binary $BIN not built"; exit 1; fi
               node scripts/smoke-bun-binary.mjs "$BIN"
+              "$BIN" __hc-smoke
 
               # The process/socket probes in the legacy-pm2 reaper, exercised against
               # BusyBox. Mirrors the PR gate deliberately: `bun run test` runs on
@@ -1205,8 +1161,11 @@ jobs:
           chmod +x dist-bin/botmux-darwin-arm64
           node scripts/smoke-bun-binary.mjs dist-bin/botmux-darwin-arm64
 
-      - name: Smoke-test the signed darwin native PTY path
-        run: dist-bin/botmux-darwin-arm64 __pty-smoke
+      - name: Smoke-test the signed darwin Bun.Terminal path
+        run: dist-bin/botmux-darwin-arm64 __terminal-smoke
+
+      - name: Smoke-test the signed embedded herdr-core release
+        run: dist-bin/botmux-darwin-arm64 __hc-smoke
 
       - name: Replace darwin artifact with Developer ID signed binaries
         uses: actions/upload-artifact@v4
@@ -1313,6 +1272,9 @@ jobs:
             dir="packages/binary-${plat}"
             if [ ! -f "$src" ]; then echo "missing compiled binary $src"; exit 1; fi
             cp "$src" "$dir/botmux"
+            cp LICENSE "$dir/LICENSE"
+            cp licenses/herdr-core-LICENSE "$dir/LICENSE-herdr-core"
+            cp licenses/herdr-core-THIRD-PARTY-NOTICES "$dir/THIRD-PARTY-NOTICES-herdr-core"
             chmod +x "$dir/botmux"
             test -x "$dir/botmux" || { echo "$dir/botmux is not executable"; exit 1; }
             npm version "$VERSION" --no-git-tag-version --allow-same-version --prefix "$dir"

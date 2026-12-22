@@ -7,7 +7,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   requestCredentialAuthorization,
+  getCredentialRequestStatus,
+  credentialRequestAuthorizeUrl,
   CREDENTIAL_REQUEST_PATH,
+  CREDENTIAL_REQUEST_STATUS_PATH,
   type CredentialRequestClientOptions,
 } from '../src/platform/credential-request-client.js';
 
@@ -43,6 +46,43 @@ describe('requestCredentialAuthorization', () => {
     expect(calls[0]!.body).toEqual({
       unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'], scopes: ['docx:document:readonly'], machineId: 'm-1',
     });
+  });
+
+  it.each([true, false])('forwards an explicit skipDm=%s delivery choice', async skipDm => {
+    const { calls, http } = fakeHttp([{ status: 200, json: { ok: true, status: 'sent', requestId: 'cr_skip' } }]);
+    await requestCredentialAuthorization({ ...REQ, skipDm }, { binding: BINDING, http });
+    expect(calls[0]!.body).toMatchObject({ skipDm });
+  });
+
+  it('canonicalizes a same-origin authorizeUrl and drops every extra query value', async () => {
+    const { http } = fakeHttp([{ status: 200, json: {
+      ok: true, status: 'sent', requestId: 'cr_safe',
+      authorizeUrl: 'https://platform.example.test/credentials?request=cr_safe&token=must-not-propagate',
+    } }]);
+    const result = await requestCredentialAuthorization(REQ, { binding: BINDING, http });
+    expect(result).toEqual({
+      ok: true, status: 'sent', deduped: false, requestId: 'cr_safe',
+      authorizeUrl: 'https://platform.example.test/credentials?request=cr_safe',
+    });
+    expect(JSON.stringify(result)).not.toContain('must-not-propagate');
+  });
+
+  it.each([
+    'https://evil.example.test/credentials?request=cr_safe',
+    'https://platform.example.test/other?request=cr_safe',
+    'https://platform.example.test/credentials?request=another',
+    'https://user:secret@platform.example.test/credentials?request=cr_safe',
+  ])('rejects an unsafe authorizeUrl: %s', async authorizeUrl => {
+    const { http } = fakeHttp([{ status: 200, json: {
+      ok: true, status: 'sent', requestId: 'cr_safe', authorizeUrl,
+    } }]);
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'failed', detail: 'invalid response metadata' });
+  });
+
+  it('derives the legacy fallback from the verified binding origin only', () => {
+    expect(credentialRequestAuthorizeUrl('cr legacy', 'https://platform.example.test/root/ignored'))
+      .toBe('https://platform.example.test/credentials?request=cr+legacy');
   });
 
   it('preserves hostedTurn, requestId and expiry metadata', async () => {
@@ -190,5 +230,59 @@ describe('requestCredentialAuthorization', () => {
   it('turns a throwing transport (malformed binding) into a failure', async () => {
     const r = await requestCredentialAuthorization(REQ, { binding: { ...BINDING, platformUrl: 'not a url' } });
     expect(r).toMatchObject({ ok: false, reason: 'failed' });
+  });
+});
+
+describe('getCredentialRequestStatus', () => {
+  function fakeGet(responses: Array<{ status: number; json: unknown } | Error>) {
+    const calls: Array<{ url: string; opts: any }> = [];
+    const http: NonNullable<CredentialRequestClientOptions['http']> = {
+      post: async () => { throw new Error('unexpected POST'); },
+      get: async (url, opts) => {
+        calls.push({ url, opts });
+        const next = responses.shift();
+        if (!next) throw new Error('no scripted response');
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    };
+    return { calls, http };
+  }
+
+  it.each(['pending', 'ready', 'expired', 'cancelled'] as const)('authenticates and parses %s', async status => {
+    const { calls, http } = fakeGet([{ status: 200, json: {
+      ok: true, requestId: 'cr:1', status, expiresAt: 2_000_000,
+    } }]);
+    expect(await getCredentialRequestStatus('cr:1', { binding: BINDING, http })).toEqual({
+      ok: true, requestId: 'cr:1', status, expiresAt: 2_000_000,
+    });
+    expect(calls[0]!.url).toBe(`https://platform.example.test${CREDENTIAL_REQUEST_STATUS_PATH('cr:1')}`);
+    expect(calls[0]!.url).toContain('cr%3A1');
+    expect(calls[0]!.opts.headers.authorization).toBe('Bearer mt-secret');
+  });
+
+  it('classifies 404 as not_deployed so polling can stop without breaking legacy platforms', async () => {
+    const { http } = fakeGet([{ status: 404, json: { error: 'not_found' } }]);
+    expect(await getCredentialRequestStatus('cr_1', { binding: BINDING, http }))
+      .toEqual({ ok: false, reason: 'not_deployed' });
+  });
+
+  it('never calls out when unbound or given an invalid id', async () => {
+    const { calls, http } = fakeGet([]);
+    expect(await getCredentialRequestStatus('cr_1', { binding: null, http })).toEqual({ ok: false, reason: 'unbound' });
+    expect(await getCredentialRequestStatus('../secret', { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'failed' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    [{ status: 503, json: { error: 'down' } }, 'http 503 down'],
+    [{ status: 200, json: { ok: true, requestId: 'cr_other', status: 'ready', expiresAt: 1 } }, 'invalid status response'],
+    [{ status: 200, json: { ok: true, requestId: 'cr_1', status: 'unknown', expiresAt: 1 } }, 'invalid status response'],
+    [new Error('socket closed'), 'socket closed'],
+  ])('fails closed on an indeterminate answer', async (response, detail) => {
+    const { http } = fakeGet([response as any]);
+    expect(await getCredentialRequestStatus('cr_1', { binding: BINDING, http }))
+      .toEqual({ ok: false, reason: 'failed', detail });
   });
 });

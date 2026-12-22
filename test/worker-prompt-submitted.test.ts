@@ -9,6 +9,7 @@ import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
 import { DirectSubmitBindingTracker } from '../src/services/direct-submit-binding.js';
+import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 
 interface Harness {
   child: ChildProcess;
@@ -119,7 +120,7 @@ function startWorker(): Harness {
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     turnId: 'turn-init',
     larkAppId: 'app_prompt_sub',
@@ -193,7 +194,7 @@ describe('worker prompt_submitted handler', () => {
       // A fingerprint-less submission is a real human direct submit: the working
       // frame carries directSubmit (see the R10 keep-alive cases below).
       expect(publishScreenStatus).toHaveBeenCalledExactlyOnceWith('working', {
-        force: true, clearTurnId: true, directSubmit: true,
+        force: true, clearTurnId: true, directSubmit: true, at: expect.any(Number),
       });
     } else {
       expect(reset).not.toHaveBeenCalled();
@@ -390,8 +391,56 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
       type: 'prompt_submitted', nativeWake: { requestId: 'request-native-1', taskIds: [] },
     });
     expect(scope.__sent).toContainEqual({
-      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1',
+      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1', nativeWake: true, episodePropagation: true, at: expect.any(Number),
     });
+  });
+
+  it('pre-ready native submission revokes pending old-turn readiness evidence', async () => {
+    const reset = vi.fn();
+    const cancel = vi.fn();
+    const cancelAll = vi.fn();
+    const scope = scopeWith({
+      isPromptReady: false,
+      promptReadinessRevision: 3,
+      idleDetector: { isStartupPending: () => false, reset },
+      idleTranscriptSettle: { cancel },
+      cancelAllIdleTranscriptSettles: cancelAll,
+    });
+    scope.invalidatePromptReadinessEvidence = loadWorkerFunction('invalidatePromptReadinessEvidence', scope);
+    scope.revokePromptReadiness = loadWorkerFunction('revokePromptReadiness', scope);
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-revision', taskIds: [] },
+    });
+    expect(scope.promptReadinessRevision).toBe(4);
+    expect(scope.activeNativeWakeReadinessRevision).toBe(4);
+    expect(reset).toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalled();
+    expect(cancelAll).toHaveBeenCalled();
+  });
+
+  it('stores a pre-ready native episode id and sends it on its closing idle exactly once', async () => {
+    const episodeId = 'native-wake:request-native-episode';
+    const scope = scopeWith({ activeNativeWakeEpisodeId: undefined });
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-episode', taskIds: [] },
+    });
+    expect(scope.activeNativeWakeEpisodeId).toBe(episodeId);
+
+    const sent: WorkerToDaemon[] = [];
+    const publishScope: Record<string, any> = {
+      activeNativeWakeEpisodeId: scope.activeNativeWakeEpisodeId,
+      isPromptReady: true,
+      currentBotmuxTurnId: undefined, currentBotmuxDispatchAttempt: undefined,
+      workerSessionEventScope: undefined,
+      renderer: { snapshot: () => ({ content: 'native idle' }) },
+      classifyScreenUsageLimit: (_content: string, status: string) => ({ status }),
+      backgroundWaitPayload: () => ({}), modelRequestPayload: () => ({}),
+      send: (message: WorkerToDaemon) => { sent.push(message); },
+    };
+    loadWorkerFunction('publishScreenStatus', publishScope)('idle');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: 'screen_update', status: 'idle', directSubmitId: episodeId });
+    expect(publishScope.activeNativeWakeEpisodeId).toBeUndefined();
   });
 
   it('R9: a keep-alive entry survives an unrelated injection, so its late hook is still suppressed', async () => {
@@ -468,20 +517,43 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
     expect(emitsProvenance(scope)).toBe(false);
   });
 
+  it.each(['om_reply', 'schedule:poll:1'])('does not report a managed %s hook as terminal takeover', async turnId => {
+    const writtenInputs = new WrittenInputLedger();
+    writtenInputs.noteWritten(turnId, 'managed input');
+    const publishScreenStatus = vi.fn();
+    const scope = scopeWith({ writtenInputs, isPromptReady: true, publishScreenStatus,
+      claudeUserPromptSubmittedTurnId: undefined, claudeUserPromptSubmittedDispatchAttempt: undefined });
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', fingerprint: fingerprintPromptText('managed input'),
+    });
+    expect(scope.__sent).toContainEqual({ type: 'prompt_submitted_input', turnId });
+    expect(emitsProvenance(scope)).toBe(false);
+    expect(publishScreenStatus.mock.calls[0][1].directSubmit).toBeUndefined();
+  });
+
   it('R10 ready human submit: the working frame DOES carry directSubmit', async () => {
-    const publishCalls: Array<{ status: string; opts: Record<string, unknown> }> = [];
     const scope = scopeWith({
+      directSubmitBindingTracker: new DirectSubmitBindingTracker(),
       isPromptReady: true,
       idleDetector: { isStartupPending: () => false, reset: () => {} },
-      publishScreenStatus: (status: string, opts: Record<string, unknown>) => publishCalls.push({ status, opts }),
+      workerSessionEventScope: undefined,
+      renderer: { snapshot: () => ({ content: '' }) },
+      backgroundWaitPayload: () => ({}),
+      modelRequestPayload: () => ({}),
     });
+    scope.publishScreenStatus = loadWorkerFunction('publishScreenStatus', scope);
 
+    const at = Date.now() - 5000;
     await loadWorkerMessageHandler('prompt_submitted', scope)({
-      type: 'prompt_submitted', fingerprint: humanFingerprint,
+      type: 'prompt_submitted', fingerprint: humanFingerprint, at,
     });
 
-    expect(publishCalls).toHaveLength(1);
-    expect(publishCalls[0].opts.directSubmit).toBe(true);
-    expect(emitsProvenance(scope)).toBe(true);
+    const messages = scope.__sent as WorkerToDaemon[];
+    const hook = messages.find(m => m.type === 'direct_submit_started');
+    expect(hook?.at).toBe(at);
+    expect(hook?.directSubmitId).toEqual(expect.any(String));
+    expect(messages.filter(m => m.type === 'screen_update')).toEqual([
+      expect.objectContaining({ status: 'working', directSubmit: true, directSubmitId: hook?.directSubmitId, at, turnId: undefined }),
+    ]);
   });
 });

@@ -86,6 +86,11 @@ export function commentTriggerAllowed(
   return false;
 }
 
+/** Whether this exact reply explicitly mentions this application's bot. */
+export function docCommentMentionsSelf(mentions: readonly string[], selfBotOpenId: string | undefined): boolean {
+  return !!selfBotOpenId && mentions.includes(selfBotOpenId);
+}
+
 /**
  * 轮询路径（poller 读到一条评论后）的触发判定。调用方应已先排除 bot 自发评论与空
  * 正文。与 WS 的 {@link commentTriggerAllowed} 同语义但面向轮询：

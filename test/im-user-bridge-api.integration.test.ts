@@ -14,6 +14,7 @@ import {
 import { ControlCsrfTokens, CONTROL_CSRF_HEADER } from '../src/dashboard/control-csrf.js';
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
 import type { PluginLoopbackTargetResult } from '../src/core/plugins/webhooks/service-target.js';
+import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js';
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1');
@@ -217,6 +218,190 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
       botName: 'RegularBot',
       canSend: false,
     });
+  });
+
+  it('scopes session-less bridge readiness to the requested Bot appId', async () => {
+    const enabledFor = vi.fn(() => []);
+    const apiServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      await handleImUserBridgeStatusRequest(req, res, url, {
+        gateway: createImUserBridgeGateway({ readRegistry: () => ({ schemaVersion: 1, plugins: {} }) }),
+        resolveEnabledPluginIds: enabledFor,
+      });
+    });
+    servers.push(apiServer);
+    const port = await listen(apiServer);
+    const status = await httpJson(port, { method: 'GET', path: '/api/im-user-bridge/status?platform=lark&appId=cli_substitute' });
+    expect(status.status).toBe(200);
+    expect(enabledFor).toHaveBeenCalledWith('cli_substitute');
+    const invalid = await httpJson(port, { method: 'GET', path: '/api/im-user-bridge/status?platform=lark&appId=not-an-app' });
+    expect(invalid.status).toBe(400);
+    expect(invalid.json.code).toBe('invalid_app_id');
+  });
+
+  it('fences the real plugin send when owner authority closes during the status probe', async () => {
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>(resolve => { releaseStatus = resolve; });
+    let markStatusStarted!: () => void;
+    const statusStarted = new Promise<void>(resolve => { markStatusStarted = resolve; });
+    let sendCalls = 0;
+    const bridge = createServer(async (req, res) => {
+      if (req.url?.startsWith('/botmux/im-user-bridge/status')) {
+        markStatusStarted();
+        await statusGate;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true,
+          user: { id: 'u_owner', name: 'Owner' }, capabilities: ['status', 'send'] }));
+        return;
+      }
+      if (req.url?.endsWith('/send')) {
+        sendCalls += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_after_close' }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    servers.push(bridge);
+    const port = await listen(bridge);
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: (): PluginLoopbackTargetResult => ({ ok: true, host: '127.0.0.1', port,
+        token: 'fixture_token', pid: 1001, processStart: 'st' }),
+    });
+    let current = true;
+    const providerRequestNotDelivered = vi.fn();
+    const pending = sendSubstituteOwnerFinal({
+      bot: { plugins: ['bridge-a'], substituteMode: { replyAsOwner: true } },
+      global: { plugins: [] }, sessionId: 'sess-close-race', chatId: 'oc_chat',
+      target: { mode: 'plain', chatId: 'oc_chat' }, text: 'answer', clientRequestId: 'close-race',
+      gateway,
+      assertCurrent: () => { if (!current) throw new Error('closed'); },
+      effectHooks: { beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered },
+    });
+    await statusStarted;
+    current = false;
+    releaseStatus();
+    await expect(pending).rejects.toMatchObject({ code: 'session_not_current' });
+    expect(sendCalls).toBe(0);
+    expect(providerRequestNotDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a real upstream 503 after /send uncertain instead of clearing the attempt', async () => {
+    let sendCalls = 0;
+    const bridge = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url?.startsWith('/botmux/im-user-bridge/status')) {
+        res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true,
+          user: { id: 'u_owner', name: 'Owner' }, capabilities: ['status', 'send'] }));
+        return;
+      }
+      if (req.url?.endsWith('/send')) {
+        sendCalls += 1;
+        res.writeHead(503);
+        res.end(JSON.stringify({ ok: false, code: 'upstream_unavailable', message: 'unavailable' }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    servers.push(bridge);
+    const port = await listen(bridge);
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: (): PluginLoopbackTargetResult => ({ ok: true, host: '127.0.0.1', port,
+        token: 'fixture_token', pid: 1001, processStart: 'st' }),
+    });
+    const effectHooks = { beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn() };
+    await expect(sendSubstituteOwnerFinal({
+      bot: { plugins: ['bridge-a'], substituteMode: { replyAsOwner: true } },
+      global: { plugins: [] }, sessionId: 'sess-upstream-503', chatId: 'oc_chat',
+      target: { mode: 'plain', chatId: 'oc_chat' }, text: 'answer', clientRequestId: 'upstream-503',
+      gateway, effectHooks,
+    })).rejects.toMatchObject({ name: 'SubstituteOwnerSendError' });
+    expect(sendCalls).toBe(1);
+    expect(effectHooks.providerRequestStarted).toHaveBeenCalledTimes(1);
+    expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
+  });
+
+  it('does not enter /send when the authority fence itself crosses the send deadline', async () => {
+    let now = 0;
+    let sendCalls = 0;
+    const bridge = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url?.startsWith('/botmux/im-user-bridge/status')) {
+        res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true,
+          user: { id: 'u_owner', name: 'Owner' }, capabilities: ['status', 'send'] }));
+        return;
+      }
+      if (req.url?.endsWith('/send')) {
+        sendCalls += 1;
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_after_deadline' }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    servers.push(bridge);
+    const port = await listen(bridge);
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: (): PluginLoopbackTargetResult => ({ ok: true, host: '127.0.0.1', port,
+        token: 'fixture_token', pid: 1001, processStart: 'st' }),
+      now: () => now,
+      sendTimeoutMs: 100,
+    });
+    const effectHooks = {
+      beforeProviderEffect: vi.fn(),
+      providerRequestStarted: vi.fn(() => { now = 150; }),
+      providerRequestNotDelivered: vi.fn(),
+    };
+    await expect(sendSubstituteOwnerFinal({
+      bot: { plugins: ['bridge-a'], substituteMode: { replyAsOwner: true } },
+      global: { plugins: [] }, sessionId: 'sess-deadline-fence', chatId: 'oc_chat',
+      target: { mode: 'plain', chatId: 'oc_chat' }, text: 'answer', clientRequestId: 'deadline-fence',
+      gateway, effectHooks,
+    })).rejects.toMatchObject({ code: 'plugin_im_user_bridge_timeout' });
+    expect(sendCalls).toBe(0);
+    expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards an oversized reply.md through the real owner attachment path without a 413', async () => {
+    const requests: any[] = [];
+    const bridge = createServer(async (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url?.startsWith('/botmux/im-user-bridge/status')) {
+        res.end(JSON.stringify({ ok: true, platform: 'lark', ready: true, authenticated: true,
+          user: { id: 'u_owner', name: 'Owner' }, capabilities: ['status', 'send'],
+          features: { file: true, maxFileBytes: 200_000, maxAttachments: 1 } }));
+        return;
+      }
+      if (req.url?.endsWith('/send')) {
+        for await (const chunk of req) requests.push(chunk);
+        res.end(JSON.stringify({ ok: true, platform: 'lark', messageId: 'om_owner_file' }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    servers.push(bridge);
+    const port = await listen(bridge);
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-a': makeBridgeRecord('bridge-a') } }),
+      resolveTarget: (): PluginLoopbackTargetResult => ({ ok: true, host: '127.0.0.1', port,
+        token: 'fixture_token', pid: 1001, processStart: 'st' }),
+    });
+    const bytes = Buffer.alloc(140_000, 120);
+    await expect(sendSubstituteOwnerFinal({
+      bot: { plugins: ['bridge-a'], substituteMode: { replyAsOwner: true } },
+      global: { plugins: [] }, sessionId: 'sess-owner-file', chatId: 'oc_chat',
+      target: { mode: 'plain', chatId: 'oc_chat' }, text: 'reply.md', clientRequestId: 'owner-file',
+      attachments: [{ kind: 'file', name: 'reply.md', mimeType: 'text/markdown',
+        dataBase64: bytes.toString('base64'), size: bytes.length }],
+      gateway,
+    })).resolves.toEqual({ messageId: 'om_owner_file', pluginId: 'bridge-a' });
+    const body = JSON.parse(Buffer.concat(requests).toString('utf8'));
+    expect(body.text).toBe('reply.md');
+    expect(body.attachments).toHaveLength(1);
+    expect(body.attachments[0]).toMatchObject({ kind: 'file', name: 'reply.md', size: 140_000 });
+    expect(Buffer.from(body.attachments[0].dataBase64, 'base64').equals(bytes)).toBe(true);
   });
 
   it('runs a full mock loopback bridge closed loop: authoritative target resolution, anchor enrichment, anti-tampering, and non-sensitive audit logging', async () => {

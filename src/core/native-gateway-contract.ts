@@ -123,6 +123,8 @@ export function isNativeGatewayReservedEnvKey(key: string): boolean {
 
 /** Route patterns (ipcRoute syntax) of the core routes introduced for a native gateway. */
 export const NATIVE_GATEWAY_ROUTE_PATTERNS = {
+  /** GET: identify an active disposable session after a lost trigger reply. */
+  scheduleRegistration: '/api/native-gateway/schedule-registration/:key',
   /** GET: the asks of one live turn (`?triggerId=`). POST: one gateway callback. */
   asks: '/api/sessions/:sessionId/native-gateway-asks',
   /** GET: exact-turn progress (`?triggerId=`). */
@@ -156,6 +158,7 @@ export const NATIVE_GATEWAY_CLI_SEND_PATTERN = '/api/sessions/:sessionId/native-
  * these with that credential alone.
  */
 export const NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS: readonly string[] = [
+  NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration,
   NATIVE_GATEWAY_ROUTE_PATTERNS.asks,
   NATIVE_GATEWAY_ROUTE_PATTERNS.progress,
   NATIVE_GATEWAY_ROUTE_PATTERNS.reminderState,
@@ -198,6 +201,22 @@ export interface NativeGatewayCoreProfileResponse {
 
 /** General daemon route the gateway dispatches every turn through. */
 export const NATIVE_GATEWAY_TRIGGER_PATH = '/api/trigger';
+
+/** One managed gateway HTTP request, including a scheduled turn's admission. */
+export const NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS = 15_000;
+
+export function nativeGatewayScheduleRegistrationPath(key: string): string {
+  return NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration.replace(':key', encodeURIComponent(key));
+}
+
+/** Cleanup evidence only. No prompt, output or caller-supplied session id. */
+export interface NativeGatewayScheduleRegistration {
+  ok: true;
+  idempotencyKey: string;
+  sessionId: string;
+  triggerId: string;
+  pending: boolean;
+}
 
 function sessionPath(sessionId: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}`;

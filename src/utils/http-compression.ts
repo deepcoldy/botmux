@@ -62,11 +62,15 @@ export function parseAcceptEncoding(header: AcceptEncodingHeader): Map<string, n
     if (!coding) continue;
     let q = 1;
     for (const param of params) {
-      // 允许 RFC 7231 的零位小数形式 q=0. / q=1.；小数位放宽到任意位后再收敛到 [0,1]。
-      const match = /^\s*q\s*=\s*([0-9]+(?:\.[0-9]*)?)\s*$/i.exec(param);
-      if (match) {
-        const parsed = Number(match[1]);
-        if (Number.isFinite(parsed)) q = Math.min(1, Math.max(0, parsed));
+      const qParam = /^\s*q\s*=\s*(.*)$/i.exec(param);
+      if (!qParam) continue;
+      const rawQ = qParam[1]!.trim();
+      // 允许 RFC 7231 的零位小数形式 q=0. / q=1.；非法 q 按 0 处理，合法数值收敛到 [0,1]。
+      if (/^[0-9]+(?:\.[0-9]*)?$/.test(rawQ)) {
+        const parsed = Number(rawQ);
+        q = Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : 0;
+      } else {
+        q = 0;
       }
     }
     prefs.set(coding, Math.max(prefs.get(coding) ?? 0, q));
@@ -88,16 +92,19 @@ export function selectContentEncoding(header: AcceptEncodingHeader): ContentEnco
     // x-gzip 是历史别名，个别客户端/网关仍会发。
     { encoding: 'gzip', names: ['gzip', 'x-gzip'] },
   ];
-  let best: { encoding: ContentEncoding; q: number } | null = null;
+  let best: { encoding: ContentEncoding; q: number; explicit: boolean } | null = null;
   for (const candidate of candidates) {
     let q: number | undefined;
     for (const name of candidate.names) {
       const explicit = prefs.get(name);
       if (explicit !== undefined) q = Math.max(q ?? -1, explicit);
     }
-    if (q === undefined && prefs.has('*')) q = prefs.get('*');
+    const isExplicit = q !== undefined;
+    if (!isExplicit && prefs.has('*')) q = prefs.get('*');
     if (q === undefined || q <= 0) continue;
-    if (!best || q > best.q) best = { encoding: candidate.encoding, q };
+    if (!best || q > best.q || (q === best.q && isExplicit && !best.explicit)) {
+      best = { encoding: candidate.encoding, q, explicit: isExplicit };
+    }
   }
   return best?.encoding ?? null;
 }

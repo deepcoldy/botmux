@@ -2,8 +2,12 @@ import { describe, it, expect, afterEach, afterAll, beforeAll, vi } from 'vitest
 import { createServer, type Server } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { homedir } from 'node:os';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { WebSocket } from './helpers/node-ws.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
+import { realTmuxBinary } from './helpers/tmux-fence.js';
 
 // 平台绑定读的是 ~/.botmux/platform.json；测试要能自由开关「已绑定/未绑定」，所以
 // 把底层 secure-host-file 打桩。默认返回 null = 未绑定。
@@ -24,7 +28,9 @@ import { parseCookie } from '../src/dashboard/auth.js';
 import { localPeerRequestAllowed } from '../src/dashboard/local-peer.js';
 
 // 宿主网页终端（管理 → 终端）：owner-only 可写 shell 的鉴权、干净登录环境、二进制线协议、
-// 背压与 tmux attach。node-pty 起真实 shell，Node（vitest）与 Bun（bun test）两条腿都跑。
+// 背压与 tmux attach。真实终端由 Bun.Terminal 提供，因此在 Bun 腿执行。
+
+const describeBun = describe.runIf(isBunRuntime());
 
 const TOKEN = 'test-admin-token';
 const MACHINE_ID = 'ff27a1b1e45b4504';
@@ -63,6 +69,8 @@ function startHarness(extra: {
   tmuxArgs?: string[];
   describeManagedTmuxSession?: (n: string) => string | undefined;
   localPeerIdentity?: boolean;
+  fixedSizePollMs?: number;
+  readManagedSize?: (...args: any[]) => Promise<any>;
 } = {}): Promise<Harness> {
   const { localPeerIdentity, ...mgrExtra } = extra;
   const mgr = createHostTerminalManager({
@@ -193,7 +201,7 @@ afterEach(() => {
   unbindPlatform();
 });
 
-describe('host-terminal HTTP', () => {
+describeBun('host-terminal HTTP', () => {
   it('creates, lists and closes a login shell', async () => {
     harness = await startHarness();
     const id = await createShell(harness, { cols: 100, rows: 30 });
@@ -233,7 +241,7 @@ describe('host-terminal HTTP', () => {
   });
 });
 
-describe('host-terminal WebSocket auth', () => {
+describeBun('host-terminal WebSocket auth', () => {
   it('rejects WS without the management cookie, accepts with it', async () => {
     harness = await startHarness();
     const id = await createShell(harness);
@@ -289,7 +297,7 @@ describe('host-terminal WebSocket auth', () => {
  * 与机器主人等能力），那里进来的人在本机就是 legacy 管理身份——终端页提示文案按这个现状写，
  * 下面最后一条用例把它钉住。
  */
-describe('host-terminal WS 独立安全边界（不吃 t- 子域、不吃平台注入身份）', () => {
+describeBun('host-terminal WS 独立安全边界（不吃 t- 子域、不吃平台注入身份）', () => {
   it('t- Origin + 注入的活跃 cookie + platform owner role → 拒绝', async () => {
     harness = await startHarness();
     const id = await createShell(harness);
@@ -352,7 +360,7 @@ describe('host-terminal WS 独立安全边界（不吃 t- 子域、不吃平台�
   });
 });
 
-describe('host-terminal login environment', () => {
+describeBun('host-terminal login environment', () => {
   it('builds an sshd-style env: identity + TERM + locale passthrough, nothing else', () => {
     const env = hostLoginEnv('/bin/zsh', {
       PATH: '/opt/daemon/bin:/usr/bin',
@@ -444,7 +452,7 @@ describe('host-terminal login environment', () => {
   });
 });
 
-describe('host-terminal wire protocol', () => {
+describeBun('host-terminal wire protocol', () => {
   it('sends hello as a text frame, then output as binary frames; input is binary', async () => {
     harness = await startHarness();
     const id = await createShell(harness, { cols: 90, rows: 20 });
@@ -573,7 +581,7 @@ describe('host-terminal wire protocol', () => {
   });
 });
 
-describe('host-terminal backpressure', () => {
+describeBun('host-terminal backpressure', () => {
   // 结束标记用算术展开：命令行回显里是 `$((6*7))`，只有真跑完才会出现 FLOOD-42-DONE。
   const FLOOD = 'head -c 6000000 /dev/zero | tr "\\0" x; echo; echo FLOOD-$((6*7))-DONE\r';
 
@@ -623,7 +631,7 @@ const hasTmux = (() => {
   try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; }
 })();
 
-describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
+describe.runIf(isBunRuntime() && hasTmux)('host-terminal tmux attach', () => {
   const socket = `botmux-host-terminal-test-${process.pid}`;
   const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, ...args], {
     env: { ...process.env, TMUX: '' },
@@ -647,6 +655,62 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
       if (Date.now() - started > 10_000) throw new Error(`no tmux client attached to ${session}`);
       await new Promise(r => setTimeout(r, 50));
     }
+  }
+
+  async function waitUntil(predicate: () => boolean | Promise<boolean>, label: string): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    while (!(await predicate())) {
+      if (Date.now() > deadline) throw new Error(`timeout waiting for ${label}`);
+      await new Promise(r => setTimeout(r, 20));
+    }
+  }
+
+  /** 在真实 tmux 命令前精确注入一次故障；不依赖生产代码是否提供测试专用钩子。 */
+  function installTmuxFault(mode: 'hold' | 'hold-resize' | 'fail' | 'fail-resize') {
+    const dir = mkdtempSync(join(tmpdir(), `botmux-host-terminal-${mode}-`));
+    const gate = join(dir, 'gate');
+    const started = join(dir, 'started');
+    const hold = join(dir, 'hold');
+    const wrapper = join(dir, 'tmux');
+    // Resolve the real binary before prepending the wrapper. Never strip one
+    // PATH component and re-resolve `tmux`: a session identity dir can make that
+    // resolve back to this script and fork recursively until the host wedges.
+    const realTmux = realTmuxBinary();
+    if (!realTmux) throw new Error('real tmux is required for host-terminal fault injection');
+    const command = mode.endsWith('-resize') ? 'resize-window' : 'display-message';
+    const holding = mode.startsWith('hold');
+    writeFileSync(wrapper, `#!/bin/sh
+printf '%s\\n' "$*" >> '${dir}/commands'
+if [ -f '${gate}' ]; then
+  case " $* " in
+    *' ${command} '*)
+      rm -f '${gate}'
+      touch '${started}'
+      ${holding ? `while [ -f '${hold}' ]; do sleep 0.05; done` : `echo 'injected tmux failure' >&2; exit 1`}
+      ;;
+  esac
+fi
+if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = '${wrapper}' ]; then
+  echo 'recursive host-terminal tmux wrapper refused' >&2
+  exit 97
+fi
+BOTMUX_TEST_TMUX_WRAPPER_ACTIVE='${wrapper}'
+export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+exec ${JSON.stringify(realTmux)} "$@"
+`);
+    chmodSync(wrapper, 0o755);
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${dir}:${oldPath ?? ''}`;
+    return {
+      arm() { writeFileSync(gate, '1'); if (holding) writeFileSync(hold, '1'); },
+      started: () => existsSync(started),
+      release() { rmSync(hold, { force: true }); },
+      commands: () => existsSync(join(dir, 'commands')) ? readFileSync(join(dir, 'commands'), 'utf8') : '',
+      cleanup() {
+        process.env.PATH = oldPath;
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
   }
 
   it('lists user sessions before botmux-managed ones, with managed titles', async () => {
@@ -678,6 +742,310 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     expect(await waitForClient('bmx-12345678')).toContain('ignore-size');
   });
 
+  it('replays the native grid first, then fits the managed pane and broadcasts the confirmed size', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    tmux('send-keys', '-t', 'bmx-12345678', "printf '\\033[2J\\033[H\\033[38;1H\\033[7mMODEL-SELECTED\\033[0m'", 'Enter');
+    harness = await startHarness({ tmuxArgs: ['-L', socket] });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.terminal).toMatchObject({ cols: 100, rows: 41, fixedSize: true });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    await c.waitFor(() => c.text().includes('MODEL-SELECTED'), 'bottom model selection');
+    const follower = client(wsUrl(harness, created.json.terminal.id));
+    await follower.opened();
+    c.control({ t: 'resize', cols: 60, rows: 16 });
+    for (const viewer of [c, follower]) {
+      await viewer.waitFor(() => viewer.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'confirmed managed grid');
+    }
+    const dimensions = () => tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim();
+    expect(dimensions()).toBe('60x15');
+
+    tmux('set-option', '-t', 'bmx-12345678', 'status', '2');
+    try {
+      c.control({ t: 'resize', cols: 182, rows: 62 });
+      await follower.waitFor(() => follower.controls.some((m: any) => m.t === 'size' && m.cols === 182 && m.rows === 62), 'expanded grid');
+      expect(dimensions()).toBe('182x60');
+
+      follower.control({ t: 'visibility', hidden: true });
+      follower.control({ t: 'resize', cols: 40, rows: 12 });
+      // 同一 WS 上的输入是处理完成的哨兵。后台 resize 即使到达也不能接管尺寸。
+      follower.input('printf "BACKGROUND-%s\\n" READY\r');
+      await c.waitFor(() => c.text().includes('BACKGROUND-READY'), 'processed background input');
+      expect(dimensions()).toBe('182x60');
+    } finally {
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+    }
+  });
+
+  it.each([{ json: false }, { json: true }])('applies a managed resize before user input (json=$json)', async ({ json }) => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+    harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 100_000 });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    c.control({ t: 'resize', cols: 60, rows: 16 });
+    const command = "printf 'SIZE-''BEGIN\\n'; stty size; printf 'SIZE-''END\\n';\r";
+    if (json) c.control({ t: 'in', d: Buffer.from(command).toString('base64') });
+    else c.input(command);
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'resize confirmation');
+    await c.waitFor(() => c.text().includes('SIZE-END'), 'stty completed');
+    const plain = c.text().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    const answer = plain.match(/SIZE-BEGIN[\s\S]*?(\d+)\s+(\d+)[\s\S]*?SIZE-END/);
+    expect(answer?.slice(1)).toEqual(['15', '60']);
+  });
+
+  it('falls back to the latest still-visible request when a newer client hides', async () => {
+    const fault = installTmuxFault('hold');
+    try {
+      tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+      harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 100_000 });
+      const created = await request(harness.base, 'POST', '/api/host-terminal', {
+        target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+      });
+      const a = client(wsUrl(harness, created.json.terminal.id));
+      const b = client(wsUrl(harness, created.json.terminal.id));
+      await Promise.all([a.opened(), b.opened()]);
+      fault.arm();
+      a.control({ t: 'resize', cols: 60, rows: 16 });
+      await waitUntil(fault.started, 'A probe held by tmux');
+      b.control({ t: 'resize', cols: 40, rows: 12 });
+      b.control({ t: 'visibility', hidden: true });
+      fault.release();
+      await a.waitFor(() => a.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'visible A wins');
+      expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim()).toBe('60x15');
+    } finally {
+      fault.release();
+      harness?.mgr.shutdown();
+      harness = null;
+      fault.cleanup();
+    }
+  });
+
+  it('restores the previous visible intent when the selected request hides mid-resize', async () => {
+    const fault = installTmuxFault('hold-resize');
+    try {
+      tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+      harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 100_000 });
+      const created = await request(harness.base, 'POST', '/api/host-terminal', {
+        target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+      });
+      const a = client(wsUrl(harness, created.json.terminal.id));
+      const b = client(wsUrl(harness, created.json.terminal.id));
+      await Promise.all([a.opened(), b.opened()]);
+      a.control({ t: 'resize', cols: 60, rows: 16 });
+      await a.waitFor(() => a.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'initial A fit');
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const confirmationsBefore = a.controls.length;
+      fault.arm();
+      b.control({ t: 'resize', cols: 40, rows: 12 });
+      await waitUntil(fault.started, 'B resize-window held by tmux');
+      b.control({ t: 'visibility', hidden: true });
+      fault.release();
+      await a.waitFor(() => a.controls.slice(confirmationsBefore)
+        .some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'A restored after B hid');
+      expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim()).toBe('60x15');
+    } finally {
+      fault.release();
+      harness?.mgr.shutdown();
+      harness = null;
+      fault.cleanup();
+    }
+  });
+
+  it('reselects the latest visible intent before releasing queued user input', async () => {
+    const fault = installTmuxFault('hold');
+    try {
+      tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+      harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 100_000 });
+      const created = await request(harness.base, 'POST', '/api/host-terminal', {
+        target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+      });
+      const a = client(wsUrl(harness, created.json.terminal.id));
+      const b = client(wsUrl(harness, created.json.terminal.id));
+      await Promise.all([a.opened(), b.opened()]);
+      a.control({ t: 'resize', cols: 60, rows: 16 });
+      await a.waitFor(() => a.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'initial A fit');
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const bControlsBefore = b.controls.length;
+      const commandsBefore = fault.commands().length;
+      fault.arm();
+      b.control({ t: 'resize', cols: 40, rows: 12 });
+      await waitUntil(fault.started, 'B first probe held by tmux');
+      b.control({ t: 'visibility', hidden: true });
+      // reply 绕过用户输入屏障；先证明 hidden 已被服务端处理，再快速 visible。
+      b.control({ t: 'reply', data: "printf 'HIDDEN-''ACK\\n';\r" });
+      await b.waitFor(() => b.text().includes('HIDDEN-ACK'), 'hidden visibility processed');
+      b.control({ t: 'visibility', hidden: false });
+      b.input("printf 'VISIBLE-''BEGIN\\n'; stty size; printf 'VISIBLE-''END\\n';\r");
+      fault.release();
+      await b.waitFor(() => b.controls.slice(bControlsBefore)
+        .some((m: any) => m.t === 'size' && m.cols === 40 && m.rows === 12), 'visible B confirmed');
+      await b.waitFor(() => b.text().includes('VISIBLE-END'), 'visible B input completed');
+      const plain = b.text().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      const answer = plain.match(/VISIBLE-BEGIN[\s\S]*?(\d+)\s+(\d+)[\s\S]*?VISIBLE-END/);
+      expect(answer?.slice(1)).toEqual(['11', '40']);
+      expect(fault.commands().slice(commandsBefore)).not.toContain('-x 60 -y 15');
+      expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim()).toBe('40x11');
+    } finally {
+      fault.release();
+      harness?.mgr.shutdown();
+      harness = null;
+      fault.cleanup();
+    }
+  });
+
+  it.each([{ close: false }, { close: true }])('does not execute a request invalidated during its first probe (close=$close)', async ({ close }) => {
+    const fault = installTmuxFault('hold');
+    try {
+      tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+      harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 100_000 });
+      const created = await request(harness.base, 'POST', '/api/host-terminal', {
+        target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+      });
+      const a = client(wsUrl(harness, created.json.terminal.id));
+      const b = client(wsUrl(harness, created.json.terminal.id));
+      await Promise.all([a.opened(), b.opened()]);
+      a.control({ t: 'resize', cols: 60, rows: 16 });
+      await a.waitFor(() => a.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'initial A fit');
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const commandsBefore = fault.commands().length;
+      const bControlsBefore = b.controls.length;
+      fault.arm();
+      b.control({ t: 'resize', cols: 40, rows: 12 });
+      await waitUntil(fault.started, 'B first probe held by tmux');
+      if (close) {
+        b.close();
+        await waitUntil(async () => {
+          const listed = await request(harness!.base, 'GET', '/api/host-terminal');
+          return listed.json.terminals[0]?.clients === 1;
+        }, 'B detached before probe release');
+      } else {
+        b.control({ t: 'visibility', hidden: true });
+      }
+      fault.release();
+      if (!close) {
+        await b.waitFor(() => b.controls.slice(bControlsBefore)
+          .some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'invalidated B gets current grid');
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      expect(fault.commands().slice(commandsBefore)).not.toContain('resize-window');
+      expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim()).toBe('60x15');
+    } finally {
+      fault.release();
+      harness?.mgr.shutdown();
+      harness = null;
+      fault.cleanup();
+    }
+  });
+
+  it.each([{ mode: 'fail' as const }, { mode: 'fail-resize' as const }])('retries a still-visible managed fit after a transient failure ($mode)', async ({ mode }) => {
+    const fault = installTmuxFault(mode);
+    let requestFailed = false;
+    try {
+      tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+      harness = await startHarness({
+        tmuxArgs: ['-L', socket], fixedSizePollMs: 50,
+        readManagedSize: async () => requestFailed
+          ? { ok: true, stdout: tmux('display-message', '-p', '-t', '=bmx-12345678:', '#{window_id} #{window_width} #{window_height} #{status}') }
+          : { ok: false, stdout: '' },
+      });
+      const created = await request(harness.base, 'POST', '/api/host-terminal', {
+        target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+      });
+      const c = client(wsUrl(harness, created.json.terminal.id));
+      await c.opened();
+      fault.arm();
+      c.control({ t: 'resize', cols: 60, rows: 16 });
+      await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 100 && m.rows === 41), 'failed request restores old grid');
+      requestFailed = true;
+      await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 60 && m.rows === 16), 'poll retries the visible fit');
+      expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim()).toBe('60x15');
+    } finally {
+      requestFailed = true;
+      harness?.mgr.shutdown();
+      harness = null;
+      fault.cleanup();
+    }
+  });
+
+  it('rejects an oversized managed grid instead of silently cropping it', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '1100', '-y', '40');
+    harness = await startHarness({ tmuxArgs: ['-L', socket] });
+    const result = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(result.status).toBe(409);
+    expect(result.json.error).toBe('tmux_size_unavailable');
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}').trim()).toBe('1100');
+  });
+
+  it('follows a native window resize after open and broadcasts the new fixed grid', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 80 });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.terminal).toMatchObject({ cols: 100, rows: 41, fixedSize: true });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    c.controls.length = 0;
+    // 查看器打开之后，worker / 用户把托管窗口从 100x40 改成 120x45。
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '120', '-y', '45');
+    await c.waitFor(
+      () => c.controls.some((m: any) => m.t === 'size' && m.cols === 120 && m.rows === 46),
+      'followed native resize to 120x46',
+      10_000,
+    );
+    // ignore-size 仍生效：网页 attach PTY 跟随变大，但不反向改动托管窗口。
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}x#{window_height}').trim()).toBe('120x45');
+  });
+
+  it('serializes slow size polls so an older read cannot overlap and overwrite a newer grid', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    let calls = 0;
+    let resolveSlow: ((v: { ok: boolean; stdout: string }) => void) | null = null;
+    const readManagedSize = vi.fn(() => {
+      calls++;
+      if (calls === 1) {
+        // 第一轮故意卡住，模拟超过轮询间隔 / 查询超时的慢查询。
+        return new Promise<{ ok: boolean; stdout: string }>(resolve => { resolveSlow = resolve; });
+      }
+      return Promise.resolve({ ok: true, stdout: '@1 120 45 on' });
+    });
+    harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 20, readManagedSize });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    // 等第一轮慢查询进入飞行；随后跨越多个轮询间隔，in-flight 守卫必须让查询不重叠。
+    await vi.waitFor(() => expect(readManagedSize).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await new Promise(r => setTimeout(r, 260));
+    expect(readManagedSize).toHaveBeenCalledTimes(1);
+    // 慢旧查询最终返回 140x50（140x51）：此时没有更新的一轮，它是唯一观测，会生效；
+    // 关键是重叠被杜绝——下面放行后下一轮读到新尺寸 120x45 并收敛，不会再被旧值覆盖。
+    resolveSlow?.({ ok: true, stdout: '@1 140 50 on' });
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 140 && m.rows === 51), 'slow poll applies', 5_000);
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 120 && m.rows === 46), 'next poll converges', 5_000);
+    const sizes = c.controls.filter((m: any) => m.t === 'size').map((m: any) => `${m.cols}x${m.rows}`);
+    expect(sizes[sizes.length - 1]).toBe('120x46');
+    c.close();
+  });
+
   it('attaches with -E so the clean web client env never rewrites the session environment', async () => {
     tmux('set-environment', '-t', 'demo', 'SSH_AUTH_SOCK', '/tmp/agent.sock');
     harness = await startHarness({ tmuxArgs: ['-L', socket] });
@@ -690,7 +1058,7 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
   });
 });
 
-describe('host-terminal JSON text frame mode', () => {
+describeBun('host-terminal JSON text frame mode', () => {
   it('sends only text JSON frames when ?enc=json is negotiated and executes base64 input', async () => {
     harness = await startHarness();
     const id = await createShell(harness);

@@ -4,20 +4,25 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import {
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
   BRIDGE_NO_REPLY_SENTINEL_LEGACY,
+  BRIDGE_NEEDS_INPUT_SENTINEL,
   buildBridgeSendMarkerContent,
   buildBridgeSendPreviewText,
   bridgeGateInputForTurn,
   bridgePostText,
   composeFailedBridgeFallbackContent,
+  containsMemoryCitationTag,
   hasUserVisibleText,
   isBridgeSendCompletionNarration,
   isBridgeNothingToSendFinal,
+  parseTrailingBridgeNeedsInput,
   shouldEmitEmptyCompletedBridgeFallback,
   shouldEmitFailedBridgeFallback,
   shouldSuppressStructuredFallback,
   shouldSuppressBridgeEmit,
   structuredFallbackKind,
   stripTrailingBridgeSentinelLine,
+  stripTrailingMemoryCitation,
+  stripTrailingMemoryCitationAndSentinel,
   stripTrailingOaiMemoryCitation,
   type BridgeSendMarker,
 } from '../src/services/bridge-fallback-gate.js';
@@ -41,16 +46,18 @@ const markerForContent = (sentAtMs: number, content: string): BridgeSendMarker =
   } as BridgeSendMarker;
 };
 
-const memoryCitation = (lineEnding = '\n', rolloutIds = '019c1234') => [
-  '<oai-mem-citation>',
+const memoryCitation = (lineEnding = '\n', rolloutIds = '019c1234', tag = 'oai-mem-citation') => [
+  `<${tag}>`,
   '<citation_entries>',
   'MEMORY.md:10-12|note=[routing context]',
   '</citation_entries>',
   '<rollout_ids>',
   rolloutIds,
   '</rollout_ids>',
-  '</oai-mem-citation>',
+  `</${tag}>`,
 ].join(lineEnding);
+
+const TRAE_MEMORY_CITATION = 'trae-mem-citation';
 
 describe('stripTrailingOaiMemoryCitation', () => {
   it('strips only a complete citation suffix and its separator', () => {
@@ -110,6 +117,247 @@ describe('stripTrailingOaiMemoryCitation', () => {
     const malformed = `<oai-mem-citation><citation_entries>${repeatedCandidates}`
       + '<rollout_ids>missing final envelope';
     expect(stripTrailingOaiMemoryCitation(malformed)).toBe(malformed);
+  });
+});
+
+describe('stripTrailingMemoryCitation for <trae-mem-citation> (TRAE 0.223.0+)', () => {
+  it('strips a complete trailing trae block and its blank-line separator', () => {
+    const trae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+    expect(stripTrailingOaiMemoryCitation(`Visible answer.\n\n${trae}`)).toBe('Visible answer.');
+    expect(stripTrailingOaiMemoryCitation(trae)).toBe('');
+  });
+
+  it('accepts CRLF, trailing whitespace, and an empty rollout_ids section', () => {
+    const trae = memoryCitation('\r\n', '', TRAE_MEMORY_CITATION);
+    expect(stripTrailingOaiMemoryCitation(`Visible answer.\r\n\r\n${trae}\r\n  `))
+      .toBe('Visible answer.');
+  });
+
+  it('preserves trae blocks in the middle, fenced examples, and inline mentions', () => {
+    const trae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+
+    const middle = `${trae}\n\nMore visible prose.`;
+    expect(stripTrailingOaiMemoryCitation(middle)).toBe(middle);
+
+    const fenced = `Example:\n\n\`\`\`xml\n${trae}\n\`\`\``;
+    expect(stripTrailingOaiMemoryCitation(fenced)).toBe(fenced);
+
+    const inline = `answer ${trae}`;
+    expect(stripTrailingOaiMemoryCitation(inline)).toBe(inline);
+  });
+
+  it('preserves malformed and incomplete trae blocks', () => {
+    const missingRollouts = '<trae-mem-citation>\n<citation_entries>x</citation_entries>\n</trae-mem-citation>';
+    expect(stripTrailingOaiMemoryCitation(missingRollouts)).toBe(missingRollouts);
+
+    const unclosed = '<trae-mem-citation>\n<citation_entries>x</citation_entries>\n<rollout_ids>';
+    expect(stripTrailingOaiMemoryCitation(unclosed)).toBe(unclosed);
+
+    const missingEntries = '<trae-mem-citation>\n<rollout_ids>x</rollout_ids>\n</trae-mem-citation>';
+    expect(stripTrailingOaiMemoryCitation(missingEntries)).toBe(missingEntries);
+  });
+
+  it('never matches cross-family open/close tag pairs', () => {
+    const crossOpenOaiCloseTrae = [
+      '<oai-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '<rollout_ids>y</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(`Answer.\n\n${crossOpenOaiCloseTrae}`)).toBe(
+      `Answer.\n\n${crossOpenOaiCloseTrae}`,
+    );
+
+    const crossOpenTraeCloseOai = [
+      '<trae-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '<rollout_ids>y</rollout_ids>',
+      '</oai-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(`Answer.\n\n${crossOpenTraeCloseOai}`)).toBe(
+      `Answer.\n\n${crossOpenTraeCloseOai}`,
+    );
+  });
+
+  it('continues to the next family when the earlier family candidate is not a valid suffix', () => {
+    // The loop must try each family instead of bailing on the first miss. An
+    // inline earlier-family mention (fails the line-boundary rule) followed by
+    // a valid trailing block of the later family still gets that block removed.
+    const trailingTrae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+    const inlineOaiThenTrae = `Answer line.\n\nAs noted <oai-mem-citation> inline.\n\n${trailingTrae}`;
+    expect(stripTrailingOaiMemoryCitation(inlineOaiThenTrae))
+      .toBe('Answer line.\n\nAs noted <oai-mem-citation> inline.');
+
+    // A line-boundary but malformed oai block (missing rollout_ids) fails the
+    // strict suffix regex; the valid trailing trae block is still stripped and
+    // the malformed oai block is preserved verbatim.
+    const malformedOai = [
+      '<oai-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '</oai-mem-citation>',
+    ].join('\n');
+    const malformedOaiThenTrae = `${malformedOai}\n\n${trailingTrae}`;
+    expect(stripTrailingOaiMemoryCitation(malformedOaiThenTrae)).toBe(malformedOai);
+  });
+
+  it('stops each trae section at its first closing tag', () => {
+    const extraCitationText = [
+      '<trae-mem-citation>',
+      '<citation_entries>first</citation_entries>',
+      'visible text after the first closing tag',
+      '<citation_entries>second</citation_entries>',
+      '<rollout_ids>019c1234</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(extraCitationText)).toBe(extraCitationText);
+
+    const extraRolloutText = [
+      '<trae-mem-citation>',
+      '<citation_entries>entry</citation_entries>',
+      '<rollout_ids>first</rollout_ids>',
+      'visible text after the first closing tag',
+      '<rollout_ids>second</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(stripTrailingOaiMemoryCitation(extraRolloutText)).toBe(extraRolloutText);
+  });
+
+  it('handles a large malformed trae suffix without combinatorial backtracking', () => {
+    const repeatedCandidates = '</citation_entries><citation_entries>x'.repeat(25_000);
+    const malformed = `<trae-mem-citation><citation_entries>${repeatedCandidates}`
+      + '<rollout_ids>missing final envelope';
+    expect(stripTrailingOaiMemoryCitation(malformed)).toBe(malformed);
+  });
+
+  it('is a no-op for text that only mentions the new tag name in prose', () => {
+    const prose = 'TRAE uses the <trae-mem-citation> envelope name in 0.223.0.';
+    expect(stripTrailingOaiMemoryCitation(prose)).toBe(prose);
+  });
+});
+
+describe('stripTrailingMemoryCitation stacked trailing envelopes and conservative boundaries (#5562)', () => {
+  const oaiA = memoryCitation('\n', '019c1111');
+  const oaiB = memoryCitation('\n', '019c2222');
+  const traeA = memoryCitation('\n', '019c3333', TRAE_MEMORY_CITATION);
+  const traeB = memoryCitation('\n', '019c4444', TRAE_MEMORY_CITATION);
+
+  it('strips stacked consecutive trailing envelopes separated by newlines or blank lines', () => {
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${traeA}\n${traeB}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${traeA}\n\n${traeB}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${oaiA}\n${oaiB}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${oaiA}\n\n${oaiB}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${oaiA}\n${traeA}\n\n${oaiB}\n`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${traeA}\n\n${oaiA}`)).toBe('Answer.');
+    expect(stripTrailingOaiMemoryCitation(`Answer.\r\n\r\n${traeA.replace(/\n/g, '\r\n')}\r\n\r\n${oaiA.replace(/\n/g, '\r\n')}\r\n  `))
+      .toBe('Answer.');
+  });
+
+  it('strips adjacent stacked trailing envelopes without newlines when the run starts at a line boundary', () => {
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${traeA}${traeB}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${oaiA}${oaiB}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${oaiA}${traeA}`)).toBe('Answer.');
+    expect(stripTrailingMemoryCitation(`Answer.\n\n${traeA}   ${oaiA}\n\n${traeB}`)).toBe('Answer.');
+  });
+
+  it('reduces stacked envelope-only inputs to empty string', () => {
+    expect(stripTrailingMemoryCitation(`${traeA}\n${traeB}`)).toBe('');
+    expect(stripTrailingMemoryCitation(`${oaiA}\n\n${traeA}`)).toBe('');
+    expect(stripTrailingMemoryCitation(`${traeA}${oaiA}`)).toBe('');
+    expect(stripTrailingMemoryCitation(`\n\n${oaiA}${traeA}\n  `)).toBe('');
+  });
+
+  it('strictly preserves mid-body, inline, indented, malformed, and orphan-tag text', () => {
+    // Mid-body envelope followed by visible prose + trailing stacked envelopes:
+    // only the trailing envelopes are stripped; the mid-body envelope survives.
+    expect(stripTrailingMemoryCitation(`Before.\n\n${traeA}\n\nMiddle prose.\n\n${oaiA}\n${traeB}`))
+      .toBe(`Before.\n\n${traeA}\n\nMiddle prose.`);
+
+    // Inline adjacent envelopes do not start at a line boundary and stay intact.
+    const inlineAdjacent = `answer ${oaiA}${traeA}`;
+    expect(stripTrailingMemoryCitation(inlineAdjacent)).toBe(inlineAdjacent);
+
+    // Inline pair on line 1 followed by a valid line-boundary trailing block:
+    // only the valid line-boundary trailing block is stripped.
+    expect(stripTrailingMemoryCitation(`answer ${oaiA}${traeA}\n\n${traeB}`))
+      .toBe(`answer ${oaiA}${traeA}`);
+
+    // Indented block (e.g. code block) does not start at column 0 and stops stripping.
+    const indented = `Answer.\n\n${oaiA}\n  ${traeA}`;
+    expect(stripTrailingMemoryCitation(indented)).toBe(indented);
+
+    // Cross-family malformed block adjacent before a valid block on the same line:
+    // the run never reaches a valid line boundary, so the whole line stays intact.
+    const crossMalformed = [
+      '<oai-mem-citation>',
+      '<citation_entries>x</citation_entries>',
+      '<rollout_ids>y</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    const crossAdjacent = `Answer.\n\n${crossMalformed}${traeA}`;
+    expect(stripTrailingMemoryCitation(crossAdjacent)).toBe(crossAdjacent);
+
+    // Orphan closing tags remain untouched by the conservative suffix stripper
+    // (CoT and recovery gates handle them via fail-closed residual detection).
+    const orphanTrae = 'Visible answer.\n\n</trae-mem-citation>';
+    expect(stripTrailingMemoryCitation(orphanTrae)).toBe(orphanTrae);
+    const orphanOai = 'Visible answer.\n\n</oai-mem-citation>';
+    expect(stripTrailingMemoryCitation(orphanOai)).toBe(orphanOai);
+  });
+
+  it('stays linear on deeply stacked valid envelopes and large closed malformed inputs', () => {
+    const manyValid = `Answer.\n\n${Array.from({ length: 200 }, (_, i) => (i % 2 === 0 ? oaiA : traeA)).join('\n')}`;
+    expect(stripTrailingMemoryCitation(manyValid)).toBe('Answer.');
+
+    const repeatedCandidates = '</citation_entries><citation_entries>x'.repeat(25_000);
+    const malformedClosed = `<trae-mem-citation><citation_entries>${repeatedCandidates}`
+      + '<rollout_ids>missing</trae-mem-citation>';
+    expect(stripTrailingMemoryCitation(malformedClosed)).toBe(malformedClosed);
+  });
+});
+
+describe('containsMemoryCitationTag (#5562)', () => {
+  it('detects both open and close tags of either family regardless of casing or whitespace', () => {
+    expect(containsMemoryCitationTag('<oai-mem-citation>')).toBe(true);
+    expect(containsMemoryCitationTag('</oai-mem-citation>')).toBe(true);
+    expect(containsMemoryCitationTag('<trae-mem-citation>')).toBe(true);
+    expect(containsMemoryCitationTag('</trae-mem-citation>')).toBe(true);
+    expect(containsMemoryCitationTag('Visible answer.\n\n</trae-mem-citation>')).toBe(true);
+    expect(containsMemoryCitationTag('Visible answer.\n\n</OAI-MEM-CITATION>')).toBe(true);
+    expect(containsMemoryCitationTag('prefix </trae-mem-citation > suffix')).toBe(true);
+    expect(containsMemoryCitationTag('<trae-mem-citation/>')).toBe(true);
+    expect(containsMemoryCitationTag('<oai-mem-citation attr="1">')).toBe(true);
+    expect(containsMemoryCitationTag('truncated <trae-mem-citation')).toBe(true);
+    expect(containsMemoryCitationTag('truncated </oai-mem-citation')).toBe(true);
+  });
+
+  it('ignores plain prose without angle brackets and unrelated tags', () => {
+    expect(containsMemoryCitationTag('Mentioning oai-mem-citation and trae-mem-citation in prose.')).toBe(false);
+    expect(containsMemoryCitationTag('<div>hello</div>')).toBe(false);
+    expect(containsMemoryCitationTag('<oai-mem-citation-extra>')).toBe(false);
+    expect(containsMemoryCitationTag('')).toBe(false);
+  });
+});
+
+describe('stripTrailingMemoryCitationAndSentinel (#5562)', () => {
+  const oai = memoryCitation('\n', '019c1111');
+  const trae = memoryCitation('\n', '019c2222', TRAE_MEMORY_CITATION);
+
+  it('peels alternating trailing citations and sentinel lines until visible prose remains', () => {
+    expect(stripTrailingMemoryCitationAndSentinel(`Visible.\n\n${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`))
+      .toBe('Visible.');
+    expect(stripTrailingMemoryCitationAndSentinel(`Visible.\n\n${oai}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`))
+      .toBe('Visible.');
+    expect(stripTrailingMemoryCitationAndSentinel(`Visible.\n\n${BRIDGE_NO_REPLY_SENTINEL_LEGACY}\n${oai}${trae}`))
+      .toBe('Visible.');
+    expect(stripTrailingMemoryCitationAndSentinel(`${oai}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n${trae}`))
+      .toBe('');
+  });
+
+  it('keeps mid-body envelopes and orphan tags intact while still stripping a trailing sentinel', () => {
+    expect(stripTrailingMemoryCitationAndSentinel(`First.\n\n${trae}\n\nSecond.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`))
+      .toBe(`First.\n\n${trae}\n\nSecond.`);
+    expect(stripTrailingMemoryCitationAndSentinel(`Visible.\n\n</trae-mem-citation>\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`))
+      .toBe('Visible.\n\n</trae-mem-citation>');
   });
 });
 
@@ -225,6 +473,154 @@ describe('stripTrailingBridgeSentinelLine', () => {
   });
 });
 
+describe('parseTrailingBridgeNeedsInput', () => {
+  it('accepts only a visible request followed by the standalone trailing token', () => {
+    expect(parseTrailingBridgeNeedsInput(`Rotate the token?\n${BRIDGE_NEEDS_INPUT_SENTINEL}`))
+      .toEqual({ needsInput: true, content: 'Rotate the token?' });
+    expect(parseTrailingBridgeNeedsInput(`Choose an option without a question mark\n\n  ${BRIDGE_NEEDS_INPUT_SENTINEL}  \n`))
+      .toEqual({ needsInput: true, content: 'Choose an option without a question mark' });
+    expect(parseTrailingBridgeNeedsInput(`Request\n${BRIDGE_NEEDS_INPUT_SENTINEL}\n${BRIDGE_NEEDS_INPUT_SENTINEL}`))
+      .toEqual({ needsInput: true, content: 'Request' });
+  });
+
+  it('does not infer input from prose, inline tokens, non-trailing tokens, or an empty request', () => {
+    for (const text of [
+      'Credentials were rejected. Should I rotate the token?',
+      `Routine log mentions ${BRIDGE_NEEDS_INPUT_SENTINEL} inline`,
+      `${BRIDGE_NEEDS_INPUT_SENTINEL}\nThis explanation makes the token non-trailing`,
+      BRIDGE_NEEDS_INPUT_SENTINEL,
+      ` \n${BRIDGE_NEEDS_INPUT_SENTINEL}`,
+    ]) {
+      expect(parseTrailingBridgeNeedsInput(text).needsInput).toBe(false);
+    }
+  });
+
+  it('does not reinterpret the existing silence sentinel as a request', () => {
+    const text = `Already sent the request\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+  });
+
+  it('citation-only metadata is not a visible request', () => {
+    expect(parseTrailingBridgeNeedsInput(`${memoryCitation()}\n${BRIDGE_NEEDS_INPUT_SENTINEL}`).needsInput).toBe(false);
+  });
+
+  describe.each(['oai-mem-citation', 'trae-mem-citation'])('memory trailers (%s)', tag => {
+    const request = 'Choose the target host.';
+    const signal = BRIDGE_NEEDS_INPUT_SENTINEL;
+    const citation = memoryCitation('\n', '019c1234', tag);
+
+    it('recognises a request before the citation and keeps the control token out of delivery', () => {
+      const text = `${request}\n${signal}\n\n${citation}`;
+      const parsed = parseTrailingBridgeNeedsInput(text);
+      expect(parsed).toEqual({ needsInput: true, content: request });
+      expect(bridgePostText(parsed.content, false)).toBe(request);
+      expect(isBridgeNothingToSendFinal(text)).toBe(false);
+    });
+
+    it('handles CRLF and stacked citation envelopes', () => {
+      const otherTag = tag === 'oai-mem-citation' ? 'trae-mem-citation' : 'oai-mem-citation';
+      const text = `${request}\r\n${signal}\r\n${memoryCitation('\r\n', '', tag)}\r\n`
+        + memoryCitation('\r\n', '019c5678', otherTag);
+      expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: true, content: request });
+    });
+
+    it('preserves the request line endings and trailing spaces', () => {
+      const multiline = 'First line.\r\nSecond line.  ';
+      const text = `${multiline}\r\n${signal}\r\n${memoryCitation('\r\n', '', tag)}`;
+      expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: true, content: multiline });
+    });
+
+    it('handles citations separating repeated needs-input lines', () => {
+      for (const text of [
+        `${request}\n${signal}\n${citation}\n${signal}`,
+        `${request}\n${signal}\n${citation}\n${signal}\n${citation}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: true, content: request });
+        expect(isBridgeNothingToSendFinal(text)).toBe(false);
+      }
+    });
+
+    it('does not interpret a signal before a later silence trailer', () => {
+      const narration = request.repeat(20);
+      const progress = { ...markerForContent(150, 'checking'), responseKind: 'progress' as const };
+      for (const silence of [BRIDGE_NOTHING_TO_SEND_SENTINEL, BRIDGE_NO_REPLY_SENTINEL_LEGACY]) {
+        for (const text of [
+          `${narration}\n${signal}\n${silence}`,
+          `${narration}\n${signal}\n${citation}\n${silence}`,
+          `${narration}\n${signal}\n${silence}\n${citation}`,
+          `${signal}\n${citation}\n${silence}`,
+        ]) {
+          const parsed = parseTrailingBridgeNeedsInput(text);
+          expect(parsed).toEqual({ needsInput: false, content: text });
+          expect(shouldSuppressBridgeEmit({
+            markTimeMs: 100, isLocal: true,
+            forwardLocalFinal: parsed.needsInput,
+            finalText: parsed.needsInput ? parsed.content : text,
+          }, 200, [progress], false, 'send')).toBe(true);
+        }
+      }
+    });
+
+    it('preserves an earlier silence trailer for the downstream send-marker gate', () => {
+      const progress = { ...markerForContent(150, 'checking'), responseKind: 'progress' as const };
+      for (const silence of [BRIDGE_NOTHING_TO_SEND_SENTINEL, BRIDGE_NO_REPLY_SENTINEL_LEGACY]) {
+        for (const lineEnding of ['\n', '\r\n']) {
+          const content = `${request}${lineEnding}${silence}`;
+          const text = `${content}${lineEnding}${signal}${lineEnding}${citation}`;
+          const parsed = parseTrailingBridgeNeedsInput(text);
+          expect(parsed).toEqual({ needsInput: true, content });
+          expect(shouldSuppressBridgeEmit({
+            markTimeMs: 100, isLocal: true,
+            forwardLocalFinal: parsed.needsInput, finalText: parsed.content,
+          }, 200, [progress], false, 'send')).toBe(true);
+        }
+      }
+    });
+
+    it('does not authorise a bare needs-input token surrounded by metadata', () => {
+      for (const text of [
+        `${signal}\n${citation}`,
+        `${citation}\n${signal}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: '' });
+      }
+    });
+
+    it('preserves malformed envelopes instead of treating their contents as a control signal', () => {
+      const otherTag = tag === 'oai-mem-citation' ? 'trae-mem-citation' : 'oai-mem-citation';
+      for (const text of [
+        `${request}\n${signal}\n</${tag}>`,
+        `${request}\n${signal}\n<${tag}>\n<citation_entries>x</citation_entries>\n</${tag}>`,
+        `${request}\n${signal}\n${citation.replace(`</${tag}>`, `</${otherTag}>`)}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+      }
+    });
+
+    it('does not turn prose or an inline token followed by metadata into a needs-input request', () => {
+      for (const text of [
+        `Should I choose a host?\n${citation}`,
+        `The log mentions ${signal} inline\n${citation}`,
+        `${signal}\nMore ordinary prose.\n${citation}`,
+        `${request}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n${citation}`,
+      ]) {
+        expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+      }
+    });
+
+    it('preserves a closed fenced example containing the token and citation', () => {
+      const text = `Example:\n\`\`\`text\n${request}\n${signal}\n${citation}\n\`\`\``;
+      expect(parseTrailingBridgeNeedsInput(text)).toEqual({ needsInput: false, content: text });
+    });
+
+    it('handles a large alternating trailer run without recursion', () => {
+      const trailers = Array.from({ length: 2_000 }, () => `${signal}\n${citation}`).join('\n');
+      expect(parseTrailingBridgeNeedsInput(`${request}\n${trailers}`))
+        .toEqual({ needsInput: true, content: request });
+    });
+  });
+});
+
 describe('bridgePostText (adopt sentinel contract — codex #791 blocker)', () => {
   it('non-adopt strips a trailing sentinel line (posts the prose)', () => {
     expect(bridgePostText(`Here is the answer.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`, false))
@@ -255,6 +651,33 @@ describe('bridgePostText (adopt sentinel contract — codex #791 blocker)', () =
     const finalText = `Visible fallback.\n\n${memoryCitation()}`;
     expect(bridgePostText(finalText, false)).toBe('Visible fallback.');
     expect(bridgePostText(finalText, true)).toBe('Visible fallback.');
+  });
+
+  it('removes trae-mem-citation metadata from fallback output in both modes', () => {
+    const finalText = `Visible fallback.\n\n${memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION)}`;
+    expect(bridgePostText(finalText, false)).toBe('Visible fallback.');
+    expect(bridgePostText(finalText, true)).toBe('Visible fallback.');
+  });
+
+  it('strips stacked trailing citations and citation-before-sentinel metadata according to adopt mode (#5562)', () => {
+    const oai = memoryCitation('\n', '019c1111');
+    const trae = memoryCitation('\n', '019c2222', TRAE_MEMORY_CITATION);
+
+    // Stacked trailing citations are stripped in both modes.
+    const stacked = `Visible fallback.\n\n${oai}\n${trae}`;
+    expect(bridgePostText(stacked, false)).toBe('Visible fallback.');
+    expect(bridgePostText(stacked, true)).toBe('Visible fallback.');
+
+    // Non-adopt peels trailing sentinel AND the now-exposed citation before it.
+    expect(bridgePostText(`Visible fallback.\n\n${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`, false))
+      .toBe('Visible fallback.');
+    expect(bridgePostText(`Visible fallback.\n\n${oai}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`, false))
+      .toBe('Visible fallback.');
+    expect(bridgePostText(`${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`, false)).toBe('');
+
+    // Adopt strips stacked trailing citations after the sentinel, while keeping the sentinel verbatim.
+    expect(bridgePostText(`Visible fallback.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${oai}\n${trae}`, true))
+      .toBe(`Visible fallback.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`);
   });
 
   it('treats whitespace and Unicode format controls as visually empty', () => {
@@ -288,6 +711,138 @@ describe('isBridgeNothingToSendFinal', () => {
     expect(isBridgeNothingToSendFinal('a normal reply')).toBe(false);
     expect(isBridgeNothingToSendFinal(undefined)).toBe(false);
     expect(isBridgeNothingToSendFinal('')).toBe(false);
+  });
+
+  it('accounts for a trailing trae-mem-citation envelope around the sentinel', () => {
+    const trae = memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION);
+    // Citation is appended after the sentinel: stripping it exposes the token.
+    expect(isBridgeNothingToSendFinal(`${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`)).toBe(true);
+    // Prose + sentinel + citation is still a real answer, not silence.
+    expect(isBridgeNothingToSendFinal(
+      `Answer.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`,
+    )).toBe(false);
+    // A citation-only final carries no sentinel and is not "nothing to send".
+    expect(isBridgeNothingToSendFinal(trae)).toBe(false);
+  });
+
+  it('classifies envelopes and orphan citation tags before or around the sentinel as silence when no prose remains (#5562)', () => {
+    const oai = memoryCitation('\n', '019c1111');
+    const trae = memoryCitation('\n', '019c2222', TRAE_MEMORY_CITATION);
+
+    // Single complete envelope before current or legacy sentinel.
+    expect(isBridgeNothingToSendFinal(`${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${oai}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${trae}\n\n${BRIDGE_NO_REPLY_SENTINEL_LEGACY}`)).toBe(true);
+
+    // Stacked / mixed / adjacent complete envelopes before or after sentinel.
+    expect(isBridgeNothingToSendFinal(`${oai}\n${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${trae}${oai}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${oai}\n\n${trae}`)).toBe(true);
+
+    // Sentinel sandwiched between envelopes, or envelope sandwiched between sentinels.
+    expect(isBridgeNothingToSendFinal(`${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${oai}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n${trae}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+
+    // Orphan closing / opening citation tags (both families, case-insensitive, optional whitespace) around sentinel.
+    expect(isBridgeNothingToSendFinal(`</trae-mem-citation>\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`</oai-mem-citation>\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n</trae-mem-citation>`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`</oai-mem-citation>\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n</trae-mem-citation>`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`<trae-mem-citation>\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n<oai-mem-citation>`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`  </TRAE-MEM-CITATION >  \r\n\r\n  ${BRIDGE_NOTHING_TO_SEND_SENTINEL}  \r\n`)).toBe(true);
+    expect(isBridgeNothingToSendFinal(`${trae}\n</oai-mem-citation>\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n${oai}`)).toBe(true);
+  });
+
+  it('never misclassifies visible prose, inline sentinels, citation-only finals, or truncated blocks as nothing-to-send (#5562)', () => {
+    const oai = memoryCitation('\n', '019c1111');
+    const trae = memoryCitation('\n', '019c2222', TRAE_MEMORY_CITATION);
+
+    // Visible prose in any position prevents silence classification.
+    expect(isBridgeNothingToSendFinal(`Visible answer.\n\n${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(false);
+    expect(isBridgeNothingToSendFinal(`${trae}\n\nVisible answer.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(false);
+    expect(isBridgeNothingToSendFinal(`Visible answer.\n\n</trae-mem-citation>\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`)).toBe(false);
+    expect(isBridgeNothingToSendFinal(`Visible answer.\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n</trae-mem-citation>`)).toBe(false);
+    expect(isBridgeNothingToSendFinal(`${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\nMore visible prose.`)).toBe(false);
+
+    // Removing an envelope or orphan tag must NEVER fuse split tokens into a fake sentinel.
+    expect(isBridgeNothingToSendFinal(`BOTMUX_${trae}NOTHING_TO_SEND`)).toBe(false);
+    expect(isBridgeNothingToSendFinal('BOTMUX_</trae-mem-citation>NOTHING_TO_SEND')).toBe(false);
+    expect(isBridgeNothingToSendFinal(`Explain ${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n\n${trae}`)).toBe(false);
+
+    // A sentinel mentioned only inside <citation_entries> is not a turn sentinel.
+    const sentinelInsideCitation = [
+      '<trae-mem-citation>',
+      '<citation_entries>',
+      BRIDGE_NOTHING_TO_SEND_SENTINEL,
+      '</citation_entries>',
+      '<rollout_ids>019c1234</rollout_ids>',
+      '</trae-mem-citation>',
+    ].join('\n');
+    expect(isBridgeNothingToSendFinal(sentinelInsideCitation)).toBe(false);
+
+    // Stacked envelopes or orphan tags without a sentinel are not silence.
+    expect(isBridgeNothingToSendFinal(`${oai}\n${trae}`)).toBe(false);
+    expect(isBridgeNothingToSendFinal('</trae-mem-citation>')).toBe(false);
+    expect(isBridgeNothingToSendFinal('</oai-mem-citation>\n<trae-mem-citation>')).toBe(false);
+
+    // Truncated / unclosed envelope carrying text must not be swallowed as silence.
+    expect(isBridgeNothingToSendFinal(
+      `<trae-mem-citation>\nImportant truncated answer\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`,
+    )).toBe(false);
+
+    // Large adversarial repeated tags stay linear and accurate.
+    const manyUnclosed = `${'<trae-mem-citation><citation_entries>'.repeat(5_000)}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(isBridgeNothingToSendFinal(manyUnclosed)).toBe(false);
+    const manyOrphanCloses = `${trae}${'</trae-mem-citation>'.repeat(5_000)}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(isBridgeNothingToSendFinal(manyOrphanCloses)).toBe(true);
+  });
+
+  it('classifies tens of thousands of repeated orphan closes in linear time without misclassifying', () => {
+    // One valid envelope followed by tens of thousands of orphan closes reuses
+    // the same earlier open; the monotonic bound rejects the repeated closes.
+    // Output-only assertions keep this non-flaky; the single forward token
+    // scan is what keeps the runtime linear (verified by probe benchmarks).
+    const hugeOai = memoryCitation('\n', '019c9001');
+    const hugeTrae = memoryCitation('\n', '019c9002', TRAE_MEMORY_CITATION);
+    const hugeOrphanRun = `${hugeTrae}${'</trae-mem-citation>'.repeat(20_000)}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(isBridgeNothingToSendFinal(hugeOrphanRun)).toBe(true);
+    const hugeInterleaved = `${hugeOai}${'</oai-mem-citation>'.repeat(10_000)}${hugeTrae}${'</trae-mem-citation>'.repeat(10_000)}\n${BRIDGE_NO_REPLY_SENTINEL_LEGACY}`;
+    expect(isBridgeNothingToSendFinal(hugeInterleaved)).toBe(true);
+    // Real prose amid the run must still prevent silence.
+    const withProse = `${hugeTrae}${'</trae-mem-citation>'.repeat(20_000)}\n真实可见结论\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(isBridgeNothingToSendFinal(withProse)).toBe(false);
+  });
+
+  it('does not treat a structurally malformed closed envelope carrying real prose as a whole citation', () => {
+    // These contain the child marker substrings (so the cheap pre-filter passes)
+    // but violate the strict citation_entries-then-rollout_ids structure. The
+    // structural gate must reject them as complete envelopes; the real prose
+    // inside must keep the final non-silent. Removing the pattern validation
+    // would swallow the prose and wrongly classify these as silence.
+    const wrongChildOrder = [
+      '<trae-mem-citation>',
+      'Important real answer line one',
+      '<rollout_ids>r1</rollout_ids>',
+      '<citation_entries>e1</citation_entries>',
+      '</trae-mem-citation>',
+      BRIDGE_NOTHING_TO_SEND_SENTINEL,
+    ].join('\n');
+    expect(isBridgeNothingToSendFinal(wrongChildOrder)).toBe(false);
+
+    const proseBetweenSections = [
+      '<oai-mem-citation>',
+      '<citation_entries>e1</citation_entries>',
+      '这里是模型给出的真实结论，不能被当作信封内容吞掉。',
+      '<rollout_ids>r1</rollout_ids>',
+      '</oai-mem-citation>',
+      BRIDGE_NOTHING_TO_SEND_SENTINEL,
+    ].join('\n');
+    expect(isBridgeNothingToSendFinal(proseBetweenSections)).toBe(false);
+
+    // The same malformed block must also leave its prose in the outbound text.
+    expect(bridgePostText(proseBetweenSections, false))
+      .toContain('这里是模型给出的真实结论');
   });
 });
 
@@ -848,6 +1403,61 @@ describe('shouldSuppressBridgeEmit', () => {
       200,
       [marker],
       false,
+    )).toBe(true);
+  });
+
+  it('compares visible marker/final lengths without trae-mem-citation metadata', () => {
+    const visible = 'TRAE 的答案已经发到飞书。';
+    const withTraeCitation = `${visible}\n\n${memoryCitation('\n', '019c1234', TRAE_MEMORY_CITATION)}`;
+    const marker = markerForContent(150, withTraeCitation);
+    expect(marker.contentLength).toBe(normalise(visible).length);
+    expect(marker.previewText).toBe(visible);
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: withTraeCitation },
+      200,
+      [marker],
+      false,
+    )).toBe(true);
+  });
+
+  it('suppresses citation-before-sentinel silence and dedups stacked or pre-sentinel citations (#5562)', () => {
+    const oai = memoryCitation('\n', '019c1111');
+    const trae = memoryCitation('\n', '019c2222', TRAE_MEMORY_CITATION);
+
+    // Silence with envelope(s) or orphan closing tag before sentinel suppresses with zero markers.
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: `${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}` },
+      200,
+      [],
+      false,
+    )).toBe(true);
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: `</trae-mem-citation>\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}` },
+      200,
+      [],
+      false,
+    )).toBe(true);
+
+    // Visible prose + citation + sentinel with zero markers is NOT suppressed (real unsent answer).
+    const visible = '已经整理好结论。';
+    const proseThenCitationThenSentinel = `${visible}\n\n${trae}\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`;
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: proseThenCitationThenSentinel },
+      200,
+      [],
+      false,
+    )).toBe(false);
+
+    // In transcript delivery mode, prose + citation + sentinel still deduplicates against the delivered marker.
+    const marker = markerForContent(150, `${visible}\n\n${oai}\n${trae}`);
+    expect(marker.contentLength).toBe(normalise(visible).length);
+    expect(marker.previewText).toBe(visible);
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: proseThenCitationThenSentinel },
+      200,
+      [marker],
+      false,
+      'transcript',
     )).toBe(true);
   });
 

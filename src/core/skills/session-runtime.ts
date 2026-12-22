@@ -18,6 +18,8 @@ import { filterAvailableSessionSkills, type UnavailableSkillEntry } from './sour
 export interface PreparedSessionSkillPrompt {
   prompt: string;
   manifest: SessionSkillManifest | null;
+  /** Effective requested channel, retained even when no Skills remain. */
+  delivery: NonNullable<SessionSkillManifest['delivery']>;
   /** Snapshot refusals / limit hits / skipped entries, for the worker log. */
   snapshotDiagnostics?: string[];
   /** Skills skipped during preflight because their source directory/entrypoint was unavailable. */
@@ -33,15 +35,19 @@ export function prepareSessionSkillPrompt(opts: {
   prompt: string;
   botPolicy: BotSkillPolicy | undefined;
   pluginSkills?: SkillPackage[];
+  /** Zero-injection cleanup does not need a delivery mode and must not add a
+   *  global-config parse to a path that previously performed none. */
+  readGlobalDelivery?: boolean;
   /** Test overrides; production uses the live botmux layout (snapshot.ts). */
   snapshotTrust?: SkillSnapshotTrust;
   snapshotLimits?: SkillSnapshotLimits;
 }): PreparedSessionSkillPrompt {
+  const globalSkills = opts.readGlobalDelivery === false ? undefined : readGlobalConfig().skills;
+  const delivery = globalSkills?.delivery ?? 'auto';
   if (!opts.botPolicy && !opts.pluginSkills?.length) {
     removeSessionSkillRuntime(opts.sessionId);
-    return { prompt: opts.prompt, manifest: null };
+    return { prompt: opts.prompt, manifest: null, delivery };
   }
-  const globalSkills = readGlobalConfig().skills;
   const manifest = resolveSessionSkillManifest({
     sessionId: opts.sessionId,
     cliId: opts.cliId,
@@ -56,7 +62,7 @@ export function prepareSessionSkillPrompt(opts: {
   });
   if (!manifest || manifest.prioritySkills.length === 0) {
     removeSessionSkillRuntime(opts.sessionId);
-    return { prompt: opts.prompt, manifest };
+    return { prompt: opts.prompt, manifest, delivery };
   }
   const preflight = filterAvailableSessionSkills(manifest);
   if (preflight.availableSkills.length === 0) {
@@ -64,6 +70,7 @@ export function prepareSessionSkillPrompt(opts: {
     return {
       prompt: opts.prompt,
       manifest: preflight.manifest,
+      delivery,
       unavailableSkills: preflight.unavailableSkills,
       sourceDiagnostics: preflight.diagnostics,
     };
@@ -85,11 +92,12 @@ export function prepareSessionSkillPrompt(opts: {
     ...(preflight.diagnostics.length > 0 ? { sourceDiagnostics: preflight.diagnostics } : {}),
   };
   if (opts.prompt.trim().length === 0 || opts.prompt.includes('<botmux_skills')) {
-    return { prompt: opts.prompt, manifest: manifestOut, ...extra };
+    return { prompt: opts.prompt, manifest: manifestOut, delivery, ...extra };
   }
   return {
     prompt: `${opts.prompt}\n\n${renderSkillCatalogBlock(manifestOut)}`,
     manifest: manifestOut,
+    delivery,
     ...extra,
   };
 }

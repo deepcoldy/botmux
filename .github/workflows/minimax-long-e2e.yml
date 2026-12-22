@@ -30,7 +30,7 @@ jobs:
           node-version: 22
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - name: Install isolated, pinned native CLI
         run: node scripts/ci-net-retry.mjs npm install --prefix "$RUNNER_TEMP/minimax-code" --no-package-lock --no-audit --no-fund '@minimax-ai/code@0.6.5'

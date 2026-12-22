@@ -1,10 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { dirname, resolve } from 'node:path';
 import type {
   PluginObservationActorRef,
   PluginObservationEvent,
   PluginObservationState,
 } from '../../cognition/types.js';
 import type { ScheduledTask } from '../../../types.js';
+import { scrubSecrets } from '../../../services/insight/scrub.js';
+import { scrubTraceArtifactText } from '../../../services/oncall-trace-scrub.js';
 import type { TriggerRequest, TriggerResponse } from '../../../services/trigger-types.js';
 import type {
   NormalizedVcMeetingItem,
@@ -310,6 +313,168 @@ export function buildAsyncTriggerSettledObservation(input: {
       ...(input.chatId ? { chatId: input.chatId } : {}),
     },
     kind: 'trigger_settled',
+    state,
+    ...(textPreview !== undefined ? { textPreview } : {}),
+    ...(meta ? { meta } : {}),
+  };
+}
+
+export type TraceSettledMode = 'oncall' | 'general' | 'unknown';
+
+export interface TraceSettledObservationInput {
+  sessionId: string;
+  chatId?: string;
+  traceDir: string;
+  /** Optional parent archive root; also stripped if echoed inside `summarySignal`. */
+  traceRoot?: string;
+  mode: TraceSettledMode;
+  status: 'updated' | 'closed' | 'failed';
+  updatedAt?: string;
+  turnCount: number;
+  hasSummary: boolean;
+  loadedSkillCount: number;
+  /** Pre-redacted summary signal; further scrubbed and gated by subscriber `includeTextPreview`. */
+  summarySignal?: string;
+  /** Explicit idempotency revision (otherwise derived deterministically via sha256). */
+  revision?: string;
+  /** Optional summary digest included when deriving `revision` so in-place summary updates advance `eventId`. */
+  summaryDigest?: string;
+  nowMs?: number;
+}
+
+const SAFE_TRACE_REVISION_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const TRACE_PREVIEW_SCRUB_LIMIT = 65_536;
+const STRIP_PREVIEW_INVISIBLE_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const PREVIEW_WHITESPACE_RE = /[\r\n\t]+/g;
+const AUTH_SCHEME_SECRET_RE = /\b(?:bearer\s+|authorization\s*:\s*(?:basic|token)\s+)[A-Za-z0-9._~+/=-]+/gi;
+const RAW_FEISHU_ID_RE = /(?<![A-Za-z0-9_-])(?:cli|ou|oc|on|om|omt)_[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g;
+
+function normalizeTracePreviewText(value: string): string {
+  return value.replace(STRIP_PREVIEW_INVISIBLE_RE, '').replace(PREVIEW_WHITESPACE_RE, ' ');
+}
+
+function collectTracePathTokens(traceDir: string, traceRoot?: string): string[] {
+  const tokens = new Set<string>();
+  const add = (raw: string | undefined, requireDepth: boolean): void => {
+    if (!raw || raw.length <= 1) return;
+    const trimmed = raw.replace(/[\\/]+$/, '');
+    const depth = (p: string) => p.split(/[\\/]/).filter(Boolean).length;
+    if (!requireDepth) {
+      tokens.add(raw);
+      if (trimmed.length > 1) tokens.add(trimmed);
+    } else if (trimmed.length > 1 && depth(trimmed) >= 2) {
+      tokens.add(trimmed);
+    }
+    const resolved = resolve(raw).replace(/[\\/]+$/, '');
+    if (resolved.length > 1 && (!requireDepth || depth(resolved) >= 2)) {
+      tokens.add(resolved);
+    }
+  };
+  add(traceDir, false);
+  add(traceRoot, true);
+  if (traceDir.length > 1) {
+    const resolved = resolve(traceDir);
+    const parent = dirname(resolved);
+    if (parent !== resolved) add(parent, true);
+    const grandParent = dirname(parent);
+    if (grandParent !== parent) add(grandParent, true);
+  }
+  return [...tokens].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Normalize a settled trace update/close event into a read-only observation.
+ * Never exposes the raw host `traceDir` path (only `sha256(traceDir).slice(0, 16)`),
+ * callback/token secrets, or raw Feishu IDs inside `textPreview` (while keeping
+ * `channelRef.chatId` / `sessionId` raw for routing per Contract §2.1).
+ *
+ * Delivery semantics: `trace.settled` is a best-effort wakeup notification with
+ * a deterministic `eventId` for downstream idempotent deduplication. Durable
+ * completeness is guaranteed by downstream incremental cursor scanning of the
+ * trace archive directory (graceful daemon shutdown performs a bounded drain;
+ * abrupt process exits cannot await in-flight async emissions).
+ */
+export function buildTraceSettledObservation(
+  input: TraceSettledObservationInput,
+): PluginObservationEvent {
+  const nowMs = input.nowMs ?? Date.now();
+  const parsedUpdatedAt = input.updatedAt ? Date.parse(input.updatedAt) : Number.NaN;
+  const normalizedUpdatedAt = Number.isFinite(parsedUpdatedAt)
+    ? new Date(parsedUpdatedAt).toISOString()
+    : undefined;
+  const ts = normalizedUpdatedAt ?? new Date(nowMs).toISOString();
+  const turnCount = Number.isFinite(input.turnCount) && input.turnCount >= 0
+    ? Math.floor(input.turnCount)
+    : 0;
+  const loadedSkillCount = Number.isFinite(input.loadedSkillCount) && input.loadedSkillCount >= 0
+    ? Math.floor(input.loadedSkillCount)
+    : 0;
+  const hasSummary = input.hasSummary === true;
+  const mode: TraceSettledMode = input.mode === 'general'
+    ? 'general'
+    : input.mode === 'oncall'
+      ? 'oncall'
+      : 'unknown';
+  const state: PluginObservationState = input.status === 'failed'
+    ? 'failed'
+    : input.status === 'closed'
+      ? 'resolved'
+      : 'updated';
+  const trimmedRevision = typeof input.revision === 'string' ? input.revision.trim() : '';
+  const revision = trimmedRevision
+    ? (SAFE_TRACE_REVISION_RE.test(trimmedRevision)
+        ? trimmedRevision
+        : `h-${createHash('sha256').update(`rev:${trimmedRevision}`, 'utf8').digest('hex').slice(0, 14)}`)
+    : createHash('sha256')
+        .update(JSON.stringify([
+          input.status,
+          normalizedUpdatedAt ?? '',
+          turnCount,
+          hasSummary,
+          loadedSkillCount,
+          input.summaryDigest ?? '',
+        ]), 'utf8')
+        .digest('hex')
+        .slice(0, 16);
+  const traceDirHash = createHash('sha256').update(input.traceDir, 'utf8').digest('hex').slice(0, 16);
+  let textPreview: string | undefined;
+  if (typeof input.summarySignal === 'string') {
+    // Strip control/invisible characters BEFORE secret and path redaction so
+    // C0/C1/Cf-split tokens or paths cannot reassemble during final sanitization.
+    const bounded = input.summarySignal.slice(0, TRACE_PREVIEW_SCRUB_LIMIT);
+    const stripped = normalizeTracePreviewText(bounded);
+    if (!containsSensitiveCallbackSecret(bounded) && !containsSensitiveCallbackSecret(stripped)) {
+      let pathSafe = scrubSecrets(scrubTraceArtifactText(stripped))
+        .replace(AUTH_SCHEME_SECRET_RE, '<redacted>');
+      for (const token of collectTracePathTokens(input.traceDir, input.traceRoot)) {
+        const normalizedToken = normalizeTracePreviewText(token);
+        if (normalizedToken && pathSafe.includes(normalizedToken)) {
+          pathSafe = pathSafe.split(normalizedToken).join('<trace>');
+        }
+      }
+      pathSafe = pathSafe.replace(RAW_FEISHU_ID_RE, '<im_id>');
+      const sanitized = sanitizeObservationTextPreview(pathSafe);
+      if (sanitized !== undefined && !containsSensitiveCallbackSecret(sanitized)) {
+        textPreview = sanitized;
+      }
+    }
+  }
+  const meta = sanitizeObservationMeta({
+    mode,
+    turnCount,
+    hasSummary,
+    loadedSkillCount,
+    traceDirHash,
+  });
+  return {
+    eventId: `trace.settled:${input.sessionId}:${revision}`,
+    ts,
+    source: 'trace.settled',
+    channelRef: {
+      ...(input.chatId ? { chatId: input.chatId } : {}),
+      sessionId: input.sessionId,
+    },
+    kind: 'trace_settled',
     state,
     ...(textPreview !== undefined ? { textPreview } : {}),
     ...(meta ? { meta } : {}),

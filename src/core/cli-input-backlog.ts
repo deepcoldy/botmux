@@ -16,6 +16,8 @@ export function recordWorkerCliInputBacklog(worker: ChildProcess, backlog: Worke
   workerCliInputBacklogs.set(worker, {
     pending: backlog.pending,
     ...(backlog.writingTurnId ? { writingTurnId: backlog.writingTurnId } : {}),
+    ...(backlog.writingTurnId && backlog.writingDispatchAttempt !== undefined
+      ? { writingDispatchAttempt: backlog.writingDispatchAttempt } : {}),
   });
 }
 

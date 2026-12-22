@@ -1,11 +1,13 @@
 import { DropdownField } from './field-controls.js';
+import { Html } from './dashboard-components.js';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { BotDefaultsRow } from './bot-defaults.js';
 import type { BotDefaultsDeepLink, ImprovementView } from './bot-defaults-page.js';
 import { fetchGroupsSnapshot, type GroupsSnapshot } from './groups-api.js';
 import { ModalDialog } from './modal-dialog.js';
+import { StartupBlockedNotice } from './bot-profile-ui.js';
 import { useT } from './react-hooks.js';
-import { ownLabel } from './ui.js';
+import { botAvatarHtml, ownLabel } from './ui.js';
 
 type Proposal = ImprovementView['proposals'][number];
 export interface OncallReviewPanel {
@@ -31,7 +33,8 @@ export interface OncallReviewPanel {
 }
 
 const pages = ['home', 'groups', 'automation', 'traces', 'review', 'feedback'] as const;
-type Page = typeof pages[number];
+export type OncallWorkbenchPage = typeof pages[number];
+type Page = OncallWorkbenchPage;
 const icons = {
   traces: 'M2 12h5l3-8 4 16 3-8h5',
   folder: 'M3 5h6l2 2h10v12H3z',
@@ -284,9 +287,9 @@ function useSectionNavigation(page: Page | 'search', active: boolean, enabled: b
 }
 
 export function OncallWorkbench(props: {
-  filterBar?: ReactNode; bots?: BotDefaultsRow[]; selectBot?(id: string): void; back?(): void;
+  filterBar?: ReactNode; bots?: BotDefaultsRow[]; selectBot?(id: string, page?: Page): void; back?(): void;
   bot: BotDefaultsRow; review: OncallReviewPanel; target?: BotDefaultsDeepLink | null;
-  active: boolean; filtering: boolean; onClear(): void; onAdjustDirectory(): void; refreshBot?(): void;
+  active: boolean; filtering: boolean; onClear(): void; onAdjustDirectory(): void; onOpenMemory?(): void; refreshBot?(): void;
   children(page: Page | 'search'): ReactNode;
 }) {
   const tr = useT();
@@ -296,7 +299,9 @@ export function OncallWorkbench(props: {
   const [search, setSearch] = useState(false);
   const [detail, setDetail] = useState<string>();
   const page = props.filtering ? 'search' : tab;
-  const navigation = useSectionNavigation(page, active, bot.defaultOncall?.enabled === true);
+  const on = bot.defaultOncall?.enabled === true;
+  const standaloneTraces = !on && page === 'traces';
+  const navigation = useSectionNavigation(page, active, on);
   useLayoutEffect(() => {
     if (!active || target?.tab !== 'oncall') return;
     const section = target.section?.id;
@@ -305,6 +310,9 @@ export function OncallWorkbench(props: {
       : section ? 'automation' : 'home');
     setDetail(undefined);
   }, [target, active]);
+  useLayoutEffect(() => {
+    if (standaloneTraces && search) setSearch(false);
+  }, [standaloneTraces, search]);
 
   const open = (next: Page, choice?: Pane) => {
     const destination = choice ?? null;
@@ -316,7 +324,6 @@ export function OncallWorkbench(props: {
     setDetail(undefined);
     setTab(next);
   };
-  const on = bot.defaultOncall?.enabled === true;
   const unbound = on && bot.oncallChatCount === 0;
   const { running, busy, runNotice } = review;
   const pending = view?.proposals.filter(item => item.state === 'pending') ?? [];
@@ -337,7 +344,10 @@ export function OncallWorkbench(props: {
     ['inbox', 'scope', tr(SCOPE_LABEL_KEY[scope]), 'review'],
   ] as const;
   const events = (view?.proposals ?? []).map(item => ({
-    date: item.createdAt, title: review.proposalLabel(item.state), id: item.id, text: tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
+    date: item.createdAt, title: review.proposalLabel(item.state), id: item.id,
+    text: item.wikiNotes?.length
+      ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+      : tr('botDefaults.oncallV2EditCount', { count: item.edits.length }),
   }));
   if (view?.run?.startedAt) {
     const runStateKey = ownLabel(RUN_STATE_KEY, view.run.state);
@@ -354,19 +364,34 @@ export function OncallWorkbench(props: {
   const setup = !on || unbound;
   const choices = page === 'automation' ? automation : page === 'review' && on ? reviewSections : [];
   const roster = props.bots?.filter(b => !b.apiOnly && b.brand !== 'lark' && !b.error) ?? [];
-  return <div ref={navigation.root} className="oc-board" data-oc-page={page}>
+  return <div ref={navigation.root} className="oc-board" data-oc-page={page} data-standalone-traces={standaloneTraces ? 'true' : undefined}>
     <div className="oc-top">
       <div className="oc-crumb">
         <button className="oc-link" type="button" onClick={props.back}>{icon('back')}{tr('botDefaults.title')}</button>
         <span>/</span>
-        {props.selectBot && roster.length > 1 ? <DropdownField dataInput="oncallBot" ariaLabel={tr('botDefaults.search')} value={bot.larkAppId}
-          options={roster.map(b => ({ value: b.larkAppId, label: b.botName || b.larkAppId, hint: b.larkAppId }))}
-          searchable={roster.length > 6} onChange={props.selectBot} /> : <b>{bot.botName || bot.larkAppId}</b>}
-        <button className="oc-link oc-find" type="button" data-action="oncall-search" aria-label={tr('oncallBoard.searchSettings')} aria-expanded={search || props.filtering}
+        {props.selectBot && roster.length > 1 ? <DropdownField dataInput="oncallBot" className="oncall-bot-menu" ariaLabel={tr('botDefaults.search')} value={bot.larkAppId}
+          options={roster.map(b => {
+            const name = b.botName || b.larkAppId;
+            const avatar = botAvatarHtml({ name, larkAppId: b.larkAppId, size: 'sm' });
+            return { value: b.larkAppId, label: name, hint: b.larkAppId, leading: <Html html={avatar} /> };
+          })}
+          searchable={roster.length > 6} onChange={id => props.selectBot?.(id, page === 'search' ? undefined : page)} /> : <b>{bot.botName || bot.larkAppId}</b>}
+        {!standaloneTraces && <button className="oc-link oc-find" type="button" data-action="oncall-search" aria-label={tr('oncallBoard.searchSettings')} aria-expanded={search || props.filtering}
           onClick={() => { if (props.filtering) props.onClear(); setSearch(!search && !props.filtering); }}>
           {icon('search')}{tr('oncallBoard.searchSettings')}
-        </button>
+        </button>}
       </div>
+      {standaloneTraces ? <div className="oc-head">
+        <h2>{tr('oncallBoard.traces')}</h2>
+        <div className="oc-actions">
+          {props.onOpenMemory && <button type="button" className="btn-sm" data-action="open-memory" onClick={props.onOpenMemory}>
+            {icon('folder')}{tr('ocTrace.memorySettings')}
+          </button>}
+          <button type="button" className="oc-link" data-action="open-oncall" onClick={() => open('home')}>
+            {tr('ocTrace.viewOncall')}{icon('arrow')}
+          </button>
+        </div>
+      </div> : <>
       <div className="oc-head">
         <h2>{tr('oncallBoard.title')} <span className={'oc-status is-' + status}>{tr(BOARD_STATUS_KEY[status])}</span></h2>
         <div className="oc-actions">
@@ -384,8 +409,12 @@ export function OncallWorkbench(props: {
       <button key={key} type="button" data-oncall-page={key} aria-current={page === key ? 'page' : undefined} onClick={() => open(key)}>
         {icon(key)}{tr(BOARD_PAGE_KEY[key])}{key === 'review' && badge}
       </button>)}</nav>
+      </>}
     </div>
-    {active && (search || props.filtering) && props.filterBar}
+    {/* 启动阻断是 Bot 级硬状态：Oncall 隐藏了档案横幅，这里在工作台内保留同一条告警与修复指引；
+        切换到受阻 Bot 时随 bot 属性更新，不会因留在 Oncall 页签而消失。 */}
+    {bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} className="oc-startup-blocked" /> : null}
+    {active && !standaloneTraces && (search || props.filtering) && props.filterBar}
     {page === 'home' && <>
       {setup && <section className="oc-card oc-welcome">
         <div>
@@ -413,8 +442,10 @@ export function OncallWorkbench(props: {
           </header>
           {pending.length ? pending.slice(0, 3).map(item => <button type="button" key={item.id} className="oc-row" onClick={() => setDetail(item.id)}>
             <span className="oc-symbol">{icon('review')}</span>
-            <span><strong>{item.edits[0]?.rationale || tr('botDefaults.oncallV2Proposal')}</strong>
-              <small>{new Date(item.createdAt).toLocaleString()} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</small></span>
+            <span><strong>{item.edits[0]?.rationale || item.wikiNotes?.[0]?.title || tr('botDefaults.oncallV2Proposal')}</strong>
+              <small>{new Date(item.createdAt).toLocaleString()} · {item.wikiNotes?.length
+                ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+                : tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</small></span>
             {icon('arrow')}
           </button>) : <div className="oc-blank">
             <span className={'oc-symbol' + (view && !pendingCount ? ' is-ok' : '')}>{icon(view && !pendingCount ? 'check' : 'inbox')}</span>

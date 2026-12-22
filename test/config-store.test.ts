@@ -27,6 +27,34 @@ describe('config-store', () => {
     expect((await readRawConfig(cfg))[0].allowedUsers).toEqual(['ou_x', 'ou_y']);
   });
 
+  it('preserves an operator edit queued by the final synchronous guard', async () => {
+    const raw = await readRawConfig(cfg), operator = structuredClone(raw), events: string[] = [];
+    raw[0].allowedUsers = ['ou_next'];
+    operator[0].allowedUsers = ['ou_operator'];
+    await writeRawConfigAtomic(cfg, raw, () => {
+      events.push('committed');
+      expect(JSON.parse(readFileSync(cfg, 'utf8'))[0].allowedUsers).toEqual(['ou_next']);
+    }, undefined, () => {
+      events.push('checked');
+      queueMicrotask(() => {
+        writeFileSync(cfg, JSON.stringify(operator), { mode: 0o600 });
+        events.push('operator-edit');
+      });
+    });
+    expect(events).toEqual(['checked', 'committed', 'operator-edit']);
+    expect((await readRawConfig(cfg))[0].allowedUsers).toEqual(['ou_operator']);
+  });
+
+  it('vetoes a guarded commit after staging without notifying committed readers', async () => {
+    const before = readFileSync(cfg, 'utf8'), raw = await readRawConfig(cfg);
+    raw[0].allowedUsers = ['ou_next'];
+    let committed = false;
+    await expect(writeRawConfigAtomic(cfg, raw, () => { committed = true; }, undefined,
+      () => { throw new Error('generation_changed'); })).rejects.toThrow('generation_changed');
+    expect(readFileSync(cfg, 'utf8')).toBe(before);
+    expect(committed).toBe(false);
+  });
+
   it('rejects an uncoordinated bots.json write in primary mode', async () => {
     vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
     await expect(writeRawConfigAtomic(cfg, [{ larkAppId: 'a1', allowedUsers: ['ou_y'] }]))
@@ -37,7 +65,7 @@ describe('config-store', () => {
   it('rejects network policy combinations before changing durable configuration', async () => {
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' } };
     const before = readFileSync(cfg, 'utf8');
-    await expect(writeRawConfigAtomic(cfg, [{ larkAppId: 'a1', sandboxNetworkPolicy: policy, sandbox: false }])).rejects.toThrow('sandbox_network_policy_requires_local_pty_oncall');
+    await expect(writeRawConfigAtomic(cfg, [{ larkAppId: 'a1', sandboxNetworkPolicy: policy, sandbox: false }])).rejects.toThrow('sandbox_network_policy_requires_local_hc_oncall');
     await expect(writeRawConfigAtomic(cfg, [{ larkAppId: 'a1', sandboxNetworkPolicy: { ...policy, proxy: 'http://example.org' }, sandbox: true }])).rejects.toThrow('invalid_sandbox_network_policy');
     expect(readFileSync(cfg, 'utf8')).toBe(before);
   });

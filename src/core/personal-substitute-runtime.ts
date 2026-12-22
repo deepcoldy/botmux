@@ -1,0 +1,321 @@
+import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { readGlobalConfig } from '../global-config.js';
+import { logger } from '../utils/logger.js';
+import { normalizeOwnerSendSignature } from './owner-send-signature.js';
+import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
+  type PersonalSubstituteGlobalConfig,
+} from './personal-substitute-config.js';
+
+export interface EffectivePersonalSubstituteMode extends SubstituteModeConfig {
+  /** Present only on the selected Bot while the machine-wide policy is active. */
+  personalSubstitute: PersonalSubstituteGlobalConfig;
+}
+
+export type EffectiveSubstituteMode =
+  | (SubstituteModeConfig & { personalSubstitute?: undefined })
+  | EffectivePersonalSubstituteMode;
+
+const warnedLegacyOwnerBots = new Set<string>();
+
+export function isActivePersonalSubstitute(config: PersonalSubstituteGlobalConfig | undefined): boolean {
+  return config?.enabled === true && !!config.targetBotAppId;
+}
+
+/** Pure policy composition, exported separately so cross-Bot mutual exclusion
+ * can be tested without reading a real fleet or config.json. */
+export function composeEffectiveSubstituteMode(
+  larkAppId: string,
+  legacy: SubstituteModeConfig | undefined,
+  personal: PersonalSubstituteGlobalConfig | undefined,
+): EffectiveSubstituteMode | undefined {
+  if (!isActivePersonalSubstitute(personal)) return legacy;
+  if (personal!.targetBotAppId !== larkAppId) {
+    if (legacy?.replyAsOwner === true) {
+      if (!warnedLegacyOwnerBots.has(larkAppId)) {
+        warnedLegacyOwnerBots.add(larkAppId);
+        logger.warn(`[personal-substitute:${larkAppId}] legacy replyAsOwner suppressed; machine-wide owner replies belong to ${personal!.targetBotAppId}`);
+      }
+      return { ...legacy, replyAsOwner: false };
+    }
+    return legacy;
+  }
+
+  const targets = personal!.targets !== undefined ? personal!.targets : legacy?.targets ?? [];
+  if (targets.length === 0) {
+    logger.warn(`[personal-substitute:${larkAppId}] enabled without a matchable target; owner replies stay disabled`);
+    return legacy?.replyAsOwner === true ? { ...legacy, replyAsOwner: false } : legacy;
+  }
+  return {
+    enabled: true,
+    targets,
+    disclosure: legacy?.disclosure ?? 'prefix',
+    // The global block is authoritative for every exposed trigger/delivery
+    // field. Only the target list inherits implicitly; migration copies the
+    // remaining legacy fields explicitly so hidden per-bot rules cannot survive.
+    replyAsOwner: true,
+    readOnlyTools: personal!.readOnlyTools !== false,
+    replyMode: personal!.replyMode ?? 'quote',
+    topicGroups: personal!.topicGroups !== false,
+    topicActiveSessionTrigger: personal!.topicActiveSessionTrigger !== false,
+    ...(personal!.disableControlCard !== undefined ? { disableControlCard: personal!.disableControlCard } : {}),
+    ...(personal!.chatScope === 'allowlist' && personal!.chats?.length ? { chats: personal!.chats } : {}),
+    ...(personal!.excludedChats?.length ? { excludedChats: personal!.excludedChats } : {}),
+    ...(personal!.keywords?.length ? { keywords: personal!.keywords } : {}),
+    ...(personal!.ignoredSenderOpenIds?.length ? { ignoredSenderOpenIds: personal!.ignoredSenderOpenIds } : {}),
+    ...(personal!.ignoreMentionsBetweenTargets !== undefined
+      ? { ignoreMentionsBetweenTargets: personal!.ignoreMentionsBetweenTargets } : {}),
+    ownerSendSignature: personal!.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+    personalSubstitute: personal!,
+  };
+}
+
+/** Live machine-wide composition. global-config's snapshot/TTL and BotRegistry's
+ * existing hot reload remain the only storage authorities. */
+export function resolveEffectiveSubstituteMode(larkAppId: string): EffectiveSubstituteMode | undefined {
+  let legacy: SubstituteModeConfig | undefined;
+  // Callers already run inside the BotRegistry runtime; reuse its live entry.
+  try { legacy = getBot(larkAppId).config.substituteMode; } catch { return undefined; }
+  return composeEffectiveSubstituteMode(larkAppId, legacy, readGlobalConfig().personalSubstitute);
+}
+
+/** Variant for modules that already hold the BotConfig, avoiding a second lookup. */
+export function effectiveSubstituteModeForBot(bot: Pick<BotConfig, 'larkAppId' | 'substituteMode'>): EffectiveSubstituteMode | undefined {
+  return composeEffectiveSubstituteMode(bot.larkAppId, bot.substituteMode, readGlobalConfig().personalSubstitute);
+}
+
+export interface PersonalSubstituteSenderIdentity {
+  openId?: string;
+  userId?: string;
+  unionId?: string;
+  senderType?: string;
+  /** Personal-bridge authenticated self identity; Bot WS events leave this absent. */
+  isSelf?: boolean;
+}
+
+export function personalSubstituteTargetMatchesSender(
+  target: SubstituteTarget,
+  sender: PersonalSubstituteSenderIdentity,
+): boolean {
+  if (target.appId) return false;
+  return Boolean(
+    (target.openId && sender.openId === target.openId)
+    || (target.userId && sender.userId === target.userId)
+    || (target.unionId && sender.unionId === target.unionId)
+  );
+}
+
+export function personalSubstituteTargetIsCurrent(
+  canonical: { appId?: string; openId?: string; userId?: string; unionId?: string },
+  targets: readonly SubstituteTarget[],
+): boolean {
+  return targets.some(target => target.appId
+    ? !!canonical.appId && target.appId === canonical.appId
+    : personalSubstituteTargetMatchesSender(target, canonical));
+}
+
+export function isPersonalSubstituteOwnerSender(
+  mode: EffectiveSubstituteMode | undefined,
+  sender: PersonalSubstituteSenderIdentity,
+): boolean {
+  return !!mode?.personalSubstitute
+    && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
+}
+
+/** Owner-bridge output is observed again as a user message on Lark. A configured
+ * trailing signature is transport evidence for this exact output shape; never
+ * count it as owner presence or let its body start another owner turn. */
+export function isSignedPersonalSubstituteMessage(
+  mode: EffectiveSubstituteMode | undefined,
+  sender: PersonalSubstituteSenderIdentity,
+  text: string,
+  _stewardSignature?: string,
+): boolean {
+  if (!isPersonalSubstituteOwnerSender(mode, sender)) return false;
+  const signature = normalizeOwnerSendSignature(
+    mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  );
+  return !!signature
+    && (text.trimEnd() === signature || text.trimEnd().endsWith(`\n${signature}`));
+}
+
+export interface PersonalSubstitutePrefixMatch {
+  prefix: string;
+  text: string;
+}
+
+/** Match a complete leading token, not a substring: `/ai` must not capture
+ * `/aix`, `/ai-pause`, or a built-in command with the same leading bytes. */
+export function matchPersonalSubstitutePrefix(
+  rawText: string,
+  configuredPrefixes?: string[],
+): PersonalSubstitutePrefixMatch | undefined {
+  const text = rawText.trimStart();
+  const prefixes = configuredPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+  for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
+    if (!text.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+    const rest = text.slice(prefix.length);
+    if (rest && !/^\s/u.test(rest)) continue;
+    return { prefix, text: rest.trimStart() };
+  }
+  return undefined;
+}
+
+export function isPersonalSubstituteDutyActive(
+  duty: PersonalSubstituteGlobalConfig['dutyMode'],
+  now: number,
+): boolean {
+  return duty?.enabled === true && (duty.until === undefined || now < duty.until);
+}
+
+/** External evidence is deliberately independent of the optional internal
+ * read-only preset: allowing external chats never unlocks cross-session reads. */
+export function personalSubstituteTrustAdmission(
+  config: PersonalSubstituteGlobalConfig,
+  trust: { external: boolean },
+): { allow: false } | { allow: true; readOnly: boolean } {
+  if (config.allowExternal !== true && trust.external) return { allow: false };
+  return { allow: true, readOnly: config.readOnlyTools !== false || trust.external };
+}
+
+export type PersonalSubstituteGateReason =
+  | 'ok'
+  | 'disabled'
+  | 'scene_disabled'
+  | 'chat_blocked'
+  | 'chat_not_allowed'
+  | 'sender_ignored'
+  | 'signed_owner_message'
+  | 'mention_required'
+  | 'prefix_required'
+  | 'keyword_miss'
+  | 'manual_pause'
+  | 'owner_presence_pause'
+  | 'empty_prompt';
+
+export interface PersonalSubstituteGateInput {
+  mode: EffectivePersonalSubstituteMode;
+  chatType: 'group' | 'p2p';
+  chatId: string;
+  /** Authenticated open/provider/preferred aliases for the same bridge chat. */
+  chatIds?: readonly string[];
+  sender: PersonalSubstituteSenderIdentity;
+  /** Routing text after leading Lark mentions have been removed. */
+  text: string;
+  /** Whether the current event explicitly mentions a configured target. */
+  targetMentioned: boolean;
+  /** Original body used by the legacy case-insensitive substring keyword rule. */
+  keywordText?: string;
+  /** Lark-aware caller projection; takes precedence over keywordText. */
+  keywordMatched?: boolean;
+  manualPaused: boolean;
+  ownerSpokeAt?: number;
+  now: number;
+  stewardSignature?: string;
+  /** Provider-returned owner message ID persisted by the successful send. */
+  knownOwnerEcho?: boolean;
+  hasAttachments?: boolean;
+}
+
+export interface PersonalSubstituteGateResult {
+  ok: boolean;
+  reason: PersonalSubstituteGateReason;
+  /** Prefix-free model input, present only for an admitted personal turn. */
+  promptText?: string;
+  customPrompt?: string;
+  explicitPrefix: boolean;
+  dutyActive: boolean;
+}
+
+function denied(
+  reason: PersonalSubstituteGateReason,
+  explicitPrefix = false,
+  dutyActive = false,
+): PersonalSubstituteGateResult {
+  return { ok: false, reason, explicitPrefix, dutyActive };
+}
+
+/** Single runtime rule table shared by initial admission and the post-async
+ * revalidation. Manual pause and the blocklist precede every relaxation. */
+export function evaluatePersonalSubstituteGate(
+  input: PersonalSubstituteGateInput,
+): PersonalSubstituteGateResult {
+  const { mode, sender } = input;
+  const config = mode.personalSubstitute;
+  if (!config.enabled || mode.replyAsOwner !== true || mode.targets.length === 0) return denied('disabled');
+  // Echo suppression precedes every scene/scope/sender early return. A known or
+  // signed AI answer must never become owner-presence evidence merely because
+  // the operator disabled the scene or changed a filter before it arrived.
+  if (input.knownOwnerEcho
+      || isSignedPersonalSubstituteMessage(mode, sender, input.text, input.stewardSignature)) {
+    return denied('signed_owner_message');
+  }
+  if (input.chatType === 'group' ? config.enableGroup === false : config.enableDm === false) {
+    return denied('scene_disabled');
+  }
+  const chatIds = [...new Set([input.chatId, ...(input.chatIds ?? [])])];
+  const matchesChat = (configured: readonly string[] | undefined) =>
+    configured?.some(chatId => chatIds.includes(chatId)) === true;
+  if (matchesChat(config.excludedChats)) return denied('chat_blocked');
+  if (config.chatScope === 'allowlist' && !matchesChat(config.chats)) return denied('chat_not_allowed');
+  if (input.chatType === 'group' && config.chatScope === 'blocklist'
+      && matchesChat(config.excludedChats)) return denied('chat_blocked');
+
+  const senderOpenId = sender.openId;
+  if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');
+  if (senderOpenId && config.ignoredSenderOpenIds?.includes(senderOpenId)) return denied('sender_ignored');
+  const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
+  if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
+
+  const prefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
+  const explicitPrefix = !!prefix;
+  const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
+  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned) {
+    return denied('mention_required', explicitPrefix, dutyActive);
+  }
+  const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);
+  const dutyPrefixBypass = input.chatType === 'group'
+    ? dutyActive && config.dutyMode?.allowMentionWithoutPrefix === true && input.targetMentioned
+    : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
+  const prefixRequired = input.chatType === 'group'
+    ? config.groupRequirePrefix !== false
+    : config.dmRequirePrefix !== false;
+  if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
+    return denied('prefix_required', false, dutyActive);
+  }
+  if (input.manualPaused) return denied('manual_pause', explicitPrefix, dutyActive);
+
+  const pauseMinutes = config.ownerPresencePauseMinutes ?? 0;
+  const presencePaused = pauseMinutes > 0 && input.ownerSpokeAt !== undefined
+    && input.now >= input.ownerSpokeAt
+    && input.now - input.ownerSpokeAt < pauseMinutes * 60_000;
+  const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
+    && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned);
+  if (presencePaused && !explicitPresenceBypass) {
+    return denied('owner_presence_pause', explicitPrefix, dutyActive);
+  }
+
+  const keywords = config.keywords ?? [];
+  const keywordText = input.keywordText ?? input.text;
+  const keywordMatched = input.keywordMatched
+    ?? keywords.some(keyword => keywordText.toLowerCase().includes(keyword.toLowerCase()));
+  if (keywords.length > 0 && !keywordMatched) {
+    return denied('keyword_miss', explicitPrefix, dutyActive);
+  }
+  const promptText = prefix?.text ?? input.text.trim();
+  if (!promptText && !input.hasAttachments) return denied('empty_prompt', explicitPrefix, dutyActive);
+  return {
+    ok: true,
+    reason: 'ok',
+    promptText,
+    ...(config.customPrompt ? { customPrompt: config.customPrompt } : {}),
+    explicitPrefix,
+    dutyActive,
+  };
+}
+
+/** Test isolation for warning de-duplication only. */
+export function __testOnly_resetPersonalSubstituteWarnings(): void {
+  warnedLegacyOwnerBots.clear();
+}

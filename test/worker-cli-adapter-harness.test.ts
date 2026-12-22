@@ -668,13 +668,16 @@ describe('worker CoT intake with malformed entries', () => {
     }
   });
 
-  it('reports progress from the last well-formed entry and emits nothing when none are valid', () => {
-    const w1 = cotWorker({ cliId: 'traex' });
+  it.each([undefined, 'detailed'] as const)('reports the last valid TraeX activity independently of presentation (%s)', codexAppProgress => {
+    const config = { cliId: 'traex', codexAppProgress };
+    const w1 = cotWorker(config);
     expect(() => w1.observeCotEntries([...tail.slice(0, 2), null as any], { turnId: 'om_bad' })).not.toThrow();
     expect(w1.send).toHaveBeenCalledExactlyOnceWith({ type: 'turn_progress', turnId: 'om_bad', stage: 'tool_started' });
-    expect(w1.thinkingEntries).toEqual(tail.slice(0, 2));
+    expect(w1.thinkingEntries).toEqual(codexAppProgress === 'detailed' ? tail.slice(0, 2) : [
+      { kind: 'tool_call', id: 'e1', name: 'apply_patch', args: '', subject: '', compact: true },
+    ]);
 
-    const w2 = cotWorker({ cliId: 'traex' });
+    const w2 = cotWorker(config);
     expect(() => w2.observeCotEntries([null as any, { kind: 'text' } as any], { turnId: 'om_bad' })).not.toThrow();
     expect(w2.send).not.toHaveBeenCalled();
     expect(w2.thinkingEntries).toEqual([]);

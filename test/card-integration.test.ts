@@ -606,6 +606,17 @@ describe('Card integration: full event flow', () => {
   // ── Scenario 4: restart / close actions ───────────────────────────────
 
   describe('Scenario 4: restart and close button actions', () => {
+    it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('restarts the owned $cliId client from the card', async binding => {
+      const ds = makeDaemonSession();
+      Object.assign(ds.session, binding, { cliSessionId: 'native-id' });
+      const deps = makeDeps(new Map([[sessionKey(ROOT_ID, APP_ID), ds]]));
+      await handleCardAction(makeRestartEvent(ROOT_ID), deps, APP_ID);
+      expect(requestSessionRestart).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), expect.anything());
+    });
+
     it('restart with live worker should send restart IPC message', async () => {
       const clientMod = await import('../src/im/lark/client.js');
       const workerSend = vi.fn();
@@ -680,7 +691,7 @@ describe('Card integration: full event flow', () => {
       sessions.set(sKey, ds);
       const deps = makeDeps(sessions);
 
-      await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId), deps, APP_ID);
+      await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }), deps, APP_ID);
 
       expect(sessionStore.closeSession).toHaveBeenCalledWith(
         ds.session.sessionId,
@@ -711,7 +722,7 @@ describe('Card integration: full event flow', () => {
         .mockImplementationOnce(() => { throw new Error('ownership probe unavailable'); });
 
       try {
-        const result = await handleCardAction(makeCloseEvent(ROOT_ID), deps, APP_ID);
+        const result = await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, undefined, { confirm_busy: '1' }), deps, APP_ID);
 
         expect(kill).toHaveBeenCalledWith('bmx-uuid-int', ds.session.sessionId);
         expect(result?.toast).toEqual(expect.objectContaining({
@@ -748,7 +759,7 @@ describe('Card integration: full event flow', () => {
       } as never);
 
       const result = await handleCardAction(
-        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId),
+        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }),
         deps,
         APP_ID,
       );
@@ -777,7 +788,7 @@ describe('Card integration: full event flow', () => {
       } as never);
 
       const result = await handleCardAction(
-        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId),
+        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }),
         deps,
         APP_ID,
       );
@@ -803,7 +814,7 @@ describe('Card integration: full event flow', () => {
       } as never);
 
       const result = await handleCardAction(
-        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId),
+        makeCloseEvent(ROOT_ID, 'ou_user', undefined, ds.session.sessionId, { confirm_busy: '1' }),
         deps,
         APP_ID,
       );
@@ -837,7 +848,7 @@ describe('Card integration: full event flow', () => {
         const deps = makeDeps(sessions);
 
         await handleCardAction(
-          makeCloseEvent(ROOT_ID, 'ou_owner', undefined, ds.session.sessionId),
+          makeCloseEvent(ROOT_ID, 'ou_owner', undefined, ds.session.sessionId, { confirm_busy: '1' }),
           deps,
           APP_ID,
         );
@@ -890,7 +901,7 @@ describe('Card integration: full event flow', () => {
         const deps = makeDeps(sessions);
 
         await handleCardAction(
-          makeCloseEvent(ROOT_ID, 'ou_owner', 'private', ds.session.sessionId),
+          makeCloseEvent(ROOT_ID, 'ou_owner', 'private', ds.session.sessionId, { confirm_busy: '1' }),
           deps,
           APP_ID,
         );
@@ -1141,7 +1152,7 @@ describe('Card integration: full event flow', () => {
       sessions.set(sKey, ds);
       const deps = makeDeps(sessions);
 
-      await handleCardAction(makeCloseEvent(ROOT_ID), deps, APP_ID);
+      await handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, undefined, { confirm_busy: '1' }), deps, APP_ID);
 
       expect(sessionStore.closeSession).toHaveBeenCalledWith(
         ds.session.sessionId,
@@ -1186,7 +1197,7 @@ describe('Card integration: full event flow', () => {
         return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
       });
 
-      const closeAction = handleCardAction(makeCloseEvent(ROOT_ID), deps, APP_ID);
+      const closeAction = handleCardAction(makeCloseEvent(ROOT_ID, 'ou_user', undefined, undefined, { confirm_busy: '1' }), deps, APP_ID);
       await closeStarted;
       sessions.set(sKey, replacement);
       releaseClose();

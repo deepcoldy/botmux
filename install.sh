@@ -102,9 +102,9 @@ fi
 
 # ── Probe + atomically install ────────────────────────────────────────────────
 # os/arch/libc selection cannot express the minimum glibc symbol version. Run the
-# exact candidate before replacing a working installation: `--version` loads the
-# embedded node-pty native, so a GLIBC_x.y mismatch surfaces here without starting
-# a daemon or touching bot data. Stage on the destination filesystem so the final
+# exact candidate before replacing a working installation: `--version` executes the
+# bundled Bun runtime, so a GLIBC_x.y mismatch surfaces here without starting a
+# daemon or touching bot data. Stage on the destination filesystem so the final
 # rename is atomic even when /tmp and $INSTALL_DIR are different mounts.
 mkdir -p "$INSTALL_DIR"
 chmod +x "$tmp/$asset"

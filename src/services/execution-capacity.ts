@@ -7,7 +7,7 @@ import type { ExecutionCapacitySubject, ExecutionCapacityGrant } from '../workfl
 import type { CliTurnPayload, FrozenSessionReplyContext, Session, TrustedCaller } from '../types.js';
 import type { ForkResumeOrTurnId, ForkWorkerOptions } from '../core/worker-pool.js';
 import type { ExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
-import { mutateExecutionCapacity, readExecutionCapacityState, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
+import { mutateExecutionCapacity, readExecutionCapacityState, readExecutionCapacityRecord, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
 import { claudePtyTerminalProofMatches, type ClaudePtyTerminalProof } from './claude-pty-capacity-recovery.js';
 
 export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
@@ -43,6 +43,9 @@ export interface CapacityRequest {
   executionKind?: 'scheduled';
   adoptOptions?: { restoredFromMetadata?: boolean; atMostOnce?: boolean; trustedCaller?: TrustedCaller };
   payload: CliTurnPayload;
+  /** SHA-256 of JSON.stringify(payload) retained after settled history compaction
+   *  so duplicate/conflict checks stay exact without storing full turn prompts. */
+  payloadSha256?: string;
   /** Frozen action caller, distinct from the session's immutable creator. */
   trustedCaller?: TrustedCaller;
   turnId: string;
@@ -141,7 +144,7 @@ export type CapacityAdmission =
 export function executionCapacityTerminalForTurn(botId: string, sessionId: string, turnId: string): {
   triggerId: string; reason: string; finishedAt?: number;
 } | undefined {
-  const record = readExecutionCapacityState(botId)?.records[sessionId];
+  const record = readExecutionCapacityRecord(botId, sessionId);
   if (!record || record.subject?.kind === 'v3_attempt') return;
   const request = [...record.history].reverse().find(input => input.turnId === turnId && input.state === 'terminal'
     && input.terminalPreDispatch === true
@@ -209,6 +212,78 @@ function retainLatestResolved<T>(values: T[], resolved: (value: T) => boolean): 
   // Unresolved responsibility is never charged to or evicted by this window.
   return [...values].reverse().filter(value => !resolved(value) || remaining-- > 0).reverse();
 }
+const MAX_SETTLED_HISTORY_PAYLOAD_BYTES = 256;
+const CLOSED_CAPACITY_RECORD_RETENTION_MS = 24 * 60 * 60_000;
+function capacityPayloadDigest(payload: CliTurnPayload): string {
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+function isCompactedEmptyPayload(payload: CliTurnPayload): boolean {
+  return payload.content === '' && Object.keys(payload).length === 1;
+}
+function compactSettledHistoryEntry(record: ExecutionCapacityRecord, input: CapacityRequest): CapacityRequest {
+  // Only settled terminal entries that will never be dispatched or retried again
+  // may drop their full prompt payload. `not_started` retains its payload for
+  // exact retry; unacknowledged pre-dispatch rejections wait for outbox ACK.
+  // v3 retains exact terminal input for its lease/settlement recovery contract.
+  if (record.subject?.kind === 'v3_attempt' || input.state !== 'terminal' || input.outcome === 'not_started' || executionCapacityTerminalPending(record, input)) {
+    return input;
+  }
+  if (input.payloadSha256 !== undefined && isCompactedEmptyPayload(input.payload)) {
+    return input;
+  }
+  const serializedPayload = JSON.stringify(input.payload);
+  if (Buffer.byteLength(serializedPayload, 'utf8') <= MAX_SETTLED_HISTORY_PAYLOAD_BYTES) {
+    return input;
+  }
+  return {
+    ...input,
+    payload: { content: '' },
+    payloadSha256: input.payloadSha256 ?? createHash('sha256').update(serializedPayload, 'utf8').digest('hex'),
+  };
+}
+function latestCapacityRecordActivityMs(record: ExecutionCapacityRecord, row: Session | undefined): number {
+  let latest = Math.max(
+    record.lastProgressAt ?? 0,
+    record.lastDeliveredAt ?? 0,
+    record.lastCompletedTurn?.completedAt ?? 0,
+    record.reservedAt ?? 0,
+    record.queuedAt ?? 0,
+  );
+  for (const input of record.history) {
+    latest = Math.max(latest, input.terminalAt ?? 0, input.admittedAt ?? 0);
+  }
+  for (const iso of [row?.closedAt, row?.lastMessageAt, row?.createdAt]) {
+    if (typeof iso === 'string') {
+      const parsed = Date.parse(iso);
+      if (Number.isFinite(parsed)) latest = Math.max(latest, parsed);
+    }
+  }
+  return latest;
+}
+function isEvictableClosedCapacityRecord(
+  record: ExecutionCapacityRecord,
+  row: Session | undefined,
+  now: number,
+): boolean {
+  if (record.subject?.kind === 'v3_attempt') return false;
+  if (row?.status !== 'closed') return false;
+  // Unknown background state is not proof of no work. Only an explicit zero
+  // observation (or an authoritative teardown that records zero) may expire.
+  if (record.token || record.detachedBackgroundTasks || record.backgroundTasks !== 0) return false;
+  if (record.pending.length > 0 || record.inFlight.length > 0) return false;
+  if (record.phase !== 'idle' && record.phase !== 'cancelled' && record.phase !== 'rejected') return false;
+  if (record.history.some(input => input.outcome === 'not_started' || executionCapacityTerminalPending(record, input))) {
+    return false;
+  }
+  if (record.queueNotice && (record.queueNotice.state === 'pending' || record.queueNotice.state === 'unknown')) {
+    return false;
+  }
+  if (record.priorQueueNotices?.some(n => n.state === 'pending' || n.state === 'unknown')) {
+    return false;
+  }
+  const lastActivity = latestCapacityRecordActivityMs(record, row);
+  return lastActivity > 0 && now - lastActivity >= CLOSED_CAPACITY_RECORD_RETENTION_MS;
+}
 function appendExecutionCapacityHistory(record: ExecutionCapacityRecord, requests: CapacityRequest[]): void {
   record.history.push(...requests);
   trimExecutionCapacityHistory(record);
@@ -218,7 +293,8 @@ function trimExecutionCapacityHistory(record: ExecutionCapacityRecord): void {
   // until its exact outcome has reached the async result authority, including
   // turns nobody has polled yet. Only acknowledged history uses the window.
   record.history = retainLatestResolved(record.history, input =>
-    !executionCapacityTerminalPending(record, input) && (input.state === 'terminal' || input.outcome !== undefined));
+    !executionCapacityTerminalPending(record, input) && (input.state === 'terminal' || input.outcome !== undefined))
+    .map(input => compactSettledHistoryEntry(record, input));
 }
 export function executionCapacityTerminalPending(record: ExecutionCapacityRecord, input: CapacityRequest): boolean {
   return record.subject?.kind !== 'v3_attempt' && input.state === 'terminal'
@@ -368,7 +444,12 @@ export function admitExecutionCapacity(args: {
     const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
     // Request identity is immutable in every state. Check content before the
     // held/queued duplicate fast path so edited input is never silently dropped.
-    if (previous && JSON.stringify(previous.payload) !== JSON.stringify(args.request.payload)) return { kind: 'rejected', reason: 'input_id_conflict' };
+    const payloadMatches = previous
+      ? (previous.payloadSha256 !== undefined
+          ? previous.payloadSha256 === capacityPayloadDigest(args.request.payload)
+          : JSON.stringify(previous.payload) === JSON.stringify(args.request.payload))
+      : true;
+    if (previous && !payloadMatches) return { kind: 'rejected', reason: 'input_id_conflict' };
     if (previous && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
     const input: CapacityRequest = previous ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
       generation: undefined, admittedAt: args.request.admittedAt } : structuredClone(args.request);
@@ -934,8 +1015,21 @@ export function reconcileExecutionCapacityStaleSlots(args: {
     const staleObserved: Array<{ sessionId: string; silentMs: number }> = [];
     const { policy, now, bootId } = args;
     for (const record of Object.values(state.records)) {
-      if (!record.token || record.subject?.kind === 'v3_attempt') continue;
       const row = rows.get(record.sessionId);
+      if (isEvictableClosedCapacityRecord(record, row, now)) {
+        delete state.records[record.sessionId];
+        // Keep the Session projection in the same transaction as authority
+        // deletion; a stale non-empty projection must not outlive its record.
+        if (row?.executionCapacity !== undefined) row.executionCapacity = undefined;
+        continue;
+      }
+      // Compact any pre-existing uncompacted settled history entries (including
+      // closed/idle records after upgrading from older builds); no-op once done.
+      for (let i = 0; i < record.history.length; i++) {
+        const compacted = compactSettledHistoryEntry(record, record.history[i]!);
+        if (compacted !== record.history[i]) record.history[i] = compacted;
+      }
+      if (!record.token || record.subject?.kind === 'v3_attempt') continue;
       const info = args.inspect(record, row);
       const externalProbeFresh = info.probeToken === undefined
         || (info.probeToken === record.token && info.probeRevision === (record.revision ?? 0));
@@ -1369,15 +1463,18 @@ export function releaseExecutionCapacityAfterSuspend(botId: string, sessionId: s
 /** Only authoritative teardown (not .killed, registry removal, or worker loss)
  * proves there can be no main/background execution left. */
 export function releaseExecutionCapacityAfterTeardown(botId: string, sessionId: string, generation?: number, expectedToken?: string | null,
-  receipt?: ExecutionCapacityRecoveryReceipt): boolean {
-  return finishExecutionCapacityTeardown(botId, sessionId, generation, expectedToken, receipt, 'cancel');
+  receipt?: ExecutionCapacityRecoveryReceipt, exact?: { expectedOwnerEpoch: string | undefined }): boolean {
+  return finishExecutionCapacityTeardown(botId, sessionId, generation, expectedToken, receipt, 'cancel', exact);
 }
 function finishExecutionCapacityTeardown(botId: string, sessionId: string, generation: number | undefined,
   expectedToken: string | null | undefined, receipt: ExecutionCapacityRecoveryReceipt | undefined,
-  disposition: 'cancel' | 'suspend'): boolean {
+  disposition: 'cancel' | 'suspend', exact?: { expectedOwnerEpoch: string | undefined }): boolean {
   return mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record || (expectedToken !== undefined && (record.token ?? null) !== expectedToken)) return false;
+    // Tokenless close has no recovery receipt. Its owner expectation must still
+    // be checked in THIS write transaction, not only by an earlier point read.
+    if (exact && record.ownerEpoch !== exact.expectedOwnerEpoch) return false;
     const sessionStatus = rows.get(sessionId)?.status;
     // A concurrent human close owns cancellation. Its retiring worker still
     // has to release this exact slot when exit arrives; never turn that close
@@ -1424,6 +1521,10 @@ function finishExecutionCapacityTeardown(botId: string, sessionId: string, gener
     record.inFlight = [];
     record.pending = [];
     record.token = undefined;
+    // Authoritative teardown proves background execution has stopped too.
+    // Record that proof so tokenless closed records can eventually expire.
+    record.backgroundTasks = 0;
+    record.detachedBackgroundTasks = undefined;
     record.lastDeliveredAt = undefined;
     record.warmContinuation = undefined;
     record.phase = 'cancelled';

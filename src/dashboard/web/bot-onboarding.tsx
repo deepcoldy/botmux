@@ -8,7 +8,7 @@ import { t } from './ui.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
-// DingTalk setup/identify remains host CLI-only.
+// DingTalk setup/identify is provided by the official plugin UI and host CLI.
 export type OnboardingPlatform = 'lark' | 'wecom';
 
 import {OPEN_BOT_ONBOARDING_EVENT, BOT_ONBOARDING_COMPLETED_EVENT} from './bot-onboarding-events.js';
@@ -895,11 +895,11 @@ function OnboardingJobView(props: {
 function OnboardingForm(props: {
   platform: OnboardingPlatform;
   wecomMode: 'qr' | 'manual';
-  backend: 'pty' | 'tmux';
+  backend: 'hc' | 'tmux';
   botId: string;
   secret: string;
   onWecomModeChange(mode: 'qr' | 'manual'): void;
-  onBackendChange(backend: 'pty' | 'tmux'): void;
+  onBackendChange(backend: 'hc' | 'tmux'): void;
   onBotIdChange(value: string): void;
   onSecretChange(value: string): void;
   cliState: CliOptionsState;
@@ -1320,9 +1320,9 @@ function OnboardingForm(props: {
               id="ob-backend"
               ariaLabel={t('botOnboarding.wecom.backendLabel')}
               className="onboarding-menu"
-              label={props.backend === 'pty' ? 'PTY' : 'tmux'}
+              label={props.backend === 'hc' ? 'hc（herdr-core）' : 'tmux'}
               value={props.backend}
-              options={[{ value: 'pty', label: 'PTY' }, { value: 'tmux', label: 'tmux' }]}
+              options={[{ value: 'tmux', label: 'tmux（默认；不可用时自动兜底 hc）' }, { value: 'hc', label: 'hc（内置 herdr-core）' }]}
               onChange={props.onBackendChange}
             />
           </div>
@@ -1491,7 +1491,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   // 打开即飞书流程（与企微接入前一致）；企业微信只能经旁路入口切换进来。
   const [platform, setPlatform] = useState<OnboardingPlatform>('lark');
   const [wecomMode, setWecomMode] = useState<'qr' | 'manual'>('qr');
-  const [backend, setBackend] = useState<'pty' | 'tmux'>('pty');
+  const [backend, setBackend] = useState<'hc' | 'tmux'>('tmux');
   const [botId, setBotId] = useState('');
   const [secret, setSecret] = useState('');
   const [cliState, setCliState] = useState<CliOptionsState>(() => defaultCliOptionsState());

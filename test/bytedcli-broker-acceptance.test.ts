@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { afterEach, expect, it } from 'vitest';
-import { createServer, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, realpathSync, existsSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,9 @@ import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { BYTEDCLI_OPERATION_CATALOG } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { createBytedcliHostOperationPolicyReader } from '../src/core/bytedcli-host-operation-policy.js';
+import { BytedcliRegistryStore } from '../src/core/bytedcli-registry-store.js';
+import { createLegacyBytedcliRegistry } from '../src/core/bytedcli-registry-migration.js';
+import { queryBytedcliInvocations } from '../src/core/bytedcli-invocation-audit.js';
 let cleanup: (()=>Promise<void>) | undefined;
 afterEach(async()=>{await cleanup?.();cleanup=undefined;});
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};}
@@ -29,7 +32,9 @@ async function setup(options:{failResultAudit?:boolean;denyActorWrites?:readonly
   const account=JSON.parse(Buffer.from(token.split('.')[1],'base64url')).account;
   const operation=args.includes('close')?'write':'read';
   const denied=operation==='write' && ${JSON.stringify(options.denyActorWrites??[])}.includes(account);
-  fs.appendFileSync(${JSON.stringify(attemptsFile)},JSON.stringify({account,operation,denied})+'\\n');
+  // Isolated Slardar reads expose only read-only executable inputs. Their
+  // stdout and durable host audit prove dispatch without host-side fake files.
+  if(!args.includes('slardar'))fs.appendFileSync(${JSON.stringify(attemptsFile)},JSON.stringify({account,operation,denied})+'\\n');
   if(denied){process.stderr.write('Fake upstream denied this authenticated actor by ACL\\n');process.exit(13);}
   if(operation==='write')fs.appendFileSync(${JSON.stringify(writesFile)},JSON.stringify({account})+'\\n');
   process.stdout.write(JSON.stringify({account,argv:args.filter((v,i)=>i!==args.indexOf('--bytecloud-user-jwt-file')+1),
@@ -61,12 +66,12 @@ async function setup(options:{failResultAudit?:boolean;denyActorWrites?:readonly
  const audit=new BytedcliBrokerAudit(auditRoot);
  const dispatchEntered=deferred();let dispatchGate:ReturnType<typeof deferred>|undefined;
  const executor=new BytedcliExecutor({privateRoot,audit:{append:async record=>{if(options.failResultAudit && record.phase==='result')throw new Error('fake result disk failure');await audit.append(record);}},leases,
- trustedCli:async()=>({executable:node,prefixArgs:[business],path:'/usr/bin:/bin',version:'0.199.0',stillCurrent:()=>true}),
+ trustedCli:async()=>({executable:node,prefixArgs:[business],path:'/usr/bin:/bin',version:'0.199.0',protectedPaths:[node,business],stillCurrent:()=>true}),
  run:async invocation=>{dispatches.push(invocation.argv.join(' '));const {runBoundedBytedcliChild}=await import('../src/core/bytedcli-broker-process.js');const result=await runBoundedBytedcliChild(invocation);if(dispatchGate){dispatchEntered.resolve();await dispatchGate.promise;}return result;}});
- const broker=new BytedcliBroker({authority:(id,peer,op,context)=>resolveBytedcliAuthority({daemonBootId:'boot',dataDir:root,findSession:s=>s==='acceptance'?ds:undefined,
+ const broker=new BytedcliBroker({operationPolicy,authority:(id,peer,op,context)=>resolveBytedcliAuthority({daemonBootId:'boot',dataDir:root,findSession:s=>s==='acceptance'?ds:undefined,
  policy:()=>policy,operationPolicy,contains:()=>true,canTalk:()=>true,identity:async(_app,openId)=>{lookup++;identityLookups.push(openId);return actors[openId]?{openId,type:'user',email:actors[openId]}:undefined;},unionIdentity:async()=>undefined,schedule:()=>undefined,authEpoch:()=>epoch,bindingKey:()=>undefined},id,peer,op,context),executor,personalLeases:async()=>leases} as any);
- let requestCount=0;
- const server:Server=createServer((req,res)=>{requestCount++;void broker.handle(req,res);});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const port=(server.address() as any).port;
+ let requestCount=0;const ingress=deferred();
+ const server:Server=createServer((req,res)=>{requestCount++;void broker.handle(req,res);ingress.resolve();});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const port=(server.address() as any).port;
  cleanup=async()=>{providerGate?.resolve();dispatchGate?.resolve();await broker.close();await new Promise<void>(r=>server.close(()=>r()));rmSync(root,{recursive:true,force:true});};
  let sequence=0;
  const client=async(argv:string[],extra:any={})=>{
@@ -85,10 +90,39 @@ async function setup(options:{failResultAudit?:boolean;denyActorWrites?:readonly
   const exitCode=await runBytedcliExecClient({sessionId:'acceptance',port,requestId:`acceptance-${++sequence}`,argv,stdout:b=>stdout+=b,stderr:b=>stderr+=b,...extra});return {exitCode,stdout,stderr};
  };
  const setGlobal=(rules:Record<string,string>)=>{operationPolicy();const next=join(privateRoot,'policy','next');writeFileSync(next,JSON.stringify({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-26.1',rules}),{mode:0o600});renameSync(next,join(privateRoot,'policy','operation-policy.json'));};
- return {client,setGlobal,setBot:(rules:Record<string,string>)=>policy={...policy,bytedcliOperationPolicy:parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-26.1',rules})},calls,dispatches,ds,root,auditRoot,mintedAccounts,identityLookups,requests:()=>requestCount,writes:()=>rows(writesFile),attempts:()=>rows(attemptsFile),waitDispatch:()=>{dispatchGate=deferred();return {entered:dispatchEntered.promise,release:dispatchGate.resolve};},lookup:()=>lookup,grant:(v:boolean)=>grant=v,revoke:()=>epoch++,changePolicy:()=>policy={...policy,credentialSource:'platform'},
+ return {client,port,ingress:ingress.promise,setGlobal,setBot:(rules:Record<string,string>)=>policy={...policy,bytedcliOperationPolicy:parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v2',cliVersion:'0.199.0',catalogVersion:'2026-11-26.1',rules})},calls,dispatches,ds,root,auditRoot,mintedAccounts,identityLookups,requests:()=>requestCount,writes:()=>rows(writesFile),attempts:()=>rows(attemptsFile),waitDispatch:()=>{dispatchGate=deferred();return {entered:dispatchEntered.promise,release:dispatchGate.resolve};},lookup:()=>lookup,grant:(v:boolean)=>grant=v,revoke:()=>epoch++,changePolicy:()=>policy={...policy,credentialSource:'platform'},
  waitProvider:()=>{providerGate=deferred();return {entered:entered.promise,release:providerGate.resolve};}};
 }
 const read=['codebase','repo','list'];const write=['codebase','mr','close','42','--repo','org/repo'];
+it('rejects a configuration replacement while an HTTP body is still arriving without looking up actor credentials',async()=>{
+ const f=await setup(),store=new BytedcliRegistryStore(join(f.root,'private'),()=>createLegacyBytedcliRegistry(join(f.root,'private')));
+ const before=store.read(),body=JSON.stringify({schema:'botmux.bytedcli-exec.v1',sessionId:'acceptance',requestId:'slow-config',argv:['auth','status']});
+ let request!:ReturnType<typeof httpRequest>;
+ const result=new Promise<any>((resolve,reject)=>{
+  request=httpRequest({hostname:'127.0.0.1',port:f.port,path:'/api/bytedcli-exec',method:'POST',headers:{'content-length':Buffer.byteLength(body)}},response=>{
+   let bytes='';response.on('data',b=>bytes+=b);response.on('end',()=>resolve(JSON.parse(bytes)));response.on('error',reject);
+  });request.on('error',reject);request.write(body.slice(0,1));
+ });
+ await f.ingress;const next=structuredClone(before.registry) as any;
+ next.grammar.entries=next.grammar.entries.filter((entry:any)=>entry.id!=='auth.status');store.apply(next,before.revision);
+ request.end(body.slice(1));expect(await result).toMatchObject({errorCode:'policy_changed',outcome:'rejected'});
+ expect(f.lookup()).toBe(0);expect(f.calls).toEqual([]);expect(f.dispatches).toEqual([]);
+});
+it.each(['resource_error','http','future_event'])('full configured HTTP execution uses machine identity for %s without actor grants',async evType=>{
+ const f=await setup();f.grant(false);
+ const root=join(f.root,'private'),store=new BytedcliRegistryStore(root,()=>createLegacyBytedcliRegistry(root));
+ const initial=store.read(),registry=structuredClone(initial.registry),entry=registry.business.find(e=>e.id==='slardar.web.data.list.mix-profile')! as any;
+ entry.flags['--ev-type']={type:'string',minLength:1,maxLength:256};entry.match={$op:'eq',args:[{$get:['values','--bid']},'mix_h5']};
+ const configured=store.apply(registry,initial.revision);
+ const result=await f.client(['slardar','web','data','list','--origin','https://slardar.bytedance.net','--bid','mix_h5','--env','production','--site-type','web',
+  '--ev-type',evType,'--start-time','1797490140','--end-time','1797493740','--filter-conditions-json',JSON.stringify({type:'and',children:[{type:'expression',field:'device_id',op:'eq',values:['123']}]}),
+  '--metrics-json','["timestamp","device_id"]','--page-size','20','--order','asc']);
+ expect(result.exitCode,result.stderr).toBe(0);expect(JSON.parse(result.stdout)).toMatchObject({account:'machine',cwdEmpty:true,homeEmpty:true});
+ expect(f.lookup()).toBe(0);expect(f.calls.every(c=>c.endsWith('machine'))).toBe(true);expect(f.writes()).toEqual([]);
+ const rows=queryBytedcliInvocations([f.auditRoot]);expect(rows).toHaveLength(1);
+ expect(rows[0]).toMatchObject({executionIdentity:'machine',success:true,dispatched:true,configRevision:configured.revision});
+ expect(rows[0].command).toContain(evType);
+});
 it('HTTP fixed write ID never retries a fake upstream mutation after policy replacement or cache GC',async()=>{
  const f=await setup({failResultAudit:true});const first=await f.client(write,{requestId:'fixed-policy-write'});
  expect(first.stderr).toContain('write_outcome_unknown');expect(f.writes()).toEqual([{account:'a@example.test'}]);
@@ -109,11 +143,11 @@ it('real HTTP and client execute machine reads without grants, and only A writes
  const f=await setup();f.grant(false);const readResult=await f.client(read);expect(readResult.exitCode).toBe(0);expect(JSON.parse(readResult.stdout)).toMatchObject({account:'machine',cwdEmpty:true,homeEmpty:true,injected:false});expect(f.lookup()).toBe(0);
  expect(f.calls.every(c=>c.endsWith('machine'))).toBe(true);expect((await f.client(write)).stderr).toContain('actor_auth_required');expect(f.dispatches).toHaveLength(1);
  f.grant(true);const written=await f.client(write);expect(written.exitCode).toBe(0);expect(JSON.parse(written.stdout).account).toBe('a@example.test');expect(f.ds.managedTurnOrigin.turnId).toBe('arrival-B');expect(f.dispatches).toHaveLength(2);expect(f.writes()).toEqual([{account:'a@example.test'}]);
- expect(readdirSync(join(f.root,'private'))).toEqual(['policy']);expect(readdirSync(join(f.root,'private','policy'))).toEqual([]);
+ expect(readdirSync(join(f.root,'private')).sort()).toEqual(['policy','registry']);expect(readdirSync(join(f.root,'private','policy'))).toEqual([]);
 });
 it('help/version report the audited catalog without identity lookup or a credential provider',async()=>{
  const f=await setup();f.grant(false);const help=await f.client(['--help']);expect(help.exitCode).toBe(0);
- const data=JSON.parse(help.stdout);expect(data.catalog.map((e:any)=>e.id)).toEqual(BYTEDCLI_OPERATION_CATALOG.map(e=>e.id));
+ const data=JSON.parse(help.stdout);expect([...new Set(data.catalog.map((e:any)=>e.id))].sort()).toEqual([...new Set(BYTEDCLI_OPERATION_CATALOG.map(e=>e.id))].sort());
  expect(data.auditedCliVersion).toBe('0.199.0');expect(JSON.parse((await f.client(['--version'])).stdout).auditedCliVersion).toBe('0.199.0');
  expect(f.lookup()).toBe(0);expect(f.calls).toEqual([]);expect(f.dispatches).toEqual([]);
 });
@@ -134,7 +168,7 @@ it('a partial durable write is unknown and the client never retries it',async()=
  expect(result.exitCode).toBe(77);expect(result.stderr).toContain('write_outcome_unknown');expect(f.dispatches).toHaveLength(1);
  const records=readCommittedBytedcliAudit(f.auditRoot);
  expect(f.writes()).toEqual([{account:'a@example.test'}]);expect(records.map(record=>record.phase)).toEqual(['intent']);expect(JSON.stringify(records)).not.toContain('signature');
- expect(readdirSync(join(f.root,'private'))).toEqual(['policy']);expect(readdirSync(join(f.root,'private','policy'))).toEqual([]);
+ expect(readdirSync(join(f.root,'private')).sort()).toEqual(['policy','registry']);expect(readdirSync(join(f.root,'private','policy'))).toEqual([]);
 });
 it('revocation after the real child wrote suppresses success without a second write',async()=>{
  const f=await setup(),gate=f.waitDispatch();const pending=f.client(write);await gate.entered;f.revoke();gate.release();const result=await pending;
@@ -194,7 +228,8 @@ it('worker generation replacement during a provider wait rejects the old write a
  activateActor(f,'ou_A','om_successor');const successor=await f.client(write);expect(successor.exitCode).toBe(0);
  expect(f.writes()).toEqual([{account:'a@example.test'}]);
  const records=readCommittedBytedcliAudit(f.auditRoot);
- expect(records.map(record=>[record.workerGeneration,record.phase]).sort()).toEqual([[2,'intent'],[2,'result']]);
+ expect(records.map(record=>[record.workerGeneration,record.phase]).sort()).toEqual([[1,'result'],[2,'intent'],[2,'result']]);
+ expect(records.find(record=>record.workerGeneration===1)).toMatchObject({outcome:'rejected',success:false,dispatched:false,executionIdentity:'none'});
 });
 
 it('global policy replacement during personal mint refuses dispatch without machine fallback',async()=>{

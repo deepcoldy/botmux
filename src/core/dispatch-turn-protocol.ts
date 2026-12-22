@@ -46,7 +46,7 @@ export type DispatchTurnProtocolRequest = z.infer<typeof dispatchTurnProtocolReq
 
 const payloadSchema = dispatchTurnProtocolRequestObject.extend({
   domain: z.literal(DOMAIN),
-  deliveryId: z.string().uuid(),
+  deliveryId: z.uuid(),
   issuedAt: z.number().int().nonnegative(),
   sourceAppId: identity('cli_'),
   chatId: identity('oc_'),

@@ -1,6 +1,8 @@
 import { matchSkillApi } from './bytedcli-skill-api.js';
+import { withBytedcliRegistry } from './bytedcli-registry-host-context.js';
 import type { BytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
+import { selectBytedcliOfficialPackRuntime, type BytedcliTrustedOfficialPackRuntime } from './bytedcli-official-pack.js';
 import type { GitPushHostRunner, GitPushHostResult } from './git-push-host.js';
 import { constants, closeSync, mkdtempSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -19,6 +21,7 @@ import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
+import { bytedcliAuditCommand } from './bytedcli-audit-command.js';
 import {normalizeBytedcliDeclaredBooleanFlags,bytedcliCommandFlagArity,type BytedcliCustomCommandRule} from './bytedcli-command-declaration.js';
 
 /** Constructed only by host peer/admission/turn/delegation resolution. */
@@ -46,11 +49,30 @@ export interface BytedcliExecutorDependencies {
   readonly networkEnv?: Readonly<NodeJS.ProcessEnv>; readonly run?: BytedcliChildRunner;
   readonly dbRuntime?: BytedcliTrustedDbRuntime;
   readonly pythonRuntime?: BytedcliTrustedPythonRuntime;
+  readonly officialPackRuntime?: BytedcliTrustedOfficialPackRuntime;
   readonly hostApi?: BytedcliHostApiRunner;
   /** Crash barrier for the private root. Tests inject a no-op to keep the
    *  broker state-machine assertions free of filesystem durability cost. */
   readonly sync?: (fd: number) => void;
   readonly hostGit?: GitPushHostRunner;
+}
+export function bytedcliExecutionAuditBase(request: BytedcliExecutionRequest, lease?: BytedcliCredentialLease): Omit<BytedcliAuditRecord, 'phase'> {
+  const authority = request.authority;
+  return {
+    daemonBootId: authority.daemonBootId, botAppId: authority.botAppId, sessionId: authority.sessionId,
+    turnId: authority.turnId, identityTurnId: authority.identityTurnId ?? authority.turnId,
+    workerGeneration: authority.workerGeneration, dispatchAttempt: authority.dispatchAttempt,
+    policyFingerprint: bytedcliSafeFingerprint(authority.policyFingerprint), requestId: request.requestId,
+    operationId: request.operation.id, catalogVersion: request.operation.catalogVersion, effect: request.operation.effect,
+    ...(authority.operationPolicy?.registryRevision?{configRevision:authority.operationPolicy.registryRevision}:{}),
+    accountFingerprint: lease?.accountFingerprint ?? bytedcliSafeFingerprint('unresolved-account'),
+    source: lease?.source ?? (executionIdentityOf(request) === 'machine' ? 'machine' : 'local'),
+    executionMode: 'mixed', executionIdentity: lease?.kind ?? 'none', command: bytedcliAuditCommand(request.operation.argv),
+    ...(lease?.kind === 'actor' ? { actorOpenId: authority.actor?.credentialOpenId, actorUnionId: authority.actor?.unionId } : {}),
+    accountUsername: lease?.accountUsername, accountEmail: lease?.accountEmail,
+    resources: request.operation.resources, inputDigest: bytedcliSafeFingerprint([request.operation.argv,
+      request.operation.stagedInputs.map(input => input.dataBase64)]), timestamp: new Date().toISOString(),
+  };
 }
 export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly string[]): Buffer {
   let text = buffer.toString('utf8');
@@ -201,6 +223,10 @@ export class BytedcliExecutor {
   private readonly waiters: Waiter[] = []; private readonly entries = new Map<string, Entry>();
   constructor(private readonly deps: BytedcliExecutorDependencies) {}
   async execute(raw: BytedcliExecutionRequest): Promise<BytedcliExecResponse> {
+    const registry=raw.authority.operationPolicy?.registry;
+    return registry?withBytedcliRegistry(registry,()=>this.executeConfigured(raw)):this.executeConfigured(raw);
+  }
+  private async executeConfigured(raw: BytedcliExecutionRequest): Promise<BytedcliExecResponse> {
     if (this.closed) return rejectResponse(raw, 'executor_unavailable');
     if (this.generationRetiring(raw.authority.sessionId, raw.authority.workerGeneration)) return rejectResponse(raw, 'execution_stale');
     if (this.admissions >= 80) return rejectResponse(raw, 'busy');
@@ -266,7 +292,13 @@ export class BytedcliExecutor {
       ownedAdmission = true;
       entry.promise = this.executeOnce(request, digest, entry, deadline);
       return await entry.promise;
-    } catch (error) { return rejectResponse(request, errorCode(error)); }
+    } catch (error) {
+      const response = rejectResponse(request, errorCode(error));
+      try { await this.deps.audit.append({ ...bytedcliExecutionAuditBase(request), phase: 'result',
+        outcome: response.outcome, errorCode: response.errorCode, exitCode: response.exitCode,
+        success: false, dispatched: false, resultRevision: 1, durationMs: Date.now() - started }); } catch { /* no execution occurred */ }
+      return response;
+    }
     finally { if (!ownedAdmission) this.admissions--; }
   }
   private retirable(entry: Entry, authority: BytedcliFrozenAuthority, tuple: string): boolean {
@@ -406,7 +438,8 @@ export class BytedcliExecutor {
     const timer = setTimeout(() => { timeout = true; controller.abort(); }, Math.max(0, deadline - Date.now()));
     const active = Object.freeze({ ...request, signal: controller.signal });
     let release: (() => void) | undefined; let root: string | undefined; let lease: BytedcliCredentialLease | undefined;
-    let identity: BytedcliEffectiveIdentity = { kind: 'none' }; let auditBase: Omit<BytedcliAuditRecord, 'phase'> | undefined;
+    let identity: BytedcliEffectiveIdentity = { kind: 'none' };
+    let auditBase: Omit<BytedcliAuditRecord, 'phase'> = bytedcliExecutionAuditBase(request);
     let heldOutput = 0; const started = Date.now();
     let stage = 'admission', stageStarted = started;
     const enterStage = (next: string) => { stage = next; stageStarted = Date.now(); };
@@ -433,6 +466,8 @@ export class BytedcliExecutor {
       if (request.operation.requiredRuntime === 'db-cli' && (!dbRuntime || !dbRuntime.stillCurrent())) throw new BytedcliBrokerError('executor_unavailable');
       const pythonRuntime = request.operation.requiredRuntime === 'python3' ? this.deps.pythonRuntime : undefined;
       if (request.operation.requiredRuntime === 'python3' && (!pythonRuntime || !pythonRuntime.stillCurrent())) throw new BytedcliBrokerError('executor_unavailable');
+      const officialPackRuntime = request.operation.execution === 'isolated-native' || request.operation.execution === 'audited-native'
+        ? selectBytedcliOfficialPackRuntime(request.operation.argv, this.deps.officialPackRuntime) : undefined;
       const api = request.operation.execution === 'host-api' ? matchSkillApi(request.operation.argv, request.operation.stagedInputs.length ? {files:request.operation.stagedInputs.filter(i=>i.id!=='stdin').map(i=>({id:i.id,dataBase64:i.dataBase64})), ...(request.operation.stagedInputs.find(i=>i.id==='stdin') ? {stdinBase64:request.operation.stagedInputs.find(i=>i.id==='stdin')!.dataBase64} : {})} : undefined)?.descriptor : undefined;
       const git = request.operation.execution === 'host-git';
       if (git && !this.deps.hostGit) throw new BytedcliBrokerError('executor_unavailable');
@@ -448,13 +483,15 @@ export class BytedcliExecutor {
       if (lease.kind !== kind || !/^sha256:[A-Za-z0-9_-]+$/.test(lease.accountFingerprint)) throw new BytedcliBrokerError('actor_identity_unverified');
       identity = Object.freeze({ kind, accountFingerprint: lease.accountFingerprint });
       entry.identity = identity;
+      auditBase = bytedcliExecutionAuditBase(request, lease);
       if (lease.region !== request.operation.region || !lease.jwt || lease.expiresAt <= Date.now()) throw new BytedcliBrokerError('region_auth_required');
       await bounded(this.check(active));
       enterStage('cli_discovery');
       const trustedCli = api ? undefined : await bounded(this.deps.trustedCli(controller.signal));
       if (trustedCli) assertBytedcliAuditedRelease(trustedCli.version);
-      const cli = dbRuntime || pythonRuntime ? Object.freeze({ ...trustedCli, dbRuntime, pythonRuntime,
-        stillCurrent: () => trustedCli!.stillCurrent() && (!dbRuntime || dbRuntime.stillCurrent()) && (!pythonRuntime || pythonRuntime.stillCurrent()) }) : trustedCli;
+      const cli = dbRuntime || pythonRuntime || officialPackRuntime ? Object.freeze({ ...trustedCli, dbRuntime, pythonRuntime, officialPackRuntime,
+        stillCurrent: () => trustedCli!.stillCurrent() && (!dbRuntime || dbRuntime.stillCurrent()) && (!pythonRuntime || pythonRuntime.stillCurrent())
+          && (!officialPackRuntime || officialPackRuntime.stillCurrent()) }) : trustedCli;
       enterStage('staging');
       ensureBytedcliPrivateDirectory(this.deps.privateRoot, this.deps.sync); root = mkdtempSync(join(this.deps.privateRoot, 'request-'));
       const home = join(root, 'home'); const cwd = join(root, 'cwd'); mkdirSync(home, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
@@ -472,19 +509,10 @@ export class BytedcliExecutor {
       }
       if (entry.manual) argv=normalizeBytedcliDeclaredBooleanFlags(argv,entry.commandDeclarations??[]);
       if (!api && !git) { const jwtPath = stage('request.jwt', Buffer.from(lease.jwt)); argv.unshift('--bytecloud-user-jwt-file', jwtPath); }
-      const authority = request.authority;
-      auditBase = { daemonBootId: authority.daemonBootId, botAppId: authority.botAppId, sessionId: authority.sessionId,
-        turnId: authority.turnId, workerGeneration: authority.workerGeneration, dispatchAttempt: authority.dispatchAttempt,
-        identityTurnId: request.authority.identityTurnId ?? request.authority.turnId,
-        policyFingerprint: bytedcliSafeFingerprint(request.authority.policyFingerprint), requestId: request.requestId,
-        operationId: request.operation.id, catalogVersion: request.operation.catalogVersion, effect: request.operation.effect as 'read' | 'write' | 'unknown',
-        accountFingerprint: lease.accountFingerprint, source: lease.source, resources: request.operation.resources,
-        inputDigest: digest, timestamp: new Date().toISOString() };
-      if (isBytedcliWriteLike(request.operation.effect)) {
-        enterStage('intent_audit');
-        try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'intent' })); }
-        catch { throw new BytedcliBrokerError('audit_unavailable'); }
-      }
+      auditBase = { ...auditBase, inputDigest: digest };
+      enterStage('intent_audit');
+      try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'intent' })); }
+      catch { throw new BytedcliBrokerError('audit_unavailable'); }
       enterStage('pre_dispatch_validation');
       await bounded(this.check(active)); const leaseCode = await bounded(lease.stillCurrent()); if (leaseCode) throw new BytedcliBrokerError(leaseCode);
       await bounded(this.check(active)); if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
@@ -506,6 +534,7 @@ export class BytedcliExecutor {
       } else {
         const invocation = { executable: cli!.executable!, argv: [...(cli!.prefixArgs ?? []), ...argv], cwd,
           env: { ...bytedcliMinimalEnv(home, cwd, cli!.path!, this.deps.networkEnv), ...(dbRuntime ? { DB_CLI_BINARY: dbRuntime.executable } : {}),
+            ...(officialPackRuntime ? { BYTECLOUD_OFFICIAL_PACK_PATH: officialPackRuntime.executable } : {}),
             ...(pythonRuntime ? { BYTEDCLI_MINDAI_PYTHON: pythonRuntime.executable, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' } : {}) }, signal: controller.signal,
           timeoutMs: Math.max(1, request.operation.timeoutMs - (Date.now() - started)), outputLimitBytes: request.operation.outputLimitBytes,
           onDispatch, reserveOutput };
@@ -535,6 +564,7 @@ export class BytedcliExecutor {
         ...(result.exitCode !== 0 ? { errorCode: 'upstream_failed' as const } : {}) });
       enterStage('result_audit');
       try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
+        resultRevision: 1, success: response.outcome === 'completed', dispatched, timestamp: new Date().toISOString(),
         durationMs: Date.now() - started, exitCode: response.exitCode, ...(response.errorCode ? { errorCode: response.errorCode } : {}) })); }
       catch { throw new BytedcliBrokerError('audit_unavailable'); }
       enterStage('final_validation');
@@ -561,6 +591,7 @@ export class BytedcliExecutor {
       const response = rejectResponse(request, code, identity, unknown, upstream);
       if (auditBase) {
         try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
+          resultRevision: 2, success: false, dispatched, timestamp: new Date().toISOString(),
           errorCode: response.errorCode, ...(response.failureCode ? { failureCode: response.failureCode } : {}),
           ...(response.upstream ? { upstream: response.upstream } : {}),
           durationMs: Date.now() - started, exitCode: 77 })); } catch { /* persisted intent remains authoritative */ }

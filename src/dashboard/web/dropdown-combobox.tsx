@@ -5,6 +5,7 @@ import {
   commitDropdownChoice,
   DEFAULT_POPUP_PLACEMENT,
   DropdownOptionContent,
+  dropdownItemClassName,
   dropdownPopupPlacement,
   dropdownRootClassName,
   DropdownTriggerValue,
@@ -101,7 +102,7 @@ export default function DropdownCombobox(props: DropdownMenuProps<string>): Reac
                 {visibleOptions.map(option => (
                   <Combobox.Item
                     key={option.value}
-                    className="sect-sort-item"
+                    className={dropdownItemClassName(option)}
                     value={option.value}
                     disabled={option.disabled}
                   >

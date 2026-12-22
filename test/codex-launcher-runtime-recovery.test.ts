@@ -1,63 +1,72 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SessionController } from '../src/core/session-controller.js';
 import { survivingConfiguredCodexLeaf } from '../src/core/codex-launcher-runtime-recovery.js';
 import { captureConfiguredCodexExecutable } from '../src/core/session-discovery.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import * as darwin from '../src/utils/darwin-libproc.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { resolveNodeExecutable } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
-import { waitForCodexLauncherProcessReady, spawnSleepWorkerAfter } from './helpers/codex-launcher-process-ready.js';
-import { standaloneSleep } from './helpers/standalone-sleep.js';
+import { codexTestLeaf, waitForCodexLauncherProcessReady, spawnSleepWorkerAfter } from './helpers/codex-launcher-process-ready.js';
 
-const sleepBin = standaloneSleep();
-if (process.platform === 'linux' && !sleepBin.path) console.warn(`[codex-launcher-recovery] SKIP: ${sleepBin.reason}`);
+const supported = process.platform === 'linux' || process.platform === 'darwin';
+if (supported && !codexTestLeaf.path) console.warn(`[codex-launcher-recovery] SKIP: ${codexTestLeaf.reason}`);
+// CI must keep a foreign-name-capable sleep (see test/helpers/standalone-sleep.ts): fail loudly instead of skipping.
+if (process.env.CI && supported && !codexTestLeaf.path) {
+  throw new Error(`codex-launcher-recovery real-process cases must not be skipped in CI: ${codexTestLeaf.reason}`);
+}
 
 const children: ChildProcess[] = [];
 const roots: string[] = [];
 const stores: SessionContractStore[] = [];
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const child of children.splice(0)) await killProcessTree(child);
   for (const store of stores.splice(0)) try { store.close(); } catch {}
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-it.skipIf(process.platform !== 'linux' || !sleepBin.path).each([
+it.skipIf(!supported || !codexTestLeaf.path).each([
+  { shape: 'official npm entry', direct: true, bare: true, flags: false, deleted: false, official: true },
   { shape: 'direct shebang exec', direct: true, bare: false, flags: false, deleted: false },
   { shape: 'explicit node argv', direct: false, bare: false, flags: false, deleted: false },
   { shape: 'direct bare command', direct: true, bare: true, flags: false, deleted: false },
   { shape: 'explicit relative node argv', direct: false, bare: true, flags: false, deleted: false },
   { shape: 'direct env -S flags', direct: true, bare: false, flags: true, deleted: false },
   { shape: 'explicit flags', direct: false, bare: true, flags: true, deleted: false },
-  { shape: 'deleted live binaries', direct: true, bare: true, flags: false, deleted: true },
-])('recovers a surviving custom-codex launcher by kernel ancestry without replaying its execution ($shape)', async ({ direct, bare, flags, deleted }) => {
+  ...(process.platform === 'linux' ? [{ shape: 'deleted live binaries', direct: true, bare: true, flags: false, deleted: true }] : []),
+])('recovers a surviving Codex launcher by kernel ancestry without replaying its execution ($shape)', async ({ direct, bare, flags, deleted, official }) => {
 
   const root = mkdtempSync('/tmp/bmx-recover-'); roots.push(root);
   const sid = randomUUID(); const sessions = join(root, 'sessions'); mkdirSync(sessions);
   const rollout = join(sessions, `rollout-2026-11-30T00-00-00-${sid}.jsonl`);
   writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: sid, source: 'cli', thread_source: 'user' } }) + '\n');
-  const native = join(root, 'codex'); copyFileSync(sleepBin.path!, native);
+  mkdirSync(join(root, 'bin'));
+  const native = join(root, 'bin', 'codex'); copyFileSync(codexTestLeaf.path!, native);
   const pidFile = join(root, 'leaf.json');
-  const script = join(root, 'launcher.cjs'); const executable = join(root, 'custom-codex');
+  const script = join(root, 'launcher.cjs'); const executable = join(root, official ? 'codex' : 'custom-codex');
   let node = resolveNodeExecutable()!;
   if (deleted) { const copied = join(root, 'node'); copyFileSync(node, copied); node = copied; }
   symlinkSync(script, executable);
   writeFileSync(script, `${flags ? '#!/usr/bin/env -S ' + node + ' --no-warnings' : '#!' + node}
 const fs = require('node:fs'); const {spawn} = require('node:child_process');
 const fd = fs.openSync(${JSON.stringify(rollout)}, 'r');
-const child = spawn(${JSON.stringify(native)}, ['120'], {stdio:['ignore','ignore','ignore',fd]});
+const child = spawn(${JSON.stringify(native)}, ${JSON.stringify(codexTestLeaf.args)}, {stdio:['ignore','ignore','ignore',fd]});
 fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({pid:child.pid}));
 child.on('exit', () => process.exit());
 `);
   chmodSync(script, 0o755);
-  const runtime = { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const,
-    executable: bare ? 'custom-codex' : executable, update: { provider: 'none' as const } };
+  const runtime = official
+    ? { id: 'codex', displayName: 'Codex', source: 'official' as const, executable: 'codex', update: { provider: 'internal' as const } }
+    : { id: 'custom-codex', displayName: 'custom-codex', source: 'configured' as const,
+      executable: bare ? 'custom-codex' : executable, update: { provider: 'none' as const } };
   const configuredExecutable = captureConfiguredCodexExecutable(runtime, executable);
   expect(configuredExecutable).toEqual({ entry: runtime.executable, resolved: realpathSync(script) });
   const launchOptions = { stdio: 'ignore' as const, cwd: root,
@@ -72,7 +81,7 @@ child.on('exit', () => process.exit());
   }
   const leafPid = JSON.parse(readFileSync(pidFile, 'utf8')).pid as number;
   await waitForCodexLauncherProcessReady(launcher.pid!, leafPid, sid);
-  const workerProcess = await spawnSleepWorkerAfter(readProcessStartIdentity(leafPid)!, children);
+  const workerProcess = await spawnSleepWorkerAfter(leafPid, children);
   const oldIdentity = { backend: 'tmux', physicalId: `${launcher.pid}:${readProcessStartIdentity(launcher.pid!)}`,
     proof: 'process_start' as const, nativeSessionId: sid, configuredExecutable };
   const leafIdentity = { ...oldIdentity, physicalId: `${leafPid}:${readProcessStartIdentity(leafPid)}` };
@@ -88,6 +97,41 @@ child.on('exit', () => process.exit());
   expect(survivingConfiguredCodexLeaf({ ...runtime, id: 'another-launcher' }, oldIdentity, leafIdentity, workerProcess.pid)).toBe(true);
   expect(survivingConfiguredCodexLeaf({ ...runtime, source: 'legacy-path' }, oldIdentity, leafIdentity, workerProcess.pid)).toBe(false);
   expect(survivingConfiguredCodexLeaf(runtime, oldIdentity, leafIdentity, launcher.pid)).toBe(false);
+  if (official) {
+    const survives = (entry?: typeof configuredExecutable) => survivingConfiguredCodexLeaf(
+      runtime, { ...oldIdentity, configuredExecutable: entry }, leafIdentity, workerProcess.pid);
+    expect(survives()).toBe(false);
+    expect(survives({ entry: 'codex', resolved: native })).toBe(false);
+    expect(survives({ entry: 'custom-codex', resolved: realpathSync(script) })).toBe(false);
+    expect(captureConfiguredCodexExecutable(runtime, native)).toBeUndefined();
+    const relativeScript = relative(process.cwd(), script);
+    expect(captureConfiguredCodexExecutable(runtime, relativeScript)).toBeUndefined();
+    expect(survives({ entry: 'codex', resolved: relativeScript })).toBe(false);
+    if (process.platform === 'darwin') {
+      const foreign = { ...leafIdentity, physicalId: `${process.pid}:${readProcessStartIdentity(process.pid)}` };
+      expect(survivingConfiguredCodexLeaf(runtime, oldIdentity, foreign, workerProcess.pid)).toBe(false);
+      const args = vi.spyOn(darwin, 'darwinReadProcessArgsAndEnv');
+      args.mockReturnValueOnce({ execPath: node, argv: [script, native], env: {} });
+      expect(survives(configuredExecutable)).toBe(false);
+      args.mockReturnValueOnce({ execPath: node, argv: [node, script], env: {} })
+        .mockReturnValueOnce({ execPath: native, argv: [native, 'app-server'], env: {} });
+      expect(survives(configuredExecutable)).toBe(false);
+      args.mockRestore();
+      const start = darwin.darwinReadProcessStartIdentity(workerProcess.pid!)!;
+      const birth = vi.spyOn(darwin, 'darwinReadProcessStartIdentity').mockReturnValueOnce(start).mockReturnValue('changed');
+      expect(survives(configuredExecutable)).toBe(false);
+      birth.mockRestore();
+      // The same official launcher can outlive an update to its native binary.
+      const readImage = darwin.darwinReadExecutableImage;
+      const image = vi.spyOn(darwin, 'darwinReadExecutableImage').mockImplementation((pid, options) => {
+        if (pid !== leafPid) return readImage(pid, options);
+        const mapped = readImage(pid);
+        return options?.allowUnlinked && mapped ? { ...mapped, unlinked: true } : undefined;
+      });
+      expect(survives(configuredExecutable)).toBe(true);
+      image.mockRestore();
+    }
+  }
   const ref = { appId: 'cli_recovery', sessionId: 'recovery' };
   const store = new SessionContractStore(root, ref.appId); stores.push(store);
   const ds: any = { session: { sessionId: ref.sessionId, status: 'active' }, larkAppId: ref.appId, chatId: 'oc_test',

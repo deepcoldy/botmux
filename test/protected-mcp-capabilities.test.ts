@@ -242,14 +242,15 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
   it('requires the fixed local stdio containment profile inputs', () => {
     const base = {
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'hc',
       sandboxMode: 'oncall' as const,
       networkPolicy: contained,
       adopt: false,
     };
     expect(protectedMcpContainmentConfigured(base)).toBe(true);
     expect(protectedMcpContainmentConfigured({ ...base, platform: 'darwin' })).toBe(false);
-    expect(protectedMcpContainmentConfigured({ ...base, backendType: 'tmux' })).toBe(false);
+    expect(protectedMcpContainmentConfigured({ ...base, backendType: 'tmux' })).toBe(true);
+    expect(protectedMcpContainmentConfigured({ ...base, backendType: 'zellij' })).toBe(false);
     expect(protectedMcpContainmentConfigured({ ...base, sandboxMode: 'off' })).toBe(false);
     expect(protectedMcpContainmentConfigured({ ...base, networkPolicy: undefined })).toBe(false);
     expect(protectedMcpContainmentConfigured({ ...base, adopt: true })).toBe(false);
@@ -258,7 +259,7 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
   it('uses the egress-guard profile only for local Linux PTY oncall sessions with frozen targets', () => {
     const base = {
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'hc',
       sandboxMode: 'oncall' as const,
       networkPolicy: undefined,
       protectedHttpEgressPolicy: frozenEgress,
@@ -267,7 +268,7 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
     expect(protectedMcpContainmentConfigured(base)).toBe(true);
     for (const input of [
       { ...base, platform: 'darwin' },
-      { ...base, backendType: 'tmux' },
+      { ...base, backendType: 'zellij' },
       { ...base, sandboxMode: 'off' as const },
       { ...base, adopt: true },
       { ...base, protectedHttpEgressPolicy: undefined },
@@ -334,6 +335,38 @@ describe.skipIf(process.platform !== 'linux')('protected MCP worker provisioning
     );
     expect(egressProfileWithoutDescriptor.workerPolicy.capabilities).toEqual([]);
     expect(egressProfileWithoutDescriptor.secrets.size).toBe(0);
+  });
+
+  it('provisions fixed host tasks alongside the guarded plugin with separate secrets and plugin grants', () => {
+    writeFileSync(join(home,'.secrets/host-task'),'host-task-only',{mode:0o600});
+    const config={
+      'fixture.actor-write.v1':fixtureCapability({enabled:true,containmentProfile:'local-stdio-secret-egress-guard-v1'}),
+      'fixture.daily.v1':fixtureCapability({enabled:true,allowedPluginIds:['daily-plugin'],
+        secret:{source:'file' as const,path:'.secrets/host-task'},principal:undefined,containmentProfile:'local-stdio-host-task-v1'}),
+    };
+    const together=prepareProtectedMcpWorkerProvisioning(['fixture-plugin','daily-plugin'],home,config,true,frozenEgress);
+    expect(together.workerPolicy.capabilities.map(c=>[c.id,c.allowedPluginIds,c.containmentProfile])).toEqual([
+      ['fixture.actor-write.v1',['fixture-plugin'],'local-stdio-secret-egress-guard-v1'],
+      ['fixture.daily.v1',['daily-plugin'],'local-stdio-host-task-v1'],
+    ]);
+    expect(together.secrets.get('fixture.daily.v1')).toBe('host-task-only');
+    expect(together.secrets.get('fixture.actor-write.v1')).toBe('fixture-value');
+    expect(prepareProtectedMcpWorkerProvisioning(['fixture-plugin'],home,config,true,frozenEgress).secrets.has('fixture.daily.v1')).toBe(false);
+    expect(prepareProtectedMcpWorkerProvisioning(['daily-plugin'],home,config,false,frozenEgress).secrets.size).toBe(0);
+    expect(normalizeProtectedMcpCapabilities(config)?.['fixture.daily.v1'].containmentProfile).toBe('local-stdio-host-task-v1');
+  });
+
+  it('fixed host tasks require a complete sandbox and the active guard when one is configured', () => {
+    const complete={platform:'linux',containmentProfile:'local-stdio-host-task-v1' as const,provisionedCapabilityCount:1,
+      sandboxEngaged:true,mcpSocketMounted:true,pidNamespaceRetained:true,networkPolicy:contained};
+    expect(protectedMcpContainmentActive(complete)).toBe(true);
+    expect(protectedMcpContainmentActive({...complete,networkPolicy:undefined})).toBe(false);
+    const guarded={...complete,networkPolicy:undefined,expectedPolicyDigest:frozenEgress.policyDigest,
+      guardPolicyDigest:frozenEgress.policyDigest,guardLive:true,egressSocketMounted:true};
+    expect(protectedMcpContainmentActive(guarded)).toBe(true);
+    for(const change of [{guardLive:false},{egressSocketMounted:false},{guardPolicyDigest:'wrong'},{sandboxEngaged:false},
+      {mcpSocketMounted:false},{pidNamespaceRetained:false},{platform:'darwin'}])
+      expect(protectedMcpContainmentActive({...guarded,...change})).toBe(false);
   });
 
   it('authorizes the egress-guard profile only with live digest-bound guard and complete sandbox proof', () => {

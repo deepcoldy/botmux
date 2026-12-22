@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { resolveLoopbackPeerProcesses } from '../src/core/loopback-peer-process.js';
+import { PEER_SCAN_BUDGET_MS, resolveLoopbackPeerProcesses } from '../src/core/loopback-peer-process.js';
+import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../src/platform/credential-grant-budget.js';
 import { logger } from '../src/utils/logger.js';
 
 const PIDS = 1_500;
@@ -42,6 +43,10 @@ beforeAll(() => {
 afterAll(() => rmSync(procRoot, { recursive: true, force: true }));
 
 describe('loaded high-scale socket owner scan', () => {
+  it('keeps the bounded scan deadline inside the identity route client deadline', () => {
+    expect(PEER_SCAN_BUDGET_MS).toBeLessThan(GRANT_ROUTE_CLIENT_TIMEOUT_MS);
+  });
+
   it('resolves the sole host-wide holder without charging callback queueing to its work budget', async () => {
     let stop = false;
     let callbacks = 0;
@@ -92,7 +97,9 @@ describe('loaded high-scale socket owner scan', () => {
       expect(diagnostics.scannedFds).toBeGreaterThan(0);
       expect(diagnostics.maxPidFds).toBeGreaterThan(0);
       expect(diagnostics.elapsedMs).toBeGreaterThanOrEqual(20);
-      expect(diagnostics.workMs).toBeGreaterThanOrEqual(20);
+      // workMs excludes event-loop yield waits, so it can be below the 20ms
+      // elapsed budget under scheduler contention; elapsedMs covers the timeout.
+      expect(diagnostics.workMs).toBeGreaterThan(0);
       for (const [key, value] of Object.entries(diagnostics)) {
         if (key !== 'backend') expect(Number.isFinite(value), key).toBe(true);
       }

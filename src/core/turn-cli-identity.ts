@@ -161,10 +161,22 @@ export interface PublishTurnIdentityArgs {
   /** Synchronous final fence for authority that can change while credentials
    *  resolve (owner replacement/revocation, opt-out, terminal or generation
    *  replacement). Checked before credential resolution and again immediately
-   *  before each personal-identity write. A publication that becomes invalid
-   *  is removed rather than left readable by a later policy flip. */
+   *  before each personal-identity write. If the publication becomes invalid,
+   *  only snapshots still owned by this call are removed, never a newer write. */
   validateBeforeWrite?: () => boolean;
+  /** Synchronous post-publication validation/persistence. `revoked=true` runs
+   *  after this call's owner-scoped rollback and may report its own failure;
+   *  otherwise a throw rolls back this call's snapshots and active-turn pin. */
+  afterPublication?: (outcomes: ToolIdentityOutcome[], revoked: boolean) => void;
 }
+
+interface PublicationOwner {
+  id: symbol;
+  /** Exact bodies written by this call, captured synchronously at each write. */
+  written: Map<TriggerUserAuthTool, string>;
+}
+
+type PublicationArgs = PublishTurnIdentityArgs & { publicationOwner: PublicationOwner };
 
 function publicationValid(validate: (() => boolean) | undefined): boolean {
   try { return validate?.() !== false; } catch { return false; }
@@ -191,6 +203,73 @@ function publicationValid(validate: (() => boolean) | undefined): boolean {
 export const PUBLICATION_WAIT_CAP_MS = GRANT_WAIT_CAP_MS;
 const publicationsInFlight = new Map<string, Set<Promise<unknown>>>();
 const publicationKey = (sessionDataDir: string, sessionId: string) => JSON.stringify([sessionDataDir, sessionId]);
+
+/** Latest writer of each tool snapshot and of each active-turn retention pin.
+ *  A stale fence may clean up only its own still-current generation. */
+const publicationSnapshotOwners = new Map<string, { id: symbol; body: string }>();
+const activeTurnPublicationOwners = new Map<string, symbol>();
+const snapshotOwnerKey = (args: Pick<PublicationArgs, 'sessionDataDir' | 'sessionId' | 'turnId' | 'storageModel'>, tool: TriggerUserAuthTool) =>
+  JSON.stringify([args.sessionDataDir, args.sessionId, args.turnId, tool, args.storageModel]);
+const activeTurnOwnerKey = (sessionDataDir: string, sessionId: string, turnId: string) =>
+  JSON.stringify([sessionDataDir, sessionId, turnId]);
+
+function recordPublicationWrite(
+  args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner }, tool: TriggerUserAuthTool,
+): void {
+  const owner = args.publicationOwner;
+  if (!owner) return;
+  const body = readSessionIdentityBodyForInvalidation(
+    args.sessionDataDir, args.sessionId, tool, args.turnId, args.storageModel,
+  );
+  if (body === undefined) return;
+  owner.written.set(tool, body);
+  publicationSnapshotOwners.set(snapshotOwnerKey(args, tool), { id: owner.id, body });
+}
+
+function publicationCanWrite(
+  args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner },
+): boolean {
+  const owner = args.publicationOwner;
+  if (!owner || !args.turnId) return true;
+  return activeTurnPublicationOwners.get(activeTurnOwnerKey(args.sessionDataDir, args.sessionId, args.turnId)) === owner.id;
+}
+
+function writePublicationIdentity(
+  args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner }, tool: TriggerUserAuthTool, identity: CliIdentity,
+): boolean {
+  if (!publicationCanWrite(args)) return false;
+  writeSessionIdentity(args.sessionDataDir, args.sessionId, identity, args.storageModel);
+  recordPublicationWrite(args, tool);
+  return true;
+}
+
+function rollbackOwnedPublication(args: PublicationArgs): void {
+  const { sessionDataDir, sessionId, turnId } = args;
+  for (const [tool, body] of args.publicationOwner.written) {
+    const key = snapshotOwnerKey(args, tool);
+    if (publicationSnapshotOwners.get(key)?.id !== args.publicationOwner.id) continue;
+    const cleared = clearSessionIdentityIfUnchanged(
+      sessionDataDir, sessionId, tool, turnId, args.storageModel, body,
+    );
+    if (publicationSnapshotOwners.get(key)?.id === args.publicationOwner.id) publicationSnapshotOwners.delete(key);
+    if (cleared && turnId) transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, tool));
+  }
+  if (turnId && activeTurnPublicationOwners.get(activeTurnOwnerKey(sessionDataDir, sessionId, turnId)) === args.publicationOwner.id) {
+    activeTurnPublicationOwners.delete(activeTurnOwnerKey(sessionDataDir, sessionId, turnId));
+    releaseActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+  }
+}
+
+function forgetPublicationOwner(args: PublicationArgs): void {
+  for (const tool of args.publicationOwner.written.keys()) {
+    const key = snapshotOwnerKey(args, tool);
+    if (publicationSnapshotOwners.get(key)?.id === args.publicationOwner.id) publicationSnapshotOwners.delete(key);
+  }
+  if (args.turnId) {
+    const key = activeTurnOwnerKey(args.sessionDataDir, args.sessionId, args.turnId);
+    if (activeTurnPublicationOwners.get(key) === args.publicationOwner.id) activeTurnPublicationOwners.delete(key);
+  }
+}
 
 /** Resolves when no publication for this session is running, or after `capMs`. Never throws. */
 export async function awaitTurnIdentityPublication(
@@ -235,15 +314,21 @@ export function publishTurnCliIdentity(
   for (const key of [...keys]) { const person = personOf(key); if (person) keys.add(person.unionId); }
   const epochs = [...keys].map(key => [key, readCliAuthEpoch(key)] as const);
   const originalValidation = args.validateBeforeWrite;
-  args = { ...args, validateBeforeWrite: () => publicationValid(originalValidation)
-    && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch) };
+  const internalArgs: PublicationArgs = {
+    ...args,
+    publicationOwner: { id: Symbol('turn-identity-publication'), written: new Map() },
+    validateBeforeWrite: () => publicationValid(originalValidation)
+      && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch),
+  };
   registerBytedcliSessionPolicyReader(args.sessionDataDir, args.sessionId,
     args.currentPolicy ?? (() => args.botConfig.triggerUserAuth));
-  return trackTurnIdentityPublication(args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(args));
+  return trackTurnIdentityPublication(
+    args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(internalArgs),
+  ).finally(() => forgetPublicationOwner(internalArgs));
 }
 
 async function publishTurnCliIdentityNow(
-  args: PublishTurnIdentityArgs,
+  args: PublicationArgs,
 ): Promise<ToolIdentityOutcome[]> {
   const personalIdentityAllowedAtStart = allowsPersonalIdentityForTurn(args.turnId, args.botConfig.triggerUserAuth);
   if (!personalIdentityAllowedAtStart || !publicationValid(args.validateBeforeWrite)) {
@@ -258,7 +343,10 @@ async function publishTurnCliIdentityNow(
   // Anchor the published turn in the terminal-GC retention ledger for the whole
   // accept→queue→execute window. The worker's own queue marker is CLI-writable
   // and cannot serve as that anchor.
-  if (turnId) registerActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+  if (turnId) {
+    registerActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+    activeTurnPublicationOwners.set(activeTurnOwnerKey(sessionDataDir, sessionId, turnId), args.publicationOwner.id);
+  }
 
   // The tools are prepared side by side: they share no credential state (each
   // has its own provider queue and its own identity file / proven entry), and a
@@ -270,23 +358,26 @@ async function publishTurnCliIdentityNow(
   // Only an initially eligible personal publication is revoked here. A turn
   // that started with owner credentials disabled keeps its ordinary denial.
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {
-    for (const tool of TRIGGER_USER_AUTH_TOOLS) {
-      clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, args.storageModel);
-      if (turnId) transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, tool));
-    }
-    if (turnId) releaseActiveIdentityTurn(sessionDataDir, sessionId, turnId);
+    rollbackOwnedPublication(args);
+    args.afterPublication?.([], true);
     return TRIGGER_USER_AUTH_TOOLS.map(tool => ({ tool, state: 'off' as const }));
   }
   for (const result of settled) {
     if (result.status === 'rejected') throw result.reason;
     outcomes.push(result.value);
   }
+  try {
+    args.afterPublication?.(outcomes, false);
+  } catch (error) {
+    rollbackOwnedPublication(args);
+    throw error;
+  }
   return outcomes;
 }
 
 async function publishToolIdentity(
   tool: TriggerUserAuthTool,
-  args: PublishTurnIdentityArgs,
+  args: PublicationArgs,
   privateChat: boolean,
 ): Promise<ToolIdentityOutcome> {
   const { botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel } = args;
@@ -306,10 +397,10 @@ async function publishToolIdentity(
     }
     if (tool === 'bytedcli' && turnId && isWebhookCredentialTurn(turnId)) {
       if (storageModel === 'single') {
-        writeSessionIdentity(sessionDataDir, sessionId, {
+        writePublicationIdentity(args, tool, {
           tool, mode: 'denied', turnId, openId: principal?.openId,
           message: 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。',
-        }, storageModel);
+        });
       }
       return { tool, state: 'off' };
     }
@@ -318,9 +409,9 @@ async function publishToolIdentity(
       // No human sender (scheduled run, hook, meeting event, bot-to-bot handoff):
       // there is no "trigger user" to act as. Withhold — never reach for the
       // session creator's or the owner's credentials to fill the gap.
-      return await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+      return await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, () => recordPublicationWrite(args, tool), () => publicationCanWrite(args));
     }
-    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite, args.currentPolicy);
+    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite, args.currentPolicy, () => recordPublicationWrite(args, tool), () => publicationCanWrite(args));
   } catch (e) {
     // Fail closed through the SAME policy as an ordinary missing token, so a
     // credential-store outage and "this person never authorized" cannot end
@@ -331,13 +422,13 @@ async function publishToolIdentity(
     );
     if (tool === 'bytedcli') {
       try {
-        writeSessionIdentity(sessionDataDir, sessionId, {
+        if (!writePublicationIdentity(args, tool, {
           tool, mode: 'denied', ...(turnId ? { turnId } : {}),
           ...(!delegated && senderOpenId ? { openId: senderOpenId } : {}),
           message: locale === 'en'
             ? `botmux: bytedcli authorization service is unavailable. Stop automatic retries and repeated login requests; retry after the service recovers. Existing authorization is retained.\n${reasonTag('provider_unavailable')}`
             : `botmux: bytedcli 授权服务暂时不可用。请停止自动重试和重复要求用户登录；服务恢复后再重试，已有授权会保留。\n${reasonTag('provider_unavailable')}`,
-        }, storageModel);
+        })) return { tool, state: 'off' };
       } catch { clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, storageModel); }
       if (!delegated && senderOpenId && turnId && storageModel === 'proven'
         && policy.capabilities.has('bytecloud')
@@ -351,7 +442,7 @@ async function publishToolIdentity(
     }
     return args.delegatedIdentity
       ? denyDelegated(tool, args, args.delegatedIdentity)
-      : await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+      : await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, () => recordPublicationWrite(args, tool), () => publicationCanWrite(args));
   }
 }
 
@@ -367,12 +458,12 @@ function denyDelegated(tool: TriggerUserAuthTool, args: PublishTurnIdentityArgs,
   } satisfies Record<NonNullable<DelegatedCliIdentity['denialReason']>, string>;
   const reason = user.denialReason ? reasons[user.denialReason] : 'The source must ask the original human to authorize.';
   try {
-    writeSessionIdentity(args.sessionDataDir, args.sessionId, {
+    if (!writePublicationIdentity(args, tool, {
       tool, mode: 'denied', ...(args.turnId ? { turnId: args.turnId } : {}),
       message: `botmux: delegated ${tool} execution refused for the requesting user. `
         + `Report this blocker with botmux report --dispatch-root ${user.dispatchRoot}; `
         + reason + ' Do not ask a bot to log in or use another identity.',
-    }, args.storageModel);
+    })) return { tool, state: 'off' };
   } catch {
     clearSessionIdentity(args.sessionDataDir, args.sessionId, tool, args.turnId, args.storageModel);
   }
@@ -433,7 +524,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     ...(user.targetOpenId ? { openId: user.targetOpenId } : {}),
   }, policy, args.botConfig);
   if (!publicationValid(args.validateBeforeWrite)) return { tool, state: 'off' };
-  writeSessionIdentity(args.sessionDataDir, args.sessionId, stamped, args.storageModel);
+  if (!writePublicationIdentity(args, tool, stamped)) return { tool, state: 'off' };
   if (localMint && args.turnId && args.storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
     trackBytedcliIdentityRenewal({
       sessionDataDir: args.sessionDataDir, sessionId: args.sessionId,
@@ -451,22 +542,22 @@ async function publishMeegoOnly(
   principal: { openId: string } | null,
   policy: IdentityPolicy,
 ): Promise<ToolIdentityOutcome> {
-  const { sessionDataDir, sessionId, locale, turnId, storageModel } = args;
+  const { locale, turnId } = args;
   const delegated = args.delegatedIdentity;
   const openId = delegated ? delegated.targetOpenId : principal?.openId;
   if (delegated && (!openId || !delegated.tools.includes('bytedcli'))) return denyDelegated('bytedcli', args, delegated);
   if (!openId) {
     // Only Meego is the person's here: the refusal must not mention ByteCloud.
-    writeSessionIdentity(sessionDataDir, sessionId, {
+    if (!writePublicationIdentity(args, 'bytedcli', {
       tool: 'bytedcli', mode: 'denied', ...(turnId ? { turnId } : {}),
       message: `${t('trigger_user_auth.meego_no_sender', undefined, locale)}\n${reasonTag('no_sender')}`,
-    }, storageModel);
+    })) return { tool: 'bytedcli', state: 'off' };
     return { tool: 'bytedcli', state: 'needs-authorization' };
   }
   if (!publicationValid(args.validateBeforeWrite)) return { tool: 'bytedcli', state: 'off' };
-  writeSessionIdentity(sessionDataDir, sessionId, withMeegoStore({
+  if (!writePublicationIdentity(args, 'bytedcli', withMeegoStore({
     tool: 'bytedcli', cloudJwt: '', meegoOnly: true, ...(turnId ? { turnId } : {}), openId,
-  }, policy, args.botConfig), storageModel);
+  }, policy, args.botConfig))) return { tool: 'bytedcli', state: 'off' };
   return { tool: 'bytedcli', state: 'user' };
 }
 
@@ -496,9 +587,11 @@ async function publishOne(
   policy: IdentityPolicy,
   validateBeforeWrite?: () => boolean,
   currentPolicy?: () => TriggerUserAuthConfig | undefined,
+  recordWrite?: () => void,
+  canWrite?: () => boolean,
 ): Promise<ToolIdentityOutcome> {
   const withheld = async () =>
-    withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
+    withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, recordWrite, canWrite);
   const previousBody = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, storageModel);
   const retireSuperseded = (): ToolIdentityOutcome => {
     clearSessionIdentityIfUnchanged(sessionDataDir, sessionId, tool, turnId, storageModel, previousBody);
@@ -506,6 +599,7 @@ async function publishOne(
   };
 
   const publish = (identity: CliIdentity, localMint = false, platformGrant?: ProvenPlatformGrant): ToolIdentityOutcome => {
+    if (canWrite?.() === false) return { tool, state: 'off' };
     if (!publicationValid(validateBeforeWrite)
       || !credentialRouteStillCurrent(policy, tool, (currentPolicy ?? (() => botConfig.triggerUserAuth))())) return retireSuperseded();
     const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy, botConfig);
@@ -516,6 +610,7 @@ async function publishOne(
     } else {
       writeSessionIdentity(sessionDataDir, sessionId, stamped, storageModel);
     }
+    recordWrite?.();
     if (localMint && turnId && storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
       trackBytedcliIdentityRenewal({
         sessionDataDir, sessionId, credentialOpenId: senderOpenId, identity: { ...stamped, turnId }, validateBeforeWrite,
@@ -559,7 +654,9 @@ async function publishOne(
   // retryTransientTurnIdentity).
   const retryable = (refusal.state === 'unavailable' || (refusal.state === 'not_authorized' && !isUnattendedIdentityTurnId(turnId)))
     && !!turnId && storageModel === 'proven';
+  if (canWrite?.() === false) return { tool, state: 'off' };
   const outcome = refuseViaPlatform(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, refusal, retryable);
+  recordWrite?.();
   if (retryable) {
     rememberTransientRefusal({
       source: 'platform',
@@ -1526,16 +1623,23 @@ async function withholdIdentity(
   turnId: string | undefined,
   storageModel: IdentityStorageModel,
   privateChat: boolean,
+  recordWrite?: () => void,
+  canWrite?: () => boolean,
 ): Promise<ToolIdentityOutcome> {
   if (isUnattendedIdentityTurnId(turnId)) {
-    return denyUnattended(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel);
+    if (canWrite?.() === false) return { tool, state: 'off' };
+    const outcome = denyUnattended(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel);
+    recordWrite?.();
+    return outcome;
   }
   // Outside a 1:1 chat no link is minted for the agent: it would relay it into
   // the group. The refusal points at /login instead, whose reply goes to the
   // sender privately.
   if (!privateChat) {
+    if (canWrite?.() === false) return { tool, state: 'off' };
     writeDenial(sessionDataDir, sessionId, tool, senderOpenId, botConfig, locale, turnId, storageModel,
       undefined, undefined, senderOpenId ? 'not_authorized' : 'no_sender');
+    recordWrite?.();
     return { tool, state: 'needs-authorization' };
   }
   // Pre-fetch a ready, valid authorization link for either tool so the moment a
@@ -1558,8 +1662,10 @@ async function withholdIdentity(
       );
     }
   }
+  if (canWrite?.() === false) return { tool, state: 'off' };
   writeDenial(sessionDataDir, sessionId, tool, senderOpenId, botConfig, locale, turnId, storageModel, authUrl,
     undefined, senderOpenId ? 'not_authorized' : 'no_sender');
+  recordWrite?.();
   return { tool, state: 'needs-authorization' };
 }
 

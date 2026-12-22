@@ -179,11 +179,16 @@ export async function applyDelegatedGrants(
   if (granted.length === 0) return [];
 
   logger.info(`[grant:${larkAppId}] delegated chat grant (${delegator}) by ${[...senders].join('/')} in ${chatId}: ${granted.map(g => g.openId).join(', ')}`);
-  // 结果卡与 owner 点卡授权后同款。被授权的 bot 只渲染纯文本名字、不发 <at>，
-  // 否则 @ 通知会唤醒对方 bot 误处理这条「已获授权」消息（与 card-handler 授权回调同源处理，
-  // 见其 renderGrantAtMentions 的 isBot 约定）。查通讯录失败按 bot 处理（宁可少 @ 一次）。
+  // 结果卡与 owner 点卡授权后同款。已确认真人始终 <at>；通讯录查不到（41050/瞬时失败）
+  // 不能折叠成「确认 bot」：按 unknown 交给渲染器——有名字纯文本、无名字保留原生 <at>
+  // 兜底（与改动前 isBot+无名仍 @ 的行为一致），避免把未确认目标渲染成 masked 占位 id。
+  // 委托路径不做群成员补查，确认 bot 的精确三态对齐留待后续。
   const humanFlags = await Promise.all(granted.map(g => isHumanOpenId(larkAppId, g.openId).catch(() => false)));
-  const notifyTargets = granted.map((g, i) => ({ openId: g.openId, name: g.name, isBot: !humanFlags[i] }));
+  const notifyTargets = granted.map((g, i) => ({
+    openId: g.openId,
+    ...(g.name ? { name: g.name } : {}),
+    identity: humanFlags[i] ? 'human' as const : 'unknown' as const,
+  }));
   const card = buildGrantResultCard('chat', localeForBot(larkAppId), quota, expiresAt, notifyTargets);
   await replyMessage(larkAppId, message.message_id, card, 'interactive')
     .catch(err => logger.debug(`delegated grant notify failed: ${err}`));

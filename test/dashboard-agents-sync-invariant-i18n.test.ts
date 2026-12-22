@@ -32,7 +32,7 @@ const ALL_BOT_CONFIG_INVARIANT_CODES: readonly BotConfigInvariantError[] = [
   'existing_app_server_sandbox_conflict',
   'invalid_sandbox_network_policy',
   'reply_delivery_unsupported',
-  'sandbox_network_policy_requires_local_pty_oncall',
+  'sandbox_network_policy_requires_local_hc_oncall',
   'zero_prompt_unsupported',
 ];
 
@@ -151,7 +151,7 @@ const SYNC_INVARIANT_SCENARIOS: readonly SyncInvariantScenario[] = [
     },
   },
   {
-    code: 'sandbox_network_policy_requires_local_pty_oncall',
+    code: 'sandbox_network_policy_requires_local_hc_oncall',
     endpointSuffix: '/backend-type',
     expectedSyncI18nKey: 'agents.syncNetworkPolicyBlocksChange',
     expectedBotDefaultsI18nKey: 'botDefaults.networkPolicyBlocksChange',
@@ -163,7 +163,7 @@ const SYNC_INVARIANT_SCENARIOS: readonly SyncInvariantScenario[] = [
       sandboxNetworkPolicy: VALID_NETWORK_POLICY,
     },
     snapshot: { ...BASE_BOT, sandboxMode: 'oncall', backendType: 'pty' },
-    agent: { backend: { backendType: 'tmux' } },
+    agent: { backend: { backendType: 'herdr' } },
     validateDaemonWrite: (entry, body) => {
       entry.backendType = body.backendType;
       return botConfigInvariantError(entry);
@@ -305,6 +305,26 @@ describe('Agents sync & Bot Defaults config-invariant i18n coverage (#4652)', ()
       ok: false,
     });
     expect(summary.text).not.toContain(code);
+  });
+
+  it('syncs Doubao scratch zero injection only to an ACP target bot', async () => {
+    const agent: AgentSectionsConfig = {
+      sandbox: { mode: 'scratch' }, promptInjection: { mode: 'none' },
+    };
+    const doubao: AgentBotSnapshot = {
+      ...BASE_BOT, cliId: 'doubao', agentSelectionKey: 'doubao', doubaoTransport: 'acp',
+    };
+    const send = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const accepted = await syncAgentToBot(agent, doubao, send as any);
+    expect(accepted.failures).toEqual([]);
+    expect(accepted.pushed).toEqual(['sandbox', 'promptInjection']);
+    expect(send).toHaveBeenCalledTimes(2);
+
+    const terminalSend = vi.fn();
+    const rejected = await syncAgentToBot(agent, { ...doubao, doubaoTransport: 'terminal' }, terminalSend as any);
+    expect(rejected.pushed).toEqual([]);
+    expect(rejected.failures).toEqual([{ section: 'promptInjection', error: 'zero_prompt_unsupported' }]);
+    expect(terminalSend).not.toHaveBeenCalled();
   });
 
   it.each(['zh', 'en'] as const)('uses location-neutral Bot-settings guidance for network policy errors on Agents page (%s)', (locale) => {

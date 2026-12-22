@@ -1,8 +1,13 @@
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
 } from 'node:fs';
@@ -10,14 +15,28 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import type { RuleBlock } from 'markdown-it/lib/parser_block.mjs';
 import { parse as parseYaml } from 'yaml';
+import { sanitizeWikiSingleLine } from './inbox-format.js';
 import {
   countWikiLines,
   WIKI_DIR_TO_PAGE_TYPE,
   WIKI_INBOX_MAX_LINES,
   WIKI_L1_HARD_MAX_LINES,
+  WIKI_PAGE_STATUSES,
+  type WikiFrontmatterV2Fields,
   type WikiLintReport,
+  type WikiPageStatus,
   type WikiPageType,
 } from './types.js';
+
+export interface WikiLintIssueDetail {
+  file?: string;
+  code?: string;
+  message: string;
+}
+
+export interface DetailedWikiLintReport extends WikiLintReport {
+  issueDetails?: WikiLintIssueDetail[];
+}
 
 export interface ParsedFrontmatterResult {
   readonly ok: boolean;
@@ -40,6 +59,7 @@ export interface ReferenceLinkDefinition {
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const EXTERNAL_URL_RE = /^(?:https?|mailto|tel|data):/i;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_MARKDOWN_LINK_NESTING = 64;
@@ -200,7 +220,19 @@ export function parseWikiFrontmatter(rawContent: string): ParsedFrontmatterResul
 }
 
 function normalizeMarkdownLinkLabel(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase().toUpperCase();
+}
+
+/**
+ * Trim only CommonMark inline whitespace (space U+0020 / tab U+0009).
+ * markdown-it's reference/destination/title boundary skip uses `isSpace`, which
+ * matches just those two code points; JS `trim()`/`\s` also strip U+00A0 (NBSP)
+ * and other Unicode whitespace, so using them here would accept definitions
+ * markdown-it rejects (e.g. `<>` followed by NBSP, or `""` followed by NBSP).
+ * Line endings are already normalized to `\n` and handled by line splitting.
+ */
+function trimInlineSpaceTab(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/g, '');
 }
 
 function isUnescapedBangBefore(text: string, bracketIdx: number): boolean {
@@ -316,23 +348,38 @@ function inlineCodeStartByPosition(text: string): Int32Array {
  * Matches a CommonMark link title (`"..."`, `'...'`, or `(...)`) starting with
  * `firstLineTrimmed` on `startLineIdx`, allowing non-blank continuation lines
  * and requiring only optional horizontal whitespace after the closing delimiter.
- * Returns the 0-based closing line index, or `null` if invalid/unclosed.
+ *
+ * Result kinds:
+ * - `closed`: a title closed cleanly; `endLineIdx` is its 0-based closing line.
+ * - `empty-title-garbage`: the closing delimiter is the first char after the
+ *   opener (empty title) but non-whitespace follows on the same line, e.g. `""x`
+ *   or `()x`. markdown-it parses an empty title as falsy and does not roll back,
+ *   so trailing garbage invalidates the whole reference definition.
+ * - `none`: unclosed, nested paren, blank continuation, or a non-empty title
+ *   followed by garbage (markdown-it rolls that back to a title-less definition).
  */
+type MultiLineTitleMatch =
+  | { readonly kind: 'closed'; readonly endLineIdx: number }
+  | { readonly kind: 'empty-title-garbage' }
+  | { readonly kind: 'none' };
+
 function matchMultiLineTitle(
   lines: readonly string[],
   startLineIdx: number,
   firstLineTrimmed: string,
-): number | null {
-  if (firstLineTrimmed.length === 0) return null;
+): MultiLineTitleMatch {
+  if (firstLineTrimmed.length === 0) return { kind: 'none' };
   const open = firstLineTrimmed[0];
-  if (open !== '"' && open !== "'" && open !== '(') return null;
+  if (open !== '"' && open !== "'" && open !== '(') return { kind: 'none' };
   const close = open === '(' ? ')' : open;
 
   for (let lineIdx = startLineIdx; lineIdx < lines.length; lineIdx += 1) {
     const segment = lineIdx === startLineIdx ? firstLineTrimmed.slice(1) : (lines[lineIdx] ?? '');
-    // CommonMark link titles cannot contain blank lines.
-    if (lineIdx > startLineIdx && segment.trim().length === 0) {
-      return null;
+    // CommonMark link titles cannot contain blank lines. A line holding only
+    // Unicode whitespace such as NBSP is NOT blank to markdown-it (its isEmpty
+    // only skips spaces/tabs via tShift), so use the ASCII inline trim here.
+    if (lineIdx > startLineIdx && trimInlineSpaceTab(segment).length === 0) {
+      return { kind: 'none' };
     }
     let pos = 0;
     while (pos < segment.length) {
@@ -342,15 +389,24 @@ function matchMultiLineTitle(
         continue;
       }
       if (open === '(' && ch === '(') {
-        return null;
+        return { kind: 'none' };
       }
       if (ch === close) {
-        return segment.slice(pos + 1).trim().length === 0 ? lineIdx : null;
+        const remainder = segment.slice(pos + 1);
+        // Only space/tab count as harmless trailing whitespace; NBSP and other
+        // Unicode whitespace are garbage to markdown-it here.
+        if (trimInlineSpaceTab(remainder).length === 0) {
+          return { kind: 'closed', endLineIdx: lineIdx };
+        }
+        if (lineIdx === startLineIdx && pos === 0) {
+          return { kind: 'empty-title-garbage' };
+        }
+        return { kind: 'none' };
       }
       pos += 1;
     }
   }
-  return null;
+  return { kind: 'none' };
 }
 
 function parseReferenceDefinitionHeader(
@@ -412,10 +468,10 @@ function parseReferenceDestination(rawText: string): ParsedReferenceDestination 
       return { kind: 'invalid' };
     }
     target = trimmed.slice(1, pos).trim();
-    if (target.length === 0) {
-      return { kind: 'invalid' };
-    }
     after = trimmed.slice(pos + 1);
+    if (target.length === 0) {
+      return { kind: 'target', rawTarget: '', trailingAfterTarget: after };
+    }
   } else {
     let pos = 0;
     let parenDepth = 0;
@@ -427,11 +483,14 @@ function parseReferenceDestination(rawText: string): ParsedReferenceDestination 
         return { kind: 'invalid' };
       }
       if (ch === '\\' && pos + 1 < trimmed.length) {
+        // markdown-it parseLinkDestination: a backslash before a literal space ends the target.
+        if (trimmed[pos + 1] === ' ') break;
         pos += 2;
         continue;
       }
       if (ch === '(') {
         parenDepth += 1;
+        if (parenDepth > 32) return { kind: 'invalid' };
         pos += 1;
         continue;
       }
@@ -513,8 +572,10 @@ function parseReferenceDefinitionParagraph(
       if (nextDestination >= 0 && isContinuingCode(nextIdx, nextDestination)) continue;
       // CommonMark multi-line definition: destination must be on the
       // immediately following non-blank line and must not itself be another
-      // `[other]: ...` definition.
-      if (nextLine.trim().length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
+      // `[other]: ...` definition. A line holding only Unicode whitespace such
+      // as NBSP is non-blank to markdown-it (its empty-line test is space/tab
+      // based), so use the ASCII inline trim here too.
+      if (trimInlineSpaceTab(nextLine).length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
         continue;
       }
       dest = parseReferenceDestination(nextLine);
@@ -525,27 +586,37 @@ function parseReferenceDefinitionParagraph(
     }
 
     let consumedTo = destIdx;
-    const trailingTrimmed = dest.trailingAfterTarget.trim();
+    const trailingTrimmed = trimInlineSpaceTab(dest.trailingAfterTarget);
     if (trailingTrimmed.length > 0) {
       // Title started on the same line as the destination (single-line or multi-line).
+      // CommonMark requires separating whitespace before a same-line title, but
+      // markdown-it@14.3.0 accepts a spaceless opening delimiter right after an
+      // angle-bracket destination when the closing delimiter lands on a later
+      // line (`endLineIdx > destIdx`). Single-line spaceless titles (e.g.
+      // `<foo>"a"`, `<foo>""`, `<>""x`) and titles with trailing junk remain rejected.
+      const hasSpaceBeforeTitle =
+        dest.trailingAfterTarget[0] === ' ' || dest.trailingAfterTarget[0] === '\t';
+      const titleMatch = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
       if (
-        dest.trailingAfterTarget[0] !== ' ' &&
-        dest.trailingAfterTarget[0] !== '\t'
+        titleMatch.kind !== 'closed'
+        || (!hasSpaceBeforeTitle && titleMatch.endLineIdx === destIdx)
       ) {
         continue;
       }
-      const titleEndIdx = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
-      if (titleEndIdx === null) {
-        continue;
-      }
-      consumedTo = titleEndIdx;
+      consumedTo = titleMatch.endLineIdx;
     } else if (destIdx + 1 < lines.length) {
       // Optional standalone title (single-line or multi-line) starting on the next line.
-      const maybeTitleLine = (lines[destIdx + 1] ?? '').trim();
+      const maybeTitleLine = trimInlineSpaceTab(lines[destIdx + 1] ?? '');
       if (maybeTitleLine.length > 0) {
-        const titleEndIdx = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
-        if (titleEndIdx !== null) {
-          consumedTo = titleEndIdx;
+        const titleMatch = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
+        if (titleMatch.kind === 'closed') {
+          consumedTo = titleMatch.endLineIdx;
+        } else if (titleMatch.kind === 'empty-title-garbage') {
+          // Empty title with trailing garbage (`""x`, `()x`) invalidates the
+          // definition under markdown-it; drop it instead of accepting a
+          // title-less target. Non-empty-title garbage (`"a"x`) is `none` and
+          // falls through to a title-less definition with the line left as prose.
+          continue;
         }
       }
     }
@@ -1010,12 +1081,19 @@ export function extractReferenceDefinitionLinks(markdown: string): ExtractedMark
 interface WalkOutcome {
   readonly files: DiscoveredFile[];
   readonly symlinkErrors: string[];
+  readonly symlinkIssueDetails: WikiLintIssueDetail[];
 }
 
 function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome {
   const files: DiscoveredFile[] = [];
   const symlinkErrors: string[] = [];
+  const symlinkIssueDetails: WikiLintIssueDetail[] = [];
   const visitedDirs = new Set<string>([canonicalRoot]);
+
+  const pushWalkIssue = (message: string, code: string, file?: string): void => {
+    symlinkErrors.push(message);
+    symlinkIssueDetails.push({ ...(file ? { file } : {}), code, message });
+  };
 
   const visit = (currentDir: string): void => {
     let entries;
@@ -1026,7 +1104,11 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
     } catch (err) {
       const relDir = toPosix(relative(canonicalRoot, currentDir)) || '.';
       const detail = err instanceof Error ? err.message : String(err);
-      symlinkErrors.push(`Gate 1: unable to read wiki directory (${relDir}): ${detail}`);
+      pushWalkIssue(
+        `Gate 1: unable to read wiki directory (${relDir}): ${detail}`,
+        'gate_1',
+        relDir === '.' ? undefined : relDir,
+      );
       return;
     }
     for (const entry of entries) {
@@ -1034,7 +1116,7 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
       const absPath = join(currentDir, entry.name);
       const relPath = toPosix(relative(canonicalRoot, absPath));
       if (entry.isSymbolicLink()) {
-        symlinkErrors.push(`Gate 3: symlink is not allowed inside wiki: ${relPath}`);
+        pushWalkIssue(`Gate 3: symlink is not allowed inside wiki: ${relPath}`, 'gate_3', relPath);
         continue;
       }
       if (entry.isDirectory()) {
@@ -1043,11 +1125,11 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
           realChild = realpathSync(absPath);
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
-          symlinkErrors.push(`Gate 3: unable to resolve wiki directory (${relPath}): ${detail}`);
+          pushWalkIssue(`Gate 3: unable to resolve wiki directory (${relPath}): ${detail}`, 'gate_3', relPath);
           continue;
         }
         if (!isPathInsideRoot(realChild, canonicalRoot)) {
-          symlinkErrors.push(`Gate 3: directory resolves outside wiki root: ${relPath}`);
+          pushWalkIssue(`Gate 3: directory resolves outside wiki root: ${relPath}`, 'gate_3', relPath);
           continue;
         }
         if (!visitedDirs.has(realChild)) {
@@ -1062,7 +1144,7 @@ function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome 
 
   visit(rootDir);
   files.sort((a, b) => compareAscii(a.relPath, b.relPath));
-  return { files, symlinkErrors };
+  return { files, symlinkErrors, symlinkIssueDetails };
 }
 
 function getFormalPageExpectedType(relPath: string): WikiPageType | undefined {
@@ -1107,19 +1189,415 @@ function classifyLinkTarget(
  * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
  * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
  */
+function isNonEmptySingleLineString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
+}
+
+function isSameWikiRelPath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (a === b) return true;
+  if (platform === 'darwin' || platform === 'win32') {
+    return a.toLowerCase() === b.toLowerCase();
+  }
+  return false;
+}
+
+/**
+ * Extracts valid optional v2 frontmatter metadata from a parsed YAML mapping so
+ * writers (e.g. `bot-memory` manual updates, auto-compilers, and proposal approval)
+ * can round-trip v2 fields losslessly without altering v1 pages.
+ */
+export function extractWikiFrontmatterV2Fields(
+  fm: Record<string, unknown> | undefined,
+): WikiFrontmatterV2Fields {
+  if (!fm) return {};
+  const out: WikiFrontmatterV2Fields = {};
+
+  if (Array.isArray(fm.aliases)) {
+    const seen = new Set<string>();
+    const aliases: string[] = [];
+    for (const entry of fm.aliases) {
+      if (!isNonEmptySingleLineString(entry)) continue;
+      const trimmed = entry.trim();
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      aliases.push(trimmed);
+    }
+    if (aliases.length > 0) out.aliases = aliases;
+  }
+
+  if (
+    typeof fm.status === 'string' &&
+    (WIKI_PAGE_STATUSES as readonly string[]).includes(fm.status)
+  ) {
+    out.status = fm.status as WikiPageStatus;
+  }
+
+  if (out.status === 'superseded' && isNonEmptySingleLineString(fm.superseded_by)) {
+    out.superseded_by = fm.superseded_by.trim();
+  }
+
+  if (Array.isArray(fm.assumptions)) {
+    const assumptions = fm.assumptions
+      .filter(isNonEmptySingleLineString)
+      .map((entry) => entry.trim());
+    if (assumptions.length > 0) out.assumptions = assumptions;
+  }
+
+  if (typeof fm.review_after === 'string' && isValidCalendarIsoDate(fm.review_after.trim())) {
+    out.review_after = fm.review_after.trim();
+  }
+
+  if (Array.isArray(fm.owners)) {
+    const owners = fm.owners
+      .filter(isNonEmptySingleLineString)
+      .map((entry) => entry.trim());
+    if (owners.length > 0) out.owners = owners;
+  }
+
+  if (isNonEmptySingleLineString(fm.scope)) {
+    out.scope = fm.scope.trim();
+  }
+
+  return out;
+}
+
+function formatUtcIsoDate(date: Date): string {
+  const year = String(date.getUTCFullYear()).padStart(4, '0');
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+interface ParsedV2PageMeta {
+  readonly relPath: string;
+  readonly status?: WikiPageStatus;
+  readonly supersededByRel?: string;
+  readonly aliases: ReadonlyArray<{ readonly raw: string; readonly key: string }>;
+  readonly reviewAfter?: string;
+}
+
+function validateOptionalV2Frontmatter(
+  fm: Record<string, unknown>,
+  pageRelPath: string,
+  canonicalRoot: string,
+  platform: NodeJS.Platform,
+  pushError: (message: string, code: string, file?: string) => void,
+): ParsedV2PageMeta {
+  const aliases: Array<{ raw: string; key: string }> = [];
+  if (fm.aliases !== undefined) {
+    if (!Array.isArray(fm.aliases) || !fm.aliases.every(isNonEmptySingleLineString)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "aliases" must be an array of non-empty single-line strings`,
+        'gate_1',
+        pageRelPath,
+      );
+    } else {
+      const seen = new Set<string>();
+      for (const alias of fm.aliases) {
+        const trimmed = alias.trim();
+        const key = sanitizeWikiSingleLine(trimmed).toLowerCase();
+        if (seen.has(key)) {
+          pushError(
+            `Gate 1: ${pageRelPath}: duplicate frontmatter alias "${trimmed}"`,
+            'gate_1',
+            pageRelPath,
+          );
+          break;
+        }
+        seen.add(key);
+        aliases.push({ raw: trimmed, key });
+      }
+    }
+  }
+
+  let status: WikiPageStatus | undefined = 'active';
+  if (fm.status !== undefined) {
+    if (
+      typeof fm.status !== 'string' ||
+      !(WIKI_PAGE_STATUSES as readonly string[]).includes(fm.status)
+    ) {
+      status = undefined;
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "status" must be one of ${WIKI_PAGE_STATUSES.join(', ')} (got ${JSON.stringify(fm.status)})`,
+        'gate_1',
+        pageRelPath,
+      );
+    } else {
+      status = fm.status as WikiPageStatus;
+    }
+  }
+
+  let supersededByRel: string | undefined;
+  if (fm.superseded_by !== undefined) {
+    if (fm.status !== 'superseded') {
+      pushError(
+        `Gate 1: ${pageRelPath}: frontmatter "superseded_by" is only valid when "status" is "superseded"`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+    if (!isNonEmptySingleLineString(fm.superseded_by)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "superseded_by" must be a non-empty relative markdown path`,
+        'gate_1',
+        pageRelPath,
+      );
+    } else {
+      const rawTarget = fm.superseded_by.trim();
+      const hasInvalidSyntax =
+        rawTarget.startsWith('/') ||
+        rawTarget.includes('\\') ||
+        WINDOWS_DRIVE_RE.test(rawTarget) ||
+        URI_SCHEME_RE.test(rawTarget) ||
+        rawTarget.includes('#') ||
+        rawTarget.includes('?') ||
+        rawTarget.split('/').some((segment) => segment === '..') ||
+        !rawTarget.toLowerCase().endsWith('.md');
+      if (hasInvalidSyntax) {
+        pushError(
+          `Gate 1: ${pageRelPath}: frontmatter "superseded_by" must be a safe wiki-root-relative .md path (got ${JSON.stringify(fm.superseded_by)})`,
+          'gate_1',
+          pageRelPath,
+        );
+      } else {
+        const resolvedTarget = resolve(canonicalRoot, rawTarget);
+        if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
+          pushError(
+            `Gate 1: ${pageRelPath}: frontmatter "superseded_by" escapes wiki root (${JSON.stringify(fm.superseded_by)})`,
+            'gate_1',
+            pageRelPath,
+          );
+        } else {
+          const normalizedRel = toPosix(relative(canonicalRoot, resolvedTarget));
+          if (isSameWikiRelPath(normalizedRel, pageRelPath, platform)) {
+            pushError(
+              `Gate 1: ${pageRelPath}: frontmatter "superseded_by" cannot reference itself`,
+              'gate_1',
+              pageRelPath,
+            );
+          } else if (fm.status === 'superseded') {
+            supersededByRel = normalizedRel;
+          }
+        }
+      }
+    }
+  } else if (fm.status === 'superseded') {
+    pushError(
+      `Gate 1: ${pageRelPath}: frontmatter "status: superseded" requires "superseded_by"`,
+      'gate_1',
+      pageRelPath,
+    );
+  }
+
+  if (fm.assumptions !== undefined) {
+    if (!Array.isArray(fm.assumptions) || !fm.assumptions.every(isNonEmptySingleLineString)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "assumptions" must be an array of non-empty single-line strings`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  let reviewAfter: string | undefined;
+  if (fm.review_after !== undefined) {
+    if (typeof fm.review_after !== 'string' || !isValidCalendarIsoDate(fm.review_after.trim())) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "review_after" must be a valid YYYY-MM-DD date`,
+        'gate_1',
+        pageRelPath,
+      );
+    } else {
+      reviewAfter = fm.review_after.trim();
+    }
+  }
+
+  if (fm.owners !== undefined) {
+    if (!Array.isArray(fm.owners) || !fm.owners.every(isNonEmptySingleLineString)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "owners" must be an array of non-empty single-line strings`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  if (fm.scope !== undefined) {
+    if (!isNonEmptySingleLineString(fm.scope)) {
+      pushError(
+        `Gate 1: ${pageRelPath}: optional frontmatter "scope" must be a non-empty single-line string`,
+        'gate_1',
+        pageRelPath,
+      );
+    }
+  }
+
+  return {
+    relPath: pageRelPath,
+    status,
+    ...(supersededByRel !== undefined ? { supersededByRel } : {}),
+    aliases,
+    ...(reviewAfter !== undefined ? { reviewAfter } : {}),
+  };
+}
+
+function validateCrossPageV2Lifecycle(
+  metas: readonly ParsedV2PageMeta[],
+  formalPageSet: ReadonlySet<string>,
+  todayIso: string,
+  pushError: (message: string, code: string, file?: string) => void,
+  warnings: string[],
+): void {
+  const metaByRel = new Map<string, ParsedV2PageMeta>();
+  for (const meta of metas) {
+    metaByRel.set(meta.relPath, meta);
+  }
+
+  const activeAliasOwner = new Map<string, { relPath: string; raw: string }>();
+  for (const meta of metas) {
+    if (meta.supersededByRel !== undefined) {
+      if (!formalPageSet.has(meta.supersededByRel)) {
+        pushError(
+          `Gate 1: ${meta.relPath}: frontmatter "superseded_by" target is not an existing formal page: ${meta.supersededByRel}`,
+          'gate_1',
+          meta.relPath,
+        );
+      } else {
+        const targetMeta = metaByRel.get(meta.supersededByRel);
+        if (targetMeta?.status === 'deprecated') {
+          warnings.push(
+            `Gate 1: ${meta.relPath}: frontmatter "superseded_by" points to deprecated page ${meta.supersededByRel}`,
+          );
+        }
+
+        // Walk the supersession chain from this page to detect cycles deterministically.
+        const path: string[] = [meta.relPath];
+        const indexByNode = new Map<string, number>([[meta.relPath, 0]]);
+        let cursor: string | undefined = meta.supersededByRel;
+        while (cursor !== undefined) {
+          const cycleStart = indexByNode.get(cursor);
+          if (cycleStart !== undefined) {
+            const chain = [...path.slice(cycleStart), cursor].join(' -> ');
+            pushError(
+              `Gate 1: ${meta.relPath}: frontmatter "superseded_by" forms a cycle: ${chain}`,
+              'gate_1',
+              meta.relPath,
+            );
+            break;
+          }
+          indexByNode.set(cursor, path.length);
+          path.push(cursor);
+          cursor = metaByRel.get(cursor)?.supersededByRel;
+        }
+      }
+    }
+
+    if (meta.status === 'active') {
+      for (const alias of meta.aliases) {
+        const existing = activeAliasOwner.get(alias.key);
+        if (existing) {
+          pushError(
+            `Gate 1: ${meta.relPath}: active frontmatter alias "${alias.raw}" conflicts with ${existing.relPath}`,
+            'gate_1',
+            meta.relPath,
+          );
+        } else {
+          activeAliasOwner.set(alias.key, { relPath: meta.relPath, raw: alias.raw });
+        }
+      }
+
+      if (meta.reviewAfter !== undefined && meta.reviewAfter < todayIso) {
+        warnings.push(
+          `Gate 1: ${meta.relPath}: active page passed review_after date (${meta.reviewAfter} < ${todayIso}); verify assumptions`,
+        );
+      }
+    }
+  }
+}
+
+function readWikiFileWithLimit(
+  absPath: string,
+  maxFileBytes: number,
+): { ok: true; content: string } | { ok: false; reason: 'too_large' | 'unreadable' } {
+  let fd: number;
+  try {
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: 'unreadable' };
+    if (st.size > maxFileBytes) return { ok: false, reason: 'too_large' };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, maxFileBytes + 1);
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const remaining = maxFileBytes + 1 - total;
+      const n = readSync(fd, scratch, 0, Math.min(chunkSize, remaining), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxFileBytes) return { ok: false, reason: 'too_large' };
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return { ok: true, content: Buffer.concat(chunks, total).toString('utf8') };
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function lintCompiledWiki(
   wikiDir: string,
-  opts?: { strictPrivacy?: boolean },
-): WikiLintReport {
+  opts?: {
+    strictPrivacy?: boolean;
+    maxFileBytes?: number;
+    platform?: NodeJS.Platform;
+    now?: Date;
+    /** Run whole-graph v2 cross-page checks (superseded_by existence/cycles,
+     *  active alias conflicts, overdue review_after). Defaults to true; partial
+     *  staging directories (e.g. proposal pre-checks containing only planned
+     *  writes) pass false and rely on canonical-root lint on apply. */
+    crossPage?: boolean;
+  },
+): DetailedWikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
+  const platform = opts?.platform ?? process.platform;
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
+  const nowDate =
+    opts?.now instanceof Date && !Number.isNaN(opts.now.getTime())
+      ? opts.now
+      : new Date();
+  const todayIso = formatUtcIsoDate(nowDate);
   const errors: string[] = [];
+  const issueDetails: WikiLintIssueDetail[] = [];
   const warnings: string[] = [];
+
+  const pushError = (message: string, code: string, file?: string): void => {
+    errors.push(message);
+    issueDetails.push({ ...(file ? { file } : {}), code, message });
+  };
 
   const resolvedInput = resolve(wikiDir);
   if (!existsSync(resolvedInput)) {
+    const msg = `Gate 1: wiki directory does not exist: ${resolvedInput}`;
     return {
       ok: false,
-      errors: [`Gate 1: wiki directory does not exist: ${resolvedInput}`],
+      errors: [msg],
+      issueDetails: [{ code: 'gate_1', message: msg }],
       warnings: [],
       stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
     };
@@ -1129,31 +1607,51 @@ export function lintCompiledWiki(
   try {
     canonicalRoot = realpathSync(resolvedInput);
     if (!statSync(canonicalRoot).isDirectory()) {
+      const msg = `Gate 1: wiki root is not a directory: ${resolvedInput}`;
       return {
         ok: false,
-        errors: [`Gate 1: wiki root is not a directory: ${resolvedInput}`],
+        errors: [msg],
+        issueDetails: [{ code: 'gate_1', message: msg }],
         warnings: [],
         stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
       };
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
+    const msg = `Gate 1: unable to inspect wiki directory: ${detail}`;
     return {
       ok: false,
-      errors: [`Gate 1: unable to inspect wiki directory: ${detail}`],
+      errors: [msg],
+      issueDetails: [{ code: 'gate_1', message: msg }],
       warnings: [],
       stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
     };
   }
 
-  const { files: allMdFiles, symlinkErrors } = walkMarkdownFiles(canonicalRoot, canonicalRoot);
+  const { files: allMdFiles, symlinkErrors, symlinkIssueDetails } = walkMarkdownFiles(canonicalRoot, canonicalRoot);
   errors.push(...symlinkErrors);
+  issueDetails.push(...symlinkIssueDetails);
 
   const contentByRel = new Map<string, string>();
   const absByRel = new Map<string, string>();
+  const unreadableRels = new Set<string>();
   for (const file of allMdFiles) {
-    contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
     absByRel.set(file.relPath, file.absPath);
+    if (maxFileBytes !== undefined) {
+      const bounded = readWikiFileWithLimit(file.absPath, maxFileBytes);
+      if (!bounded.ok) {
+        unreadableRels.add(file.relPath);
+        if (bounded.reason === 'too_large') {
+          pushError(`Gate 1: ${file.relPath} exceeds ${maxFileBytes}-byte file size limit`, 'gate_1', file.relPath);
+        } else {
+          pushError(`Gate 1: ${file.relPath}: unable to read regular file`, 'gate_1', file.relPath);
+        }
+        continue;
+      }
+      contentByRel.set(file.relPath, bounded.content);
+    } else {
+      contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
+    }
   }
 
   const formalPages: DiscoveredFile[] = [];
@@ -1173,66 +1671,87 @@ export function lintCompiledWiki(
   const indexContent = contentByRel.get('index.md');
   let indexLines = 0;
   if (indexContent === undefined) {
-    errors.push('Gate 1: missing required index.md');
+    if (!unreadableRels.has('index.md')) {
+      pushError('Gate 1: missing required index.md', 'gate_1', 'index.md');
+    }
   } else {
     indexLines = countWikiLines(indexContent);
     if (indexLines > WIKI_L1_HARD_MAX_LINES) {
-      errors.push(
+      pushError(
         `Gate 1: index.md exceeds ${WIKI_L1_HARD_MAX_LINES}-line budget (${indexLines} lines)`,
+        'gate_1',
+        'index.md',
       );
     }
   }
 
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
+  const parsedV2Metas: ParsedV2PageMeta[] = [];
+
   for (const page of formalPages) {
+    if (unreadableRels.has(page.relPath)) continue;
     const expectedType = getFormalPageExpectedType(page.relPath)!;
     const content = contentByRel.get(page.relPath) ?? '';
     const parsed = parseWikiFrontmatter(content);
     if (!parsed.ok || !parsed.data) {
-      errors.push(`Gate 1: ${page.relPath}: ${parsed.error ?? 'invalid frontmatter'}`);
+      pushError(`Gate 1: ${page.relPath}: ${parsed.error ?? 'invalid frontmatter'}`, 'gate_1', page.relPath);
       continue;
     }
 
     const fm = parsed.data;
     if (typeof fm.title !== 'string' || fm.title.trim().length === 0) {
-      errors.push(`Gate 1: ${page.relPath}: frontmatter "title" must be a non-empty string`);
+      pushError(`Gate 1: ${page.relPath}: frontmatter "title" must be a non-empty string`, 'gate_1', page.relPath);
     }
     if (fm.type !== expectedType) {
-      errors.push(
+      pushError(
         `Gate 1: ${page.relPath}: frontmatter "type" must be "${expectedType}" (got ${JSON.stringify(fm.type)})`,
+        'gate_1',
+        page.relPath,
       );
     }
     if (typeof fm.updated !== 'string' || !isValidCalendarIsoDate(fm.updated.trim())) {
-      errors.push(
+      pushError(
         `Gate 1: ${page.relPath}: frontmatter "updated" must be a valid YYYY-MM-DD date`,
+        'gate_1',
+        page.relPath,
       );
     }
     if (typeof fm.summary !== 'string' || fm.summary.trim().length === 0) {
-      errors.push(`Gate 1: ${page.relPath}: frontmatter "summary" must be a non-empty string`);
+      pushError(`Gate 1: ${page.relPath}: frontmatter "summary" must be a non-empty string`, 'gate_1', page.relPath);
     }
     if (fm.sources !== undefined) {
       const validSources =
         Array.isArray(fm.sources) &&
         fm.sources.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
       if (!validSources) {
-        errors.push(
+        pushError(
           `Gate 1: ${page.relPath}: optional frontmatter "sources" must be an array of non-empty strings`,
+          'gate_1',
+          page.relPath,
         );
       }
     }
+    parsedV2Metas.push(validateOptionalV2Frontmatter(fm, page.relPath, canonicalRoot, platform, pushError));
+  }
+
+  if (opts?.crossPage !== false) {
+    validateCrossPageV2Lifecycle(parsedV2Metas, formalPageSet, todayIso, pushError, warnings);
   }
 
   for (const note of inboxNotes) {
+    if (unreadableRels.has(note.relPath)) continue;
     const content = contentByRel.get(note.relPath) ?? '';
     const lineCount = countWikiLines(content);
     if (lineCount > WIKI_INBOX_MAX_LINES) {
-      errors.push(
+      pushError(
         `Gate 1: ${note.relPath} exceeds ${WIKI_INBOX_MAX_LINES}-line inbox budget (${lineCount} lines)`,
+        'gate_1',
+        note.relPath,
       );
     }
   }
 
   // ---- Gate 2: Exact bijection between formal pages and relative Markdown links in index.md ----
-  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
   const indexedTargets = new Set<string>();
 
   if (indexContent !== undefined) {
@@ -1248,23 +1767,27 @@ export function lintCompiledWiki(
         WINDOWS_DRIVE_RE.test(classified.path) ||
         CONTROL_CHAR_RE.test(classified.path)
       ) {
-        errors.push(
+        pushError(
           `Gate 2: index.md:${link.line}: invalid or escaping index link "${link.rawTarget}"`,
+          'gate_2',
+          'index.md',
         );
         continue;
       }
 
       const resolvedTarget = resolve(canonicalRoot, classified.path);
       if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
-        errors.push(
+        pushError(
           `Gate 2: index.md:${link.line}: index link escapes wiki root "${link.rawTarget}"`,
+          'gate_2',
+          'index.md',
         );
         continue;
       }
 
       const relTarget = toPosix(relative(canonicalRoot, resolvedTarget));
       if (indexedTargets.has(relTarget)) {
-        errors.push(`Gate 2: index.md:${link.line}: duplicate index link to ${relTarget}`);
+        pushError(`Gate 2: index.md:${link.line}: duplicate index link to ${relTarget}`, 'gate_2', 'index.md');
       } else {
         indexedTargets.add(relTarget);
       }
@@ -1272,14 +1795,14 @@ export function lintCompiledWiki(
 
     for (const page of formalPages) {
       if (!indexedTargets.has(page.relPath)) {
-        errors.push(`Gate 2: orphan formal page not linked in index.md: ${page.relPath}`);
+        pushError(`Gate 2: orphan formal page not linked in index.md: ${page.relPath}`, 'gate_2', page.relPath);
       }
     }
 
     const sortedIndexedTargets = [...indexedTargets].sort(compareAscii);
     for (const target of sortedIndexedTargets) {
       if (!formalPageSet.has(target)) {
-        errors.push(`Gate 2: stale or non-formal index link in index.md: ${target}`);
+        pushError(`Gate 2: stale or non-formal index link in index.md: ${target}`, 'gate_2', 'index.md');
       }
     }
   }
@@ -1290,6 +1813,7 @@ export function lintCompiledWiki(
   const linkCheckFiles: string[] = allMdFiles.map((file) => file.relPath);
 
   for (const relPath of linkCheckFiles) {
+    if (unreadableRels.has(relPath)) continue;
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
@@ -1301,7 +1825,7 @@ export function lintCompiledWiki(
       ];
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      errors.push(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`);
+      pushError(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`, 'gate_3', relPath);
       continue;
     }
 
@@ -1315,16 +1839,20 @@ export function lintCompiledWiki(
         WINDOWS_DRIVE_RE.test(classified.path) ||
         CONTROL_CHAR_RE.test(classified.path)
       ) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: invalid or absolute link target "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
 
       const resolvedTarget = resolve(baseDir, classified.path);
       if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: relative link escapes wiki root "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
@@ -1336,14 +1864,18 @@ export function lintCompiledWiki(
         targetLstat = undefined;
       }
       if (!targetLstat) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: broken relative link "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
       if (targetLstat.isSymbolicLink()) {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: relative link points to symlink "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
         continue;
       }
@@ -1351,17 +1883,23 @@ export function lintCompiledWiki(
       try {
         const realTarget = realpathSync(resolvedTarget);
         if (!isPathInsideRoot(realTarget, canonicalRoot)) {
-          errors.push(
+          pushError(
             `Gate 3: ${relPath}:${link.line}: relative link resolves outside wiki root "${link.rawTarget}"`,
+            'gate_3',
+            relPath,
           );
         } else if (realTarget !== resolvedTarget) {
-          errors.push(
+          pushError(
             `Gate 3: ${relPath}:${link.line}: relative link traverses symlink or non-canonical path "${link.rawTarget}"`,
+            'gate_3',
+            relPath,
           );
         }
       } catch {
-        errors.push(
+        pushError(
           `Gate 3: ${relPath}:${link.line}: relative link points to dangling symlink "${link.rawTarget}"`,
+          'gate_3',
+          relPath,
         );
       }
     }
@@ -1375,8 +1913,10 @@ export function lintCompiledWiki(
       const lineText = lines[idx] ?? '';
       for (const rule of SECRET_RULES) {
         if (rule.pattern.test(lineText)) {
-          errors.push(
+          pushError(
             `Gate 4: secret leak detected (${rule.id}) in ${file.relPath}:${idx + 1}`,
+            'gate_4',
+            file.relPath,
           );
         }
       }
@@ -1398,8 +1938,10 @@ export function lintCompiledWiki(
           matchedPrefixes.add(prefix);
         }
         for (const prefix of [...matchedPrefixes].sort(compareAscii)) {
-          errors.push(
+          pushError(
             `Gate 5: raw private IM identifier (${prefix}_*) detected in ${file.relPath}:${idx + 1}`,
+            'gate_5',
+            file.relPath,
           );
         }
       }
@@ -1409,6 +1951,7 @@ export function lintCompiledWiki(
   return {
     ok: errors.length === 0,
     errors,
+    issueDetails,
     warnings,
     stats: {
       formalPages: formalPages.length,

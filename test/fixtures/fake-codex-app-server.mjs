@@ -790,7 +790,9 @@ function handle(request) {
     return;
   }
   if (request.method === 'thread/settings/update') {
-    if (behavior === 'effort-unsupported') reject(request.id, -32601, 'Method not found');
+    if (behavior === 'hang-settings') return; // never responds: exercises the startup timeout path
+    if (behavior === 'settings-active-writer') reject(request.id, -32600, `thread ${request.params.threadId} already has an active writer`);
+    else if (behavior === 'effort-unsupported') reject(request.id, -32601, 'Method not found');
     else if (behavior === 'effort-thread-rejected') reject(request.id, -32600, 'turn settings updates require the step_model_switching feature');
     else respond(request.id, {});
     return;
@@ -821,6 +823,10 @@ function handle(request) {
     }
     if (behavior === 'resume-different-thread') {
       respond(request.id, { thread: { id: 'thread-unexpected' } });
+      return;
+    }
+    if (behavior === 'resume-preserves-effort') {
+      respond(request.id, { thread: { id: request.params.threadId }, model: 'gpt-5.5', reasoningEffort: 'high' });
       return;
     }
     respond(request.id, { thread: { id: request.params.threadId }, model: 'gpt-6-astra' });
@@ -1276,6 +1282,15 @@ function handle(request) {
   }
   if (behavior === 'generic-error') {
     reject(request.id, -32000, 'model overloaded');
+    return;
+  }
+  if (behavior === 'upgrade-final-started') {
+    const threadId = request.params.threadId;
+    const turnId = 'turn-final';
+    activeTurn = { threadId, turnId };
+    respond(request.id, { turn: { id: turnId } });
+    notify('turn/started', { threadId, turn: { id: turnId } });
+    notify('item/started', { threadId, turnId, item: { id: 'answer', type: 'agentMessage', phase: 'final_answer' } });
     return;
   }
   if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {

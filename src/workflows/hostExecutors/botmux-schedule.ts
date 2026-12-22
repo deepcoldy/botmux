@@ -1,8 +1,10 @@
 import { z } from 'zod';
 
 import {
+  assertScheduleAuthorityAvailable,
   authoritativeCreateFor,
   computeNextRun,
+  computeRunPlan,
   getRuntimeTask,
   normalizeTopicTitle,
   parseSchedule,
@@ -225,7 +227,7 @@ export const botmuxScheduleExecutor: SideEffectingExecutor<ScheduleInput, Schedu
       }),
       larkAppId: input.larkAppId,
       owner: input.ownerOpenId ? { kind: 'human', openId: input.ownerOpenId } : { kind: 'ownerless' },
-      nextRunAt: computeNextRun(input.parsed) ?? undefined,
+      ...computeRunPlan(input.parsed),
       repeat: input.repeat ? { times: input.repeat.times, completed: 0 } : undefined,
       deliver: input.deliver,
       silent: input.silent,
@@ -242,6 +244,13 @@ export const botmuxScheduleExecutor: SideEffectingExecutor<ScheduleInput, Schedu
       return {
         errorCode: 'IdempotencyConflict',
         errorClass: 'fatal',
+        errorMessage: err.message,
+      };
+    }
+    if (err instanceof Error && err.message.startsWith('schedule_authority_store_unavailable')) {
+      return {
+        errorCode: 'ScheduleAuthorityUnavailable',
+        errorClass: 'retryable',
         errorMessage: err.message,
       };
     }
@@ -268,11 +277,13 @@ export const botmuxScheduleReconciler: ProviderReconciler = {
     if (input !== undefined) {
       try { inputAppId = parseScheduleInput(input).larkAppId; } catch { /* validated below */ }
     }
+    // Unavailable authority must not look like "row absent" (permanent lookup-miss block); throwing is classified retryable by classifyError.
+    assertScheduleAuthorityAvailable();
     const task = getRuntimeTask(idempotencyKey, inputAppId);
     if (!task) {
       return {
         found: false,
-        evidence: { source: 'getTask', returned: 'undefined' },
+        evidence: { source: 'getRuntimeTask', returned: 'undefined' },
       };
     }
     if (input !== undefined) {
@@ -291,7 +302,7 @@ export const botmuxScheduleReconciler: ProviderReconciler = {
     return {
       found: true,
       externalRefs,
-      evidence: { source: 'getTask', externalRefs },
+      evidence: { source: 'getRuntimeTask', externalRefs },
     };
   },
 };

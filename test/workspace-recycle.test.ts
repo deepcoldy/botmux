@@ -43,7 +43,7 @@ function fixture() {
     const session: Session = {
       sessionId: id, larkAppId: app, chatId: chat, rootMessageId: `thread-${id}`,
       title: id, status: 'active', scope: 'thread', createdAt: '2026-01-01T00:00:00.000Z',
-      workingDir: cwd, backendType: 'pty',
+      workingDir: cwd, backendType: 'tmux',
     };
     sessions.set(id, session);
     live.set(id, {
@@ -421,9 +421,13 @@ describe('generic lifecycle hook command', () => {
 describe('durable process readback', () => {
   it('does not reattribute a reused stored PID or its children to the closed session', () => {
     const f = fixture(); const session = f.add('closed'); session.status = 'closed'; session.pid = process.pid;
+    session.persistentBackendTarget = {
+      backendType: 'tmux', sessionName: `bmx-${session.sessionId.slice(0, 8)}`,
+      socketName: `recycle-reused-pid-${process.pid}`,
+    };
     const before: RecycleResources = {
       registered: true, processes: [{ pid: process.pid, identity: 'previous-process-birth', source: 'worker', state: 'alive' }],
-      backing: { type: 'pty', state: 'not_applicable' }, errors: [],
+      backing: { type: 'tmux', state: 'missing' }, errors: [],
     };
     const after = rereadRecycleResources(before, session);
     expect(after.processes).toEqual([{ pid: process.pid, identity: 'previous-process-birth', source: 'worker', state: 'reused' }]);

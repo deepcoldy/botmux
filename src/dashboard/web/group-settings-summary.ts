@@ -1,4 +1,4 @@
-import { groupModelSettings } from '../../core/group-default-models.js';
+import { groupModelSettings, isGroupModelCliId } from '../../core/group-default-models.js';
 import type { GroupMemberBot } from './groups-api.js';
 import { MODE_LABEL_KEY } from './group-reply-mode.js';
 
@@ -50,7 +50,7 @@ export function summarizeBotSettings(
   const oncall = dir ? on(dir) : off(tr('groups.summary.off'));
 
   let model: SettingCell;
-  if (member.agentCliId === 'codex' || member.agentCliId === 'claude-code') {
+  if (isGroupModelCliId(member.agentCliId)) {
     const settings = groupModelSettings(member.defaultModels?.[member.agentCliId]);
     const tierText = member.agentCliId === 'codex' && settings.serviceTier
       ? (settings.serviceTier === 'priority'

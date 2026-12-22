@@ -39,6 +39,42 @@ describe('buildGrantCard', () => {
     expect(byAction.grant_global).toBeUndefined();
   });
 
+  it.each([
+    { mode: 'request' as const, delivery: undefined },
+    { mode: 'request' as const, delivery: 'dm_p2p' as const },
+    { mode: 'request' as const, delivery: 'dm_group' as const, chatName: '项目群' },
+    { mode: 'owner' as const, delivery: undefined },
+  ])('确知真人但姓名不可见时用合法原生 <at>，且不持久化 masked 假名 ($mode/$delivery)', ({ mode, delivery, chatName }) => {
+    const openId = 'ou_b6fbb69abcdefc599';
+    const masked = `${openId.slice(0, 10)}…${openId.slice(-4)}`;
+    const json = buildGrantCard({
+      ownerOpenId: 'ou_owner', targets: [{ openId, name: masked, identity: 'human' }],
+      chatId: 'oc_1', nonce: 'n-native', mode, delivery, chatName,
+    }, 'zh');
+    expect(json).toContain(`<at id=${openId}></at>`);
+    expect(json).not.toContain('**<at');
+    expect(json).not.toContain(masked);
+    const actions = deepFind(JSON.parse(json), value => value?.tag === 'button');
+    const grant = actions.map(callbackValue).find(value => value.action === 'grant_chat');
+    expect(grant.target_names).toEqual(['']);
+    expect(grant.target_identities).toEqual(['human']);
+  });
+
+  it('拿到真实姓名时申请卡展示姓名而不 @ 申请人，bot 也只展示纯文本名', () => {
+    const human = buildGrantCard({
+      ownerOpenId: 'ou_owner', targets: [{ openId: 'ou_human', name: '张三', identity: 'human' }],
+      chatId: 'oc_1', nonce: 'n-human', mode: 'request',
+    }, 'zh');
+    expect(human).toContain('**张三**');
+    expect(human).not.toContain('<at id=ou_human>');
+    const bot = buildGrantCard({
+      ownerOpenId: 'ou_owner', targets: [{ openId: 'ou_bot', name: 'Codex', identity: 'bot' }],
+      chatId: 'oc_1', nonce: 'n-bot', mode: 'owner',
+    }, 'zh');
+    expect(bot).toContain('**Codex**');
+    expect(bot).not.toContain('<at id=ou_bot>');
+  });
+
   it('owner mode carries chat + global (talk-only) + deny actions', () => {
     const card = JSON.parse(buildGrantCard(
       { ownerOpenId: 'ou_o', targets: [{ openId: 'ou_g', name: 'Bob' }], chatId: 'oc_2', nonce: 'n2', mode: 'owner' }, 'en',
@@ -124,10 +160,16 @@ describe('buildGrantCard', () => {
     expect(normalizeGrantQuotaOption(quota.default_value)).toBe(1000);
   });
 
-  // 名字缺失才退回 @ 兜底：飞书据 open_id 展示身份（远比裸 open_id 可读），代价=可能偶尔一次空会话（可接受）。
-  it('buildGrantResultCard bot grantee WITHOUT name falls back to @mention (no bare open_id)', () => {
-    const flat = buildGrantResultCard('chat', 'zh', undefined, undefined, [{ openId: 'ou_codex', isBot: true }]);
-    expect(flat).toContain('<at id=ou_codex></at>');   // 无名字 → @ 兜底
+  // 确知 bot 即使没名字也绝不 @；纯文本缩略身份只是展示，不会作为真实姓名持久化。
+  it('buildGrantResultCard confirmed bot WITHOUT name uses plain text, never @mention', () => {
+    const flat = buildGrantResultCard('chat', 'zh', undefined, undefined, [{ openId: 'ou_codex', identity: 'bot' }]);
+    expect(flat).not.toContain('<at id=ou_codex');
+    expect(flat).toContain('ou_codex…odex');
+  });
+
+  it('buildGrantResultCard unknown WITHOUT any name keeps the legacy native-@ fallback', () => {
+    const flat = buildGrantResultCard('chat', 'zh', undefined, undefined, [{ openId: 'ou_unknown', identity: 'unknown' }]);
+    expect(flat).toContain('<at id=ou_unknown></at>');
   });
 
   it('buildGrantResultCard has no buttons', () => {

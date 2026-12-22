@@ -221,7 +221,8 @@ describe('worker Codex App process attestation', () => {
 describe('authenticated Codex App turn recovery', () => {
   function recoveryFixture() {
     const entry = { state: 'prepared', dispatchId: 'd1', turnId: 'om_original', dispatchAttempt: 1,
-      codexAppSteerable: true, replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: false };
+      codexAppSteerable: true, requesterOpenId: 'ou_original', requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_quoted', replyTargetSenderIsBot: false };
     const scope: Record<string, any> = {
       currentBotmuxTurnId: undefined, codexAppRunnerProcessIdentity: { enginePid: 70 },
       codexAppCompletionAwaitingFinal: false,
@@ -288,7 +289,7 @@ describe('authenticated Codex App turn recovery', () => {
     expect(scope.publishSandboxRelayCapability).not.toHaveBeenCalled();
   });
   it.each(['active', 'unsigned', 'generation', 'old-sequence', 'unfinished-final', 'wrong-turn', 'missing-turn', 'engine',
-    'ambiguous', 'reservation', 'callerless', 'bot', 'sender'])('does not recover ambiguous or unproven authority: %s', reason => {
+    'ambiguous', 'reservation', 'callerless', 'bot', 'sender', 'legacy', 'unknown-bot'])('does not recover ambiguous or unproven authority: %s', reason => {
     const { entry, scope, restore } = recoveryFixture();
     if (reason === 'active') scope.currentBotmuxTurnId = 'om_current';
     if (reason === 'generation') scope.codexAppControlStateValue.identities[0].generation = 'g2';
@@ -298,8 +299,10 @@ describe('authenticated Codex App turn recovery', () => {
     if (reason === 'ambiguous') scope.codexAppRecoveredDispatches.push({ ...entry, dispatchId: 'd2' });
     if (reason === 'reservation') scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [];
     if (reason === 'callerless') entry.codexAppSteerable = false;
-    if (reason === 'bot') entry.replyTargetSenderIsBot = true;
-    if (reason === 'sender') entry.replyTargetSenderOpenId = '';
+    if (reason === 'legacy') Reflect.deleteProperty(entry, 'requesterOpenId');
+    if (reason === 'legacy' || reason === 'unknown-bot') Reflect.deleteProperty(entry, 'requesterIsBot');
+    if (reason === 'bot') entry.requesterIsBot = true;
+    if (reason === 'sender') entry.requesterOpenId = '';
     restore(reason === 'wrong-turn' ? 'om_other' : reason === 'missing-turn' ? undefined : 'om_original',
       reason === 'unsigned' ? undefined : { generation: 'g1', seq: 6 });
     expect(scope.adoptInitialActiveTurn).not.toHaveBeenCalled();

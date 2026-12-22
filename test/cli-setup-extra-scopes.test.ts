@@ -83,7 +83,17 @@ vi.mock('../src/setup/cli-availability.js', async importOriginal => ({
   checkCliAvailability: () => ({ available: true }),
 }));
 
-import { cmdSetupScripted } from '../src/cli.js';
+// Bun 1.5 exposes the test filename in argv[2]; cli.ts would treat it as an
+// unknown subcommand, print help and poison the file's exit status. Enter the
+// real dispatcher through its harmless --version arm before taking the export.
+const cliTestArgv = process.argv;
+let cmdSetupScripted: typeof import('../src/cli.js').cmdSetupScripted;
+try {
+  process.argv = [cliTestArgv[0]!, cliTestArgv[1]!, '--version'];
+  ({ cmdSetupScripted } = await import('../src/cli.js'));
+} finally {
+  process.argv = cliTestArgv;
+}
 import { mutateBotsJsonAtomic } from '../src/setup/bots-store.js';
 
 const botsFile = join(homedir(), '.botmux', 'bots.json');
@@ -146,7 +156,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   delete process.env.BOTMUX_COORDINATION_MODE;
-  process.exitCode = undefined;
+  process.exitCode = 0;
 });
 
 describe('setup configure --extra-scopes-file', () => {
@@ -429,6 +439,42 @@ describe('setup add across concurrent fleet changes', () => {
       expect(lastJson()).toMatchObject({ ok: false, partial: true, appId: 'cli_created' });
       expect(readBots()).toEqual([{ ...original, model: 'updated-source' }]);
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('CLI 克隆托管源时，直连目标不继承源托管绑定且源配置不变', async () => {
+    const original = botEntry('cli_hosted_source', {
+      model: 'source-model',
+      larkTransport: {
+        mode: 'hosted',
+        platformUrl: 'https://source-platform.example.com',
+        hostedBotId: 'hb_source',
+        credentialRef: '/source/hosted-credential.json',
+      },
+    });
+    writeBots([original]);
+    registerWebApp();
+
+    await cmdSetupScripted(
+      ['add', '--create-app', '--allowed-users', 'a@b.com', '--working-dir', scratch, '--json'],
+      original,
+    );
+
+    expect(lastJson()).toMatchObject({ ok: true, appId: 'cli_created' });
+    const bots = readBots();
+    expect(bots).toHaveLength(2);
+    expect(bots[0]).toEqual(original);
+    expect(bots[1]).toMatchObject({
+      larkAppId: 'cli_created',
+      larkAppSecret: 'secret-created',
+      model: 'source-model',
+    });
+    expect(bots[1]).not.toHaveProperty('larkTransport');
+    expect(mocks.validateCredentials).toHaveBeenCalledWith(
+      'cli_created',
+      'secret-created',
+      'feishu',
+      expect.objectContaining({ larkTransport: undefined }),
+    );
   });
 
   it('leaves a pending legacy migration to the operator when another registry has been created', async () => {

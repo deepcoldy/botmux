@@ -94,7 +94,10 @@ const closeWorkerSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed',
 const findQuarantinedRoutingConflictMock = vi.fn((_key: string, _appId: string): unknown => undefined);
 const runAutoWorktreeCommitMock = vi.fn(async () => {});
 let activeRegistryMock: Map<string, DaemonSession> | null = null;
-vi.mock('../src/core/worker-pool.js', () => ({
+vi.mock('../src/core/worker-pool.js', async importOriginal => ({
+  // Bun 1.5 exposes only factory-provided exports; preserve every real helper
+  // this module's consumers import, not only the mocks listed below.
+  ...(await importOriginal<typeof import('../src/core/worker-pool.js')>()),
   reconcileExecutionCapacityBeforeRestore: vi.fn(),
   resumeExecutionCapacityQueue: vi.fn(),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
@@ -107,6 +110,11 @@ vi.mock('../src/core/worker-pool.js', () => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => 'test-cli-v1'),
+  codexAppCleanInputAcceptedForSession: (ds: DaemonSession) => {
+    const botCfg = getBot(ds.larkAppId).config;
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+    return !ds.adoptedFrom && cliId === 'codex-app' && botCfg.codexAppCleanInput === true;
+  },
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
   resumeTurnNotices: vi.fn(),

@@ -10,11 +10,14 @@ import { resolveCreatorBirth, sealCreatorBirth, verifyCreatorBirth, type Creator
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
 import { readGlobalConfig } from '../global-config.js';
+import { isAntigravityExistingAppServerConfig, isCodexExistingAppServerConfig } from '../core/existing-app-server.js';
 import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
+import { normalizeBackendType } from '../core/backend-type.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import {
   withChatSessionCreationFenceSync,
   withChatSessionCreationTransactionSync,
@@ -55,7 +58,9 @@ import type {
   PrincipalLaneWorktreeProof,
   Session,
   SessionEntryAgentHit,
+  SubstituteTrigger,
 } from '../types.js';
+import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
 import {
   decideLegacySourceMigration,
   lanePrincipalKey,
@@ -80,11 +85,24 @@ import {
 } from '../core/principal-workspace-admission.js';
 import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, repairLegacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
 import { isCodexServiceTierCliId } from './codex-service-tier.js';
+
+/** Deserialize a durable session and migrate the removed backend spelling. */
+function parseSessionRow(raw: string): Session {
+  const session = JSON.parse(raw) as Session;
+  if (typeof session.backendType === 'string' && session.backendType.trim().toLowerCase() === 'pty') {
+    session.backendTypeMigratedFrom ??= 'pty';
+  }
+  const backendType = normalizeBackendType(session.backendType);
+  if (backendType) session.backendType = backendType;
+  return session;
+}
+
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
+import { reapplySilentNextStepRevocation, retireSilentNextStep } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -605,6 +623,7 @@ interface OwnSqliteStore {
   db: SqliteDatabaseLike;
   selectRow: SqliteStatementLike;
   selectAll: SqliteStatementLike;
+  selectActive: SqliteStatementLike;
   updateExact: SqliteStatementLike;
   insertNew: SqliteStatementLike;
 }
@@ -684,6 +703,7 @@ function attachOwnStore(path: string): OwnSqliteStore {
     db,
     selectRow: db.prepare('SELECT row FROM sessions WHERE session_id = ?'),
     selectAll: db.prepare('SELECT session_id, row FROM sessions'),
+    selectActive: db.prepare('SELECT session_id, row FROM sessions WHERE status = ?'),
     updateExact: db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ? AND row = ?'),
     insertNew: db.prepare('INSERT INTO sessions (session_id, status, row) VALUES (?, ?, ?) ON CONFLICT(session_id) DO NOTHING'),
   };
@@ -1008,7 +1028,7 @@ function readStoreEntries(ref: StoreFileRef, strict = false): [string, Session][
     const rows = db.prepare('SELECT session_id, row FROM sessions').all() as { session_id: string; row: string }[];
     const entries: [string, Session][] = [];
     for (const r of rows) {
-      try { entries.push([r.session_id, JSON.parse(r.row) as Session]); }
+      try { entries.push([r.session_id, parseSessionRow(r.row)]); }
       catch (error) { if (strict) throw error; /* display readers skip unparseable rows */ }
     }
     return entries;
@@ -1023,12 +1043,12 @@ function readStoreRowByKey(ref: StoreFileRef, sessionId: string): Session | unde
   // connection instead of opening one per call.
   if (ownStore && loaded && ref.appId === currentAppId && ref.path === getDbPath()) {
     const hit = ownStore.selectRow.get(sessionId) as { row: string } | undefined;
-    return hit ? JSON.parse(hit.row) as Session : undefined;
+    return hit ? parseSessionRow(hit.row) : undefined;
   }
   const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(sessionId) as { row: string } | undefined;
-    return hit ? JSON.parse(hit.row) as Session : undefined;
+    return hit ? parseSessionRow(hit.row) : undefined;
   } finally {
     db.close();
   }
@@ -1088,7 +1108,7 @@ export function readSessionsByRoots(
       }
       for (const r of rows) {
         try {
-          const session = JSON.parse(r.row) as Session;
+          const session = parseSessionRow(r.row);
           if (session && typeof session === 'object' && typeof session.sessionId === 'string'
             && !seen.has(session.sessionId)) {
             // Backfill the owning bot from the store directory, exactly like
@@ -1135,7 +1155,7 @@ function readStoreActiveRows(
     const out: Session[] = [];
     for (const r of rows) {
       try {
-        const session = JSON.parse(r.row) as Session;
+        const session = parseSessionRow(r.row);
         if (!session || typeof session !== 'object' || typeof session.sessionId !== 'string') {
           throw new Error('invalid session object');
         }
@@ -1247,6 +1267,42 @@ function getImportJsonPath(): string {
 
 function getDbPath(): string {
   return storeDbPath(requireCurrentAppId(), config.session.dataDir);
+}
+
+// Direct terminal submissions have no delivery marker. If SQLite rejects a
+// revocation, retain the bounded reply IDs independently of SQLite readback.
+function nextStepRevocationPath(sessionId: string): string {
+  return join(dirname(getDbPath()), `next-step-${createHash('sha256').update(sessionId).digest('hex')}.revoked`);
+}
+
+export function saveNextStepRevocations(session: Session): void {
+  if (!session.nextStepRevocations || session.status !== 'active' || !sqliteBootstrapAllowed || !currentAppId
+    || (session.larkAppId && session.larkAppId !== currentAppId)) return;
+  try {
+    // A second failed write may carry a snapshot older than the first failure.
+    // During load failure there is no in-memory store to merge it with.
+    recoverNextStepRevocation(session);
+    atomicWriteFileSync(nextStepRevocationPath(session.sessionId), JSON.stringify(session.nextStepRevocations),
+      { durable: true, followTargetSymlink: false, mode: 0o600 });
+  } catch (error) {
+    logger.warn(`Failed to save next step revocation: ${String(error)}`);
+  }
+}
+
+function recoverNextStepRevocation(session: Session): void {
+  if (session.status !== 'active') return;
+  try {
+    const path = nextStepRevocationPath(session.sessionId);
+    if (!existsSync(path)) return;
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Number.isSafeInteger(saved?.revision) || !Array.isArray(saved.replyIds)
+      || !saved.replyIds.every((id: unknown) => typeof id === 'string')) throw new Error('invalid next step revocations');
+    reapplySilentNextStepRevocation(session, saved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      retireSilentNextStep(session, session.silentScheduleNextStep?.replyTurnId ?? session.lastTurn?.turnId);
+    }
+  }
 }
 
 function ensureDir(): void {
@@ -1615,7 +1671,7 @@ function readStrandedImportRows(dbFp: string): {
       let beyondBaseline = 0;
       for (const r of rows) {
         if (baselineRows.get(r.session_id) !== r.row) beyondBaseline++;
-        try { entries.push([r.session_id, JSON.parse(r.row) as Session]); } catch { unparseable++; }
+        try { entries.push([r.session_id, parseSessionRow(r.row)]); } catch { unparseable++; }
       }
       // "The orphan demonstrably replayed": SQLite accepted frames from it AND
       // it contributed rows the shell did not already have, with nothing corrupt.
@@ -1981,6 +2037,7 @@ function load(): void {
     sessions = new Map();
     throw err;
   }
+  for (const session of sessions.values()) recoverNextStepRevocation(session);
   logger.info(`Loaded ${sessions.size} sessions from ${dbFp}`);
   loaded = true;
 }
@@ -2095,7 +2152,7 @@ function readOwnStoreAllRows(store: OwnSqliteStore): [string, Session][] {
   const rows = store.selectAll.all() as { session_id: string; row: string }[];
   const entries: [string, Session][] = [];
   for (const r of rows) {
-    try { entries.push([r.session_id, JSON.parse(r.row) as Session]); } catch { /* skip unparseable row */ }
+    try { entries.push([r.session_id, parseSessionRow(r.row)]); } catch { /* skip unparseable row */ }
   }
   return entries;
 }
@@ -2144,7 +2201,7 @@ export function getActiveRemoteShutdownSnapshotsBatch(
         const fresh = new Map<string, Session | undefined>();
         for (const sessionId of sessionIds) {
           const hit = select.get(sessionId) as { row: string } | undefined;
-          fresh.set(sessionId, hit ? JSON.parse(hit.row) as Session : undefined);
+          fresh.set(sessionId, hit ? parseSessionRow(hit.row) : undefined);
         }
         const invalid = sessionIds.filter((sessionId) => {
           const session = fresh.get(sessionId);
@@ -2213,7 +2270,7 @@ export function persistActiveRemoteLineagesExactBatch(
         const freshRows = new Map<string, { session: Session; raw: string } | undefined>();
         for (const sessionId of sessionIds) {
           const hit = select.get(sessionId) as { row: string } | undefined;
-          freshRows.set(sessionId, hit ? { session: JSON.parse(hit.row) as Session, raw: hit.row } : undefined);
+          freshRows.set(sessionId, hit ? { session: parseSessionRow(hit.row), raw: hit.row } : undefined);
         }
         const conflicts: string[] = [];
         for (const u of updates) {
@@ -2239,7 +2296,7 @@ export function persistActiveRemoteLineagesExactBatch(
             ...fresh.session,
             riffParentTaskId: u.targetTaskId ?? undefined,
           };
-          const json = JSON.stringify(next);
+          const json = serializeOwnedSessionUpdate(next);
           if (json !== fresh.raw) {
             update.run(sessionStatusText(next), json, u.sessionId);
             changed = true;
@@ -2259,7 +2316,7 @@ export function persistActiveRemoteLineagesExactBatch(
       const verifiedRows = new Map<string, Session | undefined>();
       for (const sessionId of sessionIds) {
         const hit = select.get(sessionId) as { row: string } | undefined;
-        verifiedRows.set(sessionId, hit ? JSON.parse(hit.row) as Session : undefined);
+        verifiedRows.set(sessionId, hit ? parseSessionRow(hit.row) : undefined);
       }
       const ambiguous = updates.filter((u) => {
         const durable = verifiedRows.get(u.sessionId);
@@ -2299,6 +2356,86 @@ export function persistActiveRemoteLineagesExactBatch(
   }
 }
 
+// Exact metadata writers bypass persistRow but still rewrite the entire row.
+function serializeOwnedSessionUpdate(row: Session): string {
+  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId)?.nextStepRevocations);
+  return JSON.stringify(row);
+}
+
+export interface AntigravitySharedBindingTransition {
+  expectedSharedServer: Session['sharedServer'];
+  expectedCliSessionId: Session['cliSessionId'];
+  expectedLastTurn: Session['lastTurn'];
+  expectedLastHumanMessageAt: Session['lastHumanMessageAt'];
+}
+
+/** Fields changed together when an ordinary topic shell becomes an Antigravity
+ * shared attachment. A pre-adopt whole-row writer must not resurrect any part
+ * of the old launch identity while the binding itself is retained. */
+const ANTIGRAVITY_SHARED_BINDING_FIELDS = [
+  'sharedServer', 'cliSessionId', 'cliId', 'workingDir',
+  'cliRuntime', 'cliPathOverride', 'wrapperCli', 'cliLaunchMode',
+  'model', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'agentFrozen',
+  'adoptedFrom', 'existingAppServerEndpoint',
+  'projectRouteRevision', 'projectImportSource', 'projectImportPending',
+] as const;
+
+/** Return the normalized Antigravity shared conversation IDs actively occupied
+ *  by a session row (either a bound `sharedServer + cliSessionId` or a
+ *  Checkpoint-2 `antigravitySharedOpening.phase === 'created'` reservation). */
+function activeAntigravitySharedConversationIds(
+  session: Pick<Session, 'status' | 'sharedServer' | 'cliSessionId' | 'antigravitySharedOpening'>,
+): string[] {
+  if (session.status !== 'active') return [];
+  const ids = new Set<string>();
+  if (
+    session.sharedServer?.transport === 'agy-connect'
+    && typeof session.cliSessionId === 'string'
+    && session.cliSessionId.trim()
+  ) {
+    ids.add(session.cliSessionId.trim().toLowerCase());
+  }
+  if (
+    session.antigravitySharedOpening?.phase === 'created'
+    && typeof session.antigravitySharedOpening.conversationId === 'string'
+    && session.antigravitySharedOpening.conversationId.trim()
+  ) {
+    ids.add(session.antigravitySharedOpening.conversationId.trim().toLowerCase());
+  }
+  return [...ids];
+}
+
+function findStoreAntigravitySharedConversationConflict(
+  store: NonNullable<typeof ownStore>,
+  sessionId: string,
+  conversationIds: readonly string[],
+): { conversationId: string; conflictSessionId: string } | undefined {
+  const targets = new Set(
+    conversationIds.map(id => id.trim().toLowerCase()).filter(Boolean),
+  );
+  if (targets.size === 0) return undefined;
+  // Only active rows can occupy a shared conversation; closed history is
+  // filtered at the SQL level so a routine metadata write on a bound session
+  // stays proportional to live sessions instead of the whole archived history.
+  for (const entry of store.selectActive.all('active') as Array<{ session_id: string; row: string }>) {
+    if (entry.session_id === sessionId) continue;
+    const other = JSON.parse(entry.row) as Session;
+    for (const occupiedId of activeAntigravitySharedConversationIds(other)) {
+      if (targets.has(occupiedId)) {
+        return { conversationId: occupiedId, conflictSessionId: other.sessionId };
+      }
+    }
+  }
+  return undefined;
+}
+
+function preserveAntigravitySharedBinding(session: Session, durable: Session): Session {
+  const bindingFields = Object.fromEntries(
+    ANTIGRAVITY_SHARED_BINDING_FIELDS.map(key => [key, durable[key]]),
+  );
+  return { ...session, ...bindingFields };
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2311,8 +2448,11 @@ function persistRow(session: Session, options: {
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
-} = {}): void {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  /** Only the project-import settlement writer may clear the pending marker on
+   *  a shared row; stale metadata writes otherwise retain the durable value. */
+  projectImportPendingWrite?: true;
+} = {}): string {
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2322,11 +2462,48 @@ function persistRow(session: Session, options: {
   // Retirement is a terminal invariant even when the durable row has no marker yet.
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
+  const cached = sessions.get(session.sessionId);
+  const mayAcquireAntigravityOccupancy =
+    options.antigravitySharedBindingTransition !== undefined
+    || options.sharedThreadOpeningWrite === true
+    || (session.status === 'active' && (
+      activeAntigravitySharedConversationIds(session).length > 0
+      || cached?.status === 'closed'
+    ));
+  if (mayAcquireAntigravityOccupancy && !sqliteTransactionIsOpen(ownStore.db)) {
+    return runOwnedWriteTransaction(ownStore, false, () => persistRowInner(session, options));
+  }
+  return persistRowInner(session, options);
+}
+
+function persistRowInner(session: Session, options: {
+  modelPinWrite?: true;
+  sharedThreadOpeningWrite?: true;
+  sessionTagWrite?: true;
+  executionCapacityWrite?: true;
+  initialEntryAgentHit?: SessionEntryAgentHit;
+  promptInjectionWrite?: true;
+  legacyCodexInstanceBindingRepair?: true;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  projectImportPendingWrite?: true;
+} = {}): string {
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
+  if (!ownStore) {
+    throw new SessionStoreUnavailableError(
+      new Error(`session store ${currentAppId ? getDbPath() : '<uninitialized>'} is not attached`),
+    );
+  }
+  // A fresh transaction row can predate a failed revocation. Strip the held
+  // reply before either the durable write or the post-commit cache refresh.
+  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId)?.nextStepRevocations);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   let durableWasActive = false;
   let durableChatId: string | undefined;
+  let validAntigravityOpeningCommit = false;
+  const sharedBindingTransition = options.antigravitySharedBindingTransition;
   if (existing) {
-    const durable = JSON.parse(existing.row) as Session;
+    const durable = parseSessionRow(existing.row);
+    reapplySilentNextStepRevocation(session, durable.nextStepRevocations);
     durableWasActive = durable.status === 'active';
     durableChatId = durable.chatId;
     // Attribution belongs to the first insert. Keep the in-memory row canonical
@@ -2353,6 +2530,50 @@ function persistRow(session: Session, options: {
     if (opening?.threadId && durable.existingAppServerEndpoint && !session.existingAppServerEndpoint) {
       session = { ...session, cliSessionId: durable.cliSessionId,
         existingAppServerEndpoint: durable.existingAppServerEndpoint };
+    }
+    const agyOpening = durable.antigravitySharedOpening;
+    // Ordinary whole-row metadata writers must unconditionally inherit the
+    // durable antigravitySharedOpening (including undefined or cleared phase)
+    // so stale snapshots can never resurrect a cleared 'creating' or 'created'
+    // opening after an explicit failure rollback or /adopt transition.
+    if (!sharedThreadOpeningWrite && !sharedBindingTransition) {
+      session = { ...session, antigravitySharedOpening: agyOpening };
+    }
+    validAntigravityOpeningCommit = sharedThreadOpeningWrite === true
+      && !durable.sharedServer
+      && session.sharedServer?.transport === 'agy-connect'
+      && durable.status === 'active'
+      && session.status === 'active'
+      && agyOpening?.phase === 'created'
+      && typeof agyOpening.conversationId === 'string'
+      && agyOpening.conversationId.length > 0
+      && agyOpening.conversationId === session.cliSessionId
+      && agyOpening.serverFile === session.sharedServer.serverFile
+      && agyOpening.home === session.sharedServer.home
+      && (!durable.cliSessionId || durable.cliSessionId === session.cliSessionId);
+    if (sharedBindingTransition) {
+      // Raw-row CAS below protects the physical write; these checks protect its
+      // meaning. A late rejection must not roll back over a close, re-adopt, or
+      // a different conversation that became current after our snapshot.
+      if (durable.status !== 'active' || session.status !== 'active'
+        || agyOpening?.phase === 'creating'
+        || !isDeepStrictEqual(durable.sharedServer, sharedBindingTransition.expectedSharedServer)
+        || !isDeepStrictEqual(durable.cliSessionId, sharedBindingTransition.expectedCliSessionId)
+        || !isDeepStrictEqual(durable.lastTurn, sharedBindingTransition.expectedLastTurn)
+        || durable.lastHumanMessageAt !== sharedBindingTransition.expectedLastHumanMessageAt) {
+        throw new Error('Antigravity shared binding transition no longer matches the durable session');
+      }
+    } else if (!validAntigravityOpeningCommit) {
+      if (!durable.sharedServer && session.sharedServer) {
+        throw new Error('Antigravity shared binding requires an explicit transition write');
+      }
+      if (durable.sharedServer) {
+        const requestedPending = session.projectImportPending;
+        session = preserveAntigravitySharedBinding(session, durable);
+        if (options.projectImportPendingWrite) {
+          session = { ...session, projectImportPending: requestedPending };
+        }
+      }
     }
     // Session attribution has one dedicated transactional writer. Ordinary
     // whole-row writers may carry a stale snapshot, so they cannot create,
@@ -2400,6 +2621,18 @@ function persistRow(session: Session, options: {
     }
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
+    }
+    // These fields are frozen with the sandbox decision. Ordinary whole-row
+    // writers may hold a pre-migration or pre-rollback snapshot: carrying the
+    // latest durable values prevents them from erasing OR resurrecting the
+    // protected delivery policy. The dedicated unowned migration transaction
+    // bypasses this merge deliberately; an intervening commit is still caught
+    // by updateExact's raw-row CAS below.
+    if (durable.sandbox !== undefined) {
+      session = { ...session,
+        protectedResults: durable.protectedResults,
+        protectedResultTools: durable.protectedResultTools,
+      };
     }
     if (durable.protectedHttpEgressPolicy !== undefined) {
       if (session.protectedHttpEgressPolicy !== undefined
@@ -2456,8 +2689,31 @@ function persistRow(session: Session, options: {
     }
   }
   const store = ownStore;
+  // Single unified cross-topic uniqueness check based on the FINAL row's active
+  // shared-conversation occupancy. Unconditionally checking whenever the final
+  // active row occupies an Antigravity shared conversation (bound `sharedServer
+  // + cliSessionId` or `antigravitySharedOpening.phase === 'created'`) covers
+  // Checkpoint 2 & 3, `/adopt`, `/adopt` rollback restoring a prior `created`
+  // reservation, and `reactivateClosedSession` (even when contract lifecycle
+  // flips `status` earlier in the same transaction) in a single scan.
+  const nextOccupiedAntigravityIds = activeAntigravitySharedConversationIds(session);
+  if (nextOccupiedAntigravityIds.length > 0) {
+    if (!sqliteTransactionIsOpen(store.db)) {
+      return runOwnedWriteTransaction(store, false, () => persistRowInner(session, options));
+    }
+    const conflict = findStoreAntigravitySharedConversationConflict(
+      store,
+      session.sessionId,
+      nextOccupiedAntigravityIds,
+    );
+    if (conflict) {
+      throw new Error(
+        `Antigravity shared conversation ${conflict.conversationId} is already bound to active session ${conflict.conflictSessionId}`,
+      );
+    }
+  }
+  const json = JSON.stringify(session);
   const writeRow = (): void => {
-    const json = JSON.stringify(session);
     if (existing?.row === json) return;
     // Compare-and-set across the read/merge/write boundary. An offline writer
     // must not install a binding between our SELECT and an unconditional UPSERT.
@@ -2475,9 +2731,8 @@ function persistRow(session: Session, options: {
     );
     // Test hook: after the fenced row write, but still inside any outer transaction.
     testOnlyAfterChatCreationFence?.(session.sessionId);
-    return;
-  }
-  writeRow();
+  } else writeRow();
+  return json;
 }
 
 interface SessionCreationIntent {
@@ -2510,6 +2765,9 @@ function initialEntryAgentHit(
 
 export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
+  /** Substitute launch/delivery authority frozen in the same transaction as the
+   * initial row; a later updateSession is not part of the safety boundary. */
+  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner'>;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -2711,6 +2969,7 @@ function buildNewSession(
   const selected = intent.cliLaunchSnapshot;
   const effectiveCliId = selected?.cliId ?? bot?.cliId;
   const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
+  const useBotAntigravity = bot?.cliId === 'antigravity' && effectiveCliId === 'antigravity' && !selected?.wrapperCli;
   const initial = intent.inherit ? {
     cliInstanceBinding: intent.inherit.cliInstanceBinding,
     cliId: intent.inherit.cliId, cliRuntime: intent.inherit.cliRuntime, cliPathOverride: intent.inherit.cliPathOverride,
@@ -2754,9 +3013,16 @@ function buildNewSession(
     session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
   }
   if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
-    && bot?.existingAppServer?.newTopics === 'create') {
+    && isCodexExistingAppServerConfig(bot?.existingAppServer)
+    && bot.existingAppServer.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
+  }
+  if (!intent.inherit && source === 'ordinary-feishu' && useBotAntigravity
+    && isAntigravityExistingAppServerConfig(bot?.existingAppServer)
+    && bot.existingAppServer.newTopics === 'create') {
+    session.cliId = 'antigravity';
+    session.antigravitySharedOpening = { serverFile: bot.existingAppServer.serverFile };
   }
   if (source !== 'external' && isCodexServiceTierCliId(effectiveCliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
@@ -2767,6 +3033,7 @@ function buildNewSession(
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
+  freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;
 }
 
@@ -2895,7 +3162,7 @@ export function createSessionWithOwnedMutation<T>(
     for (const sessionId of unique) {
       const hit = store.selectRow.get(sessionId) as { row: string } | undefined;
       if (!hit) throw new Error(`atomic session creation cannot find ${sessionId}`);
-      fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
+      fresh.set(sessionId, structuredClone(parseSessionRow(hit.row)));
     }
     result = mutate(fresh, created);
     for (const row of fresh.values()) persistRow(row);
@@ -3409,7 +3676,7 @@ export function closeSession(
     // not take a new snapshot — re-close must not pin a later `null` over a
     // live dashboard read, and must not spend the scan when apply will ignore it.
     const durableHit = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-    const durable = durableHit ? JSON.parse(durableHit.row) as Session : undefined;
+    const durable = durableHit ? parseSessionRow(durableHit.row) : undefined;
     const basis = durable?.status === 'closed' ? { ...session, ...durable, tokenUsage: durable.tokenUsage } : session;
     let tokenUsage: NonNullable<Session['tokenUsage']> | null | undefined;
     if (basis.status !== 'closed') {
@@ -3449,14 +3716,17 @@ export function closeSession(
       next.followThreadEpoch = randomUUID();
       commitContractLifecycle(basis, 'close', () => {
         const latest = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-        const closed = latest ? JSON.parse(latest.row) as Session : undefined;
+        const closed = latest ? parseSessionRow(latest.row) : undefined;
         if (closed?.status === 'closed') { next.closedAt = closed.closedAt; next.tokenUsage = closed.tokenUsage; }
         persistRow(next);
       });
       const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-      Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+      const committedRow = committed ? parseSessionRow(committed.row) : undefined;
+      Object.assign(session, next, committedRow ?? {});
+      evictRemovedProtectedPolicy(session, committedRow);
     } else if (durable?.status === 'closed') {
       Object.assign(session, next);
+      evictRemovedProtectedPolicy(session, durable);
     }
     const released = applied.outcome === 'applied' ? applied.released.dashboardAttachments : undefined;
     if (session.larkAppId && released?.length) {
@@ -3471,6 +3741,7 @@ export function closeSession(
     // user-visible, so workerless/forced closes must apply the same cleanup;
     // otherwise closed sessions retain private reply text indefinitely.
     if (opts.cleanupBridgeMarkers !== false) cleanupSessionBridgeSendMarkers(sessionId);
+    try { unlinkSync(nextStepRevocationPath(sessionId)); } catch { /* absent/best effort */ }
     try {
       cleanupSessionTurns(config.session.dataDir, sessionId);
     } catch {
@@ -3557,7 +3828,9 @@ export function reactivateClosedSession(
   }
   commitContractLifecycle(session, 'resume', () => persistRow(next));
   const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-  Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+  const committedRow = committed ? parseSessionRow(committed.row) : undefined;
+  Object.assign(session, next, committedRow ?? {});
+  evictRemovedProtectedPolicy(session, committedRow);
   return { ok: true, session };
 }
 
@@ -3599,14 +3872,40 @@ export function clearSessionPidsIfUnchanged(
   return targets.length;
 }
 
-export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
-  loadForWrite();
-  try { persistRow(session, options); }
+/**
+ * Evict security-frozen policy keys from the LIVE cache object when the
+ * committed durable row no longer carries them. `Object.assign` never removes a
+ * key the source row lacks, so an offline `protected-topic` rollback (which
+ * deletes these fields on disk behind a lease-less daemon's back) would
+ * otherwise leave the live object dispatching the stale policy on the next
+ * fork/init — including across close/reactivate.
+ */
+function evictRemovedProtectedPolicy(session: Session, durable: Session | undefined): void {
+  if (!durable) return;
+  if (durable.protectedResults === undefined) delete session.protectedResults;
+  if (durable.protectedResultTools === undefined) delete session.protectedResultTools;
+}
+
+export function updateSession(session: Session, options: {
+  modelPinWrite?: true;
+  antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
+  projectImportPendingWrite?: true;
+} = {}): void {
+  try { loadForWrite(); }
   catch (error) {
+    saveNextStepRevocations(session);
+    throw error;
+  }
+  let committed: string;
+  try { committed = persistRow(session, options); }
+  catch (error) {
+    const cached = sessions.get(session.sessionId);
+    reapplySilentNextStepRevocation(session, cached?.nextStepRevocations);
+    saveNextStepRevocations(session);
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
-      const durable = JSON.parse(row.row) as Session;
-      const cached = sessions.get(session.sessionId);
+      const durable = parseSessionRow(row.row);
+      reapplySilentNextStepRevocation(durable, session.nextStepRevocations);
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
@@ -3614,18 +3913,23 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     }
     throw error;
   }
-  const durable = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
-  if (durable) {
-    const row = JSON.parse(durable.row) as Session;
-    Object.assign(session, row);
-    // Object.assign does not remove a key the durable row lacks; drop an
-    // in-memory pin explicitly instead of leaving a lingering own `undefined`.
-    if (row.modelPin === undefined) delete session.modelPin;
-    else session.modelPin = row.modelPin;
-    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
-    if (row.sessionTag === undefined) delete session.sessionTag;
-    else session.sessionTag = row.sessionTag;
+  // Use the exact CAS payload. A failed SELECT after commit would report a
+  // successful replay write as failed, releasing an already updated target.
+  const row = parseSessionRow(committed);
+  Object.assign(session, row);
+  // Object.assign does not remove a key the durable row lacks.
+  if (row.modelPin === undefined) delete session.modelPin;
+  if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+  if (row.sessionTag === undefined) delete session.sessionTag;
+  if (row.sharedServer) {
+    // The committed JSON omits undefined fields. Remove their stale in-memory
+    // counterparts too (Object.assign alone would resurrect old wrappers/etc).
+    for (const key of ANTIGRAVITY_SHARED_BINDING_FIELDS) {
+      if (row[key] === undefined) delete session[key];
+    }
   }
+  if (row.antigravitySharedOpening === undefined) delete session.antigravitySharedOpening;
+  evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
 }
 
@@ -3641,7 +3945,7 @@ export function recordNativeStatusRelayWitness(
   if (!db) return false;
   const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
   if (!hit) return false;
-  const durable = JSON.parse(hit.row) as Session;
+  const durable = parseSessionRow(hit.row);
   if (durable.status !== 'active' || durable.adoptedFrom
     || durable.workerGeneration !== workerGeneration
     || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
@@ -3654,7 +3958,7 @@ export function recordNativeStatusRelayWitness(
 
   if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
     durable.nativeStatusRelayWitness = witness;
-    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
     if (Number(result.changes) !== 1) return false;
   }
   session.nativeStatusRelayWitness = structuredClone(witness);
@@ -3675,7 +3979,7 @@ export function replaceRetiredNativeStatusRelayTarget(
   const db = ownStore;
   const hit = db?.selectRow.get(session.sessionId) as { row: string } | undefined;
   if (!db || !hit) return false;
-  const durable = JSON.parse(hit.row) as Session;
+  const durable = parseSessionRow(hit.row);
   const prior = durable.nativeStatusRelayWitness;
   if (durable.status !== 'active' || durable.adoptedFrom || durable.workerGeneration !== workerGeneration
     || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
@@ -3686,7 +3990,7 @@ export function replaceRetiredNativeStatusRelayTarget(
 
   delete durable.nativeStatusRelayWitness;
   durable.persistentBackendTarget = target;
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) return false;
   delete session.nativeStatusRelayWitness;
   session.persistentBackendTarget = structuredClone(target);
@@ -3708,13 +4012,13 @@ export function updateDeploymentContinuation(
   if (!db) throw new SessionStoreUnavailableError(new Error('owned session store is not attached'));
   const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
   if (!hit) throw new Error('continuation session is missing');
-  const durable = JSON.parse(hit.row) as Session;
+  const durable = parseSessionRow(hit.row);
   if (durable.status !== 'active'
     || JSON.stringify(durable.deploymentContinuation) !== JSON.stringify(expected)) {
     throw new Error('continuation authority changed');
   }
   durable.deploymentContinuation = structuredClone(session.deploymentContinuation);
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) throw new Error('continuation session changed concurrently');
   const cached = sessions.get(session.sessionId);
   if (cached) cached.deploymentContinuation = structuredClone(durable.deploymentContinuation);
@@ -3728,32 +4032,386 @@ export function updateDeploymentContinuation(
  * election cannot publish half of a multi-row authority transition in memory.
  */
 type ExecutionCapacityState = import('./execution-capacity.js').ExecutionCapacityState;
+type ExecutionCapacityRecord = import('./execution-capacity.js').ExecutionCapacityRecord;
+type CapacityRequest = import('./execution-capacity.js').CapacityRequest;
 
-function parseExecutionCapacityState(raw: string, botId: string): ExecutionCapacityState {
-  const value = JSON.parse(raw) as ExecutionCapacityState;
+const EXECUTION_CAPACITY_STORAGE_VERSION = 2;
+const MIGRATION_SETTLED_PAYLOAD_MAX_BYTES = 256;
+const migratedCapacityDbs = new WeakSet<DatabaseSyncLike>();
+
+function validateExecutionCapacityRecord(id: string, record: ExecutionCapacityRecord): void {
+  if (!record || record.sessionId !== id || typeof record.initiator !== 'string'
+    || !Number.isSafeInteger(record.order) || record.order < 1
+    || !['reserved', 'executing', 'waiting_for_capacity', 'idle', 'reconciliation_required', 'cancelled', 'rejected'].includes(record.phase)
+    || !Array.isArray(record.pending) || !Array.isArray(record.inFlight) || !Array.isArray(record.history)
+    || (record.token !== undefined && (typeof record.token !== 'string' || !record.token))
+    || (['reserved', 'executing'].includes(record.phase) && !record.token)) {
+    throw new Error('invalid executing-session capacity reservation');
+  }
+  for (const input of [...record.pending, ...record.inFlight, ...record.history]) {
+    if (!input || typeof input.id !== 'string' || typeof input.turnId !== 'string'
+      || !input.payload || typeof input.payload.content !== 'string'
+      || !['prepared', 'attempted', 'submitted', 'terminal'].includes(input.state)) {
+      throw new Error('invalid executing-session capacity input receipt');
+    }
+  }
+}
+
+function validateExecutionCapacityState(value: ExecutionCapacityState, botId: string): ExecutionCapacityState {
   if (value.version !== 1 || value.botId !== botId || !Number.isSafeInteger(value.nextOrder)
     || !value.records || typeof value.records !== 'object' || Array.isArray(value.records)) {
     throw new Error('invalid executing-session capacity journal');
   }
   for (const [id, record] of Object.entries(value.records)) {
-    if (!record || record.sessionId !== id || typeof record.initiator !== 'string'
-      || !Number.isSafeInteger(record.order) || record.order < 1
-      || !['reserved', 'executing', 'waiting_for_capacity', 'idle', 'reconciliation_required', 'cancelled', 'rejected'].includes(record.phase)
-      || !Array.isArray(record.pending) || !Array.isArray(record.inFlight) || !Array.isArray(record.history)
-      || (record.token !== undefined && (typeof record.token !== 'string' || !record.token))
-      || (['reserved', 'executing'].includes(record.phase) && !record.token)) {
-      throw new Error('invalid executing-session capacity reservation');
-    }
-    for (const input of [...record.pending, ...record.inFlight, ...record.history]) {
-      if (!input || typeof input.id !== 'string' || typeof input.turnId !== 'string'
-        || !input.payload || typeof input.payload.content !== 'string'
-        || !['prepared', 'attempted', 'submitted', 'terminal'].includes(input.state)) {
-        throw new Error('invalid executing-session capacity input receipt');
-      }
-    }
+    validateExecutionCapacityRecord(id, record);
   }
   value.records = Object.assign(Object.create(null), value.records);
   return value;
+}
+
+function parseExecutionCapacityState(raw: string, botId: string): ExecutionCapacityState {
+  return validateExecutionCapacityState(JSON.parse(raw) as ExecutionCapacityState, botId);
+}
+
+function isTerminalPendingInput(record: ExecutionCapacityRecord, input: CapacityRequest): boolean {
+  return record.subject?.kind !== 'v3_attempt' && input.state === 'terminal'
+    && input.terminalPreDispatch === true
+    && (input.outcome === 'rejected' || input.outcome === 'cancelled') && !input.terminalAcknowledged;
+}
+
+function compactHistoryInputForMigration(record: ExecutionCapacityRecord, input: CapacityRequest): CapacityRequest {
+  // v3 exact input remains part of the durable lease/settlement evidence.
+  if (record.subject?.kind === 'v3_attempt' || input.state !== 'terminal' || input.outcome === 'not_started' || isTerminalPendingInput(record, input)) {
+    return input;
+  }
+  if (input.payloadSha256 !== undefined && input.payload.content === '' && Object.keys(input.payload).length === 1) {
+    return input;
+  }
+  const serializedPayload = JSON.stringify(input.payload);
+  if (Buffer.byteLength(serializedPayload, 'utf8') <= MIGRATION_SETTLED_PAYLOAD_MAX_BYTES) {
+    return input;
+  }
+  return {
+    ...input,
+    payload: { content: '' },
+    payloadSha256: input.payloadSha256 ?? createHash('sha256').update(serializedPayload, 'utf8').digest('hex'),
+  };
+}
+
+function ensureExecutionCapacityTables(db: DatabaseSyncLike): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS execution_capacity_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version INTEGER NOT NULL,
+      bot_id TEXT NOT NULL,
+      next_order INTEGER NOT NULL,
+      last_cold_start_at INTEGER,
+      cursor TEXT,
+      initiators TEXT
+    );
+    CREATE TABLE IF NOT EXISTS execution_capacity_records (
+      session_id TEXT PRIMARY KEY,
+      phase TEXT NOT NULL,
+      initiator TEXT NOT NULL,
+      token TEXT,
+      order_num INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      row TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_execution_capacity_records_phase
+      ON execution_capacity_records(phase);
+    CREATE INDEX IF NOT EXISTS idx_execution_capacity_records_token
+      ON execution_capacity_records(token) WHERE token IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS execution_capacity_history (
+      session_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      request_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      outcome TEXT,
+      terminal_pending INTEGER NOT NULL DEFAULT 0,
+      admitted_at INTEGER NOT NULL,
+      row TEXT NOT NULL,
+      PRIMARY KEY (session_id, request_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_execution_capacity_history_session_seq
+      ON execution_capacity_history(session_id, seq);
+    CREATE INDEX IF NOT EXISTS idx_execution_capacity_history_pending
+      ON execution_capacity_history(terminal_pending) WHERE terminal_pending = 1;
+  `);
+}
+
+function sqliteTableExists(db: DatabaseSyncLike, name: string): boolean {
+  return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+
+const LEGACY_CAPACITY_TABLE = 'executing_session_capacity';
+function legacyCapacityRollbackFence(botId: string): string {
+  // Legacy readers accept only version=1. Keeping an explicit v2 marker prevents
+  // a rollback from recreating an empty ledger and silently losing capacity duty.
+  return JSON.stringify({ version: EXECUTION_CAPACITY_STORAGE_VERSION, botId, nextOrder: 1, records: {} });
+}
+function readLegacyCapacityRow(db: DatabaseSyncLike): { value: string } | undefined {
+  if (!sqliteTableExists(db, LEGACY_CAPACITY_TABLE)) return undefined;
+  return db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+}
+function assertLegacyCapacityRollbackFence(db: DatabaseSyncLike, botId: string): boolean {
+  const hit = readLegacyCapacityRow(db);
+  if (hit && hit.value !== legacyCapacityRollbackFence(botId)) {
+    throw new Error('execution capacity legacy ledger reappeared after normalized migration');
+  }
+  return hit !== undefined;
+}
+function writeLegacyCapacityRollbackFenceInTxn(db: DatabaseSyncLike, botId: string): void {
+  db.exec('CREATE TABLE IF NOT EXISTS executing_session_capacity (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL)');
+  db.prepare(`INSERT INTO executing_session_capacity (id, value) VALUES (1, ?)
+    ON CONFLICT(id) DO UPDATE SET value = excluded.value`).run(legacyCapacityRollbackFence(botId));
+}
+
+let executionCapacityReadSavepointSeq = 0;
+function withExecutionCapacityReadSnapshot<T>(db: DatabaseSyncLike, read: () => T): T {
+  // SAVEPOINT also works when a caller already owns a write transaction. At the
+  // outermost level it gives all schema/record/history SELECTs one WAL snapshot.
+  const name = `botmux_capacity_read_${++executionCapacityReadSavepointSeq}`;
+  db.exec(`SAVEPOINT ${name}`);
+  try { return read(); } finally { db.exec(`RELEASE ${name}`); }
+}
+
+function serializeRecordWithoutHistory(record: ExecutionCapacityRecord): string {
+  // Preserve `history` in its exact property-insertion position as `[]` so
+  // JSON.stringify(record) digests stay byte-identical across save/reload.
+  return JSON.stringify({ ...record, history: [] });
+}
+
+type MetaRow = { version: number; bot_id: string; next_order: number; last_cold_start_at: number | null; cursor: string | null; initiators: string | null };
+type RecordRow = { session_id: string; revision: number; row: string };
+type HistoryRow = { session_id: string; seq: number; request_id: string; row: string };
+
+interface LoadedNormalizedCapacity {
+  state: ExecutionCapacityState;
+  hasMetaRow: boolean;
+  metaKey: string;
+  historySeqs: Map<string, Map<string, { seq: number; row: string }>>;
+}
+
+function assembleNormalizedCapacityState(
+  meta: MetaRow,
+  recordRows: RecordRow[],
+  historyRows: HistoryRow[],
+  botId: string,
+): LoadedNormalizedCapacity {
+  if (meta.version !== EXECUTION_CAPACITY_STORAGE_VERSION || meta.bot_id !== botId || !Number.isSafeInteger(meta.next_order)) {
+    throw new Error('invalid executing-session capacity journal');
+  }
+  let initiators: string[] | undefined;
+  if (meta.initiators !== null) {
+    const parsed = JSON.parse(meta.initiators) as unknown;
+    if (!Array.isArray(parsed)) throw new Error('invalid executing-session capacity journal');
+    initiators = parsed as string[];
+  }
+  const historyBySession = new Map<string, CapacityRequest[]>();
+  const historySeqs = new Map<string, Map<string, { seq: number; row: string }>>();
+  for (const h of historyRows) {
+    const input = JSON.parse(h.row) as CapacityRequest;
+    let list = historyBySession.get(h.session_id);
+    if (!list) historyBySession.set(h.session_id, list = []);
+    list.push(input);
+    let seqMap = historySeqs.get(h.session_id);
+    if (!seqMap) historySeqs.set(h.session_id, seqMap = new Map());
+    seqMap.set(h.request_id, { seq: h.seq, row: h.row });
+  }
+  const records: Record<string, ExecutionCapacityRecord> = Object.create(null);
+  for (const r of recordRows) {
+    const parsed = JSON.parse(r.row) as ExecutionCapacityRecord;
+    parsed.revision = r.revision;
+    parsed.history = historyBySession.get(r.session_id) ?? [];
+    records[r.session_id] = parsed;
+  }
+  const state: ExecutionCapacityState = {
+    version: 1,
+    botId: meta.bot_id,
+    nextOrder: meta.next_order,
+    ...(meta.last_cold_start_at !== null ? { lastColdStartAt: meta.last_cold_start_at } : {}),
+    ...(meta.cursor !== null ? { cursor: meta.cursor } : {}),
+    ...(initiators !== undefined ? { initiators } : {}),
+    records,
+  };
+  validateExecutionCapacityState(state, botId);
+  return {
+    state,
+    hasMetaRow: true,
+    metaKey: JSON.stringify([state.nextOrder, state.lastColdStartAt ?? null, state.cursor ?? null, state.initiators ?? null]),
+    historySeqs,
+  };
+}
+
+function upsertMetaRow(db: DatabaseSyncLike, state: ExecutionCapacityState): void {
+  db.prepare(`
+    INSERT INTO execution_capacity_meta (id, version, bot_id, next_order, last_cold_start_at, cursor, initiators)
+    VALUES (1, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      version = excluded.version,
+      bot_id = excluded.bot_id,
+      next_order = excluded.next_order,
+      last_cold_start_at = excluded.last_cold_start_at,
+      cursor = excluded.cursor,
+      initiators = excluded.initiators
+  `).run(
+    EXECUTION_CAPACITY_STORAGE_VERSION,
+    state.botId,
+    state.nextOrder,
+    state.lastColdStartAt ?? null,
+    state.cursor ?? null,
+    state.initiators !== undefined ? JSON.stringify(state.initiators) : null,
+  );
+}
+
+function upsertRecordRow(db: DatabaseSyncLike, record: ExecutionCapacityRecord, serializedWithoutHistory: string): void {
+  db.prepare(`
+    INSERT INTO execution_capacity_records (session_id, phase, initiator, token, order_num, revision, row)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id) DO UPDATE SET
+      phase = excluded.phase,
+      initiator = excluded.initiator,
+      token = excluded.token,
+      order_num = excluded.order_num,
+      revision = excluded.revision,
+      row = excluded.row
+  `).run(
+    record.sessionId,
+    record.phase,
+    record.initiator,
+    record.token ?? null,
+    record.order,
+    record.revision ?? 0,
+    serializedWithoutHistory,
+  );
+}
+
+function upsertHistoryRow(
+  db: DatabaseSyncLike,
+  record: ExecutionCapacityRecord,
+  seq: number,
+  input: CapacityRequest,
+  serialized: string,
+): void {
+  db.prepare(`
+    INSERT INTO execution_capacity_history (session_id, seq, request_id, turn_id, state, outcome, terminal_pending, admitted_at, row)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, request_id) DO UPDATE SET
+      seq = excluded.seq,
+      turn_id = excluded.turn_id,
+      state = excluded.state,
+      outcome = excluded.outcome,
+      terminal_pending = excluded.terminal_pending,
+      admitted_at = excluded.admitted_at,
+      row = excluded.row
+  `).run(
+    record.sessionId,
+    seq,
+    input.id,
+    input.turnId,
+    input.state,
+    input.outcome ?? null,
+    isTerminalPendingInput(record, input) ? 1 : 0,
+    input.admittedAt,
+    serialized,
+  );
+}
+
+/** One-time atomic cutover inside an active BEGIN IMMEDIATE transaction from the
+ * legacy monolithic `executing_session_capacity` blob to the normalized 3-table
+ * schema. A retained v2 marker makes any later old-build rollback fail closed. */
+function migrateLegacyExecutionCapacityInTxn(db: DatabaseSyncLike, botId: string): boolean {
+  if (migratedCapacityDbs.has(db)) return false;
+  ensureExecutionCapacityTables(db);
+  const metaExists = db.prepare('SELECT id FROM execution_capacity_meta WHERE id = 1').get();
+  if (metaExists) {
+    // A real legacy value after cutover may contain writes from a rollback.
+    // Preserve both formats for explicit recovery instead of dropping new duty.
+    if (!assertLegacyCapacityRollbackFence(db, botId)) writeLegacyCapacityRollbackFenceInTxn(db, botId);
+    return false;
+  }
+  const hit = readLegacyCapacityRow(db);
+  if (!hit) {
+    // Fresh normalized stores need the same rollback fence as migrated stores.
+    writeLegacyCapacityRollbackFenceInTxn(db, botId);
+    return false;
+  }
+  const legacy = parseExecutionCapacityState(hit.value, botId);
+  for (const record of Object.values(legacy.records)) {
+    const revision = record.revision ?? 0;
+    if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid execution capacity CAS revision');
+  }
+  upsertMetaRow(db, legacy);
+  let expectedHistoryCount = 0;
+  const recordEntries = Object.entries(legacy.records);
+  for (const [, record] of recordEntries) {
+    const compactedHistory = record.history.map(input => compactHistoryInputForMigration(record, input));
+    const migratedRecord: ExecutionCapacityRecord = { ...record, history: compactedHistory };
+    upsertRecordRow(db, migratedRecord, serializeRecordWithoutHistory(migratedRecord));
+    for (let seq = 0; seq < compactedHistory.length; seq++) {
+      const input = compactedHistory[seq]!;
+      upsertHistoryRow(db, migratedRecord, seq, input, JSON.stringify(input));
+      expectedHistoryCount++;
+    }
+  }
+  const recordCount = (db.prepare('SELECT COUNT(*) AS n FROM execution_capacity_records').get() as { n: number }).n;
+  const historyCount = (db.prepare('SELECT COUNT(*) AS n FROM execution_capacity_history').get() as { n: number }).n;
+  if (recordCount !== recordEntries.length || historyCount !== expectedHistoryCount) {
+    throw new Error('execution capacity migration row count mismatch');
+  }
+  writeLegacyCapacityRollbackFenceInTxn(db, botId);
+  return true;
+}
+
+function loadNormalizedCapacityInTxn(db: DatabaseSyncLike, botId: string): LoadedNormalizedCapacity {
+  // The migration above guarantees the legacy table exists. Join its tiny fence
+  // into the meta GET already required by every mutation, so same-handle legacy
+  // reappearance is checked without adding another steady-state query.
+  const readMeta = () => db.prepare(`SELECT m.version, m.bot_id, m.next_order, m.last_cold_start_at, m.cursor, m.initiators,
+    l.value AS legacy_rollback_fence
+    FROM execution_capacity_meta m LEFT JOIN executing_session_capacity l ON l.id = 1 WHERE m.id = 1`).get() as (MetaRow & { legacy_rollback_fence: string | null }) | undefined;
+  let meta;
+  try { meta = readMeta(); } catch (error) {
+    if (!/no such table: (?:\w+\.)?executing_session_capacity/.test(String(error))) throw error;
+    writeLegacyCapacityRollbackFenceInTxn(db, botId);
+    meta = readMeta();
+  }
+  if (!meta) {
+    return {
+      state: { version: 1, botId, nextOrder: 1, records: Object.create(null) },
+      hasMetaRow: false,
+      metaKey: '',
+      historySeqs: new Map(),
+    };
+  }
+  if (meta.legacy_rollback_fence === null) writeLegacyCapacityRollbackFenceInTxn(db, botId);
+  else if (meta.legacy_rollback_fence !== legacyCapacityRollbackFence(botId)) {
+    throw new Error('execution capacity legacy ledger reappeared after normalized migration');
+  }
+  const recordRows = db.prepare('SELECT session_id, revision, row FROM execution_capacity_records').all() as RecordRow[];
+  const historyRows = db.prepare('SELECT session_id, seq, request_id, row FROM execution_capacity_history ORDER BY session_id ASC, seq ASC').all() as HistoryRow[];
+  return assembleNormalizedCapacityState(meta, recordRows, historyRows, botId);
+}
+
+/** Strictly read-only capacity reader usable on any SQLite handle (including
+ * cross-process/independent observers). Reads normalized v2 tables when present
+ * and falls back to legacy `executing_session_capacity` without writing. */
+export function readExecutionCapacityStateFromDb(db: DatabaseSyncLike, botId: string): ExecutionCapacityState | undefined {
+  return withExecutionCapacityReadSnapshot(db, () => {
+    if (sqliteTableExists(db, 'execution_capacity_meta')) {
+      const meta = db.prepare('SELECT version, bot_id, next_order, last_cold_start_at, cursor, initiators FROM execution_capacity_meta WHERE id = 1').get() as MetaRow | undefined;
+      if (meta) {
+        assertLegacyCapacityRollbackFence(db, botId);
+        const recordRows = db.prepare('SELECT session_id, revision, row FROM execution_capacity_records').all() as RecordRow[];
+        const historyRows = db.prepare('SELECT session_id, seq, request_id, row FROM execution_capacity_history ORDER BY session_id ASC, seq ASC').all() as HistoryRow[];
+        return assembleNormalizedCapacityState(meta, recordRows, historyRows, botId).state;
+      }
+    }
+    const hit = readLegacyCapacityRow(db);
+    return hit ? parseExecutionCapacityState(hit.value, botId) : undefined;
+  });
 }
 
 let executionCapacityBatch: {
@@ -3797,10 +4455,9 @@ export function mutateExecutionCapacity<T>(
     const owner = readOccupancyInTxn(store.db);
     if ((owner && (!occupancyHolder || owner.ownerPid !== occupancyHolder.pid || owner.bootId !== occupancyHolder.bootId))
       || (occupancyHolder && !owner)) throw new Error('execution capacity receiver occupancy displaced');
-    store.db.exec('CREATE TABLE IF NOT EXISTS executing_session_capacity (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL)');
-    const hit = store.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
-    const state: ExecutionCapacityState = hit ? parseExecutionCapacityState(hit.value, botId)
-      : { version: 1, botId, nextOrder: 1, records: Object.create(null) };
+    migrateLegacyExecutionCapacityInTxn(store.db, botId);
+    const loadedCapacity = loadNormalizedCapacityInTxn(store.db, botId);
+    const { state } = loadedCapacity;
     // A read-only observation must retain the same receiver and revision
     // fences as a mutation, even when no ledger value would change.
     for (const record of Object.values(state.records)) {
@@ -3809,40 +4466,91 @@ export function mutateExecutionCapacity<T>(
     }
     if (unchanged) {
       const entry = store.db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(unchanged.sessionId) as { row: string } | undefined;
-      const row = entry ? JSON.parse(entry.row) as Session : undefined;
+      const row = entry ? parseSessionRow(entry.row) : undefined;
       if (row?.sessionId === unchanged.sessionId && unchanged.matches(state, row)) return unchanged.result;
     }
-    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) =>
-      [id, { value: JSON.stringify(record), revision: record.revision ?? 0 }] as const));
+    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) => [
+      id,
+      {
+        recordJson: serializeRecordWithoutHistory(record),
+        historyJson: JSON.stringify(record.history),
+        revision: record.revision ?? 0,
+      },
+    ] as const));
     const rows = new Map<string, Session>();
     const before = new Map<string, string>();
     for (const entry of store.selectAll.all() as { session_id: string; row: string }[]) {
       // A corrupt row must fail closed, not disappear from a capacity count.
-      const row = JSON.parse(entry.row) as Session;
+      const row = parseSessionRow(entry.row);
       rows.set(entry.session_id, row);
       before.set(entry.session_id, JSON.stringify(row.executionCapacity));
     }
     const outcome = mutate(state, rows);
+    const dirtyRecords = new Map<string, { record: ExecutionCapacityRecord; recordJson: string; historyChanged: boolean }>();
     for (const [id, record] of Object.entries(state.records)) {
       const prior = recordBefore.get(id);
-      if (!prior || JSON.stringify(record) !== prior.value) {
+      const nextRecordJson = serializeRecordWithoutHistory(record);
+      const nextHistoryJson = JSON.stringify(record.history);
+      const recordChanged = !prior || nextRecordJson !== prior.recordJson;
+      const historyChanged = !prior || nextHistoryJson !== prior.historyJson;
+      if (recordChanged || historyChanged) {
         const revision = (prior?.revision ?? 0) + 1;
         if (!Number.isSafeInteger(revision)) throw new Error('execution capacity CAS revision exhausted');
         record.revision = revision;
+        dirtyRecords.set(id, { record, recordJson: serializeRecordWithoutHistory(record), historyChanged });
       }
     }
-    const serialized = JSON.stringify(state);
+    const deletedRecordIds: string[] = [];
+    for (const id of recordBefore.keys()) {
+      if (!Object.prototype.hasOwnProperty.call(state.records, id)) deletedRecordIds.push(id);
+    }
     // Validate the complete transaction result before either ledger or Session projections commit.
-    parseExecutionCapacityState(serialized, botId);
+    validateExecutionCapacityState(state, botId);
     for (const [id, row] of rows) if (JSON.stringify(row.executionCapacity) !== before.get(id)) {
       persistRow(row, { executionCapacityWrite: true });
       changed.set(id, row);
     }
-    if (serialized !== hit?.value) {
-      store.db.prepare('INSERT INTO executing_session_capacity (id, value) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(serialized);
+    const nextMetaKey = JSON.stringify([state.nextOrder, state.lastColdStartAt ?? null, state.cursor ?? null, state.initiators ?? null]);
+    const metaChanged = !loadedCapacity.hasMetaRow || nextMetaKey !== loadedCapacity.metaKey;
+    if (metaChanged) {
+      upsertMetaRow(store.db, state);
+    }
+    for (const id of deletedRecordIds) {
+      store.db.prepare('DELETE FROM execution_capacity_history WHERE session_id = ?').run(id);
+      store.db.prepare('DELETE FROM execution_capacity_records WHERE session_id = ?').run(id);
+    }
+    for (const [id, dirty] of dirtyRecords) {
+      upsertRecordRow(store.db, dirty.record, dirty.recordJson);
+      if (!dirty.historyChanged) continue;
+      const existingSeq = loadedCapacity.historySeqs.get(id) ?? new Map<string, { seq: number; row: string }>();
+      const nextIds = new Set(dirty.record.history.map(item => item.id));
+      for (const oldId of existingSeq.keys()) {
+        if (!nextIds.has(oldId)) {
+          store.db.prepare('DELETE FROM execution_capacity_history WHERE session_id = ? AND request_id = ?').run(id, oldId);
+        }
+      }
+      let maxSeq = -1;
+      for (const entry of existingSeq.values()) if (entry.seq > maxSeq) maxSeq = entry.seq;
+      let prevSeq = -1;
+      for (const item of dirty.record.history) {
+        const serializedItem = JSON.stringify(item);
+        const existing = existingSeq.get(item.id);
+        if (existing && existing.seq > prevSeq) {
+          prevSeq = existing.seq;
+          if (existing.row !== serializedItem) {
+            upsertHistoryRow(store.db, dirty.record, existing.seq, item, serializedItem);
+          }
+          continue;
+        }
+        maxSeq = Math.max(maxSeq, prevSeq) + 1;
+        prevSeq = maxSeq;
+        upsertHistoryRow(store.db, dirty.record, maxSeq, item, serializedItem);
+      }
     }
     return outcome;
   });
+  // Transaction committed: normalized tables and the old-build rollback fence exist.
+  migratedCapacityDbs.add(store.db);
   // Publish projections only after commit; other fields still belong to their
   // existing exact mutation writers and are not overwritten from this snapshot.
   for (const [id, row] of changed) {
@@ -3864,6 +4572,19 @@ export function executionCapacityOwnedBotId(): string | undefined {
   return ownStore ? currentAppId : undefined;
 }
 
+export function executionCapacityNeedsMigration(botId: string): boolean {
+  if (executionCapacityBatch) return false;
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  const db = ownStore.db;
+  const meta = sqliteTableExists(db, 'execution_capacity_meta')
+    ? db.prepare('SELECT id FROM execution_capacity_meta WHERE id = 1').get() : undefined;
+  const legacy = readLegacyCapacityRow(db);
+  // No meta means only a real legacy row needs cutover. With normalized meta,
+  // anything other than our exact fence (including a missing fence) needs a write.
+  return meta ? legacy?.value !== legacyCapacityRollbackFence(botId) : legacy !== undefined;
+}
+
 export function readExecutionCapacityState(botId: string): ExecutionCapacityState | undefined {
   if (executionCapacityBatch) {
     if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
@@ -3871,9 +4592,40 @@ export function readExecutionCapacityState(botId: string): ExecutionCapacityStat
   }
   loadForWrite();
   if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
-  if (!ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const hit = ownStore.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
-  return hit ? parseExecutionCapacityState(hit.value, botId) : undefined;
+  return readExecutionCapacityStateFromDb(ownStore.db, botId);
+}
+
+/** O(1) point lookup for a single session's execution-capacity record without
+ * deserializing unrelated sessions. Strictly read-only with legacy fallback. */
+export function readExecutionCapacityRecord(botId: string, sessionId: string): ExecutionCapacityRecord | undefined {
+  if (executionCapacityBatch) {
+    if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
+    return executionCapacityBatch.state.records[sessionId];
+  }
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  const store = ownStore;
+  return withExecutionCapacityReadSnapshot(store.db, () => {
+    if (migratedCapacityDbs.has(store.db) || sqliteTableExists(store.db, 'execution_capacity_meta')) {
+      const meta = store.db.prepare('SELECT version, bot_id FROM execution_capacity_meta WHERE id = 1').get() as { version: number; bot_id: string } | undefined;
+      if (meta) {
+        if (meta.version !== EXECUTION_CAPACITY_STORAGE_VERSION || meta.bot_id !== botId) {
+          throw new Error('invalid executing-session capacity journal');
+        }
+        assertLegacyCapacityRollbackFence(store.db, botId);
+        const recRow = store.db.prepare('SELECT session_id, revision, row FROM execution_capacity_records WHERE session_id = ?').get(sessionId) as RecordRow | undefined;
+        if (!recRow) return undefined;
+        const histRows = store.db.prepare('SELECT row FROM execution_capacity_history WHERE session_id = ? ORDER BY seq ASC').all(sessionId) as Array<{ row: string }>;
+        const parsed = JSON.parse(recRow.row) as ExecutionCapacityRecord;
+        parsed.revision = recRow.revision;
+        parsed.history = histRows.map(h => JSON.parse(h.row) as CapacityRequest);
+        validateExecutionCapacityRecord(sessionId, parsed);
+        return parsed;
+      }
+    }
+    const hit = readLegacyCapacityRow(store.db);
+    return hit ? parseExecutionCapacityState(hit.value, botId).records[sessionId] : undefined;
+  });
 }
 
 export function mutateOwnedSessionsAtomically<T>(
@@ -3908,7 +4660,7 @@ export function mutateOwnedSessionsAtomically<T>(
     for (const sessionId of unique) {
       const hit = store.selectRow.get(sessionId) as { row: string } | undefined;
       if (!hit) throw new Error(`atomic session mutation cannot find ${sessionId}`);
-      fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
+      fresh.set(sessionId, structuredClone(parseSessionRow(hit.row)));
     }
     result = mutate(fresh);
     for (const row of fresh.values()) persistRow(row, options);
@@ -4355,7 +5107,8 @@ export function ensurePrincipalLaneSource(args: {
   const result = runOwnedWriteTransaction(store, false, (): EnsurePrincipalLaneSourceResult => {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
-    const sourceSession = JSON.parse(hit.row) as Session;
+    const sourceSession = parseSessionRow(hit.row);
+    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId)?.nextStepRevocations);
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -4582,7 +5335,7 @@ export function bootstrapPrincipalLaneSourceForIngress(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     let session: Session;
-    try { session = JSON.parse(hit.row) as Session; }
+    try { session = parseSessionRow(hit.row); }
     catch { return { status: 'retry', reason: 'source_owner_mismatch' }; }
     if (decideLegacySourceMigration({
       session,
@@ -5249,7 +6002,7 @@ export function ensureShadowPrincipalLane(args: {
     const sourceSessionHit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!sourceSessionHit) return { status: 'retry', reason: 'source_authority_changed' };
     let sourceSession: Session;
-    try { sourceSession = JSON.parse(sourceSessionHit.row) as Session; }
+    try { sourceSession = parseSessionRow(sourceSessionHit.row); }
     catch {
       quarantinePrincipalLaneSource(store, args.sourceSessionId);
       return { status: 'quarantined', reason: 'invalid_source_session_json' };
@@ -5464,7 +6217,7 @@ export function ensureShadowPrincipalLane(args: {
       }
       const childHit = store.selectRow.get(parsed.value.sessionId) as { row: string } | undefined;
       let child: Session | undefined;
-      try { child = childHit ? JSON.parse(childHit.row) as Session : undefined; } catch { child = undefined; }
+      try { child = childHit ? parseSessionRow(childHit.row) : undefined; } catch { child = undefined; }
       const embedded = child?.principalLane
         ? parsePrincipalLaneBinding(child.principalLane, { displayTarget, sourceSessionId: args.sourceSessionId })
         : { ok: false as const, error: 'not_object' as const };
@@ -5581,6 +6334,8 @@ export function ensureShadowPrincipalLane(args: {
         'UPDATE principal_lane_aliases SET canonical_principal_key = ?, updated_at = ? '
         + 'WHERE source_session_id = ? AND lane_id = ?',
       ).run(binding.principalKey, now, args.sourceSessionId, laneId);
+      // Re-entering an unchanged lane also replaces its cached session.
+      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId)?.nextStepRevocations)) persistRow(child);
       return { status: 'ready', created: false, lane: binding, session: child, worktree };
     }
 
@@ -5813,7 +6568,7 @@ function readPrincipalLaneHydrationSnapshot(
   const sourceSessionHit = readSession(sourceSessionId);
   if (!sourceSessionHit) return { status: 'missing', reason: 'source_missing' };
   let sourceSession: Session;
-  try { sourceSession = JSON.parse(sourceSessionHit.row) as Session; }
+  try { sourceSession = parseSessionRow(sourceSessionHit.row); }
   catch { return { status: 'quarantined', reason: 'invalid_source_session_json' }; }
   if (sourceSession.status !== 'active') return { status: 'retry', reason: 'source_not_active' };
   const displayTarget = sourceSessionDisplayTarget(sourceSession, appId);
@@ -5864,7 +6619,7 @@ function readPrincipalLaneHydrationSnapshot(
     : readSession(parsedLane.value.sessionId);
   if (!childHit) return { status: 'missing', reason: 'session_missing' };
   let child: Session;
-  try { child = JSON.parse(childHit.row) as Session; }
+  try { child = parseSessionRow(childHit.row); }
   catch { return { status: 'quarantined', reason: 'invalid_lane_session_json' }; }
   const embeddedLane = child.principalLane
     ? parsePrincipalLaneBinding(child.principalLane, { displayTarget, sourceSessionId })
@@ -6042,9 +6797,9 @@ export function retirePrincipalLane(args: {
     let sessionRow: Session | undefined;
     let sourceSessionRow: Session | undefined;
     try {
-      sessionRow = sessionHit ? JSON.parse(sessionHit.row) as Session : undefined;
+      sessionRow = sessionHit ? parseSessionRow(sessionHit.row) : undefined;
       sourceSessionRow = sourceSessionHit
-        ? JSON.parse(sourceSessionHit.row) as Session
+        ? parseSessionRow(sourceSessionHit.row)
         : undefined;
     } catch {
       store.db.exec('ROLLBACK');
@@ -6589,8 +7344,8 @@ export function persistActiveRemoteLineageExact(
       db.exec('BEGIN IMMEDIATE');
       inTxn = true;
       const hit = select.get(sessionId) as { row: string } | undefined;
-      const next = applyChecksAndBuildNext(hit ? JSON.parse(hit.row) as Session : undefined);
-      const json = JSON.stringify(next);
+      const next = applyChecksAndBuildNext(hit ? parseSessionRow(hit.row) : undefined);
+      const json = serializeOwnedSessionUpdate(next);
       if (json !== hit!.row) {
         testOnlyBeforeRowPersist?.(sessionId);
         db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
@@ -7161,7 +7916,9 @@ type UnownedRowOptions = {
 };
 
 /** One step over the fresh row: whether to publish it, and what to report. */
-type UnownedRowStep<T> = (current: Session) => { publish: boolean; result: T };
+/** `db` is the open BEGIN IMMEDIATE handle: a step may read or write other
+ *  tables of the same store, and those writes commit or roll back with the row. */
+type UnownedRowStep<T> = (current: Session, db: SqliteDatabaseLike) => { publish: boolean; result: T };
 
 function owned(heldBy: HolderReason): UnownedRowBlocked {
   return { outcome: 'owned', heldBy };
@@ -7204,6 +7961,7 @@ function runUnownedRowTxnWithFence<T>(
   let inTxn = false;
   const contract = hasContract ? sessionContractStore(dataDir, target.larkAppId) : undefined;
   try {
+    testOnlyBeforeUnownedRowBegin?.(target);
     db = openDbForOwnStore(dbPath);
     db.exec('BEGIN IMMEDIATE');
     inTxn = true;
@@ -7213,10 +7971,10 @@ function runUnownedRowTxnWithFence<T>(
     const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?')
       .get(target.sessionId) as { row: string } | undefined;
     if (!hit) return { outcome: 'missing' };
-    const current = JSON.parse(hit.row) as Session;
+    const current = parseSessionRow(hit.row);
     const previousStatus = current.status;
     const previousChatId = current.chatId;
-    const { publish, result } = step(current);
+    const { publish, result } = step(current, db);
     if (!publish) return result;
     const write = () => {
       const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
@@ -7262,6 +8020,54 @@ function sessionRowIsAdopted(row: Session): boolean {
  * so a multi-step host command (abandon: stop the worker, destroy the
  * backing, close) can re-judge ownership before each irreversible step.
  */
+/**
+ * Run a host-defined step over the FRESH row of its owning per-bot store with
+ * the same exclusion as {@link applySessionCommandUnowned}: refused while a
+ * daemon lease or fresh descriptor holds the store, and the lease re-read
+ * inside BEGIN IMMEDIATE, so a daemon load (which claims its lease in its own
+ * BEGIN IMMEDIATE) either commits before this step and makes it refuse, or
+ * waits until this step commits and then loads the published row.
+ */
+export function runSessionRowStepUnowned<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
+  return runUnownedRowTxn<T>(target, options, step);
+}
+
+/**
+ * Read one row without bootstrapping or writing anything: no schema creation,
+ * no lease claim, no transaction. For read-only host inspections (`check`),
+ * which must leave an old store exactly as found.
+ */
+export function readSessionRowSnapshot(
+  target: { sessionId: string; larkAppId: string },
+  dataDir: string,
+): { outcome: 'ok'; row: Session } | { outcome: 'missing' | 'unmigrated' } {
+  const presence = classifyStorePresence(target.larkAppId, dataDir);
+  if (presence === 'unmigrated') return { outcome: 'unmigrated' };
+  if (presence === 'absent') return { outcome: 'missing' };
+  const db = openDbForRead(storeDbPath(target.larkAppId, dataDir));
+  try {
+    const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(target.sessionId) as { row: string } | undefined;
+    return hit ? { outcome: 'ok', row: parseSessionRow(hit.row) } : { outcome: 'missing' };
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return { outcome: 'missing' };
+    throw err;
+  } finally {
+    db.close();
+  }
+}
+
+let testOnlyBeforeUnownedRowBegin: ((target: { sessionId: string; larkAppId: string }) => void) | undefined;
+/** Runs after the pre-transaction holder probe and before BEGIN IMMEDIATE. */
+export function __testOnly_setBeforeUnownedRowBegin(
+  hook: ((target: { sessionId: string; larkAppId: string }) => void) | undefined,
+): void {
+  testOnlyBeforeUnownedRowBegin = hook;
+}
+
 export function readSessionRowUnowned(
   target: { sessionId: string; larkAppId: string },
   options: UnownedRowOptions = {},

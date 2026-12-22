@@ -63,10 +63,29 @@ async function startMockAskServer(
 }> {
   const requests: Array<Record<string, any>> = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    // Host health probes are bodyless GETs, not ask-broker business requests.
+    // Keep them out of both JSON parsing and the authenticated /api/asks fixture.
+    if (req.method === 'GET' && (req.url === '/' || req.url === '/__health' || req.url === '/healthz')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method !== 'POST' || req.url !== '/api/asks') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(Buffer.from(chunk)));
     req.on('end', () => {
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, any>;
+      let parsed: Record<string, any>;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, any>;
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_json' }));
+        return;
+      }
       requests.push(parsed);
       const reply = responder(parsed);
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -379,6 +398,17 @@ describe('1. Native permission approval parity (Qoder + AtomCode + Codex bridge)
         timedOut: false,
       };
       const server = await startMockAskServer(() => nextResponse);
+      const origin = `http://127.0.0.1:${server.port}`;
+      const health = await fetch(`${origin}/`);
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({ ok: true });
+      const notFound = await fetch(`${origin}/not-a-route`);
+      expect(notFound.status).toBe(404);
+      await notFound.text();
+      const invalidJson = await fetch(`${origin}/api/asks`, { method: 'POST', body: '{' });
+      expect(invalidJson.status).toBe(400);
+      await invalidJson.text();
+      expect(server.requests).toHaveLength(0);
       const relayDir = writeRelayCapability(dir, 'sess-perm-1', 'turn-perm-1', server.port);
 
       const context = {

@@ -35,16 +35,21 @@ function child() {
   });
   return worker;
 }
-function fixture() {
+function fixture(cliId = 'codex') {
   const row = store.createSession('chat-review', 'root-review', 'existing', 'group', 'thread');
-  Object.assign(row, { cliId: 'codex', cliSessionId: 'native-original', promptInjection: 'default', workingDir: dataDir, backendType: 'tmux', sandbox: false });
+  Object.assign(row, { cliId, cliSessionId: 'native-original', promptInjection: 'default', workingDir: dataDir, backendType: 'tmux', sandbox: false });
   store.updateSession(row);
   const ds = { session: row, larkAppId: appId, chatId: row.chatId, chatType: 'group', workingDir: dataDir,
     worker: child(), workerGeneration: 1, workerReady: true, cliReady: true, lastScreenStatus: 'idle',
-    initConfig: { backendType: 'tmux', cliId: 'codex', promptInjection: 'default' },
+    initConfig: { backendType: 'tmux', cliId, promptInjection: 'default' },
   } as unknown as DaemonSession;
   pool.setActiveSessionsRegistry(new Map([[sessionKey(row.rootMessageId, appId), ds]]));
   return { row, ds };
+}
+function useHcBackend(f: ReturnType<typeof fixture>): void {
+  f.ds.initConfig!.backendType = 'hc';
+  f.row.backendType = 'hc';
+  store.updateSession(f.row);
 }
 async function tick() { await vi.advanceTimersByTimeAsync(1000); }
 function initMessages() { return messages.filter((message): message is Extract<DaemonToWorker, { type: 'init' }> => message.type === 'init'); }
@@ -67,6 +72,22 @@ afterEach(() => {
 });
 
 describe('bulk mode update through the real worker pool', () => {
+  it.each([['codex', 'resume'], ['codex', 'adopt'], ['traex', 'resume'], ['traex', 'adopt']])(
+    'forwards the detailed progress preference to a %s worker on %s', async (cliId, mode) => {
+    registerBot({ larkAppId: appId, larkAppSecret: 'review-test-secret', cliId, backendType: 'tmux',
+      sandbox: false, defaultWorkingDir: dataDir, codexAppProgress: 'detailed' });
+    const { ds } = fixture(cliId);
+    if (mode === 'adopt') {
+      ds.worker = null;
+      ds.adoptedFrom = { cwd: dataDir, source: 'tmux', tmuxTarget: 'review-only:0.0', sessionId: 'native-original', cliId } as any;
+      expect(pool.forkAdoptWorker(ds, { restoredFromMetadata: true })).toBe('accepted');
+    } else {
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await tick();
+    }
+    expect(initMessages()[0]).toMatchObject({ cliId, codexAppProgress: 'detailed', cliSessionId: 'native-original' });
+  });
+
   it('cold-suspends once and launches the requested mode with the same native conversation', async () => {
     const f = fixture(); const old = f.ds.worker!;
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
@@ -157,26 +178,26 @@ describe('bulk mode update through the real worker pool', () => {
     expect(transport.spawn).not.toHaveBeenCalled();
   });
 
-  it('updates a workerless PTY session without starting a worker', async () => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; store.updateSession(f.row);
+  it('updates a workerless hc session without starting a worker', async () => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    f.row.backendTypeMigratedFrom = 'pty'; store.updateSession(f.row);
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'none', promptInjectionUpdate: { state: 'applied', resume: false } });
   });
 
-  it.each(['pendingRawInput', 'pendingPrompt', 'pendingFollowUpInput'])('keeps a workerless PTY %s intact until its accepted input settles', async field => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; store.updateSession(f.row); (f.ds as any)[field] = 'accepted-task';
+  it.each(['pendingRawInput', 'pendingPrompt', 'pendingFollowUpInput'])('keeps a workerless hc %s intact until its accepted input settles', async field => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    (f.ds as any)[field] = 'accepted-task';
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect((f.ds as any)[field]).toBe('accepted-task');
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'default', promptInjectionUpdate: { state: 'pending' } });
   });
 
-  it('does not classify a workerless PTY as cold while its recorded worker PID is alive', async () => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; f.row.pid = process.pid; store.updateSession(f.row);
+  it('does not classify a workerless hc as cold while its recorded worker PID is alive', async () => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    f.row.pid = process.pid; store.updateSession(f.row);
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'default', promptInjectionUpdate: { state: 'pending' } });
@@ -190,5 +211,24 @@ describe('bulk mode update through the real worker pool', () => {
     expect(pool.forkAdoptWorker(f.ds, { restoredFromMetadata: true })).toBe('accepted');
     expect(transport.spawn).toHaveBeenCalledTimes(1);
     expect(initMessages()[0]).toMatchObject({ adoptMode: true, promptInjection: 'none', cliSessionId: 'native-original' });
+  });
+
+  it('returns the persisted delivered prompt catalog on a cold resume init', async () => {
+    const f = fixture('codex');
+    f.row.deliveredPromptCatalog = {
+      cliId: 'codex', cliSessionId: 'native-original',
+      skillCatalogFingerprint: 'skill-delivered', wikiIndexFingerprint: 'wiki-delivered',
+    };
+    store.updateSession(f.row);
+    await pool.updateExistingSessionPromptInjection(appId, 'none');
+    await tick();
+    expect(initMessages()[0]).toMatchObject({
+      resume: true,
+      cliSessionId: 'native-original',
+      deliveredPromptCatalog: {
+        cliId: 'codex', cliSessionId: 'native-original',
+        skillCatalogFingerprint: 'skill-delivered', wikiIndexFingerprint: 'wiki-delivered',
+      },
+    });
   });
 });

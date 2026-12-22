@@ -546,6 +546,74 @@ export function isPureCardUpgradeFallback(content: string): boolean {
   return stripped.startsWith(CARD_UPGRADE_FALLBACK);
 }
 
+/** A line that is only a bare media placeholder (no alt text), e.g. `[图片 1]`. */
+const BARE_MEDIA_PLACEHOLDER_LINE_RE = /^\[(?:图片|文件|视频|语音)(?:\s+\d+)?\]$/;
+
+/**
+ * The fixed Lark upgrade-notice template. Beyond the bare marker the platform
+ * also emits the established suffix `，以查看内容` (and an optional trailing
+ * sentence punctuation). This is an allowlist of the exact known templates —
+ * NOT a prefix match — so a real sentence that merely begins with the marker
+ * (e.g. "请升级…后，可在历史页查看审批详情") is still treated as authored
+ * content. Mirrors the canonical guard in services/group-context-content.ts.
+ */
+const CANONICAL_UPGRADE_NOTICE_RE = /^请升级至最新版本客户端(?:[，,]以查看内容)?[。.!！]?$/;
+
+/**
+ * Strict match for one rendered notice line: strip leading media placeholders
+ * (`[图片]`, `[文件 1]`, …) then require the remainder to be one of the fixed
+ * upgrade templates.
+ */
+function isCanonicalUpgradeNoticeLine(line: string): boolean {
+  const rest = line.replace(/^(?:\s*\[(?:图片|文件|视频|语音)(?:\s+\d+)?\])+/, '').trim();
+  return CANONICAL_UPGRADE_NOTICE_RE.test(rest);
+}
+
+/**
+ * Structural test for Lark's "upgrade your client" placeholder card, covering
+ * the JSON Schema 2.0 / Format A B-face that {@link isPureCardUpgradeFallback}
+ * misses because the payload starts with `{`.
+ *
+ * The placeholder renders to nothing but the fixed notice line(s) (plus optional
+ * bare media placeholders from alt-less images). A real card that quotes the
+ * notice — even on the same line with additional authored text — has other
+ * substantive content and is NOT classified as fallback.
+ */
+/** Decode literal `\uXXXX` escapes so an escaped marker still matches. */
+function decodeUnicodeEscapes(s: string): string {
+  return s.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+}
+
+export function isUpgradeFallbackCardContent(content: string): boolean {
+  if (typeof content !== 'string') return false;
+  // The raw substring check misses markers encoded as `\u8bf7`; test both the
+  // literal and a unicode-unescaped view before doing structural work.
+  if (!content.includes(CARD_UPGRADE_FALLBACK) && !decodeUnicodeEscapes(content).includes(CARD_UPGRADE_FALLBACK)) {
+    return false;
+  }
+  // user_dsl wraps the real card JSON one level deep; classify the inner payload
+  // (tryParseCardJson unwraps the same way) so a wrapped placeholder is detected.
+  const candidate = unwrapUserDslContent(content) ?? content;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  }
+  const lines = extractCardContent(candidate)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    // Alt-less media in the placeholder renders as a bare `[图片]` line; it is
+    // zero-information and must not defeat the "only the notice" test.
+    .filter(line => !BARE_MEDIA_PLACEHOLDER_LINE_RE.test(line));
+  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(candidate).trim());
+  return lines.every(line => isCanonicalUpgradeNoticeLine(decodeUnicodeEscapes(line)));
+}
+
 export interface MessageResource {
   type: 'image' | 'file' | 'video';
   key: string;
@@ -974,11 +1042,22 @@ type LooseMention = {
  *
  * 话题指令头的解析前置步骤：路由判定本来就按 `mentions` 数组（`isBotMentioned`），
  * 与 @ 在文本里的位置无关，所以 `标题 /t … 正文 @机器人` 里那个结尾的 @ 只是寻址，
- * 不能占住一个 token 位把正文切歪（决策 D8）。
+ * 不能占住一个 token 位把正文切歪（决策 D8）。命令车道（{@link stripCommandLaneMentions}）
+ * 也复用它，修掉 `/cmd 参数 @机器人` 里结尾寻址占参数位的问题（#5808）。
  *
  * 与 {@link stripLeadingMentions} 的分工：那个按**位置**剥（开头连续的 @，谁的都剥），
  * 这个按**身份**剥（只剥本 bot 的，任意位置）。对其他成员 / 其它 bot 的 @ 一律保留
  * ——那是正文内容，CLI 需要看到。两者可以叠加：daemon 先按位置剥前导，再按身份剥自己。
+ *
+ * 名称前缀碰撞：本 bot 叫 `Bot`、另一个 mention 叫 `BotHelper` 时，若只拿本 bot 名
+ * 建正则，`@Bot` 会吃掉 `@BotHelper` 的前半截，把 `/rename @BotHelper @Bot` 错成
+ * `/renameHelper`。因此正则的候选名取**本条消息全部 mention 的全名并集、长名优先**，
+ * 命中后在回调里按身份决定删留：他人全名（含被长名盖住的情形）原样保留。同名歧义
+ * （同一个名字既指本 bot 又指别的 mention）在渲染文本里无法归属，一律保留。
+ *
+ * 刻意不在名字后加 `\p{L}` 之类的字符边界：飞书渲染的 `@名字` 后常直接黏 CJK 正文
+ * （`@Claude你好`），那是合法 mention；前缀碰撞靠「已知全名最长优先 + 身份回调」解决，
+ * 不靠字符边界。
  *
  * 认不出本 bot（没有 mentions、或没有一条匹配 open_id / app_id）时原样返回。
  */
@@ -988,27 +1067,38 @@ export function stripBotMentions(
   self: { botOpenId?: string; larkAppId?: string },
 ): string {
   if (!mentions || mentions.length === 0) return content;
-  const names = new Set<string>();
+  const selfNames = new Set<string>();
+  const otherNames = new Set<string>();
   for (const m of mentions) {
     const openId = m?.openId ?? mentionOpenId(m as any);
     const appId = m?.appId ?? mentionAppId(m as any);
     const isSelf = (!!self.botOpenId && openId === self.botOpenId)
       || (!!self.larkAppId && appId === self.larkAppId);
-    if (isSelf && typeof m?.name === 'string' && m.name.trim()) names.add(m.name);
+    if (typeof m?.name === 'string' && m.name.trim()) {
+      if (isSelf) selfNames.add(m.name);
+      else otherNames.add(m.name);
+    }
   }
-  if (names.size === 0) return content;
-  // 长名字优先，否则 "@Claude" 会先吃掉 "@Claude分身" 的前半截，留下孤儿 "分身"
-  //（与 stripLeadingMentions 里同一条教训）。
-  const alternation = [...names]
+  if (selfNames.size === 0) return content;
+  // 同名既指本 bot 又指他人：渲染文本无法区分归属，保守保留，绝不误删/误切。
+  const ambiguousNames = new Set([...selfNames].filter(name => otherNames.has(name)));
+  // 长名字优先，否则 "@Claude" 会先吃掉 "@Claude分身" / "@ClaudeHelper" 的前半截，
+  // 留下孤儿（与 stripLeadingMentions 里同一条教训）。候选含他人全名，才能在
+  // "@BotHelper" 处先命中更长的他人名字而不是本 bot 的 "@Bot" 前缀。
+  const alternation = [...new Set([...selfNames, ...otherNames])]
     .sort((a, b) => b.length - a.length)
     .map(escapeRegExp)
     .join('|');
-  // 连同紧贴的**行内**空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的
-  // "干活 @bot 继续" 不粘连，行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进
-  // 一个字符都不动——正文要按原始排版交给 CLI。
-  const pattern = new RegExp(`([^\\S\\r\\n]*)@(?:${alternation})([^\\S\\r\\n]*)`, 'g');
+  // 名字用捕获组（第 2 组），回调据此判断命中的到底是哪个全名。连同紧贴的**行内**
+  // 空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的 "干活 @bot 继续" 不粘连，
+  // 行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进一个字符都不动。
+  const pattern = new RegExp(`([^\\S\\r\\n]*)@(${alternation})([^\\S\\r\\n]*)`, 'g');
   return content
-    .replace(pattern, (_match, before: string, after: string) => (before && after ? ' ' : ''))
+    .replace(pattern, (match, before: string, name: string, after: string) => {
+      // 命中的是他人 mention，或同名歧义无法归属 → 整段原样保留（含已消费的空白）。
+      if (!selfNames.has(name) || ambiguousNames.has(name)) return match;
+      return before && after ? ' ' : '';
+    })
     .trim();
 }
 
@@ -1061,6 +1151,30 @@ export function stripLeadingMentions(content: string, mentions?: { name: string 
     }
   }
   return s;
+}
+
+/**
+ * 命令车道的提及归一化，新话题 / 话题回复两条入口共用同一个缝：
+ *
+ * 1. {@link stripLeadingMentions} 按**位置**剥掉开头连续的 @（谁的都剥），让
+ *    `@bot /cmd` 能被识别成命令；
+ * 2. {@link stripBotMentions} 再按**身份**剥掉任意位置对**本 bot** 的 @，让
+ *    `/login bytedcli @bot` 这种结尾寻址不占住一个参数位。其它成员 / 其它 bot
+ *    的 @ 一律保留，它们可能是有意义的命令参数。
+ *
+ * 只做文本归一化：结构化 `mentions` 数组原样保留，按提及身份取目标的命令
+ * （/grant、/invite 等）仍从 `message.mentions` 解析。
+ */
+export function stripCommandLaneMentions(
+  content: string,
+  mentions: readonly LooseMention[] | undefined,
+  self: { botOpenId?: string; larkAppId?: string },
+): string {
+  return stripBotMentions(
+    stripLeadingMentions(content, mentions as { name: string }[] | undefined),
+    mentions,
+    self,
+  );
 }
 
 /**
@@ -1520,6 +1634,204 @@ function hasCurrentFooterMarker(value: unknown): value is string {
   return typeof value === 'string' && value.includes(REPLY_CARD_FOOTER_MARKER);
 }
 
+/** Lark may split either the four-character footer signature or a trailing
+ * 12–17 character purpose carrier across adjacent inline text nodes (including
+ * chunks of >= 4 U+2063). Always join pure text runs first to test for a
+ * trailing purpose carrier: coalesce that split carrier into one text node
+ * when it is the sole signature evidence. If an independent genuine footer
+ * signature already exists, drop only the redundant trailing carrier so the
+ * combined run is not misread as ambiguous multi-marker content. Genuine split
+ * footer signatures outside the carrier keep their existing coalescing path. */
+function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
+  const out: any[] = [];
+  for (let index = 0; index < paragraph.length;) {
+    const node = paragraph[index];
+    if (node?.tag !== 'text' || typeof node.text !== 'string') {
+      out.push(node);
+      index++;
+      continue;
+    }
+    let end = index + 1;
+    while (end < paragraph.length
+      && paragraph[end]?.tag === 'text' && typeof paragraph[end].text === 'string') end++;
+    const run = paragraph.slice(index, end);
+    const text = run.map(item => item.text).join('');
+    const withoutPurpose = stripTrailingGroupContextCardPurposeMarker(text);
+    const hasTrailingPurpose = withoutPurpose !== text;
+    if (hasTrailingPurpose) {
+      // Apply to single-node runs too: an un-split carrier is one node and its
+      // embedded 4-char runs would otherwise inflate markerCount past the
+      // multi-marker fail-open threshold even when an independent signature is
+      // present in an earlier node/run.
+      const hasIndependentFooterMarker = hasCurrentFooterMarker(withoutPurpose)
+        || out.some(node => hasCurrentFooterMarker(node?.text));
+      if (hasIndependentFooterMarker) {
+        if (withoutPurpose) out.push({ ...run[0], text: withoutPurpose });
+      } else {
+        out.push({ ...run[0], text });
+      }
+    } else if (run.length > 1
+      && !run.some(item => hasCurrentFooterMarker(item.text))
+      && hasCurrentFooterMarker(withoutPurpose)) {
+      out.push({ ...run[0], text });
+    } else {
+      out.push(...run);
+    }
+    index = end;
+  }
+  return out;
+}
+
+/** Recognize a Format A last paragraph whose sole signature evidence is a
+ * trailing non-media purpose carrier (12–14× U+2063) stamped by
+ * `markGroupContextCardPurpose` onto a reply-card footer, distinguishing known
+ * botmux footer chrome (default brand, recipient-only, single-part telemetry,
+ * or carrier-only fallback) from ordinary body prose on footerless cards. */
+function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean {
+  let lastTextIndex = -1;
+  for (let i = paragraph.length - 1; i >= 0; i--) {
+    const node = paragraph[i] as any;
+    if (node?.tag === 'button' && isWorkflowSidebarEntryButton(node)) continue;
+    if (node?.tag === 'text' && typeof node.text === 'string') {
+      if (node.text.length === 0) continue;
+      lastTextIndex = i;
+    }
+    break;
+  }
+  if (lastTextIndex < 0) return false;
+  const lastText = (paragraph[lastTextIndex] as any).text as string;
+  const strippedLastText = stripTrailingGroupContextCardPurposeMarker(lastText);
+  if (strippedLastText === lastText || hasTrailingGroupContextMediaPurposeMarker(lastText)) {
+    return false;
+  }
+  const withoutTrailingCarrier = paragraph.map((node, i) => (
+    i === lastTextIndex ? { ...(node as Record<string, unknown>), text: strippedLastText } : node
+  ));
+  // Preserve multi-marker fail-open: if an earlier genuine 4-char signature
+  // remains alongside the trailing carrier, let the standard marker path handle it.
+  if (withoutTrailingCarrier.some((node: any) => node?.tag === 'text' && hasCurrentFooterMarker(node.text))) {
+    return false;
+  }
+  const nodes = withoutTrailingCarrier.filter(isMeaningfulFormatANode) as any[];
+  // Pure carrier-only fallback footer (<font color='grey'>\u2063×12..14</font>).
+  if (nodes.length === 0) return true;
+
+  // Single-text shapes (including B→A simplified Markdown flattening).
+  if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
+    const text = nodes[0].text.trim();
+    if (/^(?:(?:✨\s*)?Powered by\s+)?\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)(?:\s*·\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\))?$/i.test(text)) {
+      return true;
+    }
+    if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
+      return true;
+    }
+    if (/^(?:sid:\s*[A-Za-z0-9_-]+|⏱\s*\S.+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Structured Format A default brand footer: optional `✨ Powered by ` +
+  // `[botmux](LEGACY_DEFAULT_FOOTER_URL)` + optional ` · [Console](url)`.
+  let cursor = 0;
+  if (nodes[cursor]?.tag === 'text' && typeof nodes[cursor].text === 'string'
+    && /^(?:✨\s*)?Powered by\s*$/i.test(nodes[cursor].text.trim())) {
+    cursor++;
+  }
+  const brandNode = nodes[cursor];
+  if (
+    brandNode?.tag === 'a'
+    && brandNode.href === LEGACY_DEFAULT_FOOTER_URL
+    && typeof brandNode.text === 'string'
+    && brandNode.text.trim().toLowerCase() === 'botmux'
+  ) {
+    cursor++;
+    if (cursor === nodes.length) return true;
+    if (
+      cursor + 2 === nodes.length
+      && nodes[cursor]?.tag === 'text'
+      && typeof nodes[cursor].text === 'string'
+      && /^\s*·\s*$/.test(nodes[cursor].text)
+      && nodes[cursor + 1]?.tag === 'a'
+      && typeof nodes[cursor + 1].href === 'string'
+      && /^https?:\/\//i.test(nodes[cursor + 1].href)
+    ) {
+      return true;
+    }
+  }
+
+  // Structured Format A recipient-only footer (`发送给：` / `Sent to:` + `<at>` nodes).
+  let label = '';
+  let sawAt = false;
+  let allRecipientNodes = true;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string') {
+      allRecipientNodes = false;
+      break;
+    }
+    if (sawAt && node.text.trim() !== '') {
+      allRecipientNodes = false;
+      break;
+    }
+    label += node.text;
+  }
+  return allRecipientNodes && sawAt && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
+}
+
+/** Legacy stampers could replace the signature in the middle of a branded
+ * recipient footer. Recognize that carrier after joining split text runs only
+ * when the paragraph carries exact recipient structure (a recipient label plus
+ * at nodes). A bare trailing separator (`prefix ·`) is not sufficient: ordinary
+ * body prose and list items can end with `·`, and treating that as a footer
+ * drops the whole paragraph. Bare custom-brand separators therefore stay on
+ * the body-priority path (the producer now stamps an independent signature). */
+function isSeparatedPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean {
+  const joined: any[] = [];
+  for (const raw of paragraph) {
+    const node = raw as any;
+    const previous = joined.at(-1);
+    if (node?.tag === 'text' && typeof node.text === 'string'
+      && previous?.tag === 'text' && typeof previous.text === 'string') {
+      previous.text += node.text;
+    } else {
+      joined.push(node?.tag === 'text' ? { ...node } : node);
+    }
+  }
+  let carrierCount = 0;
+  const withoutCarrier = joined.map(node => {
+    if (node?.tag !== 'text' || typeof node.text !== 'string') return node;
+    const text = node.text.replace(/(?<!\u2063)\u2063{12,14}(?!\u2063)/g, () => {
+      carrierCount++;
+      return '';
+    });
+    return { ...node, text };
+  });
+  if (carrierCount !== 1 || withoutCarrier.some(node => hasCurrentFooterMarker(node?.text))) return false;
+  if (isLegacyFormatAFooterParagraph(withoutCarrier)) return true;
+  const nodes = withoutCarrier.filter(isMeaningfulFormatANode) as any[];
+  if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
+    const text = nodes[0].text.trim();
+    // Require the recipient label plus mention markup: a bare `prefix ·`
+    // ending is indistinguishable from ordinary body text.
+    return /^.+\s*·\s*(?:发送给：|Sent to:)\s*(?:<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*><\/at>\s*)+$/is.test(text);
+  }
+  let label = '';
+  let sawAt = false;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string' || (sawAt && node.text.trim() !== '')) return false;
+    label += node.text;
+  }
+  return sawAt && /^.+\s*·\s*(?:发送给：|Sent to:)\s*$/is.test(label);
+}
+
 function isSignedFormatBFooterLine(line: string): boolean {
   const inner = greyFontInner(line);
   return inner !== null && (hasCurrentFooterMarker(inner) || hasExactMarkerMarkdown(inner));
@@ -1739,9 +2051,17 @@ export function isFooterOnlyBotCardMention(message: {
       }
     }
     for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
-      const paragraph = rootElements[paragraphIndex];
-      if (!Array.isArray(paragraph)) {
-        visit(paragraph);
+      const rawParagraph = rootElements[paragraphIndex];
+      if (!Array.isArray(rawParagraph)) {
+        visit(rawParagraph);
+        continue;
+      }
+      const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
+      if (paragraphIndex === lastMeaningfulParagraphIndex
+        && paragraphIndex > 0
+        && (isTrailingPurposeCarrierFooterParagraph(paragraph)
+          || isSeparatedPurposeCarrierFooterParagraph(paragraph))) {
+        visit(paragraph, true);
         continue;
       }
       // Multiple reserved markers make the paragraph's signed span ambiguous.
@@ -1871,11 +2191,16 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           }
         }
         for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
-          const paragraph = rootElements[paragraphIndex];
-          if (!Array.isArray(paragraph)) continue;
+          const rawParagraph = rootElements[paragraphIndex];
+          if (!Array.isArray(rawParagraph)) continue;
+          const paragraph = coalesceSplitFormatAFooterMarkers(rawParagraph);
           if (
             paragraphIndex === lastMeaningfulParagraphIndex
-            && isLegacyFormatAFooterParagraph(paragraph)
+            && (
+              isLegacyFormatAFooterParagraph(paragraph)
+              || (paragraphIndex > 0 && (isTrailingPurposeCarrierFooterParagraph(paragraph)
+                || isSeparatedPurposeCarrierFooterParagraph(paragraph)))
+            )
           ) {
             continue;
           }
@@ -1885,21 +2210,15 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           for (const node of paragraph) {
             if (inSignedFooter) continue;
             if (node.tag === 'text') {
-              const visibleText = typeof node.text === 'string'
+              const effectiveText = typeof node.text === 'string'
                 ? stripTrailingGroupContextCardPurposeMarker(node.text)
                 : node.text;
-              if (visibleText !== node.text
-                && (hasTrailingGroupContextMediaPurposeMarker(node.text)
-                  || paragraphIndex !== lastMeaningfulParagraphIndex || paragraphIndex === 0)) {
-                if (visibleText) textNodes.push(visibleText);
-                continue;
-              }
-              if (hasCurrentFooterMarker(node.text)) {
-                textNodes.push(node.text.slice(0, node.text.indexOf(REPLY_CARD_FOOTER_MARKER)));
+              if (hasCurrentFooterMarker(effectiveText)) {
+                textNodes.push(effectiveText.slice(0, effectiveText.indexOf(REPLY_CARD_FOOTER_MARKER)));
                 inSignedFooter = true;
                 continue;
               }
-              if (node.text) textNodes.push(node.text);
+              if (effectiveText) textNodes.push(effectiveText);
             }
             else if (node.tag === 'a') {
               if (isBotmuxFooterMarkerAnchor(node.href, node.text)) {
@@ -1954,7 +2273,12 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
               buttons.push(opts.length ? `${head} | 选项: ${opts.join(' / ')}]` : `${head}]`);
             }
           }
-          const line = textNodes.join('').trim();
+          // Lark can split one trailing purpose carrier across several inline
+          // text nodes. In that shape no individual node contains the four-char
+          // footer signature, so the node-level checks above cannot see it.
+          // Strip once more after joining; signed footers have already latched
+          // `inSignedFooter` and never reach the ordinary body append below.
+          const line = stripTrailingGroupContextCardPurposeMarker(textNodes.join('')).trim();
           if (line) {
             if (inSignedFooter) {
               const lastBreak = line.lastIndexOf('\n');

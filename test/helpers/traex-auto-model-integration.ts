@@ -185,7 +185,7 @@ export function rows(path: string): any[] {
 
 export async function fixture(enabled: boolean, loadData: false | 'busy' | 'ordered' = false, reselectPerTurn = false,
   rpcPolicy?: { override?: boolean; global: boolean }, restoreWithoutBanner = false, startupExtraArgs?: string,
-  freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue' | 'delayed-first-rollout', terminalDelayMs = 0,
+  freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue' | 'gated-first-queue' | 'delayed-first-rollout', terminalDelayMs = 0,
   delaySecondModelOrderNoticeMs = 0, exitFirstReplacement = false, holdPreferredSuccessor = false,
   quota?: { code: string; message?: string; trigger?: 'quota' | 'capacity'; queueModels?: string[];
     modelErrors?: Record<string, { codex_error_info: string; message?: string }>;
@@ -218,6 +218,7 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   const rpcRequests = join(root, 'catalog-requests.jsonl');
   const poolConfigPath = join(root, 'pool-config.json');
   const release = join(root, 'release');
+  const terminalFenceRelease = join(root, 'terminal-fence-release');
   const capacityPaint = join(root, 'capacity-paint');
   const dequeued = join(root, 'dequeued.jsonl');
   const crash = join(root, 'crash');
@@ -380,7 +381,16 @@ process.stdin.on('data', chunk => {
   const end = input.indexOf('\\x1b[201~', start + 6);
   if (start >= 0 && end >= 0) { pasted = input.slice(start + 6, end); input = input.slice(end + 6); }
   if (pasted && /[\\r\\n]/.test(input)) {
-    const text = pasted; pasted = ''; input = ''; submitted = true; completed = false;
+    const text = pasted; pasted = ''; input = '';
+    if (text.startsWith('/rename ')) {
+      const name = text.slice(8).trim();
+      fs.appendFileSync(${JSON.stringify(join(cliDir, 'session_index.jsonl'))}, JSON.stringify({
+        id: nativeId, thread_name: name, updated_at: new Date().toISOString(),
+      }) + '\\n');
+      idle();
+      return;
+    }
+    submitted = true; completed = false;
     turnId = require('node:crypto').randomUUID();
     const submissionRow = JSON.stringify({ model, text }) + '\\n';
     if (${JSON.stringify(activityMode === 'queue-after-second')} && submissionCount > 0 && !fs.existsSync(release)) {
@@ -466,18 +476,20 @@ process.stdin.on('data', chunk => {
       // A recovered composer in the startup-recovery scenario proceeds to
       // healthy work. A second capacity queue belongs to separate pool tests.
       process.stdout.write('\\x1b[2J\\x1b[H◆ Working… (2s • esc to interrupt)\\nContext 99% left\\n');
-    } else if (${JSON.stringify(activityMode === 'delayed-first-queue')} && model === 'core') {
+    } else if (${JSON.stringify(activityMode === 'delayed-first-queue' || activityMode === 'gated-first-queue')} && model === 'core') {
       // Native submission is acknowledged before its first activity repaint.
-      // Keep the previous composer visible while follow-up IPC is received.
+      // Keep the previous composer visible while follow-up IPC is received. The
+      // gated variant stays here until the test observes that exact queue entry.
       idle();
-      setTimeout(queued, 600);
-    } else if (${JSON.stringify(activityMode !== undefined)} && (${JSON.stringify(activityMode === 'working' || activityMode === 'delayed-first-queue')} || submissionCount === 1)) {
+      if (${JSON.stringify(activityMode === 'delayed-first-queue')}) setTimeout(queued, 600);
+    } else if (${JSON.stringify(activityMode !== undefined && activityMode !== 'gated-first-queue')} && (${JSON.stringify(activityMode === 'working' || activityMode === 'delayed-first-queue')} || submissionCount === 1)) {
       process.stdout.write('\\x1b[2J\\x1b[H◆ Working… (2s • esc to interrupt)\\nContext 99% left\\n');
     } else queued();
   }
 });
 setInterval(() => {
   if (fs.existsSync(${JSON.stringify(crash)})) { fs.unlinkSync(${JSON.stringify(crash)}); process.exit(1); }
+  if (${JSON.stringify(activityMode === 'gated-first-queue')} && model === 'core') paintCapacityQueue();
   if (${JSON.stringify(activityMode === 'queue-after-second')}) { settleCapacityTurns(); return; }
   if (submitted && !completed && fs.existsSync(release)) {
     completed = true;
@@ -537,8 +549,9 @@ setInterval(() => {
   }
   const binary = process.env.BOTMUX_TEST_WORKER_BINARY;
   if (observation && binary) throw new Error('busy-input observation requires the source worker bootstrap; compiled-worker mode cannot install its loader');
-  const modules = workerTestModules({ forceSource: !!binary });
-  const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND === 'tmux' ? 'tmux' : 'pty';
+  const backendType = withContract || binary || process.env.BOTMUX_TEST_WORKER_BACKEND !== 'hc' || !process.env.BOTMUX_HC_TEST_BIN
+    ? 'tmux' : 'hc';
+  const modules = workerTestModules({ forceSource: !!binary, runtime: backendType === 'hc' ? 'bun' : 'node' });
   let baseEnv: NodeJS.ProcessEnv = { ...process.env };
   if (backendType === 'tmux' && !observation) {
     const tmuxRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bmx-am-'));
@@ -595,6 +608,28 @@ TmuxPipeBackend.prototype.captureViewportAsync = async function () {
   finally { if (process.connected) process.send?.({ type: 'admission_capture', elapsedMs: performance.now() - started }); }
 };
 ` : '';
+    const terminalFenceBackend = backendType === 'hc' ? 'HcBackend' : 'TmuxPipeBackend';
+    const terminalFenceImport = JSON.stringify(pathToFileURL(modules.path(backendType === 'hc'
+      ? 'adapters/backend/hc-backend.ts' : 'adapters/backend/tmux-pipe-backend.ts')).href);
+    const terminalFenceProbe = activityMode === 'gated-first-queue' ? `
+const { ${terminalFenceBackend}: TerminalFenceBackend } = await import(${terminalFenceImport});
+const { existsSync: terminalFenceReleased } = await import('node:fs');
+let terminalFenceTerminalSeen = false;
+const terminalFenceSend = process.send?.bind(process);
+if (terminalFenceSend) process.send = function (message, ...args) {
+  if (message?.type === 'turn_terminal' && message.turnId === 'om_first') terminalFenceTerminalSeen = true;
+  return terminalFenceSend(message, ...args);
+};
+const terminalFenceCapture = TerminalFenceBackend.prototype.captureViewport;
+TerminalFenceBackend.prototype.captureViewport = function () {
+  // Model a stale terminal read after task_complete without producing another
+  // PTY edge. Only the test's explicit release lets the real composer answer.
+  if (terminalFenceTerminalSeen && !terminalFenceReleased(${JSON.stringify(terminalFenceRelease)})) {
+    return '\\n◆ Queued for capacity (20s • esc to interrupt)\\n  └ Too many requests right now. You\\'re in the queue at position 10.\\nContext 99% left\\n';
+  }
+  return terminalFenceCapture.call(this);
+};
+` : '';
     const delayedNoticeSend = delaySecondModelOrderNoticeMs > 0 ? `
 const __modelOrderNoticeFragment = ${JSON.stringify(modelOrderNoticeFragment)};
 let __modelOrderNotices = 0;
@@ -612,7 +647,7 @@ if (__realSend) process.send = function (msg, callback) {
 };
 ` : '';
     entry = join(root, `${activityMode ? 'observed-worker' : 'delayed-notice-worker'}.${modules.scriptExtension}`);
-    writeFileSync(entry, `${delayedNoticeSend}${heartbeatProbe}await import(${workerImport});
+    writeFileSync(entry, `${delayedNoticeSend}${heartbeatProbe}${terminalFenceProbe}await import(${workerImport});
 `);
   }
   if (observation) {
@@ -743,6 +778,6 @@ if (__realSend) process.send = function (msg, callback) {
         sessionCommand: { version: 2, execution } }) } : {}) };
     child.send(message);
   };
-  return { child, spawnWorker, messages, wait, submissions, launches, release, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
+  return { child, spawnWorker, messages, wait, submissions, launches, release, terminalFenceRelease, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
     sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root };
 }

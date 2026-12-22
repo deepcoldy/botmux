@@ -195,6 +195,24 @@ describe('JsonRpcStdioCore dispatch modes', () => {
     expect(order).toEqual(['continuation', 'notify:turn/completed']);
   });
 
+  it("'microtask' keeps a response continuation ahead of a notification from a separate push in the same stack", async () => {
+    const order: string[] = [];
+    const core = new JsonRpcStdioCore({
+      dispatch: 'microtask',
+      mapRpcError: (m, e) => new RpcErr(m, e),
+      onMessage: msg => order.push(`notify:${msg.method}`),
+    });
+    const id = core.nextId();
+    void core.track(id, 'turn/start').then(() => order.push('continuation'));
+    // Two independent pushes in one synchronous stack. The response is the
+    // only complete line in the first push; the drain must stay deferred so
+    // the response continuation runs before the second push's notification.
+    core.push(line({ id, result: {} }));
+    core.push(line({ method: 'turn/completed' }));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(order).toEqual(['continuation', 'notify:turn/completed']);
+  });
+
   it("'microtask' keeps one drain loop when pushed re-entrantly mid-drain", async () => {
     const seen: string[] = [];
     const core = new JsonRpcStdioCore({
@@ -224,5 +242,34 @@ describe('JsonRpcStdioCore dispatch modes', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(order).toEqual(['notify:turn/completed', 'continuation']);
+  });
+
+  it("'microtask' recovers draining when onMessage throws on a single-line or multi-line chunk", async () => {
+    const seen: string[] = [];
+    const core = new JsonRpcStdioCore({
+      dispatch: 'microtask',
+      mapRpcError: (m, e) => new RpcErr(m, e),
+      onMessage: msg => {
+        if (msg.method === 'boom') throw new Error('handler failure');
+        seen.push(msg.method);
+      },
+    });
+
+    // Single-line throw must reset draining so subsequent pushes still drain.
+    expect(() => core.push(line({ method: 'boom' }))).toThrow('handler failure');
+    core.push(line({ method: 'after-single' }));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(seen).toEqual(['after-single']);
+
+    // Multi-line chunk throwing on the first line must still drain remaining buffered lines
+    // and keep accepting future pushes.
+    expect(() => core.push(line({ method: 'boom' }) + line({ method: 'after-multi' }))).toThrow('handler failure');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(seen).toEqual(['after-single', 'after-multi']);
+
+    const id = core.nextId();
+    const pending = core.track(id, 'ping');
+    core.push(line({ id, result: 'pong' }));
+    await expect(pending).resolves.toBe('pong');
   });
 });

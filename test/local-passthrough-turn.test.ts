@@ -46,7 +46,7 @@ function createWorkerHarness(opts: {
   const emittedTurnTerminals = new TurnTerminalDeduper();
   const turnExecutionClock = new TurnExecutionClock();
   const localPassthroughTurnTracker = new LocalPassthroughTurnTracker();
-  const backend = { id: 'pty-backend' };
+  const backend = { id: 'hc' };
 
   const scope: Record<string, unknown> = {
     sessionId: 'sess-local-pt',
@@ -60,7 +60,7 @@ function createWorkerHarness(opts: {
       runnerFramedInput: opts.runnerFramedInput ?? false,
       reliableTurnTerminal: true,
     },
-    effectiveBackendType: opts.effectiveBackendType ?? 'pty',
+    effectiveBackendType: opts.effectiveBackendType ?? 'hc',
     backend,
     cliSpawnGeneration: 1,
     cliLifetimeNonce: 1,
@@ -577,6 +577,11 @@ describe('worker deliverRawInput → markPromptReady local passthrough settlemen
     expect(framed.terminals()).toEqual([]);
 
     const bundled = createWorkerHarness({ cliId: 'claude-code' });
+    Object.assign(bundled.scope, {
+      inputDeliveryEvidence: { start: vi.fn() }, webTerminalInputGeneration: 0, cliInterruptGeneration: 0,
+      pendingTurnExecutionStart: undefined,
+    });
+    bundled.scope.markTurnExecutionStart = loadWorkerFunction('markTurnExecutionStart', bundled.scope);
     await bundled.deliverRawInput({
       type: 'raw_input',
       content: '/clear',
@@ -584,6 +589,9 @@ describe('worker deliverRawInput → markPromptReady local passthrough settlemen
       followUpContent: 'now explain the repo',
       followUpTurnId: 'om_shared',
     });
+    expect(bundled.sent).toContainEqual(expect.objectContaining({
+      type: 'turn_execution_started', turnId: 'om_shared', rawWithFollowUp: true,
+    }));
     bundled.markPromptReady();
     expect(bundled.terminals()).toEqual([]);
   });

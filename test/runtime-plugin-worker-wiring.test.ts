@@ -130,10 +130,10 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(catchBlock).toContain('a retirement tombstone was recorded outside the sessions root');
   });
 
-  // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 pty/tmux 启动上
+  // 源码结构护栏(K2)：钩子只能在「插件启用且不是已验证 reattach」的新鲜本地 hc/tmux 启动上
   // 调用；adopt / 外部 app-server / 非本地后端在 spawnCliBody 入口就拒绝。
   it('invokes the hook only for a fresh local launch and rejects unsupported shapes up front', () => {
-    const entryGuard = worker.indexOf("throw new Error('Runtime plugin requires a fresh local PTY or tmux launch')");
+    const entryGuard = worker.indexOf("throw new Error('Runtime plugin requires a fresh local tmux or hc launch')");
     const spawnBody = worker.indexOf('async function spawnCliBody(');
     expect(entryGuard).toBeGreaterThan(spawnBody);
     const hookGuard = worker.indexOf('if (runtimePlugin !== undefined && !willReattachPersistent) {');
@@ -141,7 +141,7 @@ describe('runtime plugin persistent-pane wiring', () => {
     // The rpc/backend re-check immediately before the hook remains.
     const hookBlock = worker.slice(hookGuard, hookGuard + 900);
     expect(hookBlock).toContain('codexRpcEngine');
-    expect(hookBlock).toContain("effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux'");
+    expect(hookBlock).toContain("effectiveBackendType !== 'tmux' && effectiveBackendType !== 'hc'");
   });
 
   // 源码结构护栏(K2)：beforeAgentSpawn 在巨型 spawn 闭包内执行，无法直接驱动真实钩子；
@@ -267,9 +267,15 @@ describe('runtime plugin persistent-pane wiring', () => {
     const stamp = worker.indexOf("if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';");
     expect(stamp).toBeGreaterThan(-1);
     expect(stamp).toBeLessThan(hook);
+    // The force-file switch is composed into the requiredEnv map (alongside the
+    // frozen shared-server HOME) before the planner, and that map is passed as
+    // requiredEnv so the freeze re-asserts it after an allowlist runtime plugin.
+    const requiredDecl = worker.indexOf('const requiredSpawnEnv = {');
+    expect(requiredDecl).toBeGreaterThan(-1);
+    const requiredBlock = worker.slice(requiredDecl, requiredDecl + 500);
+    expect(requiredBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
     const plan = worker.indexOf('const spawnEnvPlan = planChildSpawnEnv(');
     const planBlock = worker.slice(plan, plan + 1400);
-    expect(planBlock).toContain('requiredEnv: antigravityForceFileToken');
-    expect(planBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
+    expect(planBlock).toContain('requiredEnv: Object.keys(requiredSpawnEnv)');
   });
 });

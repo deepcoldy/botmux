@@ -26,8 +26,34 @@
  * acknowledgement、fork/send 失败或未接受都 release，不能把一次 opening 投递两遍。
  */
 import * as sessionStore from '../services/session-store.js';
+import type { CliTurnPayload } from '../types.js';
 import { logger } from '../utils/logger.js';
 import type { DaemonSession } from './types.js';
+
+/** The buffered opening rides on raw_input, after the literal command.
+ * Bind the observation to its delivery id here, never to the prompt builder. */
+export function buildPendingRawFollowUp(
+  ds: DaemonSession, input: CliTurnPayload, allowCodexAppInput: boolean,
+): NonNullable<DaemonSession['pendingFollowUpInput']> {
+  // Outside repo selection mixed callers revoke both exact ids. The list
+  // still contains their message ids and cannot restore that authority.
+  const latest = ds.pendingRepo || ds.pendingRawTurnId ? ds.pendingFollowUpTurnIds?.at(-1) : undefined;
+  const turnId = latest ?? ds.pendingFollowUpTurnId;
+  const enqueuedAt = ds.pendingPromptEnqueuedAt;
+  return {
+    userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
+      ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
+      : ds.pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
+    cliInput: input.content,
+    ...(typeof enqueuedAt === 'number' && Number.isFinite(enqueuedAt) && enqueuedAt >= 0 ? { enqueuedAt } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(input.compactRole ? { compactRole: input.compactRole } : {}),
+    ...(allowCodexAppInput && input.codexAppInput ? { codexAppInput: input.codexAppInput } : {}),
+    ...(input.displayText ? { displayText: input.displayText } : {}),
+    ...(input.localImages?.length ? { localImages: input.localImages } : {}),
+    codexAppInputGateFrozen: true,
+  };
+}
 
 /** 落盘失败绝不能掀翻消息路由：状态最差退化成「只在本进程生效」。 */
 function persist(ds: DaemonSession): void {

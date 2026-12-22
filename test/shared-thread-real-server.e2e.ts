@@ -81,9 +81,10 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
   const env = { ...process.env, HOME: home, CODEX_HOME: home,
     SESSION_DATA_DIR: join(home, 'data'), BOTMUX_SESSION_ID: 'shared-worker-test',
     LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test' };
-  const server = spawn(codexBin!, ['app-server', '--listen', `unix://${socket}`], {
+  const startServer = () => spawn(codexBin!, ['app-server', '--listen', `unix://${socket}`], {
     cwd: home, env, stdio: ['ignore', 'ignore', 'pipe'],
   });
+  let server = startServer();
   let worker: ChildProcess | undefined;
   let client: SharedThreadClient | undefined;
   const logs: string[] = [];
@@ -224,6 +225,31 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     const restored = await client.request('thread/resume', { threadId, excludeTurns: true });
     expect(restored).toMatchObject({ model: switched.model, reasoningEffort: switched.reasoningEffort });
     expect(messages.filter(m => m.type === 'prompt_ready' && m.sharedThreadAttached)).toHaveLength(1);
+
+    // Replace the server behind the same socket, leaving the old viewer disconnected.
+    client.close();
+    const exited = once(server, 'close');
+    server.kill();
+    await exited;
+    rmSync(socket, { force: true });
+    server = startServer();
+    server.stderr!.on('data', data => logs.push(String(data)));
+    await waitFor(() => existsSync(socket), 'replacement server socket');
+    client = new SharedThreadClient(`unix://${socket}`);
+    await client.initialize();
+    worker.send({ type: 'restart', attemptId: 'reconnect', reason: 'operator' } satisfies DaemonToWorker);
+    await waitFor(() => messages.some(m => m.type === 'restart_result' && m.attemptId === 'reconnect'
+      && m.status === 'succeeded'), 'reconnect to replacement server');
+    worker.send({ type: 'message', content: 'Reply with ACK-after-reconnect', turnId: 'om_reconnect' } satisfies DaemonToWorker);
+    const reconnectDeadline = Date.now() + 20000;
+    let history: string;
+    do {
+      history = JSON.stringify((await client.request('thread/read', { threadId, includeTurns: true })).thread.turns);
+      if (history.includes('ACK-after-reconnect')) break;
+      await pause();
+    } while (Date.now() < reconnectDeadline);
+    expect(history).toContain('ACK-e2e-shared-worker');
+    expect(history).toContain('ACK-after-reconnect');
   } finally {
     if (worker?.connected) worker.send({ type: 'close' } satisfies DaemonToWorker);
     if (worker && worker.exitCode === null) {

@@ -39,11 +39,15 @@ on:
       - 'scripts/test-process-reaper.mjs'
       - 'scripts/ci-net-retry.mjs'
       - 'scripts/build-bun-binary.mjs'
+      - 'scripts/hc-build-assets.mjs'
       - 'scripts/bun-native-embed-plugin.mjs'
       - 'scripts/check-bun-version.mjs'
       - 'scripts/generate-dashboard-embed.mjs'
       - 'scripts/resolve-canvas-native.mjs'
       - 'src/standalone-entry.ts'
+      - 'src/setup/ensure-hc.ts'
+      - 'src/setup/hc-*'
+      - 'src/core/data-dir.ts'
       - 'src/sandbox-network-runner.ts'
       - 'src/adapters/backend/sandbox.ts'
       - 'src/adapters/backend/mojo-types.ts'
@@ -69,6 +73,12 @@ on:
       - 'src/core/plugins/mcp/private-store.ts'
       - 'src/core/plugins/mcp/socket-auth.ts'
       - 'src/core/plugins/mcp/socket-dir.ts'
+      - 'src/core/bytedcli-invocation-audit.ts'
+      - 'src/core/bytedcli-audit-lock.ts'
+      - 'src/cli/bytedcli-exec-protocol.ts'
+      - 'src/core/bytedcli-command-declaration.ts'
+      - 'src/core/bytedcli-command-path.ts'
+      - 'src/core/credential-shapes.ts'
       - 'src/core/cli-pid-marker-handoff.ts'
       - 'src/core/dispatch-task-tree.ts'
       - 'src/core/history-read-options.ts'
@@ -79,6 +89,7 @@ on:
       - 'src/services/plugin-registry-store.ts'
       - 'src/utils/atomic-write.ts'
       - 'src/utils/child-env.ts'
+      - 'src/utils/pty.ts'
       - 'src/utils/darwin-libproc.ts'
       - 'src/utils/darwin-runtime-directory.ts'
       - 'src/utils/executable.ts'
@@ -122,11 +133,15 @@ on:
       - 'scripts/test-process-reaper.mjs'
       - 'scripts/ci-net-retry.mjs'
       - 'scripts/build-bun-binary.mjs'
+      - 'scripts/hc-build-assets.mjs'
       - 'scripts/bun-native-embed-plugin.mjs'
       - 'scripts/check-bun-version.mjs'
       - 'scripts/generate-dashboard-embed.mjs'
       - 'scripts/resolve-canvas-native.mjs'
       - 'src/standalone-entry.ts'
+      - 'src/setup/ensure-hc.ts'
+      - 'src/setup/hc-*'
+      - 'src/core/data-dir.ts'
       - 'src/sandbox-network-runner.ts'
       - 'src/adapters/backend/sandbox.ts'
       - 'src/adapters/backend/mojo-types.ts'
@@ -152,6 +167,12 @@ on:
       - 'src/core/plugins/mcp/private-store.ts'
       - 'src/core/plugins/mcp/socket-auth.ts'
       - 'src/core/plugins/mcp/socket-dir.ts'
+      - 'src/core/bytedcli-invocation-audit.ts'
+      - 'src/core/bytedcli-audit-lock.ts'
+      - 'src/cli/bytedcli-exec-protocol.ts'
+      - 'src/core/bytedcli-command-declaration.ts'
+      - 'src/core/bytedcli-command-path.ts'
+      - 'src/core/credential-shapes.ts'
       - 'src/core/cli-pid-marker-handoff.ts'
       - 'src/core/dispatch-task-tree.ts'
       - 'src/core/history-read-options.ts'
@@ -162,6 +183,7 @@ on:
       - 'src/services/plugin-registry-store.ts'
       - 'src/utils/atomic-write.ts'
       - 'src/utils/child-env.ts'
+      - 'src/utils/pty.ts'
       - 'src/utils/darwin-libproc.ts'
       - 'src/utils/darwin-runtime-directory.ts'
       - 'src/utils/executable.ts'
@@ -209,7 +231,7 @@ jobs:
           node-version: 22
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - name: Install kernel test tools
         run: |
           # Fail partial index updates rather than silently using stale indexes.
@@ -237,5 +259,5 @@ jobs:
             ip addr add 10.0.2.3/32 dev lo
             ip -6 addr add 2606:4700::100/128 dev lo nodad
             ip -6 addr add fd55::1/128 dev lo nodad
-            bun run test test/sandbox-network-linux.test.ts
+            bun test test/sandbox-network-linux.test.ts --timeout=30000
           '

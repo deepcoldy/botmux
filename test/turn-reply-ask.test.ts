@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config } from '../src/config.js';
@@ -16,6 +16,7 @@ import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
 import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { replyMessage, sendMessage, updateMessage, uploadFile } from '../src/im/lark/client.js';
 import { observePublishedGroupMessage } from '../src/services/group-context-runtime.js';
@@ -57,6 +58,12 @@ beforeEach(async () => {
   _resetForTest(); vi.clearAllMocks();
   dir = mkdtempSync(join(tmpdir(), 'botmux-inline-ask-'));
   config.session.dataDir = dir;
+  // These cases assert the history-mode publication observation wiring; the
+  // progress mode intentionally short-circuits before that observation.
+  writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
+    schemaVersion: 1,
+    configs: { oc_chat: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
+  }));
   store = new TurnReplyCardStore(dir);
   vi.mocked(replyMessage).mockImplementation(async (_app, _root, content) => { body = content; return 'om_reply'; });
   vi.mocked(sendMessage).mockImplementation(async (_app, _chat, content) => { body = content; return 'om_standalone'; });
@@ -76,7 +83,7 @@ afterEach(async () => { _resetForTest(); await Promise.allSettled([...publishing
 async function ask(overrides: Partial<CreateAskInput> = {}) {
   const answer = registerAsk({ ...input, ...overrides });
   const id = _allAskIds().at(-1)!;
-  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+  await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
   return { snapshot: getAskSnapshot(id)!, answer };
 }
 const cardNodes = (node: any = JSON.parse(body)): any[] => node && typeof node === 'object'
@@ -306,6 +313,29 @@ describe('Ask inside the running reply card', () => {
     expect(updateMessage).toHaveBeenCalledTimes(1); // ACK may have restored the old UI even if JSON is unchanged.
     expect(body).toContain('latest final');
     expect(body).not.toContain('ask_select');
+  });
+
+  it('does not reintroduce the session name when a late inline answer follows a foreign final', async () => {
+    const NAME = '跨话题会话名';
+    const { snapshot, answer } = await ask();
+    const record = store.read(key)!;
+    record.deliveredTarget = { mode: 'quote', rootMessageId: 'om_other_topic_msg' };
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'foreign final',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, 'sid', NAME) });
+    const ds = {
+      larkAppId: 'app', chatId: 'oc_chat', chatType: 'group', scope: 'thread', currentTurnId: 'om_turn',
+      session: { sessionId: 'sid', larkAppId: 'app', cliId: 'claude-code', chatId: 'oc_chat', chatType: 'group',
+        scope: 'thread', rootMessageId: 'om_root', title: NAME, titleSource: 'user', status: 'active' },
+    } as DaemonSession;
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'final', text: 'foreign final', card: named, source: 'bridge' }, async () => 'om_unexpected_create');
+    expect(body).not.toContain(NAME);
+    expect(body).toContain('sid: sid');
+    expect(submitAskFromDesktop({ askId: snapshot.askId, selections: [['yes']] })).toBe('accepted');
+    await answer;
+    await Promise.allSettled([...publishing]);
+    expect(body).not.toContain(NAME);
+    expect(body).toContain('sid: sid');
   });
 
   it('retains an accepted answer whose publication arrives after the runtime terminal', async () => {
@@ -547,7 +577,7 @@ describe('Ask inside the running reply card', () => {
 
     const waiting = registerAsk({ ...chatAskInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     await Promise.allSettled([...publishing]);
 
     // First delivery MUST reply into the frozen topic, never sendMessage to outer chat.
@@ -675,7 +705,7 @@ describe('Ask inside the running reply card', () => {
     // Standalone Ask card delivers cleanly into om_barrier_topic instead of invalidating with card_delivery_failed.
     const waiting = registerAsk({ ...barrierInput, replyCardTarget: target });
     const id = _allAskIds().at(-1)!;
-    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'));
+    await vi.waitFor(() => expect(getAskSnapshot(id)?.cardMessageId).toBe('om_reply'), { timeout: 5_000, interval: 50 });
     expect(getAskSnapshot(id)?.settled).toBe(false);
     expect(replyMessage).toHaveBeenCalledTimes(1);
     expect(vi.mocked(replyMessage).mock.calls[0]?.[1]).toBe('om_barrier_topic');

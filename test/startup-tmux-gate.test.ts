@@ -13,6 +13,15 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { ensureDependencies, resolveTmuxRequired, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
 import { ensureTmux } from '../src/setup/ensure-tmux.js';
 import { ensureFonts } from '../src/setup/ensure-fonts.js';
+import { ensureHc } from '../src/setup/ensure-hc.js';
+
+vi.mock('../src/setup/ensure-hc.js', () => ({
+  HC_MIN_VERSION: [0, 1, 19],
+  ensureHc: vi.fn(async () => ({ ok: true as const, bin: '/mock/herdr-core', version: 'hc 0.1.23' })),
+  hcBinaryCandidates: vi.fn(() => []),
+  hcBotmuxRoot: vi.fn(() => '/mock/botmux'),
+  probeHcAvailability: vi.fn(),
+}));
 
 vi.mock('../src/setup/ensure-tmux.js', () => ({ ensureTmux: vi.fn(async () => ({
   installed: false, freshInstall: false, binaryPresent: false, reason: 'tmux: command not found',
@@ -20,7 +29,7 @@ vi.mock('../src/setup/ensure-tmux.js', () => ({ ensureTmux: vi.fn(async () => ({
 vi.mock('../src/setup/ensure-fonts.js', () => ({
   ensureFonts: vi.fn(async () => ({ ready: [], failed: [] })), botmuxFontDir: vi.fn(),
 }));
-afterEach(() => { vi.restoreAllMocks(); vi.mocked(ensureTmux).mockClear(); vi.mocked(ensureFonts).mockClear(); });
+afterEach(() => { vi.restoreAllMocks(); vi.mocked(ensureTmux).mockClear(); vi.mocked(ensureFonts).mockClear(); vi.mocked(ensureHc).mockClear(); });
 
 describe('backend-aware dependency bootstrap', () => {
   it('neither probes, installs nor reports tmux when no configured bot uses it', async () => {
@@ -32,12 +41,16 @@ describe('backend-aware dependency bootstrap', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
-  it('still checks tmux by default and when a bot needs it', async () => {
+  it('checks tmux and prepares hc as its automatic fallback', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
     await ensureDependencies();
+    expect(ensureTmux).toHaveBeenCalledTimes(1);
+    expect(ensureHc).toHaveBeenCalledTimes(1);
+    expect(shouldHardFailStartupForMissingTmux({ ...base, hcAvailable: true })).toBe(false);
+
+    vi.mocked(ensureHc).mockResolvedValueOnce({ ok: false, reason: 'offline' });
     const report = await ensureDependencies({ tmuxRequired: true });
-    expect(ensureTmux).toHaveBeenCalledTimes(2);
     expect(shouldHardFailStartupForMissingTmux({ ...base,
       tmuxInstalled: report.tmux.installed, tmuxBinaryPresent: report.tmux.binaryPresent === true })).toBe(true);
   });
@@ -72,7 +85,7 @@ const base = {
   tmuxInstalled: false,
   tmuxBinaryPresent: false,
   anyBotWantsTmux: true,
-  ptyOptIn: false,
+  hcAvailable: false,
 };
 
 describe('shouldHardFailStartupForMissingTmux', () => {
@@ -92,17 +105,17 @@ describe('shouldHardFailStartupForMissingTmux', () => {
     expect(shouldHardFailStartupForMissingTmux({ ...base, anyBotWantsTmux: false })).toBe(false);
   });
 
-  it('does NOT hard-fail when the operator opted into the PTY escape hatch (BACKEND_TYPE=pty)', () => {
-    expect(shouldHardFailStartupForMissingTmux({ ...base, ptyOptIn: true })).toBe(false);
+  it('does NOT hard-fail when the integrated hc fallback is available', () => {
+    expect(shouldHardFailStartupForMissingTmux({ ...base, hcAvailable: true })).toBe(false);
   });
 
-  it('PTY opt-in wins even with everything else pointing at hard-fail', () => {
+  it('hc availability wins even with everything else pointing at hard-fail', () => {
     expect(
       shouldHardFailStartupForMissingTmux({
         tmuxInstalled: false,
         tmuxBinaryPresent: false,
         anyBotWantsTmux: true,
-        ptyOptIn: true,
+        hcAvailable: true,
       }),
     ).toBe(false);
   });

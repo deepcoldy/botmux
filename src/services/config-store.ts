@@ -3,7 +3,7 @@ import { withManagedDirectoriesAsync } from './managed-directory-retention.js';
  * 共享的 bots.json 读改写原语：跨进程文件锁 + 原子 rename。
  * oncall-store 与 grant-store 共用，保证对同一 bots.json 的并发写不丢更新。
  */
-import { promises as fsp } from 'node:fs';
+import { promises as fsp, renameSync } from 'node:fs';
 import { getBot, getLoadedConfigPath } from '../bot-registry.js';
 import { notifyAwaySummaryFocusRevoked } from './away-summary-focus-revocation.js';
 import { canonicalSandboxWire, normalizeReplyCardRecapConfig, replyCardRecapTransitionMayRevoke } from './reply-card-recap-policy.js';
@@ -14,7 +14,10 @@ import { assertChangedBotsCodexProfile } from './codex-profiles.js';
 import {
   assertChangedBotConfigInvariants,
   botConfigInvariantError,
+  type BotConfigInvariantContext,
 } from './bot-config-invariants.js';
+import { globalEnvLayer } from '../core/session-env.js';
+import { readRawGlobalSessionEnv } from '../global-config.js';
 import {
   assertDurableConfigMutationAllowed,
   runDurableConfigMutation,
@@ -40,17 +43,24 @@ export function assertNextBotsGenerationContent(previous: any[], next: any[]): v
   assertChangedBotsCodexProfile(previous, next);
 }
 
+/** Read the global layer once so every changed-entry invariant sees one context. */
+export function currentBotConfigInvariantContext(): BotConfigInvariantContext {
+  return { globalSessionEnv: globalEnvLayer(readRawGlobalSessionEnv()) };
+}
+
 export async function writeRawConfigAtomic(
   path: string,
   raw: any[],
   onAfterRename?: () => void | Promise<void>,
   onBeforeRename?: () => void | Promise<void>,
+  onBeforeRenameSync?: () => void,
+  onCommitSync?: (commit: () => void) => void,
 ): Promise<void> {
   assertDurableConfigMutationAllowed('bots');
   let previous: any[] = [];
   try { previous = await readRawConfig(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   assertCodexInstanceConfigWrite(previous, raw);
-  assertChangedBotConfigInvariants(previous, raw);
+  assertChangedBotConfigInvariants(previous, raw, currentBotConfigInvariantContext());
   // Validate the complete next generation, not the currently loaded registry.
   // Callers invoke this while holding the cross-process lock.
   assertQuotaFallbackGraphAcyclic(raw);
@@ -63,7 +73,22 @@ export async function writeRawConfigAtomic(
       // A caller holding a logical generation can still abandon the commit after
       // the tmp write but before it becomes the visible bots.json generation.
       await onBeforeRename?.();
-      await fsp.rename(tmp, path);
+      const commit = () => {
+        // The final logical guard and rename share one synchronous block.
+        // An async rename would leave another event-loop turn for a stale
+        // generation or audit correction to arrive before the actual commit.
+        onBeforeRenameSync?.();
+        renameSync(tmp, path);
+      };
+      if (onCommitSync) {
+        // A specialized writer may hold additional evidence locks around BOTH
+        // the logical guard and rename. The callback must stay synchronous.
+        onCommitSync(commit);
+      } else if (onBeforeRenameSync) {
+        commit();
+      } else {
+        await fsp.rename(tmp, path);
+      }
     } catch (error) {
       await fsp.unlink(tmp).catch(() => {});
       throw error;
@@ -118,6 +143,8 @@ export function requireConfigPath(): string {
  * reservation release 与文件锁释放，供需要与磁盘代际严格有序的内存快照发布使用；
  * rename 失败的写入不会触发。
  * `options.beforeCommit` 在 tmp 写完、rename 前执行，供逻辑代际守卫中止过期写入。
+ * `options.beforeRenameSync` 与 rename 在同一同步段执行，供依赖提交瞬间证据的调用方使用。
+ * `options.commitSync` 可在该同步段外再持有其它证据锁；必须同步调用传入的 commit。
  */
 export async function rmwBotEntry<T>(
   larkAppId: string,
@@ -126,6 +153,8 @@ export async function rmwBotEntry<T>(
     path?: string;
     onCommitted?: () => void | Promise<void>;
     beforeCommit?: () => void | Promise<void>;
+    beforeRenameSync?: () => void;
+    commitSync?: (commit: () => void) => void;
   } = {},
 ): Promise<{ ok: true; result: T } | { ok: false; reason: string }> {
   const path = options.path ?? requireConfigPath();
@@ -163,20 +192,20 @@ export async function rmwBotEntry<T>(
           // post-rename effects inside the managed-directory reservation.
           publishReplyCardRecapCommit(previousRaw, raw, larkAppId);
           await options.onCommitted?.();
-        }, options.beforeCommit);
+        }, options.beforeCommit, options.beforeRenameSync, options.commitSync);
         return { ok: true as const };
       };
       if (out && typeof out === 'object' && 'write' in (out as any)) {
         const wrap = out as { write: boolean; result: T };
         if (wrap.write) {
-          const invariantError = botConfigInvariantError(entry);
+          const invariantError = botConfigInvariantError(entry, currentBotConfigInvariantContext());
           if (invariantError) return { ok: false as const, reason: invariantError };
           const w = await persist();
           if (!w.ok) return { ok: false as const, reason: w.reason };
         }
         return { ok: true as const, result: wrap.result };
       }
-      const invariantError = botConfigInvariantError(entry);
+      const invariantError = botConfigInvariantError(entry, currentBotConfigInvariantContext());
       if (invariantError) return { ok: false as const, reason: invariantError };
       const w = await persist();
       if (!w.ok) return { ok: false as const, reason: w.reason };

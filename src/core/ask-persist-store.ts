@@ -55,17 +55,21 @@ export const ASK_STORE_SENTINEL = '.botmux-ask-store';
  * - 4: carries any `AskCardShell` field (title / template / bodyMarkdown / layout /
  *   timeoutDefaultKey), with or without a diff. A build that reads only 2 and 3
  *   would restore such a record without the caller's body and turn
- *   `timeoutDefaultKey` into a plain timeout, so it must reap the record instead. */
-export type PersistedAskVersion = 2 | 3 | 4;
+ *   `timeoutDefaultKey` into a plain timeout, so it must reap the record instead.
+ * - 5: dropdown form with name-based submit/cancel callbacks and a user cancellation outcome.
+ *   Older builds must not resurrect a pending card whose controls they cannot handle. */
+export type PersistedAskVersion = 2 | 3 | 4 | 5;
 export const ASK_PERSIST_VERSION: PersistedAskVersion = 2;
 export const ASK_PERSIST_VERSION_WITH_DIFF: PersistedAskVersion = 3;
 export const ASK_PERSIST_VERSION_WITH_SHELL: PersistedAskVersion = 4;
-const READABLE_ASK_PERSIST_VERSIONS: ReadonlySet<unknown> = new Set<PersistedAskVersion>([2, 3, 4]);
+const ASK_PERSIST_VERSION_WITH_DROPDOWN: PersistedAskVersion = 5;
+const READABLE_ASK_PERSIST_VERSIONS: ReadonlySet<unknown> = new Set<PersistedAskVersion>([2, 3, 4, 5]);
 
 export function askPersistVersionForQuestions(
   questions: ReadonlyArray<AskQuestion>,
   shell: AskCardShell = {},
 ): PersistedAskVersion {
+  if (shell.layout === 'dropdown') return ASK_PERSIST_VERSION_WITH_DROPDOWN;
   if (hasAskCardShell(shell)) return ASK_PERSIST_VERSION_WITH_SHELL;
   return questions.some(q => q.diff !== undefined) ? ASK_PERSIST_VERSION_WITH_DIFF : ASK_PERSIST_VERSION;
 }

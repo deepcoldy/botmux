@@ -217,6 +217,40 @@ describe('parseAntigravityFooterBackgroundTasks', () => {
     expect(parseAntigravityFooterSubagents('output\n────────\nesc to cancel\n')).toBe(0);
   });
 
+  it('recognizes bottom prompt dividers with embedded ctx usage indicators and clears background counts', () => {
+    const idleWithCtxPct = [
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '───────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                         auto · Gemini Neon · high',
+    ].join('\n');
+    expect(parseAntigravityFooterCounts(idleWithCtxPct)).toEqual({ tasks: 0, subagents: 0 });
+    expect(parseAntigravityFooterBackgroundTasks(idleWithCtxPct)).toBe(0);
+
+    const idleWithCtxRatio = idleWithCtxPct.replace('ctx 27%', 'ctx 420k/1M');
+    expect(parseAntigravityFooterCounts(idleWithCtxRatio)).toEqual({ tasks: 0, subagents: 0 });
+
+    const ansiColoredCtx = [
+      '\x1b[38;5;64m────────────────────────────────────────────────────────────',
+      '\x1b[94m>\x1b[39m',
+      '\x1b[38;5;64m───────────────────────────────────────────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[34m27%\x1b[2m\x1b[39m \x1b[0m\x1b[38;5;98m──',
+      '\x1b[90m? for shortcuts\x1b[39m                         \x1b[2mauto · Gemini Neon · high',
+    ].join('\r\n');
+    expect(parseAntigravityFooterCounts(ansiColoredCtx)).toEqual({ tasks: 0, subagents: 0 });
+
+    // Stripped rawSnapshot collapses box-drawing bars into spaces, leaving `ctx 27%` above the footer.
+    const rawSnapshotWithCtx = [
+      '',
+      '>',
+      'ctx 27%',
+      '? for shortcuts                         auto · Gemini Neon · high',
+    ].join('\n');
+    expect(parseAntigravityFooterCounts(rawSnapshotWithCtx)).toEqual({ tasks: 0, subagents: 0 });
+
+    // Bare `ctx 27%` after prose (no empty composer above) must not spoof a footer boundary.
+    expect(parseAntigravityFooterCounts('prose\nctx 27%\n? for shortcuts · 2 task(s)')).toBeUndefined();
+  });
+
   it('ignores quoted footer text in scrollback/body and reads only the viewport tail footer', () => {
     const bodyQuotingTasks = [
       'Here is an old footer quote:',
@@ -332,6 +366,32 @@ describe('worker Antigravity footer background wait integration', () => {
 
     // Task finishes/cancels → real footer without task(s) clears count to 0.
     h.observeAntigravityFooterBackgroundTasks(IDLE_NO_TASKS);
+    h.refreshBackgroundWait();
+    expect(h.backgroundWaitPayload()).toEqual({});
+  });
+
+  it('clears latched background task count after status strip disappears back to a ctx-indicator divider', () => {
+    const h = harness();
+    const runningWithCtxAndStrip = [
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '───────────────────────────────────────────────── ctx 27% ──',
+      '● Bash(sleep 10) · 8s',
+      '────────────────────────────────────────────────────────────',
+      'esc to cancel · 1 task(s) · /tasks      auto · Gemini Neon',
+    ].join('\n');
+    const idleWithCtxOnly = [
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '───────────────────────────────────────────────── ctx 27% ──',
+      '? for shortcuts                         auto · Gemini Neon',
+    ].join('\n');
+
+    h.observeAntigravityFooterBackgroundTasks(runningWithCtxAndStrip);
+    h.refreshBackgroundWait();
+    expect(h.backgroundWaitPayload()).toEqual({ backgroundTasks: 1 });
+
+    h.observeAntigravityFooterBackgroundTasks(idleWithCtxOnly);
     h.refreshBackgroundWait();
     expect(h.backgroundWaitPayload()).toEqual({});
   });

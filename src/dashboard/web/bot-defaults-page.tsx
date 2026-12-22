@@ -1,28 +1,30 @@
 import { useOncallWrite } from './oncall-request.js';
-import { TraceViewer, TraceSettings } from './oncall-traces.js';
-import { OncallWorkbench, OncallSheet, type OncallReviewPanel } from './oncall-workbench.js';
+import { TraceViewer, TraceSettings, recordingConfigured, traceSettingsRemountKey } from './oncall-traces.js';
+import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
-import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import type { EvidenceRef, ImprovementCoverage, ImprovementProposal, ImprovementWikiNote, WikiInboxApplyResult } from '../../services/oncall-improvement/store.js';
+import type { WikiInboxNotePreview } from '../../services/oncall-improvement/apply.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
-import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
-import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
   projectBytedcliCustomCommandEffect, type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
 import { bytedcliCustomCommandMatches, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
+import type { BytedcliCommandRegistry } from '../../core/bytedcli-config-types.js';
+import { withBytedcliRegistrySync } from '../../core/bytedcli-registry-context.js';
+import { bytedcliConfigCommands } from './bytedcli-config-model.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection, StartupBlockedNotice } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -32,7 +34,8 @@ import {
 } from './providers/profile.js';
 import { isWecomSource, providerBotKey, providerCopy, providerLabelKey, providerOf, providerProfile } from './providers/registry.js';
 import type { BotProfileCapabilities, CardBehaviorField, ProviderKind } from './providers/types.js';
-import { deploymentLacksProvider, useProviderRoster } from './provider-roster.js';
+import { deploymentLacksProvider } from './provider-roster.js';
+import { DingtalkMigrationCard } from './dingtalk-migration-card.js';
 import { useWecomConnections } from './wecom-connections-section.js';
 import {
   TASK_ROUTING_COST_TIERS,
@@ -63,6 +66,7 @@ import {
   WIKI_L1_HARD_MAX_LINES,
   type CompiledWikiConfig,
 } from '../../core/wiki/types.js';
+import { formatWikiInboxMarkdown } from '../../core/wiki/inbox-format.js';
 import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
@@ -77,10 +81,12 @@ import {
 } from './feedback-policy-editor.js';
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
+import { BotMemoryPanel } from './bot-memory-panel.js';
+import { BotSectionRail, useSectionRail } from './bot-section-rail.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
 import { RevertDirectDialog } from './revert-direct.js';
 import { revertDirectAppIdFromHash } from './revert-direct-model.js';
@@ -193,7 +199,8 @@ import { requestJson, sendJson, type DashboardJsonResponse } from './dashboard-a
 import { cliAvailabilityRevision, useCliAvailability } from './cli-availability.js';
 import { caughtErrorText, configErrorText, responseErrorText, saveBotField, type StatusMessage } from './bot-defaults-save.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
-import type { RoleInjectMode } from './roles.js';
+import { roleInjectOptions, type RoleInjectMode } from './roles.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import {
   CreateActionButton,
   DropdownMenu,
@@ -231,8 +238,9 @@ import {
 import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '../agent-profiles-model.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import {
+  BOT_DEFAULTS_HASH_PATH,
   botDefaultsConfigHash,
-  canonicalTab,
+  botDefaultsRouteTab,
   currentEntryIsOncallOwn,
   parseBotDefaultsHash,
   pushCurrentHash,
@@ -464,6 +472,7 @@ export function BotDefaultsTabs(props: {
   active: BotDefaultsTab;
   tabs?: readonly BotDefaultsTab[];
   oncallStatus?: OncallSummaryState;
+  filter?: ReactNode;
   onChange(tab: BotDefaultsTab): void;
 }) {
   const tr = useT();
@@ -474,9 +483,13 @@ export function BotDefaultsTabs(props: {
   const showOncallEntry = allTabs.includes('oncall');
   const oncallActive = props.active === 'oncall';
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const labels = Object.fromEntries(
-    tabs.map(tab => [tab, tr(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])]),
-  ) as Record<BotDefaultsTab, string>;
+  const legacyLabels = {
+    common: 'botDefaults.legacyTabCommon', sessions: 'botDefaults.legacyTabSessions', security: 'botDefaults.legacyTabSecurity',
+  } as const;
+  const hasOverview = allTabs.includes('overview');
+  const labels = Object.fromEntries(tabs.map(tab => [
+    tab, tr((!hasOverview && legacyLabels[tab as keyof typeof legacyLabels]) || BOT_DEFAULTS_TAB_LABEL_KEYS[tab]),
+  ]));
 
   function selectAt(index: number): void {
     if(!tabs.length)return;
@@ -523,7 +536,8 @@ export function BotDefaultsTabs(props: {
         ))}
       </div>
       <div className="bd-tab-bar-end">
-        <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>
+        {!hasOverview && <small className="bd-tab-hint">{tr('botDefaults.tabHint')}</small>}
+        {props.filter}
         {showOncallEntry ? <>
           <span className="bd-oncall-divider" aria-hidden="true" />
           <button
@@ -564,6 +578,10 @@ const BD_GRID_GAP_PX = 14; // must match .bd-tab-grid gap
 
 type BotDefaultsFilter = { query: string; modifiedIds: ReadonlySet<string> | null; onClear(): void };
 
+function normalizeSettingsSearch(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 function tileSearchText(tile: HTMLElement): string {
   const text: string[] = [];
   const walker = tile.ownerDocument.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
@@ -573,7 +591,7 @@ function tileSearchText(tile: HTMLElement): string {
     if (hidden && hidden !== tile && tile.contains(hidden)) continue;
     text.push(node.textContent ?? '');
   }
-  return text.join(' ').replace(/\s+/g, ' ').toLowerCase();
+  return normalizeSettingsSearch(text.join(' '));
 }
 
 /** Recursively expand Fragment children. BdTabGrid decides per-tile visibility by
@@ -595,18 +613,20 @@ function flattenGridChildren(node: ReactNode): ReactNode[] {
   return out;
 }
 
-export function BdTabGrid(props: { children: ReactNode; className?: string; filter?: BotDefaultsFilter; layout?: 'common' | 'oncall' }) {
+export function BdTabGrid(props: { children: ReactNode; className?: string; filter?: BotDefaultsFilter; layout?: 'oncall' | 'rail' }) {
   const tr = useT();
   const ref = useRef<HTMLDivElement | null>(null);
+  const layoutRef = useRef<HTMLDivElement | null>(null);
   const [searchText, setSearchText] = useState<ReadonlyMap<string, string> | null>(null);
-  const query = props.filter?.query.trim().replace(/\s+/g, ' ').toLowerCase() ?? '';
+  const query = normalizeSettingsSearch(props.filter?.query ?? '');
   const hasQuery = Boolean(query);
+  const railLayout = props.layout === 'rail';
 
   useLayoutEffect(() => {
     const grid = ref.current;
     if (!hasQuery || !grid) return;
     const read = () => {
-      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id]')]
+      const text = new Map([...grid.querySelectorAll<HTMLElement>(':scope > .bd-tile[id], :scope > .bd-mention-group[id]')]
         .map(tile => [tile.id, tileSearchText(tile)]));
       setSearchText(previous => previous?.size === text.size
         && [...text].every(([id, value]) => previous.get(id) === value) ? previous : text);
@@ -619,21 +639,32 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
 
   let visibleCount = 0;
   const modifiedIds = props.filter?.modifiedIds;
-  const children = props.filter ? Children.map(flattenGridChildren(props.children), child => {
+  const filterTile = (child: ReactNode): ReactNode => {
     if (!hasQuery && !modifiedIds) return child;
-    if (!isValidElement<{ id?: string; hidden?: boolean }>(child) || !child.props.id) return child;
+    if (!isValidElement<{ id?: string; hidden?: boolean; 'data-bd-filter-section'?: string }>(child) || !child.props.id) return child;
     const tileId = child.props.id;
-    const sections = BOT_DEFAULTS_SECTIONS.filter(section => botDefaultsSectionDomId(section.tile ?? section.id) === tileId);
-    const translated = () => sections.flatMap(section => [section.titleKey, ...(section.fieldKeys ?? [])])
-      .map(key => tr(key)).join(' ').toLowerCase();
+    const filterSectionId = child.props['data-bd-filter-section'];
+    const sections = filterSectionId
+      ? BOT_DEFAULTS_SECTIONS.filter(section => section.id === filterSectionId)
+      : BOT_DEFAULTS_SECTIONS.filter(section => botDefaultsSectionDomId(section.tile ?? section.id) === tileId);
+    const translated = () => {
+      const keys = filterSectionId === 'agent' && tileId === 'bd-section-feishu-mention'
+        ? ['entryAgent.feishu', 'entryStats.title']
+        : sections.flatMap(section => [section.titleKey, ...(section.fieldKeys ?? [])]);
+      return keys.map(key => tr(key)).join(' ').toLowerCase();
+    };
     const hidden = Boolean((modifiedIds && !sections.some(section => modifiedIds.has(section.id)))
       || (hasQuery && !(searchText?.get(tileId) ?? translated()).includes(query)));
     if (!hidden) visibleCount += 1;
     return cloneElement(child, { hidden });
-  }) : props.children;
+  };
+  const children = props.filter ? Children.map(flattenGridChildren(props.children), filterTile) : props.children;
   const empty = Boolean((hasQuery || modifiedIds) && !visibleCount);
+  const railDepsKey = `${tr('botDefaults.railTitle')}|${query}|${modifiedIds ? modifiedIds.size : -1}|${visibleCount}`;
+  const rail = useSectionRail(ref, layoutRef, railLayout, railDepsKey);
+  const showRail = railLayout && !empty && rail.items.length >= 2;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const grid = ref.current;
     if (!grid || props.layout || typeof window === 'undefined') return undefined;
 
@@ -656,18 +687,16 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       const gridWidth = grid.clientWidth;
       if (gridWidth <= 0) return;
 
-      // Decide the column count from the SAME width the CSS @container rule keys
-      // off (the .bd-detail container), instead of parsing
-      // getComputedStyle().gridTemplateColumns — that value contains spaces
-      // inside minmax(...) and, once we write an inline grid-column, can report a
-      // stale/implicit extra track, which previously produced a rogue 3rd column.
-      // Reading the container keeps JS placement and the CSS track count in lockstep.
-      const container = grid.closest<HTMLElement>('.bd-detail');
-      const decideWidth = container?.clientWidth ?? gridWidth;
-      const columns = decideWidth >= 1024 ? 2 : 1;
-
-      // Single column (mobile / narrow): normal flow already stacks with no gap.
-      if (columns < 2) { clearPlacement(tiles); return; }
+      // Read the actual CSS tracks, not a width proxy: BdTabGrid is also reused
+      // outside .bd-detail (for example the Agent editor), where that container
+      // query may not exist. Clear stale placement first so an old inline column
+      // cannot manufacture an implicit track and masquerade as a 2-column grid.
+      clearPlacement(tiles);
+      const computed = window.getComputedStyle(grid);
+      const columnTracks = computed.gridTemplateColumns.trim().split(/\s+/).filter(Boolean);
+      const rowTracks = computed.gridAutoRows.trim().split(/\s+/).filter(Boolean);
+      const columns = columnTracks.length;
+      if (columns !== 2 || rowTracks.length !== 1 || rowTracks[0] !== `${BD_GRID_ROW_PX}px`) return;
 
       const rowStep = BD_GRID_ROW_PX + BD_GRID_GAP_PX;
       const colBottom = new Array<number>(columns).fill(0); // running bottom, row units
@@ -698,8 +727,9 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       }
     };
 
-    // Measure after paint; re-run on any tile resize (content toggles, textarea
-    // growth, async loads, tab becoming visible) and on viewport resize.
+    // Measure immediately when visible so switching tabs never flashes a 1px
+    // stacked frame, then re-run after paint and on any tile or viewport resize.
+    layout();
     const raf = window.requestAnimationFrame(layout);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => layout()) : null;
     if (ro) {
@@ -714,8 +744,10 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
     };
   });
 
-  return <>
-    <div ref={ref} className={props.className ? `bd-tab-grid ${props.className}` : 'bd-tab-grid'}>
+  const gridClassName = ['bd-tab-grid', railLayout ? 'bd-tab-grid-rail' : '', props.className ?? '']
+    .filter(Boolean).join(' ');
+  const gridBody = <>
+    <div ref={ref} className={gridClassName}>
       {children}
     </div>
     {empty && <div className="bd-filter-empty" data-bd-filter-empty>
@@ -723,6 +755,15 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
       <button type="button" data-action="bot-defaults-clear-filter" onClick={props.filter?.onClear}>{tr('botDefaults.filterClear')}</button>
     </div>}
   </>;
+
+  if (!railLayout) return gridBody;
+
+  return (
+    <div ref={layoutRef} className="bd-rail-layout" data-bd-rail-layout data-has-rail={showRail ? 'true' : 'false'}>
+      {showRail ? <BotSectionRail items={rail.items} activeId={rail.activeId} onSelect={rail.selectItem} /> : null}
+      <div className="bd-rail-main">{gridBody}</div>
+    </div>
+  );
 }
 
 /**
@@ -981,6 +1022,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     botToBotSameDir: body.botToBotSameDir,
     autoInviteOwnerOnGroupAdd: body.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: body.autoStartOnGroupJoin,
+    groupJoinStatusCard: body.groupJoinStatusCard,
+    groupJoinStatusCardBody: body.groupJoinStatusCardBody,
     autoStartOnGroupJoinPrompt: body.autoStartOnGroupJoinPrompt,
     autoStartOnGroupJoinSeed: body.autoStartOnGroupJoinSeed,
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
@@ -998,9 +1041,13 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
 export type BotDefaultsDeepLink = { tab: BotDefaultsTab; section: BotDefaultsSection | null; field: string | null };
 
 export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
-  const field = hashQueryParam('field');
+  const requestedField = hashQueryParam('field');
   const sectionId = hashQueryParam('section');
-  // 显式指向企微 / 钉钉的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
+  const field = requestedField === 'ocTrace.groupRegexEnabled'
+    && (sectionId === 'working-dir' || sectionId === 'oncall-traces')
+    ? 'ocTrace.scope'
+    : requestedField;
+  // 显式指向企微的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
   // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
   // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
   const urlProvider = hashQueryParam('provider');
@@ -1010,15 +1057,28 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
       .map(id => findBotDefaultsSection(id))
       .find(section => section?.fieldKeys?.includes(field) || section?.aliasKeys?.includes(field))
     : undefined;
-  const named = moved || findBotDefaultsSection(sectionId);
+  const fieldSections = !sectionId && field ? BOT_DEFAULTS_SECTIONS.filter(section =>
+    (!section.provider || section.provider === urlProvider) && section.fieldKeys?.includes(field),
+  ) : [];
+  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
+  // 同一字段可能登记在多个区块（轨迹字段同时在 Oncall 工作台与高级页）。无 section 的
+  // 旧 field-only 链接不能因多候选而整体失效：显式 tab 优先落到对应分类；没有 tab 时保留
+  // 最早登记区块的历史落点（轨迹字段即 Oncall），后续 normalizeDeepLinkForBot 再按形态降级。
+  const fieldSection = fieldSections.length === 1 ? fieldSections[0]
+    : fieldSections.length > 1
+      ? (requestedTab ? fieldSections.find(section => section.tab === requestedTab) : undefined) ?? fieldSections[0]
+      : null;
+  const named = moved || findBotDefaultsSection(sectionId) || fieldSection;
+  // 旧一级「长期记忆」Tab 的链接没有 section：归一到高级里的原生记忆折叠区，而不是留下空白页。
+  const namedWithLegacyMemory = named ?? (requestedTab === 'memory' ? findBotDefaultsSection('bot-memory') : null);
   // 平台专属区块只在带 provider=<那个平台> 的链接上生效（⌘K 的专属条目都带）；没带，或者部署里已确认
   // 没有那个平台的机器人，就按未知区块处理（忽略），和这些区块登记之前一样。
-  const platformLinked = named?.provider !== undefined
-    && hashQueryParam('provider') === named.provider
-    && !deploymentLacksProvider(named.provider);
-  const section = named?.provider && !platformLinked ? null : named;
+  const platformLinked = namedWithLegacyMemory?.provider !== undefined
+    && hashQueryParam('provider') === namedWithLegacyMemory.provider
+    && !deploymentLacksProvider(namedWithLegacyMemory.provider);
+  const section = namedWithLegacyMemory?.provider && !platformLinked ? null : namedWithLegacyMemory;
   // 区块决定分类：手写链接里 tab 与 section 对不上时，以区块所在的分类为准。
-  const tab = section?.tab ?? parseBotDefaultsTab(hashQueryParam('tab'));
+  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab === 'memory' ? 'advanced' : requestedTab);
   // 不在该区块登记表里的配置项（手写 / 过期链接）当没给：落到区块本身，不误报「当前 Bot 不显示」。
   // 例外：迁移到 Oncall 区块的自动跟群 / 接待字段在不支持 Oncall 工作台的形态回退到 working-dir
   // 渲染，字段键仍要保留给行内落点查找。
@@ -1094,11 +1154,26 @@ export function resolveBotDefaultsTarget(
   // 整个区块从顶部露出（高的区块居中会把标题滚出屏幕）；分类栏和某一行居中。
   const sectionEl = section.tile ? findLabeledElement(tile, label(section.titleKey))?.closest<HTMLElement>('.bd-section') ?? tile : tile;
   if (!link.field) return { target: sectionEl, block: 'start', missing: null };
+  if (section.id === 'agent' && link.field === 'entryAgent.feishu') {
+    const group = sectionEl.querySelector<HTMLElement>('.bd-mention-group')
+      ?? doc.getElementById('bd-section-feishu-mention');
+    return { target: group ?? sectionEl, block: 'start', missing: null };
+  }
+  if (section.id === 'agent' && link.field === 'botDefaults.advancedDisclosureTitle') {
+    const body = sectionEl.querySelector<HTMLElement>('[data-bd-advanced-disclosure] .bd-disclosure-body');
+    return { target: body ?? sectionEl, block: 'start', missing: null };
+  }
   // 迁移字段在不支持 Oncall 工作台的形态下回退到 working-dir 时，仍按自动跟群 / 接待控件的
   // 形状（按钮 / 输入框 / aria-label、无规则时的新增按钮）查找落点。
   const automation = (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(section.id)
     || isOncallAutomationField(link.field);
-  const fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  let fieldLabel = findLabeledElement(sectionEl, label(link.field), automation);
+  if (!fieldLabel && (section.id === 'oncall-traces' || section.id === 'advanced-traces')) {
+    // A deep link can point to an input behind the scope selector or recording switch. Focus it without enrolling the bot.
+    fieldLabel = ((link.field === 'ocTrace.groupRegex' || link.field === 'ocTrace.includePrivate')
+      && findLabeledElement(sectionEl, label('ocTrace.scope')))
+      || findLabeledElement(sectionEl, label('ocTrace.record'));
+  }
   if (automation) {
     // When no rule exists yet, take the user to the action that creates one.
     const addRule = !fieldLabel && OWNER_GROUP_FOLLOW_RULE_FIELDS.has(link.field)
@@ -1125,11 +1200,22 @@ export function resolveBotDefaultsTarget(
   return { target: row, block: 'center', missing: null };
 }
 
-function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof useT>, provider: ProviderKind, align?: ScrollLogicalPosition): void {
+export function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof useT>, provider: ProviderKind, align?: ScrollLogicalPosition): void {
   const { target, block: resolvedBlock, missing, hint } = resolveBotDefaultsTarget(link, document, tr, provider);
   if (target) {
+    // 区块级深链的目标是外层格子；先展开它直接承载的高级工具，再处理字段目标的所有 details 祖先。
+    const Details = typeof HTMLDetailsElement === 'undefined' ? null : HTMLDetailsElement;
+    const isDetails = (element: HTMLElement) => element.tagName === 'DETAILS' || Boolean(Details && element instanceof Details);
+    const ownDisclosure = isDetails(target)
+      ? target as HTMLDetailsElement
+      : target.querySelector?.<HTMLDetailsElement>('[data-bd-advanced-tool]') ?? null;
+    if (ownDisclosure) ownDisclosure.open = true;
     for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+      if (isDetails(ancestor)) (ancestor as HTMLDetailsElement).open = true;
+    }
+    if (link.field === 'entryAgent.feishu' && target.classList.contains('bd-mention-group')) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
     }
     const block = align ?? resolvedBlock;
     // 分类与筛选栏在宽屏下吸顶：定位区块时要让开它，资料概览随正文滚走。
@@ -1200,8 +1286,90 @@ export function wecomDeepLinkStep(state: {
   return state.configSettled ? 'land' : 'wait';
 }
 
+export function isBotListHash(hash: string): boolean {
+  const queryIndex = hash.indexOf('?');
+  if (queryIndex === -1) return hash === BOT_DEFAULTS_HASH_PATH;
+  if (hash.slice(0, queryIndex) !== BOT_DEFAULTS_HASH_PATH) return false;
+  const params = new URLSearchParams(hash.slice(queryIndex + 1));
+  return !['bot', 'provider', 'tab', 'section', 'field', 'action', 'open'].some(key => params.has(key));
+}
+
+type BotDirectoryChoice = {
+  value: string;
+  label: string;
+  avatar: string;
+  subtitle: string;
+  searchTerms: string[];
+  status: 'online' | 'offline' | 'blocked';
+  statusText: string;
+  tags?: string[];
+  route: Parameters<typeof botDefaultsConfigHash>[0];
+  select(fromList?: boolean): void;
+};
+
+function BotDirectoryView({ choices, loading, errors, actions, enterBot }: {
+  choices: BotDirectoryChoice[];
+  loading: boolean;
+  errors: string[];
+  actions: ReactNode;
+  enterBot(item: BotDirectoryChoice): void;
+}) {
+  const tr = useT();
+  const [listQuery, setListQuery] = useState('');
+  const needle = listQuery.trim().toLocaleLowerCase();
+  const matches = choices.filter(item =>
+    [item.label, item.subtitle, ...item.searchTerms].some(term => term.toLocaleLowerCase().includes(needle)),
+  );
+
+  return <>
+    <div className="page-heading bd-dir-heading bd-dir-head">
+      <div className="bd-dir-title-wrap">
+        <h1>{tr('botDefaults.listTitle')}</h1>
+        <span className="bd-dir-count">{choices.length}</span>
+      </div>
+      <div className="bd-dir-actions">
+        <label className="bd-dir-search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+            <circle cx="11" cy="11" r="6" /><path d="m16 16 4 4" />
+          </svg>
+          <input type="search" data-input="botListSearch" value={listQuery}
+            aria-label={tr('botDefaults.listSearchPlaceholder')} placeholder={tr('botDefaults.listSearchPlaceholder')}
+            onChange={event => setListQuery(event.currentTarget.value)} />
+        </label>
+        {actions}
+      </div>
+    </div>
+    <div className="bd-dir-body">
+      {errors.map(error => <p key={error} role="alert" className="hint-warn">{error}</p>)}
+      {matches.length > 0 ? <div className="bd-inset-list bd-dir-list" data-bot-list>
+        {matches.map(item => <button type="button" key={item.value} className="bd-dir-row"
+          data-bot-list-row={item.value} onClick={() => enterBot(item)}>
+          <span className="bd-dir-row-left">
+            <span className="bd-dir-avatar"><Html html={item.avatar} /></span>
+            <span className="bd-dir-row-info">
+              <span className="bd-dir-row-name">{item.label}</span>
+              <span className="bd-dir-row-sub">{item.subtitle}</span>
+            </span>
+          </span>
+          <span className="bd-dir-row-right">
+            {item.tags?.map(tag => <span key={tag} className="bd-dir-tag">{tag}</span>)}
+            <span className={`bd-dir-status is-${item.status}`}>
+              <i className="bd-status-dot" aria-hidden="true" /><span>{item.statusText}</span>
+            </span>
+            <span className="bd-dir-enter">{tr('botDefaults.listEnter')} <span aria-hidden="true">›</span></span>
+          </span>
+        </button>)}
+      </div> : loading ? <LoadingState label={tr('common.loading')} />
+        : choices.length > 0 ? <p className="empty">{tr('botDefaults.listEmptyMatch')}</p>
+        : errors.length === 0 ? <p className="empty">{tr('botDefaults.listEmpty')}</p> : null}
+    </div>
+  </>;
+}
+
 export function BotDefaultsPage() {
   const tr = useT();
+  const dingtalkMigrationLink = hashQueryParam('provider') === 'dingtalk';
+  const [showBotList, setShowBotList] = useState(() => typeof location !== 'undefined' && isBotListHash(location.hash));
   const mountedRef = useRef(true);
   // Latest-wins guard: mount's first refresh() and bots.changed-triggered
   // refresh()es can overlap, so a slow earlier response must not clobber a
@@ -1216,10 +1384,6 @@ export function BotDefaultsPage() {
   const [reactionSaves, setReactionSaves] = useState(() => new Map<string, ReactionEmojiSaveState>());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const wecom = useWecomConnections();
-  const dingtalk = useDingtalkConnections();
-  const providerRoster = useProviderRoster();
-  const [choosingDingtalk, setChoosingDingtalk] = useState(() => hashQueryParam('provider') === 'dingtalk');
-  const [selectedDingtalkId, setSelectedDingtalkId] = useState<string | null>(() => hashQueryParam('provider') === 'dingtalk' ? hashQueryParam('bot') : null);
   const [wecomConfigGeneration,setWecomConfigGeneration]=useState(0);
   const [wecomReadyKey,setWecomReadyKey]=useState<string|null>(null);
   const pendingWecomSelectionRef = useRef<string | null>(null);
@@ -1253,8 +1417,23 @@ export function BotDefaultsPage() {
   // `#/bot-defaults?tab=<分类>&section=<区块>&field=<配置项>`（⌘K 全局搜索）：落在该分类 / 区块 /
   // 配置项并定位过去；显式指定的分类优先于「启动被拦的 Bot 自动切到高级」那条首次自动选择逻辑。
   // 消费一次后清掉参数。
+  const memoryDirty = useRef(false);
+  const memoryTabConfirmationPending = useRef(false);
+  const [memoryDraftRevision, setMemoryDraftRevision] = useState(0);
+  const confirmMemoryDiscard = () => confirm({
+    title: tr('botMemory.discard'), message: tr('botMemory.discardHint'), danger: true,
+    confirmLabel: tr('botMemory.discard'), cancelLabel: tr('botMemory.cancel'),
+  });
+  const backToBotList = async () => {
+    if (memoryDirty.current && !await confirmMemoryDiscard()) return;
+    if (!mountedRef.current) return;
+    memoryDirty.current = false;
+    // Unmount the memory panel's leave guard before the shell handles the hashchange.
+    flushSync(() => setShowBotList(true));
+    pushCurrentHash(BOT_DEFAULTS_HASH_PATH);
+  };
   const deepLinkRef = useRef<BotDefaultsDeepLink | null>(readBotDefaultsDeepLink());
-  const [activeTab, setActiveTab] = useState<BotDefaultsTab>(() => deepLinkRef.current?.tab ?? 'common');
+  const [activeTab, setActiveTab] = useState<BotDefaultsTab>(() => deepLinkRef.current?.tab ?? botDefaultsRouteTab(parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash)));
   const [filterQuery, setFilterQuery] = useState('');
   const [modifiedOnly, setModifiedOnly] = useState(false);
   const [summaryTarget, setSummaryTarget] = useState<BotDefaultsDeepLink | null>(null);
@@ -1283,12 +1462,28 @@ export function BotDefaultsPage() {
     const bot = currentQuery.bot ?? selectedAppId;
     replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
   };
-  const handleTabChange = (tab: BotDefaultsTab) => {
+  const leaveMemoryTab = (tab: BotDefaultsTab, proceed: () => void) => {
+    if (activeTab !== 'advanced' || tab === 'advanced' || !memoryDirty.current) {
+      proceed();
+      return;
+    }
+    if (memoryTabConfirmationPending.current) return;
+    memoryTabConfirmationPending.current = true;
+    return confirmMemoryDiscard().then(discard => {
+      if (!discard || !mountedRef.current) return;
+      memoryDirty.current = false;
+      setMemoryDraftRevision(revision => revision + 1);
+      proceed();
+    }).finally(() => { memoryTabConfirmationPending.current = false; });
+  };
+  const handleTabChange = (tab: BotDefaultsTab) => leaveMemoryTab(tab, () => {
+    if (tab === 'oncall') clearFilter();
     setSummaryTarget(null);
     setActiveTab(tab);
     persistTabToHash(tab);
-  };
+  });
   const handleOncallBack = () => {
+    setSummaryTarget(null);
     clearFilter();
     // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
     // hashchange 可能发生在新页面监听挂载之前，导致 ref 停在初始 false；token 仍随条目恢复。
@@ -1299,16 +1494,18 @@ export function BotDefaultsPage() {
       return;
     }
     // 深链直入 / 刷新 / 外部导航带来的 Oncall 条目：没有可信任的同页前驱，显式打开当前 Bot 配置页。
-    setActiveTab('common');
+    setActiveTab('overview');
     pushCurrentHash(botDefaultsConfigHash({ bot: selectedAppId }));
   };
   const locateSummary = (id: string, field: string | null = null) => {
     const section = findBotDefaultsSection(id);
     if (!section) return;
-    clearFilter();
-    setActiveTab(section.tab);
-    persistTabToHash(section.tab);
-    setSummaryTarget({ tab: section.tab, section, field });
+    return leaveMemoryTab(section.tab, () => {
+      clearFilter();
+      setActiveTab(section.tab);
+      persistTabToHash(section.tab);
+      setSummaryTarget({ tab: section.tab, section, field });
+    });
   };
 
   useEffect(() => {
@@ -1397,7 +1594,7 @@ export function BotDefaultsPage() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!pendingRevertDirectAppId || loading) return;
+    if (showBotList || !pendingRevertDirectAppId || loading) return;
     const target = bots.find(bot => bot.larkAppId === pendingRevertDirectAppId);
     setPendingRevertDirectAppId(null);
     // One-shot handoff: retain bot selection, but do not reopen a closed dialog
@@ -1405,26 +1602,31 @@ export function BotDefaultsPage() {
     clearHashQueryParam('action');
     if ((target?.transportMode === 'hosted' || target?.revertDirectPending === true)
       && ui.hostTerminal) setRevertDirectAppId(target.larkAppId);
-  }, [bots, loading, pendingRevertDirectAppId]);
+  }, [showBotList, bots, loading, pendingRevertDirectAppId]);
 
   useEffect(() => {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
       setSelectedWecomId(detail.connectionId);
       setSelectedAppId(null);
       setActiveTab('common');
     };
-    // Back/Forward 在同一路由内只改 query：tab 以 hash 为唯一事实源同步，缺省回到 common。
+    // Back/Forward 在同一路由内只改 query，由路由规则恢复当前 Bot 的分类。
     // 该监听与壳层的 hashchange 处理器并存；壳层对 bot-defaults 只做原地同步、不重挂页面。
     const syncTabFromHash = () => {
-      const tab = parseBotDefaultsTab(hashQueryParam('tab'));
-      setActiveTab(canonicalTab(tab));
+      setActiveTab(botDefaultsRouteTab(parseBotDefaultsHash(location.hash)));
     };
     const selectHash = () => {
+      const list = isBotListHash(location.hash);
+      setShowBotList(list);
+      if (list) {
+        memoryDirty.current = false;
+        setSummaryTarget(null);
+        setFilterQuery('');
+        setModifiedOnly(false);
+      }
       // 所有权绑定到具体历史条目，而不是易失的布尔：本次本页 push 的 Oncall 给当前条目打
       // history.state token；Back/Forward 恢复该条目时从 token 重新识别（Forward 回 Oncall
       // 后仍为自有），外部深链 / 跨页导航的条目无 token。这样第二次页内返回仍走 history.back()，
@@ -1444,9 +1646,8 @@ export function BotDefaultsPage() {
       setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
       if (provider === 'dingtalk') {
-        setChoosingDingtalk(true);
-        setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
+        setChoosingWecom(false);
         setSelectedAppId(null);
         syncTabFromHash();
         return;
@@ -1456,10 +1657,8 @@ export function BotDefaultsPage() {
         if (id) {
           selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
         } else {
-          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书/钉钉
+          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书
           // 选择并重启企微自动选择，不能保留陈旧的飞书 Bot，也不能让对账 effect 把 URL 改写成飞书。
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(null);
           setSelectedAppId(null);
           setSelectedWecomId(null);
           setChoosingWecom(true);
@@ -1468,11 +1667,11 @@ export function BotDefaultsPage() {
         return;
       }
       // A plain Lark deep link (or the bare defaults hash) must release the
-      // DingTalk/WeCom selection; otherwise a hashchange back to ?bot=<lark>
+      // WeCom selection; otherwise a hashchange back to ?bot=<lark>
       // keeps rendering the previously selected provider card.
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(null);
       setSelectedWecomId(null);
+      setChoosingWecom(false);
+      pendingWecomSelectionRef.current = null;
       const larkBotId = hashQueryParam('bot');
       if (larkBotId) setSelectedAppId(larkBotId);
       syncTabFromHash();
@@ -1484,9 +1683,9 @@ export function BotDefaultsPage() {
   }, []);
 
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
-  const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
+  const holdLarkSelection = dingtalkMigrationLink || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
-    if (holdLarkSelection) return;
+    if (showBotList || holdLarkSelection) return;
     if (loadError || loading) return;
     if (bots.length === 0) {
       if (selectedAppId !== null) setSelectedAppId(null);
@@ -1502,26 +1701,28 @@ export function BotDefaultsPage() {
         replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, { tab: 'advanced' }));
       }
     }
-  }, [bots, loadError, loading, selectedAppId, holdLarkSelection]);
+  }, [showBotList, bots, loadError, loading, selectedAppId, holdLarkSelection]);
 
   // 选中的飞书 Bot 必须始终落在当前历史条目上（replaceState，不新增栈条目）：
   // 这样切入 Oncall 再按浏览器 Back 时，回到的是进入前那个 Bot 的配置条目，而不是更早的页面。
-  // hashNonce 让外部 hashchange 把 ?bot 丢掉（⌘K 裸 tab 项 / 侧栏裸路由）后也能补回。
-  // 企微 / 钉钉沿用 provider 深链自己的选择语义，不在此同步。
+  // hashNonce 让外部 hashchange 把详情页的 ?bot 丢掉（⌘K 裸 tab 项）后也能补回。
+  // 企微沿用 provider 深链自己的选择语义，不在此同步。
   useEffect(() => {
-    if (choosingDingtalk || selectedDingtalkId !== null || choosingWecom || selectedWecomId !== null) return;
+    if (showBotList || (typeof location !== 'undefined' && isBotListHash(location.hash))) return;
+    if (dingtalkMigrationLink || choosingWecom || selectedWecomId !== null) return;
     if (!selectedAppId) return;
     const current = parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash);
-    if (current.bot === selectedAppId && !current.provider) return;
-    replaceCurrentHash(withBotDefaultsQuery(
-      typeof location === 'undefined' ? '' : location.hash,
-      { bot: selectedAppId, provider: null },
-    ));
-  }, [selectedAppId, hashNonce, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
+    if (current.bot !== selectedAppId || current.provider) {
+      replaceCurrentHash(withBotDefaultsQuery(
+        typeof location === 'undefined' ? '' : location.hash,
+        { bot: selectedAppId, provider: null },
+      ));
+    }
+  }, [showBotList, selectedAppId, hashNonce, dingtalkMigrationLink, choosingWecom, selectedWecomId]);
 
   const wecomConnections = wecom.connections;
   useEffect(() => {
-    if (wecom.loading || choosingDingtalk || selectedDingtalkId) return;
+    if (showBotList || dingtalkMigrationLink || wecom.loading) return;
     if (pendingWecomSelectionRef.current) {
       if (!wecomConnections.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
@@ -1536,24 +1737,15 @@ export function BotDefaultsPage() {
     }
     if (selectedWecomId && !wecomConnections.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
     if (!selectedWecomId && bots.length === 0 && wecomConnections.length) setSelectedWecomId(wecomConnections[0].id);
-  }, [bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
-  const dingtalkConnections = dingtalk.connections;
-  useEffect(() => {
-    if (dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
-    if (choosingDingtalk) {
-      if (dingtalk.error) return;
-      setChoosingDingtalk(false);
-      setSelectedDingtalkId(dingtalkConnections.find(row => row.id === selectedDingtalkId)?.id ?? dingtalkConnections[0]?.id ?? null);
-      return;
-    }
-    if (selectedDingtalkId && !dingtalkConnections.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
-    if (!selectedDingtalkId && !selectedWecomId && bots.length === 0 && wecomConnections.length === 0 && dingtalkConnections.length) {
-      setSelectedDingtalkId(dingtalkConnections[0].id);
-    }
-  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, dingtalkConnections, selectedDingtalkId, selectedWecomId, bots.length, wecomConnections.length]);
-  const selectedDingtalk = dingtalkConnections.find(row => row.id === selectedDingtalkId);
+  }, [showBotList, bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, dingtalkMigrationLink]);
   const selectedWecom = selectedWecomId ? wecomConnections.find(bot => bot.id === selectedWecomId) : undefined;
   const selectedBot = selectedAppId ? bots.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
+  const sidebarSelection = showBotList || dingtalkMigrationLink || choosingWecom || selectedWecomId
+    ? null : selectedBot?.larkAppId ?? null;
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+    window.dispatchEvent(new CustomEvent('botmux:bot-defaults-selection', { detail: sidebarSelection }));
+  }, [sidebarSelection, hashNonce]);
 
   // 记下当前显示的企业微信机器人；换成显示飞书机器人就清掉（见 lastShownWecomId）。
   useEffect(() => {
@@ -1564,12 +1756,12 @@ export function BotDefaultsPage() {
   // URL 上的 oncall 分类在当前 Bot 形态下不可用（国际版 Lark / apiOnly）时，回落到 common，
   // 避免 Back/Forward 到一个没有 Oncall tab 的 Bot 后停在空白分类。
   useEffect(() => {
-    if (activeTab !== 'oncall' || !selectedBot) return;
+    if (showBotList || activeTab !== 'oncall' || !selectedBot) return;
     if (selectedBot.apiOnly || selectedBot.brand === 'lark') {
       setActiveTab('common');
       replaceCurrentHash(withBotDefaultsQuery(location.hash, { tab: 'common' }));
     }
-  }, [activeTab, selectedBot]);
+  }, [showBotList, activeTab, selectedBot]);
 
   const wecomConfigurationKey=selectedWecom?`${selectedWecom.id}:${wecomConfigGeneration}`:null;
   const onWecomConfigurationReady=useCallback(()=>setWecomReadyKey(wecomConfigurationKey),[wecomConfigurationKey]);
@@ -1579,7 +1771,7 @@ export function BotDefaultsPage() {
   // 带 provider=wecom 的深链由下一个 effect 处理。
   useEffect(() => {
     const link = deepLinkRef.current;
-    if (!link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
+    if (showBotList || !link || wecomLink || dingtalkMigrationLink) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
     // 企业微信 Bot 渲染出来就落在企业微信卡片上，否则是飞书卡片。
@@ -1595,7 +1787,7 @@ export function BotDefaultsPage() {
       tab: targetLink.tab,
     }));
     window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
-  }, [selectedBot,selectedWecom?.id,wecomReadyKey,wecomConfigurationKey]);
+  }, [showBotList, selectedBot,selectedWecom?.id,wecomReadyKey,wecomConfigurationKey]);
 
   // 用户在名单里点了别的机器人：带 provider=wecom 打开时的自动选择和还没落点的深链都作废（不跳、不提示）。
   // 不是带 provider=wecom 打开的，什么也不做。
@@ -1611,7 +1803,7 @@ export function BotDefaultsPage() {
   // 或 onConfigurationFailed 报回当前这张卡的 key）；放弃时和落点一样清掉参数，只是不跳。
   useEffect(() => {
     const link = deepLinkRef.current;
-    if (!link || !wecomLink) return;
+    if (showBotList || !link || !wecomLink) return;
     const step = wecomDeepLinkStep({
       choosing: choosingWecom,
       tabChanged: activeTab !== link.tab,
@@ -1637,7 +1829,7 @@ export function BotDefaultsPage() {
       tab: targetLink.tab,
     }));
     window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
-  }, [wecomLink, choosingWecom, activeTab, selectedWecom?.id, selectedBot, wecomReadyKey, wecomFailedKey, wecomConfigurationKey]);
+  }, [showBotList, wecomLink, choosingWecom, activeTab, selectedWecom?.id, selectedBot, wecomReadyKey, wecomFailedKey, wecomConfigurationKey]);
 
   const patchBot = useCallback<PatchBot>((appId, patch) => {
     setBots(rows => rows.map(bot => {
@@ -1786,10 +1978,10 @@ export function BotDefaultsPage() {
   }
 
   const reload = async () => {
+    if (memoryDirty.current && !await confirmMemoryDiscard()) return;
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
     wecom.onRefresh();
-    void dingtalk.onRefresh();
     try {
       await refresh(true);
     } finally {
@@ -1797,54 +1989,53 @@ export function BotDefaultsPage() {
     }
   };
 
-  const botChoices = [
-    ...dingtalkConnections.map(bot => {
-      const name = dingtalkConnectionLabel(bot, tr);
+  const botChoices: (BotDirectoryChoice & { detail: string; hint: string; leading: ReactNode })[] = [
+    ...wecomConnections.map(bot => {
+      const avatar = botAvatarHtml({ name: bot.label, size: 'sm' });
       return {
-        value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
-        hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
-        searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
-        avatar: botAvatarHtml({ name, size: 'sm' }),
-        select() {
-          userTookOverWecomLink();
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(bot.id);
-          setSelectedWecomId(null);
-          setSelectedAppId(null);
-        },
-      };
-    }),
-    ...wecomConnections.map(bot => ({
-      value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
-      hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
-      searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
-      avatar: botAvatarHtml({ name: bot.label, size: 'sm' }),
+        value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
+        route: { bot: bot.id, provider: 'wecom' },
+        subtitle: tr('provider.wecom'),
+        status: (bot.stateWriteFailure ? 'blocked' : bot.connection === 'connected' ? 'online' : 'offline') as BotDirectoryChoice['status'],
+        statusText: wecomRosterStateText(bot, tr),
+        hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
+        searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
+        avatar,
+        leading: <Html html={avatar} />,
       select() {
         if (bot.id !== selectedWecomId) userTookOverWecomLink();
-        setChoosingDingtalk(false);
-        setSelectedDingtalkId(null);
         setSelectedWecomId(bot.id);
         setSelectedAppId(null);
       },
-    })),
+      };
+    }),
     ...(loadError ? [] : bots).map(bot => {
       const name = bot.botName ?? bot.larkAppId;
       const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
+      const engine = selectedCliOption(cliState.options, cli)?.label ?? cli.replace(/^cli_/, '');
       const platform = tr(bot.apiOnly ? 'botDefaults.localBot' : 'provider.lark');
       const status = tr(bot.startupBlocked ? 'botDefaults.startupBlockedBadge' : bot.online === false ? 'botDefaults.offlineBadge' : 'botDefaults.metaOnline');
+      const avatar = botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' });
       return {
         value: `lark:${bot.larkAppId}`, label: name, detail: cli,
         hint: `${platform} · ${cli} · ${status} · ${bot.larkAppId}`,
-        searchTerms: [bot.larkAppId, cli, platform, 'lark'],
-        avatar: botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' }),
-        select() {
+        route: { bot: bot.larkAppId },
+        subtitle: [engine, bot.model].filter(Boolean).join(' · ') || platform,
+        status: (bot.startupBlocked ? 'blocked' : bot.online === false ? 'offline' : 'online') as BotDirectoryChoice['status'],
+        statusText: status,
+        tags: [
+          ...(bot.compiledWiki?.root ? [tr('botDefaults.listMemoryOn')] : []),
+          ...(bot.defaultOncall?.enabled ? [tr('botDefaults.listOncallOn')] : []),
+        ],
+        searchTerms: [bot.larkAppId, cli, platform, 'lark', 'feishu'],
+        avatar,
+        leading: <Html html={avatar} />,
+        select(fromList = false) {
           userTookOverWecomLink();
-          setChoosingDingtalk(false);
-          setSelectedDingtalkId(null);
           setSelectedWecomId(null);
           setSummaryTarget(null);
           setSelectedAppId(bot.larkAppId);
-          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') {
+          if (!fromList && bot.startupBlocked?.reason === 'quota_fallback_cycle') {
             // 与自动选择路径一致：Advanced 作为确定性落点写入历史条目，Back 才能还原。
             setActiveTab('advanced');
             replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, {
@@ -1855,20 +2046,96 @@ export function BotDefaultsPage() {
       };
     }),
   ];
-  const selectedChoice = botChoices.find(choice => choice.value === (selectedDingtalkId
-    ? `dingtalk:${selectedDingtalkId}` : selectedWecomId ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+  const enterBot = (item: BotDirectoryChoice) => {
+    item.select(true);
+    setActiveTab(item.route?.provider ? 'common' : 'overview');
+    setShowBotList(false);
+    pushCurrentHash(botDefaultsConfigHash(item.route));
+  };
+  const selectedChoice = botChoices.find(choice => choice.value === (selectedWecomId
+    ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+
+  const fusedHeading = !showBotList
+    && !selectedWecom && !choosingWecom && !loadError && !!selectedBot && !selectedBot.error
+    && (!loading || activeTab === 'advanced' || memoryDirty.current);
+  const refreshButton = <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />;
+  const cloneMenu = ui.authed && bots.length > 0 ? (
+    <DropdownMenu<string>
+      className="clone-bot-menu"
+      ariaLabel={tr('botOnboarding.clone')}
+      disabled={onboardingBusy}
+      label={tr('botOnboarding.clone')}
+      value=""
+      options={bots.map(bot => ({
+        value: bot.larkAppId,
+        label: `${bot.botName ?? bot.larkAppId} · ${displayCliId(bot, cliIdOf(bot.larkAppId))}`,
+      }))}
+      onChange={sourceAppId => {
+        setOnboardingBusy(true);
+        // 把源 Bot 的 CLI / 目录 / model 一并带进弹窗预填：克隆时后端会用
+        // 源 Bot 覆盖这几项，表单必须显示真正会生效的值，否则用户白填。
+        // 映射规则（含目录两种互斥形态）见 cloneSourceDefaultsFrom。
+        const sourceDefaults = cloneSourceDefaultsFrom(
+          bots.find(bot => bot.larkAppId === sourceAppId),
+        );
+        void openBotOnboarding(sourceAppId, sourceDefaults).finally(() => setOnboardingBusy(false));
+      }}
+    />
+  ) : null;
+  const headingActions = <>{refreshButton}{cloneMenu}
+    {showBotList && ui.authed ? (
+      <CreateActionButton
+        className="page-primary-action add-bot-btn"
+        disabled={onboardingBusy}
+        onClick={() => {
+          setOnboardingBusy(true);
+          void openBotOnboarding().finally(() => setOnboardingBusy(false));
+        }}
+      >
+        {tr('botOnboarding.add')}
+      </CreateActionButton>
+    ) : null}
+  </>;
+
+  const backButton = <button type="button" className="bd-back-btn" data-action="back-to-bot-list"
+    onClick={() => void backToBotList()}>
+    <span aria-hidden="true">←</span>
+    <span>{tr('botDefaults.backToList')}</span>
+  </button>;
+  const botSelector = <DropdownMenu<string>
+    id="bd-bot-selector" className="bd-bot-selector"
+    ariaLabel={tr('botDefaults.selectBot')}
+    value={selectedChoice?.value ?? ''}
+    label={fusedHeading ? tr('botDefaults.switchBot') : selectedChoice ? <span className="bd-bot-choice">
+      <Html html={selectedChoice.avatar} />
+      <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
+    </span> : tr(loading || choosingWecom ? 'common.loading' : 'botDefaults.selectBot')}
+    disabled={botChoices.length === 0}
+    options={botChoices}
+    searchable searchPlaceholder={tr('botDefaults.search')}
+    searchEmptyLabel={tr('botDefaults.empty')}
+    onChange={async value => {
+      if (value === selectedChoice?.value) return;
+      if (memoryDirty.current && !await confirmMemoryDiscard()) return;
+      if (!mountedRef.current) return;
+      memoryDirty.current = false;
+      const choice = botChoices.find(item => item.value === value);
+      if (!choice) return;
+      choice.select();
+      if (dingtalkMigrationLink) replaceCurrentHash(botDefaultsConfigHash(choice.route));
+      if (choice.route?.provider && activeTab === 'overview') setActiveTab('common');
+    }}
+  />;
 
   let detail: ReactNode;
-  if (selectedDingtalk) {
-    detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
-  } else if (choosingDingtalk) {
-    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : <LoadingState label={tr('common.loading')} />;
+  if (dingtalkMigrationLink) {
+    detail = <DingtalkMigrationCard />;
   } else if (selectedWecom) {
     detail = <WecomBotDefaultsCard key={`${selectedWecom.id}:${wecomConfigGeneration}`} shared={BOT_PROFILE_SHARED_PARTS} connection={selectedWecom} onConfigurationReady={onWecomConfigurationReady} onConfigurationFailed={wecomLink ? onWecomConfigurationFailed : undefined} cliState={cliState} activeTab={activeTab} onTabChange={setActiveTab} onRefresh={wecom.onRefresh} onAction={wecom.onAction} pending={wecom.pending.has(selectedWecom.id)} error={wecom.error}/>;
   } else if (choosingWecom) {
     // 带 provider=wecom 打开：定下选哪个企业微信机器人之前先等着，不先显示飞书机器人。
     detail = <LoadingState label={tr('common.loading')} />;
-  } else if (loading) {
+  } else if (loading && !(selectedBot && (activeTab === 'advanced' || memoryDirty.current))) {
     // 只等飞书名单：企业微信名单慢或失败都不挡飞书机器人首屏。
     detail = <LoadingState label={tr('common.loading')} />;
   } else if (loadError) {
@@ -1880,12 +2147,14 @@ export function BotDefaultsPage() {
     );
   } else if (bots.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
-    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
+    detail = wecom.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
     detail = (
       <BotDefaultsCard
         key={`${selectedBot.larkAppId}:${profileRoleVersion}`}
         bot={selectedBot}
+        memoryDirty={memoryDirty}
+        memoryDraftRevision={memoryDraftRevision}
         bots={bots}
         cliState={cliState}
         patchBot={patchBot}
@@ -1897,9 +2166,15 @@ export function BotDefaultsPage() {
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         oncallTarget={summaryTarget ?? deepLinkRef.current}
-        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
+        selectOncallBot={(id, oncallPage) => {
+          const section = oncallPage === 'traces' ? findBotDefaultsSection('oncall-traces') : null;
+          setSummaryTarget(section ? { tab: 'oncall', section, field: null } : null);
+          clearFilter();
+          setSelectedAppId(id);
+        }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
+        pageTop={fusedHeading ? { backButton, botSelector, actions: <>{cloneMenu}{refreshButton}</> } : undefined}
         onTabChange={handleTabChange}
         onBackFromOncall={handleOncallBack}
         onLocate={locateSummary}
@@ -1917,68 +2192,25 @@ export function BotDefaultsPage() {
     detail = null;
   }
 
+  if (showBotList) {
+    const errors = [
+      ...(loadError ? [tr('botDefaults.listLoadError')] : []),
+      ...(wecom.error ? [wecom.error] : []),
+    ];
+    return <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
+      <BotDirectoryView choices={botChoices} loading={loading || wecom.loading}
+        errors={errors} actions={headingActions} enterBot={enterBot} />
+    </section></WorkspaceAgentsDialogHost>;
+  }
+
   return (
     <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
-      <div className="page-heading">
+      {!fusedHeading && <div className="page-heading">
         <div className="bd-heading-title">
-          <h1>{tr('botDefaults.title')}</h1>
-          <DropdownMenu<string>
-            id="bd-bot-selector" className="bd-bot-selector"
-            ariaLabel={tr('botDefaults.selectBot')}
-            value={selectedChoice?.value ?? ''}
-            label={selectedChoice ? <span className="bd-bot-choice">
-              <Html html={selectedChoice.avatar} />
-              <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
-            </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
-            disabled={botChoices.length === 0}
-            options={botChoices}
-            searchable searchPlaceholder={tr('botDefaults.search')}
-            searchEmptyLabel={tr('botDefaults.empty')}
-            onChange={value => botChoices.find(choice => choice.value === value)?.select()}
-          />
+          {backButton}{botSelector}
         </div>
-        <div className="page-heading-actions">
-          <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />
-          {ui.authed && bots.length > 0 ? (
-            <DropdownMenu<string>
-              className="clone-bot-menu"
-              ariaLabel={tr('botOnboarding.clone')}
-              disabled={onboardingBusy}
-              label={tr('botOnboarding.clone')}
-              value=""
-              options={bots.map(bot => ({
-                value: bot.larkAppId,
-                label: `${bot.botName ?? bot.larkAppId} · ${displayCliId(bot, cliIdOf(bot.larkAppId))}`,
-              }))}
-              onChange={sourceAppId => {
-                setOnboardingBusy(true);
-                // 把源 Bot 的 CLI / 目录 / model 一并带进弹窗预填：克隆时后端会用
-                // 源 Bot 覆盖这几项，表单必须显示真正会生效的值，否则用户白填。
-                // 映射规则（含目录两种互斥形态）见 cloneSourceDefaultsFrom。
-                const sourceDefaults = cloneSourceDefaultsFrom(
-                  bots.find(bot => bot.larkAppId === sourceAppId),
-                );
-                void openBotOnboarding(sourceAppId, sourceDefaults).finally(() => setOnboardingBusy(false));
-              }}
-            />
-          ) : null}
-          {ui.authed ? (
-            <CreateActionButton
-              className="page-primary-action add-bot-btn"
-              disabled={onboardingBusy}
-              onClick={() => {
-                setOnboardingBusy(true);
-                void openBotOnboarding().finally(() => setOnboardingBusy(false));
-              }}
-            >
-              {tr('botOnboarding.add')}
-            </CreateActionButton>
-          ) : null}
-        </div>
-      </div>
-      {dingtalk.error ? <div className="bd-page-utilities">
-        <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p>
-      </div> : null}
+        <div className="page-heading-actions">{headingActions}</div>
+      </div>}
       <div className="bd-layout">
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
@@ -2190,13 +2422,16 @@ export function BotRuntimeStatus(props: {
 
 type OncallSummaryState = { tone: 'ready' | 'warn'; value: string };
 
-function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsOncall: boolean; oncallStatus?: OncallSummaryState; onLocate(id: string, field?: string): void }) {
+function BotDefaultsSummary(props: { compact?: boolean; bot: BotDefaultsRow; cli: string; cliLabel?: string; supportsOncall: boolean; oncallStatus?: OncallSummaryState; onLocate(id: string, field?: string): void }) {
   const tr = useT();
   const summary = botEffectiveSummary(props.bot, props.cli);
   const model = summary.autoModel ? tr('botDefaults.summaryAutoModel') : summary.model;
   const entries = [
     { id: 'agent', section: 'agent', label: tr('botDefaults.summaryAgent'),
-      value: [summary.cli, model ?? tr('botDefaults.summaryDefault')].filter(Boolean).join(' · '), active: Boolean(model) },
+      value: props.compact && props.cliLabel && !model
+        ? tr('botDefaults.overviewDefaultEngineModel', { cli: props.cliLabel })
+        : [props.cliLabel ?? summary.cli, model ?? tr('botDefaults.summaryDefault')].filter(Boolean).join(' · '),
+      active: Boolean(model) },
     { id: 'directory', section: 'working-dir', label: tr('botDefaults.summaryWorkingDir'),
       value: tr(`botDefaults.summaryDirectory.${summary.workingDirMode}`), active: summary.workingDirMode !== 'manual' },
     { id: 'sandbox', section: 'sandbox', label: tr('botDefaults.sectionSandbox'),
@@ -2217,19 +2452,206 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
         : tr('botDefaults.summaryOn'),
       active: summary.followEnabled },
   ];
-  return <div className="bd-summary-strip" data-bd-summary-strip role="group" aria-label={tr('botDefaults.summaryLabel')}>
-    {entries.map(entry => <button type="button" key={entry.id} data-bd-summary={entry.id}
-      className={entry.warning ? 'oncall-v2-summary-warn' : entry.active ? 'is-active' : undefined} title={entry.value} disabled={entry.disabled}
+  return <div className="bd-summary-strip bd-summary-inline" data-bd-summary-strip role="group" aria-label={tr('botDefaults.summaryLabel')}>
+    {entries.map((entry, index) => <button type="button" key={entry.id} data-bd-summary={entry.id}
+      className={entry.warning ? 'oncall-v2-summary-warn' : entry.active ? 'is-active' : undefined} title={entry.value} aria-label={props.compact ? `${entry.label} · ${entry.value}` : undefined} disabled={entry.disabled}
       onClick={() => props.onLocate(entry.section, entry.field)}>
-      <span className="bd-summary-label">{entry.label}</span>
+      {index > 0 && <span className="bd-oncall-divider" aria-hidden="true" />}
+      {(!props.compact || (entry.id !== 'agent' && entry.id !== 'directory')) && <span className="bd-summary-label">{entry.label}</span>}
       <span className="bd-summary-value"><i aria-hidden="true" /><span>{entry.value}</span></span>
     </button>)}
   </div>;
 }
 
+const OVERVIEW_ICONS = {
+  sandbox: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />,
+  cards: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 9h10M7 13h6" /></>,
+  oncall: <><circle cx="12" cy="12" r="9" /><path d="M12 8v4l3 2" /></>,
+  mention: <><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" /></>,
+};
+
+export function BotOverviewPanel(props: {
+  bot: BotDefaultsRow;
+  cliLabel: string;
+  active: boolean;
+  supportsOncall: boolean;
+  locked?: boolean;
+  patchBot: PatchBot;
+  putCardPref: (patch: CardPrefPatch) => Promise<JsonResponse>;
+  onTabChange(tab: BotDefaultsTab): void;
+  onLocate(id: string, field?: string): void;
+}) {
+  const tr = useT();
+  const { bot, supportsOncall, onTabChange, onLocate } = props;
+  const base = '/api/bots/' + encodeURIComponent(bot.larkAppId);
+  const [role, setRole] = useState<{ text: string; mode: RoleInjectMode }>();
+  const [mention, setMention] = useState<{ configured: boolean; aliases: number }>();
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const saving = useRef(false);
+  useEffect(() => {
+    if (!props.active) return;
+    let current = true;
+    void sendJson('GET', `/api/team/local-bots/${encodeURIComponent(bot.larkAppId)}/role`).then(({ ok, body }) => {
+      if (current && ok && body?.ok) setRole({
+        text: typeof body.role === 'string' ? body.role : '',
+        mode: isRoleInjectMode(body.injectMode) ? body.injectMode : 'every',
+      });
+    }).catch(() => {});
+    if (!bot.apiOnly) {
+      void sendJson('GET', base + '/feishu-mention-agent').then(({ ok, body }) => {
+        if (current && ok && body?.agent !== undefined) {
+          const aliases = Array.isArray(body.aliases) ? body.aliases.length : 0;
+          setMention({ configured: Boolean(body.agent) || aliases > 0, aliases });
+        }
+      }).catch(() => {});
+    }
+    return () => { current = false; };
+  }, [props.active, base, bot.apiOnly, bot.larkAppId]);
+
+  const summary = botEffectiveSummary(bot);
+  const sandbox = summary.sandbox !== 'off';
+  const cards = bot.disableStreamingCard !== true;
+  const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
+  const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
+  const openMention = () => onLocate('agent', 'entryAgent.feishu');
+  const advancedCount = agentAdvancedModifiedCount(bot);
+
+  async function save(id: string, request: () => Promise<JsonResponse>, onSaved?: (body: any) => void) {
+    if (saving.current) return;
+    saving.current = true;
+    try {
+      await saveBotField({
+        request, strict: id !== 'cards', onSaved, setStatus, setBusy,
+        saved: tr('roles.saved'), errorText: res => configErrorText(res, tr),
+      });
+    } finally {
+      saving.current = false;
+    }
+  }
+
+  function toggleSandbox() {
+    if (props.locked || bot.cliId === 'riff' || bot.localSandboxApplies === false
+      || bot.sandboxCapable === false || bot.sandboxEnvForce || bot.readIsolation) return openSandbox();
+    const mode = sandbox ? 'off' : 'oncall';
+    return save('sandbox', () => sendJson('PUT', base + '/sandbox', { mode }), body => {
+      props.patchBot(bot.larkAppId, {
+        sandbox: body.sandbox === true, sandboxMode: body.mode ?? mode, effectiveSandboxMode: null,
+      });
+    });
+  }
+
+  const quick = [
+    {
+      id: 'agent', label: tr('botDefaults.overviewEngine'),
+      value: [props.cliLabel, summary.autoModel ? tr('botDefaults.summaryAutoModel') : summary.model ?? tr('botDefaults.overviewFollowsDefault')].filter(Boolean).join(' · '),
+      detail: tr('botDefaults.overviewModelHint'), action: tr('botDefaults.overviewAdjust'),
+    },
+    {
+      id: 'working-dir', label: tr('botDefaults.overviewDirectory'), action: tr('botDefaults.overviewModify'),
+      value: tr(summary.workingDirMode === 'oncall' ? 'botDefaults.overviewDirOncall'
+        : summary.workingDirMode === 'default' ? 'botDefaults.overviewDirFixed' : 'botDefaults.overviewDirManual'),
+      detail: (summary.workingDirMode === 'oncall' ? bot.defaultOncall?.workingDir : bot.defaultWorkingDir)?.trim()
+        || tr(summary.workingDirMode === 'oncall' ? 'botDefaults.overviewDirOncallHint' : 'botDefaults.overviewDirManualHint'),
+    },
+    {
+      id: 'role', label: tr('botDefaults.overviewRole'), action: tr('botDefaults.overviewEdit'),
+      value: tr((role?.text ?? bot.teamRole)?.trim() ? 'botDefaults.overviewRoleSet'
+        : role || typeof bot.teamRole === 'string' ? 'botDefaults.overviewRoleUnset' : 'botDefaults.overviewRoleUnknown'),
+      detail: tr(role?.mode === 'once' ? 'roles.injectModeOnce' : role?.mode === 'compact' ? 'roles.injectModeCompact'
+        : role ? 'roles.injectModeEvery' : 'roles.injectModeLabel'),
+    },
+  ];
+
+  const rows = [
+    { id: 'sandbox', label: tr('botDefaults.capSandbox'), description: tr('botDefaults.capSandboxDesc'),
+      on: sandbox, status: tr(summary.sandbox === 'scratch' ? 'botDefaults.sandboxModeScratch'
+        : sandbox ? 'botDefaults.sandboxModeOncall' : 'botDefaults.sandboxModeOff'),
+      link: tr('botDefaults.overviewPermissionSettings'), open: openSandbox, toggle: toggleSandbox },
+    { id: 'cards', label: tr('botDefaults.capCards'), description: tr('botDefaults.capCardsDesc'),
+      on: cards, status: cards ? tr(bot.replyCardMode === 'unified' ? 'botDefaults.capCardsUnified' : 'botDefaults.capCardsStandard') : undefined,
+      link: tr('botDefaults.overviewCardStyle'), open: () => onTabChange('cards'),
+      toggle: () => save('cards', () => props.putCardPref({ disableStreamingCard: cards })) },
+    { id: 'oncall', label: tr('botDefaults.capOncall'), description: tr('botDefaults.capOncallDesc'),
+      on: Boolean(bot.defaultOncall?.enabled), link: tr('botDefaults.overviewOpenOncall'), open: openOncall },
+    { id: 'mention', label: tr('botDefaults.overviewMention'), description: tr('botDefaults.overviewMentionDesc'),
+      on: mention?.configured || bot.p2pMode === 'topic',
+      status: mention ? tr(mention.configured ? 'botDefaults.overviewMentionConfigured' : 'botDefaults.overviewMentionInherited', { count: mention.aliases }) : undefined,
+      link: tr('botDefaults.overviewConfigureMention'), open: openMention },
+  ] satisfies Array<{
+    id: keyof typeof OVERVIEW_ICONS; label: string; description: string; on: boolean; status?: string;
+    link: string; open(): void; toggle?(): void;
+  }>;
+
+  return <div className="bd-overview-panel" data-bd-overview>
+    <div className="bd-sec-label"><span>{tr('botDefaults.overviewBasics')}</span><span className="bd-sec-hint">{tr('botDefaults.overviewBasicsHint')}</span></div>
+    <div className="bd-quick-strip" data-bd-quick-strip>
+      {quick.map(item => <div className="bd-qs-cell" key={item.id}>
+        <div>
+          <div className="bd-qs-k">{item.label}</div>
+          <div className="bd-qs-v">{item.value}</div>
+          <div className="bd-qs-sub">{item.detail}</div>
+        </div>
+        <button type="button" className="bd-link-act" data-action={`overview-jump-${item.id}`} onClick={() => onLocate(item.id)}>{item.action} ›</button>
+      </div>)}
+    </div>
+    <div className="bd-sec-label"><span>{tr('botDefaults.capGroupTitle')}</span><span className="bd-sec-hint">{tr('botDefaults.overviewCapabilitiesHint')}</span></div>
+    <div className="bd-cap-surface" data-bd-cap-surface>
+      {rows.map(row => <div key={row.id} className="bd-cap-cell" data-bd-cap={row.id}>
+        <div className="bd-cap-head">
+          <div className="bd-cap-title-group">
+            <span className="bd-mono-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">{OVERVIEW_ICONS[row.id]}</svg></span>
+            <div><div className="bd-cap-name">{row.label}</div><div className="bd-cap-desc">{row.description}</div></div>
+          </div>
+          <button type="button" role="switch" aria-label={row.label} aria-checked={row.on}
+            className={row.on ? 'bd-ios-switch is-on' : 'bd-ios-switch'}
+            disabled={busy && !!row.toggle} onClick={row.toggle ?? row.open}><span className="bd-ios-knob" /></button>
+        </div>
+        <div className="bd-cap-foot">
+          <span className="bd-cap-meta"><i className={row.on ? 'bd-meta-dot' : 'bd-meta-dot is-off'} aria-hidden="true" />{row.status ?? tr(row.on ? 'botDefaults.capOn' : 'botDefaults.capOff')}</span>
+          <button type="button" className="bd-link-act" onClick={row.open}>{row.link} ›</button>
+        </div>
+      </div>)}
+    </div>
+    {status && <StatusSpan status={status} />}
+    <button type="button" className="bd-disclosure-bar" data-action="overview-open-advanced"
+      onClick={() => advancedCount ? onLocate('agent', 'botDefaults.advancedDisclosureTitle') : onTabChange('advanced')}>
+      <span className="bd-disclosure-left">
+        <span>› {tr('botDefaults.advancedDisclosureTitle')}</span>
+        <span className="bd-pill-muted">{advancedCount ? tr('botDefaults.overviewCustomized', { count: advancedCount }) : tr('botDefaults.overviewCollapsed')}</span>
+      </span>
+      <span className="bd-link-act">{tr('botDefaults.overviewExpand')}</span>
+    </button>
+  </div>;
+}
+
+function AdvancedToolDisclosure(props: {
+  id: string;
+  title: ReactNode;
+  on: boolean;
+  onLabel: string;
+  offLabel: string;
+  children: ReactNode | ((open: boolean) => ReactNode);
+}) {
+  const [open, setOpen] = useState(false);
+  return <details open={open} data-bd-advanced-tool={props.id} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="bd-advanced-tool-summary">
+      {props.title}
+      <span className={`bd-inset-row-status${props.on ? ' is-active' : ''}`} data-enabled={props.on}>
+        <i aria-hidden="true" />{props.on ? props.onLabel : props.offLabel}
+      </span>
+    </summary>
+    <div className="bd-advanced-tool-body">
+      {typeof props.children === 'function' ? props.children(open) : props.children}
+    </div>
+  </details>;
+}
+
 export function BotDefaultsCard(props: {
+  memoryDirty?: { current: boolean };
+  memoryDraftRevision?: number;
   oncallTarget?: BotDefaultsDeepLink | null;
-  selectOncallBot?(appId: string): void;
+  selectOncallBot?(appId: string, oncallPage?: OncallWorkbenchPage): void;
   bot: BotDefaultsRow;
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
@@ -2241,6 +2663,7 @@ export function BotDefaultsCard(props: {
   refreshBot?(): void;
   brandEnabled: boolean;
   activeTab: BotDefaultsTab;
+  pageTop?: { backButton: ReactNode; botSelector: ReactNode; actions: ReactNode };
   onTabChange(tab: BotDefaultsTab): void;
   /** Oncall 工作台左上角「← Bot 配置」：与浏览器 Back 同语义，深链直入时回配置路由。 */
   onBackFromOncall?(): void;
@@ -2262,15 +2685,24 @@ export function BotDefaultsCard(props: {
   const caps = botProfileCapabilities('lark');
   const sectionProps = botProfileSectionProps(caps);
   const supportsOncall = !bot.apiOnly && bot.brand !== 'lark';
+  const supportsCompiledWiki = Boolean(caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')));
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
+  const [memoryEnabled, setMemoryEnabled] = useState(Boolean(bot.compiledWiki?.root));
+  // 仅切换 Bot 时用本地覆盖初值占位；保存/清除目录覆盖后的真实生效状态由
+  // BotMemoryPanel 重新拉取 /memory 后经 onEnabledChange 回传（含继承全局记忆），
+  // 不能在这里按 compiledWiki.root 乐观覆盖，否则清除覆盖后会把「继承全局仍开启」误显成关闭。
+  useEffect(() => setMemoryEnabled(Boolean(bot.compiledWiki?.root)), [bot.larkAppId]);
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackReviewerWarnings, setFeedbackReviewerWarnings] = useState<FeedbackReviewerWarnings>();
   const feedbackProps = {
     bot, patchBot, savePending: feedbackSaving, setSavePending: setFeedbackSaving,
     reviewerWarnings: feedbackReviewerWarnings, onReviewerWarnings: setFeedbackReviewerWarnings,
   };
-  const activeTab = tabs.includes(props.activeTab) ? props.activeTab : tabs[0];
+  const activeTab = tabs.includes(props.activeTab) ? props.activeTab : 'common';
+  // Oncall 工作台是整幅工作台视图（自带面包屑/吸顶栏与 Agent 锁定提示），
+  // Bot 档案级横幅不能露在它顶栏上方；切回配置页签时照常渲染。
+  const showProfileBanners = activeTab !== 'oncall';
   const oncallPanel = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (activeTab !== 'oncall') return;
@@ -2281,12 +2713,15 @@ export function BotDefaultsCard(props: {
   }, [activeTab, bot.larkAppId]);
   const name = bot.botName ?? bot.larkAppId;
   const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
+  const cliLabel = selectedCliOption(cliState.options, cli)?.label ?? cli;
   const modifiedIds = useMemo(() => props.modifiedOnly ? botModifiedSectionIds(bot) : null, [props.modifiedOnly, bot]);
   const filterForTab = (tab: BotDefaultsTab): BotDefaultsFilter => ({
     query: tab === props.activeTab ? props.filterQuery : '',
     modifiedIds: tab === props.activeTab ? modifiedIds : null,
     onClear: props.onClearFilter,
   });
+
+  const commonFilter = filterForTab('common');
 
   const cardPrefsUrl = `/api/bots/${encodeURIComponent(bot.larkAppId)}/card-prefs`;
   const putCardPref = useCallback(async (patch: CardPrefPatch): Promise<JsonResponse> => {
@@ -2321,67 +2756,86 @@ export function BotDefaultsCard(props: {
       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.2" /><path d="m10 10 3.2 3.2" /></svg>
       <input type="search" id="bot-defaults-filter" data-input="botDefaultsFilter" aria-label={tr('botDefaults.filterPlaceholder')}
         placeholder={tr('botDefaults.filterPlaceholder')} value={props.filterQuery}
-        onChange={event => props.onFilterQuery(event.currentTarget.value)} />
+        onChange={event => {
+          const query = event.currentTarget.value;
+          props.onFilterQuery(query);
+          if (activeTab === 'overview' && query.trim()) props.onTabChange('common');
+        }} />
     </label>
     <button type="button" data-action="bot-defaults-modified-only" aria-pressed={props.modifiedOnly}
-      onClick={() => props.onModifiedOnly(!props.modifiedOnly)}>{tr('botDefaults.filterModifiedOnly')}</button>
+      onClick={() => {
+        props.onModifiedOnly(!props.modifiedOnly);
+        if (activeTab === 'overview') props.onTabChange('common');
+      }}>{tr('botDefaults.filterModifiedOnly')}</button>
   </div>;
 
   return (
-    <BotProfileLayout id={bot.larkAppId} avatar={caps.avatar?<BotAvatarControl bot={bot} name={name} patchBot={patchBot}/>:<Html html={botAvatarHtml({name})}/>} identity={<BotProfileIdentity
+    <BotProfileLayout compact pageTop={props.pageTop && {
+      backButton: props.pageTop.backButton,
+      topActions: <>{caps.console && <BotConsoleLink bot={bot} />}
+        {caps.description && <BotDescriptionControl bot={bot} compact />}
+        {props.pageTop.actions}</>,
+    }} id={bot.larkAppId} avatar={caps.avatar?<BotAvatarControl bot={bot} name={name} patchBot={patchBot}/>:<Html html={botAvatarHtml({name})}/>} identity={<BotProfileIdentity
               bot={bot}
+              compact
               canRename={caps.rename}
               consoleLink={caps.console}
+              botSelector={props.pageTop?.botSelector}
               cli={cli}
               patchBot={patchBot}
               meta={(
                 <>
-                  {bot.startupBlocked
-                    ? <small className="bd-meta-blocked">● {tr(bot.startupBlocked.reason === 'retired_cli' ? 'botDefaults.metaRetiredCli' : 'botDefaults.metaStartupBlocked')}</small>
-                    : bot.online === false ? <small>● {tr('botDefaults.metaOffline')}</small>
-                    : <small className="bd-meta-ok">● {tr('botDefaults.metaOnline')}</small>}
+                  <small className={bot.startupBlocked ? 'bd-meta-blocked' : bot.online === false ? 'bd-meta-offline' : 'bd-meta-ok'}>
+                    <i className="bd-status-dot" aria-hidden="true" />
+                    {tr(bot.startupBlocked ? 'botDefaults.metaNotStarted' : bot.online === false ? 'botDefaults.metaOffline' : 'botDefaults.metaOnline')}
+                  </small>
                   {hostedChip}
                   <OncallProfileChip bot={bot} />
                 </>
               )}
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
-            summary={<BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
-            tabs={<>
-              <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
-              {activeTab !== 'oncall' && filterBar}
-            </>}>
-      {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
-        <div className="bd-startup-blocked" role="alert" data-startup-blocked>
-          <strong>{tr('botDefaults.startupBlockedTitle')}</strong>
-          <span>{tr('botDefaults.startupBlockedHelp', { cycle: bot.startupBlocked.cycle.join(' → ') })}</span>
-        </div>
-      ) : bot.startupBlocked?.reason === 'retired_cli' ? (
-        <div className="bd-startup-blocked" role="alert" data-startup-blocked>
-          <strong>{tr('botDefaults.retiredCliTitle', { cliId: bot.startupBlocked.cliId })}</strong>
-          <span>{tr('botDefaults.retiredCliHelp', { cliId: bot.startupBlocked.cliId, replacement: bot.startupBlocked.replacement })}</span>
-        </div>
-      ) : null}
-      {props.linkedAgent ? (
+            summary={<BotDefaultsSummary bot={bot} cli={cli} cliLabel={cliLabel} compact={!!props.pageTop} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
+            tabs={<BotDefaultsTabs active={activeTab ?? 'common'} tabs={tabs} oncallStatus={oncallStatus}
+              filter={activeTab !== 'oncall' ? filterBar : undefined} onChange={props.onTabChange}
+            />}>
+      {showProfileBanners && bot.startupBlocked ? <StartupBlockedNotice block={bot.startupBlocked} /> : null}
+      {showProfileBanners && props.linkedAgent ? (
         <div className="bd-agent-linked" data-agent-linked={props.linkedAgent.id}>
           <span>{tr('botDefaults.agentLinkedBanner', { name: props.linkedAgent.name })}</span>
           <a href="#/agents">{tr('botDefaults.agentLinkedOpen')}</a>
         </div>
       ) : null}
       <div className="bd-body bd-tab-panels">
+        <LazyTabPanel id="overview" active={activeTab === 'overview'}>
+          <BotOverviewPanel bot={bot} active={activeTab === 'overview'} supportsOncall={supportsOncall} locked={!!props.linkedAgent}
+            cliLabel={cliLabel}
+            patchBot={patchBot} putCardPref={putCardPref} onTabChange={props.onTabChange} onLocate={props.onLocate} />
+        </LazyTabPanel>
         {caps.agent||caps.workingDirectory||caps.role?<>
         <LazyTabPanel id="common" active={activeTab === 'common'}>
-          <BdTabGrid layout="common" className="bd-common-grid" filter={filterForTab('common')}>
-            {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
-              <BotAgentSection {...sectionProps.agent} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
-              {(!bot.provider || bot.provider === 'lark') && !bot.apiOnly ?
-                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} /> : null}
-              {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
-            </section>:null}
-            {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
-              <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
-            </section>:null}
-            {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
-          </BdTabGrid>
+          <div className="bd-common-flow">
+            <BdTabGrid layout="rail" className="bd-common-grid" filter={commonFilter}>
+              {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
+                <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+              </section>:null}
+              {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
+                <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
+                  onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
+              </section>:null}
+              {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
+              {caps.agent && (!bot.provider || bot.provider === 'lark') ? (
+                <div className="bd-mention-group" id="bd-section-feishu-mention" data-bd-filter-section="agent">
+                  <h4 className="bd-group-label">{tr(!bot.apiOnly ? 'entryAgent.feishu' : 'entryStats.title')}</h4>
+                  <div className="bd-group-card bd-mention-card">
+                    {!bot.apiOnly && <div className="bd-mention-agent-setting">
+                      <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} />
+                    </div>}
+                    <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />
+                  </div>
+                </div>
+              ) : null}
+            </BdTabGrid>
+          </div>
         </LazyTabPanel>
         </>:null}
         {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}
@@ -2396,7 +2850,8 @@ export function BotDefaultsCard(props: {
               }}
               target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
               filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
-              onAdjustDirectory={() => props.onLocate('working-dir')}>
+              onAdjustDirectory={() => props.onLocate('working-dir')}
+              onOpenMemory={supportsCompiledWiki ? () => props.onLocate('compiled-wiki', 'botDefaults.compiledWikiRoot') : undefined}>
               {page => <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
                 <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
                   <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
@@ -2416,11 +2871,10 @@ export function BotDefaultsCard(props: {
                 </section>
                 <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
                   <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
-                    expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
-                    setup={() => props.onLocate('working-dir')}>
+                    expand={page === 'search' || (props.oncallTarget?.section?.id === 'oncall-traces' && !!props.oncallTarget.field)}>
                     {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
                       <TraceSettings bot={bot} usage={usage}
-                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
+                        key={traceSettingsRemountKey(bot)}
                         saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
                     </AgentManagedLock>}
                   </TraceViewer>
@@ -2430,7 +2884,7 @@ export function BotDefaultsCard(props: {
         </LazyTabPanel>}
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
-          <BdTabGrid filter={filterForTab('sessions')}>
+          <BdTabGrid layout="rail" filter={filterForTab('sessions')}>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} bots={props.bots} patchBot={patchBot} putCardPref={putCardPref} active={activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
@@ -2466,7 +2920,7 @@ export function BotDefaultsCard(props: {
         </>:null}
         {caps.security?<>
         <LazyTabPanel id="security" active={activeTab === 'security'}>
-          <BdTabGrid filter={filterForTab('security')}>
+          <BdTabGrid layout="rail" filter={filterForTab('security')}>
             {/* riff 在远端沙箱执行、本地无 CLI 进程，文件沙盒对它无意义（worker 侧已旁路）。 */}
             {bot.cliId !== 'riff' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
@@ -2491,7 +2945,7 @@ export function BotDefaultsCard(props: {
         </>:null}
         {caps.cards?<>
         <LazyTabPanel id="cards" active={activeTab === 'cards'}>
-          <BdTabGrid filter={filterForTab('cards')}>
+          <BdTabGrid layout="rail" filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
@@ -2506,7 +2960,7 @@ export function BotDefaultsCard(props: {
         </>:null}
         {caps.backend||caps.advancedOther||caps.runtimeStatus?<>
         <LazyTabPanel id="advanced" active={activeTab === 'advanced'}>
-          <BdTabGrid filter={filterForTab('advanced')}>
+          <BdTabGrid layout="rail" filter={filterForTab('advanced')}>
             {/* 远端 CLI（riff/mojo）：backendType 与 CLI 选择 1:1 绑定 ——
                 reconcileRiffBackendType 在 spawn 层按 isRemoteBackendId(cliId)
                 无条件改写为同名后端，所以这里手动切 pty/tmux 只是一个会被
@@ -2532,9 +2986,38 @@ export function BotDefaultsCard(props: {
               <PromptInjectionSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} />
               <ReplyDeliverySection bot={bot} patchBot={patchBot} />
             </section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('compiled-wiki')}>
-              <CompiledWikiSection bot={bot} patchBot={patchBot} />
-            </section>
+            {supportsCompiledWiki && <section className="bd-tile bd-advanced-tool bm-mem-root" id={botDefaultsSectionDomId('bot-memory')}>
+              <AdvancedToolDisclosure id="bot-memory"
+                title={<h3 className="bd-section-title">{tr('botMemory.title')}</h3>} on={memoryEnabled}
+                onLabel={tr('botMemory.enabled')} offLabel={tr('botDefaults.capOff')}>
+                <BotMemoryPanel dirtyRef={props.memoryDirty} key={`${bot.larkAppId}:${props.memoryDraftRevision ?? 0}`}
+                  bot={bot} active={activeTab === 'advanced'} patchBot={patchBot} refreshBot={props.refreshBot}
+                  onEnabledChange={setMemoryEnabled} />
+              </AdvancedToolDisclosure>
+            </section>}
+            {supportsCompiledWiki && <section className="bd-tile bd-advanced-tool" id={botDefaultsSectionDomId('compiled-wiki')}>
+              <AdvancedToolDisclosure id="compiled-wiki"
+                title={<h3 className="bd-section-title">{tr('botDefaults.compiledWikiOverride')}</h3>} on={Boolean(bot.compiledWiki?.root)}
+                onLabel={tr('botDefaults.capOn')} offLabel={tr('botDefaults.capOff')}>
+                <CompiledWikiSection bot={bot} patchBot={patchBot} />
+              </AdvancedToolDisclosure>
+            </section>}
+            {supportsOncall && <section className="bd-tile bd-advanced-tool" id={botDefaultsSectionDomId('advanced-traces')}>
+              <AdvancedToolDisclosure id="advanced-traces"
+                title={<h3 className="bd-section-title">{tr('botDefaults.executionTraces')}</h3>} on={recordingConfigured(bot.defaultOncall)}
+                onLabel={tr('ocTrace.statusOn')} offLabel={tr('ocTrace.statusOff')}>
+                {open => <div className="oc-board bd-advanced-trace-board">
+                  <TraceViewer bot={bot} active={activeTab === 'advanced' && open}
+                    expand={props.oncallTarget?.section?.id === 'advanced-traces' && !!props.oncallTarget.field}>
+                    {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
+                      <TraceSettings bot={bot} usage={usage}
+                        key={traceSettingsRemountKey(bot)}
+                        saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
+                    </AgentManagedLock>}
+                  </TraceViewer>
+                </div>}
+              </AdvancedToolDisclosure>
+            </section>}
             {/* <sender> 注入对所有 CLI 都生效（每种 CLI 的 prompt 都会带这个块），不按 cliId 收窄。 */}
             <section className="bd-tile" id={botDefaultsSectionDomId('sender-tag')}><SenderTagSection {...sectionProps.senderTag} bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('quota-fallback')}>
@@ -4720,7 +5203,15 @@ function BotAvatarControl(props: { bot: BotDefaultsRow; name: string; patchBot: 
   );
 }
 
-function BotProfileIdentity(props: { consoleLink?:boolean;canRename?:boolean;bot: BotDefaultsRow; cli: string; patchBot: PatchBot; meta?: ReactNode }) {
+function BotConsoleLink({ bot }: { bot: BotDefaultsRow }) {
+  const tr = useT();
+  const url = larkConsoleUrl(bot.larkAppId, bot.brand);
+  return url && <a className="bd-console-link bd-ghost-btn" href={url} target="_blank" rel="noopener noreferrer">
+    {tr('botDefaults.openConsole')} <span aria-hidden="true">↗</span>
+  </a>;
+}
+
+function BotProfileIdentity(props: { botSelector?: ReactNode; compact?: boolean; consoleLink?:boolean;canRename?:boolean;bot: BotDefaultsRow; cli: string; patchBot: PatchBot; meta?: ReactNode }) {
   const tr = useT();
   const { bot, cli, patchBot } = props;
   const name = bot.botName ?? bot.larkAppId;
@@ -4795,23 +5286,18 @@ function BotProfileIdentity(props: { consoleLink?:boolean;canRename?:boolean;bot
     }
   }, [bot.larkAppId, draft, patchBot, tr]);
 
-  return <BotProfileIdentityFields name={name} cli={cli} canRename={props.canRename} meta={props.meta} editing={editing} draft={draft} busy={busy} onEdit={setEditMode} onDraft={setDraft} onSave={()=>void submitRename()} status={status} identity={<>
-
-        <code>{bot.larkAppId}</code>
-        {props.consoleLink!==false&&larkConsoleUrl(bot.larkAppId, bot.brand) ? (
-          <a
-            className="bd-console-link"
-            href={larkConsoleUrl(bot.larkAppId, bot.brand)!}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {tr('botDefaults.openConsole')}
-            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M7 17 17 7M9 7h8v8" />
-            </svg>
-          </a>
-        ) : null}
-</>}>
+  const consoleUrl = props.consoleLink !== false ? larkConsoleUrl(bot.larkAppId, bot.brand) : null;
+  const consoleLink = consoleUrl && <a className="bd-console-link" href={consoleUrl} target="_blank" rel="noopener noreferrer">
+    {tr('botDefaults.openConsole')}
+    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M7 17 17 7M9 7h8v8" />
+    </svg>
+  </a>;
+  return <BotProfileIdentityFields name={name} cli={props.compact ? '' : cli}
+    canRename={props.canRename} botSelector={props.botSelector} meta={props.meta} editing={editing} draft={draft} busy={busy}
+    onEdit={setEditMode} onDraft={setDraft} onSave={() => void submitRename()} status={status}
+    inlineIdentity={props.compact}
+    identity={props.botSelector ? undefined : props.compact ? <>{consoleLink}<code>{bot.larkAppId}</code></> : <><code>{bot.larkAppId}</code>{consoleLink}</>}>
       <button type="button" className="bd-feishu-login" data-action="feishu-login" hidden={!loginVisible} onClick={() => setLoginOpen(true)}>{tr('feishuLogin.entry')}</button>
       {loginOpen ? (
         <FeishuLoginModal
@@ -4862,7 +5348,7 @@ function botDescriptionErrorText(
   return responseErrorText(res);
 }
 
-export function BotDescriptionControl(props: { bot: BotDefaultsRow }) {
+export function BotDescriptionControl(props: { bot: BotDefaultsRow; compact?: boolean }) {
   const tr = useT();
   const { bot } = props;
   const [snapshot, setSnapshot] = useState<BotDescriptionSnapshot | null>(null);
@@ -4968,26 +5454,19 @@ export function BotDescriptionControl(props: { bot: BotDefaultsRow }) {
 
   const rows = snapshot ? orderedDescriptionDrafts(snapshot) : [];
   const preview = descriptionPreview(snapshot);
+  const editLabel = tr(props.compact ? 'botDefaults.editProfile' : preview ? 'botDefaults.descriptionEditAction' : 'botDefaults.descriptionAddAction');
 
   return (
     <div className="bd-description-control">
       <div className="bd-description-preview-row">
-        <span className="bd-description-preview" title={preview || tr('botDefaults.descriptionEmptyPreview')}>
-          {preview || tr('botDefaults.descriptionEmptyPreview')}
-        </span>
+        {!props.compact && preview && <span className="bd-description-preview" data-description-preview title={preview}>{preview}</span>}
         <button
           type="button"
-          className="bd-description-edit"
+          className={props.compact ? "bd-description-edit bd-ghost-btn" : "bd-description-edit"}
           data-action="edit-bot-description"
-          title={tr('botDefaults.descriptionEdit')}
-          aria-label={tr('botDefaults.descriptionEdit')}
           disabled={busy}
           onClick={openEditor}
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M11.5 2.5l2 2L6 12l-2.5.5L4 10z" />
-          </svg>
-        </button>
+        >{editLabel}</button>
       </div>
       {status ? (
         <small className={statusClass(status, 'bd-description-status')} data-description-status>
@@ -5130,8 +5609,27 @@ export function AgentManagedLock(props: {
   );
 }
 
+function agentAdvancedModifiedCount(bot: BotDefaultsRow): number {
+  return [
+    bot.cliRuntime || bot.cliPathOverride,
+    bot.wrapperCli || bot.cliLaunchMode,
+    bot.cliConfigDir,
+    bot.modelBackendVariant != null,
+    bot.dshRuntime === 'tui',
+    bot.qoderPermissionMode != null,
+    bot.codexProfile,
+    bot.dshProfile,
+    bot.turnTimeoutMs != null,
+    bot.turnInactivityTimeoutMs != null,
+    bot.nativeSubagentRuntime && Object.keys(bot.nativeSubagentRuntime).length > 0,
+    bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'),
+  ].filter(Boolean).length;
+}
+
 export function BotAgentSection(props: {
   commonOnly?:boolean;
+  filterQuery?: string;
+  modifiedOnly?: boolean;
   supportsModelPins?:boolean;
   bot: BotDefaultsRow;
   sessionFallback: string;
@@ -5143,6 +5641,25 @@ export function BotAgentSection(props: {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, cliState, patchBot } = props;
+  const advancedModifiedCount = agentAdvancedModifiedCount(bot);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const advancedBody = useRef<HTMLDivElement>(null);
+  const advancedSearch = normalizeSettingsSearch(props.filterQuery ?? '');
+  const showModifiedAdvanced = props.modifiedOnly === true && advancedModifiedCount > 0;
+  useEffect(() => {
+    if (showModifiedAdvanced) setAdvancedOpen(true);
+  }, [showModifiedAdvanced]);
+  useLayoutEffect(() => {
+    const body = advancedBody.current;
+    if (!body || !advancedSearch) return;
+    const revealMatch = () => {
+      if (tileSearchText(body).includes(advancedSearch)) setAdvancedOpen(true);
+    };
+    revealMatch();
+    const observer = new MutationObserver(revealMatch);
+    observer.observe(body, { childList: true, characterData: true, subtree: true, attributeFilter: ['hidden'] });
+    return () => observer.disconnect();
+  }, [advancedSearch]);
   const initialKey = agentSelectionKey(bot, props.sessionFallback);
   const runtimeConfigKey = JSON.stringify([bot.cliRuntime ?? null, bot.cliPathOverride ?? null]);
   const autoConfigKey = JSON.stringify(bot.traexAutoModel ?? null);
@@ -5232,6 +5749,10 @@ export function BotAgentSection(props: {
   const [turnTimeoutMin, setTurnTimeoutMin] = useState(turnTimeoutMinFromMs(bot.turnTimeoutMs));
   const [turnTimeoutTouched, setTurnTimeoutTouched] = useState(false);
   const [turnTimeoutError, setTurnTimeoutError] = useState<string | null>(null);
+  // Opt-in quiet-time inactivity watchdog for CLIs without a native turn timeout.
+  const [inactivityMin, setInactivityMin] = useState(turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs));
+  const [inactivityTouched, setInactivityTouched] = useState(false);
+  const [inactivityError, setInactivityError] = useState<string | null>(null);
   // dsh runtime variant: 'official' (JSON-RPC runner) or 'tui' (dsh-tui PTY).
   // Defaults to 'official' so a bot that never touched the toggle stays on the
   // headless runner. `touched` gates whether a save sends the field at all.
@@ -5294,6 +5815,9 @@ export function BotAgentSection(props: {
     setTurnTimeoutMin(turnTimeoutMinFromMs(bot.turnTimeoutMs));
     setTurnTimeoutTouched(false);
     setTurnTimeoutError(null);
+    setInactivityMin(turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs));
+    setInactivityTouched(false);
+    setInactivityError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
     // Preserve an unconfirmed Qoder draft across the parent resync triggered by
@@ -5325,6 +5849,7 @@ export function BotAgentSection(props: {
     bot.serviceTier,
     bot.nativeSubagentRuntime,
     bot.turnTimeoutMs,
+    bot.turnInactivityTimeoutMs,
     bot.dshRuntime,
     bot.qoderPermissionMode,
     bot.disableCliBypass,
@@ -5532,12 +6057,16 @@ export function BotAgentSection(props: {
       try { normalizeLauncherCommand(launcherCommand); }
       catch {
         setLauncherError(tr('botDefaults.launcherInvalid'));
+        const details = launcherInput.current?.closest('details');
+        if (details) details.open = true;
         launcherInput.current?.focus();
         return;
       }
     }
     if (customLauncherMode && !launcherCommand.trim()) {
       setLauncherError(tr('botDefaults.launcherRequired'));
+      const details = launcherInput.current?.closest('details');
+      if (details) details.open = true;
       launcherInput.current?.focus();
       return;
     }
@@ -5552,12 +6081,14 @@ export function BotAgentSection(props: {
         const text = tr('botDefaults.runtimeRequired');
         setAgentStatus({ text });
         setRuntimeStatus({ text });
+        setAdvancedOpen(true);
         return;
       }
       if (runtimeDraft.updateProvider === 'npm' && !packageName) {
         const text = tr('botDefaults.runtimePackageRequired');
         setAgentStatus({ text });
         setRuntimeStatus({ text });
+        setAdvancedOpen(true);
         return;
       }
       cliRuntime = {
@@ -5579,11 +6110,27 @@ export function BotAgentSection(props: {
       if (parsed === 'invalid') {
         const text = tr('botDefaults.agentTurnTimeoutInvalid');
         setTurnTimeoutError(text);
+        setAdvancedOpen(true);
         setAgentStatus({ text: `✗ ${text}` });
         return;
       }
       setTurnTimeoutError(null);
       turnTimeoutField = parsed; // number (minutes→ms) or '' (clear)
+    }
+    // Quiet-time inactivity watchdog: only offered for CLIs without a native
+    // turn timeout (the worker ignores it for the native-timeout set).
+    let inactivityTimeoutField: number | '' | undefined;
+    if (!supportsTurnTimeout && inactivityTouched) {
+      const parsed = parseTurnTimeoutMinInput(inactivityMin);
+      if (parsed === 'invalid') {
+        const text = tr('botDefaults.agentInactivityTimeoutInvalid');
+        setInactivityError(text);
+        setAdvancedOpen(true);
+        setAgentStatus({ text: `✗ ${text}` });
+        return;
+      }
+      setInactivityError(null);
+      inactivityTimeoutField = parsed;
     }
     const trimmedNativeModel = nativeModel.trim();
     const saveCliId = selectedAgentCliId(cliKey);
@@ -5631,6 +6178,7 @@ export function BotAgentSection(props: {
       };
       if (nextNativePolicyErrors.model || nextNativePolicyErrors.effort) {
         setNativePolicyErrors(nextNativePolicyErrors);
+        setAdvancedOpen(true);
         setAgentStatus({ text: `✗ ${tr('botDefaults.nativeSubagentIncomplete')}` });
         return;
       }
@@ -5669,6 +6217,7 @@ export function BotAgentSection(props: {
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
         ...(supportsTurnTimeout && turnTimeoutField !== undefined ? { turnTimeoutMs: turnTimeoutField } : {}),
+        ...(!supportsTurnTimeout && inactivityTimeoutField !== undefined ? { turnInactivityTimeoutMs: inactivityTimeoutField } : {}),
         // dsh-only runtime variant: only send when touched, same semantics as
         // turnTimeoutMs. 'official' clears a stored 'tui' selection.
         ...(cliKey === 'dsh' && dshRuntimeTouched ? { dshRuntime } : {}),
@@ -5712,6 +6261,7 @@ export function BotAgentSection(props: {
           serviceTier: res.body.serviceTier ?? undefined,
           nativeSubagentRuntime: res.body.nativeSubagentRuntime ?? undefined,
           turnTimeoutMs: typeof res.body.turnTimeoutMs === 'number' ? res.body.turnTimeoutMs : undefined,
+          turnInactivityTimeoutMs: typeof res.body.turnInactivityTimeoutMs === 'number' ? res.body.turnInactivityTimeoutMs : undefined,
           dshRuntime: typeof res.body.dshRuntime === 'string' ? res.body.dshRuntime : bot.dshRuntime ?? null,
           dshProfile: typeof res.body.dshProfile === 'string' ? res.body.dshProfile : bot.dshProfile ?? null,
           qoderPermissionMode: res.body.qoderPermissionMode === undefined
@@ -5989,7 +6539,7 @@ export function BotAgentSection(props: {
   const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
     ? ''
     : qoderPermissionMode;
-  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -5998,7 +6548,9 @@ export function BotAgentSection(props: {
       // bare catalogue cannot speak for — the static table applies, as on save.
       const live = isTraex
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
-        : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) : undefined;
+        : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : selectedCliId === 'doubao' ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : undefined;
       if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
         ?? reasoningEffortsForCliModel(reasoningCatalogKey(cliKey), model);
@@ -6132,8 +6684,9 @@ export function BotAgentSection(props: {
         onChange={key => {
           if (key === 'custom-local-cli') {
             const currentCommand = launcherCommand;
-            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
+            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport, bot.doubaoTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
             setCustomLauncherMode(true);
+            setAdvancedOpen(true);
             setLauncherCommand(currentCommand);
             setLauncherTouched(true);
           } else {
@@ -6149,7 +6702,7 @@ export function BotAgentSection(props: {
             <FieldTitle help={tr('botDefaults.launcherCompatibilityHelp')}>{tr('botDefaults.launcherCompatibility')}</FieldTitle>
             <DropdownField dataInput="agentLauncherCompatibility" ariaLabel={tr('botDefaults.launcherCompatibility')}
               value={cliKey} disabled={agentBusy}
-              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport))}
+              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport, bot.doubaoTransport))}
               onChange={key => {
                 const command = launcherCommand;
                 updateCli(key);
@@ -6160,7 +6713,7 @@ export function BotAgentSection(props: {
           </div>
         </div>
       ) : null}
-      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? (
+      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport, bot.doubaoTransport) && !option?.cliLaunchMode ? (
         <div className="bd-row" data-local-launcher="">
           <label>
             <FieldTitle help={tr('botDefaults.launcherHelp')}>{tr('botDefaults.launcherTitle')}</FieldTitle>
@@ -6197,19 +6750,227 @@ export function BotAgentSection(props: {
         </div>
       ) : null}
   </>);
+  const disclosure = (children: ReactNode) => <details className="bd-disclosure" data-bd-advanced-disclosure open={advancedOpen}
+      onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+      <summary className="bd-disclosure-summary">
+        {tr('botDefaults.advancedDisclosureTitle')}
+        {advancedModifiedCount > 0 && <span className="bd-disclosure-count">
+          {tr('botDefaults.advancedDisclosureModified', { count: advancedModifiedCount })}
+        </span>}
+      </summary>
+      <div className="bd-disclosure-body" ref={advancedBody}>
+        {children}
+      </div>
+    </details>;
+
+  const savedModel = selectedAgentCliId(initialKey) === 'traex' && (bot.traexAutoModel?.enabled || bot.model?.toLowerCase() === 'auto')
+    ? 'auto'
+    : (typeof bot.model === 'string' ? bot.model : '');
+  const agentDirty = cliKey !== initialKey
+    || cliSelectionTouched
+    || model !== savedModel
+    || reasoningEffort !== (bot.reasoningEffort ?? '')
+    || (serviceTierTouched && serviceTier !== (bot.serviceTier ?? ''))
+    || (codexProfileTouched && codexProfile !== (bot.codexProfile ?? ''))
+    || (launcherTouched && launcherCommand.trim() !== (bot.wrapperCli ?? '').trim())
+    || autoModelTouched
+    || (modelBackendVariantTouched && modelBackendVariant !== (bot.modelBackendVariant ?? ''))
+    || (turnTimeoutTouched && turnTimeoutMin !== turnTimeoutMinFromMs(bot.turnTimeoutMs))
+    || (inactivityTouched && inactivityMin !== turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs))
+    || (dshRuntimeTouched && dshRuntime !== (bot.dshRuntime === 'tui' ? 'tui' : 'official'))
+    || (dshProfileTouched && dshProfile !== (bot.dshProfile ?? ''))
+    || (qoderPermissionModeTouched && qoderPermissionMode !== (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? ''))
+    || (cliConfigDirTouched && cliConfigDir.trim() !== (bot.cliConfigDir ?? '').trim())
+    || runtimeTouched
+    || nativePolicyTouched;
+
   if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
-    {launcherCliField}{launcherControls}
+    {launcherCliField}
     <BotModelField value={model} onChange={updateModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
       customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
       strictCatalogue={detectedModels?.claudePickerReplace === true} />
-    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
+    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} dirty={agentDirty} onSave={() => void saveAgent()}
       section status={agentStatus} statusAttr="data-agent-status" />
+    {bot.localLauncherConfigSupported && disclosure(launcherControls)}
   </BotSettingSection>;
   return (
     <BotSettingSection title={tr('botDefaults.sectionAgent')}>
       <AgentManagedLock lock={props.lock} section="exec">
-      {launcherCliField}{launcherControls}
+      {launcherCliField}
+      {!isRiff && (
+            <BotModelField
+              key={cliKey}
+              value={model}
+              onChange={updateModel}
+              options={autoModelEnabled && selectedCliId === 'traex' ? ['auto', ...modelCandidates] : modelCandidates}
+              modelLabels={modelLabels}
+              disabled={agentBusy || modelDisabledByCli || (selectedCliId === 'traex' && autoModelEnabled)}
+              busy={detectingModels}
+              dataInput="agentModel"
+              ariaLabel={tr('botDefaults.agentModel')}
+              defaultLabel={tr('botDefaults.modelPickerDefault')}
+              customLabel={tr('botDefaults.modelPickerCustom')}
+              includeDefault
+              menuClassName="bd-field-menu"
+              detectedCount={detectedLiveCount || undefined}
+              detectedLabel={detectedLiveCount > 0
+                ? tr('botDefaults.modelPickerDetected', { count: detectedLiveCount })
+                : undefined}
+              strictCatalogue={detectedModels?.claudePickerReplace === true}
+            />
+      )}
+      {props.supportsModelPins!==false?<BotModelPinSummary appId={providerBotKey(bot)} model={bot.model}/>:null}
+      {isReasoningSelection && !(selectedCliId === 'traex' && autoModelEnabled) && (
+        <div className="bd-row bd-setting-row">
+          <div className="bd-setting-meta">
+            <FieldTitle>{tr('botDefaults.agentReasoningEffort')}</FieldTitle>
+            <small>{tr('botDefaults.agentReasoningEffortHelp')}</small>
+          </div>
+          <div className="bd-setting-ctrl">
+            <DropdownField
+              dataInput="agentReasoningEffort"
+              ariaLabel={tr('botDefaults.agentReasoningEffort')}
+              value={effectiveReasoningEffort}
+              disabled={agentBusy}
+              options={[
+                {
+                  value: '',
+                  label: tr(
+                    selectedCliId === 'grok'
+                      ? 'botDefaults.agentReasoningEffortDefaultGrok'
+                      : isTraex
+                        ? 'botDefaults.agentReasoningEffortDefaultTraex'
+                      : isCodexSelection
+                        ? 'botDefaults.agentReasoningEffortDefaultCodex'
+                        : 'botDefaults.agentReasoningEffortDefault',
+                  ),
+                },
+                ...reasoningEffortOptions.map(value => ({
+                  value,
+                  label: tr(`botDefaults.agentReasoningEffort${value === 'xhigh' ? 'Xhigh' : value[0]!.toUpperCase() + value.slice(1)}`),
+                })),
+                ...(customLauncherMode && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort) ? [{
+                  value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
+                }] : []),
+              ]}
+              onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
+            />
+          </div>
+        </div>
+      )}
+      {isCodexSelection && (
+        <div className="bd-row bd-setting-row">
+          <div className="bd-setting-meta">
+            <FieldTitle>{tr('botDefaults.agentServiceTier')}</FieldTitle>
+            <small>{tr('botDefaults.agentServiceTierHelp')}</small>
+          </div>
+          <div className="bd-setting-ctrl">
+            <DropdownField
+              dataInput="agentServiceTier"
+              ariaLabel={tr('botDefaults.agentServiceTier')}
+              value={effectiveServiceTier}
+              disabled={agentBusy}
+              options={[
+                { value: '', label: tr('botDefaults.agentServiceTierInherit') },
+                { value: 'default', label: tr('botDefaults.agentServiceTierDefault') },
+                ...serviceTierValues.map(value => ({
+                  value,
+                  disabled: customLauncherMode && !serviceTierChoices.includes(value),
+                  label: value === 'priority'
+                    ? tr('botDefaults.agentServiceTierPriority')
+                    : value === 'ultrafast'
+                      ? tr('botDefaults.agentServiceTierUltrafast')
+                      : value,
+                })),
+              ]}
+              onChange={next => {
+                setServiceTier(next as 'default' | 'priority' | 'ultrafast');
+                setServiceTierTouched(true);
+              }}
+            />
+          </div>
+        </div>
+      )}
+      {selectedCliId === 'traex' && !bot.wrapperCli && !option?.cliLaunchMode ? (
+        <TraexAutoModelEditor enabled={autoModelEnabled} models={autoModels}
+          reselectPerTurn={autoReselectPerTurn}
+          trigger={autoTrigger}
+          preflightLoadCheck={autoPreflightLoadCheck}
+          overloadThresholdPercent={autoOverloadThresholdPercent}
+          preflightTimeoutSeconds={autoPreflightTimeoutSeconds}
+          unknownLoadPolicy={autoUnknownLoadPolicy}
+          allOverloadedPolicy={autoAllOverloadedPolicy}
+          onTrigger={trigger => editAutoDraft({ trigger,
+            ...(trigger === 'quota' ? { preflightLoadCheck: false } : {}) })}
+          onPreflightLoadCheck={enabled => editAutoDraft({ preflightLoadCheck: enabled })}
+          onOverloadThresholdPercent={value => editAutoDraft({ overloadThresholdPercent: value })}
+          onPreflightTimeoutSeconds={value => editAutoDraft({ preflightTimeoutSeconds: value })}
+          onUnknownLoadPolicy={value => editAutoDraft({ unknownLoadPolicy: value })}
+          onAllOverloadedPolicy={value => editAutoDraft({ allOverloadedPolicy: value })}
+          onReselectPerTurn={enabled => editAutoDraft({ reselectPerTurn: enabled })}
+          modelSettings={autoModelSettings} capabilities={detectedModels?.modelCapabilities}
+          timeoutSeconds={autoTimeoutSeconds} cooldownSeconds={autoCooldownSeconds}
+          candidates={modelCandidates.filter(candidate => candidate.toLowerCase() !== 'auto')}
+          busy={agentBusy} onModels={models => {
+            const current = autoDraftRef.current;
+            const settings = Object.fromEntries(models.filter(Boolean).map(model => {
+              if (Object.prototype.hasOwnProperty.call(current.modelSettings, model)) return [model, current.modelSettings[model]];
+              const capability = detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase());
+              if (!capability) pendingAutoDefaults.current.add(model);
+              return [model, strongestTraexModelSettings(model, capability)];
+            }));
+            editAutoDraft({ models, modelSettings: settings });
+          }}
+          onSettings={(model, settings) => {
+            pendingAutoDefaults.current.delete(model);
+            editAutoDraft({ modelSettings: { ...autoDraftRef.current.modelSettings, [model]: settings } });
+          }}
+          onTimeout={seconds => editAutoDraft({ timeoutSeconds: seconds })}
+          onCooldown={seconds => editAutoDraft({ cooldownSeconds: seconds })}
+          dirty={autoModelTouched} storageFailed={autoDraftStorageFailed} saveStatus={agentStatus?.text}
+          onSave={() => void saveAgent()}
+          onEnabled={enabled => {
+            const current = autoDraftRef.current;
+            let nextModels = current.models;
+            let nextSettings = current.modelSettings;
+            if (enabled) {
+              if (!current.enabled) {
+                previousAutoSettings.current = {
+                  ...(model.trim() && model.trim().toLowerCase() !== 'auto' ? { model: model.trim() } : {}),
+                  ...(reasoningEffort ? { reasoningEffort } : {}),
+                  ...(modelBackendVariant ? { modelBackendVariant } : {}),
+                };
+              }
+              if (autoModels.length === 0) {
+                const preferred = model && model !== 'auto' ? model : modelCandidates[0] ?? '';
+                nextModels = [preferred];
+                const capability = detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === preferred.toLowerCase());
+                if (preferred && !capability) pendingAutoDefaults.current.add(preferred);
+                nextSettings = preferred ? { [preferred]: strongestTraexModelSettings(preferred, capability) } : {};
+              }
+              setModel('auto');
+              setReasoningEffort('');
+            } else if (model === 'auto') {
+              const previous = previousAutoSettings.current;
+              setModel(previous.model ?? '');
+              setReasoningEffort(previous.reasoningEffort ?? '');
+              setModelBackendVariant(previous.modelBackendVariant ?? '');
+              setModelBackendVariantTouched(true);
+            }
+            editAutoDraft({ enabled, models: nextModels, modelSettings: nextSettings });
+          }} />
+      ) : null}
+      {isRiff && <RiffSection bot={bot} patchBot={patchBot} persistCliSelection={persistRiffCliSelection} />}
+      </AgentManagedLock>
+      {!isRiff && (
+        <AgentManagedLock lock={props.lock} section="exec" quiet>
+          <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} dirty={agentDirty} onSave={()=>void saveAgent()} section status={agentStatus} statusAttr="data-agent-status"/>
+        </AgentManagedLock>
+      )}
+    {disclosure(<>
+      <AgentManagedLock lock={props.lock} section="exec" quiet>
+      {launcherControls}
       {isBareCodex ? (
         <div className="bd-codex-runtime" data-codex-runtime="">
           <div className="bd-runtime-heading">
@@ -6326,98 +7087,6 @@ export function BotAgentSection(props: {
           <StatusSpan status={runtimeStatus} attr={{ 'data-runtime-status': '' }} />
         </div>
       ) : null}
-      {!isRiff && (
-            <BotModelField
-              key={cliKey}
-              value={model}
-              onChange={updateModel}
-              options={autoModelEnabled && selectedCliId === 'traex' ? ['auto', ...modelCandidates] : modelCandidates}
-              modelLabels={modelLabels}
-              disabled={agentBusy || modelDisabledByCli || (selectedCliId === 'traex' && autoModelEnabled)}
-              busy={detectingModels}
-              dataInput="agentModel"
-              ariaLabel={tr('botDefaults.agentModel')}
-              defaultLabel={tr('botDefaults.modelPickerDefault')}
-              customLabel={tr('botDefaults.modelPickerCustom')}
-              includeDefault
-              menuClassName="bd-field-menu"
-              detectedCount={detectedLiveCount || undefined}
-              detectedLabel={detectedLiveCount > 0
-                ? tr('botDefaults.modelPickerDetected', { count: detectedLiveCount })
-                : undefined}
-              strictCatalogue={detectedModels?.claudePickerReplace === true}
-            />
-      )}
-      {props.supportsModelPins!==false?<BotModelPinSummary appId={providerBotKey(bot)} model={bot.model}/>:null}
-      {selectedCliId === 'traex' && !bot.wrapperCli && !option?.cliLaunchMode ? (
-        <TraexAutoModelEditor enabled={autoModelEnabled} models={autoModels}
-          reselectPerTurn={autoReselectPerTurn}
-          trigger={autoTrigger}
-          preflightLoadCheck={autoPreflightLoadCheck}
-          overloadThresholdPercent={autoOverloadThresholdPercent}
-          preflightTimeoutSeconds={autoPreflightTimeoutSeconds}
-          unknownLoadPolicy={autoUnknownLoadPolicy}
-          allOverloadedPolicy={autoAllOverloadedPolicy}
-          onTrigger={trigger => editAutoDraft({ trigger,
-            ...(trigger === 'quota' ? { preflightLoadCheck: false } : {}) })}
-          onPreflightLoadCheck={enabled => editAutoDraft({ preflightLoadCheck: enabled })}
-          onOverloadThresholdPercent={value => editAutoDraft({ overloadThresholdPercent: value })}
-          onPreflightTimeoutSeconds={value => editAutoDraft({ preflightTimeoutSeconds: value })}
-          onUnknownLoadPolicy={value => editAutoDraft({ unknownLoadPolicy: value })}
-          onAllOverloadedPolicy={value => editAutoDraft({ allOverloadedPolicy: value })}
-          onReselectPerTurn={enabled => editAutoDraft({ reselectPerTurn: enabled })}
-          modelSettings={autoModelSettings} capabilities={detectedModels?.modelCapabilities}
-          timeoutSeconds={autoTimeoutSeconds} cooldownSeconds={autoCooldownSeconds}
-          candidates={modelCandidates.filter(candidate => candidate.toLowerCase() !== 'auto')}
-          busy={agentBusy} onModels={models => {
-            const current = autoDraftRef.current;
-            const settings = Object.fromEntries(models.filter(Boolean).map(model => {
-              if (Object.prototype.hasOwnProperty.call(current.modelSettings, model)) return [model, current.modelSettings[model]];
-              const capability = detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase());
-              if (!capability) pendingAutoDefaults.current.add(model);
-              return [model, strongestTraexModelSettings(model, capability)];
-            }));
-            editAutoDraft({ models, modelSettings: settings });
-          }}
-          onSettings={(model, settings) => {
-            pendingAutoDefaults.current.delete(model);
-            editAutoDraft({ modelSettings: { ...autoDraftRef.current.modelSettings, [model]: settings } });
-          }}
-          onTimeout={seconds => editAutoDraft({ timeoutSeconds: seconds })}
-          onCooldown={seconds => editAutoDraft({ cooldownSeconds: seconds })}
-          dirty={autoModelTouched} storageFailed={autoDraftStorageFailed} saveStatus={agentStatus?.text}
-          onSave={() => void saveAgent()}
-          onEnabled={enabled => {
-            const current = autoDraftRef.current;
-            let nextModels = current.models;
-            let nextSettings = current.modelSettings;
-            if (enabled) {
-              if (!current.enabled) {
-                previousAutoSettings.current = {
-                  ...(model.trim() && model.trim().toLowerCase() !== 'auto' ? { model: model.trim() } : {}),
-                  ...(reasoningEffort ? { reasoningEffort } : {}),
-                  ...(modelBackendVariant ? { modelBackendVariant } : {}),
-                };
-              }
-              if (autoModels.length === 0) {
-                const preferred = model && model !== 'auto' ? model : modelCandidates[0] ?? '';
-                nextModels = [preferred];
-                const capability = detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === preferred.toLowerCase());
-                if (preferred && !capability) pendingAutoDefaults.current.add(preferred);
-                nextSettings = preferred ? { [preferred]: strongestTraexModelSettings(preferred, capability) } : {};
-              }
-              setModel('auto');
-              setReasoningEffort('');
-            } else if (model === 'auto') {
-              const previous = previousAutoSettings.current;
-              setModel(previous.model ?? '');
-              setReasoningEffort(previous.reasoningEffort ?? '');
-              setModelBackendVariant(previous.modelBackendVariant ?? '');
-              setModelBackendVariantTouched(true);
-            }
-            editAutoDraft({ enabled, models: nextModels, modelSettings: nextSettings });
-          }} />
-      ) : null}
       {cliSupportsConfigDir(selectedAgentCliId(cliKey)) && (
         <div className="bd-row">
           <label>
@@ -6437,9 +7106,12 @@ export function BotAgentSection(props: {
         </div>
       )}
       {isTraex && !autoModelEnabled && (
-        <div className="bd-row">
-          <div className="bd-field">
-            <FieldTitle help={tr('botDefaults.agentModelBackendVariantHelp')}>{tr('botDefaults.agentModelBackendVariant')}</FieldTitle>
+        <div className="bd-row bd-setting-row">
+          <div className="bd-setting-meta">
+            <FieldTitle>{tr('botDefaults.agentModelBackendVariant')}</FieldTitle>
+            <small>{tr('botDefaults.agentModelBackendVariantHelp')}</small>
+          </div>
+          <div className="bd-setting-ctrl">
             <DropdownField
               dataInput="agentModelBackendVariant"
               ariaLabel={tr('botDefaults.agentModelBackendVariant')}
@@ -6620,69 +7292,27 @@ export function BotAgentSection(props: {
           </label>
         </div>
       )}
-      {isReasoningSelection && !(selectedCliId === 'traex' && autoModelEnabled) && (
+      {!supportsTurnTimeout && (
         <div className="bd-row">
-          <div className="bd-field">
-            <FieldTitle help={tr('botDefaults.agentReasoningEffortHelp')}>{tr('botDefaults.agentReasoningEffort')}</FieldTitle>
-            <DropdownField
-              dataInput="agentReasoningEffort"
-              ariaLabel={tr('botDefaults.agentReasoningEffort')}
-              value={effectiveReasoningEffort}
+          <label>
+            <FieldTitle help={tr('botDefaults.agentInactivityTimeoutHelp')}>{tr('botDefaults.agentInactivityTimeout')}</FieldTitle>
+            <input
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              data-input="agentInactivityTimeout"
+              placeholder={tr('botDefaults.agentInactivityTimeoutPlaceholder')}
+              value={inactivityMin}
               disabled={agentBusy}
-              options={[
-                {
-                  value: '',
-                  label: tr(
-                    selectedCliId === 'grok'
-                      ? 'botDefaults.agentReasoningEffortDefaultGrok'
-                      : isTraex
-                        ? 'botDefaults.agentReasoningEffortDefaultTraex'
-                      : isCodexSelection
-                        ? 'botDefaults.agentReasoningEffortDefaultCodex'
-                        : 'botDefaults.agentReasoningEffortDefault',
-                  ),
-                },
-                ...reasoningEffortOptions.map(value => ({
-                  value,
-                  label: tr(`botDefaults.agentReasoningEffort${value === 'xhigh' ? 'Xhigh' : value[0]!.toUpperCase() + value.slice(1)}`),
-                })),
-                ...(customLauncherMode && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort) ? [{
-                  value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
-                }] : []),
-              ]}
-              onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
-            />
-          </div>
-        </div>
-      )}
-      {isCodexSelection && (
-        <div className="bd-row">
-          <div className="bd-field">
-            <FieldTitle help={tr('botDefaults.agentServiceTierHelp')}>{tr('botDefaults.agentServiceTier')}</FieldTitle>
-            <DropdownField
-              dataInput="agentServiceTier"
-              ariaLabel={tr('botDefaults.agentServiceTier')}
-              value={effectiveServiceTier}
-              disabled={agentBusy}
-              options={[
-                { value: '', label: tr('botDefaults.agentServiceTierInherit') },
-                { value: 'default', label: tr('botDefaults.agentServiceTierDefault') },
-                ...serviceTierValues.map(value => ({
-                  value,
-                  disabled: customLauncherMode && !serviceTierChoices.includes(value),
-                  label: value === 'priority'
-                    ? tr('botDefaults.agentServiceTierPriority')
-                    : value === 'ultrafast'
-                      ? tr('botDefaults.agentServiceTierUltrafast')
-                      : value,
-                })),
-              ]}
-              onChange={next => {
-                setServiceTier(next as 'default' | 'priority' | 'ultrafast');
-                setServiceTierTouched(true);
+              onChange={event => {
+                setInactivityMin(event.currentTarget.value);
+                setInactivityTouched(true);
+                setInactivityError(null);
               }}
             />
-          </div>
+            {inactivityError ? <small className="hint-warn" data-inactivity-timeout-error="">{inactivityError}</small> : null}
+          </label>
         </div>
       )}
       {isTraex && (
@@ -6777,7 +7407,6 @@ export function BotAgentSection(props: {
           </div>
         </div>
       )}
-      {isRiff && <RiffSection bot={bot} patchBot={patchBot} persistCliSelection={persistRiffCliSelection} />}
       </AgentManagedLock>
       {!isRiff && siSupport === 'dynamic' ? (
         <div className="bd-row">
@@ -6811,11 +7440,7 @@ export function BotAgentSection(props: {
           </div>
         </div>
       ) : null}
-      {!isRiff && (
-        <AgentManagedLock lock={props.lock} section="exec" quiet>
-          <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={()=>void saveAgent()} section status={agentStatus} statusAttr="data-agent-status"/>
-        </AgentManagedLock>
-      )}
+    </>)}
     </BotSettingSection>
   );
 }
@@ -6897,6 +7522,11 @@ export interface ImprovementView {
     dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
     publications?: ImprovementProposal['publications'];
+    includeWikiNotes?: boolean;
+    wikiRoot?: string;
+    wikiNotes?: ImprovementWikiNote[];
+    wikiNotePreviews?: WikiInboxNotePreview[];
+    wikiInbox?: WikiInboxApplyResult;
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
   }>;
@@ -7088,8 +7718,9 @@ function skillRegistryJson(registries: OncallSelfImprovementConfig['skillRegistr
   return `{\n${rows.join(',\n')}\n}`;
 }
 
-function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
+export function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
+    && (a.wikiInboxEnabled === true) === (b.wikiInboxEnabled === true)
     && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
     && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
@@ -7290,6 +7921,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
             target: result.body.detail.targetLabel,
             line: result.body.detail.line,
           }));
+        } else if (result.body?.error === 'wiki_notes_confirmation_required') {
+          setNotice(tr('botDefaults.oncallV2WikiConfirmRequired'));
         } else {
           setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
         }
@@ -7733,6 +8366,16 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
             <button type="button" className="oncall-v2-text-button" onClick={() => void localRole()}>{tV2('ViewRole')}</button>
             {rolePreview !== undefined && <pre className="oncall-improve-diff">{rolePreview === null ? tr('botDefaults.oncallImproveUnavailable') : rolePreview || tV2('NoRole')}</pre>}
           </div>
+          <div className={`oncall-v2-choice ${draft.wikiInboxEnabled === true ? 'is-current' : ''}`}>
+            <div className="oncall-v2-choice-head"><label><input type="checkbox" checked={draft.wikiInboxEnabled === true} disabled={disabled}
+              data-oncall-wiki-inbox-toggle
+              onChange={event => setDraft({ ...draft, wikiInboxEnabled: event.currentTarget.checked ? true : undefined })} /><strong>{tr('botDefaults.oncallV2WikiInbox')}</strong></label>
+              <small className="oncall-improve-pill">{tr('botDefaults.oncallV2Optional')}</small></div>
+            <p>{tr('botDefaults.oncallV2WikiInboxHelp')}</p>
+            <small>{bot.compiledWiki?.root
+              ? tr('botDefaults.oncallV2WikiInboxConfigured', { root: bot.compiledWiki.root })
+              : tr('botDefaults.oncallV2WikiInboxNeedsWiki')}</small>
+          </div>
         </div>
       </section>
       {renderWorkspace && <h4 data-oc-section="advanced" className="bd-section-title">{tr('oncallBoard.advanced')}</h4>}
@@ -8007,15 +8650,59 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
 }) {
   const tr = useT();
   const [shown, setShown] = useState<string>();
+  const [wikiIncluded, setWikiIncluded] = useState<Record<string, boolean>>({});
   const proposal = view.proposals.find(item => item.id === shown) ?? view.proposals[0];
   if (!proposal) return null;
   const all = proposal.edits.map(edit => edit.targetId);
   const options = selected[proposal.id] ?? all;
-  const approve = (ids: string[]) => void action('approve', { id: proposal.id, version: proposal.version, selected: ids });
+  const wikiNotes = proposal.wikiNotes ?? [];
+  const hasWikiNotes = wikiNotes.length > 0;
+  const wikiKey = `${proposal.id}:${proposal.version}`;
+  // Default checked because the full rendered Markdown is shown inline on this page,
+  // keeping approval one-click while letting users uncheck to apply edits only.
+  const includeWiki = hasWikiNotes && (wikiIncluded[wikiKey] ?? true);
+  const approve = (ids: string[], withWiki?: boolean) => void action(
+    'approve',
+    hasWikiNotes
+      ? { id: proposal.id, version: proposal.version, selected: ids, includeWikiNotes: withWiki ?? includeWiki }
+      : { id: proposal.id, version: proposal.version, selected: ids },
+  );
   const reject = () => void action('reject', { id: proposal.id, version: proposal.version });
-  const approveReason = !working ? tr('botDefaults.oncallImproveEnableFirst') : '';
+  const wikiOnly = hasWikiNotes && all.length === 0;
+  const approveAllDisabled = disabled || !working || (wikiOnly && !includeWiki);
+  const approveReason = !working
+    ? tr('botDefaults.oncallImproveEnableFirst')
+    : (wikiOnly && !includeWiki ? tr('botDefaults.oncallV2WikiConfirmRequired') : '');
   const label = (edit: ImprovementView['proposals'][number]['edits'][number]) => edit.kind === 'role'
     ? tr('botDefaults.oncallV2DefaultRole') : edit.path?.split('/').slice(-2).join('/') ?? 'SKILL.md';
+  const evidenceById = new Map(proposal.evidence.map(ref => [ref.id, ref]));
+  const renderedWikiNotes = wikiNotes.map((note, index) => {
+    const serverPreview = proposal.wikiNotePreviews?.[index];
+    if (serverPreview) return { note, preview: serverPreview };
+    try {
+      const createdAt = Number.isFinite(proposal.createdAt)
+        ? new Date(proposal.createdAt).toISOString()
+        : '1970-01-01T00:00:00.000Z';
+      return {
+        note,
+        preview: formatWikiInboxMarkdown({
+          source: 'oncall-improvement',
+          entity: note.entity,
+          kind: note.kind,
+          title: note.title,
+          body: note.body,
+          confidence: note.confidence,
+          refs: [`proposal:${proposal.id}`, ...note.evidenceIds],
+          createdAt,
+        }),
+      };
+    } catch {
+      return {
+        note,
+        preview: { markdown: note.body, lineCount: note.body.split('\n').length, maxLines: 50, truncated: false },
+      };
+    }
+  });
   const coverage = tr('botDefaults.oncallV2ProposalCoverage', { chats: proposal.coverage.chatsRead, sessions: proposal.coverage.sessionsRead,
     push: tr(`botDefaults.oncallV2Push.${proposal.notification}`) });
   return <div className="oncall-v2-proposals">
@@ -8026,7 +8713,14 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
             <span className="oncall-improve-pill">{formatImprovementProposal(tr, proposal.state)}</span></h4>
           {proposal.state === 'pending' && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm" disabled={disabled} onClick={reject}>{tr('botDefaults.oncallV2Reject')}</button>
-            <button type="button" className="btn-sm btn-primary" disabled={disabled || !working} title={approveReason} onClick={() => approve(all)}>{tr('botDefaults.oncallV2ApplyAll')}</button>
+            <button type="button" className="btn-sm btn-primary" disabled={approveAllDisabled} title={approveReason}
+              onClick={() => approve(all, includeWiki)}>
+              {wikiOnly
+                ? tr('botDefaults.oncallV2ApplyAllWiki', { count: wikiNotes.length })
+                : (hasWikiNotes && !includeWiki
+                  ? tr('botDefaults.oncallV2ApplyChangesOnly')
+                  : tr('botDefaults.oncallV2ApplyAll'))}
+            </button>
           </div>}
         </div>
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
@@ -8064,16 +8758,62 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
             })}</div>}
         </article>;
       })}
+      {hasWikiNotes && <section className="oncall-v2-wiki-notes" data-oncall-wiki-notes>
+        <div className="oncall-v2-bar">
+          <h5>{tr('botDefaults.oncallV2WikiNotesTitle', { count: wikiNotes.length })}</h5>
+          {proposal.wikiRoot && <code>{proposal.wikiRoot}/inbox/</code>}
+        </div>
+        <p className="bd-section-note" data-oncall-wiki-rollback-notice>{tr('botDefaults.oncallV2WikiRollbackNotice')}</p>
+        {renderedWikiNotes.map(({ note, preview }, index) => <article className="oncall-v2-edit oncall-v2-wiki-note" data-oncall-wiki-note={index} key={`${proposal.id}:wiki:${index}:${note.entity}:${note.title}`}>
+          <header className="oncall-v2-bar"><div className="oncall-v2-inline">
+            <strong>📝 {note.title}</strong>
+            <span className="oncall-improve-pill">{note.entity}</span>
+            <span className="oncall-improve-pill">{note.kind}</span>
+            <span className="oncall-improve-pill">{note.confidence}</span>
+            <small>{tr('botDefaults.oncallV2WikiLines', { lines: preview.lineCount, max: preview.maxLines })}</small>
+            {preview.truncated && <span className="oncall-improve-pill is-warn" data-oncall-wiki-truncated>{tr('botDefaults.oncallV2WikiTruncated', { max: preview.maxLines })}</span>}
+          </div></header>
+          <pre className="oncall-improve-diff" data-oncall-wiki-markdown>{preview.markdown}</pre>
+          {!!note.evidenceIds.length && <div className="oncall-v2-inline oncall-v2-evidence">
+            {note.evidenceIds.map(id => {
+              const ref = evidenceById.get(id);
+              const text = ref
+                ? `📎 ${id} · ${ref.chatId ? view.chatNames?.[ref.chatId] ?? ref.messageId : ref.sessionId}`
+                : `📎 ${id}`;
+              return ref?.chatId
+                ? <a key={id} href={`https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(ref.chatId)}`}
+                    target="_blank" rel="noopener noreferrer">{text}</a>
+                : <span key={id}>{text}</span>;
+            })}
+          </div>}
+        </article>)}
+      </section>}
+      {proposal.wikiInbox && <p className="bd-section-note" data-oncall-wiki-inbox-status>
+        {tr('botDefaults.oncallV2WikiInboxStatus', {
+          status: proposal.wikiInbox.status,
+          count: proposal.wikiInbox.notes.length,
+        })}
+        {proposal.wikiInbox.duplicates?.length
+          ? ` · ${tr('botDefaults.oncallV2WikiInboxDuplicates', { count: proposal.wikiInbox.duplicates.length })}`
+          : ''}
+        {proposal.wikiInbox.error ? ` · ${proposal.wikiInbox.error}` : ''}
+      </p>}
       {proposal.state === 'pending' && <section className="oncall-v2-review-options"><h5>{tr('botDefaults.oncallV2SelectEdits')}</h5>
         {proposal.edits.map(edit => <label key={edit.targetId}><input type="checkbox" checked={options.includes(edit.targetId)} disabled={disabled}
           onChange={event => setSelected({ ...selected, [proposal.id]: event.currentTarget.checked ? [...options, edit.targetId] : options.filter(id => id !== edit.targetId) })} /> {label(edit)}</label>)}
-        <button type="button" className="btn-sm" disabled={disabled || !working || options.length === 0} onClick={() => approve(options)}>{tr('botDefaults.oncallImproveApprove')}</button>
+        {hasWikiNotes && <label data-oncall-wiki-include-label><input type="checkbox" data-oncall-wiki-include checked={includeWiki} disabled={disabled}
+          onChange={event => setWikiIncluded({ ...wikiIncluded, [wikiKey]: event.currentTarget.checked })} /> {tr('botDefaults.oncallV2IncludeWikiNotes', { count: wikiNotes.length })}</label>}
+        <button type="button" className="btn-sm" disabled={disabled || !working || (options.length === 0 && !includeWiki)}
+          title={hasWikiNotes && options.length === 0 && !includeWiki ? tr('botDefaults.oncallV2WikiConfirmRequired') : undefined}
+          onClick={() => approve(options, includeWiki)}>{tr('botDefaults.oncallImproveApprove')}</button>
       </section>}
       {proposal.snapshot && <section><h5>{tr('botDefaults.oncallImproveSnapshot')}</h5><ul>
         {proposal.snapshot.map(item => <li key={item.path ?? item.kind}>{item.path ?? tr('botDefaults.oncallV2DefaultRole')} · {tr(item.existed ? 'botDefaults.oncallImproveSnapshotSaved' : 'botDefaults.oncallImproveSnapshotAbsent')}</li>)}
-      </ul></section>}
-      {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
-        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
+      </ul>{(proposal.wikiInbox?.notes.length ?? 0) > 0 && <p className="bd-section-note">{tr('botDefaults.oncallV2WikiRollbackNotice')}</p>}</section>}
+      {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot || !!item.wikiInbox ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
+        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {item.wikiNotes?.length
+          ? tr('botDefaults.oncallV2EditAndWikiCount', { edits: item.edits.length, notes: item.wikiNotes.length })
+          : tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
         {item.state === 'applied' && item.hasSnapshot && <button type="button" className="btn-sm" disabled={disabled}
           onClick={() => void action('rollback', { id: item.id, version: item.version })}>{tr('botDefaults.oncallV2Rollback')}</button>}
       </div> : null)}
@@ -8087,9 +8827,23 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{tr('botDefaults.oncallImproveCoverage', { chats: proposal.coverage.chatsRead, sessions: proposal.coverage.sessionsRead,
           gaps: proposal.coverage.chatsSkipped.length, skipped: proposal.coverage.sessionsSkipped })}</p><hr />
         {proposal.edits.map(edit => <div key={edit.targetId}><strong>{label(edit)}</strong><p>{edit.rationale}</p></div>)}
-        <p>{tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
-        {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true"><span>{tr('botDefaults.oncallV2ApplyAll')}</span><span>{tr('botDefaults.oncallV2Reject')}</span></div>}
-      </div></div><p>{tr('botDefaults.oncallV2FeishuHelp')}</p>
+        {wikiNotes.map((note, index) => <div key={`preview-wiki-${index}-${note.entity}`}><strong>{note.entity} · {note.title}</strong><p>{note.body.slice(0, 220)}{note.body.length > 220 ? '…' : ''}</p></div>)}
+        <p>{hasWikiNotes
+          ? tr('botDefaults.oncallV2FeishuTotalWithWiki', { edits: proposal.edits.length, notes: wikiNotes.length })
+          : tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
+        {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true">
+          {wikiOnly ? <>
+            <span>{tr('botDefaults.oncallV2FeishuViewFullMarkdown')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </> : hasWikiNotes ? <>
+            <span>{tr('botDefaults.oncallV2ApplyChangesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </> : <>
+            <span>{tr('botDefaults.oncallV2ApplyAll')}</span>
+            <span>{tr('botDefaults.oncallV2Reject')}</span>
+          </>}
+        </div>}
+      </div></div><p>{hasWikiNotes ? tr('botDefaults.oncallV2FeishuHelpWithWiki') : tr('botDefaults.oncallV2FeishuHelp')}</p>
     </aside>
   </div>;
 }
@@ -8112,6 +8866,7 @@ export function WorkingDirSection(props: {
   const [oncallTraceBytedcli, setOncallTraceBytedcli] = useState(bot.defaultOncall?.traceBytedcli === true);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
+  const [autoWorktreeFailClosed, setAutoWorktreeFailClosed] = useState(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
@@ -8121,12 +8876,14 @@ export function WorkingDirSection(props: {
     setWorkingDir(next.workingDir);
     setAutoWorktree(bot.defaultWorkingDirAutoWorktree === true);
     setAutoWorktreeNotify(bot.defaultWorkingDirAutoWorktreeNotify !== false);
+    setAutoWorktreeFailClosed(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
   }, [
     bot.defaultOncall?.enabled,
     bot.defaultOncall?.workingDir,
     bot.defaultWorkingDir,
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
+    bot.defaultWorkingDirAutoWorktreeFailClosed,
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
@@ -8147,6 +8904,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
+        autoWorktreeFailClosed,
         ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
@@ -8161,6 +8919,14 @@ export function WorkingDirSection(props: {
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
         }
+        const confirmedFailClosed = typeof body.defaultWorkingDirAutoWorktreeFailClosed === 'boolean'
+          ? body.defaultWorkingDirAutoWorktreeFailClosed : undefined;
+        // Fail-closed is a safety boundary, not cosmetic preference. An older
+        // daemon that ignored the new field must not produce a success receipt.
+        if (autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
+          && confirmedFailClosed !== autoWorktreeFailClosed) {
+          throw new Error(tr('botDefaults.autoWorktreeFailClosedUnconfirmed'));
+        }
         if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
           && body.traceBytedcli !== oncallTraceBytedcli) {
           throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
@@ -8170,10 +8936,25 @@ export function WorkingDirSection(props: {
           defaultWorkingDir: body.defaultWorkingDir ?? null,
           defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
           defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
+          defaultWorkingDirAutoWorktreeFailClosed: confirmedFailClosed ?? (bot.defaultWorkingDirAutoWorktreeFailClosed === true),
         });
       },
     });
   }
+
+  const workingDirDirty = mode !== initial.mode
+    || workingDir.trim() !== initial.workingDir.trim()
+    || (mode === 'default' && (
+      autoWorktree !== (bot.defaultWorkingDirAutoWorktree === true)
+      || (autoWorktree && (
+        autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
+        || autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
+      ))
+    ))
+    || (mode === 'oncall' && !props.onOpenOncall && (
+      oncallTraceDir.trim() !== (bot.defaultOncall?.traceDir ?? '').trim()
+      || oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+    ));
 
   return (
     <BotSettingSection title={tr('botDefaults.sectionWorkingDir')}>
@@ -8183,10 +8964,12 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
+        botName={bot.botName || bot.larkAppId}
         oncallTraceDir={props.onOpenOncall ? undefined : oncallTraceDir}
         oncallTraceBytedcli={props.onOpenOncall ? undefined : oncallTraceBytedcli}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
+        autoWorktreeFailClosed={autoWorktreeFailClosed}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
@@ -8195,11 +8978,12 @@ export function WorkingDirSection(props: {
           if (patch.oncallTraceBytedcli !== undefined) setOncallTraceBytedcli(patch.oncallTraceBytedcli);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
+          if (patch.autoWorktreeFailClosed !== undefined) setAutoWorktreeFailClosed(patch.autoWorktreeFailClosed);
         }}
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
       </WorkingDirModeFields>
-      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} onSave={()=>void save()}/>
+      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={workingDirDirty} onSave={()=>void save()}/>
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
@@ -8225,18 +9009,21 @@ export function WorkingDirModeFields(props: {
   supportsAutoWorktree?:boolean;
   mode: WorkingDirMode;
   workingDir: string;
+  botName?: string;
   /** Bot-only field. Agent workspace profiles do not manage trace roots. */
   oncallTraceDir?: string;
   /** Bot-only forensic capture of bytedcli invocations under the trace root. */
   oncallTraceBytedcli?: boolean;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
+  autoWorktreeFailClosed?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
   const tr = useT();
+  const workingDirInputId = useId();
   const { mode, workingDir, autoWorktree, disabled } = props;
   const modeOptions: ModeOption<WorkingDirMode>[] = [
     {
@@ -8275,11 +9062,11 @@ export function WorkingDirModeFields(props: {
       >
         {props.children}
       </ModeOptionGroup>
-      <div className="bd-row" data-wd-dir-row hidden={mode === 'off'}>
-        <label>
-          <span>{tr('botDefaults.workingDirField')}</span>
-          <input type="text" data-input="workingDir" placeholder="e.g. /root/iserver/botmux" value={workingDir} disabled={disabled} onChange={event => props.onChange({ workingDir: event.currentTarget.value })} />
-        </label>
+      <div className="bd-row bd-setting-row" data-wd-dir-row hidden={mode === 'off'}>
+        <label className="bd-setting-meta" htmlFor={workingDirInputId}>{tr('botDefaults.workingDirField')}</label>
+        <div className="bd-setting-ctrl">
+          <input id={workingDirInputId} type="text" data-input="workingDir" placeholder="e.g. /root/iserver/botmux" value={workingDir} disabled={disabled} onChange={event => props.onChange({ workingDir: event.currentTarget.value })} />
+        </div>
       </div>
       {mode === 'oncall' && props.oncallTraceDir !== undefined && <div className="bd-row">
         <div className="bd-field bd-oncall-trace-field">
@@ -8291,7 +9078,7 @@ export function WorkingDirModeFields(props: {
           </label>
           <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir"
             disabled={disabled || !workingDir.trim()}
-            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir) })}>
+            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir, props.botName) })}>
             {tr('botDefaults.oncallTraceDirSuggest')}
           </button>
           <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
@@ -8315,6 +9102,14 @@ export function WorkingDirModeFields(props: {
         <span className="toggle-tx">
           <strong><FieldTitle help={tr('botDefaults.autoWorktreeNotifyHelp')}>{tr('botDefaults.autoWorktreeNotify')}</FieldTitle></strong>
           <small>{tr(props.autoWorktreeNotify === undefined ? 'botDefaults.autoWorktreeNotifyInherited' : 'botDefaults.autoWorktreeNotifyHelp')}</small>
+        </span>
+      </label>:null}
+      {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-fail-closed-row hidden={mode !== 'default' || !autoWorktree}>
+        <input type="checkbox" data-input="autoWorktreeFailClosed" checked={props.autoWorktreeFailClosed === true} disabled={disabled} onChange={event => props.onChange({ autoWorktreeFailClosed: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.autoWorktreeFailClosedHelp')}>{tr('botDefaults.autoWorktreeFailClosed')}</FieldTitle></strong>
+          <small>{tr('botDefaults.autoWorktreeFailClosedHelp')}</small>
         </span>
       </label>:null}
     </>
@@ -8582,6 +9377,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const { bot, putCardPref } = props;
   const [inviteOwner, setInviteOwner] = useState(bot.autoInviteOwnerOnGroupAdd !== false);
   const [onJoin, setOnJoin] = useState(bot.autoStartOnGroupJoin === true);
+  const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
+  const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
@@ -8598,6 +9395,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   useEffect(() => {
     setInviteOwner(bot.autoInviteOwnerOnGroupAdd !== false);
     setOnJoin(bot.autoStartOnGroupJoin === true);
+    setJoinStatusCard(bot.groupJoinStatusCard === true);
+    setJoinStatusCardBody(bot.groupJoinStatusCardBody ?? '');
     setOnTopic(bot.autoStartOnNewTopic === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -8608,6 +9407,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.larkAppId,
     bot.autoInviteOwnerOnGroupAdd,
     bot.autoStartOnGroupJoin,
+    bot.groupJoinStatusCard,
+    bot.groupJoinStatusCardBody,
     bot.autoStartOnGroupJoinPrompt,
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
@@ -8664,6 +9465,36 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     />
   </>;
   const greeting = <>
+    <ToggleRow
+      checked={joinStatusCard}
+      disabled={busy === 'joinStatusCard'}
+      dataAction="toggle-group-join-status-card"
+      title={tr('botDefaults.groupJoinStatusCard')}
+      help={tr('botDefaults.groupJoinStatusCardHelp')}
+      onChange={checked => {
+        setJoinStatusCard(checked);
+        void savePatch({ groupJoinStatusCard: checked }, 'joinStatusCard');
+      }}
+    />
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.groupJoinStatusCardBodyHelp')}>{tr('botDefaults.groupJoinStatusCardBody')}</FieldTitle>
+        <textarea
+          data-input="groupJoinStatusCardBody"
+          rows={2}
+          placeholder={bot.groupJoinStatusCardBodyDefault}
+          value={joinStatusCardBody}
+          onChange={event => setJoinStatusCardBody(event.currentTarget.value)}
+        />
+      </label>
+      <div className="actions">
+        <button type="button" data-action="save-group-join-status-card-body" disabled={busy === 'joinStatusCardBody'}
+          onClick={() => void savePatch({ groupJoinStatusCardBody: joinStatusCardBody }, 'joinStatusCardBody')}>
+          {tr('botDefaults.save')}
+        </button>
+        {statusKey === 'joinStatusCardBody' && <StatusSpan status={status} />}
+      </div>
+    </div>
     <div className="bd-row">
       <label>
         <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
@@ -8716,7 +9547,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
           {tr('botDefaults.autoStartJoinSeedReset')}
         </button>
       ) : null}
-      {statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+      {statusKey === 'joinStatusCardBody' || statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
     </div>
   </>;
   const command = <>
@@ -8753,7 +9584,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
     {inviteAndJoin}{newTopic}
-    {['inviteOwner', 'join', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
     <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>
@@ -8823,7 +9654,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
-    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus;
+    bytedcliOperationPolicy?: BytedcliOperationPolicyStatus & { registry?: BytedcliCommandRegistry; registryRevision?: string };
     bytedcliOperationPresets?: PluginBytedcliOperationPresetsSnapshot;
     bytedcliCommandDiscoverySupported?: boolean;
     authorizedCount?: number;
@@ -8888,36 +9719,40 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   }, [bot.larkAppId, enabled, strict, policyRefresh]);
 
   const hostPolicy = info?.bytedcliOperationPolicy;
+  const registry = hostPolicy?.registry;
+  const scoped = <T,>(work: () => T): T => withBytedcliRegistrySync(registry, work);
+  const versionFields = { cliVersion: registry?.cliVersion ?? BYTEDCLI_AUDITED_RELEASE,
+    catalogVersion: registry?.catalogVersion ?? BYTEDCLI_OPERATION_CATALOG_VERSION };
   let globalPolicy: ReturnType<typeof parseBytedcliOperationPolicy>;
   let policyState: 'pending' | 'unavailable' | 'invalid' | 'ready' = info === null ? 'pending' : 'unavailable';
-  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE
-    && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION) {
+  if (strict && hostPolicy?.schema === BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA && (registry
+    || hostPolicy.cliVersion === BYTEDCLI_AUDITED_RELEASE && hostPolicy.catalogVersion === BYTEDCLI_OPERATION_CATALOG_VERSION)) {
     if (hostPolicy.global?.state === 'invalid') policyState = 'invalid';
     else if (hostPolicy.global?.state === 'default' || hostPolicy.global?.state === 'valid') {
       try {
-        globalPolicy = parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-          catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules: hostPolicy.global.rules,
-          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) });
+        globalPolicy = scoped(() => parseBytedcliOperationPolicy({ schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, ...versionFields, rules: hostPolicy.global.rules,
+          ...(hostPolicy.global.customCommands !== undefined ? {customCommands: hostPolicy.global.customCommands} : {}) }));
         policyState = 'ready';
       } catch { policyState = 'unavailable'; }
     }
   }
-  const customCommands = policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const customCommands = registry ? hostPolicy?.botCustomCommands ?? [] : policy?.bytedcliOperationPolicy?.customCommands ?? [];
+  const effectiveBotPolicy = registry ? { ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+    ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands } : policy?.bytedcliOperationPolicy;
   const customPaths = [...new Map([...globalPolicy?.customCommands ?? [], ...customCommands]
     .map(row => [row.path.join(' '), row.path])).values()].sort((a, b) => a.join(' ') < b.join(' ') ? -1 : 1);
+  const showOriginalOperation = (row: {id: string; path: readonly string[]; aliases?: readonly (readonly string[])[]}) =>
+    !customPaths.some(path => [row.path, ...row.aliases ?? []].some(registered => registered.length === path.length
+      && registered.every((word, i) => word === path[i]))) || globalPolicy?.rules[row.id] !== undefined
+      || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
   const operationRows = [
     ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
       effect: projectBytedcliCustomCommandEffect(path, [...globalPolicy?.customCommands??[],...customCommands]
         .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
-    ...BYTEDCLI_OPERATION_CATALOG.filter(row => {
-      if (row.effect !== 'read' && row.effect !== 'write') return false;
-      const replaced = customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
-        && registered.every((word,i) => word === path[i])));
-      // Keep an explicit original operationId rule visible/editable beside the
-      // declaration row; it still participates in deny > actor > machine.
-      return !replaced || globalPolicy?.rules[row.id] !== undefined
-        || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
-    }).map(row => ({...row, kind: 'builtin' as const})),
+    ...(registry ? bytedcliConfigCommands(registry).filter(row => row.source !== 'custom' && (row.effect === 'read' || row.effect === 'write'))
+      .filter(showOriginalOperation).map(row => ({ id: row.id, path: row.path, effect: row.effect as 'read' | 'write', execution: row.execution,
+        condition: typeof row.value.condition === 'string' ? row.value.condition : undefined, source: row.source, kind: 'builtin' as const }))
+      : BYTEDCLI_OPERATION_CATALOG.filter(row => row.effect === 'read' || row.effect === 'write').filter(showOriginalOperation).map(row => ({...row, kind: 'builtin' as const}))),
   ];
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
@@ -8935,8 +9770,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (value === '') delete rules[operationId];
     else rules[operationId] = value as 'machine' | 'actor' | 'deny';
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA, cliVersion: BYTEDCLI_AUDITED_RELEASE,
-        catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION, rules });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -8964,9 +9799,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       .filter(row => row.path.join(' ') !== previousPath?.join(' '));
     if (command) customCommands.push(command);
     try {
-      const parsed = parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
-        cliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
-        rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands });
+      const parsed = scoped(() => parseBytedcliOperationPolicy({ ...policy?.bytedcliOperationPolicy, schema: BYTEDCLI_OPERATION_POLICY_SCHEMA,
+        ...versionFields, rules: policy?.bytedcliOperationPolicy?.rules ?? {}, customCommands }));
       return await save({ ...policyWith({}), enabled, bytedcliOperationPolicy: parsed }, true);
     } catch { setStatus({ ok: false, text: tr('botDefaults.bytedcliPolicyInvalidRule') }); return false; }
   }
@@ -9171,7 +10005,11 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {tr(`botDefaults.bytedcliPolicyState.${policyState}`)}
         </p>
         <p className="bd-section-note">{tr('botDefaults.bytedcliPolicyHelp')}</p>
-        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={policy?.bytedcliOperationPolicy} globalPolicy={globalPolicy}
+        {registry ? <p className="bd-section-note" data-action="bytedcli-registry-version">
+          <a href="#/bytedcli-config">{tr('nav.bytedcliConfig')}</a> · {tr('bytedcliConfig.revision')}: {hostPolicy?.registryRevision ?? registry.catalogVersion}
+        </p> : null}
+        <BytedcliCommandRuleEditor key={bot.larkAppId} botPolicy={effectiveBotPolicy} globalPolicy={globalPolicy}
+          identityOnly={!!registry}
           disabled={busy || policyState !== 'ready'} supported={hostPolicy?.customCommandsSupported === true}
           declarationsSupported={hostPolicy?.commandDeclarationsSupported===true}
           discoverySupported={info?.bytedcliCommandDiscoverySupported === true}
@@ -9217,10 +10055,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               <th key={column} style={{ padding: '8px' }}>{tr(`botDefaults.bytedcliPolicy${column}`)}</th>)}</tr></thead>
             <tbody>{visibleOperations.map(row => {
               const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
-              const effective = policyState === 'ready' ? custom
-                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
-                : resolveBytedcliOperationRule(row.id, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined, argv) : undefined;
-              const globalCustom = custom && globalPolicy ? resolveBytedcliCustomCommandRule(argv, globalPolicy) : undefined;
+              const effective = policyState === 'ready' ? scoped(() => custom
+                ? resolveBytedcliCustomCommandRule(argv, globalPolicy, effectiveBotPolicy ?? undefined)
+                : resolveBytedcliOperationRule(row.id, globalPolicy, effectiveBotPolicy ?? undefined, argv)) : undefined;
+              const globalCustom = custom && globalPolicy ? scoped(() => resolveBytedcliCustomCommandRule(argv, globalPolicy)) : undefined;
               const globalMatches = custom && globalPolicy?.customCommands?.some(command => bytedcliCustomCommandMatches(command.path, argv));
               const globalRule = custom ? globalMatches && globalCustom ? globalCustom.enabled ? globalCustom.identity : 'deny' : 'inherit'
                 : globalPolicy?.rules[row.id] ?? 'inherit';
@@ -9232,7 +10070,6 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                 <td style={{ padding: '8px', width: '48%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                   {custom ? <>
                     <code>bytedcli {row.path.join(' ')} …</code>
-                    <span className="bd-command-rule-custom-label">{tr('botDefaults.bytedcliRuleCustomLabel')}</span>
                     {declaration?.parameters?<small data-action={`bytedcli-parameters-${row.id}`} style={{display:'block',marginTop:4}}>
                       {[...declaration.parameters.flags,...declaration.parameters.positionals].map(p=>`${p.name}${p.required?' *':''} (${p.type})`).join(', ')||tr('botDefaults.bytedcliParameters.noArguments')}
                     </small>:null}
@@ -9249,8 +10086,10 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
                   </> : <>
                     <code style={{ display: 'block', whiteSpace: 'normal' }}>{row.id}</code>
                     <span style={{ display: 'block', marginTop: '4px' }}>{row.path.join(' ')}</span>
+                    {registry && 'source' in row ? <span className="bd-command-rule-custom-label">{tr(`bytedcliConfig.source.${row.source}`)}</span> : null}
+                    {registry ? <a href={`#/bytedcli-config?command=${encodeURIComponent(row.id)}`}>{tr('bytedcliConfig.edit')}</a> : null}
                     {row.condition ? <small id={conditionId} style={{ display: 'block', marginTop: '4px', lineHeight: 1.5 }}>{row.condition}</small> : null}
-                    {hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
+                    {!registry && hostPolicy?.builtinCommandDeclarationsSupported && isBytedcliConfigurableCommandPath(row.path) ?
                       <button type="button" disabled={customActions.disabled} data-action={`bytedcli-builtin-edit-${row.id}`}
                         aria-label={`${tr('botDefaults.bytedcliRuleEdit')}: ${row.path.join(' ')}`}
                         onClick={() => customActions.edit(row.path)}>{tr('botDefaults.bytedcliRuleEdit')}</button> : null}
@@ -9431,6 +10270,26 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
     });
   }
 
+  // 内核追溯不到会话进程的后台调用（nohup/setsid、被改挂父进程的子线程、proc 扫描超时）
+  // 凭会话绑定密钥证明成员。默认关；开启即把同 UID 视为同一信任域。依赖应用绑定文件。
+  const sessionKeyProof = bot.sessionKeyProof === true;
+  const [keyProofBusy, setKeyProofBusy] = useState(false);
+  const [keyProofStatus, setKeyProofStatus] = useState<StatusMessage>(null);
+
+  async function saveSessionKeyProof(next: boolean): Promise<void> {
+    const previous = sessionKeyProof;
+    patchBot(bot.larkAppId, { sessionKeyProof: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/session-key-proof`, {
+        enabled: next,
+      }),
+      setStatus: setKeyProofStatus,
+      setBusy: setKeyProofBusy,
+      saved: tr('botDefaults.sessionKeyProofSaved'),
+      rollback: () => patchBot(bot.larkAppId, { sessionKeyProof: previous }),
+    });
+  }
+
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionLarkToolBinding')}</h3>
@@ -9460,6 +10319,20 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
       ) : null}
       <div className="actions">
         <StatusSpan status={fallbackStatus} attr={{ 'data-lark-user-owner-fallback-status': '' }} />
+      </div>
+      <ToggleRow
+        checked={sessionKeyProof}
+        disabled={keyProofBusy || !bound}
+        dataAction="toggle-session-key-proof"
+        title={tr('botDefaults.sessionKeyProofToggle')}
+        help={tr('botDefaults.sessionKeyProofHelp')}
+        onChange={checked => void saveSessionKeyProof(checked)}
+      />
+      {!bound ? (
+        <p className="bd-section-note" data-session-key-proof-note="unbound">{tr('botDefaults.sessionKeyProofUnbound')}</p>
+      ) : null}
+      <div className="actions">
+        <StatusSpan status={keyProofStatus} attr={{ 'data-session-key-proof-status': '' }} />
       </div>
     </section>
   );
@@ -9627,6 +10500,9 @@ type CodexConfigInfo = {
   agentsPath?: string;
   hostAgentsPath?: string;
   hostAgentsExists?: boolean;
+  agentsOverridePath?: string;
+  hostAgentsOverridePath?: string;
+  hostAgentsOverrideExists?: boolean;
 };
 
 /**
@@ -9659,10 +10535,15 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
   async function resync(): Promise<void> {
     if (!info) return;
     const withAgents = !!(info.hostAgentsExists && info.agentsPath && info.hostAgentsPath);
+    const withOverride = !!(info.hostAgentsOverrideExists && info.agentsOverridePath && info.hostAgentsOverridePath);
+    const instructions = [
+      ...(withAgents ? [`${info.hostAgentsPath} → ${info.agentsPath}`] : []),
+      ...(withOverride ? [`${info.hostAgentsOverridePath} → ${info.agentsOverridePath}`] : []),
+    ].join('\n');
     const ok = await confirm({
-      title: tr(withAgents ? 'botDefaults.codexConfigResyncWithAgentsConfirmTitle' : 'botDefaults.codexConfigResyncConfirmTitle'),
-      message: withAgents
-        ? tr('botDefaults.codexConfigResyncWithAgentsConfirmMessage', { host: info.hostPath, path: info.path, hostAgents: info.hostAgentsPath!, agents: info.agentsPath! })
+      title: tr(withAgents || withOverride ? 'botDefaults.codexConfigResyncWithAgentsConfirmTitle' : 'botDefaults.codexConfigResyncConfirmTitle'),
+      message: withAgents || withOverride
+        ? tr('botDefaults.codexConfigResyncWithAgentsConfirmMessage', { host: info.hostPath, path: info.path, instructions })
         : tr('botDefaults.codexConfigResyncConfirmMessage', { host: info.hostPath, path: info.path }),
       confirmLabel: tr('botDefaults.codexConfigResync'),
     });
@@ -9670,11 +10551,11 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
     setBusy(true);
     setStatus(null);
     try {
-      const res = await sendJson<{ ok?: boolean; backupPath?: string | null; agentsBackupPath?: string | null; error?: string; message?: string }>(
-        'POST', `${url}/resync`, { expectedHostAgents: withAgents },
+      const res = await sendJson<{ ok?: boolean; backupPath?: string | null; agentsBackupPath?: string | null; agentsOverrideBackupPath?: string | null; error?: string; message?: string }>(
+        'POST', `${url}/resync`, { expectedHostAgents: withAgents, expectedHostAgentsOverride: withOverride },
       );
       if (res.ok && res.body?.ok === true) {
-        const backups = [res.body.backupPath, res.body.agentsBackupPath].filter(Boolean).join(', ');
+        const backups = [res.body.backupPath, res.body.agentsBackupPath, res.body.agentsOverrideBackupPath].filter(Boolean).join(', ');
         setStatus({
           text: backups
             ? tr('botDefaults.codexConfigResynced', { backup: backups })
@@ -9688,8 +10569,12 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
         if (error === 'host_config_missing') text = tr('botDefaults.codexConfigHostMissing', { host: info.hostPath });
         if (error === 'host_agents_not_file' || error === 'host_agents_unreadable') text = tr('botDefaults.codexConfigAgentsUnreadable');
         if (error === 'agents_resync_unconfirmed') {
-          text = res.body.backupPath
-            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: res.body.backupPath })
+          // The server may already have replaced earlier files (config and/or
+          // AGENTS.md) and backed them up; list every completed backup so the
+          // operator can recover the mixed state.
+          const partialBackups = [res.body.backupPath, res.body.agentsBackupPath, res.body.agentsOverrideBackupPath].filter(Boolean).join(', ');
+          text = partialBackups
+            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: partialBackups })
             : tr('botDefaults.codexConfigAgentsPartial');
         }
         if (error === 'host_agents_changed') {
@@ -10292,7 +11177,6 @@ const BACKEND_TYPE_OPTIONS: Array<{ value: string; labelKey: string; hintKey: st
   { value: 'zellij', labelKey: 'botDefaults.backendZellij', hintKey: 'botDefaults.backendZellijHint' },
   { value: 'zmx', labelKey: 'botDefaults.backendZmx', hintKey: 'botDefaults.backendZmxHint' },
   { value: 'hc', labelKey: 'botDefaults.backendHc', hintKey: 'botDefaults.backendHcHint' },
-  { value: 'pty', labelKey: 'botDefaults.backendPty', hintKey: 'botDefaults.backendPtyHint' },
 ];
 
 function BackendTypeSection(props: { supportedValues?:readonly string[]; bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null }) {
@@ -10587,7 +11471,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         if (!active) return;
         if (r.ok && body.ok) {
           const nextRole = typeof body.role === 'string' ? body.role : '';
-          const nextMode: RoleInjectMode = body.injectMode === 'once' ? 'once' : 'every';
+          const nextMode = isRoleInjectMode(body.injectMode) ? body.injectMode : 'every';
           setSnapshot({ role: nextRole, injectMode: nextMode });
           setRole(nextRole);
           setInjectMode(nextMode);
@@ -10632,7 +11516,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           setReloadVersion(value => value + 1);
           return;
         }
-        const storedMode: RoleInjectMode = body.injectMode === 'once' || body.injectMode === 'every'
+        const storedMode = isRoleInjectMode(body.injectMode)
           ? body.injectMode
           : mode;
         setSnapshot({ role: body.role, injectMode: storedMode });
@@ -10644,14 +11528,13 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
     });
   }
 
-  const injectOptions: Array<{ value: RoleInjectMode; label: string }> = [
-    { value: 'every', label: tr('roles.injectModeEvery') },
-    { value: 'once', label: tr('roles.injectModeOnce') },
-  ];
+  // WeCom assembles its own role outside the daemon's session prompt.
+  const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
+
+  const roleDirty = Boolean(snapshot && (role !== snapshot.role || injectMode !== snapshot.injectMode));
 
   return (
-    <section className="bd-section">
-      <h3 className="bd-section-title"><FieldTitle help={tr(copy.roleHelp)}>{tr('botDefaults.sectionRole')}</FieldTitle></h3>
+    <BotSettingSection title={<FieldTitle help={tr(copy.roleHelp)}>{tr('botDefaults.sectionRole')}</FieldTitle>}>
       <textarea
         data-input="teamRole"
         rows={6}
@@ -10661,26 +11544,30 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         value={role}
         onChange={event => setRole(event.currentTarget.value)}
       />
-      <div className="bd-role-inject">
-        <span className="bd-subsection-title"><FieldTitle help={tr(copy.roleInjectModeHint)}>{tr('roles.injectModeLabel')}</FieldTitle></span>
-        <DropdownMenu<RoleInjectMode>
-          id={`bd-role-inject-${providerBotKey(bot)}`}
-          className="bd-role-inject-menu"
-          ariaLabel={tr('roles.injectModeLabel')}
-          disabled={!snapshot || busy || conflict}
-          label={dropdownLabel(injectOptions, injectMode)}
-          value={injectMode}
-          options={injectOptions}
-          onChange={mode => { const next = mode === 'once' ? 'once' : 'every'; setInjectMode(next); void putRole(role, role.trim() === '', next); }}
-        />
+      <div className="bd-row bd-setting-row bd-role-inject">
+        <div className="bd-setting-meta">
+          <span className="bd-subsection-title"><FieldTitle help={tr(copy.roleInjectModeHint)}>{tr('roles.injectModeLabel')}</FieldTitle></span>
+        </div>
+        <div className="bd-setting-ctrl">
+          <DropdownMenu<RoleInjectMode>
+            id={`bd-role-inject-${providerBotKey(bot)}`}
+            className="bd-role-inject-menu"
+            ariaLabel={tr('roles.injectModeLabel')}
+            disabled={!snapshot || busy || conflict}
+            label={dropdownLabel(injectOptions, injectMode)}
+            value={injectMode}
+            options={injectOptions}
+            onChange={mode => { setInjectMode(mode); void putRole(role, role.trim() === '', mode); }}
+          />
+        </div>
       </div>
       <div className="actions">
-        <button type="button" className="primary" data-action="save-role" disabled={!snapshot || busy || conflict} onClick={() => void putRole(role, role.trim() === '')}>{tr('botDefaults.roleSave')}</button>
+        <button type="button" className="primary" data-action="save-role" data-state={roleDirty ? undefined : 'clean'} disabled={!snapshot || busy || conflict} onClick={() => void putRole(role, role.trim() === '')}>{tr('botDefaults.roleSave')}</button>
         {conflict && <button type="button" data-action="reload-role" disabled={loading || busy} onClick={() => setReloadVersion(value => value + 1)}>{tr('botDefaults.roleReload')}</button>}
         <StatusSpan status={status} attr={{ 'data-role-status': '' }} />
       </div>
       {props.supportsProfileRoles!==false?<ProfileRoles appId={providerBotKey(bot)}/>:null}
-    </section>
+    </BotSettingSection>
   );
 }
 
@@ -10847,7 +11734,7 @@ export function CardBehaviorSection(props: {
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
-  const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates === true);
+  const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates !== false);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
@@ -10883,7 +11770,7 @@ export function CardBehaviorSection(props: {
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
-    setFoldBackgroundUpdates(bot.foldBackgroundUpdates === true);
+    setFoldBackgroundUpdates(bot.foldBackgroundUpdates !== false);
     setPrivateCard(bot.privateCard === true);
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep !== false);
@@ -11553,10 +12440,11 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
   const [cliNudge, setCliNudge] = useState(props.bot.noProgressNotify?.cliEnabled === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState<'clean-input' | 'browser' | 'browser-approval' | 'no-progress' | null>(null);
-  // 无进展提醒（#1162）：null 配置 = 默认（开启，90s）。UI 状态与 bot 配置同步，
+  // 无进展提醒（#1162）：null 配置使用对应平台的默认值。UI 状态与 bot 配置同步，
   // 两个控件独立保存但总是提交完整对象，避免 toggle 顺手丢掉已配置的阈值。
   const noProgress = props.bot.noProgressNotify ?? null;
   const isCodexApp = props.bot.cliId === 'codex-app';
+  const defaultNudgeSeconds = isCodexApp && isWecomSource(props.bot) ? 90 : 300;
   const nudgeOn = noProgress?.enabled !== false;
   const nudgeTimeoutSec = noProgress?.timeoutMs != null ? Math.round(noProgress.timeoutMs / 1000) : null;
   const nudgeLabel = useId();
@@ -11707,7 +12595,7 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
           max={3600}
           step={1}
           data-input="no-progress-timeout-sec"
-          placeholder={isCodexApp ? '90' : '300'}
+          placeholder={String(defaultNudgeSeconds)}
           value={nudgeInput}
           disabled={busy !== null || (isCodexApp ? !nudgeOn : !cliNudge)}
           onChange={event => setNudgeInput(event.currentTarget.value)}
@@ -11719,7 +12607,7 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
           {tr(isCodexApp ? copy.noProgressResetCodexApp : copy.noProgressResetCli)}
         </button>
       </div>
-      <small className="bd-section-note">{tr(isCodexApp ? copy.noProgressTimeoutHelpCodexApp : copy.noProgressTimeoutHelpCli, { seconds: isCodexApp ? 90 : 300 })}</small>
+      <small className="bd-section-note">{tr(isCodexApp ? copy.noProgressTimeoutHelpCodexApp : copy.noProgressTimeoutHelpCli, { seconds: defaultNudgeSeconds })}</small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-codex-app-clean-input-status': '' }} />
       </div>
@@ -11745,9 +12633,15 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
   }
   return (
     <div className="bd-subsection" data-topic-unavailable-policy>
+      {/* 与本页其它 DropdownField + InfoTip 行一致：标题和问号在标题行，下拉框在
+          独立控件行；不要把 DropdownField 塞进 .bd-field-title（那是两列标题网格，
+          会把触发器压到只剩选中项两三个字宽，弹层又被锚定宽度锁死而裁切选项）。 */}
       <div className="bd-row">
-        <span>{tr('botDefaults.topicUnavailablePolicy')}</span>
-        <div className="bd-field-title">
+        <div className="bd-field">
+          <FieldTitle help={tr(props.bot.topicUnavailablePolicy === 'stop'
+            ? 'botDefaults.topicUnavailableStopHelp' : 'botDefaults.topicUnavailableHelp')}>
+            {tr('botDefaults.topicUnavailablePolicy')}
+          </FieldTitle>
           <DropdownField<'legacy' | 'stop'>
             dataInput="topic-unavailable-policy"
             ariaLabel={tr('botDefaults.topicUnavailablePolicy')}
@@ -11759,10 +12653,11 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
             ]}
             onChange={value => void save(value)}
           />
-          <InfoTip>{tr(props.bot.topicUnavailablePolicy === 'stop'
-            ? 'botDefaults.topicUnavailableStopHelp' : 'botDefaults.topicUnavailableHelp')}</InfoTip>
         </div>
       </div>
+      <small className="bd-section-note" data-topic-unavailable-scene>
+        {tr('botDefaults.topicUnavailableScene')}
+      </small>
       <StatusSpan status={status} />
     </div>
   );
@@ -11770,19 +12665,19 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
 
 /** 按 Bot 当前行的 CLI / 后端 / 沙盒实时判断（与 daemon 写入时的校验同一个函数），
  *  本页改了沙盒、后端或 CLI 后立即反映，不依赖加载时的快照。 */
-export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode'>): boolean {
+export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): boolean {
   return zeroPromptUnsupportedReasonFor(bot) === null;
 }
 
 /** 不支持零注入的具体原因（null = 支持），与 {@link zeroPromptSupportedFor} 同一口径。 */
-export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode'>): ZeroPromptUnsupportedReason | null {
+export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): ZeroPromptUnsupportedReason | null {
   const sandbox = bot.sandboxMode === 'off' || bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch'
     ? bot.sandboxMode
     : bot.sandbox ? 'oncall' : 'off';
   // 后端按新会话 spawn 时的生效值（覆盖值，否则 daemon 默认，再按 CLI 配对），与 daemon
   // 写入校验、spawn 时的强制校验一致。
   const backendType = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType);
-  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox });
+  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox, doubaoTransport: bot.doubaoTransport });
 }
 
 const ZERO_PROMPT_UNSUPPORTED_COPY: Record<ZeroPromptUnsupportedReason, string> = {
@@ -11970,7 +12865,7 @@ export function CompiledWikiSection(props: { bot: BotDefaultsRow; patchBot: Patc
 
   return (
     <section className="bd-section" data-compiled-wiki>
-      <h3 className="bd-section-title">{tr('botDefaults.compiledWiki')}</h3>
+      <h3 className="bd-section-title">{tr('botDefaults.compiledWikiOverride')}</h3>
       <small className="bd-section-note">{tr('botDefaults.compiledWikiNote')}</small>
       <small className="bd-section-note" data-compiled-wiki-effective>{effectiveText}</small>
       {props.bot.promptInjection === 'none' ? (
@@ -12067,6 +12962,9 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   const [busy, setBusy] = useState(false);
   const supported = props.bot.replyDeliverySupported === true;
   const defaultMode = props.bot.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send';
+  // 主说明只给小白白话：默认值显示「开启 / 关闭」，不裸露 transcript / send 字面量。
+  const defaultModeLabel = tr(defaultMode === 'transcript'
+    ? 'botDefaults.replyDeliveryDefaultOn' : 'botDefaults.replyDeliveryDefaultOff');
 
   useEffect(() => setTranscript(props.bot.replyDelivery === 'transcript'), [props.bot.replyDelivery]);
 
@@ -12090,7 +12988,8 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   return (
     <section className="bd-section" data-reply-delivery>
       <h3 className="bd-section-title">{tr('botDefaults.replyDelivery')}</h3>
-      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
+      {/* 核心开关紧接标题：先讲「自动转发最终回复」，再把发送兜底策略收口为下方子项，
+          避免标题下直接悬一条空分割线。 */}
       <ToggleRow
         checked={transcript}
         disabled={busy || !supported || zeroInjectionLocked}
@@ -12102,11 +13001,12 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
       <small className="bd-section-note">
         {zeroInjectionLocked ? tr('botDefaults.replyDeliveryZeroPrompt')
           : !supported ? tr('botDefaults.replyDeliveryUnsupported')
-          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
+          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode: defaultModeLabel })}
       </small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-reply-delivery-status': '' }} />
       </div>
+      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
     </section>
   );
 }
@@ -14235,6 +15135,10 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
+  const [replyAsOwner, setReplyAsOwner] = useState(initial?.replyAsOwner === true);
+  const [readOnlyTools, setReadOnlyTools] = useState(initial?.readOnlyTools === true);
+  const [ownerSendSignature, setOwnerSendSignature] = useState(initial?.ownerSendSignature ?? '');
+  const [bridgeStatus, setBridgeStatus] = useState<{ kind: 'checking' | 'ready' | 'unavailable'; count: number }>({ kind: 'unavailable', count: 0 });
   const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
   const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
@@ -14288,6 +15192,29 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     })();
     return () => { cancelled = true; };
   }, [props.bot.larkAppId]);
+
+  useEffect(() => {
+    if (!replyAsOwner) return;
+    const controller = new AbortController();
+    setBridgeStatus({ kind: 'checking', count: 0 });
+    void (async () => {
+      try {
+        const query = new URLSearchParams({ platform: 'lark', appId: props.bot.larkAppId });
+        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
+        const body = await response.json().catch(() => null) as {
+          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
+        } | null;
+        if (controller.signal.aborted) return;
+        const count = response.ok && body ? (body.bridges ?? []).filter(bridge =>
+          bridge.ready === true && bridge.authenticated === true && bridge.capabilities?.includes('send') === true,
+        ).length : 0;
+        setBridgeStatus({ kind: count > 0 ? 'ready' : 'unavailable', count });
+      } catch {
+        if (!controller.signal.aborted) setBridgeStatus({ kind: 'unavailable', count: 0 });
+      }
+    })();
+    return () => controller.abort();
+  }, [props.bot.larkAppId, replyAsOwner]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -14373,6 +15300,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setEnabled(next?.enabled === true);
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
+    setReplyAsOwner(next?.replyAsOwner === true);
+    setReadOnlyTools(next?.readOnlyTools === true);
+    setOwnerSendSignature(next?.ownerSendSignature ?? '');
     setControlCard(next?.disableControlCard !== true);
     setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
     setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14406,6 +15336,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setEnabled(next?.enabled === true);
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
+        setReplyAsOwner(next?.replyAsOwner === true);
+        setReadOnlyTools(next?.readOnlyTools === true);
+        setOwnerSendSignature(next?.ownerSendSignature ?? '');
         setControlCard(next?.disableControlCard !== true);
         setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
         setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14493,7 +15426,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -14516,6 +15449,64 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteHelp')}
         onChange={setEnabled}
       />
+      <ToggleRow
+        checked={replyAsOwner}
+        disabled={busy || !replyAsOwner}
+        dataAction="toggle-substitute-reply-as-owner"
+        title={tr('botDefaults.substituteReplyAsOwner')}
+        help={tr('botDefaults.substituteReplyAsOwnerLegacyControlHelp')}
+        onChange={value => {
+          // Legacy installations may always turn owner delivery OFF; new
+          // owner-identity enablement is deliberately global-only.
+          if (replyAsOwner && !value) setReplyAsOwner(false);
+        }}
+      />
+      {replyAsOwner ? (
+        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="alert">
+          <strong>{tr('botDefaults.substituteReplyAsOwnerLegacyWarning')}</strong>
+          <p>{tr('botDefaults.substituteReplyAsOwnerLegacyWarningHelp')}</p>
+          <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
+            {tr('botDefaults.substituteReplyAsOwnerMigrationLink')}
+          </a>
+        </div>
+      ) : (
+        <p className="help">
+          <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
+            {tr('botDefaults.substituteReplyAsOwnerGlobalLink')}
+          </a>
+        </p>
+      )}
+      {replyAsOwner && (
+        <div className="bd-row">
+          <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>
+            {bridgeStatus.kind === 'checking'
+              ? tr('botDefaults.substituteBridgeChecking')
+              : bridgeStatus.kind === 'ready'
+                ? tr('botDefaults.substituteBridgeReady', { count: bridgeStatus.count })
+                : tr('botDefaults.substituteBridgeUnavailable')}
+          </p>
+          <label>
+            <FieldTitle help={tr('botDefaults.substituteOwnerSendSignatureHelp')}>{tr('botDefaults.substituteOwnerSendSignature')}</FieldTitle>
+            <textarea
+              data-input="substituteOwnerSendSignature"
+              rows={2}
+              maxLength={500}
+              value={ownerSendSignature}
+              disabled={busy}
+              onChange={event => setOwnerSendSignature(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+      )}
+      <ToggleRow
+        checked={readOnlyTools}
+        disabled={busy}
+        dataAction="toggle-substitute-read-only-tools"
+        title={tr('botDefaults.substituteReadOnlyTools')}
+        help={tr('botDefaults.substituteReadOnlyToolsHelp')}
+        onChange={setReadOnlyTools}
+      />
+      {readOnlyTools && <p className="help" data-substitute-external-policy="">{tr('botDefaults.substituteExternalReadOnlyHelp')}</p>}
       <div className="bd-row">
         <label>
           <FieldTitle help={tr('botDefaults.substituteKeywordsHelp')}>{tr('botDefaults.substituteKeywords')}</FieldTitle>
@@ -17185,8 +18176,8 @@ export function networkPolicyTemplate(bot: Pick<BotDefaultsRow, 'sandboxNetworkH
  *  default falls back to a local backend). */
 export function networkPolicyUnsupported(bot: Pick<BotDefaultsRow, 'cliId' | 'sandboxNetworkPolicyPlatform' | 'backendType' | 'defaultBackendType' | 'sandboxMode' | 'sandbox'>): { key: string; params?: Record<string, string> } | undefined {
   if (bot.sandboxNetworkPolicyPlatform !== 'linux') return { key: 'botDefaults.networkUnsupportedPlatform', params: { platform: String(bot.sandboxNetworkPolicyPlatform ?? '?') } };
-  const backend = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType) ?? 'pty';
-  if (backend !== 'pty') return { key: 'botDefaults.networkUnsupportedBackend', params: { backend } };
+  const backend = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType) ?? 'tmux';
+  if (backend !== 'tmux' && backend !== 'hc') return { key: 'botDefaults.networkUnsupportedBackend', params: { backend } };
   const mode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
   if (mode !== 'oncall') return { key: 'botDefaults.networkUnsupportedMode', params: { mode } };
   return undefined;

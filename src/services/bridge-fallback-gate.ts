@@ -96,29 +96,157 @@ export const BRIDGE_NOTHING_TO_SEND_SENTINEL = 'BOTMUX_NOTHING_TO_SEND';
  *  that literal sentinel line into Lark. The reader stays liberal; only the
  *  instruction surface moved to the new name. */
 export const BRIDGE_NO_REPLY_SENTINEL_LEGACY = 'BOTMUX_NO_REPLY';
+/** Explicit machine signal for a background Monitor micro-turn that cannot
+ * proceed without human input. It is recognised only as the trailing standalone
+ * line of an assistant final; ordinary prose and question marks are never
+ * inspected. The visible request precedes the token, which is removed before
+ * delivery. Unlike NOTHING_TO_SEND, this never means silence. */
+export const BRIDGE_NEEDS_INPUT_SENTINEL = 'BOTMUX_NEEDS_INPUT';
 
-const OAI_MEMORY_CITATION_OPEN = '<oai-mem-citation>';
-const OAI_MEMORY_CITATION_SUFFIX = /^<oai-mem-citation>\s*<citation_entries>(?:(?!<\/citation_entries>)[\s\S])*?<\/citation_entries>\s*<rollout_ids>(?:(?!<\/rollout_ids>)[\s\S])*?<\/rollout_ids>\s*<\/oai-mem-citation>\s*$/;
+/** Memory-attribution envelope tag families. Codex emits
+ *  `<oai-mem-citation>`; TRAE CLI 0.223.0+ (traex) renamed it to
+ *  `<trae-mem-citation>` while keeping the identical
+ *  `<citation_entries>` / `<rollout_ids>` body. Every user-facing copy of a
+ *  turn must clean both, with open/close tags matched per family. */
+export const MEMORY_CITATION_TAG_NAMES: readonly ['oai-mem-citation', 'trae-mem-citation'] = [
+  'oai-mem-citation',
+  'trae-mem-citation',
+];
 
-/** Remove TraeX/Codex's internal memory-attribution envelope when it is a
- * complete suffix of an outbound answer. The rollout keeps the block in its
- * source transcript; only the copy headed to a user-facing surface is cleaned.
+function buildMemoryCitationBlockPattern(tag: string): RegExp {
+  // The tag name is a compile-time constant from MEMORY_CITATION_TAG_NAMES.
+  // The tempered tokens keep the large-malformed-input case linear instead
+  // of backtracking over repeated section markers.
+  return new RegExp(
+    `^<${tag}>\\s*`
+      + '<citation_entries>(?:(?!</citation_entries>)[\\s\\S])*?</citation_entries>\\s*'
+      + '<rollout_ids>(?:(?!</rollout_ids>)[\\s\\S])*?</rollout_ids>\\s*'
+      + `</${tag}>$`,
+  );
+}
+
+const MEMORY_CITATION_BLOCK_PATTERNS: ReadonlyMap<string, RegExp> = new Map(
+  MEMORY_CITATION_TAG_NAMES.map(tag => [tag, buildMemoryCitationBlockPattern(tag)]),
+);
+
+/** Matches any raw memory-citation open or close tag (case-insensitive, incl.
+ *  trailing spaces, self-closing, attributes, or truncated tag without `>`).
+ *  Plain prose mentioning the tag name without `<` does not match. */
+const MEMORY_CITATION_TAG_PATTERN = new RegExp(
+  `<\\/?(?:${MEMORY_CITATION_TAG_NAMES.join('|')})(?=[\\s/>]|$)`,
+  'i',
+);
+
+/** Matches a standalone well-formed open or close memory-citation tag token
+ *  (no attributes) for silence-only classification. */
+const MEMORY_CITATION_STANDALONE_TAG_GLOBAL_PATTERN = new RegExp(
+  `<\\/?(?:${MEMORY_CITATION_TAG_NAMES.join('|')})\\s*\\/?>`,
+  'gi',
+);
+
+/** Exact lowercase open/close envelope tokens, walked once in forward order by
+ *  the silence-only whole-envelope remover. A single linear scan keeps the
+ *  nearest-open lookup O(1) amortised even when thousands of orphan closes
+ *  follow one valid envelope (a per-close backward `lastIndexOf` rescans the
+ *  same long prefix and degenerates to O(n²)). Complete envelopes are only ever
+ *  recognised in the exact lowercase shape, so this deliberately has no `i`. */
+const MEMORY_CITATION_EXACT_TOKEN_GLOBAL_PATTERN = new RegExp(
+  `<(\\/?)(oai-mem-citation|trae-mem-citation)>`,
+  'g',
+);
+
+/** True when `text` contains any raw memory-citation envelope tag (open or
+ *  close, case-insensitive) of either family — including orphan closing tags
+ *  and blocks the conservative suffix stripper deliberately preserves
+ *  (inline, mid-body, malformed, cross-family). Fail-closed CoT and delivery
+ *  recovery surfaces share this check so residual internal tags never reach
+ *  user-visible UI. */
+export function containsMemoryCitationTag(text: string): boolean {
+  return MEMORY_CITATION_TAG_PATTERN.test(text);
+}
+
+function isLineBoundaryBefore(text: string, index: number): boolean {
+  return index === 0 || text[index - 1] === '\n' || text[index - 1] === '\r';
+}
+
+function skipTrailingWhitespace(text: string, end: number, horizontalOnly: boolean): number {
+  let cursor = end;
+  if (horizontalOnly) {
+    while (cursor > 0 && (text[cursor - 1] === ' ' || text[cursor - 1] === '\t')) {
+      cursor -= 1;
+    }
+    return cursor;
+  }
+  while (cursor > 0 && /\s/.test(text[cursor - 1]!)) {
+    cursor -= 1;
+  }
+  return cursor;
+}
+
+function matchTrailingEnvelopeAt(text: string, end: number): number | undefined {
+  for (const tag of MEMORY_CITATION_TAG_NAMES) {
+    const close = `</${tag}>`;
+    if (!text.endsWith(close, end)) continue;
+    const open = `<${tag}>`;
+    const start = text.lastIndexOf(open, end - close.length);
+    if (start < 0) return undefined;
+    const pattern = MEMORY_CITATION_BLOCK_PATTERNS.get(tag);
+    if (!pattern || !pattern.test(text.slice(start, end))) return undefined;
+    return start;
+  }
+  return undefined;
+}
+
+/** Remove Codex/TraeX's internal memory-attribution envelope(s) when they form
+ *  a consecutive trailing suffix of an outbound answer. The rollout keeps the
+ *  blocks in its source transcript; only the copy headed to a user-facing
+ *  surface is cleaned.
+ *
+ *  Supports both `<oai-mem-citation>` (Codex) and `<trae-mem-citation>`
+ *  (TRAE CLI 0.223.0+), including stacked consecutive trailing blocks of the
+ *  same or mixed families (newline-separated, blank-line-separated, or
+ *  adjacent on a line that starts at column 0). The open and close tag of each
+ *  block must be the same family, so a cross-mismatched envelope is left
+ *  untouched.
  *
  * Deliberately conservative:
- *   - the block must begin at a line boundary and be the final non-whitespace
- *     content;
+ *   - each stripped trailing run must begin at a line boundary (column 0) and
+ *     be the final non-whitespace content;
  *   - both required child sections and every closing tag must be present;
- *   - inline/mid-body mentions, malformed blocks, and fenced examples (whose
- *     closing fence follows the XML) are preserved verbatim. */
-export function stripTrailingOaiMemoryCitation(text: string): string {
-  const start = text.lastIndexOf(OAI_MEMORY_CITATION_OPEN);
-  if (start < 0) return text;
-  if (start > 0 && text[start - 1] !== '\n' && text[start - 1] !== '\r') return text;
-  if (!OAI_MEMORY_CITATION_SUFFIX.test(text.slice(start))) return text;
+ *   - inline/mid-body mentions, indented blocks, malformed/orphan tags,
+ *     cross-family mismatches, and fenced examples (whose closing fence
+ *     follows the XML) are preserved verbatim. */
+export function stripTrailingMemoryCitation(text: string): string {
+  let cursor = text.length;
+  let committedCut: number | undefined;
+  let needsLineBoundary = false;
+
+  while (cursor > 0) {
+    const end = skipTrailingWhitespace(text, cursor, needsLineBoundary);
+    if (end === 0) break;
+    const start = matchTrailingEnvelopeAt(text, end);
+    if (start === undefined) break;
+    if (isLineBoundaryBefore(text, start)) {
+      committedCut = start;
+      needsLineBoundary = false;
+    } else {
+      needsLineBoundary = true;
+    }
+    cursor = start;
+  }
+
+  if (committedCut === undefined) return text;
 
   // Remove the blank-line separator that belonged to the metadata suffix, but
   // otherwise leave the visible answer byte-for-byte unchanged.
-  return text.slice(0, start).replace(/[ \t]*(?:\r?\n[ \t]*)+$/, '');
+  return text.slice(0, committedCut).replace(/[ \t]*(?:\r?\n[ \t]*)+$/, '');
+}
+
+/** Historical name of {@link stripTrailingMemoryCitation}; retained as a
+ *  compatibility export for existing callers and tests. It now covers both
+ *  the Codex and TRAE envelope families and stacked trailing runs. */
+export function stripTrailingOaiMemoryCitation(text: string): string {
+  return stripTrailingMemoryCitation(text);
 }
 
 const BRIDGE_SENTINEL_TOKENS: readonly string[] = [
@@ -126,9 +254,72 @@ const BRIDGE_SENTINEL_TOKENS: readonly string[] = [
   BRIDGE_NO_REPLY_SENTINEL_LEGACY,
 ];
 
+function hasAnyBridgeSentinelToken(text: string): boolean {
+  return BRIDGE_SENTINEL_TOKENS.some(token => text.includes(token));
+}
+
+/** Remove all complete same-family memory-citation envelopes anywhere in `text`
+ *  in linear time, replacing each with a newline so surrounding tokens cannot
+ *  fuse across a stripped envelope. Used strictly for silence classification;
+ *  outbound text delivery keeps the conservative trailing-only stripper. */
+function stripAllCompleteMemoryCitationsForSilenceCheck(text: string): string {
+  if (!text.includes('</citation_entries>') || !text.includes('</rollout_ids>')) {
+    return text;
+  }
+
+  let out = '';
+  let emittedUpTo = 0;
+  // Nearest preceding exact open token and previous close end per family,
+  // maintained by one forward token walk so each position is visited once.
+  const lastOpenByTag = new Map<string, number>(
+    MEMORY_CITATION_TAG_NAMES.map(tag => [tag, -1]),
+  );
+  const lastCloseEndByTag = new Map<string, number>(
+    MEMORY_CITATION_TAG_NAMES.map(tag => [tag, 0]),
+  );
+
+  MEMORY_CITATION_EXACT_TOKEN_GLOBAL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MEMORY_CITATION_EXACT_TOKEN_GLOBAL_PATTERN.exec(text)) !== null) {
+    const isClose = match[1] === '/';
+    const tag = match[2]!;
+    const tokenStart = match.index;
+    const tokenEnd = tokenStart + match[0].length;
+
+    if (!isClose) {
+      lastOpenByTag.set(tag, tokenStart);
+      continue;
+    }
+
+    const closeEnd = tokenEnd;
+    const openIdx = lastOpenByTag.get(tag) ?? -1;
+    const minOpen = Math.max(emittedUpTo, lastCloseEndByTag.get(tag) ?? 0);
+    lastCloseEndByTag.set(tag, closeEnd);
+
+    if (openIdx < minOpen) continue;
+    const pattern = MEMORY_CITATION_BLOCK_PATTERNS.get(tag);
+    if (!pattern || !pattern.test(text.slice(openIdx, closeEnd))) continue;
+
+    out += text.slice(emittedUpTo, openIdx);
+    out += '\n';
+    emittedUpTo = closeEnd;
+  }
+
+  if (emittedUpTo === 0) return text;
+  return out + text.slice(emittedUpTo);
+}
+
+function stripMemoryCitationsForSilenceCheck(text: string): string {
+  const withoutComplete = stripAllCompleteMemoryCitationsForSilenceCheck(text);
+  return withoutComplete.replace(MEMORY_CITATION_STANDALONE_TAG_GLOBAL_PATTERN, '\n');
+}
+
 export function isBridgeNothingToSendFinal(finalText: string | undefined): boolean {
-  if (finalText === undefined) return false;
-  const visibleFinalText = stripTrailingOaiMemoryCitation(finalText);
+  if (finalText === undefined || !hasAnyBridgeSentinelToken(finalText)) return false;
+  // Remove complete envelopes (in any position) and standalone orphan citation
+  // tags (replacing with newlines so adjacent fragments never fuse into a fake
+  // sentinel) before checking whether only standalone sentinel line(s) remain.
+  const withoutCitations = stripMemoryCitationsForSilenceCheck(finalText);
   // "Genuine silence" signal: the final, after stripping a trailing sentinel
   // line, has NOTHING left. This is the #554 case the sentinel exists for — the
   // model was triggered (e.g. ambient group chatter, or a message addressed to
@@ -144,8 +335,8 @@ export function isBridgeNothingToSendFinal(finalText: string | undefined): boole
   // that already `botmux send`-ed is still suppressed, but an un-sent answer is
   // delivered instead of lost). Only a final that is EMPTY once the sentinel is
   // stripped counts as silence here.
-  return stripTrailingBridgeSentinelLine(visibleFinalText).trim().length === 0
-    && hasTrailingBridgeSentinelLine(visibleFinalText);
+  return stripTrailingBridgeSentinelLine(withoutCitations).trim().length === 0
+    && hasTrailingBridgeSentinelLine(withoutCitations);
 }
 
 /** True when the LAST non-empty line of `finalText` is exactly a sentinel token
@@ -182,28 +373,70 @@ export function hasTrailingBridgeSentinelLine(finalText: string): boolean {
  *    - `TOKEN\n\n<more prose>`                  → unchanged (token not trailing)
  *  When the last non-empty line is NOT a sentinel, the input is returned as-is;
  *  leading content is untouched. Mixed current/legacy tokens in the run all peel. */
-export function stripTrailingBridgeSentinelLine(finalText: string): string {
-  const lines = finalText.split('\n');
-  // Walk back from the end, skipping blank lines and standalone sentinel lines.
-  // Stop at the first line that is real prose (or run off the top).
-  let end = lines.length - 1;
-  let strippedASentinel = false;
-  while (end >= 0) {
-    const trimmed = lines[end].trim();
-    if (trimmed.length === 0) { end--; continue; }          // blank — peel
-    if (BRIDGE_SENTINEL_TOKENS.includes(trimmed)) {          // standalone token — peel
-      strippedASentinel = true;
-      end--;
+/** Index-only core of the trailing sentinel-line peel used by
+ *  {@link stripTrailingBridgeSentinelLine} and the linear alternating stripper.
+ *  Given an exclusive end `pos` of the prefix under consideration, walks its
+ *  trailing lines backwards without allocating a line array and returns the new
+ *  end plus whether a standalone sentinel line was peeled. Moving only an index
+ *  keeps repeated alternation with citation envelopes linear instead of
+ *  re-splitting the whole remaining string on every layer. */
+function trailingTokenLineTailCutAt(text: string, pos: number, tokens: readonly string[]): { pos: number; hit: boolean } {
+  let p = pos;
+  let hit = false;
+  while (p > 0) {
+    const nl = text.lastIndexOf('\n', p - 1);
+    const lineStart = nl + 1;
+    const trimmed = text.slice(lineStart, p).trim();
+    if (trimmed.length === 0) {
+      p = nl === -1 ? 0 : nl; // drop this blank line, end before its newline
       continue;
     }
-    break;                                                   // real prose — stop
+    if (tokens.includes(trimmed)) {
+      hit = true;
+      p = nl === -1 ? 0 : nl; // drop the token line, end before its newline
+      continue;
+    }
+    break; // real prose — keep this line and stop
   }
+  return { pos: p, hit };
+}
+
+function sentinelLineTailCutAt(text: string, pos: number): { pos: number; hit: boolean } {
+  return trailingTokenLineTailCutAt(text, pos, BRIDGE_SENTINEL_TOKENS);
+}
+
+export function stripTrailingBridgeSentinelLine(finalText: string): string {
+  const { pos, hit } = sentinelLineTailCutAt(finalText, finalText.length);
   // If the tail had no standalone sentinel at all, return verbatim (don't trim
   // trailing blanks of an ordinary answer — matches prior behavior).
-  if (!strippedASentinel) return finalText;
-  // Drop any blank lines now orphaned before the first surviving prose line.
-  while (end >= 0 && lines[end].trim().length === 0) end--;
-  return lines.slice(0, end + 1).join('\n');
+  return hit ? finalText.slice(0, pos) : finalText;
+}
+
+/** Parse the explicit needs-input trailer without inspecting natural language.
+ * A bare token has no user-visible request and therefore does not authorise a
+ * delivery bypass. Complete citation envelopes may follow or separate repeated
+ * needs-input lines. Preserve silence trailers for the downstream send-marker
+ * gate; only this parser interprets the non-silent needs-input token. */
+export function parseTrailingBridgeNeedsInput(finalText: string): { needsInput: boolean; content: string } {
+  let end = finalText.length;
+  let foundNeedsInput = false;
+  for (;;) {
+    const memoryEnd = memoryCitationTailCutAt(finalText, end);
+    if (memoryEnd !== undefined) end = memoryEnd;
+    const { pos, hit } = trailingTokenLineTailCutAt(
+      finalText,
+      end,
+      [BRIDGE_NEEDS_INPUT_SENTINEL],
+    );
+    if (!hit) {
+      if (!foundNeedsInput) return { needsInput: false, content: finalText };
+      const content = finalText.slice(0, end);
+      return { needsInput: bridgePostText(content, false).length > 0, content };
+    }
+    foundNeedsInput = true;
+    // The line helper cuts at LF; consume its paired CR without trimming prose.
+    end = pos > 0 && finalText[pos - 1] === '\r' && finalText[pos] === '\n' ? pos - 1 : pos;
+  }
 }
 
 /** The text a transcript-drain emit path should actually post for `finalText`.
@@ -228,11 +461,95 @@ export function hasUserVisibleText(text: string): boolean {
   return String(text ?? '').replace(/[\p{White_Space}\p{Cf}]/gu, '').length > 0;
 }
 
+/** Index equivalent of the trailing separator cleanup in
+ *  {@link stripTrailingMemoryCitation}: it removes
+ *  `/[ \t]*(?:\r?\n[ \t]*)+$/` from `text.slice(0, cut)` and returns the new
+ *  exclusive end. Returns `cut` unchanged when the tail has no newline (the
+ *  regex then cannot match). Walking backwards avoids building the prefix. */
+function trailingSeparatorCutEnd(text: string, cut: number): number {
+  let q = cut;
+  let sawNewline = false;
+  for (;;) {
+    while (q > 0 && (text[q - 1] === ' ' || text[q - 1] === '\t')) q -= 1;
+    if (q > 0 && text[q - 1] === '\n') {
+      sawNewline = true;
+      q -= 1; // consume '\n'
+      if (q > 0 && text[q - 1] === '\r') q -= 1; // consume optional CR (CRLF)
+      continue;
+    }
+    break;
+  }
+  return sawNewline ? q : cut;
+}
+
+/** Index-only core of {@link stripTrailingMemoryCitation} on the prefix
+ *  `text[0..pos)`. Returns the new exclusive end after the conservative run of
+ *  trailing complete envelopes plus its separator cleanup, or `undefined` when
+ *  nothing is stripped. Reuses the same boundary/match primitives so the
+ *  conservative semantics are unchanged. */
+function memoryCitationTailCutAt(text: string, pos: number): number | undefined {
+  let cursor = pos;
+  let committedCut: number | undefined;
+  let needsLineBoundary = false;
+
+  while (cursor > 0) {
+    const end = skipTrailingWhitespace(text, cursor, needsLineBoundary);
+    if (end === 0) break;
+    const start = matchTrailingEnvelopeAt(text, end);
+    if (start === undefined) break;
+    if (isLineBoundaryBefore(text, start)) {
+      committedCut = start;
+      needsLineBoundary = false;
+    } else {
+      needsLineBoundary = true;
+    }
+    cursor = start;
+  }
+
+  if (committedCut === undefined) return undefined;
+  return trailingSeparatorCutEnd(text, committedCut);
+}
+
+/** Remove any alternating trailing run of complete memory-citation envelopes
+ *  and standalone bridge sentinel lines (current or legacy). Non-adopt
+ *  outbound, dedup, and CoT paths use this so a citation immediately before a
+ *  trailing sentinel (`<prose>\n<citation>\nBOTMUX_NOTHING_TO_SEND`) is also
+ *  cleaned once the sentinel is peeled, while mid-body citations followed by
+ *  visible prose stay untouched.
+ *
+ *  The alternating peel is driven by a single moving end index; the final
+ *  prefix is sliced once. Rebuilding the whole string (split/join/slice) on
+ *  every layer made stacked `envelope/sentinel` alternations O(n²). */
+export function stripTrailingMemoryCitationAndSentinel(text: string): string {
+  let pos = text.length;
+  for (;;) {
+    let moved = false;
+
+    // One memory-citation trailing run (already loops over stacked envelopes).
+    const memoryEnd = memoryCitationTailCutAt(text, pos);
+    let afterMemory = pos;
+    if (memoryEnd !== undefined && memoryEnd < pos) {
+      afterMemory = memoryEnd;
+      moved = true;
+    }
+
+    // Then the trailing standalone sentinel run, exactly as S(M(x)).
+    const sentinel = sentinelLineTailCutAt(text, afterMemory);
+    if (sentinel.hit && sentinel.pos < afterMemory) {
+      pos = sentinel.pos;
+      moved = true;
+    } else {
+      pos = afterMemory;
+    }
+
+    if (!moved) return text.slice(0, pos);
+  }
+}
+
 export function bridgePostText(finalText: string, adoptMode: boolean): string {
-  const withoutMemoryCitation = stripTrailingOaiMemoryCitation(finalText);
   const postText = adoptMode
-    ? withoutMemoryCitation
-    : stripTrailingBridgeSentinelLine(withoutMemoryCitation);
+    ? stripTrailingMemoryCitation(finalText)
+    : stripTrailingMemoryCitationAndSentinel(finalText);
   return hasUserVisibleText(postText) ? postText : '';
 }
 
@@ -253,6 +570,8 @@ export interface BridgeSendMarker {
   dispatchRootId?: string;
   /** Cross-chat thread reply follow-up policy ('at' by default when sent to another chat). */
   crossChatFollowThread?: 'at' | 'off';
+  /** A late dispatch receipt identifies its topic but cannot change the owner. */
+  followThreadAliasOnly?: true;
   /** Exact source turn that authorized a followed cross-chat delivery. Host-only
    * follow bindings persist this so a later bot reply can recover the original
    * task principal without treating the reply bot as a human. */
@@ -302,7 +621,7 @@ export function finalBridgeSendMarkerCoversOwnThread(
   return isFinalBridgeSendMarker(marker)
     && marker.terminalIndependent !== true
     && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final')
-    && markerCoversOwnThread(turn, marker);
+    && bridgeSendMarkerCoversOwnThread(turn, marker);
 }
 
 /** Recognize the narrow self-report a model appends after it has already
@@ -617,7 +936,7 @@ function supersededFinalMarkerExplainsCompletionNarration(
   if (marker.terminalIndependent === true
     || !isFinalBridgeSendMarker(marker)
     || !markerMatchesSession(turn, marker)
-    || !markerCoversOwnThread(turn, marker)
+    || !bridgeSendMarkerCoversOwnThread(turn, marker)
     || (marker.replyCardResponseKind !== undefined && marker.replyCardResponseKind !== 'final')) {
     return false;
   }
@@ -648,7 +967,7 @@ export function attributableSupersededFinalMarkers(
   if (turn.terminalStatus !== undefined && turn.terminalStatus !== 'completed') return [];
   return markers.filter(marker =>
     marker.terminalIndependent !== true
-    && markerCoversOwnThread(turn, marker)
+    && bridgeSendMarkerCoversOwnThread(turn, marker)
     && (markerMatchesSupersededFinal(turn, marker)
       || supersededFinalMarkerExplainsCompletionNarration(turn, nextBoundaryMs, marker)));
 }
@@ -660,7 +979,7 @@ export function attributableSupersededFinalMarkers(
  * notice. A same-chat detour into another topic is handled separately: an
  * explicit final there already answered this turn. Legacy markers predate
  * routing metadata and retain their historical credit. */
-function markerCoversOwnThread(
+export function bridgeSendMarkerCoversOwnThread(
   turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'>,
   marker: BridgeSendMarker,
 ): boolean {
@@ -756,7 +1075,7 @@ export function shouldSuppressBridgeEmit(
   // suppress a later attempt of the same logical turn.
   if (turn.turnId && markers.some(marker => (markerMatchesExactTurn(turn, marker)
       || markerMatchesSupersededFinal(turn, marker))
-      && (markerCoversOwnThread(turn, marker) || sameChatOtherRootExplicitFinal(turn, marker))
+      && (bridgeSendMarkerCoversOwnThread(turn, marker) || sameChatOtherRootExplicitFinal(turn, marker))
       && marker.terminalIndependent !== true
       && isFinalBridgeSendMarker(marker)
       && (marker.replyCardResponseKind === undefined
@@ -777,7 +1096,7 @@ export function shouldSuppressBridgeEmit(
   const hasVisibleFinal = turn.finalText !== undefined
     && normaliseForFingerprint(turn.finalText).length > 0;
   const inWindow = hasVisibleFinal
-    ? attributable.filter(marker => markerCoversOwnThread(turn, marker)
+    ? attributable.filter(marker => bridgeSendMarkerCoversOwnThread(turn, marker)
       || sameChatOtherRootExplicitFinal(turn, marker))
     : attributable;
   if (turn.markTimeMs === undefined) {
@@ -852,7 +1171,7 @@ export function shouldSuppressBridgeEmit(
   // `botmux send` and defeats dedup.
   const gatedFinal = visibleFinalText === undefined
     ? undefined
-    : stripTrailingBridgeSentinelLine(visibleFinalText);
+    : stripTrailingMemoryCitationAndSentinel(visibleFinalText);
   if (replyDelivery === 'transcript') {
     return markerSetDuplicatesFinal(markersInWindow, gatedFinal);
   }
@@ -944,7 +1263,7 @@ export function hasDeliveredFinalBridgeMarker(
   if (!turn.turnId) return false;
   return markers.some(marker => isFinalBridgeSendMarker(marker)
     && markerMatchesExactTurn(turn, marker)
-    && markerCoversOwnThread(turn, marker)
+    && bridgeSendMarkerCoversOwnThread(turn, marker)
     && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
     && (window === undefined || (marker.sentAtMs >= window.lowerMs && marker.sentAtMs < window.upperMs))
     && marker.terminalIndependent !== true
@@ -1111,7 +1430,7 @@ export function exactDeliveredFinalBridgeSendMarkers(
     && marker.terminalIndependent !== true
     && (marker.replyCardResponseKind === undefined || marker.replyCardResponseKind === 'final')
     && typeof marker.messageId === 'string' && marker.messageId.trim().length > 0
-    && markerCoversOwnThread(turn, marker)
+    && bridgeSendMarkerCoversOwnThread(turn, marker)
     && Number.isFinite(marker.sentAtMs) && marker.sentAtMs >= lower,
   );
 }

@@ -376,6 +376,116 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
     const feishuZero = renderReply({ larkAppId: 'app_a', cliId: 'claude-code', promptInjection: 'none', replyDelivery: 'transcript', replyDeliveryDefault: 'send', replyDeliverySupported: true });
     expect(feishuZero.props.disabled).toBe(true);
   });
+
+  function renderReplySection(bot: Partial<BotDefaultsRow> = {}) {
+    const patchBot = vi.fn();
+    let view!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      view = TestRenderer.create(createElement(ReplyDeliverySection, {
+        bot: {
+          larkAppId: 'app_a', cliId: 'claude-code', promptInjection: 'default',
+          replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true,
+          ...bot,
+        } as BotDefaultsRow,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(view);
+    return { view, patchBot };
+  }
+
+  /** DFS 收集带标记的节点，按文档顺序记录。 */
+  function markerOrder(root: TestRenderer.ReactTestRenderer): string[] {
+    const order: string[] = [];
+    const walk = (node: any): void => {
+      if (!node || typeof node !== 'object') return;
+      const props = node.props ?? {};
+      if (props['data-action'] === 'toggle-reply-delivery') order.push('toggle');
+      if (props['data-topic-unavailable-policy'] !== undefined) order.push('topic');
+      for (const child of node.children ?? []) {
+        if (Array.isArray(child)) child.forEach(walk);
+        else walk(child);
+      }
+    };
+    walk(root);
+    return order;
+  }
+
+  it('orders the main auto-forward switch before the topic fallback subgroup and keeps the dropdown out of the title grid', () => {
+    const { view } = renderReplySection({ topicUnavailablePolicy: 'legacy' });
+
+    // 选项契约：策略只有 legacy/stop 两个值，legacy 文案不得承诺「统一改发群顶层」
+    // （实际 legacy 不查话题、不保证顶层补发，仅 quote 撤回等既有兜底会改发）。
+    const optionGroups = view.root.findAll((n: any) => Array.isArray(n.props?.options));
+    const policyOptions = optionGroups.flatMap((n: any) => n.props.options)
+      .filter((o: any) => o && (o.value === 'legacy' || o.value === 'stop'));
+    expect(policyOptions.map((o: any) => o.value)).toEqual(expect.arrayContaining(['legacy', 'stop']));
+    const legacyLabel = String(policyOptions.find((o: any) => o.value === 'legacy')?.label ?? '');
+    expect(legacyLabel).toBeTruthy();
+    expect(legacyLabel).not.toContain('顶层');
+
+    // 核心开关必须在「原话题」子区块之前（标题下不再先悬分割线）。
+    expect(markerOrder(view.root)).toEqual(['toggle', 'topic']);
+
+    // 结构回归：DropdownField 的隐藏 input 不得落在 .bd-field-title 两列标题网格内。
+    let nestedInTitle = false;
+    const walkAncestors = (node: any, classes: string[]): void => {
+      if (!node || typeof node !== 'object') return;
+      const next = [...classes, ...String(node.props?.className ?? '').split(/\s+/).filter(Boolean)];
+      if (node.props?.['data-input'] === 'topic-unavailable-policy') {
+        nestedInTitle = next.includes('bd-field-title');
+      }
+      for (const child of node.children ?? []) {
+        if (Array.isArray(child)) child.forEach(c => walkAncestors(c, next));
+        else walkAncestors(child, next);
+      }
+    };
+    walkAncestors(view.root, []);
+    expect(nestedInTitle).toBe(false);
+  });
+
+  it('keeps the plain visible note free of internal mode terms and shows the default as on/off', () => {
+    const off = renderReplySection();
+    const mainNoteOff = off.view.root.findAll(
+      n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
+    ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
+    // 默认值映射成「关」标签，而不是裸 send/transcript。
+    expect(mainNoteOff).toContain('关闭');
+    for (const forbidden of ['transcript', '"send"', '/adopt', '逐轮信封', 'replyDelivery:']) {
+      expect(mainNoteOff).not.toContain(forbidden);
+    }
+
+    const on = renderReplySection({ replyDelivery: 'transcript', replyDeliveryDefault: 'transcript' });
+    const mainNoteOn = on.view.root.findAll(
+      n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
+    ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
+    expect(mainNoteOn).toContain('开启');
+    expect(mainNoteOn).not.toContain('transcript');
+  });
+
+  it('hides the topic subgroup for WeCom and uses the WeCom plain note', () => {
+    const { view } = renderReplySection({ provider: 'wecom', providerBotId: 'wc1', cliId: 'codex' });
+    expect(view.root.findAll(n => n.props?.['data-topic-unavailable-policy'] !== undefined)).toHaveLength(0);
+    const wecomNote = view.root.findAll(
+      n => n.type === 'small' && String(n.props.className ?? '').includes('bd-section-note'),
+    ).map(n => String(n.children)).find(text => text.includes('当前默认'))!;
+    expect(wecomNote).toContain('关闭');
+    expect(wecomNote).not.toContain('transcript');
+  });
+
+  it('saves the topic-unavailable policy choice to its endpoint and patches the row', async () => {
+    const fetcher = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, topicUnavailablePolicy: 'stop' }) }));
+    vi.stubGlobal('fetch', fetcher);
+    const { view, patchBot } = renderReplySection();
+    const field = view.root.findAll(n => n.props && n.props.dataInput === 'topic-unavailable-policy')[0];
+    expect(field).toBeTruthy();
+    await act(async () => { field.props.onChange('stop'); });
+    expect(fetcher).toHaveBeenCalledWith(
+      '/api/bots/app_a/topic-unavailable-policy',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ topicUnavailablePolicy: 'stop' }) }),
+    );
+    expect(patchBot).toHaveBeenCalledWith('app_a', { topicUnavailablePolicy: 'stop' });
+  });
 });
 
 describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & AutoStartControls', () => {
@@ -520,6 +630,30 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommand: 'bash /opt/on-join.sh' });
     await flushAction(() => cmdToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommandEnabled: true });
+  });
+
+  it('AutoStartControls saves and clears the status-card text separately from the kickoff message', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const defaultBody = 'Default: @{botName}';
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(AutoStartControls, {
+        bot: { larkAppId: 'app_a', groupJoinStatusCardBodyDefault: defaultBody }, putCardPref,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const input = () => renderer.root.findByProps({ 'data-input': 'groupJoinStatusCardBody' });
+    const save = () => renderer.root.findByProps({ 'data-action': 'save-group-join-status-card-body' }).props.onClick();
+    expect(input().props.value).toBe('');
+    expect(input().props.placeholder).toBe(defaultBody);
+    for (const body of ['Custom: @{botName}', '']) {
+      act(() => input().props.onChange({ currentTarget: { value: body } }));
+      await act(async () => { save(); });
+      expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinStatusCardBody: body });
+      // The inline body action owns this result; the generic prompt action area
+      // must not render a second copy in the non-flat layout.
+      expect(renderer.root.findAllByProps({ 'data-auto-start-status': '' })).toHaveLength(0);
+    }
   });
 
   it('AutoStartControls discards an unsaved seed draft when switching Bot with identical default copy', () => {

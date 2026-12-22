@@ -274,7 +274,7 @@ export class PluginObservationDispatcher {
   emitLazy(
     larkAppId: string,
     source: PluginObservationSource,
-    buildEvent: () => PluginObservationEvent,
+    buildEvent: () => PluginObservationEvent | undefined,
   ): void {
     if (this.stopped) return;
     if (!larkAppId || typeof larkAppId !== 'string') return;
@@ -283,6 +283,7 @@ export class PluginObservationDispatcher {
       if (subscribers.length === 0) return;
 
       const event = buildEvent();
+      if (!event) return;
       for (const { pluginId, contribution } of subscribers) {
         const lane = this.getOrCreateLane(pluginId);
         // Project immediately at enqueue so `textPreview` is never retained in
@@ -777,7 +778,7 @@ export function emitPluginObservation(larkAppId: string, event: PluginObservatio
 export function emitPluginObservationLazy(
   larkAppId: string,
   source: PluginObservationSource,
-  buildEvent: () => PluginObservationEvent,
+  buildEvent: () => PluginObservationEvent | undefined,
 ): void {
   try {
     getDefaultPluginObservationDispatcher().emitLazy(larkAppId, source, buildEvent);

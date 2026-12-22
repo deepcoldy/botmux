@@ -25,7 +25,7 @@ describe('Codex launch entries through real worker IPC', () => {
     'RPC anchors a relative cliPathOverride to the worker cwd (no session-cwd drift)',
     () => launch('name-sensitive', 'tmux', true, true), 90_000,
   );
-  for (const backendType of ['pty', 'tmux'] as const) {
+  for (const backendType of ['tmux'] as const) {
     for (const kind of ['direct', 'name-sensitive', 'relative-chain', 'sibling-resource'] as const) {
       it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
         `${backendType} preserves the ${kind} entry, arguments and environment`,
@@ -35,7 +35,7 @@ describe('Codex launch entries through real worker IPC', () => {
   }
 });
 
-async function launch(kind: EntryKind, backendType: 'pty' | 'tmux', rpc = false, relativeEntry = false): Promise<void> {
+async function launch(kind: EntryKind, backendType: 'tmux', rpc = false, relativeEntry = false): Promise<void> {
   // Short private socket path, isolated HOME/data, no live daemon or model calls.
   // The relative-entry regression roots the fixture under the worker cwd (repo
   // root) so a relative cliPathOverride is anchored exactly like production.

@@ -22,6 +22,7 @@ export function botProfileCapabilities(kind: ProviderKind, context: ProfileConte
 
 export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
+    ...(caps.provider === 'lark' ? ['overview' as const] : []),
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
     ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),
     ...(caps.sessions ? ['sessions' as const] : []),
@@ -188,7 +189,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
       supportedButtons: caps.cardButtons,
     },
     backend: {
-      supportedValues: caps.backendExtended ? undefined : ['pty', 'tmux'] as const,
+      supportedValues: caps.backendExtended ? undefined : ['tmux', 'hc'] as const,
     },
   };
 }

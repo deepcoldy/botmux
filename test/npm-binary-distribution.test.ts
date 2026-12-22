@@ -126,11 +126,11 @@ describe('package.json — lockfile safety and packaging', () => {
    * MEASURED on the real published botmux@3.18.8 — extracted, deps installed the way
    * a global install does (`--omit=dev`, so node-pty is absent):
    *   node dist/index-daemon.js
-   *   → Fatal error: ERR_MODULE_NOT_FOUND: Cannot find package 'node-pty'
+   *   → Fatal error: ERR_MODULE_NOT_FOUND: Cannot find package '../src/utils/pty.js'
    *     imported from .../dist/adapters/backend/tmux-backend.js
    * which is verbatim the error users reported on 3.18.7/3.18.8. The compiled
-   * binary in the platform subpackage embeds pty.node and is unaffected; only this
-   * shipped-but-unrunnable second copy of the CLI can produce it.
+   * binary used by that old release was unaffected; only this shipped-but-unrunnable
+   * second copy of the CLI could produce it.
    *
    * ⚠️ ASSERTED AGAINST REAL `npm pack` OUTPUT, not against the `files` array.
    * `files` is an input to a globbing/ignore-file algorithm, not the artifact: a
@@ -237,6 +237,22 @@ describe('package.json — lockfile safety and packaging', () => {
     expect(existsSync(resolve(helper))).toBe(true);
     // And postinstall must actually be the thing that pulls it in.
     expect(readFileSync(POSTINSTALL, 'utf-8')).toContain('./install-path-entry.mjs');
+  });
+
+  // 源码结构护栏(K4)：release 在发包前才生成各子包文件；核对六个真实 manifest 与
+  // release 的 staging 命令，确保内嵌 hc 的 Apache-2.0 许可证和上游 notices 不会只留在主包。
+  it('ships herdr-core license and upstream notices in the main package and all six binary subpackages', () => {
+    expect(manifest.files).toEqual(expect.arrayContaining(['LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/']));
+    const release = readFileSync(resolve('.github/workflows/release.yml'), 'utf-8');
+    expect(release).toContain('cp LICENSE "$dir/LICENSE"');
+    expect(release).toContain('cp licenses/herdr-core-LICENSE "$dir/LICENSE-herdr-core"');
+    expect(release).toContain('cp licenses/herdr-core-THIRD-PARTY-NOTICES "$dir/THIRD-PARTY-NOTICES-herdr-core"');
+    for (const platform of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-arm64-musl', 'linux-x64', 'linux-x64-musl']) {
+      const pkg = JSON.parse(readFileSync(resolve(`packages/binary-${platform}/package.json`), 'utf-8'));
+      expect(pkg.files, platform).toEqual(expect.arrayContaining([
+        'botmux', 'LICENSE', 'LICENSE-herdr-core', 'THIRD-PARTY-NOTICES-herdr-core',
+      ]));
+    }
   });
 });
 
@@ -794,7 +810,7 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
 
   it('SOURCE PIN: no `bin` field — that entry point IS the Node fallback', () => {
     // Removing the runtime deps while leaving `bin` wired is the worst combination:
-    // the fallback still resolves and then dies on `require('node-pty')`. Pin the
+    // the fallback still resolves and then dies on `require('../src/utils/pty.js')`. Pin the
     // absence so a well-meaning re-add is caught here.
     //
     // ⚠️ `bin` was never the only way in. The tarball also shipped `dist/` itself,
@@ -811,20 +827,19 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
       optionalDependencies?: Record<string, string>;
+      trustedDependencies?: string[];
     };
     for (const target of Object.values(manifest.bin ?? {})) {
       expect(target.endsWith('.sh'), `bin ${target} must be the sh launcher, not a Node entry point`).toBe(true);
       expect(target.startsWith('dist/'), `bin ${target} must not resolve into dist/`).toBe(false);
     }
-    // node-pty must be a devDependency and NOTHING else. It has an `install` script
-    // and ships no linux prebuild, so ANY placement an end user's install would honor
-    // (`dependencies` OR `optionalDependencies`) makes npm run node-gyp — measured:
-    // `npm i` then compiles pty.node from source on every machine with a compiler.
-    // Nobody needs it installed: the single-file binary embeds pty.node at compile
-    // time, and the native desktop bundle embeds the resulting standalone binary.
-    expect(manifest.dependencies?.['node-pty'], 'node-pty must not be a hard dependency').toBeUndefined();
-    expect(manifest.optionalDependencies?.['node-pty'], 'node-pty must not be optional either — npm still runs its install script').toBeUndefined();
-    expect(manifest.devDependencies?.['node-pty'], 'node-pty must stay a devDependency (build-bun-binary.mjs resolves it)').toBeTruthy();
+    // node-pty and its native build chain are gone from every dependency class.
+    // In particular, do not reintroduce it as a devDependency for the standalone
+    // build: Bun.Terminal needs no native addon, lifecycle script, or node-gyp.
+    for (const section of ['dependencies', 'optionalDependencies', 'devDependencies'] as const) {
+      expect(manifest[section]?.['node-pty'], `node-pty must be absent from ${section}`).toBeUndefined();
+    }
+    expect(manifest.trustedDependencies, 'no native dependency lifecycle scripts remain').toBeUndefined();
     // canvas is the opposite case: no install script (never compiles), and the
     // desktop tree needs `--cpu '*'` to pull both darwin arches, which only works for
     // a dependency `bun install --production` actually installs. Optional fits.

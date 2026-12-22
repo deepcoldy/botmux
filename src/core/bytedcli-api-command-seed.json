@@ -1,0 +1,3627 @@
+[
+  {
+    "id": "skill-api.selfdo.auth.me",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "view": {
+          "type": "string",
+          "enum": ["draft"]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": "https://selfdo.bytedance.net/api/auth/me?view=draft",
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.auth.me"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.auth.me",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.auth.me",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.draft.get",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "draftId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "draftId"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/draft/",
+          {
+            "$get": [
+              "input",
+              "draftId"
+            ]
+          }
+        ]
+      },
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.draft.get"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.get",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.get",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.creation.advance",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "jobId"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/draft/creation/",
+          {
+            "$get": [
+              "input",
+              "jobId"
+            ]
+          }
+        ]
+      },
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.creation.advance"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.creation.advance",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.creation.advance",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.draft.create",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "bizLine": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "flowKind": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "rawInput": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "notPattern": "\\u0000"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "bizLine",
+        "flowKind",
+        "rawInput",
+        "idempotencyKey"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": "https://selfdo.bytedance.net/api/quest/draft",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$get": [
+          "input"
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.draft.create"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.create",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.create",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.quest.message",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "questId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "notPattern": "\\u0000"
+        }
+      },
+      "required": [
+        "questId",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/",
+          {
+            "$get": [
+              "input",
+              "questId"
+            ]
+          },
+          "/message"
+        ]
+      },
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "body": {
+          "$get": [
+            "input",
+            "body"
+          ]
+        }
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.quest.message"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.quest.message",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.quest.message",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.draft.advance",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "draftId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "trigger": {
+          "enum": [
+            "poll"
+          ]
+        }
+      },
+      "required": [
+        "draftId",
+        "trigger"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/draft/",
+          {
+            "$get": [
+              "input",
+              "draftId"
+            ]
+          },
+          "/advance"
+        ]
+      },
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$op": "omit",
+        "args": [
+          {
+            "$get": [
+              "input"
+            ]
+          },
+          [
+            "draftId"
+          ]
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.draft.advance"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.advance",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.advance",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.draft.turn",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "draftId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "clientMessageId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "questionId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "notPattern": "\\u0000"
+            }
+          ]
+        },
+        "optionId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "notPattern": "\\u0000"
+            }
+          ]
+        },
+        "additionalText": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "marker": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "notPattern": "\\u0000"
+            }
+          ]
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "draftId",
+        "clientMessageId",
+        "expectedRevision",
+        "questionId",
+        "optionId",
+        "additionalText",
+        "marker",
+        "idempotencyKey"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/draft/",
+          {
+            "$get": [
+              "input",
+              "draftId"
+            ]
+          },
+          "/turn"
+        ]
+      },
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$op": "omit",
+        "args": [
+          {
+            "$get": [
+              "input"
+            ]
+          },
+          [
+            "draftId"
+          ]
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.draft.turn"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.turn",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.turn",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.draft.summary",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "draftId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "notPattern": "\\u0000"
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "flowKind": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            },
+            "background": {},
+            "goal": {},
+            "scope": {},
+            "unknown": {}
+          },
+          "required": [
+            "flowKind",
+            "background",
+            "goal",
+            "scope",
+            "unknown"
+          ],
+          "additionalProperties": false
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "draftId",
+        "expectedRevision",
+        "title",
+        "summary",
+        "idempotencyKey"
+      ],
+      "additionalProperties": false
+    },
+    "validate": {
+      "$op": "lte",
+      "args": [
+        {
+          "$op": "length",
+          "args": [
+            {
+              "$op": "stringify",
+              "args": [
+                {
+                  "$get": [
+                    "input",
+                    "summary"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        65536
+      ]
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/draft/",
+          {
+            "$get": [
+              "input",
+              "draftId"
+            ]
+          },
+          "/summary"
+        ]
+      },
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$op": "omit",
+        "args": [
+          {
+            "$get": [
+              "input"
+            ]
+          },
+          [
+            "draftId"
+          ]
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.draft.summary"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.summary",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.summary",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.selfdo.draft.submit",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "draftId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "notPattern": "\\u0000"
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "flowKind": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            },
+            "background": {},
+            "goal": {},
+            "scope": {},
+            "unknown": {}
+          },
+          "required": [
+            "flowKind",
+            "background",
+            "goal",
+            "scope",
+            "unknown"
+          ],
+          "additionalProperties": false
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "inviteeEmails": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s@]+@[^\\s@]+$"
+          },
+          "maxItems": 30,
+          "minItems": 0
+        }
+      },
+      "required": [
+        "draftId",
+        "expectedRevision",
+        "title",
+        "summary",
+        "idempotencyKey"
+      ],
+      "additionalProperties": false
+    },
+    "validate": {
+      "$op": "lte",
+      "args": [
+        {
+          "$op": "length",
+          "args": [
+            {
+              "$op": "stringify",
+              "args": [
+                {
+                  "$get": [
+                    "input",
+                    "summary"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        65536
+      ]
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://selfdo.bytedance.net/api/quest/draft/",
+          {
+            "$get": [
+              "input",
+              "draftId"
+            ]
+          },
+          "/create"
+        ]
+      },
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$op": "omit",
+        "args": [
+          {
+            "$get": [
+              "input"
+            ]
+          },
+          [
+            "draftId"
+          ]
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "selfdo.draft.submit"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.submit",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "selfdo.draft.submit",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.argos.duties.get",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "ne",
+          "args": [
+            {
+              "$get": [
+                "input",
+                "name"
+              ]
+            },
+            "."
+          ]
+        },
+        {
+          "$op": "not",
+          "args": [
+            {
+              "$op": "includes",
+              "args": [
+                {
+                  "$get": [
+                    "input",
+                    "name"
+                  ]
+                },
+                ".."
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://cloud.bytedance.net/api/v1/duty_ssr/duty/api/open/duty/",
+          {
+            "$op": "encodeURIComponent",
+            "args": [
+              {
+                "$get": [
+                  "input",
+                  "name"
+                ]
+              }
+            ]
+          },
+          "/"
+        ]
+      },
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "dutyPlan": {
+        "name": {
+          "$get": [
+            "input",
+            "name"
+          ]
+        },
+        "format": "results"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "argos.duties.get"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "argos.duties.get",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "argos.duties.get",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "duty.plan.get",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "ne",
+          "args": [
+            {
+              "$get": [
+                "input",
+                "name"
+              ]
+            },
+            "."
+          ]
+        },
+        {
+          "$op": "not",
+          "args": [
+            {
+              "$op": "includes",
+              "args": [
+                {
+                  "$get": [
+                    "input",
+                    "name"
+                  ]
+                },
+                ".."
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://cloud.bytedance.net/api/v1/duty_ssr/duty/api/open/duty/",
+          {
+            "$op": "encodeURIComponent",
+            "args": [
+              {
+                "$get": [
+                  "input",
+                  "name"
+                ]
+              }
+            ]
+          },
+          "/"
+        ]
+      },
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "dutyPlan": {
+        "name": {
+          "$get": [
+            "input",
+            "name"
+          ]
+        },
+        "format": "native"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "duty",
+          "plan",
+          "get"
+        ],
+        "flags": {
+          "--name": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "--name"
+        ],
+        "input": {
+          "name": {
+            "$get": [
+              "flags",
+              "--name"
+            ]
+          }
+        },
+        "argv": [
+          "--json",
+          "--site",
+          "cn",
+          "duty",
+          "plan",
+          "get",
+          "--name",
+          {
+            "$get": [
+              "input",
+              "name"
+            ]
+          }
+        ],
+        "passthroughFlags": [
+          "--help"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "skill-api.argos.anomalies.list",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": "object",
+          "properties": {
+            "notification_policy_id": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{24}$"
+              },
+              "maxItems": 50,
+              "minItems": 0
+            },
+            "page_number": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "page_size": {
+              "enum": [
+                50
+              ]
+            },
+            "recovered_at_end": {},
+            "recovered_at_start": {},
+            "region": {
+              "enum": [
+                "China-North",
+                "China-North6"
+              ]
+            },
+            "severity_level": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "critical",
+                  "warning",
+                  "fatal",
+                  "notice"
+                ]
+              },
+              "minItems": 0
+            },
+            "sort_by_list": {
+              "enum": [
+                [
+                  {
+                    "field": "created_at",
+                    "order": "desc"
+                  }
+                ]
+              ]
+            },
+            "space_id": {},
+            "status": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "triggered",
+                  "recovered"
+                ]
+              },
+              "minItems": 0
+            }
+          },
+          "required": [
+            "notification_policy_id",
+            "page_number",
+            "page_size",
+            "recovered_at_end",
+            "recovered_at_start",
+            "region",
+            "severity_level",
+            "sort_by_list",
+            "space_id",
+            "status"
+          ],
+          "additionalProperties": false
+        },
+        "regionGroup": {
+          "enum": [
+            "cn-north"
+          ]
+        }
+      },
+      "required": [
+        "body",
+        "regionGroup"
+      ],
+      "additionalProperties": false
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "stringify",
+              "args": [
+                { "$get": ["input", "body", "sort_by_list"] }
+              ]
+            },
+            "[{\"field\":\"created_at\",\"order\":\"desc\"}]"
+          ]
+        },
+        {
+          "$op": "regex",
+          "args": [
+            {
+              "$op": "string",
+              "args": [
+                {
+                  "$get": [
+                    "input",
+                    "body",
+                    "space_id"
+                  ]
+                }
+              ]
+            },
+            "^[a-f0-9]{24}$"
+          ]
+        },
+        {
+          "$op": "gt",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$get": [
+                        "input",
+                        "body",
+                        "recovered_at_end"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$get": [
+                        "input",
+                        "body",
+                        "recovered_at_start"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            0
+          ]
+        },
+        {
+          "$op": "lte",
+          "args": [
+            {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$get": [
+                        "input",
+                        "body",
+                        "recovered_at_end"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "$op": "date",
+                  "args": [
+                    {
+                      "$get": [
+                        "input",
+                        "body",
+                        "recovered_at_start"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            5443200000
+          ]
+        }
+      ]
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": "https://cloud.bytedance.net/api/v1/argos_aiops_fe/aiopsaggr/alert_manager/api/v1/duty/anomalies/list_anomaly",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "origin": "https://cloud.bytedance.net",
+        "referer": {
+          "$op": "concat",
+          "args": [
+            "https://cloud.bytedance.net/argos/alarm/space/",
+            {
+              "$get": [
+                "input",
+                "body",
+                "space_id"
+              ]
+            }
+          ]
+        },
+        "x-argos-alarm-region-group-fe": {
+          "$get": [
+            "input",
+            "regionGroup"
+          ]
+        },
+        "x-bcgw-tenant-id": "bytedance"
+      },
+      "body": {
+        "$get": [
+          "input",
+          "body"
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "argos.anomalies.list"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "argos.anomalies.list",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "argos.anomalies.list",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.oncall.knowledge.search",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "notPattern": "\\u0000"
+        },
+        "directory": {
+          "enum": [
+            69,
+            71
+          ]
+        },
+        "topK": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": [
+        "query",
+        "directory"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": "mcp://bytedance.mcp.ecom_marketing_rd_platform/ecom_marketing_rd_platform_retrieval_knowledge",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "search_condition": {
+          "query": {
+            "$get": [
+              "input",
+              "query"
+            ]
+          },
+          "space_ids": [
+            12
+          ],
+          "leaf_directory_ids": [
+            {
+              "$get": [
+                "input",
+                "directory"
+              ]
+            }
+          ],
+          "status": [
+            4
+          ],
+          "top_k": {
+            "$op": "coalesce",
+            "args": [
+              {
+                "$get": [
+                  "input",
+                  "topK"
+                ]
+              },
+              5
+            ]
+          },
+          "score": {
+            "$op": "if",
+            "args": [
+              {
+                "$op": "eq",
+                "args": [
+                  {
+                    "$get": [
+                      "input",
+                      "directory"
+                    ]
+                  },
+                  69
+                ]
+              },
+              0.6,
+              0.2
+            ]
+          }
+        },
+        "search_option": {
+          "enable_reranker": true,
+          "enable_expand_scope": false
+        }
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "oncall.knowledge.search"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "oncall.knowledge.search",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "oncall.knowledge.search",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.mindai.auth.status",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": "https://eops.bytedance.net/mindai/wiki/apiai/feishuHasAuth",
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "mindai.auth.status"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.auth.status",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.auth.status",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.mindai.tasks.events",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "lastEventId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{0,128}$"
+        }
+      },
+      "required": [
+        "taskId"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": "https://eops.bytedance.net/mindai/deep_research/api/tasks/events",
+      "method": "POST",
+      "headers": {
+        "accept": "text/event-stream",
+        "content-type": "application/json",
+        "Last-Event-ID": {
+          "$op": "coalesce",
+          "args": [
+            {
+              "$get": [
+                "input",
+                "lastEventId"
+              ]
+            },
+            ""
+          ]
+        }
+      },
+      "body": {
+        "taskId": {
+          "$get": [
+            "input",
+            "taskId"
+          ]
+        }
+      },
+      "responseMode": "sse"
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "mindai.tasks.events"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.tasks.events",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.tasks.events",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.mindai.tasks.create",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "notPattern": "\\u0000"
+        },
+        "scene": {
+          "enum": [
+            "lark_whiteboard_gen"
+          ]
+        },
+        "source": {
+          "enum": [
+            "dr"
+          ]
+        },
+        "config": {
+          "type": "object",
+          "properties": {
+            "client": {
+              "enum": [
+                "mindai-chart-generation-skill"
+              ]
+            }
+          },
+          "required": [
+            "client"
+          ],
+          "additionalProperties": false
+        },
+        "businessPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "notPattern": "\\u0000"
+        },
+        "imageStyleName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "notPattern": "\\u0000"
+        }
+      },
+      "required": [
+        "query",
+        "scene",
+        "source",
+        "config"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": "https://eops.bytedance.net/mindai/deep_research/api/tasks",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$get": [
+          "input"
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "mindai.tasks.create"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.tasks.create",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.tasks.create",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.mindai.tasks.resume",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "response": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "notPattern": "\\u0000"
+        },
+        "attachmentUrls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 4096,
+            "pattern": "^https://"
+          },
+          "maxItems": 20,
+          "minItems": 0
+        },
+        "source": {
+          "enum": [
+            "chat"
+          ]
+        },
+        "imageStyleName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "notPattern": "\\u0000"
+        }
+      },
+      "required": [
+        "taskId",
+        "response",
+        "attachmentUrls",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": "https://eops.bytedance.net/mindai/deep_research/api/tasks/resume",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "$get": [
+          "input"
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "mindai.tasks.resume"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.tasks.resume",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.tasks.resume",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.mindai.attachment.upload",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "notPattern": "[/\\\\\\x00-\\x1f\\x7f]"
+        },
+        "mimeType": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9.+_-]{1,64}/[A-Za-z0-9.+_-]{1,64}$"
+        },
+        "dataBase64": {
+          "type": "string",
+          "maxLength": 2096128,
+        "pattern": "^(?:[A-Za-z0-9\\x2b/]{4}){0,524032}(?:[A-Za-z0-9\\x2b/]{2}==|[A-Za-z0-9\\x2b/]{3}=)?$"
+        }
+      },
+      "required": [
+        "name",
+        "mimeType",
+        "dataBase64"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": "https://eops.bytedance.net/mindai/wiki/apiai/uploadAttachment",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json"
+      },
+      "body": {
+        "attachment": {
+          "type": {
+            "$op": "if",
+            "args": [
+              {
+                "$op": "regex",
+                "args": [
+                  {
+                    "$get": [
+                      "input",
+                      "mimeType"
+                    ]
+                  },
+                  "^image/"
+                ]
+              },
+              "image",
+              "file"
+            ]
+          },
+          "key": {
+            "$get": [
+              "input",
+              "name"
+            ]
+          },
+          "content": {
+            "$op": "concat",
+            "args": [
+              "data:",
+              {
+                "$get": [
+                  "input",
+                  "mimeType"
+                ]
+              },
+              ";base64,",
+              {
+                "$get": [
+                  "input",
+                  "dataBase64"
+                ]
+              }
+            ]
+          },
+          "metadata": {
+            "name": {
+              "$get": [
+                "input",
+                "name"
+              ]
+            },
+            "size": {
+              "$op": "sub",
+              "args": [
+                {
+                  "$op": "mul",
+                  "args": [
+                    {
+                      "$op": "div",
+                      "args": [
+                        {
+                          "$op": "length",
+                          "args": [
+                            {
+                              "$get": [
+                                "input",
+                                "dataBase64"
+                              ]
+                            }
+                          ]
+                        },
+                        4
+                      ]
+                    },
+                    3
+                  ]
+                },
+                {
+                  "$op": "if",
+                  "args": [
+                    {
+                      "$op": "regex",
+                      "args": [
+                        {
+                          "$get": [
+                            "input",
+                            "dataBase64"
+                          ]
+                        },
+                        "==$"
+                      ]
+                    },
+                    2,
+                    {
+                      "$op": "if",
+                      "args": [
+                        {
+                          "$op": "regex",
+                          "args": [
+                            {
+                              "$get": [
+                                "input",
+                                "dataBase64"
+                              ]
+                            },
+                            "=$"
+                          ]
+                        },
+                        1,
+                        0
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "type": {
+              "$get": [
+                "input",
+                "mimeType"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "mindai.attachment.upload"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.attachment.upload",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "mindai.attachment.upload",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.bits.release.get",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "ticketId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,24}$"
+        }
+      },
+      "required": [
+        "ticketId"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://bits.bytedance.net/api/v1/cd/release_ticket/",
+          {
+            "$get": [
+              "input",
+              "ticketId"
+            ]
+          }
+        ]
+      },
+      "method": "GET",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "origin": "https://bits.bytedance.net",
+        "referer": "https://bits.bytedance.net/"
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "bits.release.get"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "bits.release.get",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "bits.release.get",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.bits.release.tasks.list",
+    "effect": "read",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "ticketId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,24}$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,24}$"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        }
+      },
+      "required": [
+        "ticketId",
+        "workspaceId",
+        "page"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "read",
+      "realm": "bytecloud",
+      "url": "https://bits.bytedance.net/api/v1/dev/task/list",
+      "method": "POST",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "origin": "https://bits.bytedance.net",
+        "referer": "https://bits.bytedance.net/"
+      },
+      "body": {
+        "conditionGroup": {
+          "conditions": [
+            {
+              "fieldKey": "spaceId",
+              "operator": "in",
+              "vals": [
+                {
+                  "$get": [
+                    "input",
+                    "workspaceId"
+                  ]
+                }
+              ],
+              "junction": "and"
+            },
+            {
+              "fieldKey": "releaseTicket",
+              "operator": "in",
+              "vals": [
+                {
+                  "$get": [
+                    "input",
+                    "ticketId"
+                  ]
+                }
+              ],
+              "junction": "and"
+            }
+          ],
+          "junction": "and"
+        },
+        "fieldKeys": [
+          "title",
+          "releaseTicket",
+          "developers",
+          "state",
+          "creator",
+          "codebaseRepo",
+          "sourceBranch",
+          "targetBranch"
+        ],
+        "page": {
+          "$get": [
+            "input",
+            "page"
+          ]
+        },
+        "pageSize": 100
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "bits.release.tasks.list"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "bits.release.tasks.list",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "bits.release.tasks.list",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "skill-api.bits.release.owner.update",
+    "effect": "write",
+    "realm": "bytecloud",
+    "input": {
+      "type": "object",
+      "properties": {
+        "ticketId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,24}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]{1,24}$"
+        },
+        "releaseApprovers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,128}$"
+          },
+          "maxItems": 1,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "ticketId",
+        "version",
+        "releaseApprovers"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "effect": "write",
+      "realm": "bytecloud",
+      "url": {
+        "$op": "concat",
+        "args": [
+          "https://bits.bytedance.net/api/v1/cd/release_ticket/",
+          {
+            "$get": [
+              "input",
+              "ticketId"
+            ]
+          }
+        ]
+      },
+      "method": "PUT",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "origin": "https://bits.bytedance.net",
+        "referer": "https://bits.bytedance.net/"
+      },
+      "body": {
+        "version": {
+          "$get": [
+            "input",
+            "version"
+          ]
+        },
+        "releaseApprovers": {
+          "$get": [
+            "input",
+            "releaseApprovers"
+          ]
+        }
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "skill-api",
+          "bits.release.owner.update"
+        ],
+        "flags": {
+          "--request": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--body-file": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [],
+        "jsonSource": {
+          "flag": "--request",
+          "fileFlag": "--body-file"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": {
+          "$op": "if",
+          "args": [
+            {
+              "$op": "has",
+              "args": [
+                {
+                  "$get": [
+                    "stagedRequest"
+                  ]
+                },
+                "id"
+              ]
+            },
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "bits.release.owner.update",
+              "--body-file",
+              {
+                "$get": [
+                  "stagedRequest",
+                  "id"
+                ]
+              }
+            ],
+            [
+              "--json",
+              "--site",
+              "cn",
+              "skill-api",
+              "bits.release.owner.update",
+              "--request",
+              {
+                "$get": [
+                  "canonicalJson"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "es.search.picko-tag-distribution",
+    "effect": "read",
+    "realm": "gdpr",
+    "input": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "enum": [
+            0
+          ]
+        },
+        "query": {
+          "type": "object",
+          "properties": {
+            "bool": {
+              "type": "object",
+              "properties": {
+                "filter": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "term": {
+                            "type": "object",
+                            "properties": {
+                              "entity_status": {
+                                "enum": [
+                                  6
+                                ]
+                              }
+                            },
+                            "required": [
+                              "entity_status"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "term"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "range": {
+                            "type": "object",
+                            "properties": {
+                              "entity_end_time": {
+                                "type": "object",
+                                "properties": {
+                                  "gt": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 99999999999
+                                  }
+                                },
+                                "required": [
+                                  "gt"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [
+                              "entity_end_time"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "range"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "maxItems": 2,
+                  "minItems": 2
+                }
+              },
+              "required": [
+                "filter"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "bool"
+          ],
+          "additionalProperties": false
+        },
+        "aggs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "terms": {
+                "type": "object",
+                "properties": {
+                  "field": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_.]{0,127}$"
+                  },
+                  "size": {
+                    "enum": [
+                      20
+                    ]
+                  }
+                },
+                "required": [
+                  "field",
+                  "size"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "terms"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "size",
+        "query",
+        "aggs"
+      ],
+      "additionalProperties": false
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$get": [
+                "input",
+                "query",
+                "bool",
+                "filter",
+                0,
+                "term",
+                "entity_status"
+              ]
+            },
+            6
+          ]
+        },
+        {
+          "$op": "has",
+          "args": [
+            {
+              "$get": [
+                "input",
+                "query",
+                "bool",
+                "filter",
+                1
+              ]
+            },
+            "range"
+          ]
+        },
+        {
+          "$op": "eq",
+          "args": [
+            {
+              "$op": "length",
+              "args": [
+                {
+                  "$op": "objectKeys",
+                  "args": [
+                    {
+                      "$get": [
+                        "input",
+                        "aggs"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            1
+          ]
+        },
+        {
+          "$op": "gte",
+          "args": [
+            {
+              "$op": "length",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "objectKeys",
+                      "args": [
+                        {
+                          "$get": [
+                            "input",
+                            "aggs"
+                          ]
+                        }
+                      ]
+                    },
+                    0
+                  ]
+                }
+              ]
+            },
+            1
+          ]
+        },
+        {
+          "$op": "lte",
+          "args": [
+            {
+              "$op": "length",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "objectKeys",
+                      "args": [
+                        {
+                          "$get": [
+                            "input",
+                            "aggs"
+                          ]
+                        }
+                      ]
+                    },
+                    0
+                  ]
+                }
+              ]
+            },
+            80
+          ]
+        },
+        {
+          "$op": "not",
+          "args": [
+            {
+              "$op": "includes",
+              "args": [
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "objectKeys",
+                      "args": [
+                        {
+                          "$get": [
+                            "input",
+                            "aggs"
+                          ]
+                        }
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "\u0000"
+              ]
+            }
+          ]
+        },
+        {
+          "$op": "not",
+          "args": [
+            {
+              "$op": "includes",
+              "args": [
+                [
+                  "__proto__",
+                  "constructor",
+                  "prototype"
+                ],
+                {
+                  "$op": "at",
+                  "args": [
+                    {
+                      "$op": "objectKeys",
+                      "args": [
+                        {
+                          "$get": [
+                            "input",
+                            "aggs"
+                          ]
+                        }
+                      ]
+                    },
+                    0
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "request": {
+      "effect": "read",
+      "realm": "gdpr",
+      "url": "https://kibana-bytees.bytedance.net/kibana/byte.es.market_pick/lf/api/console/proxy?path=%2Fudc_picko_record%2F_search&method=GET",
+      "method": "POST",
+      "headers": {
+        "accept": "*/*",
+        "content-type": "application/json",
+        "origin": "https://kibana-bytees.bytedance.net",
+        "referer": "https://kibana-bytees.bytedance.net/kibana/",
+        "osd-version": "2.9.0",
+        "osd-xsrf": "osd-fetch",
+        "kbn-xsrf": "kbn-fetch"
+      },
+      "body": {
+        "$get": [
+          "input"
+        ]
+      }
+    },
+    "invocations": [
+      {
+        "path": [
+          "es",
+          "search"
+        ],
+        "flags": {
+          "--psm": {
+            "enum": [
+              "byte.es.market_pick"
+            ]
+          },
+          "--idc": {
+            "enum": [
+              "lf"
+            ]
+          },
+          "--index": {
+            "enum": [
+              "udc_picko_record"
+            ]
+          },
+          "--method": {
+            "enum": [
+              "GET"
+            ]
+          },
+          "--query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "--size": {
+            "enum": [
+              "0"
+            ]
+          }
+        },
+        "required": [
+          "--psm",
+          "--idc",
+          "--index",
+          "--method",
+          "--query",
+          "--size"
+        ],
+        "match": {
+          "$op": "and",
+          "args": [
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$get": [
+                    "flags",
+                    "--psm"
+                  ]
+                },
+                "byte.es.market_pick"
+              ]
+            },
+            {
+              "$op": "eq",
+              "args": [
+                {
+                  "$get": [
+                    "flags",
+                    "--index"
+                  ]
+                },
+                "udc_picko_record"
+              ]
+            }
+          ]
+        },
+        "jsonSource": {
+          "flag": "--query"
+        },
+        "input": {
+          "$get": [
+            "value"
+          ]
+        },
+        "argv": [
+          "--json",
+          "--site",
+          "cn",
+          "es",
+          "search",
+          "--psm",
+          "byte.es.market_pick",
+          "--idc",
+          "lf",
+          "--index",
+          "udc_picko_record",
+          "--method",
+          "GET",
+          "--query",
+          {
+            "$get": [
+              "canonicalJson"
+            ]
+          },
+          "--size",
+          "0"
+        ]
+      }
+    ]
+  }
+]

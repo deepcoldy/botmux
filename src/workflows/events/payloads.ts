@@ -105,7 +105,7 @@ export const BackoffPolicySchema = z.object({
  */
 export const BotSnapshotSchema = z.object({
   cliInstanceBinding: z.object({ version: z.literal(1), source: z.literal('default'), instanceId: z.string(), cliId: z.literal('codex'), codexHome: z.string(), authMode: z.literal('isolated') }).optional(),
-  cliRuntime: z.record(z.unknown()).optional(),
+  cliRuntime: z.record(z.string(), z.unknown()).optional(),
   larkAppId: z.string().optional(),
   cliId: z.string().optional(),
   displayName: z.string().optional(),
@@ -144,7 +144,7 @@ export const RunCreatedPayload = z.object({
   initiator: z.string(),
   // Non-breaking extension (UI doc §11): bot name → identity snapshot
   // for every subagent bot referenced in the workflow definition.
-  botSnapshots: z.record(BotSnapshotSchema).optional(),
+  botSnapshots: z.record(z.string(), BotSnapshotSchema).optional(),
 });
 
 export const RunStartedPayload = z.object({}).strict();
@@ -265,7 +265,7 @@ export const ConditionEvaluatedPayload = z.object({
   nodeId: z.string(),
   conditionExpr: z.string(),
   resultTrue: z.boolean(),
-  evaluatedInputs: z.record(z.unknown()).optional(),
+  evaluatedInputs: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const LeaseSignedPayload = z.object({
@@ -322,7 +322,7 @@ export const ActivitySucceededPayload = z.object({
   // type-specific external refs returned by provider on side-effecting
   // succeeded events: send/reply → { messageId }, schedule → { taskId },
   // pure skills omit. v0 keeps the shape open; v0.x+ standardizes per provider.
-  externalRefs: z.record(z.unknown()).optional(),
+  externalRefs: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const ActivityFailedPayload = z.object({
@@ -452,7 +452,7 @@ export const ResumeStartedPayload = z.object({
  * reconciler returned from `readOnlyLookup({ found: false })` here.
  *
  * Per-provider conventions (v0):
- *   - `botmux-schedule` readOnlyLookup: `{ source: 'getTask',
+ *   - `botmux-schedule` readOnlyLookup: `{ source: 'getRuntimeTask',
  *     returned: 'task' | 'undefined' }`
  *   - `feishu-im` idempotentSubmit: `{ source: 'create-or-reply' }` or
  *     similar; provider just returns externalRefs on success.
@@ -466,5 +466,5 @@ export const ReconcileResultPayload = z.object({
   idempotencyKey: z.string().min(1).max(50),
   capability: ReconcileCapabilityEnum,
   decision: ReconcileDecisionEnum,
-  evidence: z.record(z.unknown()),
+  evidence: z.record(z.string(), z.unknown()),
 });

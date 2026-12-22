@@ -1,3 +1,4 @@
+import { deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -152,7 +153,57 @@ export class SessionController {
   }
   /** Both hosts pass the admitted IPC event intact, with the worker from its channel. */
   bindReportedRuntime(event: Extract<WorkerToDaemon, { type: 'runtime_binding' }>, worker: WorkerRef): RuntimeContract {
-    return this.bindRuntime(event.bindingId, worker, event.identity, event.operationId, event.continuesBindingId);
+    const runtime = this.bindRuntime(event.bindingId, worker, event.identity, event.operationId, event.continuesBindingId);
+    if (event.deploymentContinuationTurnId) {
+      this.continueDeploymentTurn(event.deploymentContinuationTurnId, runtime, worker);
+    }
+    return runtime;
+  }
+  /** Only a confirmed cold-resume prompt requests this transfer. Keep the
+   * original execution non-queued, even if the worker dies before its write. */
+  private continueDeploymentTurn(turnId: string, target: RuntimeContract, worker: WorkerRef): void {
+    const { initConfig: cfg, session, activeInteractiveTurn, currentReplyTarget } = this.ds;
+    const claim = cfg?.deploymentContinuation;
+    const identity = target.identity;
+    if (!claim || claim.turnId !== turnId || !deploymentContinuationClaimCurrent(session, claim)
+      || !cfg.resume || cfg.prompt || cfg.cliId !== 'codex' || cfg.codexRpcInput || cfg.adoptMode
+      || cfg.cliSessionId !== claim.nativeSessionId || cfg.backendType !== session.backendType
+      || (activeInteractiveTurn && activeInteractiveTurn.turnId !== turnId)
+      || (currentReplyTarget?.turnId && currentReplyTarget.turnId !== turnId)
+      || worker.generation !== session.workerGeneration || worker.generation <= claim.workerGeneration
+      || !sameWorker(target.worker, worker) || !['starting', 'ready'].includes(target.phase)
+      || identity?.proof !== 'process_start' || identity.backend !== session.backendType
+      || identity.nativeSessionId !== claim.nativeSessionId) return;
+    this.store.atomic(() => {
+      const state = this.store.read(this.ref);
+      const attempts = this.store.executionsForTurn(this.ref, turnId);
+      const attempt = attempts[0];
+      if (!sameWorker(state?.worker, worker) || !sameRuntime(state?.activeRuntime, target.ref)
+        || attempts.length !== 1 || !attempt?.runtime || attempt.ref.dispatchAttempt !== undefined
+        || attempt.output?.completeness === 'final' || attempt.cancelRequested || attempt.terminal
+        || this.store.latestCancel(this.ref, attempt.ref.executionId)) return;
+      const source = this.store.runtime(this.ref, attempt.runtime.runtimeId);
+      if (!source || !sameRuntime(source.ref, attempt.runtime) || source.ref.epoch >= target.ref.epoch
+        || source.worker.generation !== claim.workerGeneration || !source.identity || source.identity.backend !== session.backendType
+        || source.identity.physicalId === identity.physicalId
+        || (source.identity.nativeSessionId && source.identity.nativeSessionId !== claim.nativeSessionId)) return;
+      // A graceful worker exit marks its live executions reconciling before
+      // the daemon restarts. Other uncertain outcomes remain blocked. The
+      // disconnect marker may sit on the lineage survivor rather than on the
+      // runtime the attempt is bound to: a Codex turn accepted under the
+      // launcher binding stays there after an in-process launcher->leaf
+      // continuation, and workerLost marks the live leaf unresolved.
+      const lineage = [source, ...this.store.continuedRuntimes(this.ref, source.ref, source.worker)
+        .map(runtimeRef => this.store.runtime(this.ref, runtimeRef.runtimeId))
+        .filter((runtime): runtime is RuntimeContract => !!runtime)];
+      const workerLost = attempt.phase === 'reconciling'
+        && lineage.some(runtime => runtime.phase === 'unresolved' && runtime.reason === 'worker_disconnected');
+      if (!workerLost && !['accepted', 'running'].includes(attempt.phase)) return;
+      this.store.apply(this.ref, { type: 'execution_continued', execution: attempt.ref,
+        from: source.ref, runtime: target.ref, ...(workerLost ? { deploymentWorkerLost: true } : {}) },
+      `deployment:${target.ref.runtimeId}:${attempt.ref.executionId}`);
+    });
+    this.refresh();
   }
   bindRuntime(bindingId: string, worker: WorkerRef, identity: RuntimeIdentity, operationId?: string, continuesBindingId?: string): RuntimeContract {
     if (this.abortedBindings.has(bindingId)) throw new Error('runtime_reservation_abandoned');
@@ -324,6 +375,12 @@ export class SessionController {
     }); this.refresh(); return execution.ref;
   }
   currentRuntime(): RuntimeRef | undefined { return this.store.read(this.ref)?.activeRuntime; }
+  /** Runtime owned by the current worker even before activeRuntime is assigned
+   * (e.g. an opening turn is closed before its first execution starts). */
+  currentWorkerRuntime(): RuntimeRef | undefined {
+    const state = this.store.read(this.ref);
+    return state?.worker ? this.store.latestUsableBindingForWorker(this.ref, state.worker)?.ref : undefined;
+  }
   command(message: { type: string; turnId?: string; dispatchAttempt?: number; attemptId?: string; sessionCommand?: import('../services/session-contract.js').SessionCommandContext }): import('../services/session-contract.js').SessionCommandContext {
     const execution = message.sessionCommand?.execution ?? (message.turnId ? this.store.executions(this.ref, message.turnId, message.dispatchAttempt)[0]?.ref : undefined);
     const operation = message.attemptId ? this.operation(message.attemptId) : this.operation();
@@ -526,7 +583,7 @@ export class SessionController {
         // is worker-scoped and must outlive the released reservation.
         const failureReport = message.type === 'error' || message.type === 'worker_error' || (message.type === 'restart_result' && message.status !== 'succeeded');
         if (!runtime.identity && !failureReport && ['stopped', 'retiring'].includes(runtime.phase)) return { kind: 'reject', reason: 'runtime_reservation_abandoned' };
-        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'queued_activation_submitted'].includes(message.type))) {
+        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'persistent_backend_target_ack', 'queued_activation_submitted'].includes(message.type))) {
           this.store.deferEvent(this.ref, context.bindingId, context.eventId, context.sequence, message);
           return { kind: 'defer', bindingId: context.bindingId };
         }

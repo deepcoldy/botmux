@@ -72,6 +72,17 @@ export function resolveStreamingCardTitle(
   if (options?.autoTitle !== true) {
     return currentTurnTitle || session.title || fallbackCliName;
   }
+  return resolveNamedSessionTitle(session) || currentTurnTitle || session.title || fallbackCliName;
+}
+
+/**
+ * A session's name, as opposed to its opening request: a manual title, then a
+ * CLI title of the current native conversation. Undefined when the session has
+ * only the automatic initial title, so callers can fall back to an identifier.
+ */
+export function resolveNamedSessionTitle(
+  session: Pick<Session, 'title' | 'titleSource' | 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId' | 'nativeSessionTitleUserDefined'>,
+): string | undefined {
   if (hasManualSessionTitle(session)) {
     const manual = normalizeSessionTitle(session.title);
     if (manual) return manual;
@@ -82,7 +93,7 @@ export function resolveStreamingCardTitle(
     const cliCanonical = normalizeCliAutoTitle(session.title);
     if (cliCanonical) return cliCanonical;
   }
-  return currentTurnTitle || session.title || fallbackCliName;
+  return undefined;
 }
 
 /**

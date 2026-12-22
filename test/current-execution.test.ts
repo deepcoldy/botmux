@@ -10,6 +10,7 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { resolveDaemonCurrentActor, attestCurrentExecutionLoopbackPeer } from '../src/core/current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 import { configuredCliExecutionMode } from '../src/core/cli-execution-mode.js';
+import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import {
   CURRENT_EXECUTION_IDENTITY_SCHEMA,
   CURRENT_EXECUTION_ORIGINS, CURRENT_EXECUTION_SCHEMA, CURRENT_EXECUTION_TRIGGER_SOURCES,
@@ -334,7 +335,7 @@ describe('identity fetch refusal reasons', () => {
   };
   const reply = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
 
-  it.each(['peer_unresolved', 'lineage_unproven', 'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single'])(
+  it.each(['peer_unresolved', 'peer_scan_timeout', 'lineage_unproven', 'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single'])(
     'carries the daemon reason %s of a refusal', async reason => {
       expect(await refusal(reply(403, { schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'blocked',
         error: 'current_execution_unverified', reason }))).toEqual({ code: 'current_execution_unverified', reason });
@@ -416,6 +417,28 @@ describe('identity fetch refusal reasons', () => {
     await expect(resolveCurrentExecutionIdentity({ ...options, region: 'cn' })).rejects.toMatchObject({ reason: 'invalid_invocation' });
     await expect(resolveCurrentExecutionIdentity({ ...options, tool: 'lark-cli' })).rejects.toMatchObject({ reason: 'invalid_invocation' });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the session access key only for the session its binding names', async () => {
+    const fetchImpl = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified', larkAppId: 'cli_a',
+      sessionId: 'session-a', tool: 'bytedcli', identityTurnId: 'turn-a', env: "BOTMUX_IDENTITY_MODE='user'",
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const dataDir = mkdtempSync(join(tmpdir(), 'current-execution-key-'));
+    const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin' };
+    const binding = prepareLarkToolEnv({ env, dataDir, sessionId: 'session-a', appId: 'cli_a' });
+    vi.stubEnv('BOTMUX_LARK_TOOL_BINDING', env.BOTMUX_LARK_TOOL_BINDING!);
+    try {
+      await resolveCurrentExecutionIdentity({ ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a', tool: 'bytedcli', fetchImpl });
+      await resolveCurrentExecutionIdentity({ ipcPort: 12345, sessionId: 'session-b', larkAppId: 'cli_a', tool: 'bytedcli', fetchImpl })
+        .catch(() => undefined);
+      const headers = fetchImpl.mock.calls.map(call => (call[1] as RequestInit).headers as Record<string, string>);
+      expect(headers[0]).toMatchObject({ 'x-botmux-lark-session': binding.accessKey });
+      expect(headers[1]).not.toHaveProperty('x-botmux-lark-session');
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
 

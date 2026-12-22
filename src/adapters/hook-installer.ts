@@ -434,6 +434,28 @@ export function hasInstalledPromptHookCached(configPath: string): boolean {
   return ok;
 }
 
+/** Audited Botmux-only lifecycle hooks for process-only substitute settings.
+ * No user/project/local hook source is merged into this object. */
+export function buildAuditedClaudeHooks(
+  hookCommand: string,
+  sessionStartCommand?: string,
+  userPromptSubmitCommand?: string,
+  stopFailureCommand?: string,
+  preCompactCommand?: string,
+): NonNullable<ClaudeSettings['hooks']> {
+  const hooks: NonNullable<ClaudeSettings['hooks']> = {
+    PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: hookCommand, timeout: 86400 }] }],
+    // The permission bridge needs a bounded client-side refusal before Claude's
+    // own timeout; it must never wait on an interactive terminal prompt.
+    PermissionRequest: [{ hooks: [{ type: 'command', command: hookCommand, timeout: 900 }] }],
+  };
+  if (sessionStartCommand) hooks.SessionStart = [{ hooks: [{ type: 'command', command: sessionStartCommand }] }];
+  if (preCompactCommand) hooks.PreCompact = [{ hooks: [{ type: 'command', command: preCompactCommand, timeout: 10 }] }];
+  if (userPromptSubmitCommand) hooks.UserPromptSubmit = [{ hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] }];
+  if (stopFailureCommand) hooks.StopFailure = [{ hooks: [{ type: 'command', command: stopFailureCommand, timeout: 10 }] }];
+  return hooks;
+}
+
 /**
  * 向 Claude settings.json 的 hooks.PreToolUse 合并 botmux ask hook entry。
  * AskUserQuestion 在 bypassPermissions 模式下不会经过 PermissionRequest，
@@ -488,66 +510,27 @@ function installClaudeSettings(
   }
   const existingHooks = settings.hooks ?? {};
 
-  // 构造 botmux PreToolUse hook group（只拦截 AskUserQuestion）
-  const newEntry: ClaudeHookEntry = { type: 'command', command: hookCommand, timeout: 86400 };
-  const newGroup: ClaudeHookGroup = { matcher: 'AskUserQuestion', hooks: [newEntry] };
-
-  // 过滤掉旧的 botmux ask hook group（幂等 + 从 PermissionRequest 迁移到 PreToolUse）
+  // Remove only Botmux's own entries; third-party groups in the same event stay
+  // intact for ordinary sessions. Process-only substitute settings start from
+  // buildAuditedClaudeHooks instead, so no third-party command is carried over.
   removeBotmuxAskHookGroups(existingHooks, 'PermissionRequest', hookCommand);
   removeBotmuxAskHookGroups(existingHooks, 'PreToolUse', hookCommand);
-  existingHooks['PreToolUse'] = [...(existingHooks['PreToolUse'] ?? []), newGroup];
-
-  // 终端权限确认桥：bypassPermissions 下 Claude 仍会为内置安全检查（如「Dangerous rm
-  // operation on possibly-empty variable path」）弹终端确认框，飞书侧看不到 → 会话
-  // 静默卡死。PermissionRequest 恰在弹框时触发，同一个 `botmux hook` 把它转成飞书
-  // 允许/拒绝卡片。不写 matcher = 所有工具；AskUserQuestion 由 hook 客户端自行分流。
-  // timeout 900s 必须大于 hook 客户端的权限等待上限（cli.ts PERMISSION_MAX_TIMEOUT_MS），
-  // 让客户端先到点给出「拒绝」裁决，而不是被 Claude 杀掉后回落到终端弹框。
-  existingHooks['PermissionRequest'] = [
-    ...(existingHooks['PermissionRequest'] ?? []),
-    { hooks: [{ type: 'command', command: hookCommand, timeout: 900 }] },
-  ];
-
-  // SessionStart 就绪 hook（幂等替换旧的 botmux 条目）
-  if (sessionStartCommand) {
-    removeBotmuxReadyHookGroups(existingHooks, 'SessionStart');
-    existingHooks['SessionStart'] = [
-      ...(existingHooks['SessionStart'] ?? []),
-      { hooks: [{ type: 'command', command: sessionStartCommand }] },
-    ];
-  }
-
+  if (sessionStartCommand) removeBotmuxReadyHookGroups(existingHooks, 'SessionStart');
   if (preCompactCommand) {
     removeBotmuxReadyHookGroups(existingHooks, 'PreCompact');
     existingHooks['PreCompact'] = (existingHooks['PreCompact'] ?? []).filter(group =>
       !group.hooks?.some(entry => entry.type === 'command'
         && typeof entry.command === 'string'
         && isBotmuxHookCommand(entry.command, '__claude-compaction-v1')));
-    existingHooks['PreCompact'] = [
-      ...(existingHooks['PreCompact'] ?? []),
-      { hooks: [{ type: 'command', command: preCompactCommand, timeout: 10 }] },
-    ];
   }
+  if (userPromptSubmitCommand) removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
+  if (stopFailureCommand) removeBotmuxStopFailureHookGroups(existingHooks, 'StopFailure');
 
-  // UserPromptSubmit per-turn 上下文 hook（#794，幂等替换旧的 botmux 条目）。
-  // timeout 10s：本地 IPC + 有界的 type-ahead 注册等待远低于该预算；同时防意外挂起。
-  if (userPromptSubmitCommand) {
-    removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
-    existingHooks['UserPromptSubmit'] = [
-      ...(existingHooks['UserPromptSubmit'] ?? []),
-      { hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] },
-    ];
-  }
-
-  // StopFailure hook（幂等替换旧的 botmux 条目）。不写 matcher = 所有错误类型，
-  // 分类在 worker 侧做（与 transcript 同一个分类器）。Claude 不等 StopFailure hook
-  // 跑完；timeout 10s 只为收掉意外挂住的子进程（客户端只发一次本地 IPC）。
-  if (stopFailureCommand) {
-    removeBotmuxStopFailureHookGroups(existingHooks, 'StopFailure');
-    existingHooks['StopFailure'] = [
-      ...(existingHooks['StopFailure'] ?? []),
-      { hooks: [{ type: 'command', command: stopFailureCommand, timeout: 10 }] },
-    ];
+  const audited = buildAuditedClaudeHooks(
+    hookCommand, sessionStartCommand, userPromptSubmitCommand, stopFailureCommand, preCompactCommand,
+  );
+  for (const [event, groups] of Object.entries(audited)) {
+    existingHooks[event] = [...(existingHooks[event] ?? []), ...groups];
   }
 
   settings.hooks = existingHooks;

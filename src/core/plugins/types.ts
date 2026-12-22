@@ -132,12 +132,13 @@ export interface PluginWebhooksContribution {
   routes: PluginWebhookRouteEntry[];
 }
 
-export type PluginImUserBridgeCapability = 'status' | 'send' | 'react';
+export type PluginImUserBridgeCapability = 'status' | 'send' | 'react' | 'inbound';
 
 export interface PluginImUserBridgeEndpoints {
   status: string;
   send: string;
   react?: string;
+  inboundPoll?: string;
 }
 
 /** Public, install-time declaration of a user-identity IM bridge exposed by a plugin service. */
@@ -157,6 +158,12 @@ export interface PluginObservationsContribution {
   maxBatchSize?: number;
 }
 
+/** Public, install-time declaration of a read-only cognition telemetry endpoint. */
+export interface PluginCognitionTelemetryContribution {
+  schemaVersion: 1;
+  endpoint: string;
+}
+
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
@@ -170,6 +177,7 @@ export interface PluginContributions {
   webhooks?: PluginWebhooksContribution;
   imUserBridge?: PluginImUserBridgeContribution;
   observations?: PluginObservationsContribution;
+  cognitionTelemetry?: PluginCognitionTelemetryContribution;
   prerequisites?: PluginRuntimeEntrypoint;
 }
 
@@ -276,4 +284,5 @@ export interface PluginMaterializedFile {
   webhooks?: PluginWebhooksContribution;
   imUserBridge?: PluginImUserBridgeContribution;
   observations?: PluginObservationsContribution;
+  cognitionTelemetry?: PluginCognitionTelemetryContribution;
 }

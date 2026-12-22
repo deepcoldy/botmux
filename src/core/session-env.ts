@@ -95,6 +95,15 @@ export function botEnvLayer(bot: { env?: unknown; envUnset?: unknown }): EnvLaye
   return normalizeEnvLayer(bot.env, bot.envUnset);
 }
 
+/** Resolve one value from a local Bot's global + Bot layers, including unset. */
+export function botSessionEnvValue(
+  bot: { env?: unknown; envUnset?: unknown },
+  key: string,
+  global: EnvLayer = { set: {}, unset: [] },
+): string | undefined {
+  return composeSessionEnv([global, botEnvLayer(bot)]).set[key];
+}
+
 export type EnvOp =
   | { op: 'set'; key: string; value: string }
   | { op: 'unset'; key: string }

@@ -18,6 +18,10 @@ import {
 } from '../im/lark/client.js';
 import type { CardActionData } from '../im/lark/card-handler.js';
 import {
+  BOTMUX_CALLBACK_MARKER_KEY,
+  isAcceptedBotmuxCallbackMarker,
+} from '../im/lark/callback-button-marker.js';
+import {
   newUserAuthorizationCardRecoveryId,
   listUserAuthorizationCardRecovery,
   readUserAuthorizationCardRecovery,
@@ -53,7 +57,7 @@ const TEXT = {
     missing: '飞书未授予以下权限', review: '应用新版本仍在企业审核，权限需审核通过后才会生效。',
     denied: '这张授权卡不属于当前账号，或已经失效。', invalid: '请粘贴这张授权卡对应、带 code 和 state 的完整回调链接。',
     submitted: '回调链接已提交', switched: '已改用本机回调，请使用新链接授权。',
-    scopeLabels: { 'im:message:readonly': '读取你收到的消息', offline_access: '保持授权并自动续期', 'im:chat:read': '读取群聊信息', 'im:resource': '读取消息中的文件与图片' } as Record<string, string>,
+    scopeLabels: { 'im:message:readonly': '读取你收到的消息', offline_access: '保持授权并自动续期', 'im:chat:read': '读取群聊信息', 'im:resource': '读取消息中的文件与图片', 'im:message.send_as_user': '以你的身份发送消息（高敏）' } as Record<string, string>,
   },
   en: {
     title: 'Lark user authorization', purpose: (bot: string) => `Bot: **${bot}** requests access to Lark as you.`,
@@ -69,7 +73,7 @@ const TEXT = {
     missing: 'Lark did not grant these permissions', review: 'The app version is still under tenant review; these permissions become available only after approval.',
     denied: 'This authorization card belongs to another account or is no longer valid.', invalid: 'Paste the complete callback URL for this card, including its matching code and state.',
     submitted: 'Callback URL submitted', switched: 'Switched to loopback. Use the new link to authorize.',
-    scopeLabels: { 'im:message:readonly': 'Read messages sent to you', offline_access: 'Keep authorization and renew it automatically', 'im:chat:read': 'Read chat information', 'im:resource': 'Read message files and images' } as Record<string, string>,
+    scopeLabels: { 'im:message:readonly': 'Read messages sent to you', offline_access: 'Keep authorization and renew it automatically', 'im:chat:read': 'Read chat information', 'im:resource': 'Read message files and images', 'im:message.send_as_user': 'Send messages as you (sensitive)' } as Record<string, string>,
   },
 };
 
@@ -131,7 +135,7 @@ export function buildUserAuthorizationCard(input: {
         elements.push({
           tag: 'form', name: `oauth_${state.slice(0, 12)}`,
           elements: [
-            { tag: 'input', name: USER_OAUTH_CALLBACK_FIELD, input_type: 'text', width: 'fill', required: true, max_length: 8192, placeholder: { tag: 'plain_text', content: L.input } },
+            { tag: 'input', name: USER_OAUTH_CALLBACK_FIELD, input_type: 'text', width: 'fill', required: true, max_length: 1000, placeholder: { tag: 'plain_text', content: L.input } },
             { tag: 'button', name: 'oauth_callback_submit', text: { tag: 'plain_text', content: L.submit }, type: 'primary', width: 'fill', form_action_type: 'submit', behaviors: [{ type: 'callback', value: callbackValue(USER_OAUTH_SUBMIT_ACTION, state, input.cardId) }] },
           ],
         });
@@ -500,6 +504,64 @@ function denied(record?: CardRecord) {
   return { toast: { type: 'error', content: TEXT[en ? 'en' : 'zh'].denied } };
 }
 
+/** Business fields allowed on the authorization card callback value. */
+const CARD_ACTION_VALUE_KEYS = ['action', 'state', 'card_nonce', 'card_id'] as const;
+
+type ActionValueGate = 'ok' | 'unexpected_value_key' | 'invalid_marker_value';
+
+/**
+ * Strict callback-value gate. The egress marker `__bm_cb` is the only extra
+ * key botmux itself adds: it is accepted solely with the genuine stamp value
+ * (`1` / Feishu-stringified `'1'`, or absent). Every other unknown key
+ * (scopes/open_id/app_id/…) or a non-canonical marker value is rejected.
+ * Self-contained: a non-plain-object / array / null payload is rejected even
+ * though the production dispatcher normalizes those away before this point.
+ */
+function checkActionValue(value: unknown): ActionValueGate {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'unexpected_value_key';
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if ((CARD_ACTION_VALUE_KEYS as readonly string[]).includes(key)) continue;
+    if (key === BOTMUX_CALLBACK_MARKER_KEY) {
+      if (!isAcceptedBotmuxCallbackMarker(record[key])) return 'invalid_marker_value';
+      continue;
+    }
+    return 'unexpected_value_key';
+  }
+  return 'ok';
+}
+
+/**
+ * Sanitize an error detail before logging: never emit full URLs (they carry
+ * code/state) or OAuth credential parameters, and cap the length.
+ *
+ * Layers (order matters):
+ *  1. whole http(s) URLs -> [url] (query code/state go with them);
+ *  2. credential-ish `key=value` pairs WITHOUT requiring a `?`/`&` prefix, so
+ *     bare `state=…` / `client_assertion=…` in free-form messages are caught;
+ *     long names are listed before their suffixes;
+ *  3. bare 64-hex tokens (OAuth state / recovery card id appear as filesystem
+ *     file names in e.g. ENOENT messages, with no `state=` prefix);
+ *  4. collapse control chars / newlines to prevent log injection.
+ */
+function redactForLog(detail: unknown): string {
+  const text = detail instanceof Error ? detail.message : String(detail);
+  return text
+    .replace(/https?:\/\/[^\s"'<>\\]+/gi, '[url]')
+    .replace(
+      /\b(client_assertion|access_token|refresh_token|id_token|app_secret|client_secret|assertion|password|secret|token|code|state)=[^&\s"']*/gi,
+      '$1=[redacted]',
+    )
+    .replace(/\b[0-9a-f]{64}\b/gi, '[redacted-hex]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .slice(0, 200);
+}
+
+/** Structured denial log: app/action/reason only — never state, URL or token. */
+function logActionDenied(larkAppId: string, action: string, reason: string): void {
+  logger.warn(`[user-oauth-card] callback denied app=${larkAppId} action=${action || 'unknown'} reason=${reason}`);
+}
+
 function owns(record: CardRecord | undefined, appId: string, openId: string | undefined, messageId: string | undefined, cardId?: string): record is CardRecord {
   return !!record && record.appId === appId && !!openId && record.openId === openId
     && !!record.messageId && record.messageId === messageId
@@ -675,54 +737,88 @@ export function restoreUserAuthorizationCards(): number {
 export async function handleUserAuthorizationCardAction(data: CardActionData, larkAppId: string): Promise<any> {
   const { action, state, cardId, record, openId, messageId } = actionData(data);
   if (![USER_OAUTH_LOOPBACK_ACTION, USER_OAUTH_SUBMIT_ACTION, USER_OAUTH_RESTART_ACTION].includes(action)) return undefined;
-  const value = data.action?.value ?? {};
+  const value: Record<string, unknown> = (data.action?.value ?? {}) as Record<string, unknown>;
   // Scope/identity are deliberately not card-action inputs. Reject rather than
   // ignore injected fields so a tampered retry can never look successful.
-  if (Object.keys(value).some(key => !['action', 'state', 'card_nonce', 'card_id'].includes(key))) return denied(record);
+  // The egress marker `__bm_cb` is the one additive key botmux itself stamps;
+  // it is accepted only with its exact canonical value (see checkActionValue).
+  const valueGate = checkActionValue(value);
+  if (valueGate !== 'ok') {
+    logActionDenied(larkAppId, action, valueGate);
+    return denied(record);
+  }
   let current = record;
   if (!owns(current, larkAppId, openId, messageId, cardId)) {
     if (action === USER_OAUTH_RESTART_ACTION && !current && cardId) {
       try { current = await recoverRecord({ cardId, state, appId: larkAppId, openId, messageId }); }
-      catch { return denied(); }
+      catch (error) {
+        logActionDenied(larkAppId, action, `recovery_failed:${redactForLog(error)}`);
+        return denied();
+      }
     } else {
+      logActionDenied(larkAppId, action, 'ownership_mismatch');
       return denied(current);
     }
   }
-  if (!current) return denied();
+  if (!current) {
+    logActionDenied(larkAppId, action, 'record_unavailable');
+    return denied();
+  }
   // A settled card keeps only its restart control alive: the retry button is
   // rendered on expired/failed terminals and must be reachable. Success is
   // terminal with no retry button; reject a forged restart there too.
   if (current.terminal && (action !== USER_OAUTH_RESTART_ACTION || current.terminal.kind === 'success')) {
+    logActionDenied(larkAppId, action, 'terminal_action_denied');
     return denied(current);
   }
   const L = TEXT[current.locale === 'en' ? 'en' : 'zh'];
   if (action === USER_OAUTH_LOOPBACK_ACTION) {
-    if (current.authorization.flow !== 'authorization_code') return denied(current);
+    if (current.authorization.flow !== 'authorization_code') {
+      logActionDenied(larkAppId, action, 'loopback_flow_mismatch');
+      return denied(current);
+    }
     try {
       const replacement = reissueAuthorizationCodeWithLoopback(state, current.isCurrent);
       rebind(current, replacement);
       return { toast: { type: 'success', content: L.switched }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
-    } catch { return denied(current); }
+    } catch (error) {
+      logActionDenied(larkAppId, action, `loopback_failed:${redactForLog(error)}`);
+      return denied(current);
+    }
   }
   if (action === USER_OAUTH_RESTART_ACTION) {
-    if (!current.restart) return denied(current);
+    if (!current.restart) {
+      logActionDenied(larkAppId, action, 'restart_unavailable');
+      return denied(current);
+    }
     try {
       await restartRecord(current);
       return { card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
-    } catch { return denied(current); }
+    } catch (error) {
+      logActionDenied(larkAppId, action, `restart_failed:${redactForLog(error)}`);
+      return denied(current);
+    }
   }
   const pasted = data.action?.form_value?.[USER_OAUTH_CALLBACK_FIELD];
   if (typeof pasted !== 'string' || !isCallbackUrl(pasted)) {
+    logActionDenied(larkAppId, action, 'callback_url_invalid');
     return { toast: { type: 'error', content: L.invalid } };
   }
   let pastedState = '';
   try { pastedState = new URL(pasted.trim()).searchParams.get('state') ?? ''; } catch { /* rejected below */ }
-  if (pastedState !== state) return { toast: { type: 'error', content: L.invalid } };
+  if (pastedState !== state) {
+    logActionDenied(larkAppId, action, 'callback_state_mismatch');
+    return { toast: { type: 'error', content: L.invalid } };
+  }
   const result = await consumeBoundBotOAuthCallback(pasted.trim(), current.appId, handleCallbackUrlDetailed);
   // Reset landed during the callback exchange: do not run the extra poll (its
   // mock implementation can reconfigure shared mocks) or settle the dead card.
-  if (current.disposed) return denied(current);
+  if (current.disposed) {
+    logActionDenied(larkAppId, action, 'card_disposed');
+    return denied(current);
+  }
   if (!result || !result.message.startsWith('✅')) {
+    logActionDenied(larkAppId, action, 'callback_exchange_rejected');
     current.error = result?.message ?? L.invalid;
     return { toast: { type: 'error', content: current.error }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
   }

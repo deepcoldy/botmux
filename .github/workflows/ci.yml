@@ -210,14 +210,13 @@ jobs:
         if: steps.binary-gate.outputs.docs_only == 'true'
         run: node scripts/audit-public-domains.mjs
 
-      # Bun is the package manager (packageManager: bun@1.4.4). node-pty's install
-      # script runs only because it is in `trustedDependencies` — bun skips
-      # dependency lifecycle scripts otherwise, and the sandbox/PTY tests below
-      # need a loadable pty.node (here node-pty's own linux-x64 prebuild).
+      # Bun is the package manager (packageManager: bun@1.5.0). No dependency
+      # lifecycle scripts are required: interactive terminals use Bun.Terminal,
+      # and herdr-core is fetched later only as a pinned, verified release asset.
       - uses: ./.github/actions/setup-bun
         if: steps.binary-gate.outputs.docs_only != 'true'
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       # Partition completeness gate (R2/R3 review fixes): file-set reconciliation
@@ -452,7 +451,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
@@ -523,10 +522,9 @@ jobs:
   #   • a torn read of a marker file → write tmp + `renameSync`, plus a poll
   #     predicate that THREW on a partial read, aborting the loop and reporting a
   #     parse error instead of the timeout → fail soft,
-  #   • an env-leak guard whose transport was node-pty, which cannot fork/exec
-  #     reliably under Bun (see that file's comment for the measurements) → the
-  #     guard now runs over `child_process.spawn` on both legs, with the pty form
-  #     kept for Node only,
+  #   • an env-leak guard now covers plain child_process.spawn on both runtimes and
+  #     Bun.Terminal on the Bun leg, so transport-specific env marshalling stays
+  #     visible without a native addon,
   #   • test/tmux-startup-storm-recovery.test.ts wedged for 180s (a worker thread
   #     pool blocked on an fd destroyed twice) → close the fd once.
   #
@@ -721,7 +719,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
       - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
@@ -966,33 +964,21 @@ jobs:
         run: node scripts/ci-net-retry.mjs docker pull quay.io/pypa/manylinux_2_28_x86_64:latest
 
       - name: Build and smoke on the supported glibc 2.28 floor
-        # node-pty is compiled on the build host. ubuntu-latest raised the embedded
-        # native to GLIBC_2.34, even though Node 22 and Bun still run on 2.28.
+        # Bun and optional native canvas bindings must match the builder's libc.
         # Build inside manylinux_2_28 and execute the full smoke there so the PR
         # gate is byte-for-byte the same compatibility boundary as release.
+        # herdr-core is fully static on Linux and needs no source toolchain.
         run: |
-          scripts/build-linux-glibc-baseline.sh \
+          BOTMUX_MIXED_SMOKE=1 scripts/build-linux-glibc-baseline.sh \
             bun-linux-x64 dist-bin/botmux-linux-x64 \
             "0.0.0-ci.${{ github.run_number }}"
 
   # The musl (Alpine) binary, gated on PRs — not only at release time.
-  #
-  # WHY THIS JOB EXISTS SEPARATELY FROM `bun-binary`: the musl binary is a shipped
-  # artifact with a DIFFERENT native. `pty.node` is embedded at compile time, and
-  # node-pty's linux prebuilds are glibc-only, so the musl native must be compiled
-  # from source on musl (measured: glibc host → `NEEDED libc.so.6`; node:22-alpine
-  # → `NEEDED libc.musl-x86_64.so.1`). A glibc native inside a musl binary builds
-  # cleanly, loads, and crashes (SIGSEGV) at the first PTY spawn on the user's
-  # machine.
-  #
-  # This job previously lived ONLY in release.yml, which runs on tag push. That
-  # meant a PR could change the build script, the embed plugin, or node-pty's
-  # version and the musl leg was first exercised during a release — after npm had
-  # published. This mirrors the release leg so the PR gate is not weaker.
-  #
-  # Only linux-x64-musl is built: GitHub offers no Alpine runner, so musl requires
-  # a container, and arm64 would need the (slower, separately-queued) arm64 runner.
-  # The release workflow still builds BOTH musl arches; this is the PR canary.
+  # Bun and optional native canvas bindings link against the builder's libc, so
+  # this leg must run inside Alpine rather than cross-compile from glibc. The
+  # integrated herdr-core asset is different: upstream's Linux binary is fully
+  # static, and the exact same SHA256-pinned file serves glibc and musl.
+  # Only linux-x64-musl is built here; release builds BOTH musl arches.
   #
   # ⚠️ THE COST OF THAT x64-ONLY CHOICE, MEASURED: it was made for runner time, and
   # arm64-musl turned out to be the one cell with a PLATFORM-level obstacle — a
@@ -1041,29 +1027,15 @@ jobs:
             -e CI_RUN_NUMBER="${{ github.run_number }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             node:22-alpine sh -euc '
-              # python3/make/g++ are node-gyp'"'"'s toolchain: node-pty must compile
-              # here because its linux prebuilds are glibc-only. binutils supplies
-              # readelf.
-              apk add --no-cache python3 make g++ libstdc++ binutils >/dev/null
+              # python3 supplies the single-CPU affinity fallback for AOT on Alpine;
+              # libstdc++ supports optional canvas and binutils supplies readelf.
+              # No node-gyp / native PTY toolchain is required.
+              apk add --no-cache python3 libstdc++ binutils >/dev/null
 
-              node scripts/ci-net-retry.mjs npm i -g bun@1.4.4 --loglevel=error
+              node scripts/ci-net-retry.mjs npm i -g bun@1.5.0 --loglevel=error
               echo "bun $(bun --version) on $(uname -m)"
 
-              # Compiles node-pty against MUSL — the entire point of this job.
-              # build_from_source makes node-pty'"'"'s install script delete its
-              # (glibc) prebuilds and run node-gyp. It only takes effect when
-              # node-pty is actually (re)installed — a clean checkout here.
-              npm_config_build_from_source=true node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-
-              # Fail closed rather than compiling a musl binary around a glibc
-              # native: that mistake survives the build and surfaces only when the
-              # native is loaded.
-              f=node_modules/node-pty/build/Release/pty.node
-              test -f "$f" || { echo "node-pty native missing at $f"; exit 1; }
-              if ! readelf -d "$f" | grep -q "libc\.musl"; then
-                echo "REFUSING: $f is not musl-linked:"; readelf -d "$f" | grep NEEDED; exit 1
-              fi
-              echo "ok: $(readelf -d "$f" | grep NEEDED | tr -s " ")"
+              node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
               # Same reason and same ORDER as the glibc job above: the compiled
               # binary has no package.json on disk, so the version is baked at
@@ -1077,14 +1049,10 @@ jobs:
               bun scripts/build-bun-binary.mjs --target bun-linux-x64-musl \
                 --out dist-bin/botmux-linux-x64-musl
 
-              # Same shared script as the glibc leg, so this gate can never be the
-              # weaker one. This is also where an unloadable native is caught:
-              # dist/cli.js statically imports node-pty (via the backends), and
-              # node-pty dlopens the native at MODULE scope — verified by mutation,
-              # corrupting the embedded pty.node makes check 1 die with
-              # ERR_DLOPEN_FAILED. So running the binary at all proves the musl
-              # native loads; no separate PTY step is needed.
+              # Same shared script as the glibc leg, including Bun.Terminal and
+              # embedded-herdr-core execution checks.
               node scripts/smoke-bun-binary.mjs dist-bin/botmux-linux-x64-musl
+              dist-bin/botmux-linux-x64-musl __hc-smoke
 
               # The legacy-pm2 reaper identifies processes and sockets before it
               # signals or deletes anything, and BusyBox answers those questions
@@ -1205,14 +1173,11 @@ jobs:
 
       - uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
-      # node-pty SHIPS darwin prebuilds (prebuilds/darwin-{x64,arm64}/pty.node
-      # plus the spawn-helper sidecar), which is why ONE macOS runner can emit
-      # both arches — unlike linux, where the native is node-gyp'd for the host
-      # arch only. This install is also the only place in CI where the darwin
-      # branch of scripts/build-bun-binary.mjs (`resolveNodePtyNative` picking a
-      # prebuild, and the spawn-helper embed) is exercised at all.
+      # One macOS runner emits both arches. Each target's pinned herdr-core
+      # archive is downloaded and SHA256-verified by the build script; Bun.Terminal
+      # needs no native addon or helper sidecar.
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
 
       # Same reason and same ORDER as the linux/musl legs: the compiled binary
@@ -1240,8 +1205,15 @@ jobs:
         # testing a different artifact than the one that ships.
         run: |
           mkdir -p dist-bin
+          host_arch="$(node -p 'process.arch')"
           for t in bun-darwin-x64 bun-darwin-arm64; do
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+            compile_mode=()
+            if [ "$t" != "bun-darwin-${host_arch}" ]; then
+              # Bun 1.5 AOT only supports the native OS/arch. Keep the
+              # cross-compiled cell on the legacy JIT runtime explicitly.
+              compile_mode=(--no-aot)
+            fi
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
           done
 
       - name: Prove each binary really is the arch it is named after
@@ -1326,10 +1298,9 @@ jobs:
         # that script ALSO re-verifies the signature as its check 0, before
         # anything else runs.
         #
-        # What only this platform can prove: the embedded darwin native actually
-        # loads. node-pty dlopens pty.node at module scope and needs its
-        # spawn-helper sidecar on macOS (linux uses forkpty() and has none), so
-        # a mis-embedded darwin native surfaces here and nowhere else.
+        # What only this platform can prove: the embedded, officially signed
+        # herdr-core releases and executes on macOS, and Bun.Terminal drives a
+        # real interactive child without a native addon.
         run: |
           BIN="dist-bin/botmux-darwin-$(node -e 'process.stdout.write(process.arch)')"
           test -x "$BIN" || { echo "host-arch binary $BIN not built on this runner"; exit 1; }

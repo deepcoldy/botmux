@@ -893,6 +893,188 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     }
   });
 
+  it('Gate 3 retains empty angle-bracket destinations as empty targets instead of dropping them (#5526)', () => {
+    // markdown-it accepts `[label]: <>` as a definition with an empty href, so
+    // the linter must keep the definition and let Gate 3 classify the empty target.
+    expect(extractReferenceDefinitionLinks('[empty]: <>\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+    // The label may span lines; the definition still starts at its first line.
+    expect(extractReferenceDefinitionLinks('[empty\nlabel]: <>\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+    // A title on the same line must not change the empty-target routing.
+    expect(extractReferenceDefinitionLinks('[empty]: <> "Title"\n')).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+
+    const root = join(createTempDir(), 'wiki-empty-angle-target');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const content = `${readFileSync(focusPath, 'utf8')}\n[empty]: <>\n`;
+    writeFileSync(focusPath, content, 'utf8');
+    const defLine = content.split('\n').findIndex((line) => line === '[empty]: <>') + 1;
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors).toContain(
+      `Gate 3: topics/current-focus.md:${defLine}: invalid or absolute link target ""`,
+    );
+  });
+
+  it('bare reference targets match markdown-it on backslash-space and paren depth (#5748)', () => {
+    const md = new MarkdownIt();
+    const nested = (n: number) => `${'('.repeat(n)}foo${')'.repeat(n)}.md`;
+    for (const target of ['foo\\ bar.md', 'foo\\bar.md', nested(32), nested(33)]) {
+      const src = `[x]: ${target}\n\n[x]\n`;
+      const env: { references?: Record<string, unknown> } = {};
+      md.parse(src, env);
+      const expected = Object.keys(env.references ?? {}).length > 0;
+      expect(extractReferenceDefinitionLinks(src).length > 0, target).toBe(expected);
+    }
+  });
+
+  it('normalizes reference labels with markdown-it-compatible Unicode folding (#5526)', () => {
+    // markdown-it's normalizeReference folds via toLowerCase().toUpperCase();
+    // toLowerCase() alone leaves theta variants that CommonMark treats as equal.
+    const definition = '[ϴ label]: topics/current-focus.md\n';
+    const parser = new MarkdownIt();
+    for (const useLabel of ['ϑ label', 'Θ label', 'θ label']) {
+      const markdown = `${definition}\n[${useLabel}]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(1);
+      expect(parser.render(markdown)).toContain('href="topics/current-focus.md"');
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([
+        { rawTarget: 'topics/current-focus.md', line: 3, isImage: false },
+      ]);
+    }
+  });
+
+  it('rejects an empty next-line title with trailing garbage but keeps non-empty-title rollback (#5526 review)', () => {
+    // markdown-it treats an empty parsed title as falsy and does not roll back
+    // the trailing-garbage recovery, so `""x` / `()x` invalidate the definition.
+    const parser = new MarkdownIt();
+    for (const garbageTitle of ['""x', '"" x', "''x", '()x']) {
+      const markdown = `[x]: <>\n${garbageTitle}\n\n[x]\n`;
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+    // Same shared-title defect class for a non-empty angle target.
+    expect(extractReferenceDefinitionLinks('[x]: <foo>\n""x\n')).toEqual([]);
+
+    // Positive contrast: a NON-empty title with trailing garbage is rolled back
+    // by markdown-it into a title-less definition; do not reject these.
+    for (const rolledBackTitle of ['"a"x', "'a'x", '(a)x']) {
+      const markdown = `[x]: <>\n${rolledBackTitle}\n\n[x]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(1);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([
+        { rawTarget: '', line: 4, isImage: false },
+      ]);
+    }
+
+    // End-to-end: the rejected construct stays prose and raises no Gate 3 error.
+    const root = join(createTempDir(), 'wiki-empty-title-garbage');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    writeFileSync(
+      focusPath,
+      `${readFileSync(focusPath, 'utf8')}\n[x]: <>\n""x\n\n[x]\n`,
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(
+      report.errors.some(
+        (e) => e.includes('current-focus.md') && e.includes('invalid or absolute link target ""'),
+      ),
+    ).toBe(false);
+  });
+
+  it('does not treat NBSP (U+00A0) as boundary whitespace around empty targets/titles (#5526 review)', () => {
+    // markdown-it's isSpace accepts only U+0020/U+0009, so a trailing NBSP is
+    // garbage and rejects the definition; JS trim()/\\s would wrongly swallow it.
+    const parser = new MarkdownIt();
+    const nbspCases = [
+      '[x]: <>\u00a0\n\n[x]\n',
+      '[x]: <>\n""\u00a0\n\n[x]\n',
+      "[x]: <>\n''\u00a0\n\n[x]\n",
+      '[x]: <>\n()\u00a0\n\n[x]\n',
+    ];
+    for (const markdown of nbspCases) {
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(markdown, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+
+    // ASCII space/tab are the legitimate boundary whitespace and stay accepted.
+    for (const whitespace of [' ', '\t']) {
+      const afterTarget = `[x]: <>${whitespace}\n\n[x]\n`;
+      expect(extractReferenceDefinitionLinks(afterTarget)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+      const afterEmptyTitle = `[x]: <>\n""${whitespace}\n\n[x]\n`;
+      expect(extractReferenceDefinitionLinks(afterEmptyTitle)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+    }
+
+    // A NBSP-only continuation line is content, not a blank title line (matches
+    // markdown-it isEmpty, which only skips spaces/tabs). The NBSP must sit on
+    // its own continuation line so this actually exercises the blank-line guard.
+    const nbspContinuation = '[x]: <> "a\n\u00a0\n"\n\n[x]\n';
+    expect(parser.render(nbspContinuation)).toContain('href=""');
+    expect(extractReferenceDefinitionLinks(nbspContinuation)).toEqual([
+      { rawTarget: '', line: 1, isImage: false },
+    ]);
+
+    // Multi-line destination: a line holding only NBSP/ideographic space is not
+    // a blank line to markdown-it; it becomes the (empty-normalized) destination.
+    for (const unicodeWs of ['\u00a0', '\u3000']) {
+      const multilineDest = `[x]:\n${unicodeWs}\n<foo.md>\n\n[x]\n`;
+      const env = {} as { references?: Record<string, { href: string }> };
+      parser.parse(multilineDest, env);
+      expect(env.references?.X?.href).toBe('');
+      expect(extractReferenceDefinitionLinks(multilineDest)).toEqual([
+        { rawTarget: '', line: 1, isImage: false },
+      ]);
+    }
+    // An ASCII space/tab-only immediate next line is still blank to both
+    // markdown-it and the linter, so the definition is dropped (no skipping to
+    // the line after it).
+    for (const asciiWs of [' ', '\t']) {
+      const multilineDest = `[x]:\n${asciiWs}\n<foo.md>\n\n[x]\n`;
+      const env = {} as { references?: Record<string, unknown> };
+      parser.parse(multilineDest, env);
+      expect(Object.keys(env.references ?? {})).toHaveLength(0);
+      expect(extractReferenceDefinitionLinks(multilineDest)).toEqual([]);
+    }
+
+    // End-to-end: the NBSP garbage construct is prose and raises no Gate 3 error.
+    const root = join(createTempDir(), 'wiki-nbsp-boundary');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    writeFileSync(
+      focusPath,
+      `${readFileSync(focusPath, 'utf8')}\n[x]: <>\u00a0\n\n[x]\n`,
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(
+      report.errors.some(
+        (e) => e.includes('current-focus.md') && e.includes('invalid or absolute link target ""'),
+      ),
+    ).toBe(false);
+  });
+
   it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
     const root = join(createTempDir(), 'wiki-container-valid');
     initCompiledWiki(root, { template: 'personal' });
@@ -1449,6 +1631,68 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     expect(brokenLint.errors.some((e) => e.includes('broken relative link "does-not-exist.md"'))).toBe(true);
   });
 
+  it('matches markdown-it@14.3.0 for spaceless multiline reference titles while rejecting single-line spaceless and trailing-junk titles (#5708)', () => {
+    const md = new MarkdownIt();
+
+    const acceptedCases = [
+      { label: 'double-quote multiline', doc: '[x]: <missing.md>"\n"\n\n[x]', target: 'missing.md' },
+      { label: 'single-quote multiline', doc: "[x]: <missing.md>'\n'\n\n[x]", target: 'missing.md' },
+      { label: 'paren multiline', doc: '[x]: <missing.md>(\n)\n\n[x]', target: 'missing.md' },
+      { label: 'multiline with body and trailing spaces', doc: '[x]: <foo/bar.md>"\ntitle text"  \n\n[x]', target: 'foo/bar.md' },
+      { label: 'multiline followed by next definition', doc: '[x]: <first.md>"\nline2"\n[y]: <second.md>\n\n[x]', target: 'first.md' },
+    ];
+    for (const tc of acceptedCases) {
+      const env: { references?: Record<string, { href: string; title: string }> } = {};
+      md.render(tc.doc, env);
+      expect(env.references?.X?.href, `markdown-it parity (${tc.label})`).toBe(tc.target);
+
+      const defs = extractReferenceDefinitionLinks(tc.doc);
+      expect(defs.some((d) => d.rawTarget === tc.target), `defs (${tc.label})`).toBe(true);
+      const resolved = extractResolvedMarkdownLinks(tc.doc);
+      expect(resolved.some((d) => d.rawTarget === tc.target), `resolved (${tc.label})`).toBe(true);
+    }
+
+    const rejectedCases = [
+      { label: 'single-line spaceless double quote', doc: '[x]: <missing.md>"a"\n\n[x]' },
+      { label: 'single-line spaceless empty title', doc: '[x]: <missing.md>""\n\n[x]' },
+      { label: 'single-line spaceless empty title with trailing junk', doc: '[x]: <missing.md>""x\n\n[x]' },
+      { label: 'multiline spaceless with trailing junk', doc: '[x]: <missing.md>"\nbar"x\n\n[x]' },
+      { label: 'multiline spaceless with blank line', doc: '[x]: <missing.md>"\n\n"\n\n[x]' },
+      { label: 'non-title trailing token', doc: '[x]: <missing.md>garbage\n\n[x]' },
+    ];
+    for (const tc of rejectedCases) {
+      const env: { references?: Record<string, { href: string; title: string }> } = {};
+      md.render(tc.doc, env);
+      expect(env.references?.X, `markdown-it should reject (${tc.label})`).toBeUndefined();
+      expect(extractReferenceDefinitionLinks(tc.doc), `defs should reject (${tc.label})`).toEqual([]);
+      expect(extractResolvedMarkdownLinks(tc.doc), `resolved should reject (${tc.label})`).toEqual([]);
+    }
+
+    // End-to-end Gate 3 catches a broken target inside a spaceless multiline title definition
+    const root = join(createTempDir(), 'wiki-spaceless-multiline-title');
+    initCompiledWiki(root, { template: 'personal' });
+    writeFileSync(
+      join(root, 'topics', 'current-focus.md'),
+      [
+        '---',
+        'title: "Current Focus"',
+        'type: topic',
+        'updated: 2026-12-19',
+        'summary: "Regression for spaceless multiline reference titles."',
+        '---',
+        '',
+        '[x]: <does-not-exist.md>"',
+        'second line"',
+        '',
+        'See [x].',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const lint = lintCompiledWiki(root);
+    expect(lint.ok).toBe(false);
+    expect(lint.errors.some((e) => e.includes('broken relative link "does-not-exist.md"'))).toBe(true);
+  });
+
   it('CommonMark edge cases (P2-2, P3-2): stray backticks across paragraphs, shortcut ref before colon, multi-line ref titles, masked Gate 3 title inline text, and nested inline links', () => {
     // 1. Cross-paragraph lone backticks cannot swallow inline or reference links between them.
     const backtickDoc = [
@@ -1761,6 +2005,305 @@ describe('validateCompiledWikiHostRoot', () => {
       }
     }
   });
+
+  it('rejects dangling symlinks pointing into denied roots and symlink loops', () => {
+    const outer = createTempDir('wiki-validate-dangling-symlink-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+
+    // Dangling symlink pointing directly to a not-yet-created path under ~/.botmux
+    const danglingToBotmux = join(outer, 'dangling-botmux');
+    symlinkSync(join(fakeHome, '.botmux', 'future-wiki'), danglingToBotmux);
+    expect(validateCompiledWikiHostRoot(danglingToBotmux, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+    expect(
+      validateCompiledWikiHostRoot(join(danglingToBotmux, 'nested'), { homeDir: fakeHome }),
+    ).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Chained relative dangling symlink landing under ~/.ssh
+    const chainEnd = join(outer, 'chain-end');
+    symlinkSync(join('home-user', '.ssh', 'not-created'), chainEnd);
+    const chainStart = join(outer, 'chain-start');
+    symlinkSync(join('chain-end', 'sub'), chainStart);
+    expect(validateCompiledWikiHostRoot(chainStart, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Dangling symlink targeting a safe non-existent path under home resolves its target canonically
+    const danglingSafe = join(outer, 'dangling-safe');
+    symlinkSync(join(fakeHome, 'team-wiki', 'future'), danglingSafe);
+    const safeResult = validateCompiledWikiHostRoot(danglingSafe, { homeDir: fakeHome });
+    expect(safeResult.ok).toBe(true);
+    if (safeResult.ok) {
+      expect(safeResult.canonicalRoot).toBe(join(realpathSync(fakeHome), 'team-wiki', 'future'));
+    }
+
+    // Symlink loop fails closed instead of looping or passing
+    const loopA = join(outer, 'loop-a');
+    const loopB = join(outer, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(validateCompiledWikiHostRoot(loopA, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+    expect(validateCompiledWikiHostRoot(join(loopA, 'child'), { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+  });
+
+  it('applies ".." after a preceding symlink physically, not lexically, in link payloads', () => {
+    const outer = createTempDir('wiki-validate-link-dotdot-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws', 'dir'), { recursive: true });
+    mkdirSync(join(fakeHome, '.ssh', 'dir'), { recursive: true });
+
+    // Absolute link target: jump -> ~/.aws/dir; the link payload carries a
+    // literal ".." that must pop the resolved target directory (~/.aws/dir ->
+    // ~/.aws), landing in the denied ~/.aws root rather than the lexical outer.
+    const jumpAws = join(outer, 'jump-aws');
+    symlinkSync(join(fakeHome, '.aws', 'dir'), jumpAws);
+    const dotDotAws = join(outer, 'dotdot-aws');
+    symlinkSync('jump-aws/../safe/future', dotDotAws);
+    expect(validateCompiledWikiHostRoot(dotDotAws, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Relative link target variant landing under ~/.ssh.
+    const jumpSsh = join(outer, 'jump-ssh');
+    symlinkSync(join('home-user', '.ssh', 'dir'), jumpSsh);
+    const dotDotSsh = join(outer, 'dotdot-ssh');
+    symlinkSync('jump-ssh/../k/future', dotDotSsh);
+    expect(validateCompiledWikiHostRoot(dotDotSsh, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    // Positive control: the literal ".." path really resolves into the denied
+    // root on the filesystem (proves the attack shape is physical, not a
+    // lexical artifact), and the lexical sibling is a different location.
+    // Use a raw string: path.join would collapse ".." lexically before syscall.
+    mkdirSync(`${jumpAws}/../safe/future`, { recursive: true });
+    expect(existsSync(join(fakeHome, '.aws', 'safe', 'future'))).toBe(true);
+    expect(existsSync(join(outer, 'safe', 'future'))).toBe(false);
+
+    // Safe control: ".." after a symlink into a non-sensitive home directory
+    // resolves to the physical parent and remains allowed.
+    mkdirSync(join(fakeHome, 'team-dir'), { recursive: true });
+    const safeJump = join(outer, 'safe-jump');
+    symlinkSync(join(fakeHome, 'team-dir'), safeJump);
+    const safeDotDot = join(outer, 'safe-dotdot');
+    symlinkSync('safe-jump/../sibling/future', safeDotDot);
+    const safeResult = validateCompiledWikiHostRoot(safeDotDot, { homeDir: fakeHome });
+    expect(safeResult.ok).toBe(true);
+    if (safeResult.ok) {
+      expect(safeResult.canonicalRoot).toBe(join(realpathSync(fakeHome), 'sibling', 'future'));
+    }
+  });
+
+  it('keeps backslash inside a filename on POSIX instead of splitting it as a separator', () => {
+    // On POSIX '\\' is a legal filename character; only '/' separates path
+    // segments. Splitting on '\\' would drop a symlink whose name contains '\\'
+    // and bypass the deny check. This scenario is POSIX-only (on Windows '\\'
+    // is a separator and cannot appear in a link name).
+    if (process.platform === 'win32') return;
+    const outer = createTempDir('wiki-validate-backslash-name-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws'), { recursive: true });
+
+    // 1) Raw root: the symlink's OWN basename contains a literal backslash and
+    //    points at a missing path under ~/.aws.
+    const linkWithBackslashName = `${outer}/alias\\child`;
+    symlinkSync(join(fakeHome, '.aws', 'future'), linkWithBackslashName);
+    expect(validateCompiledWikiHostRoot(linkWithBackslashName, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+    // Physical landing proof: once the target exists, realpath follows the link
+    // into ~/.aws; the lexical split outer/alias/child is a different path.
+    mkdirSync(join(fakeHome, '.aws', 'future'), { recursive: true });
+    expect(realpathSync(linkWithBackslashName)).toBe(
+      join(realpathSync(fakeHome), '.aws', 'future'),
+    );
+
+    // 2) Link payload form: a backslash-named symlink is referenced as one
+    //    component from a second link's target string.
+    const backslashNamedLink = `${outer}/lnk\\0`;
+    symlinkSync(join(fakeHome, '.aws'), backslashNamedLink);
+    const secondary = join(outer, 'secondary');
+    symlinkSync('lnk\\0/missing-secondary', secondary);
+    expect(validateCompiledWikiHostRoot(secondary, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+  });
+
+  it('resolves a symlink payload containing ".." physically on Node, not via lexical realpath shadow', () => {
+    const outer = createTempDir('wiki-validate-node-dotdot-shadow-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws', 'dir'), { recursive: true });
+    mkdirSync(join(outer, 'case', 'wiki'), { recursive: true });
+    symlinkSync(join(fakeHome, '.aws', 'dir'), join(outer, 'case', 'awsJump'));
+    symlinkSync('awsJump/..', join(outer, 'case', 'alias'));
+    const rawRoot = join(outer, 'case', 'alias', 'wiki');
+
+    expect(validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    mkdirSync(rawRoot, { recursive: true });
+    expect(existsSync(join(fakeHome, '.aws', 'wiki'))).toBe(true);
+    expect(realpathSync.native(rawRoot)).toBe(
+      join(realpathSync.native(fakeHome), '.aws', 'wiki'),
+    );
+  });
+
+  it('prepareSessionWikiPointer denies the Node symlink ".." shadow instead of serving the lexical shadow', () => {
+    const outer = createTempDir('wiki-prepare-node-shadow-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws', 'dir'), { recursive: true });
+    mkdirSync(join(fakeHome, '.aws', 'wiki'), { recursive: true });
+    mkdirSync(join(outer, 'case', 'wiki'), { recursive: true });
+    writeFileSync(join(outer, 'case', 'wiki', 'index.md'), '# safe shadow');
+    symlinkSync(join(fakeHome, '.aws', 'dir'), join(outer, 'case', 'awsJump'));
+    symlinkSync('awsJump/..', join(outer, 'case', 'alias'));
+    const root = join(outer, 'case', 'alias', 'wiki');
+
+    const out = prepareSessionWikiPointer({ config: { root }, homeDir: fakeHome });
+    expect(out.pointer).toBeNull();
+    expect(out.diagnostics).toContain('wiki_root_denied');
+  });
+
+  it('fails closed on a symlink target whose bytes are not valid UTF-8', () => {
+    const outer = createTempDir('wiki-validate-invalid-utf8-target-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws'), { recursive: true });
+    const targetBuf = Buffer.concat([
+      Buffer.from(join(fakeHome, '.aws', 'future'), 'utf8'),
+      Buffer.from([0xff]),
+    ]);
+    symlinkSync(targetBuf, join(outer, 'bad-utf8-link'));
+
+    const result = validateCompiledWikiHostRoot(join(outer, 'bad-utf8-link'), {
+      homeDir: fakeHome,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('wiki_root_invalid');
+    }
+  });
+
+  it('resolves a very long dot-sequence in linear time without quadratic queue copies', () => {
+    const outer = createTempDir('wiki-validate-long-dots-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    const longDots = '/.'.repeat(80000);
+    const rawRoot = `${fakeHome}${longDots}/missing-leaf`;
+
+    const start = Date.now();
+    const result = validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome });
+    const elapsed = Date.now() - start;
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.canonicalRoot).toBe(join(realpathSync.native(fakeHome), 'missing-leaf'));
+    }
+    expect(elapsed).toBeLessThan(5000);
+  });
+
+  it('preserves a leading U+FEFF (BOM) inside a symlink payload instead of stripping it', () => {
+    const outer = createTempDir('wiki-validate-bom-payload-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(join(fakeHome, '.aws'), { recursive: true });
+    mkdirSync(join(outer, 'case', 'jump'), { recursive: true });
+    symlinkSync(join(fakeHome, '.aws'), `${outer}/case/\uFEFFjump`);
+    symlinkSync('\uFEFFjump', join(outer, 'case', 'alias'));
+    const rawRoot = join(outer, 'case', 'alias', 'future');
+
+    expect(validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    mkdirSync(join(fakeHome, '.aws', 'future'), { recursive: true });
+    const prepared = prepareSessionWikiPointer({ config: { root: rawRoot }, homeDir: fakeHome });
+    expect(prepared.pointer).toBeNull();
+    expect(prepared.diagnostics).toContain('wiki_root_denied');
+  });
+
+  it('rejects ".." traversal through a regular file (kernel ENOTDIR) instead of popping it', () => {
+    const outer = createTempDir('wiki-validate-file-dotdot-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(outer, 'case'), { recursive: true });
+    writeFileSync(join(outer, 'case', 'notdir'), 'not-a-directory');
+    mkdirSync(join(outer, 'case', 'other-wiki'), { recursive: true });
+    writeFileSync(join(outer, 'case', 'other-wiki', 'index.md'), '# unrelated wiki');
+    symlinkSync('notdir/../other-wiki', join(outer, 'case', 'alias'));
+    const rawRoot = join(outer, 'case', 'alias');
+
+    const result = validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome });
+    expect(result.ok).toBe(false);
+
+    const prepared = prepareSessionWikiPointer({ config: { root: rawRoot }, homeDir: fakeHome });
+    expect(prepared.pointer).toBeNull();
+  });
+
+  it('rejects an over-long missing tail instead of throwing or truncating', () => {
+    const outer = createTempDir('wiki-validate-huge-tail-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    const rawRoot = `${fakeHome}${'/a'.repeat(200000)}/leaf`;
+
+    let result: ReturnType<typeof validateCompiledWikiHostRoot>;
+    expect(() => {
+      result = validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome });
+    }).not.toThrow();
+    expect(result!.ok).toBe(false);
+  });
+
+  it('fail-closes when a deny root is a live alias with a non-UTF8 target', () => {
+    if (process.platform === 'win32') return;
+    const outer = createTempDir('wiki-deny-root-badutf8-');
+    const fakeHome = join(outer, 'home-user');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(outer, 'private', 'wiki'), { recursive: true });
+
+    const badDir = Buffer.concat([
+      Buffer.from(`${outer}/bad-`, 'utf8'),
+      Buffer.from([0xff]),
+      Buffer.from('-dir', 'utf8'),
+    ]);
+    mkdirSync(badDir, { recursive: true });
+    const jump = Buffer.concat([badDir, Buffer.from('/jump', 'utf8')]);
+    symlinkSync(Buffer.from(join(outer, 'private'), 'utf8'), jump);
+
+    const awsLink = join(fakeHome, '.aws');
+    symlinkSync(Buffer.concat([badDir, Buffer.from('/jump', 'utf8')]), awsLink);
+
+    expect(realpathSync.native(awsLink)).toBe(
+      join(realpathSync.native(outer), 'private'),
+    );
+
+    const rawRoot = join(outer, 'private', 'wiki');
+    expect(validateCompiledWikiHostRoot(rawRoot, { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_denied',
+    });
+
+    const prepared = prepareSessionWikiPointer({ config: { root: rawRoot }, homeDir: fakeHome });
+    expect(prepared.pointer).toBeNull();
+    expect(prepared.diagnostics).toContain('wiki_root_denied');
+  });
 });
 
 describe('renderWikiL1Index', () => {
@@ -1832,6 +2375,722 @@ describe('renderWikiL1Index', () => {
     const joined = byteCapped.join('\n');
     expect(Buffer.byteLength(joined, 'utf8')).toBeLessThanOrEqual(byteBudget);
     expect(joined).not.toContain('\uFFFD');
+  });
+
+  it('matches formal page v2 aliases, ranks active ahead of deprecated/superseded, and preserves prefix format', () => {
+    const root = join(createTempDir(), 'wiki-l1-v2');
+    initCompiledWiki(root, { template: 'team' });
+
+    writeFileSync(
+      join(root, 'decisions', 'old-fence.md'),
+      [
+        '---',
+        'title: "Legacy Coordination Fence"',
+        'type: decision',
+        'updated: 2026-12-10',
+        'summary: "旧版协调围栏方案"',
+        'aliases:',
+        '  - "coord-fence"',
+        '  - "旧围栏"',
+        'status: superseded',
+        'superseded_by: "decisions/new-fence.md"',
+        '---',
+        '',
+        '# Legacy Coordination Fence',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(root, 'decisions', 'new-fence.md'),
+      [
+        '---',
+        'title: "Durable Coordination Fence"',
+        'type: decision',
+        'updated: 2026-12-21',
+        'summary: "新版持久化协调围栏方案"',
+        'aliases:',
+        '  - "coord-fence"',
+        '  - "Alpha-Fence"',
+        'status: active',
+        'review_after: 2027-03-21',
+        'owners:',
+        '  - "platform-core"',
+        'scope: "team:cluster"',
+        '---',
+        '',
+        '# Durable Coordination Fence',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(root, 'patterns', 'legacy-playbook.md'),
+      [
+        '---',
+        'title: "Legacy Manual Failover"',
+        'type: pattern',
+        'updated: 2026-12-01',
+        'summary: "已弃用的手动切换步骤"',
+        'status: deprecated',
+        '---',
+        '',
+        '# Legacy Manual Failover',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Alias-only query ("alpha-fence") matches the active page even though neither title nor filename contains it.
+    const byAlias = renderWikiL1Index(root, { relevantEntities: ['alpha-fence'] });
+    expect(byAlias[0]).toBe('[decision] decisions/new-fence.md — 新版持久化协调围栏方案');
+
+    // Exact alias match (+100) on a superseded redirect page outranks a weak summary-only mention (+20)
+    // on an active page so the supersession pointer is never crowded out under tight budgets.
+    writeFileSync(
+      join(root, 'topics', 'unrelated-mention.md'),
+      [
+        '---',
+        'title: "General Architecture Notes"',
+        'type: topic',
+        'updated: 2026-12-21',
+        'summary: "顺带提到旧围栏历史背景"',
+        'status: active',
+        '---',
+        '',
+        '# General Architecture Notes',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const exactRetiredVsWeakActive = renderWikiL1Index(root, { relevantEntities: ['旧围栏'] });
+    expect(exactRetiredVsWeakActive[0]).toBe(
+      '[decision] decisions/old-fence.md — [superseded -> decisions/new-fence.md] 旧版协调围栏方案',
+    );
+    expect(exactRetiredVsWeakActive[1]).toBe(
+      '[topic] topics/unrelated-mention.md — 顺带提到旧围栏历史背景',
+    );
+
+    // When both active and superseded pages share an alias ("coord-fence"), active ranks first and
+    // superseded preserves the standard `[type] relPath — ` prefix with a `[superseded -> ...]` marker.
+    const sharedAlias = renderWikiL1Index(root, { relevantEntities: ['coord-fence'] });
+    expect(sharedAlias[0]).toBe('[decision] decisions/new-fence.md — 新版持久化协调围栏方案');
+    expect(sharedAlias[1]).toBe(
+      '[decision] decisions/old-fence.md — [superseded -> decisions/new-fence.md] 旧版协调围栏方案',
+    );
+
+    // Without entity filters, active formal pages rank before deprecated, which rank before superseded.
+    const defaultOrder = renderWikiL1Index(root);
+    const activeIdx = defaultOrder.findIndex((line) => line.includes('decisions/new-fence.md'));
+    const deprecatedIdx = defaultOrder.findIndex((line) => line.includes('patterns/legacy-playbook.md'));
+    const supersededIdx = defaultOrder.findIndex((line) => line.includes('decisions/old-fence.md'));
+    expect(activeIdx).toBeGreaterThanOrEqual(0);
+    expect(deprecatedIdx).toBeGreaterThan(activeIdx);
+    expect(supersededIdx).toBeGreaterThan(deprecatedIdx);
+    expect(defaultOrder[deprecatedIdx]).toBe(
+      '[pattern] patterns/legacy-playbook.md — [deprecated] 已弃用的手动切换步骤',
+    );
+  });
+});
+
+describe('lintCompiledWiki frontmatter v2 contract', () => {
+  function setupWikiWithPage(relPath: string, frontmatterLines: readonly string[]): string {
+    const root = join(createTempDir(), 'wiki-v2-fm');
+    initCompiledWiki(root, { template: 'team' });
+    writeFileSync(
+      join(root, relPath),
+      ['---', ...frontmatterLines, '---', '', '# Test Page', ''].join('\n'),
+      'utf8',
+    );
+    const indexPath = join(root, 'index.md');
+    const existingIndex = readFileSync(indexPath, 'utf8');
+    writeFileSync(indexPath, `${existingIndex}- [Test Page](${relPath}) — test\n`, 'utf8');
+    return root;
+  }
+
+  it('accepts valid optional v2 frontmatter fields while staying 100% compatible with v1 pages', () => {
+    const activeRoot = setupWikiWithPage('decisions/v2-active.md', [
+      'title: "Active Decision"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Valid active decision with all v2 metadata"',
+      'aliases:',
+      '  - "act-dec"',
+      '  - "活跃裁决"',
+      'status: active',
+      'assumptions:',
+      '  - "Cluster runs in multi-replica primary mode"',
+      'review_after: 2027-06-30',
+      'owners:',
+      '  - "platform-core"',
+      'scope: "team:cluster"',
+    ]);
+    expect(lintCompiledWiki(activeRoot).ok).toBe(true);
+
+    const supersededRoot = setupWikiWithPage('decisions/v2-old.md', [
+      'title: "Old Decision"',
+      'type: decision',
+      'updated: 2026-12-10',
+      'summary: "Replaced by newer decision"',
+      'status: superseded',
+      'superseded_by: "decisions/v2-new.md"',
+    ]);
+    writeFileSync(
+      join(supersededRoot, 'decisions', 'v2-new.md'),
+      [
+        '---',
+        'title: "New Decision"',
+        'type: decision',
+        'updated: 2026-12-21',
+        'summary: "Active replacement decision"',
+        'status: active',
+        '---',
+        '',
+        '# New Decision',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(supersededRoot, 'index.md'),
+      `${readFileSync(join(supersededRoot, 'index.md'), 'utf8')}- [New Decision](decisions/v2-new.md) — active\n`,
+      'utf8',
+    );
+    expect(lintCompiledWiki(supersededRoot).ok).toBe(true);
+
+    const deprecatedRoot = setupWikiWithPage('patterns/v2-deprecated.md', [
+      'title: "Deprecated Pattern"',
+      'type: pattern',
+      'updated: 2026-12-01',
+      'summary: "No longer recommended"',
+      'status: deprecated',
+      'aliases: []',
+      'assumptions: []',
+      'owners: []',
+    ]);
+    expect(lintCompiledWiki(deprecatedRoot).ok).toBe(true);
+  });
+
+  it('rejects malformed v2 frontmatter fields, invalid status/superseded_by coupling, duplicate aliases, and unsafe paths', () => {
+    const cases: Array<{ name: string; lines: string[]; expectMatch: RegExp }> = [
+      {
+        name: 'invalid status enum',
+        lines: [
+          'title: "Bad Status"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: archived',
+        ],
+        expectMatch: /optional frontmatter "status"/,
+      },
+      {
+        name: 'superseded without superseded_by',
+        lines: [
+          'title: "Missing Successor"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+        ],
+        expectMatch: /"status: superseded" requires "superseded_by"/,
+      },
+      {
+        name: 'superseded_by on active page',
+        lines: [
+          'title: "Active With Successor"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: active',
+          'superseded_by: "decisions/other.md"',
+        ],
+        expectMatch: /"superseded_by" is only valid when "status" is "superseded"/,
+      },
+      {
+        name: 'superseded_by without explicit status',
+        lines: [
+          'title: "Implicit Status With Successor"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'superseded_by: "decisions/other.md"',
+        ],
+        expectMatch: /"superseded_by" is only valid when "status" is "superseded"/,
+      },
+      {
+        name: 'superseded_by self-reference',
+        lines: [
+          'title: "Self Superseded"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+          'superseded_by: "./decisions/bad.md"',
+        ],
+        expectMatch: /"superseded_by" cannot reference itself/,
+      },
+      {
+        name: 'superseded_by traversal escape',
+        lines: [
+          'title: "Escape Superseded"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+          'superseded_by: "../outside.md"',
+        ],
+        expectMatch: /"superseded_by" must be a safe wiki-root-relative \.md path/,
+      },
+      {
+        name: 'superseded_by external url',
+        lines: [
+          'title: "External Superseded"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'status: superseded',
+          'superseded_by: "https://example.com/other.md"',
+        ],
+        expectMatch: /"superseded_by" must be a safe wiki-root-relative \.md path/,
+      },
+      {
+        name: 'duplicate case-insensitive aliases',
+        lines: [
+          'title: "Dup Alias"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'aliases:',
+          '  - "Alpha"',
+          '  - " alpha "',
+        ],
+        expectMatch: /duplicate frontmatter alias/,
+      },
+      {
+        name: 'non-array aliases',
+        lines: [
+          'title: "Bad Alias Type"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'aliases: "single-string"',
+        ],
+        expectMatch: /optional frontmatter "aliases" must be an array/,
+      },
+      {
+        name: 'invalid calendar review_after date',
+        lines: [
+          'title: "Bad Review Date"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'review_after: "2027-02-30"',
+        ],
+        expectMatch: /optional frontmatter "review_after" must be a valid YYYY-MM-DD date/,
+      },
+      {
+        name: 'empty owner item',
+        lines: [
+          'title: "Bad Owner"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'owners:',
+          '  - "   "',
+        ],
+        expectMatch: /optional frontmatter "owners" must be an array/,
+      },
+      {
+        name: 'multiline scope with control char',
+        lines: [
+          'title: "Bad Scope"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'scope: "line1\\nline2"',
+        ],
+        expectMatch: /optional frontmatter "scope" must be a non-empty single-line string/,
+      },
+      {
+        name: 'invalid assumptions entry',
+        lines: [
+          'title: "Bad Assumptions"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "x"',
+          'assumptions:',
+          '  - 123',
+        ],
+        expectMatch: /optional frontmatter "assumptions" must be an array/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const root = setupWikiWithPage('decisions/bad.md', tc.lines);
+      const report = lintCompiledWiki(root);
+      expect(report.ok, tc.name).toBe(false);
+      expect(
+        report.errors.some((err) => tc.expectMatch.test(err)),
+        `${tc.name}: expected ${tc.expectMatch} in ${JSON.stringify(report.errors)}`,
+      ).toBe(true);
+    }
+  });
+
+  it('folds case for superseded_by self-reference checks on darwin and win32 only', () => {
+    const root = setupWikiWithPage('decisions/old.md', [
+      'title: "Old Decision"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Replaced by a newer decision"',
+      'status: superseded',
+      'superseded_by: "Decisions/Old.md"',
+    ]);
+
+    for (const platform of ['darwin', 'win32'] as const) {
+      const report = lintCompiledWiki(root, { platform });
+      expect(report.ok, platform).toBe(false);
+      expect(
+        report.errors.some((err) => /"superseded_by" cannot reference itself/.test(err)),
+        `${platform}: ${JSON.stringify(report.errors)}`,
+      ).toBe(true);
+    }
+
+    const linuxReport = lintCompiledWiki(root, { platform: 'linux' });
+    expect(linuxReport.ok).toBe(false);
+    expect(
+      linuxReport.errors.some((err) => /"superseded_by" cannot reference itself/.test(err)),
+    ).toBe(false);
+    expect(
+      linuxReport.errors.some((err) => /"superseded_by" target is not an existing formal page: Decisions\/Old\.md/.test(err)),
+    ).toBe(true);
+  });
+
+  function setupWikiWithPages(
+    pages: ReadonlyArray<{ relPath: string; title: string; lines: readonly string[] }>,
+  ): string {
+    const root = join(createTempDir(), 'wiki-v2-cross');
+    initCompiledWiki(root, { template: 'team' });
+    let indexContent = readFileSync(join(root, 'index.md'), 'utf8');
+    for (const page of pages) {
+      writeFileSync(
+        join(root, page.relPath),
+        ['---', ...page.lines, '---', '', `# ${page.title}`, ''].join('\n'),
+        'utf8',
+      );
+      indexContent += `- [${page.title}](${page.relPath}) — test\n`;
+    }
+    writeFileSync(join(root, 'index.md'), indexContent, 'utf8');
+    return root;
+  }
+
+  it('rejects dangling or non-formal superseded_by targets and supersession cycles, while allowing valid chains and warning on deprecated targets', () => {
+    const danglingRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/dangling.md',
+        title: 'Dangling',
+        lines: [
+          'title: "Dangling"',
+          'type: decision',
+          'updated: 2026-12-10',
+          'summary: "points to missing file"',
+          'status: superseded',
+          'superseded_by: "decisions/does-not-exist.md"',
+        ],
+      },
+    ]);
+    const danglingReport = lintCompiledWiki(danglingRoot);
+    expect(danglingReport.ok).toBe(false);
+    expect(
+      danglingReport.errors.some((err) =>
+        /target is not an existing formal page: decisions\/does-not-exist\.md/.test(err),
+      ),
+    ).toBe(true);
+
+    const nonFormalRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/points-to-schema.md',
+        title: 'NonFormal',
+        lines: [
+          'title: "NonFormal"',
+          'type: decision',
+          'updated: 2026-12-10',
+          'summary: "points to SCHEMA.md"',
+          'status: superseded',
+          'superseded_by: "SCHEMA.md"',
+        ],
+      },
+    ]);
+    const nonFormalReport = lintCompiledWiki(nonFormalRoot);
+    expect(nonFormalReport.ok).toBe(false);
+    expect(
+      nonFormalReport.errors.some((err) =>
+        /target is not an existing formal page: SCHEMA\.md/.test(err),
+      ),
+    ).toBe(true);
+
+    const cycleRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/a.md',
+        title: 'A',
+        lines: [
+          'title: "A"',
+          'type: decision',
+          'updated: 2026-12-10',
+          'summary: "A -> B"',
+          'status: superseded',
+          'superseded_by: "decisions/b.md"',
+        ],
+      },
+      {
+        relPath: 'decisions/b.md',
+        title: 'B',
+        lines: [
+          'title: "B"',
+          'type: decision',
+          'updated: 2026-12-11',
+          'summary: "B -> C"',
+          'status: superseded',
+          'superseded_by: "decisions/c.md"',
+        ],
+      },
+      {
+        relPath: 'decisions/c.md',
+        title: 'C',
+        lines: [
+          'title: "C"',
+          'type: decision',
+          'updated: 2026-12-12',
+          'summary: "C -> B"',
+          'status: superseded',
+          'superseded_by: "decisions/b.md"',
+        ],
+      },
+    ]);
+    const cycleReport = lintCompiledWiki(cycleRoot);
+    expect(cycleReport.ok).toBe(false);
+    expect(
+      cycleReport.errors.some((err) => /"superseded_by" forms a cycle/.test(err)),
+    ).toBe(true);
+
+    const validChainRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/v1.md',
+        title: 'V1',
+        lines: [
+          'title: "V1"',
+          'type: decision',
+          'updated: 2026-12-01',
+          'summary: "V1"',
+          'status: superseded',
+          'superseded_by: "decisions/v2.md"',
+        ],
+      },
+      {
+        relPath: 'decisions/v2.md',
+        title: 'V2',
+        lines: [
+          'title: "V2"',
+          'type: decision',
+          'updated: 2026-12-10',
+          'summary: "V2"',
+          'status: superseded',
+          'superseded_by: "decisions/v3.md"',
+        ],
+      },
+      {
+        relPath: 'decisions/v3.md',
+        title: 'V3',
+        lines: [
+          'title: "V3"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "V3 active"',
+          'status: active',
+        ],
+      },
+    ]);
+    const validChainReport = lintCompiledWiki(validChainRoot);
+    expect(validChainReport.ok).toBe(true);
+    expect(validChainReport.warnings).toEqual([]);
+
+    const deprecatedTargetRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/old.md',
+        title: 'Old',
+        lines: [
+          'title: "Old"',
+          'type: decision',
+          'updated: 2026-12-01',
+          'summary: "Old"',
+          'status: superseded',
+          'superseded_by: "decisions/dep.md"',
+        ],
+      },
+      {
+        relPath: 'decisions/dep.md',
+        title: 'Dep',
+        lines: [
+          'title: "Dep"',
+          'type: decision',
+          'updated: 2026-12-10',
+          'summary: "Deprecated"',
+          'status: deprecated',
+        ],
+      },
+    ]);
+    const deprecatedTargetReport = lintCompiledWiki(deprecatedTargetRoot);
+    expect(deprecatedTargetReport.ok).toBe(true);
+    expect(
+      deprecatedTargetReport.warnings.some((w) => /points to deprecated page decisions\/dep\.md/.test(w)),
+    ).toBe(true);
+  });
+
+  it('detects cross-page active alias collisions while permitting active+superseded continuity and warns on overdue review_after', () => {
+    const conflictRoot = setupWikiWithPages([
+      {
+        relPath: 'entities/service-a.md',
+        title: 'Service A',
+        lines: [
+          'title: "Service A"',
+          'type: entity',
+          'updated: 2026-12-21',
+          'summary: "Service A"',
+          'aliases:',
+          '  - "Gateway"',
+        ],
+      },
+      {
+        relPath: 'entities/service-b.md',
+        title: 'Service B',
+        lines: [
+          'title: "Service B"',
+          'type: entity',
+          'updated: 2026-12-21',
+          'summary: "Service B"',
+          'status: active',
+          'aliases:',
+          '  - " gateway "',
+        ],
+      },
+    ]);
+    const conflictReport = lintCompiledWiki(conflictRoot);
+    expect(conflictReport.ok).toBe(false);
+    expect(
+      conflictReport.errors.some((err) =>
+        /active frontmatter alias "gateway" conflicts with entities\/service-a\.md/.test(err),
+      ),
+    ).toBe(true);
+
+    // Whitespace-collapsed alias normalization matches L1 compiler (`sanitizeWikiSingleLine`).
+    const wsConflictRoot = setupWikiWithPages([
+      {
+        relPath: 'entities/alpha.md',
+        title: 'Alpha',
+        lines: [
+          'title: "Alpha"',
+          'type: entity',
+          'updated: 2026-12-21',
+          'summary: "Alpha"',
+          'aliases:',
+          '  - "Alpha  Gateway"',
+        ],
+      },
+      {
+        relPath: 'entities/beta.md',
+        title: 'Beta',
+        lines: [
+          'title: "Beta"',
+          'type: entity',
+          'updated: 2026-12-21',
+          'summary: "Beta"',
+          'aliases:',
+          '  - "alpha gateway"',
+        ],
+      },
+    ]);
+    const wsConflictReport = lintCompiledWiki(wsConflictRoot);
+    expect(wsConflictReport.ok).toBe(false);
+    expect(
+      wsConflictReport.errors.some((err) =>
+        /active frontmatter alias "alpha gateway" conflicts with entities\/alpha\.md/.test(err),
+      ),
+    ).toBe(true);
+
+    // Partial staging directories can disable whole-graph cross-page checks
+    // (`crossPage: false`) while still enforcing single-page Gate 1 contracts.
+    const partialStagingRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/old-partial.md',
+        title: 'Old Partial',
+        lines: [
+          'title: "Old Partial"',
+          'type: decision',
+          'updated: 2026-12-21',
+          'summary: "Superseded by an untouched canonical page"',
+          'status: superseded',
+          'superseded_by: "decisions/already-in-canonical.md"',
+        ],
+      },
+    ]);
+    expect(lintCompiledWiki(partialStagingRoot).ok).toBe(false);
+    expect(lintCompiledWiki(partialStagingRoot, { crossPage: false }).ok).toBe(true);
+
+    const continuityRoot = setupWikiWithPages([
+      {
+        relPath: 'decisions/fence-old.md',
+        title: 'Old Fence',
+        lines: [
+          'title: "Old Fence"',
+          'type: decision',
+          'updated: 2026-12-01',
+          'summary: "Old"',
+          'aliases:',
+          '  - "coord-fence"',
+          'status: superseded',
+          'superseded_by: "decisions/fence-new.md"',
+          'review_after: 2026-12-05',
+        ],
+      },
+      {
+        relPath: 'decisions/fence-new.md',
+        title: 'New Fence',
+        lines: [
+          'title: "New Fence"',
+          'type: decision',
+          'updated: 2026-12-10',
+          'summary: "New"',
+          'aliases:',
+          '  - "coord-fence"',
+          'status: active',
+          'review_after: 2026-12-15',
+        ],
+      },
+      {
+        relPath: 'decisions/fresh.md',
+        title: 'Fresh Decision',
+        lines: [
+          'title: "Fresh Decision"',
+          'type: decision',
+          'updated: 2026-12-20',
+          'summary: "Still fresh"',
+          'status: active',
+          'review_after: 2026-12-21',
+        ],
+      },
+    ]);
+
+    const reportOnDueDay = lintCompiledWiki(continuityRoot, {
+      now: new Date('2026-12-21T00:00:00Z'),
+    });
+    expect(reportOnDueDay.ok).toBe(true);
+    // Only the overdue ACTIVE page (2026-12-15 < 2026-12-21) triggers a review_after warning;
+    // superseded page (2026-12-05) and due-today active page (2026-12-21) do not.
+    expect(reportOnDueDay.warnings).toHaveLength(1);
+    expect(reportOnDueDay.warnings[0]).toContain('decisions/fence-new.md');
+    expect(reportOnDueDay.warnings[0]).toContain('2026-12-15 < 2026-12-21');
   });
 });
 

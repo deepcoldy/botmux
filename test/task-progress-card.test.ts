@@ -5,6 +5,7 @@ import { projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { createReplyCard, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 import {
   buildTaskProgressElements,
+  codexProgressSummary,
   TASK_PROGRESS_STREAM_ELEMENT_ID,
   TASK_PROGRESS_TURN_ELEMENT_ID,
 } from '../src/im/lark/task-progress-elements.js';
@@ -253,6 +254,411 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       },
     );
     expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('prefers real plan states, otherwise selects bounded public notes without fabricating completion', () => {
+    const progress = sampleRunningProgress();
+    const plan = codexProgressSummary(progress.todos, ['unrelated narration'], true)!;
+    expect(plan).toContain('2/4');
+    expect(plan).toContain('运行回归单测并提交 PR');
+    expect(plan).not.toContain('unrelated narration');
+    const notes = codexProgressSummary(null, [
+      'earlier step', '检查依赖', '检查依赖', '已复现问题', '```sh\ncat ignored\n```',
+      '正在验证 <at id="all"></at> ![img](img_untrusted) http://localhost:5555/path?key=private',
+    ], false)!;
+    expect(notes).toMatch(/▶ 当前 · 验证[\s\S]*✓ 结果 · 已复现问题/);
+    expect(notes).not.toMatch(/检查依赖|ignored|earlier step|<at|img_untrusted|private|localhost/);
+    expect(codexProgressSummary(null, [], true)).toBeUndefined();
+    const long = codexProgressSummary(null, ['🚀'.repeat(5000)], false)!;
+    expect(long.length).toBeLessThan(300);
+    expect(long).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+
+  it('keeps subtask-only progress separate from public updates and out of quoted context', () => {
+    const taskProgress = { ...sampleRunningProgress(), todos: null };
+    const notes = ['old milestone', 'visible milestone'];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'en', undefined, undefined, false, { context: null, tokens: null, commentary: notes, taskProgress }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'en', taskProgress,
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const ids = elements.map((e: any) => e.element_id).filter(Boolean);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(JSON.stringify(elements)).toContain('visible milestone');
+      expect(JSON.stringify(elements)).toContain('子话题验收回归');
+    }
+    const projected = projectGroupContextCard(JSON.stringify(unified), { botmuxSender: true });
+    expect(JSON.stringify(projected) ?? '').not.toContain('visible milestone');
+  });
+
+  it('groups English outcomes separately from current work', () => {
+    const notes = ['oldest', 'fixed playback', 'validated changes', 'running tests'];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'en', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'en',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const visible = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+      expect(visible).toMatch(/Task summary.*▶ Now.*running tests.*✓ Results.*fixed playback.*validated changes/i);
+      expect(visible).not.toContain('oldest');
+      expect(JSON.stringify(elements)).toContain('oldest');
+    }
+  });
+
+  it('keeps the unified stage notation alongside the codex summary after the card-state merge', () => {
+    const record = makeTurnRecord({
+      // Classifiable public updates so the structured summary owns a carrier;
+      // generic unclassifiable notes fall back to the latest body by design.
+      progress: ['已复现排队问题。我会先排查依赖。', '我正在检查临时文件。', '重跑请求被拒绝，我正在核对。'],
+      stage: 'model_running',
+    });
+    const unified = JSON.parse(buildTurnReplyCard(record, {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    const ids = (unified.body.elements as Array<{ element_id?: string }>)
+      .map(element => element.element_id)
+      .filter((id): id is string => typeof id === 'string');
+    expect(ids).toContain(`${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`);
+    expect(ids).toContain('botmux_turn_stage');
+    expect(new Set(ids).size).toBe(ids.length);
+    // The summary replaces the per-progress body carrier, not the stage line.
+    expect(ids).not.toContain('botmux_turn_progress_1');
+  });
+
+  it.each(['codex-app', 'codex', 'traex'] as const)('synthesizes %s updates while retaining the original text only in details', cli => {
+    const notes = [
+      '已复现排队问题。我会先排查依赖。',
+      '我会使用 `debug-tool` 查看日志。',
+      '已复现排队问题。',
+      '我正在检查临时文件。',
+      '重跑请求被拒绝，只有维护者可以触发。我正在用 `check` 对照基线。下一步会核对测试结果。',
+    ];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const summary = elements.filter((e: any) => e.element_id?.includes('_plan_summary'));
+      const visible = JSON.stringify(summary);
+      expect(visible).toContain('任务总结');
+      expect(summary.slice(1).map((row: any) => row.columns[0].elements[0].content)).toEqual([
+        "<font color='orange'>⚠ 阻碍</font>", "<font color='blue'>▶ 当前</font>",
+        "<font color='green'>✓ 结果</font>", "<font color='grey'>○ 下一步</font>",
+      ]);
+      expect(new Set(summary.map((e: any) => e.element_id)).size).toBe(5);
+      for (const row of summary.slice(1)) expect(row.columns[1].elements[0].text.tag).toBe('plain_text');
+      expect(extractInteractiveCardReplyText({ elements: summary }) ?? '').not.toContain('对照基线');
+      expect(visible.match(/复现排队问题/g)).toHaveLength(1);
+      expect(visible).toMatch(/阻碍.*重跑请求被拒绝/);
+      expect(visible).toMatch(/当前.*对照基线/);
+      expect(visible).toMatch(/下一步.*核对测试结果/);
+      expect(visible).not.toMatch(/debug-tool|check|排查依赖|临时文件|…/);
+      const details = JSON.stringify(elements.filter((e: any) => e.expanded === false));
+      for (const note of notes) expect(details).toContain(note);
+    }
+    expect(JSON.stringify(projectGroupContextCard(JSON.stringify(unified), { botmuxSender: true })) ?? '')
+      .not.toContain('对照基线');
+  });
+
+  it('keeps dynamic prose literal, including Markdown links and mentions', () => {
+    const notes = ['已复现问题。', '正在核对 [详情](https://example.com) <at id="all">所有人</at>。'];
+    const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const row = card.elements.find((e: any) => e.element_id?.endsWith('_summary_0'));
+    expect(row.columns[1].elements[0].text).toEqual({ tag: 'plain_text', content: '核对 [详情](https://example.com)' });
+    expect(JSON.stringify(row.columns[0])).not.toContain('example.com');
+  });
+
+  it.each(['codex-app', 'codex', 'traex'] as const)('keeps facts and dependencies separate from live %s tool activity', cli => {
+    const notes = [
+      '我先查 GitHub 上这批 PR 的合入状态、最新 CI 和评审意见，再核对任务总结的自动提单有没有触发。',
+      'GitHub 上还有 6 个 PR 开着。任务总结的自动提单进程也在运行，仍在等 #5564 合入。我会用 GitHub CLI 补查插件没有汇总的检查结果和合并条件，区分哪些在等维护者，哪些需要我们处理。',
+    ];
+    const usage = { context: null, tokens: null, commentary: notes, toolActivity: 'ci' as const };
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh', toolActivity: 'ci',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const main = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+      expect(main).toMatch(/等待.*#5564.*当前.*CI.*结果.*6 个 PR.*下一步/);
+      expect(main).not.toMatch(/插件|GitHub CLI|哪些需要|受阻|失败/);
+      const all = JSON.stringify(elements.filter((e: any) => e.expanded === false));
+      for (const note of notes) expect(all).toContain(note);
+    }
+    const plain = codexProgressSummary(null, notes, false)!;
+    expect(plain).toMatch(/等待.*#5564/);
+    expect(plain).not.toMatch(/当前|插件|GitHub CLI/);
+    expect(codexProgressSummary(null, [...notes, '已全部合入。'], false)).not.toMatch(/#5564|6 个 PR|等待/);
+  });
+
+  it('folds tool details once a live summary is visible and preserves the existing fallback', () => {
+    const record = makeTurnRecord({ progress: ['已复现问题。'], tools: [{ id: 't', name: 'shell', subject: 'debug-command' }] });
+    const render = (codexSummary: boolean) => JSON.parse(buildTurnReplyCard(record, {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary, toolActivity: 'test',
+    })).body.elements;
+    const main = (elements: any[]) => JSON.stringify(elements.filter(e => e.expanded !== false));
+    expect(main(render(true))).toContain('运行测试');
+    expect(main(render(true))).not.toContain('debug-command');
+    expect(JSON.stringify(render(true))).toContain('debug-command');
+    expect(main(render(false))).toContain('debug-command');
+  });
+
+  it('respects native waits and only shows a specific activity during an actual tool wait', () => {
+    const visible = (reason: 'user_input' | 'tool') => {
+      const usage = { context: null, tokens: null, commentary: ['已复现问题。', '正在查阅代码。'], toolActivity: 'test' as const };
+      const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'traex', 'hidden',
+        'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage, undefined, undefined,
+        { waiting: { reason, sinceMs: 1, observedAtMs: 3001, elapsedSeconds: 3 } }));
+      return JSON.stringify(card.elements.filter((e: any) => e.expanded !== false));
+    };
+    expect(visible('tool')).toContain('运行测试');
+    expect(visible('user_input')).not.toMatch(/▶ 当前|查阅代码|运行测试/);
+    expect(visible('user_input')).toContain('已复现问题');
+  });
+
+  it('separates pending dependencies from failures without reviving resolved waits', () => {
+    expect(codexProgressSummary(null, ['started', '2 checks are queued. Waiting for approval.'], true))
+      .toMatch(/○ Waiting · approval[\s\S]*2 checks are queued/);
+    expect(codexProgressSummary(null, ['已提交。', '仍有 2 项检查在排队。自动提单还在等 #5564 合入。'], false))
+      .toMatch(/○ 等待 · 自动提单 · #5564 合入[\s\S]*2 项检查/);
+    expect(codexProgressSummary(null, ['等待批准。', '不再等待批准。已通过。'], false)).not.toContain('○ 等待');
+  });
+
+  it('renders a single observed activity without an empty heading, guesses or visibility leaks', () => {
+    const render = (cli: 'codex' | 'traex' | 'antigravity', status: 'working' | 'idle') =>
+      buildStreamingCard('s', 'om_root', '', 'task', '', status, cli, 'hidden', 'nonce', undefined, false, false,
+        'en', undefined, undefined, false, { context: null, tokens: null, toolActivity: 'test' });
+    expect(render('codex', 'working')).toContain('Running tests');
+    expect(render('traex', 'working')).not.toMatch(/Task summary|Results|passed/);
+    expect(render('antigravity', 'working')).not.toContain('Running tests');
+    expect(render('codex', 'idle')).not.toContain('Running tests');
+    for (const hidden of [{ showProcess: false }, { showTools: false }, { codexSummary: false }]) {
+      const raw = buildTurnReplyCard(makeTurnRecord({ progress: [] }), { showProcess: true, showToolResults: false,
+        canStop: true, codexSummary: true, locale: 'en', toolActivity: 'test', ...hidden });
+      expect(raw).not.toContain('Running tests');
+    }
+  });
+
+  function cardSummaryValues(notes: string[]) {
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    return [stream.elements, unified.body.elements].map(elements => elements
+      .filter((e: any) => e.element_id?.includes('_plan_summary_'))
+      .map((row: any) => row.columns[1].elements[0].text.content));
+  }
+
+  it.each([
+    ['部署失败。部署已恢复。正在核对版本。', '部署失败', '部署已恢复'],
+    ['等待批准。已获批准。正在核对代码。', '批准', '已获批准'],
+    ['还在等 #5564 合入。#5564 已合入。', '#5564 合入', '#5564 已合入'],
+    ['自动提单还在等 #5564 合入。#5564 已合入。', '自动提单 · #5564 合入', '#5564 已合入'],
+    ['等待评审。评审已通过。', '评审', '评审已通过'],
+    ['等待部署窗口。部署窗口已就绪。', '部署窗口', '部署窗口已就绪'],
+    ['Waiting for CI. CI completed.', 'CI', 'CI completed'],
+    ['Waiting for the CI. CI done.', 'the CI', 'CI done'],
+    ['等待评审。评审通过了。', '评审', '评审通过了'],
+    ['Waiting for the build. Build is done.', 'the build', 'Build is done'],
+    ['Waiting for PR #42. The PR #42 was merged.', 'PR #42', 'The PR #42 was merged'],
+    ['Tests did not pass. Tests did pass after fix.', 'Tests did not pass', 'Tests did pass after fix'],
+    ['Tests failed. Tests recovered.', 'Tests failed', 'Tests recovered'],
+    ['Waiting for approval. Approval granted.', 'approval', 'Approval granted'],
+    ['Tests are not passing. Tests now passed.', 'Tests are not passing', 'Tests now passed'],
+  ])('retires resolved status on both cards and in reminders: %s', (update, stale, result) => {
+    const notes = ['开始。', update];
+    for (const values of cardSummaryValues(notes)) {
+      expect(values).toContain(result);
+      expect(values).not.toContain(stale);
+    }
+    const reminder = codexProgressSummary(null, notes, false)!;
+    expect(reminder).toContain(result);
+    expect(reminder).not.toMatch(/⚠|○/);
+  });
+
+  it.each([
+    ['等待部署窗口。权限已恢复。', '部署窗口'],
+    ['等待 #5564 合入。#55640 已合入。', '#5564 合入'],
+    ['等待 #5564 合入。#5564 已通过评审。', '#5564 合入'],
+    ['等待评审。评审已通过。等待部署窗口。', '部署窗口'],
+    ['Waiting for CI. CI is not done.', 'CI'],
+    ['Waiting for CI. CI setup completed.', 'CI'],
+    ['Waiting for CI. CI will be done.', 'CI'],
+  ])('keeps a pending dependency on cards and in reminders: %s', (update, dependency) => {
+    const notes = ['开始。', update];
+    for (const values of cardSummaryValues(notes)) expect(values[0]).toBe(dependency);
+    const first = codexProgressSummary(null, notes, false)!.split('\n')[1]!;
+    expect(first).toMatch(/^○/);
+    expect(first.endsWith(dependency)).toBe(true);
+  });
+
+  it.each(['Tests did not pass', 'Tests are not passing', 'Tests failed to start'])(
+    'reports a failed check ahead of earlier successes: %s', failure => {
+      const summary = codexProgressSummary(null, ['Build passed.', failure + '. I am investigating.'], true)!;
+      expect(summary.split('\n')[1]).toContain(failure);
+      expect(summary.split('\n')[1]).toContain('⚠');
+    });
+
+  it.each(['部署失败。测试已通过。', '测试已通过。部署失败。', '构建失败。构建已恢复。部署失败。'])(
+    'preserves an unrelated or newer blocker: %s', update => {
+      expect(codexProgressSummary(null, ['开始。', update], false)).toMatch(/⚠.*部署失败/);
+    });
+
+  it('keeps a non-recurring timeout out of the blocker row on both cards and in reminders', () => {
+    const passed = '50 个相关测试文件首轮复跑全部通过，Qoder 的超时也没再出现';
+    const stopped = '全量测试在一条值班会话记录 Git 版本的用例上停了';
+    const notes = ['构建已通过。', `${passed}。${stopped}，我会用改动前的代码对照。另一个 PR 的冲突已经调整，模拟合并通过。`];
+    const reminder = codexProgressSummary(null, notes, false)!;
+    expect(reminder.split('\n')).toEqual([
+      '任务总结', `⚠ 阻碍 · ${stopped}`, `✓ 结果 · ${passed}、另一个 PR 的冲突已经调整，模拟合并通过`, '○ 下一步 · 用改动前的代码对照',
+    ]);
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const rows = elements.filter((e: any) => e.element_id?.includes('_plan_summary_'));
+      expect(rows[0].columns[1].elements[0].text.content).toBe(stopped);
+      expect(rows[1].columns[1].elements[0].text.content).toContain(passed);
+      expect(JSON.stringify(elements.filter((e: any) => e.expanded === false))).toContain(notes[1]);
+    }
+  });
+
+  it.each(['超时没再出现', '超时没有再出现', '未再复现超时', '重跑后不再超时', '50 项测试全部通过'])(
+    'recognizes an explicit result without a live blocker: %s', result => {
+      expect(codexProgressSummary(null, ['开始。', result], false)).toBe(`任务总结\n✓ 结果 · ${result}`);
+    });
+
+  it.each([
+    ['本地已通过，但 CI 仍然超时', 'CI 仍然超时'],
+    ['Qoder 的超时没再出现，部署失败', '部署失败'],
+    ['超时尚未解决', '超时尚未解决'],
+    ['部署超时还没有解决', '部署超时还没有解决'],
+    ['CI 没有通过，仍在超时', 'CI 没有通过，仍在超时'],
+    ['全量测试未通过', '全量测试未通过'],
+  ])('preserves an unresolved failure in %s', (update, failure) => {
+    const lines = codexProgressSummary(null, ['开始。', update], false)!.split('\n');
+    expect(lines).toContain(`⚠ 阻碍 · ${failure}`);
+    expect(lines.find(line => line.startsWith('✓')) ?? '').not.toContain(failure);
+  });
+
+  it('distinguishes a required or incomplete pass from a successful retry', () => {
+    for (const status of ['测试没全部通过', '测试并非全部通过', '测试需要全部通过']) {
+      expect(codexProgressSummary(null, ['开始。', status], false) ?? '').not.toContain('✓ 结果');
+    }
+    const retry = codexProgressSummary(null, ['开始。', '首次失败，重跑已通过。'], false)!;
+    expect(retry).toContain('重跑已通过');
+    expect(retry).not.toContain('阻碍');
+  });
+
+  it('retires obsolete blockers and never marks plans, conditions or negated outcomes as done', () => {
+    const summary = codexProgressSummary(null, [
+      '部署被拒绝。我会申请权限。',
+      '如果测试通过，我会发布。还没有部署完成。权限已恢复。我正在核对版本。',
+    ], false)!;
+    expect(summary).toContain('权限已恢复');
+    expect(summary).toContain('核对版本');
+    expect(summary).not.toMatch(/阻碍|拒绝|申请|测试通过|发布|部署完成/);
+    expect(codexProgressSummary(null, ['Build failed.', 'Build passed. I am reviewing changes.'], true))
+      .not.toMatch(/failed|blocked/i);
+  });
+
+  it('does not cut a long update mid-sentence or hide a later result behind a tool preamble', () => {
+    const summary = codexProgressSummary(null, ['我会查看状态。', '正在检查' + '详情'.repeat(80) + '。12 项测试已通过。'], false)!;
+    expect(summary).toContain('12 项测试已通过');
+    expect(summary).not.toMatch(/详情|…|查看状态/);
+  });
+
+  it('retains negative findings and does not promote a proposed check into an outcome', () => {
+    const result = codexProgressSummary(null, [
+      '我会检查提交记录，再请维护者重跑。',
+      '两条分支都没变，也没有重复请求。我会用 `tool` 核对分片结果。',
+    ], false)!;
+    expect(result).toContain('结果 · 两条分支都没变，也没有重复请求');
+    expect(result).toContain('下一步 · 核对分片结果');
+    expect(result).not.toMatch(/tool|请维护者/);
+    expect(codexProgressSummary(null, ['准备执行。', '还没通过。会检查是否已授权。'], false) ?? '').not.toContain('结果');
+    expect(codexProgressSummary(null, ['Build passed.', 'Can you confirm the build passed?'], true)).toBeUndefined();
+  });
+
+  it('keeps the latest original only once when no reliable summary can be extracted', () => {
+    const notes = ['initial observation', 'second observation'];
+    const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'en',
+    }));
+    expect(JSON.stringify(card.body.elements).match(/second observation/g)).toHaveLength(1);
+    expect(JSON.stringify(card.body.elements)).toContain('initial observation');
+  });
+
+  it('leaves other CLIs, hidden progress and disabled summaries alone', () => {
+    const progress = ['构建已通过。', '正在检查部署。'];
+    const stream = buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'antigravity', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: progress });
+    expect(stream).toContain('最新进展');
+    expect(stream).not.toContain('任务总结');
+    for (const [showProcess, codexSummary] of [[false, true], [true, false]]) {
+      const card = buildTurnReplyCard(makeTurnRecord({ progress }), {
+        showProcess: !!showProcess, showToolResults: false, canStop: true, codexSummary, locale: 'zh',
+      });
+      expect(card).not.toContain('任务总结');
+    }
+  });
+
+  it('does not treat resolved failures or quoted tool commands as open blockers or results', () => {
+    const summary = codexProgressSummary(null, [
+      '我会查看错误。', '此前失败的测试已全部通过。正在验证下一组。',
+    ], false)!;
+    expect(summary).toContain('结果 · 此前失败的测试已全部通过');
+    expect(summary).not.toContain('阻碍');
+    expect(codexProgressSummary(null, ['checking', '\x60echo tests passed\x60'], true)).toBeUndefined();
+  });
+
+  it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
+    const progress = sampleRunningProgress();
+    progress.children[0].state = 'failed';
+    const items = Array.from({ length: 8 }, (_, n) => ({ text: 'step-' + n,
+      status: n < 6 ? 'completed' as const : 'pending' as const }));
+    progress.todos = { items, total: 8, done: 6, remaining: 2, hasInProgress: false };
+    const elements = buildTaskProgressElements(progress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID, codexSummary: true,
+    });
+    const panel = elements.find((el: any) => el.tag === 'collapsible_panel') as any;
+    expect(JSON.stringify(panel.elements)).toContain('step-0');
+    expect(panel.header.title.content).toContain('✕');
+  });
+
+  it.each(['codex', 'codex-app', 'traex'] as const)('keeps the current %s step and next action visible on both live cards', cli => {
+    const taskProgress = sampleRunningProgress();
+    taskProgress.children = [];
+    const backlog = Array.from({ length: 30 }, (_, i) => ({ status: 'pending' as const, text: 'later-' + i }));
+    taskProgress.todos!.items.push(...backlog);
+    taskProgress.todos!.total += backlog.length;
+    taskProgress.todos!.remaining += backlog.length;
+    const notes = ['正在查找配置。'];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false,
+      { context: null, tokens: null, taskProgress, commentary: notes, toolActivity: 'ci' }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, taskProgress, codexSummary: true, toolActivity: 'ci',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const visible = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+      expect(visible).not.toMatch(/查找配置|核对 CI/);
+      expect(JSON.stringify(elements)).toContain('查找配置');
+      expect(visible).toContain('2/34');
+      expect(visible).toContain('实现增量游标旁路提取');
+      expect(visible).toContain('接入流式卡与统一回复卡渲染');
+      expect(visible).toContain('运行回归单测并提交 PR');
+      expect(visible).not.toContain('later-29');
+      expect(JSON.stringify(elements)).toContain('later-29');
+    }
   });
 
   it('embeds task progress inside buildStreamingCard when usage.taskProgress is present and omits when absent', () => {

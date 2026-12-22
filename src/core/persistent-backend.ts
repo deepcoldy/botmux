@@ -14,9 +14,10 @@
 import { execFileSync } from 'node:child_process';
 import { getBot } from '../bot-registry.js';
 import { isRemoteBackendId, reconcilePairedBackendId } from './remote-cli-ids.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './backend-type.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from '../adapters/backend/tmux-exact-pane-guard.js';
-import { HerdrBackend } from '../adapters/backend/herdr-backend.js';
+import { HerdrBackend, type HerdrAgentListing } from '../adapters/backend/herdr-backend.js';
 import { ZellijBackend } from '../adapters/backend/zellij-backend.js';
 import { ZmxBackend } from '../adapters/backend/zmx-backend.js';
 import {
@@ -80,7 +81,7 @@ export function isSuspendableBackendType(
  * (and gets stamped then).
  */
 export function getSessionPersistentBackendType(ds: DaemonSession): PersistentBackendType | undefined {
-  let backendType: BackendType | undefined = ds.initConfig?.backendType ?? ds.session.backendType;
+  let backendType = normalizeBackendType(ds.initConfig?.backendType ?? ds.session.backendType);
   if (!backendType) {
     try {
       backendType = getBot(ds.larkAppId).config.backendType;
@@ -102,7 +103,70 @@ export function resolveSpawnBackendType(
   botType: BackendType | undefined,
   defaultType: BackendType,
 ): BackendType {
-  return sessionStamp ?? botType ?? defaultType;
+  return normalizeBackendType(sessionStamp) ?? normalizeBackendType(botType)
+    ?? normalizeBackendType(defaultType) ?? 'tmux';
+}
+
+export interface SpawnBackendSource {
+  /** Already-normalized (or raw) backend value for this precedence source. */
+  value: unknown;
+  /** True when this source's raw spelling was the retired `pty` (e.g. the
+   *  session/bot `backendTypeMigratedFrom` marker or a raw env spelling). */
+  legacyPty?: boolean;
+}
+
+export interface ResolvedSpawnBackend {
+  backendType: BackendType;
+  /** Legacy-pty origin of the SINGLE source that won precedence. Never an OR
+   *  across sources: a stale global BACKEND_TYPE=pty must not redirect a bot
+   *  that explicitly chose hc/tmux. */
+  legacyPty: boolean;
+}
+
+/**
+ * Precedence-identical companion to {@link resolveSpawnBackendType} that keeps
+ * the legacy-pty origin tied to the winning source. Callers pass each source
+ * already carrying its migration marker (session row marker, parsed bot marker,
+ * raw BACKEND_TYPE env).
+ */
+export function resolveSpawnBackendWithOrigin(sources: readonly SpawnBackendSource[]): ResolvedSpawnBackend {
+  for (const source of sources) {
+    const normalized = normalizeBackendType(source.value);
+    if (normalized !== undefined) {
+      return { backendType: normalized, legacyPty: source.legacyPty === true || isLegacyPtyBackend(source.value) };
+    }
+  }
+  return { backendType: 'tmux', legacyPty: false };
+}
+
+/**
+ * Origin-aware twin of {@link resolvePairedSpawnBackendType}. Pairing can rewrite
+ * the backend AFTER precedence (e.g. a local OSC CLI paired with a remote `riff`
+ * bot falls back to the daemon default). In that fallback the final backend is the
+ * default source, so the legacy-pty origin must be re-bound to THAT source rather
+ * than kept from the rejected remote choice. `sources` order is
+ * [session, bot, daemonDefault].
+ */
+export function resolvePairedSpawnWithOrigin(
+  cliId: string,
+  sources: readonly SpawnBackendSource[],
+  defaultType: string,
+): ResolvedSpawnBackend {
+  const resolved = resolveSpawnBackendWithOrigin(sources);
+  if (isRemoteBackendId(cliId)) return { backendType: cliId as BackendType, legacyPty: false };
+  const localDefault = defaultType === 'pty' ? 'hc' : defaultType;
+  // resolveSpawnBackendWithOrigin already normalized any `pty` to `hc`.
+  const localResolved: string = resolved.backendType;
+  if (isRemoteBackendId(localResolved)) {
+    if (!isRemoteBackendId(localDefault)) {
+      const defaultSource = sources[2];
+      const defaultLegacy = defaultSource?.legacyPty === true || isLegacyPtyBackend(defaultSource?.value);
+      return { backendType: localDefault as BackendType, legacyPty: defaultLegacy };
+    }
+    // Both resolved and default are remote: pairing hard-codes tmux.
+    return { backendType: 'tmux', legacyPty: false };
+  }
+  return resolved;
 }
 
 /**
@@ -308,6 +372,46 @@ export function probePersistentBackendTarget(target: PersistentBackendTarget): S
       : 'unknown';
   }
   return probePersistentSession(target.backendType, target.sessionName);
+}
+
+/**
+ * Restore-pass prober for agent-scoped Herdr targets.
+ *
+ * Probing each row on its own runs one `herdr agent list` subprocess per row,
+ * synchronously; with dozens of sessions on one shared host that blocked the
+ * daemon's main thread for tens of seconds after a restart. This lists each
+ * host once and answers every row of that host from the same snapshot, with
+ * the verdict probeAgent would derive from that listing.
+ *
+ * The caller must call `invalidate()` after anything that may hand control to
+ * other daemon work (an I/O callback could fork a worker or close a pane), so
+ * the next row lists its host again at its own decision point. Herdr state
+ * that changes after a row's snapshot is the same race the per-row probe had
+ * between its probe and the worker fork; the worker re-probes the agent before
+ * deciding to reattach. A failed listing is never cached: that row gets
+ * probeAgent's own missing-vs-unknown fallback, and the next row of the host
+ * tries to list again. Targets that are not agent-scoped go straight to
+ * probePersistentBackendTarget. Create one per restore pass; never keep it
+ * across passes.
+ */
+export function createHerdrAgentProbeBatch(): {
+  probe(target: PersistentBackendTarget): SessionProbe;
+  invalidate(): void;
+} {
+  const listings = new Map<string, HerdrAgentListing>();
+  return {
+    probe(target) {
+      if (target.backendType !== 'herdr' || !target.agentName?.trim()) {
+        return probePersistentBackendTarget(target);
+      }
+      const listing = listings.get(target.sessionName) ?? HerdrBackend.listAgents(target.sessionName);
+      if (listing.ok) listings.set(target.sessionName, listing);
+      return HerdrBackend.probeAgentInListing(target.sessionName, target.agentName, listing);
+    },
+    invalidate() {
+      listings.clear();
+    },
+  };
 }
 
 /**

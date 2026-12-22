@@ -417,6 +417,14 @@ export function stripCompanionStartupEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export const REDACTED_CHILD_ENV_KEYS = [
+  // Host-only API routing may contain private CONNECT proxy credentials.
+  'BOTMUX_BYTEDCLI_API_PROXY_ROUTES',
+  'BOTMUX_BYTEDCLI_API_DIRECT_ROUTES',
+  // Host-only DoAs discovery/cache locations point at protected login state and
+  // must not reveal the cache path to a session CLI child.
+  'BOTMUX_BYTEDCLI_GDPR_DOAS_BIN',
+  'BOTMUX_BYTEDCLI_GDPR_DOAS_TMPDIR',
+  'BOTMUX_BYTEDCLI_GDPR_DOAS_IDENTITY_DIR',
   // Dedicated core configuration belongs to the host/worker boundary. It can
   // contain per-bot env values, including names removed at the CLI boundary.
   'BOTMUX_CORE_BOT_CONFIG',
@@ -1563,12 +1571,9 @@ export function isBotmuxManagedTmuxServerGlobalEnvKey(key: string): boolean {
  * Build the base environment for a spawned CLI child: copy the worker's env
  * and REMOVE the keys in REDACTED_CHILD_ENV_KEYS.
  *
- * Why `delete` and not `{ ...env, KEY: undefined }`: node-pty stringifies an
- * `undefined` env value to the literal string "undefined" rather than omitting
- * the key (verified against the bundled node-pty). So `{ ...env, LARK_APP_ID:
- * undefined }` hands the child `LARK_APP_ID="undefined"` — still truthy, so any
- * SDK probing `process.env.LARK_APP_ID` takes the Lark path with appId
- * "undefined". Only deleting the key truly unsets it.
+ * Why `delete` and not `{ ...env, KEY: undefined }`: terminal spawn env values
+ * must stay strings; some spawn paths stringify `undefined` instead of omitting
+ * the key. Only deleting the key truly unsets it.
  *
  * NOTE: this covers the PTY path and the tmux *client* env. The tmux *server*
  * global-env vector is closed separately by the wrapper's `unset` — see the

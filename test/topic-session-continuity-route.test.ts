@@ -57,7 +57,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({ onData: vi.fn(), onExit: vi.fn(), write: vi.fn(), resize: vi.fn(), kill: vi.fn() })),
 }));
 
@@ -72,6 +72,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     resolveMessageSenderUnionId: mocks.resolveMessageSenderUnionId,
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'topic' as const })),
     getChatInfo: vi.fn(async () => ({ userCount: 1, botCount: 2 })),
+    getChatRoutingFacts: vi.fn(async () => ({ external: false, mode: 'group' as const })),
     listChatBotMembers: vi.fn(async () => []),
     resolveAllowedUsersWithMap: vi.fn(async (_appId: string, users: string[]) => ({ resolved: users, map: new Map() })),
     sendUserMessage: vi.fn(async () => 'om_dm'),
@@ -255,6 +256,22 @@ describe('a message in a topic whose session was closed (real route)', () => {
     expect(mocks.createSession).not.toHaveBeenCalled();
     expect(activeSessions.get(sessionKey(ROOT, APP))?.session.continuity).toMatchObject({ mode: 'resumed', previousSessionId: 'sess-old-1' });
     expect(replies().some(text => text.includes('sess-old'))).toBe(true);
+  });
+
+  it('revalidates read-only substitute admission after continuity restores an unrestricted session', async () => {
+    getBot(APP).config.substituteMode = {
+      enabled: true, targets: [{ openId: OWNER }], readOnlyTools: true,
+    };
+    mocks.closedRows.push(closedRow());
+    resumeRegisters();
+    const { data, ctx } = event('继续', 'human');
+    ctx.substituteTrigger = { target: { openId: OWNER }, disclosure: 'prefix' };
+    await handleThreadReply(data, ctx);
+    expect(mocks.resumeSession).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(replies().some(text => text.includes('existing_unrestricted_session'))).toBe(true);
   });
 
   it('picks the most recently closed session of this bot in this topic', async () => {

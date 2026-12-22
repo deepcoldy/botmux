@@ -155,6 +155,10 @@ describe('quota fallback chain switch', () => {
 
   it('moves a Claude session to a fresh TraeX conversation with a handoff of the interrupted request', async () => {
     const ds = makeDs({}, {
+      compactRoleReceipt: { cliId: 'claude-code', nativeId: 'claude-native-1', count: 4 },
+      deliveredPromptCatalog: {
+        cliId: 'claude-code', cliSessionId: 'claude-native-1', skillCatalogFingerprint: 'skill-old',
+      },
       pendingSharedResumeImport: 'claude-native-1',
       pendingSharedResumeImportGeneration: 7,
       pendingSharedResumeImportPrevious: {
@@ -182,8 +186,10 @@ describe('quota fallback chain switch', () => {
     expect(opts.turnId.startsWith(QUOTA_FALLBACK_TURN_PREFIX)).toBe(true);
 
     expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+    expect(ds.session.compactRoleReceipt).toBeUndefined();
     expect(ds.session.cliLaunchSnapshot).toMatchObject({ state: 'pending', cliId: 'traex', model: 'GPT-6.1-Sol' });
     expect(ds.session.cliSessionId).toBeUndefined();
+    expect(ds.session.deliveredPromptCatalog).toBeUndefined();
     expect(ds.session.pendingSharedResumeImport).toBeUndefined();
     expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
     // The pre-import lineage snapshot belongs to the abandoned CLI conversation;
@@ -394,7 +400,8 @@ describe('quota fallback chain switch', () => {
 
   it('restores the previous CLI and reports the failure when the new CLI cannot start', async () => {
     forkWorkerMock.mockImplementation(() => false);
-    const ds = makeDs();
+    const compactRoleReceipt = { cliId: 'claude-code', nativeId: 'claude-native-1', count: 4 };
+    const ds = makeDs({}, { compactRoleReceipt });
     activeDs = ds;
     const { reply, fallThrough, args } = trigger(ds);
     expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
@@ -402,6 +409,7 @@ describe('quota fallback chain switch', () => {
 
     expect(killWorkerMock).toHaveBeenCalledTimes(1);
     expect(ds.session).toMatchObject({ cliId: 'claude-code', cliSessionId: 'claude-native-1', model: 'claude-opus-5-5' });
+    expect(ds.session.compactRoleReceipt).toEqual(compactRoleReceipt);
     expect(ds.session.cliLaunchSnapshot).toBeUndefined();
     expect(ds.session.quotaFallback).toBeUndefined();
     expect(ds.session.failedTurnRecovery).toBeUndefined();

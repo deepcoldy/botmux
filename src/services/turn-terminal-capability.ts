@@ -16,20 +16,23 @@ export interface TurnTerminalCapabilityOptions {
   readonly scratch?: boolean;
 }
 
-/** Mira/Mir/headless dsh/MiniMax/AtomCode/Qoder CLI/OnlyLoops emit runner control records through terminal OSC. */
-export const APP_RUNNER_OSC_CLI_IDS: ReadonlySet<string> = new Set(['mira', 'mir', 'dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops']);
+/** Mira/Mir/headless dsh/MiniMax/AtomCode/Qoder CLI/OnlyLoops/Linbo emit runner control records through terminal OSC. */
+export const APP_RUNNER_OSC_CLI_IDS: ReadonlySet<string> = new Set(['mira', 'mir', 'dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']);
 
 /** Exact worker OSC-decoder gate. Codex App is deliberately absent: its trusted
- * control records arrive over a signed Unix socket, not terminal output. */
+ * control records arrive over a signed Unix socket, not terminal output.
+ * Antigravity/Doubao are conditional because their default native TUI must keep
+ * the legacy byte stream unchanged. */
 export function hasAppRunnerOscControlChannel(cliId: string | undefined, adapter?: TurnTerminalAdapter | null): boolean {
   return APP_RUNNER_OSC_CLI_IDS.has(cliId ?? '')
-    || (cliId === 'antigravity' && adapter?.runnerFramedInput === true);
+    || ((cliId === 'antigravity' || cliId === 'doubao') && adapter?.runnerFramedInput === true);
 }
 
 /** Keep worker bridge activation and daemon idle-UI decisions in lockstep.
  * ACP frames provide their own terminal. A scratch COW sandbox hides local
  * transcript mirrors from the host reader. */
 export function hasStructuredBridgeTurnTerminal(opts: TurnTerminalCapabilityOptions): boolean {
+  if (opts.cliId === 'doubao' && opts.adapter?.runnerFramedInput === true) return false;
   if (opts.cliId === 'antigravity') {
     if (opts.adapter?.runnerFramedInput === true) return false;
     if (opts.adoptMode === true) return true;

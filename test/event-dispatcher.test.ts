@@ -82,7 +82,7 @@ vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
   return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, claimDropNotice: breakerAdmit.notice, humanMessage: vi.fn() }) } };
 });
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -309,6 +309,31 @@ vi.mock('../src/services/observed-bots-store.js', () => ({
   listObservedBots: (...args: any[]) => mockListObservedBots(...args),
 }));
 
+const personalRuntimeFixture = vi.hoisted(() => ({
+  global: undefined as undefined | import('../src/core/personal-substitute-config.js').PersonalSubstituteGlobalConfig,
+  paused: false,
+  ownerSpokeAt: undefined as number | undefined,
+  echo: false,
+  noteOwner: vi.fn(),
+}));
+vi.mock('../src/global-config.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/global-config.js')>();
+  return {
+    ...actual,
+    readGlobalConfig: (options?: Parameters<typeof actual.readGlobalConfig>[0]) => personalRuntimeFixture.global
+      ? { personalSubstitute: personalRuntimeFixture.global }
+      : actual.readGlobalConfig(options),
+  };
+});
+vi.mock('../src/services/personal-substitute-state-store.js', () => ({
+  isPersonalSubstituteChatPaused: () => personalRuntimeFixture.paused,
+  personalSubstituteOwnerSpokeAt: () => personalRuntimeFixture.ownerSpokeAt,
+  isPersonalSubstituteOwnerMessage: () => personalRuntimeFixture.echo,
+  notePersonalSubstituteOwnerSpoke: personalRuntimeFixture.noteOwner,
+  notePersonalSubstituteOwnerSpokeAliases: personalRuntimeFixture.noteOwner,
+  setPersonalSubstituteChatPaused: vi.fn(),
+}));
+
 const mockIsSubstituteEnabledForChat = vi.fn(() => true);
 vi.mock('../src/services/substitute-chat-toggle-store.js', async () => {
   const actual = await vi.importActual<typeof import('../src/services/substitute-chat-toggle-store.js')>(
@@ -408,6 +433,10 @@ import { InputCaptureTerminalRejection } from '../src/core/plugins/input-capture
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { _resetMentionDropCountsForTest } from '../src/im/lark/mention-drop-telemetry.js';
 import { resolve } from 'node:path';
+import {
+  personalSubstituteMessageDedup,
+  __testOnly_resetPersonalSubstituteMessageDedup,
+} from '../src/core/personal-substitute-inbound.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const MY_APP_ID = 'app-bot-a';
@@ -431,12 +460,19 @@ beforeEach(() => {
   capturedWsClientOptions = undefined;
   config.daemon.forwardFollowupWaitMs = 0;
   mockReadFileSync.mockReset().mockReturnValue('[]');
+  personalRuntimeFixture.global = undefined;
+  personalRuntimeFixture.paused = false;
+  personalRuntimeFixture.ownerSpokeAt = undefined;
+  personalRuntimeFixture.echo = false;
+  personalRuntimeFixture.noteOwner.mockReset();
+  __testOnly_resetPersonalSubstituteMessageDedup();
   mockListChatMessages.mockReset().mockResolvedValue([]);
   mockListChatMessagesUntil.mockReset().mockResolvedValue([]);
   mockListChats.mockReset().mockResolvedValue([]);
   mockResolveCurrentChatBotOpenIds.mockReset().mockResolvedValue({ ok: false, error: 'live_membership_unavailable', message: 'default_no_resolution' });
   mockListThreadMessages.mockReset().mockResolvedValue([]);
   mockGetMessageDetail.mockReset().mockResolvedValue({ items: [] });
+  mockResolveMessageSenderUnionId.mockReset().mockResolvedValue(null);
   mockResolveUnionIdFromOpenId.mockReset().mockResolvedValue(null);
   mockResolveUnionIdFromOpenIdStrict.mockReset().mockResolvedValue({ status: 'unavailable' });
   mockIsSubstituteEnabledForChat.mockReset().mockReturnValue(true);
@@ -2206,7 +2242,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
   });
 
   it('persists recalled-message events before applying the local tombstone', async () => {
-    setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 4000 }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 4000 }));
     try {
       const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
       const persistPrimaryGroupContextRecall = vi.fn(async () => undefined);
@@ -3881,6 +3917,87 @@ describe('Lark event dispatcher — durable primary processor', () => {
       expect(handlers.handleCardAction).not.toHaveBeenCalled();
       expect(enqueuePrimary).not.toHaveBeenCalled();
       expect(pendingPrimaryControlCard).toHaveBeenCalledWith(enqueued.data);
+      runtime.close();
+    },
+  );
+
+  it.each([{ confirm_busy: '1' }, { busy_close_cancel: '1' }])(
+    'keeps busy-close confirm/cancel on the authorized durable control lane: %j',
+    async marker => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const handlers = makeHandlers();
+      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+      const authorizePrimaryControl = vi.fn(() => true);
+      const runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl,
+          authorizePrimaryControl,
+        },
+      );
+      runtime.connect();
+      const value = {
+        action: 'close',
+        session_id: 'session-primary',
+        root_id: 'om_primary_root',
+        ...marker,
+      };
+      const result = await capturedHandlers['card.action.trigger']({
+        event_id: `evt_${Object.keys(marker)[0]}`,
+        action: { value },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_primary_lifecycle' },
+      });
+
+      expect(result).toMatchObject({ toast: { type: 'info' } });
+      expect(authorizePrimaryControl).toHaveBeenCalledOnce();
+      expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
+      }));
+      expect(handlers.handleCardAction).not.toHaveBeenCalled();
+      runtime.close();
+    },
+  );
+
+  it.each(['confirm_busy', 'busy_close_cancel'])(
+    'keeps an operator-only busy-close %s callback on the private card handler',
+    async marker => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const handlers = makeHandlers();
+      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+      const runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl,
+          authorizePrimaryControl: () => true,
+        },
+      );
+      runtime.connect();
+      await capturedHandlers['card.action.trigger']({
+        event_id: `evt_private_${marker}`,
+        action: { value: {
+          action: 'close',
+          session_id: 'session-primary',
+          root_id: 'om_primary_root',
+          visibility: 'private',
+          [marker]: '1',
+        } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_private_confirm' },
+      });
+
+      await vi.waitFor(() => expect(handlers.handleCardAction).toHaveBeenCalledOnce());
+      expect(enqueuePrimaryControl).not.toHaveBeenCalled();
       runtime.close();
     },
   );
@@ -9432,26 +9549,33 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
-  it.each(['group', 'topic'] as const)('App ID substitute: a rich-text @ with empty mentions[] triggers in %s', async chatMode => {
+  it.each([
+    ['group', false], ['topic', false], ['topic', true],
+  ] as const)('App ID substitute: rich-text @ with empty mentions[] triggers once in %s (retry=%s)', async (chatMode, retry) => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: { enabled: true, targets: [{ appId: 'cli_external' }] } });
     mockGetChatMode.mockResolvedValue(chatMode);
+    const images = retry ? [[{ tag: 'img', image_key: 'img_one' }], [{ tag: 'img', image_key: 'img_two' }]] : [];
     const event = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID, messageId: `om_post_${chatMode}`, chatId: 'oc_post_app', messageType: 'post',
       content: JSON.stringify({ zh_cn: { title: '', content: [[
         { tag: 'at', user_id: 'ou_external', user_name: 'External' }, { tag: 'text', text: ' help' },
-      ]] } }),
+      ], ...images] } }),
       mentions: [],
     });
     const restBody = JSON.stringify({ title: '', content: [[
       { tag: 'at', user_id: '@_user_1', user_name: 'External', style: [] }, { tag: 'text', text: ' help', style: [] },
-    ]] });
+    ], ...images] });
     mockGetMessageDetail.mockImplementation(async (_app, _id, options) => ({ items: [{
       message_id: event.message.message_id, chat_id: 'oc_post_app', msg_type: 'post', body: { content: restBody },
       mentions: [options?.userIdType
         ? { key: '@_user_1', id: 'cli_external', id_type: 'app_id' }
         : { key: '@_user_1', id: 'ou_external', id_type: 'open_id' }],
     }] }));
+    if (retry) mockGetMessageDetail.mockRejectedValueOnce({ code: 'ECONNABORTED' });
     await capturedHandlers['im.message.receive_v1'](event);
+    if (retry) await vi.waitFor(() => {
+      expect(handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length).toBeGreaterThan(0);
+    });
     await flushEventWork();
     const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
     expect(calls).toHaveLength(1);
@@ -9469,6 +9593,254 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: routes mention + exact prefix with stripped model text and custom policy', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true,
+      targetBotAppId: MY_APP_ID,
+      targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      customPrompt: 'Answer briefly',
+      ownerSendSignature: '— personal',
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@_sub /ai please answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+        promptText: 'please answer',
+        customPrompt: 'Answer briefly',
+        personalSubstitute: true,
+        ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
+      }),
+    }));
+  });
+
+  it('personalSubstitute: WS pending claim blocks bridge until a pre-admission failure releases it', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    let rejectWs!: (error: Error) => void;
+    handlers.handleNewTopic.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+      rejectWs = reject;
+    }));
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_ws_pending',
+      content: JSON.stringify({ text: '@_sub /ai answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(handlers.handleNewTopic).toHaveBeenCalledOnce());
+    const bridgeInput = {
+      larkAppId: MY_APP_ID, source: 'user-bridge' as const, chatId: event.message.chat_id,
+      senderId: USER_OPEN_ID, text: '/ai answer', createdAtMs: Date.now(),
+      messageIds: [event.message.message_id],
+    };
+    const pending = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease(bridgeInput);
+    expect(pending).toMatchObject({ claimed: false, duplicatePending: true });
+    rejectWs(new Error('before durable admission'));
+    await flushEventWork();
+    const retry = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease(bridgeInput);
+    expect(retry).toMatchObject({ claimed: true, duplicatePending: false });
+    retry.complete();
+  });
+
+  it('personalSubstitute: post-admission WS failure settles rather than releases the bridge claim', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.handleNewTopic.mockImplementationOnce(async (_data, ctx) => {
+      ctx.ingressAdmission = { admitted: true };
+      throw new Error('post-admission reply failed');
+    });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_ws_admitted',
+      content: JSON.stringify({ text: '@_sub /ai answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    const duplicate = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
+      larkAppId: MY_APP_ID, source: 'user-bridge', chatId: event.message.chat_id,
+      senderId: USER_OPEN_ID, text: '/ai answer', createdAtMs: Date.now(),
+      messageIds: [event.message.message_id],
+    });
+    expect(duplicate).toMatchObject({ claimed: false, duplicatePending: false });
+  });
+
+  it('personalSubstitute: manual pause wins over an explicit prefix in an owned relaxed chat', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+    };
+    personalRuntimeFixture.paused = true;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: '@_sub /ai answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, keywords: undefined, chatEnabled: true },
+    { label: 'keyword miss', paused: false, keywords: ['urgent'], chatEnabled: true },
+    { label: 'per-chat off', paused: false, keywords: undefined, chatEnabled: false },
+  ])('personalSubstitute: mentionless explicit prefix stays silent after $label rejection', async ({ paused, keywords, chatEnabled }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, ...(keywords ? { keywords } : {}),
+    };
+    personalRuntimeFixture.paused = paused;
+    mockIsSubstituteEnabledForChat.mockReturnValue(chatEnabled);
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: '/ai answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: mentionless explicit prefix routes when every gate admits', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: '/ai answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        personalSubstitute: true,
+        promptText: 'answer',
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+      }),
+    }));
+  });
+
+  it('personalSubstitute: mentionless ordinary chat keeps its normal Bot route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: prefix without the required mention keeps its normal Bot route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: true,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: '/ai answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: owner presence silences ordinary text but explicit mention + prefix bypasses it', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      groupRequirePrefix: false, ownerPresencePauseMinutes: 10,
+    };
+    personalRuntimeFixture.ownerSpokeAt = Date.now() - 60_000;
+    mockGetChatMode.mockResolvedValue('group');
+    const mention = [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }];
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_presence_plain', content: JSON.stringify({ text: '@_sub ordinary chat' }), mentions: mention,
+    }));
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_presence_explicit', content: JSON.stringify({ text: '@_sub /ai explicit question' }), mentions: mention,
+    }));
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][1].substituteTrigger.promptText).toBe('explicit question');
+  });
+
+  it('personalSubstitute: persisted owner echo neither re-triggers nor records owner presence', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, ownerPresencePauseMinutes: 10, ownerSendSignature: '— new signature',
+    };
+    personalRuntimeFixture.echo = true;
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', messageId: 'om_known_owner_echo',
+      content: JSON.stringify({ text: '/ai recursive answer\n\n— old frozen signature' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: never hijacks direct human-to-Bot DMs, including p2pMode=group', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true,
+    };
+    const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
+    await capturedHandlers['im.message.receive_v1'](ordinary);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][1].substituteTrigger).toBeUndefined();
+
+    handlers.handleNewTopic.mockClear();
+    const prefixedForHumanBridge = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_direct_bot_dm', content: JSON.stringify({ text: '/ai hello again' }) });
+    await capturedHandlers['im.message.receive_v1'](prefixedForHumanBridge);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
   });
 
   for (const chatMode of ['group', 'topic'] as const) {
@@ -13137,6 +13509,7 @@ describe('managed Agent clone owner boundary', () => {
       'activationDeactivating',
       'activationStarting',
       'activationCommitted',
+      'hostedRevertPending',
       'extraScopesFile',
       'approvalDeferredScopes',
     ]);
@@ -15380,9 +15753,11 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
 
   it('keeps a warning toast in the ACK while patching a deferred card', async () => {
     const toast = { type: 'warning', content: 'feedback changed' };
+    const afterCardPatch = vi.fn(async () => {});
     handlers.handleCardAction.mockResolvedValue({
       toast,
       deferredCard: { type: 'raw', data: { type: 'latest-feedback-card' } },
+      afterCardPatch,
     });
 
     const result = await capturedHandlers['card.action.trigger']({
@@ -15399,6 +15774,7 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       'om_feedback_stale',
       JSON.stringify({ type: 'latest-feedback-card' }),
     );
+    expect(afterCardPatch).toHaveBeenCalledWith(true);
   });
 
   it.each([false, true])('keeps shared Card 1.0 token updates visible to every recipient (preexisting open_ids=%s)', async withExistingOpenIds => {
@@ -15539,9 +15915,11 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   it('still runs afterAck when the intermediate card update fails', async () => {
     mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('300030 token expired'));
     const afterAck = vi.fn(async () => {});
+    const afterCardPatch = vi.fn(async () => {});
     handlers.handleCardAction.mockResolvedValue({
       card: { type: 'raw', data: { schema: '2.0', body: { elements: [] } } },
       afterAck,
+      afterCardPatch,
     });
     const result = await capturedHandlers['card.action.trigger']({
       event_id: 'evt_failed_intermediate', token: 'c_failed_intermediate', message_id: 'om_failed_intermediate',
@@ -15549,6 +15927,7 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     });
     expect(result).toEqual({});
     await vi.waitFor(() => expect(afterAck).toHaveBeenCalledOnce());
+    expect(afterCardPatch).toHaveBeenCalledWith(false);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('300030 token expired'));
   });
 
@@ -15755,10 +16134,14 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   });
 
   it('为慢插件先 ACK 再更新原卡片', async () => {
+    // Leave a full second between the explicit ACK cutoff and the plugin
+    // response. The old 2500/2700ms pair could invert under full-suite load,
+    // producing the normal fast-card empty ACK instead of the timeout toast.
+    setupBotState({ cardActionAckTimeoutMs: 500 });
     const token = 'slow-fixture-token';
     const logPath = `/tmp/botmux-card-action-slow-${process.pid}-${Date.now()}.ndjson`;
     const child = spawnTsScript(resolve('test/fixtures/plugin-card-action-service.ts'), [
-      '0', '/botmux/card-actions/v1', token, 'card', logPath, '2700',
+      '0', '/botmux/card-actions/v1', token, 'card', logPath, '1500',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     try {
       const port = await new Promise<number>((resolvePort, reject) => {
@@ -18357,6 +18740,68 @@ describe('im.message.updated_v1 — 编辑消息补 @（延迟首次 @）', () =
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
+  it('uses the message sender union_id for an updated mention outside contact visibility', async () => {
+    const messageId = 'om_updated_mention';
+    mockGetMessageDetail.mockResolvedValueOnce({ items: [makeReadbackItem({ messageId, mentioned: true })] });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_message_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(messageId, 'evt-updated-mention'),
+      operator: { operator_id: { open_id: 'ou_operator', union_id: 'on_operator' } },
+    });
+    await flushEventWork();
+
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, messageId);
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: USER_OPEN_ID, union_id: 'on_message_sender',
+    });
+  });
+
+  it('ignores the update event when the readback has no row matching the event message', async () => {
+    const eventMessageId = 'om_updated_mismatch';
+    // 回读首行是另一条消息（多 item/合并转发畸形响应）：不得把事件 A 派成消息 B。
+    mockGetMessageDetail.mockResolvedValueOnce({
+      items: [makeReadbackItem({ messageId: 'om_other_row', mentioned: true, senderOpenId: 'ou_row_sender' })],
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_event_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(eventMessageId, 'evt-updated-mismatch'),
+      operator: { operator_id: { open_id: 'ou_operator' } },
+    });
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    // 精确选行失败后在身份补齐之前即返回，不触发任何身份查询。
+    expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+  });
+
+  it('dispatches the matching row when a multi-item readback lists the requested message after another row', async () => {
+    const messageId = 'om_updated_multi';
+    mockGetMessageDetail.mockResolvedValueOnce({
+      items: [
+        makeReadbackItem({ messageId: 'om_forwarded_row', mentioned: false, senderOpenId: 'ou_other' }),
+        makeReadbackItem({ messageId, mentioned: true }),
+      ],
+    });
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_message_sender');
+
+    await capturedHandlers['im.message.updated_v1']({
+      ...makeUpdatedEvent(messageId, 'evt-updated-multi'),
+      operator: { operator_id: { open_id: 'ou_operator' } },
+    });
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0].message.message_id).toBe(messageId);
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: USER_OPEN_ID, union_id: 'on_message_sender',
+    });
+  });
+
   it('edit should retain platform team member talk eligibility', async () => {
     const unionId = 'on_edit_member';
     mockResolveUnionIdFromOpenId.mockResolvedValue(unionId);
@@ -18658,7 +19103,7 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     gcDataDir = pathJoin(osTmpdir(), `botmux-gc-dispatch-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     await realMkdir(pathJoin(gcDataDir, 'group-context'), { recursive: true });
     vi.stubEnv('SESSION_DATA_DIR', gcDataDir);
-    setGroupContextSettingsResolver(() => ({ enabled: true, maxContextChars: 4000 }));
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' as const, maxContextChars: 4000 }));
     mockGetChatModeStrict.mockReset().mockResolvedValue('group');
     mockGetCachedChatMode.mockReset().mockReturnValue(undefined);
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
@@ -18680,7 +19125,7 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     const chatId = 'oc_group_context_acceptance';
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always' });
     mockReadFileSync.mockImplementation((path: unknown) => String(path).endsWith('group-context-settings.json')
-      ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
+      ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, mode: 'history', maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
       : '[]');
     await realMkdir(pathJoin(gcDataDir, 'group-context-delivery'), { recursive: true });
     const now = Date.now();
@@ -19680,6 +20125,44 @@ describe('im.message.receive_v1 — mention late-resolution reverify', () => {
     const warned = logger.warn.mock.calls.map(([message]) => String(message)).join('\n');
     expect(warned).toContain('om-race-giveup'.substring(0, 12));
     expect(warned).toContain('放弃');
+  });
+
+  it('uses the message sender union_id when the mention resolves on a delayed readback', async () => {
+    const messageId = 'om_late_mention';
+    await capturedHandlers['im.message.receive_v1'](raceEvent(messageId, 'chat-race'));
+    await settle();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention(messageId, 'chat-race', MY_OPEN_ID));
+    mockResolveMessageSenderUnionId.mockResolvedValueOnce('on_late_sender');
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+
+    expect(mockResolveMessageSenderUnionId).toHaveBeenCalledWith(MY_APP_ID, messageId);
+    expect(mockResolveUnionIdFromOpenId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic.mock.calls[0][0].sender.sender_id).toEqual({
+      open_id: USER_OPEN_ID, union_id: 'on_late_sender',
+    });
+  });
+
+  it('retries without dispatching when the reverify readback has no matching row', async () => {
+    const messageId = 'om_reverify_mismatch';
+    await capturedHandlers['im.message.receive_v1'](raceEvent(messageId, 'chat-race'));
+    await settle();
+    // 回读首行是另一条消息且恰好 @ 本 bot：旧代码取 items[0] 会把消息 B 派发出去。
+    mockGetMessageDetail.mockResolvedValue(readbackWithBotMention('om_other_row', 'chat-race', MY_OPEN_ID));
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(1);
+    expect(mockResolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // 无匹配行按 retry 处理：进入下一档重试，而不是放弃或派发错消息。
+    await vi.advanceTimersByTimeAsync(7_000 - 2_500);
+    await settle();
+    expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
   it('resolves the sender union_id and p2p chat type before replaying the REST row', async () => {

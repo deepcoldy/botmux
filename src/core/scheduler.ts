@@ -1,4 +1,5 @@
-import { Cron } from 'croner';
+import { Cron, CronDate } from 'croner';
+import { nextCronAfter } from '../utils/cron-time.js';
 import { randomUUID } from 'node:crypto';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { realpathSync } from 'node:fs';
@@ -13,8 +14,10 @@ import {
   SchedulePreconditionStoreError,
 } from '../services/schedule-precondition-store.js';
 import { checkTaskCalendar, manualCalendarCheck, normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
-import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs } from '../services/schedule-run-log-store.js';
-import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store.js';
+import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs, retainedNativeScheduleLogs } from '../services/schedule-run-log-store.js';
+import type { ScheduleRunLogEntry, ScheduleRunTargetResult } from '../services/schedule-run-log-store.js';
+import { safeCollectScheduleRunSessions } from '../services/schedule-run-sessions.js';
+import { listSessions } from '../services/session-store.js';
 import type { ScheduledTaskPreconditionOutcome } from '../services/schedule-precondition-gate.js';
 import { scheduleTimeZone, zonedTomorrowAt } from '../utils/timezone.js';
 import { emitHookEvent } from '../services/hook-runner.js';
@@ -75,6 +78,8 @@ import type {
 
 export interface ScheduleExecutionContext {
   runId: string;
+  /** A native gateway can return an unpersisted receipt for atomic settlement. */
+  nativePendingLog?: ScheduleRunLogEntry;
   /** `message`: fired by a bot message matching the task's messageTrigger
    *  (see fireTaskByMessage). Admitted like `dashboard` (a one-off run that
    *  may run a paused task once and bypasses the work calendar). */
@@ -95,11 +100,17 @@ let executeCallback: ((task: ScheduledTask, context: ScheduleExecutionContext) =
 /** Daemon-installed delivery for opt-in owner notifications (`task.notify`). */
 let scheduleNotifier: ((task: ScheduledTask, event: ScheduleNotifyEvent) => Promise<void> | void) | null = null;
 let tickTimer: NodeJS.Timeout | null = null;
+let initialTickTimer: NodeJS.Timeout | null = null;
 // Last effective schedule timezone seen by the tick loop. When it changes
 // (dashboard config / env / host), enabled CRON tasks' persisted nextRunAt was
 // computed under the OLD zone and must be recomputed — otherwise they'd fire
 // once at the stale wall-clock time. null = not yet initialized (first tick).
 let lastTickTz: string | null = null;
+// Keep the exact replacement from the time of a zone change if its write
+// fails. Recomputing after it became due could skip it or fire the old plan.
+const pendingCronRealigns = new Map<string, {
+  timezone: string; schedule: string; previous?: string; previousZone?: string; nextRunAt: string;
+}>();
 
 /** Owner-filter state — each daemon process runs its own scheduler but only
  *  executes tasks whose larkAppId matches.  Legacy tasks without a larkAppId
@@ -320,7 +331,7 @@ export function setScheduleAuthorityUnavailable(error: unknown): void {
   authorityUnavailable = error instanceof Error ? error.message : String(error);
 }
 
-function assertScheduleAuthorityAvailable(): void {
+export function assertScheduleAuthorityAvailable(): void {
   if (authorityUnavailable) {
     throw new Error(`schedule_authority_store_unavailable: ${authorityUnavailable}`);
   }
@@ -1079,7 +1090,7 @@ function markRuntimeRun(
   error?: string,
   deliveryError?: string,
   runId?: string,
-  options: { settleParked?: boolean; appId?: string } = {},
+  options: { settleParked?: boolean; appId?: string; nativePendingLog?: ScheduleRunLogEntry } = {},
 ): { crossedFailureThreshold?: boolean; consecutiveFailures?: number } {
   const before = runtimeTask(id, options.appId);
   if (!authorityStore) {
@@ -1132,7 +1143,9 @@ function markRuntimeRun(
     const consumedByRun = (finiteComplete || task.parsed.kind === 'once') && !manualPauseInFlight;
     const settled: ScheduledTask = {
       ...task,
-      lastRunAt: new Date().toISOString(),
+      // A gateway ACK may arrive across a DST transition. Keep the claim
+      // time that produced nextRunAt, consistent with the run's startedAt.
+      lastRunAt: task.nativeGroupRevision && task.lastRunAt ? task.lastRunAt : new Date().toISOString(),
       lastStatus: success ? 'ok' : 'error',
       lastError: success ? undefined : error,
       lastDeliveryError: deliveryError ?? (deliveryAlreadyCounted ? task.lastDeliveryError : undefined),
@@ -1152,6 +1165,12 @@ function markRuntimeRun(
       deferredRun: undefined,
       ...(consumedByRun ? { enabled: false, disabledReason: 'once_completed', nextRunAt: undefined } : {}),
     };
+    // Both stores were unavailable during cleanup. Merge this exact receipt
+    // into the live row in the same transaction as the retried settlement.
+    const receipt = options.nativePendingLog;
+    if (task.nativeGroupRevision && receipt && receipt.taskId === id && receipt.id === runId) {
+      settled.nativePendingLogs = retainedNativeScheduleLogs(task, receipt);
+    }
     // Until-done tasks are not consumed by a run (one-shot or failed): they
     // stay until marked done or their deadline's closing run is dispatched.
     return settleUntilDoneRun(settled, { success, runId, nowMs: Date.now() });
@@ -1196,6 +1215,7 @@ function appendAcceptedRunLogOnce(
       id: context.runId,
       taskId: task.id,
       trigger: context.trigger,
+      sessions: safeCollectScheduleRunSessions(task.id, context.runId, scope, () => listSessions()),
       outcome,
       precondition: deferred?.precondition ?? 'not_checked',
       startedAt,
@@ -1282,7 +1302,7 @@ function recordDispatchOutcome(
     }
     markRuntimeSkipped(task.id, nextRunAt, context.runId);
   } else {
-    markRuntimeRun(task.id, true, undefined, undefined, context.runId);
+    markRuntimeRun(task.id, true, undefined, undefined, context.runId, { nativePendingLog: context.nativePendingLog });
     // Ordinary daemon callbacks own their execution row. Only an accepted
     // parked run needs the tick fast path to materialize that row here.
     if (current?.deferredRun) appendAcceptedRunLogOnce(task, context, current.deferredRun);
@@ -1542,6 +1562,7 @@ export function settleParkedRunOnce(
         id: runId,
         taskId: id,
         trigger: log.trigger ?? 'scheduler',
+        sessions: safeCollectScheduleRunSessions(id, runId, scope, () => listSessions()),
         outcome: 'error',
         precondition: deferred.precondition ?? 'not_checked',
         startedAt: deferred.since,
@@ -1672,6 +1693,29 @@ export function markDeferredTargetDispatching(
     return false;
   }
   return changed;
+}
+
+/** Only the synchronous pre-send failure path can prove there was no IPC.
+ * Keep the frozen run and its turn ID, including all other targets' receipts. */
+export function releaseUnsentDeferredTarget(
+  id: string, runId: string, chatId: string, turnId: string, appId: string,
+): boolean {
+  let released = false;
+  mutateRuntimeTask(id, task => {
+    const run = task.deferredRun;
+    if (runOutcomeStale(task, runId) || run?.runId !== runId
+      || run.targets[chatId] !== 'dispatching' || run.targetTurnIds?.[chatId] !== turnId
+      || run.heldTargets?.[chatId] || run.acceptedTargets?.[chatId]) return;
+    released = true;
+    return {
+      ...task,
+      deferredRun: {
+        ...run, targets: { ...run.targets, [chatId]: 'waiting' },
+        retryAt: new Date(Date.now() + TICK_INTERVAL_MS).toISOString(),
+      },
+    };
+  }, appId);
+  return released;
 }
 
 /** Record that a target's input was handed to a worker (fork/queue ownership)
@@ -2287,8 +2331,16 @@ export function extractScheduleModifiers(prompt: string): {
 
 // ─── next-run computation ───────────────────────────────────────────────────
 
+/** Keep a cron instant and its originating zone together, even if the host
+ * timezone is edited while an asynchronous admission is in flight. */
+export function computeRunPlan(parsed: ParsedSchedule, lastRunAt?: string, timezone?: string) {
+  const zone = parsed.kind === 'cron' ? timezone ?? scheduleTimeZone() : undefined;
+  const nextRunAt = computeNextRun(parsed, lastRunAt, zone) ?? undefined;
+  return { nextRunAt, ...(zone ? { nextRunTimeZone: zone } : {}) };
+}
+
 /** Compute the next run time for a parsed schedule. Returns ISO string, or null if exhausted. */
-export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): string | null {
+export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string, timezone?: string): string | null {
   const now = Date.now();
 
   if (parsed.kind === 'once') {
@@ -2312,8 +2364,8 @@ export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): stri
   if (parsed.kind === 'cron') {
     if (!parsed.expr) return null;
     try {
-      const job = new Cron(parsed.expr, { timezone: scheduleTimeZone() });
-      const next = job.nextRun(new Date(now));
+      const job = new Cron(parsed.expr, { timezone: timezone ?? scheduleTimeZone() });
+      const next = nextCronAfter(job, now);
       return next ? next.toISOString() : null;
     } catch {
       return null;
@@ -2331,8 +2383,8 @@ function computeGraceSeconds(parsed: ParsedSchedule): number {
   } else if (parsed.kind === 'cron' && parsed.expr) {
     try {
       const job = new Cron(parsed.expr, { timezone: scheduleTimeZone() });
-      const first = job.nextRun(new Date());
-      const second = first ? job.nextRun(first) : null;
+      const first = nextCronAfter(job, Date.now());
+      const second = first ? nextCronAfter(job, first.getTime()) : null;
       periodSec = first && second ? (second.getTime() - first.getTime()) / 1000 : MIN_GRACE_SECONDS;
     } catch {
       periodSec = MIN_GRACE_SECONDS;
@@ -2353,10 +2405,11 @@ export function reconcileDurableClaimedTask(
   current: ScheduledTask,
   record: DurableScheduleFireRecord,
   deadlineDue: boolean,
+  timezone = scheduleTimeZone(),
 ): ScheduledTask | undefined {
   if (current.lastStatus === 'running' || current.manualRunRequested) return undefined;
   const winnerIso = new Date(record.claimedAt).toISOString();
-  const alignedNext = record.plannedNextRunAt ?? computeNextRun(current.parsed, winnerIso) ?? undefined;
+  const alignedNext = record.plannedNextRunAt ?? computeNextRun(current.parsed, winnerIso, timezone) ?? undefined;
 
   if (deadlineDue && current.untilDone?.status === 'open') {
     const remote = record.settlement?.untilDone;
@@ -2396,21 +2449,92 @@ export function reconcileDurableClaimedTask(
     };
   }
 
-  return { ...current, lastRunAt: winnerIso, nextRunAt: alignedNext };
+  const cron = current.parsed.kind === 'cron' && record.occurrenceRunAt;
+  const sameWallTime = cron && (record.cronWallTime === undefined
+    || record.cronWallTime === cronWallTime(Date.parse(cron), timezone));
+  return { ...current, lastRunAt: winnerIso, nextRunAt: alignedNext,
+    ...(sameWallTime ? { cronFoldClaims: recordCronClaim(current, cron, timezone) } : {}) };
 }
 
 // ─── Tick loop ──────────────────────────────────────────────────────────────
 
+const DAY_MS = 86_400_000;
+
+function cronWallTime(at: number, zone: string): number {
+  const d = new CronDate(new Date(at), zone);
+  return Date.UTC(d.year, d.month, d.day, d.hour, d.minute, d.second);
+}
+
+// Some runtimes preserve IANA aliases (US/Eastern vs America/New_York).
+// Compare the actual clock on both sides of a nearby offset transition.
+function sameCronClock(previous: string, timezone: string, at: number): boolean {
+  if (previous === timezone) return true;
+  try {
+    return [at, at - DAY_MS, at + DAY_MS].every(ms => cronWallTime(ms, previous) === cronWallTime(ms, timezone));
+  } catch {
+    return false; // An obsolete zone in a persisted plan needs recomputation.
+  }
+}
+
+/** Find the other pass through a repeated wall time, including half-hour folds. */
+function pairedCronInstant(at: number, zone: string, direction: 1 | -1): number | undefined {
+  const adjacent = at + direction * DAY_MS;
+  if (!Number.isFinite(new Date(adjacent).getTime())) return;
+  const wall = cronWallTime(at, zone);
+  const shift = wall + direction * DAY_MS - cronWallTime(adjacent, zone);
+  if (direction * shift > 0 && cronWallTime(at + shift, zone) === wall) return at + shift;
+}
+
+/** A rollback can repeat several distinct cron slots. Remember just their
+ * second UTC instants until they pass. Manual runs and completion times are
+ * not evidence that any of these slots was claimed. */
+function recordCronClaim(task: ScheduledTask, instant: string, timeZone: string): ScheduledTask['cronFoldClaims'] {
+  const at = Date.parse(instant);
+  if (!Number.isFinite(at)) return task.cronFoldClaims;
+  const claims = task.cronFoldClaims?.filter(claim => claim.at > at) ?? [];
+  const duplicate = pairedCronInstant(at, timeZone, 1);
+  if (duplicate !== undefined) claims.push({ timeZone, at: duplicate });
+  return claims.length ? claims : undefined;
+}
+
+type CronRealignContext = { timezone: string; mode: 'startup' | 'live' };
+
+function keepCronPlan(task: ScheduledTask, { timezone, mode }: CronRealignContext, now: number): boolean {
+  if (!task.nextRunAt) return false;
+  const planned = Date.parse(task.nextRunAt);
+  if (!Number.isFinite(planned)) return false;
+  if (task.cronFoldClaims?.some(claim => claim.at === planned && sameCronClock(claim.timeZone, timezone, planned))) return false;
+  if (task.nextRunTimeZone && Math.abs(planned - now) < DAY_MS
+    && sameCronClock(task.nextRunTimeZone, timezone, planned)) return true;
+  if (planned > now) return false;
+  // Lark historically catches up overdue jobs on startup even after a zone
+  // change. Live changes and native delivery retain only a shared due time.
+  if (mode === 'startup' && !task.nativeGroupRevision) return true;
+  try {
+    return !!task.parsed.expr && new Cron(task.parsed.expr, { timezone }).match(task.nextRunAt);
+  } catch {
+    return true; // A malformed legacy cron must not block other tasks.
+  }
+}
+
 async function tick(): Promise<void> {
   retryPendingDurableSettlements();
-  const tasks = runtimeTasks();
+  for (const retry of pendingNativeSettlements.values()) retry();
+  let tasks = runtimeTasks();
   const now = Date.now();
 
   // Re-align to a changed effective timezone before the fire loop.
   const tz = scheduleTimeZone();
-  if (lastTickTz !== null && lastTickTz !== tz) {
-    applyCronRealign(planCronRealign(tasks,
-      task => taskBelongsToThisDaemon(task) && !(durableScheduleGate && finiteRepeatTimes(task))));
+  const zoneChanged = lastTickTz !== null && lastTickTz !== tz;
+  // A task can be created or edited in a different zone between two ticks,
+  // even when the effective zone at both ticks is identical.
+  if (zoneChanged || pendingCronRealigns.size || tasks.some(t => t.enabled && t.nextRunTimeZone && t.nextRunTimeZone !== tz)) {
+    applyCronRealign(tasks, { timezone: tz, mode: 'live' }, now);
+    // Authority writes do not mutate the snapshots already read. A cron time
+    // due in the old zone must not fire in this tick after we moved it.
+    tasks = runtimeTasks();
+  }
+  if (zoneChanged) {
     // Tell the dashboard/web the effective zone changed so open tabs re-render
     // schedule times in the new zone (even when no cron task needed recompute).
     dashboardEventBus.publish({ type: 'schedule.timezone', body: { timezone: tz } });
@@ -2420,6 +2544,7 @@ async function tick(): Promise<void> {
 
   for (const task of tasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
+    if (pendingCronRealigns.has(task.id)) continue;
     // A message that arrived while a run was in flight fires once that run has
     // settled and its turn has left the model session (see fireTaskByMessage).
     // The timed occurrence below then waits for this run, exactly as it waits
@@ -2462,7 +2587,7 @@ async function tick(): Promise<void> {
         settleParkedRunOnce(
           task.id,
           deferred.runId,
-          `scheduled run stayed parked behind a TRAE runtime handoff for ${Math.round((now - since) / 60_000)} minutes`,
+          `scheduled run waited for target admission for ${Math.round((now - since) / 60_000)} minutes`,
           task.larkAppId,
         );
         continue;
@@ -2510,12 +2635,12 @@ async function tick(): Promise<void> {
       const closingRetryAt = task.untilDone?.status === 'open' ? task.untilDone.finalRetryAt : undefined;
       if (closingRetryAt && now < Date.parse(closingRetryAt)) continue;
       let nextRunAt = task.nextRunAt;
-      if (!nextRunAt) {
-        // Recover: compute from parsed + lastRunAt
-        const recovered = computeNextRun(task.parsed, task.lastRunAt);
-        if (!recovered) continue;
-        nextRunAt = recovered;
-        mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt }));
+      if (!nextRunAt || !Number.isFinite(Date.parse(nextRunAt))) {
+        // A malformed legacy instant must not fire or block the other tasks.
+        const recovered = computeRunPlan(task.parsed, task.lastRunAt, tz);
+        if (!recovered.nextRunAt) continue;
+        nextRunAt = recovered.nextRunAt;
+        mutateRuntimeTask(task.id, current => ({ ...current, ...recovered }));
       }
       effectiveNextRunAt = nextRunAt;
 
@@ -2544,10 +2669,10 @@ async function tick(): Promise<void> {
             // is handled as the usual miss below, never as a late execution.
             staleRepeatObservation = true;
           } else {
-            const newNext = computeNextRun(task.parsed, new Date(now).toISOString());
-            if (newNext) {
-              logger.info(`[scheduler] Task "${task.name}" missed window (${lateSeconds}s late, grace=${grace}s), fast-forward to ${newNext}`);
-              mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt: newNext,
+            const plan = computeRunPlan(task.parsed, new Date(now).toISOString(), tz);
+            if (plan.nextRunAt) {
+              logger.info(`[scheduler] Task "${task.name}" missed window (${lateSeconds}s late, grace=${grace}s), fast-forward to ${plan.nextRunAt}`);
+              mutateRuntimeTask(task.id, current => ({ ...current, ...plan,
                 runStats: recordMissed(current.runStats, missedAt) }));
               continue;
             }
@@ -2557,17 +2682,22 @@ async function tick(): Promise<void> {
     }
 
     const executionContext = createExecutionContext('scheduler');
-    const newNext = computeNextRun(task.parsed, executionContext.startedAt);
+    const plan = computeRunPlan(task.parsed, executionContext.startedAt, tz);
     if (durableScheduleGate && !task.manualRunRequested) {
       if (task.lastStatus === 'running') continue;
       const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
       if (!gateAppId) continue;
+      const cronAt = task.parsed.kind === 'cron' && effectiveNextRunAt && !deadlineDue && !finiteRepeatTimes(task)
+        ? Date.parse(effectiveNextRunAt) : undefined;
+      const firstFold = cronAt !== undefined ? pairedCronInstant(cronAt, tz, -1) : undefined;
       const claimRes = await durableScheduleGate.claimOccurrence({
         task,
         larkAppId: gateAppId,
         deadlineDue,
         nextRunAt: effectiveNextRunAt,
-        ...(newNext ? { plannedNextRunAt: newNext } : {}),
+        ...(cronAt !== undefined ? { cronWallTime: cronWallTime(cronAt, tz) } : {}),
+        ...(firstFold !== undefined ? { firstFoldAt: new Date(firstFold).toISOString() } : {}),
+        ...(plan.nextRunAt ? { plannedNextRunAt: plan.nextRunAt } : {}),
         ...(staleRepeatObservation ? { stale: true } : {}),
         runId: executionContext.runId,
       });
@@ -2606,8 +2736,8 @@ async function tick(): Promise<void> {
       }
       if (claimRes.kind === 'stale') {
         const missedAt = effectiveNextRunAt ?? task.nextRunAt ?? executionContext.startedAt;
-        if (newNext) {
-          mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt: newNext,
+        if (plan.nextRunAt) {
+          mutateRuntimeTask(task.id, current => ({ ...current, ...plan,
             runStats: recordMissed(current.runStats, missedAt) }));
         }
         continue;
@@ -2616,8 +2746,14 @@ async function tick(): Promise<void> {
         logger.warn(`[scheduler] Task "${task.name}" (${task.id}) skipped fail-closed (${claimRes.reason})`);
         continue;
       }
+      if (claimRes.kind === 'fold_claimed') {
+        // The peer's plan may belong to another zone. Advance on our own grid.
+        mutateRuntimeTask(task.id, current => current.nextRunAt === effectiveNextRunAt && current.enabled
+          && !current.manualRunRequested && current.lastStatus !== 'running' ? { ...current, ...plan } : undefined);
+        continue;
+      }
       if (claimRes.kind === 'already_claimed') {
-        mutateRuntimeTask(task.id, current => reconcileDurableClaimedTask(current, claimRes.record, deadlineDue));
+        mutateRuntimeTask(task.id, current => reconcileDurableClaimedTask(current, claimRes.record, deadlineDue, tz));
         logger.debug(
           `[scheduler] Task "${task.name}" (${task.id}) already claimed by replica ${claimRes.record.ownerReplicaId}`,
         );
@@ -2632,18 +2768,21 @@ async function tick(): Promise<void> {
     // scheduler tick (or a daemon restart) cannot dispatch the same run while
     // its asynchronous model turn is still in flight. A precondition skip
     // explicitly restores a one-shot retry time in recordDispatchOutcome().
+    const claim = {
+      lastRunAt: executionContext.startedAt, lastRunId: executionContext.runId, ...plan,
+      ...(task.parsed.kind === 'cron' && effectiveNextRunAt && !task.manualRunRequested && !deadlineDue
+        ? { cronFoldClaims: recordCronClaim(task, effectiveNextRunAt, tz) } : {}),
+    };
     const legacyClaim = !authorityStore ? scheduleStore.claimRun(task.id, {
-      lastRunAt: executionContext.startedAt,
-      nextRunAt: newNext ?? undefined,
-      lastRunId: executionContext.runId,
+      ...claim,
       ...(deadlineDue ? { untilDone: markUntilDoneFinalRun(task, executionContext.runId).untilDone } : {}),
     }) : undefined;
     const claimedTask = legacyClaim
       ? (legacyClaim.ok ? legacyClaim.task : undefined)
       : mutateRuntimeTask(task.id, current => {
           if (current.lastStatus === 'running' || (!current.enabled && !current.manualRunRequested)) return;
-          const claimed: ScheduledTask = { ...current, lastRunAt: executionContext.startedAt,
-            nextRunAt: newNext ?? undefined, lastRunId: executionContext.runId,
+          const claimed: ScheduledTask = { ...current, ...claim,
+            ...(current.nativeGroupRevision ? { nativeRunTrigger: 'scheduler' as const } : {}),
             lastStatus: 'running', lastError: undefined, lastDeliveryError: undefined,
             manualRunAuthorization: !current.enabled && current.manualRunRequested
               ? { runId: executionContext.runId, turnIds: [] } : undefined,
@@ -2725,6 +2864,46 @@ async function tick(): Promise<void> {
   }
 }
 
+/** A gateway has already waited for the platform ACK. If SQLite is temporarily
+ * unavailable, retry only the same run's settlement on the next tick. Keep the
+ * claim in place. After a restart the gateway reconciles its receipt instead. */
+const pendingNativeSettlements = new Map<string, () => void>();
+
+function settleDispatch(task: ScheduledTask, runId: string, settle: () => void): void {
+  if (!task.nativeGroupRevision) return settle();
+  // Recovery already chose this run's outcome. Only its queued write may
+  // retry it, even if a stopped gateway completes while SQLite is busy.
+  if (pendingNativeSettlements.has(runId)) return;
+  function attempt() {
+    try {
+      if (!runOutcomeStale(runtimeTask(task.id), runId)) settle();
+      pendingNativeSettlements.delete(runId);
+    } catch {
+      if (!pendingNativeSettlements.has(runId)) {
+        logger.warn(`[scheduler] Task ${task.id} settlement pending, will retry without redelivery`);
+        pendingNativeSettlements.set(runId, attempt);
+      }
+    }
+  }
+  attempt();
+}
+
+function recordDispatchFailure(task: ScheduledTask, context: ScheduleExecutionContext, error: unknown): void {
+  if (runOutcomeStale(runtimeTask(task.id), context.runId)) return;
+  const msg = error instanceof Error ? error.message : String(error);
+  if (context.trigger === 'scheduler') logger.error(`[scheduler] Task "${task.name}" failed: ${msg}`);
+  const result = markRuntimeRun(task.id, false, msg, undefined, context.runId, { nativePendingLog: context.nativePendingLog });
+  const fresh = runtimeTask(task.id) ?? task;
+  if (fresh.lastStatus === 'deferred') return;
+  emitFailureAlertIfNeeded(fresh, result);
+  cleanupIfTaskWasAutoRemoved(task);
+  dashboardEventBus.publish({
+    type: 'schedule.fired',
+    body: { id: task.id, runAt: Date.now(), status: 'error', error: msg },
+  });
+  emitScheduleFiredHook(task, 'error', error, context.runId);
+}
+
 /** Dispatch one already-claimed run and route its outcome into settlement.
  *  Shared by the normal tick and the deferred-retry branch so both paths use
  *  the same error/failure-alert/event behaviour. */
@@ -2733,28 +2912,11 @@ function runClaimedExecution(
   executionContext: ScheduleExecutionContext,
 ): void {
   if (executeCallback) {
-    const taskId = claimedTask.id;
     const admission = executeCallback(claimedTask, executionContext)
-      .then(outcome => recordDispatchOutcome(claimedTask, executionContext, outcome))
-      .catch(err => {
-        if (runOutcomeStale(runtimeTask(taskId), executionContext.runId)) return;
-        logger.error(`[scheduler] Task "${claimedTask.name}" failed: ${err.message}`);
-        const runResult = markRuntimeRun(taskId, false, err.message, undefined, executionContext.runId);
-        const freshTask = runtimeTask(taskId) ?? claimedTask;
-        if (freshTask.lastStatus === 'deferred') return;
-        emitFailureAlertIfNeeded(freshTask, runResult);
-        cleanupIfTaskWasAutoRemoved(claimedTask);
-        dashboardEventBus.publish({
-          type: 'schedule.fired',
-          body: {
-            id: taskId,
-            runAt: Date.now(),
-            status: 'error',
-            error: err instanceof Error ? err.message : String(err),
-          },
-        });
-        emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
-      });
+      .then(outcome => settleDispatch(claimedTask, executionContext.runId,
+        () => recordDispatchOutcome(claimedTask, executionContext, outcome)))
+      .catch(err => settleDispatch(claimedTask, executionContext.runId,
+        () => recordDispatchFailure(claimedTask, executionContext, err)));
     inFlightScheduleAdmissions.add(admission);
     void admission.finally(() => { inFlightScheduleAdmissions.delete(admission); });
     return;
@@ -2774,14 +2936,15 @@ function runClaimedExecution(
  * Plan which enabled CRON tasks need their `nextRunAt` recomputed after the
  * effective schedule timezone changed. CRON is the only tz-dependent kind
  * (wall-clock); `interval` is a relative period and `once` is a fixed instant,
- * so both are skipped. `computeNextRun()` returns the next FUTURE occurrence,
- * so applying these updates never causes an immediate or duplicate fire.
+ * so both are skipped. Runtime callers also adopt a new zone for an unchanged
+ * due instant, allowing the normal catch-up and missed-run logic to decide.
  * Pure (no store writes) → unit-testable; tick() applies the returned plan.
  */
 export function planCronRealign(
   tasks: ScheduledTask[],
   belongs: (t: ScheduledTask) => boolean = () => true,
   nowMs = Date.now(),
+  context?: CronRealignContext,
 ): Array<{ id: string; nextRunAt: string }> {
   const updates: Array<{ id: string; nextRunAt: string }> = [];
   for (const task of tasks) {
@@ -2791,8 +2954,17 @@ export function planCronRealign(
     // realign must not move it back onto the regular cron grid inside it.
     const closingRetryAt = task.untilDone?.status === 'open' ? task.untilDone.finalRetryAt : undefined;
     if (closingRetryAt && nowMs < Date.parse(closingRetryAt)) continue;
-    const next = computeNextRun(task.parsed);
-    if (next && next !== task.nextRunAt) updates.push({ id: task.id, nextRunAt: next });
+    // A spring gap can put the original plan off-grid. It is still
+    // authoritative in its own zone, even across a restart.
+    if (context && !task.nextRunAt && context.mode === 'startup') continue;
+    if (context && task.nextRunAt && Number.isFinite(Date.parse(task.nextRunAt))
+      && task.nextRunTimeZone === context.timezone) continue;
+    const next = context && keepCronPlan(task, context, nowMs)
+      ? task.nextRunAt : computeNextRun(task.parsed, undefined, context?.timezone);
+    // Adopt the new zone even when a shared instant or startup catch-up stays put.
+    if (next && (next !== task.nextRunAt || context)) {
+      updates.push({ id: task.id, nextRunAt: next });
+    }
   }
   return updates;
 }
@@ -2800,21 +2972,42 @@ export function planCronRealign(
 /** Persist a realign plan AND publish `schedule.updated` per task so the
  *  dashboard aggregator + open web tabs reflect the new nextRunAt (a bare
  *  scheduleStore.updateTask inside the daemon does not reach them on its own). */
-function applyCronRealign(updates: Array<{ id: string; nextRunAt: string }>): void {
+function applyCronRealign(tasks: ScheduledTask[], context: CronRealignContext, now: number): void {
+  const updates = planCronRealign(tasks, task =>
+    taskBelongsToThisDaemon(task) && !(durableScheduleGate && finiteRepeatTimes(task)), now, context);
+  const retries = new Map(pendingCronRealigns);
+  pendingCronRealigns.clear();
+  if (!updates.length) return;
+  const originals = new Map(tasks.map(task => [task.id, task]));
   for (const u of updates) {
-    mutateRuntimeTask(u.id, task => ({ ...task, nextRunAt: u.nextRunAt }));
-    dashboardEventBus.publish({ type: 'schedule.updated', body: { id: u.id, patch: { nextRunAt: u.nextRunAt } } });
+    const original = originals.get(u.id)!;
+    const retry = retries.get(u.id);
+    const nextRunAt = retry && retry.timezone === context.timezone && retry.schedule === original.schedule
+      && retry.previous === original.nextRunAt && retry.previousZone === original.nextRunTimeZone
+      ? retry.nextRunAt : u.nextRunAt;
+    try {
+      mutateRuntimeTask(u.id, task => ({ ...task, nextRunAt, nextRunTimeZone: context.timezone }));
+    } catch (err) {
+      pendingCronRealigns.set(u.id, { timezone: context.timezone, schedule: original.schedule,
+        previous: original.nextRunAt, previousZone: original.nextRunTimeZone, nextRunAt });
+      logger.warn(`[scheduler] cannot realign task ${u.id}, will retry next tick: ${err}`);
+      continue;
+    }
+    dashboardEventBus.publish({ type: 'schedule.updated', body: { id: u.id, patch: { nextRunAt } } });
   }
 }
 
-function settleInterruptedScheduleRun(task: ScheduledTask): void {
+type InterruptedRunOutcome = { success: true } | { success: false; error: string; nativePendingLog?: ScheduleRunLogEntry };
+
+function settleInterruptedScheduleRun(task: ScheduledTask, outcome?: InterruptedRunOutcome): void {
   if (!task.lastRunId) return;
   const runResult = markRuntimeRun(
     task.id,
-    false,
-    'schedule run interrupted by daemon restart',
+    outcome?.success ?? false,
+    outcome?.success ? undefined : outcome?.error ?? 'schedule run interrupted by daemon restart',
     undefined,
     task.lastRunId,
+    { nativePendingLog: outcome?.success ? undefined : outcome?.nativePendingLog },
   );
   emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
 }
@@ -2882,7 +3075,11 @@ export function runSchedulerTickNow(): Promise<void> {
   return run;
 }
 
-export function startScheduler(): void {
+export function startScheduler(options: {
+  /** A gateway that waits for delivery may already have durably recorded the
+   * exact run's receipt before its final task-state transaction. Never resend. */
+  interruptedRun?: (task: ScheduledTask) => InterruptedRunOutcome;
+} = {}): void {
   const startupTasks = runtimeTasks();
   for (const task of startupTasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
@@ -2918,7 +3115,10 @@ export function startScheduler(): void {
     }
     // 重启把在途任务对账为失败时，水印也可能在这一步跨过阈值——必须补发告警，
     // 否则 failureAlertSent 已落库而私信永不发出，此后持续真失败也不再 crossed。
-    settleInterruptedScheduleRun(task);
+    if (task.lastRunId) {
+      const outcome = options.interruptedRun?.(task);
+      settleDispatch(task, task.lastRunId, () => settleInterruptedScheduleRun(task, outcome));
+    }
   }
   // The local task commit and shared settlement are separate durable writes.
   // Re-publish recent terminal lifecycle state after a restart; exact runId
@@ -2939,8 +3139,8 @@ export function startScheduler(): void {
   // Ensure next_run_at exists for all enabled tasks
   for (const task of enabled) {
     if (!task.nextRunAt) {
-      const next = computeNextRun(task.parsed, task.lastRunAt);
-      if (next) mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt: next }));
+      const plan = computeRunPlan(task.parsed, task.lastRunAt);
+      if (plan.nextRunAt) mutateRuntimeTask(task.id, current => ({ ...current, ...plan }));
     }
   }
 
@@ -2948,25 +3148,37 @@ export function startScheduler(): void {
   // STOPPED (config/env edited during downtime), enabled cron tasks' persisted
   // FUTURE nextRunAt is stale (the live-change path in tick() couldn't catch it).
   // Recompute future-dated ones — idempotent when tz is unchanged (same next
-  // occurrence). Past-due values are left for tick()'s catch-up/fast-forward so
-  // a genuine missed run isn't silently dropped.
+  // occurrence). Preserve past-due values for catch-up. For native delivery,
+  // also rule out a stale instant from the old zone that just became due
+  // during downtime, before the live-change detector could see it.
   const startupNow = Date.now();
-  applyCronRealign(planCronRealign(
-    tasks,
-    t => taskBelongsToThisDaemon(t) && !(durableScheduleGate && finiteRepeatTimes(t))
-      && !!t.nextRunAt && new Date(t.nextRunAt).getTime() > startupNow,
-  ));
+  const timezone = scheduleTimeZone();
+  applyCronRealign(tasks, { timezone, mode: 'startup' }, startupNow);
   // Seed lastTickTz so the first tick doesn't redundantly re-align what we just did.
-  lastTickTz = scheduleTimeZone();
+  lastTickTz = timezone;
 
   // Run first tick shortly after startup, then on interval
-  setTimeout(() => { runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
+  initialTickTimer = setTimeout(() => { runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
   tickTimer = setInterval(() => {
     runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
   }, TICK_INTERVAL_MS);
 }
 
 export function stopScheduler(): void {
+  if (pendingCronRealigns.size) {
+    try {
+      const waiting = runtimeTasks().filter(task => pendingCronRealigns.has(task.id));
+      applyCronRealign(waiting, { timezone: scheduleTimeZone(), mode: 'live' }, Date.now());
+    } catch (err) {
+      logger.warn(`[scheduler] cannot save pending timezone changes at shutdown: ${err}`);
+    }
+    pendingCronRealigns.clear();
+  }
+  // Storage can recover between ticks. Give pending native receipts one
+  // final settlement attempt while their authority store is still open.
+  for (const retry of pendingNativeSettlements.values()) retry();
+  pendingNativeSettlements.clear();
+  if (initialTickTimer) { clearTimeout(initialTickTimer); initialTickTimer = null; }
   if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
   logger.info('[scheduler] Stopped');
 }
@@ -3034,6 +3246,8 @@ export function addTask(params: {
   /** Opt-in owner notifications. */
   notify?: ScheduleNotifyEvent[];
 }, audit?: {
+  /** Gateway-only group authorization, derived from trusted connection state. */
+  nativeGroupRevision?: string;
   /** Server-authoritative live turn that created this direct task (never from a
    *  request body). Recorded in the authority row's target_turn_id column only —
    *  not in the task JSON — and counted against maxTasksPerTurn. */
@@ -3072,8 +3286,8 @@ export function addTask(params: {
     repeat: params.repeat,
     nowMs: Date.now(),
   });
-  const nextRunAt = computeNextRun(parsed) ?? undefined;
-  if (parsed.kind !== 'once' && nextRunAt === undefined) {
+  const plan = computeRunPlan(parsed);
+  if (parsed.kind !== 'once' && plan.nextRunAt === undefined) {
     throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
   }
   const executionPosition: ScheduleExecutionPosition = params.executionPosition
@@ -3113,6 +3327,7 @@ export function addTask(params: {
   const scope: 'thread' | 'chat' = executionPosition === 'topic' || executionPosition === 'task' ? 'thread' : 'chat';
   const task = scheduleStore.createTask({
     id: params.id,
+    nativeGroupRevision: audit?.nativeGroupRevision,
     preconditionRef: params.preconditionRef,
     calendar,
     calendarDayType,
@@ -3137,7 +3352,7 @@ export function addTask(params: {
     creatorLarkAppId: params.creatorLarkAppId,
     owner: params.owner,
     ownerAccess: params.owner.kind === 'human' && params.ownerAccess === 'talk' ? 'talk' : undefined,
-    nextRunAt,
+    ...plan,
     repeat: params.repeat,
     // Delivery shape is now expressed by scope/rootMessageId. Persist only the
     // local-vs-chat distinction; schedule-store also normalizes legacy values.
@@ -3215,8 +3430,8 @@ export function commitDelegatedTask(input: {
     || (input.control.runScopes ?? []).length !== 0
     || input.control.selfManage !== false
   ))) throw new Error('delegated_schedule_controller_binding_invalid');
-  const nextRunAt = computeNextRun(parsed) ?? undefined;
-  if (parsed.kind !== 'once' && nextRunAt === undefined) {
+  const plan = computeRunPlan(parsed);
+  if (parsed.kind !== 'once' && plan.nextRunAt === undefined) {
     throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
   }
   const createdAt = new Date().toISOString();
@@ -3248,7 +3463,7 @@ export function commitDelegatedTask(input: {
     ownerUnionId: undefined,
     enabled: true,
     createdAt,
-    nextRunAt,
+    ...plan,
     repeat: params.repeat,
     deliver: 'origin',
     silent: params.silent === true ? true : undefined,
@@ -3318,12 +3533,25 @@ export function removeTask(id: string, expectedFingerprint?: string): boolean {
         : scheduleStore.removeTask(id, undefined, expectedFingerprint));
   if (removed && task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   if (removed && appId && authorityStore?.isInitialized(appId)) {
-    scheduleStore.removeAuthoritativeTaskProjection(id, appId);
+    try {
+      scheduleStore.removeAuthoritativeTaskProjection(id, appId);
+    } catch (error) {
+      if (!task.nativeGroupRevision) throw error;
+      // The gateway has already committed the tombstone. A damaged projection
+      // must not prevent history cleanup or keep an in-flight callback alive.
+      logger.warn(`[scheduler] Cannot remove stale projection of task ${id}`);
+    }
   }
   if (removed) {
     cleanupRemovedTaskSidecars(task);
   }
   return removed;
+}
+
+function resumePlan(task: ScheduledTask) {
+  if (durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt) return { nextRunAt: task.nextRunAt };
+  const closing = untilDoneResumeNextRunAt(task, Date.now());
+  return closing ? { nextRunAt: closing } : computeRunPlan(task.parsed);
 }
 
 export function enableTask(id: string, expectedFingerprint?: string): boolean {
@@ -3345,19 +3573,17 @@ export function enableTask(id: string, expectedFingerprint?: string): boolean {
     }
     return scheduleStore.updateTask(id, {}, undefined, expectedFingerprint);
   }
-  const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
-    ? task.nextRunAt
-    : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
+  const plan = resumePlan(task);
   if (!authorityStore) {
     const updates = {
-      enabled: true as const, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
+      enabled: true as const, disabledReason: undefined, ...plan, manualRunRequested: undefined,
     };
     if (expectedFingerprint === undefined) scheduleStore.updateTask(id, updates);
     else scheduleStore.updateTask(id, updates, undefined, expectedFingerprint);
     return true;
   }
   mutateRuntimeTask(id, current => ({ ...current,
-    enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined,
+    enabled: true, disabledReason: undefined, ...plan,
     manualRunRequested: undefined }), undefined, expectedFingerprint);
   return true;
 }
@@ -3724,17 +3950,18 @@ export function runNow(id: string): { ok: boolean; error?: string } {
   // Bump lastRunAt + nextRunAt synchronously so the upcoming 30s tick won't
   // re-fire the same task while this manual run is still in flight.
   const executionContext = createExecutionContext('dashboard');
-  const next = computeNextRun(task.parsed, executionContext.startedAt);
+  const plan = computeRunPlan(task.parsed, executionContext.startedAt);
   const legacyClaim = !authorityStore ? scheduleStore.claimRun(id, {
     lastRunAt: executionContext.startedAt,
-    nextRunAt: next ?? undefined,
+    ...plan,
     lastRunId: executionContext.runId,
   }, undefined, { allowDisabled: true }) : undefined;
   const claimedTask = legacyClaim
     ? (legacyClaim.ok ? legacyClaim.task : undefined)
     : mutateRuntimeTask(id, current => current.lastStatus === 'running'
       ? undefined : { ...current, lastRunAt: executionContext.startedAt,
-        nextRunAt: next ?? undefined, lastRunId: executionContext.runId,
+        ...plan, lastRunId: executionContext.runId,
+        ...(current.nativeGroupRevision ? { nativeRunTrigger: 'dashboard' as const } : {}),
         lastStatus: 'running', lastError: undefined, lastDeliveryError: undefined,
         manualRunAuthorization: !current.enabled
           ? { runId: executionContext.runId, turnIds: [] } : undefined,
@@ -3756,20 +3983,10 @@ function dispatchClaimedRun(
   executionContext: ScheduleExecutionContext,
 ): void {
   void Promise.resolve().then(() => executeCallback!(claimedTask, executionContext)).then(
-    outcome => recordDispatchOutcome(claimedTask, executionContext, outcome),
-    err => {
-      if (runOutcomeStale(runtimeTask(claimedTask.id), executionContext.runId)) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      const runResult = markRuntimeRun(claimedTask.id, false, msg, undefined, executionContext.runId);
-      if (runtimeTask(claimedTask.id)?.lastStatus === 'deferred') return;
-      emitFailureAlertIfNeeded(runtimeTask(claimedTask.id) ?? claimedTask, runResult);
-      cleanupIfTaskWasAutoRemoved(claimedTask);
-      dashboardEventBus.publish({
-        type: 'schedule.fired',
-        body: { id: claimedTask.id, runAt: Date.now(), status: 'error', error: msg },
-      });
-      emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
-    },
+    outcome => settleDispatch(claimedTask, executionContext.runId,
+      () => recordDispatchOutcome(claimedTask, executionContext, outcome)),
+    err => settleDispatch(claimedTask, executionContext.runId,
+      () => recordDispatchFailure(claimedTask, executionContext, err)),
   );
 }
 
@@ -3792,24 +4009,23 @@ export function setEnabled(id: string, enabled: boolean): { ok: boolean; error?:
     && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) {
     return { ok: false, error: 'schedule_repeat_completed' };
   }
+  const nativeChange = task.nativeGroupRevision ? { nativeControlRevision: randomUUID() } : {};
   if (enabled) {
-    const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
-      ? task.nextRunAt
-      : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
+    const plan = resumePlan(task);
     if (!authorityStore) {
       scheduleStore.updateTask(id, {
-        enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
+        enabled: true, disabledReason: undefined, ...plan, manualRunRequested: undefined,
       });
     } else {
-      mutateRuntimeTask(id, current => ({ ...current,
-        enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined,
+      mutateRuntimeTask(id, current => ({ ...current, ...nativeChange,
+        enabled: true, disabledReason: undefined, ...plan,
         manualRunRequested: undefined }));
     }
   } else {
     if (!authorityStore) {
       scheduleStore.updateTask(id, { enabled: false, disabledReason: 'manual', manualRunRequested: undefined });
     } else {
-      mutateRuntimeTask(id, current => ({ ...current,
+      mutateRuntimeTask(id, current => ({ ...current, ...nativeChange,
         enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }));
     }
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
@@ -3924,7 +4140,7 @@ export function updateTask(
      *  claimant agreed to run the task as it was, not as edited. */
     creator?: { openId: string; unionId: string };
   },
-  options: { deferEvent?: boolean } = {},
+  options: { deferEvent?: boolean; nativeGroupRevision?: string } = {},
 ): {
   ok: boolean;
   error?: string;
@@ -4173,13 +4389,15 @@ export function updateTask(
       && Date.parse(parsed.runAt) > Date.parse(task.untilDone.deadline)) {
       return { ok: false, error: 'until_done_deadline_before_first_run' };
     }
-    const next = computeNextRun(parsed);
-    if (parsed.kind !== 'once' && next === null) {
+    const plan = computeRunPlan(parsed);
+    if (parsed.kind !== 'once' && !plan.nextRunAt) {
       return { ok: false, error: `invalid_schedule: cannot compute next run for '${updates.schedule}'` };
     }
     patch.schedule = updates.schedule;
     patch.parsed = parsed;
-    patch.nextRunAt = next ?? undefined;
+    patch.nextRunAt = plan.nextRunAt;
+    patch.nextRunTimeZone = plan.nextRunTimeZone;
+    patch.cronFoldClaims = undefined;
     patch.manualRunRequested = undefined;
   }
 
@@ -4194,7 +4412,9 @@ export function updateTask(
       previousRunAs = { ownerOpenId: current.ownerOpenId, ownerUnionId: current.ownerUnionId,
         runAsClaim: current.runAsClaim, ownerAccess: current.ownerAccess };
     }
-    return { ...current, ...patch, ...creatorPatch };
+    return { ...current, ...patch, ...creatorPatch,
+      ...(options.nativeGroupRevision
+        ? { nativeGroupRevision: options.nativeGroupRevision, nativeControlRevision: randomUUID() } : {}) };
   })) {
     return { ok: false, error: 'not_found' };
   }

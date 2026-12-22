@@ -193,8 +193,12 @@ describe('ci-binary-trigger path classification', () => {
     ['src/core/botmux-wrapper.ts', 'standalone-runtime-and-musl'],
     ['src/core/plugins/service-manager.ts', 'standalone-runtime-and-musl'],
     ['src/utils/pty.ts', 'native-loaders-and-embedded-assets'],
-    ['src/adapters/backend/pty-backend.ts', 'native-loaders-and-embedded-assets'],
-    ['src/cli/pty-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/adapters/backend/hc-backend.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/terminal-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/hc-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-prebuilt.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-prebuilt-manifest.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-embedded-asset.ts', 'native-loaders-and-embedded-assets'],
     ['src/cli/screenshot-smoke.ts', 'native-loaders-and-embedded-assets'],
     ['src/utils/screenshot-renderer.ts', 'native-loaders-and-embedded-assets'],
     ['src/utils/darwin-libproc.ts', 'native-loaders-and-embedded-assets'],
@@ -1367,7 +1371,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       'src/config/foo.ts',
       'src/utils/logger.ts',
       'src/core/worker-pool.ts',
-      'src/adapters/backend/pty-backend.ts',
+      'src/adapters/backend/hc-backend.ts',
       'src/adapters/backend/sandbox.ts',
       'src/index-daemon.ts',
       'src/standalone-entry.ts',
@@ -1629,7 +1633,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     expect(result.bunPartitionTests).not.toContain('test/companion-types-only.test.ts');
   });
 
-  it('auto-falls back to full on high fan-out (>120 tests), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
+  it('auto-falls back to full on high fan-out (over the cap), deleted src/allowlist test, untraceable src, or unreadable allowlist', () => {
     const root = makeTempDir('vitest-fanout-');
     writeRel(root, 'src/dashboard/shared-hub.ts', 'export const hub = 1;\n');
     writeRel(root, 'src/dashboard/orphan.ts', 'export const orphan = 1;\n');

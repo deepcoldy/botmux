@@ -33,6 +33,9 @@ function formatRecord(record: TurnSendLedgerInspection): string {
   if (record.state === 'completed') {
     return `${head}\n  已完成: ${record.messageId} (${new Date(record.deliveredAtMs).toISOString()})`;
   }
+  if (record.state === 'rejected') {
+    return `${head}\n  已明确拒绝（未投递）: ${new Date(record.rejectedAtMs).toISOString()}`;
+  }
   if (record.state === 'in_flight') {
     return `${head}\n  第 ${record.inFlightStep}/${record.stepCount} 块响应未知，已确认 ${record.completedSteps} 块，目标 ${record.target}`;
   }
@@ -122,7 +125,7 @@ export async function runTurnSendLedgerCommand(
       const key = { larkAppId: matches[0].larkAppId, sessionId, turnId };
       const resolved = await ledger.resolveUnknownStep(key, outcome);
       logger.warn(`[turn-send-ledger] operator resolved ${sessionId}/${turnId} app=${key.larkAppId} outcome=${outcome}`);
-      if (resolved.state !== 'completed' && resolved.completedSteps < resolved.stepCount) {
+      if (resolved.state === 'incomplete' || resolved.state === 'in_flight') {
         out(`已记录人工判定；重新执行原 botmux send --response-kind final，将从第 ${resolved.completedSteps + 1}/${resolved.stepCount} 块继续。`);
       } else {
         out('已记录人工判定；重新执行原 botmux send --response-kind final，以完成 ledger 和 Typing reaction 收尾。');

@@ -67,6 +67,7 @@ vi.mock('../src/services/session-store.js', () => ({
   getSession: vi.fn(),
 }));
 
+const stopActiveWorkerTurnMock = vi.fn();
 const sendWorkerSessionInputMock = vi.fn();
 const sendKimiCacheExpiryAutoCompactSettingMock = vi.fn(() => true);
 const isSessionTransferringMock = vi.fn(() => false);
@@ -106,6 +107,7 @@ vi.mock('../src/core/worker-pool.js', async () => {
   cancelQueuedWorkerTurn: vi.fn(async () => 'queued_removed'),
   forkWorker: vi.fn(),
   sendWorkerInput: vi.fn(),
+  stopActiveWorkerTurn: (...args: unknown[]) => stopActiveWorkerTurnMock(...args),
   sendWorkerSessionInput: (...args: any[]) => sendWorkerSessionInputMock(...args),
   killWorker: vi.fn(),
   closeSession: vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false })),
@@ -195,6 +197,8 @@ vi.mock('../src/global-config.js', () => {
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { codexAppDetailsButton, deferCodexAppDetails, finalizeCotMessage } from '../src/im/lark/cot-message.js';
+import { getBotClient } from '../src/bot-registry.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { persistStreamCardState } from '../src/core/session-manager.js';
@@ -337,6 +341,30 @@ describe('stop_turn card action', () => {
       expect(sendWorkerSessionInputMock).toHaveBeenCalledWith(ds, { type: 'term_action', key: 'ctrlc' });
       expect(result.card).toBeUndefined();
       expect(update).toHaveBeenCalled();
+    } finally { read.mockRestore(); update.mockRestore(); }
+  });
+
+  it.each(['unsupported', 'unknown', 'finished', 'stopped'])('uses the provider terminal for remote Stop (%s)', async outcome => {
+    const { TurnReplyCardStore } = await import('../src/services/turn-reply-card.js');
+    const replyCards = await import('../src/core/turn-reply-card.js');
+    const ds = makeDs({ replyCardRunningTurnId: 'om_running', sessionOverrides: { cliId: 'remote-runner' } });
+    ds.activeTurnControls = { worker: ds.worker, steer: false, interrupt: outcome !== 'unsupported' };
+    const read = vi.spyOn(TurnReplyCardStore.prototype, 'read').mockReturnValue({
+      messageId: 'om_clicked', phase: 'working', finalDelivered: false,
+    } as any);
+    const update = vi.spyOn(replyCards, 'updateTurnReplyCard').mockResolvedValue(undefined);
+    stopActiveWorkerTurnMock.mockReset().mockResolvedValue({ outcome, turnId: 'om_running' });
+    try {
+      const data = actionData('stop_turn');
+      data.action.value.reply_card_turn_id = 'om_running';
+      data.action.value.reply_card_attempt = 2;
+      const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+      expect(result.toast.type).toBe(outcome === 'stopped' ? 'success' : 'warning');
+      if (outcome === 'unsupported') expect(stopActiveWorkerTurnMock).not.toHaveBeenCalled();
+      else expect(stopActiveWorkerTurnMock).toHaveBeenCalledWith(ds, expect.any(Number), expect.any(Number),
+        { turnId: 'om_running', dispatchAttempt: 2 });
+      expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
     } finally { read.mockRestore(); update.mockRestore(); }
   });
 
@@ -1443,6 +1471,40 @@ describe('Advisor picker settings (bots.json claudeAdvisorButton / claudeAdvisor
   });
 });
 
+describe('Codex App details card action', () => {
+  beforeEach(() => { vi.mocked(getBot).mockReturnValue(botWith({ cotEnabled: false })); });
+  afterEach(() => { vi.mocked(getBot).mockReturnValue(botWith({})); });
+  it('requires a current authorized click and sends only one native bubble after completion', async () => {
+    expect(sensitiveCardActionMeta('open_execution_details')).toBeDefined();
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex-app' }, currentTurnId: 'om_task', streamCardNonce: 'abc' });
+    const request = vi.fn(async () => ({ code: 0, data: { cot_id: 'cot1', message_id: 'om_native' } }));
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    deferCodexAppDetails(ds, { type: 'thinking_update', turnId: 'om_task', entries: [
+      { kind: 'tool_call', id: 't', name: 'shell', args: '{"command":"bun test"}' },
+    ] });
+    finalizeCotMessage(ds, 'om_task', 'completed');
+    ds.currentTurnId = undefined;
+    const token = codexAppDetailsButton(ds)!.token;
+    const data = actionData('open_execution_details');
+    Object.assign(data.action.value, { detail_token: token, card_nonce: 'abc' });
+    Object.assign(data.context, { open_chat_id: ds.chatId, open_message_id: ds.streamCardId });
+    const click = (payload = data) => handleCardAction(payload, depsWith(ds), LARK_APP_ID);
+    vi.mocked(canOperate).mockReturnValue(false);
+    await click();
+    vi.mocked(canOperate).mockReturnValue(true);
+    for (const changes of [{ session_id: 'other' }, { card_nonce: 'other' }, { detail_token: 'other' }]) {
+      await click({ ...data, action: { value: { ...data.action.value, ...changes } } });
+    }
+    for (const changes of [{ open_chat_id: 'other' }, { open_message_id: 'other' }]) {
+      await click({ ...data, context: { ...data.context, ...changes } });
+    }
+    expect(request).not.toHaveBeenCalled();
+    await Promise.all([click(), click()]);
+    await vi.waitFor(() => expect(JSON.stringify(request.mock.calls)).toContain('RUN_FINISHED'));
+    expect(request.mock.calls.filter((args: any[]) => args[0].method === 'POST')).toHaveLength(1);
+  });
+});
+
 describe('run_card_command card action', () => {
   beforeEach(() => {
     vi.mocked(pool.streamingCardCommandButtonsFor).mockReset()
@@ -2042,6 +2104,17 @@ describe('live card rendering of command buttons and the apply-now effort note',
     commandButtons: [{ label: ADVISOR.label, digest: streamingCardCommandDigest(ADVISOR) }],
     ...extra,
   });
+
+  it('shows an opaque execution details button on the idle Codex App card only', () => {
+    const details = { token: 'opaque', count: 3 };
+    const offered = (cli: string, adopt = false) => buttons(build({ cli, adopt, usage: usage({ executionDetails: details }) }))
+      .filter(b => b.value?.action === 'open_execution_details');
+    for (const cli of ['codex', 'traex', 'claude-code']) expect(offered(cli)).toHaveLength(0);
+    expect(offered('codex-app', true)).toHaveLength(0);
+    expect(offered('codex-app')).toHaveLength(1);
+    expect(offered('codex-app')[0].value).toMatchObject({ detail_token: 'opaque', card_nonce: 'nonce', session_id: SID });
+    expect(offered('codex-app')[0].text.content).toContain(String(details.count));
+  });
   const HIDDEN = ['output', 'compact', 'stop', 'substitute'];
 
   it('classic layout: the command button sits before close and carries no command text', () => {
@@ -2060,6 +2133,9 @@ describe('live card rendering of command buttons and the apply-now effort note',
     const card = build({ folded: true, usage: usage(), hidden: HIDDEN });
     const primary = card.elements.find((e: any) => e.tag === 'action' && e.layout === 'flow');
     expect(primary.actions.map((b: any) => b.value?.action ?? 'terminal')).toEqual(['terminal', 'run_card_command', 'restart', 'close']);
+    // The terminal entry is the first primary button and keeps the compact label.
+    expect(primary.actions[0].text.content).toBe('🖥️ 终端');
+    expect(primary.actions[0].type).toBe('primary');
   });
 
   it('renders no command button without configured buttons or for an adopted pane', () => {
@@ -2145,7 +2221,8 @@ describe('live card rendering of command buttons and the apply-now effort note',
     it('folded layout: the picker opens the more-actions panel even when nothing else is in it', () => {
       const hidden = [...HIDDEN, 'writeLink'];
       const panelOf = (card: any) => card.elements.find((e: any) => e.tag === 'collapsible_panel');
-      // Nothing else would open the panel on this card.
+      // The terminal button lives in the primary row, so hiding output/writeLink
+      // leaves the panel empty on a card without the advisor picker.
       expect(panelOf(build({ folded: true, usage: { context: null, tokens: null }, hidden }))).toBeUndefined();
       const panel = panelOf(build({ folded: true, usage: picker(), hidden }));
       expect(advisorSelects(panel)).toHaveLength(1);

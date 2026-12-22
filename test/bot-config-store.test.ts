@@ -966,7 +966,7 @@ describe('bot-config store', () => {
   });
 
   it.each([undefined, 'reject', 'trusted-egress'])('network policy with proxyMode %s persists atomically; clear restores legacy network', async proxyMode => {
-    const { registry, store } = await loaded({ sandbox: true, backendType: 'pty', sandboxNetwork: false });
+    const { registry, store } = await loaded({ sandbox: true, backendType: 'tmux', sandboxNetwork: false });
     const spec = store.findConfigField('sandboxNetworkPolicy')!;
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, ...(proxyMode !== undefined ? { proxyMode } : {}) };
     expect(store.coerceConfigValue(spec, JSON.stringify(policy))).toMatchObject({ ok: true, value: policy });
@@ -980,8 +980,8 @@ describe('bot-config store', () => {
     expect((await store.applyConfigField('app_default', spec, policy)).ok).toBe(true);
     expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     expect(registry.getBot('app_default').config.sandboxNetworkPolicy).toEqual(policy);
-    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'tmux')).toMatchObject({ ok: false });
-    expect(readConfig().backendType).toBe('pty');
+    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'riff')).toMatchObject({ ok: false });
+    expect(readConfig().backendType).toBe('tmux');
     expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
     expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     expect(readConfig().sandboxNetwork).toBe(false);
@@ -989,13 +989,12 @@ describe('bot-config store', () => {
 
   it.runIf(process.platform === 'linux')('judges a network policy on the backend new sessions launch on (daemon default when not overridden)', async () => {
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
-    // No override: new sessions run on the daemon default (tmux), where the
-    // worker refuses the policy. Saving must not report success.
+    // No override: new sessions run on the daemon default (tmux), which supports
+    // the controlled oncall launch wrapper just like hc.
     {
       const { store } = await loaded({ sandbox: true });
-      const result = await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy);
-      expect(result).toMatchObject({ ok: false, reason: expect.stringContaining('tmux 后端') });
-      expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
+      expect((await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy)).ok).toBe(true);
+      expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     }
     process.env.BACKEND_TYPE = 'pty';
     try {
@@ -1018,7 +1017,7 @@ describe('bot-config store', () => {
       expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     }
     // A local CLI on a daemon whose default backend is remote is paired back
-    // onto pty, so the policy is valid and saving succeeds.
+    // onto the local tmux default, so the policy is valid and saving succeeds.
     process.env.BACKEND_TYPE = 'riff';
     try {
       const { store } = await loaded({ sandbox: true, cliId: 'claude-code' });
@@ -1233,6 +1232,28 @@ describe('bot-config store', () => {
     expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
     expect(readConfig().codexCapacityRecovery).toBeUndefined();
     expect(registry.getBot('app_default').config.codexCapacityRecovery).toBeUndefined();
+  });
+
+  it('exposes listener-only transient recovery to botconfig and configuration snapshots', async () => {
+    const { registry, store } = await loaded({ cliId: 'codex' });
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBeUndefined();
+    const spec = store.findConfigField('codexListenerTransientRecovery')!;
+    expect(spec).toMatchObject({ kind: 'boolean', effect: 'immediate', clearable: true });
+    expect(store.getConfigSnapshot('app_default')).toMatchObject({ ok: true,
+      rows: expect.arrayContaining([{ key: spec.key, value: 'off', effect: 'immediate' }]) });
+    expect(store.coerceConfigValue(spec, 'on')).toEqual({ ok: true, value: true });
+    expect(store.coerceConfigValue(spec, 'off')).toEqual({ ok: true, value: false });
+    expect(store.coerceConfigValue(spec, 'sometimes').ok).toBe(false);
+    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
+    expect(readConfig().codexListenerTransientRecovery).toBe(true);
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBe(true);
+    expect(store.getConfigSnapshot('app_default')).toMatchObject({ ok: true,
+      rows: expect.arrayContaining([{ key: spec.key, value: 'on', effect: 'immediate' }]) });
+    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).not.toBe(true);
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig().codexListenerTransientRecovery).toBeUndefined();
+    expect(registry.getBot('app_default').config.codexListenerTransientRecovery).toBeUndefined();
   });
 
   it('defaults the delivered-final failure-notice opt-in off and round-trips only an explicit true', async () => {
@@ -2037,6 +2058,21 @@ describe('bot-config store', () => {
     expect(readConfig().cotEnabled).toBeUndefined();
   });
 
+  it('switches Codex App progress detail without changing existing tool visibility preferences', async () => {
+    const { registry, store } = await loaded({ thinkingCardToolResult: false, replyCardShowTools: false });
+    const spec = store.findConfigField('codexAppProgress')!;
+    expect(store.coerceConfigValue(spec, 'verbose').ok).toBe(false);
+    expect(store.coerceConfigValue(spec, 'compact')).toMatchObject({ ok: true, value: 'compact' });
+    expect(await store.applyConfigField('app_default', spec, 'detailed')).toMatchObject({ ok: true, oldText: 'compact' });
+    expect(readConfig()).toMatchObject({ codexAppProgress: 'detailed', thinkingCardToolResult: false, replyCardShowTools: false });
+    expect(registry.getBot('app_default').config.codexAppProgress).toBe('detailed');
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBe('detailed');
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true, newText: 'compact' });
+    expect(readConfig().codexAppProgress).toBeUndefined();
+    writeConfig({ codexAppProgress: 'invalid' });
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBeUndefined();
+  });
+
   it('defaultOn boolean (replyCardShowTools): inverted persistence — only explicit false is written', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('replyCardShowTools')!;
@@ -2771,6 +2807,24 @@ describe('bot-config store', () => {
     expect(readConfig()).toMatchObject({ promptInjection: 'none', sandbox: 'oncall' });
   });
 
+  it('accepts scratch for a zero-injection Doubao Bot using global ACP', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
+      sessionEnv: { set: { DOUBAO_BOTMUX_TRANSPORT: 'acp' } },
+    }));
+    try {
+      const { registry } = await loaded({ cliId: 'doubao', promptInjection: 'none' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      expect(await sandboxStore.updateBotSandboxMode('app_default', 'scratch')).toMatchObject({ ok: true, sandbox: 'scratch' });
+      expect(readConfig().sandbox).toBe('scratch');
+      expect(registry.getBot('app_default').config.sandbox).toBe('scratch');
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
   it('repair exit: a stored zero-injection cursor+scratch entry can leave scratch', async () => {
     await loaded({ cliId: 'cursor', promptInjection: 'none', sandbox: 'scratch' });
     const sandboxStore = await import('../src/services/sandbox-store.js');
@@ -3040,6 +3094,19 @@ describe('bot-config store', () => {
     expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
     expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBeUndefined();
     expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
+  });
+
+  it('stores the sessionKeyProof opt-in, applies it at once, and unsets to off', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('sessionkeyproof')!;
+    expect(spec.configKey).toBe('sessionKeyProof');
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'sessionKeyProof')?.on).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().sessionKeyProof).toBe(true);
+    expect(registry.getBot('app_default').config.sessionKeyProof).toBe(true);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('sessionKeyProof');
+    expect(registry.getBot('app_default').config.sessionKeyProof).toBeUndefined();
   });
 
   it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {

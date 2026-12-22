@@ -156,6 +156,10 @@ botmux auth wait --request-id <返回的请求ID> --json
 
 授权链接（设备码、OAuth 授权页）只发给发起人本人：谁打开谁确认，身份就授给谁。所以在群聊（含话题群）里，`/login` 的授权链接、`botmux auth request` 生成的链接都由 botmux 私聊发给本轮发起人，群里只回一句「已私聊你授权链接」，`auth request` 的结果里也不含 `authUrl`（返回 `delivery: "dm"`）；私聊发不出去时提示对方先私聊机器人发 `/login`，链接不会出现在群里。群聊里命令被拒时，拒绝文案也不再附设备码链接，而是提示发 `/login`。只有和发起人的单聊会直接回复链接。
 
+如果 `/login` 授权卡里有「粘贴回调链接」输入框，且浏览器授权后停在打不开的 `127.0.0.1` 页面，请复制地址栏里的完整链接，粘贴到原授权卡并点击「提交回调链接」。输入框最多接受 1000 个字符。请勿截断链接或将它发到群里。
+
+<img src="assets/oauth-loopback-card.png" width="420" alt="本机回调模式下的飞书授权卡示意图，底部为回调链接输入框和提交按钮">
+
 显式申请的用户态权限名也会与当前机器人配置的 `extraScopesFile` 用户权限清单核对。清单只用于校验名称，实际授权取决于所选应用已发布的权限和用户的应用可用范围。
 
 bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不会自动重放业务命令；写入超时或部分成功时，应先确认结果，避免重复创建或发送。
@@ -168,10 +172,11 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 - 远端后端、adopt、外部 app-server、普通 workflow 和无飞书通道的会话不使用应用绑定。daemon 启动的 v3 ephemeral 节点是下述唯一例外。
 - daemon 启动的 v3 ephemeral attempt 在 Bot 未显式关闭 `larkToolBinding` 且非 `apiOnly` 时安装同一受管入口。它的合成 sessionId 只进入 daemon 内存中的 attempt 专用身份注册表，不进入聊天 sessionStore；结束、取消或 worker 退出时注销并清理会话身份目录。`--as user` 只认 run 创建时认证冻结的 `chatBinding.ownerOpenId`，工作流来源不明或没有合法发起人时 fail-closed，不因 `larkUserOwnerFallback` 借用主人或宿主机身份；未授权或缺 scope 时，由原飞书会话中的发起人 `/login` 后重试该节点。
 - Linux 本机受管会话的 user 调用须通过当前执行的进程证明，覆盖标准 PTY/Tmux、daemon 注册的 v3 ephemeral attempt 与托管 RPC（如 Codex）。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
+- Bot 开启 `sessionKeyProof`（默认关闭，`/config set sessionKeyProof on`，即时生效）后，内核追溯不到会话进程的调用（nohup/setsid 后台任务、被改挂父进程的 Codex 子线程、进程扫描超时）凭本会话绑定文件里的访问密钥，按会话主体取 `lark-cli --as user`、`bytedcli`/codebase/git 凭据和 git 提交作者。同一 UID 的进程都能读取或替换任一会话的绑定文件，所以开启后同 UID 即同一信任域：任一会话里的进程都能以另一会话的当前主体取凭据。密钥随会话存活，跨 worker 代次和主体更换沿用，取到的始终是请求当时的会话主体；只有在途请求遇到代次变化时会被拒绝。`BOTMUX_AS` 指定他人仍须通过当前回合的进程证明，精确定时回合的 actor 查询也不接受密钥。
 
 ## 实现
 
-新会话启动时生成自己的工具入口和配置，记录当前 App ID、品牌与真实 lark-cli 路径。botmux 用已有执行权威确定当前请求者，并查询该用户在同一应用下的授权。会话入口的访问密钥绑定应用；Linux user 调用同时复用 `execution current` 的 socket 进程血缘检查，并在异步取得 token 后复核 turn、attempt 和 worker generation 等执行状态。旧轮后台进程及其新建子进程无法取得新轮用户凭证。机器触发的执行可在没有真人 actor 时使用该轮明确许可的工具委托身份。
+新会话启动时生成自己的工具入口和配置，记录当前 App ID、品牌与真实 lark-cli 路径。botmux 用已有执行权威确定当前请求者，并查询该用户在同一应用下的授权。会话入口的访问密钥绑定应用；Linux user 调用同时复用 `execution current` 的 socket 进程血缘检查，并在异步取得 token 后复核 turn、attempt 和 worker generation 等执行状态。旧轮后台进程及其新建子进程无法取得新轮用户凭证；开启 `sessionKeyProof` 的 bot 例外，持有会话密钥的进程按上文以会话主体取凭据。机器触发的执行可在没有真人 actor 时使用该轮明确许可的工具委托身份。
 
 工具启动前清除继承的旧应用/用户凭证变量，再注入本次 App ID、品牌及 bot 或 user 凭证。用户 token 不得跨应用使用；有发起人但无法核验的回合不会借用 owner 或机器默认账户，只有确认没有发起人的回合才按 `larkUserOwnerFallback` 使用 owner 自己的授权（见上文）。CLI 原有 stdout、stderr、退出码和工作目录保持。
 

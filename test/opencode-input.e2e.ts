@@ -14,7 +14,7 @@ import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { createOpenCodeAdapter } from '../src/adapters/cli/opencode.js';
 import { resolveCommand } from '../src/adapters/cli/registry.js';

@@ -16,8 +16,8 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args[0] === '__cli-identity-runner') args.shift();
   if (args.length === 1 && args[0] === '--git-actor-email') {
-    const { ipcPort, sessionId } = resolveBotmuxAncestorContext();
-    const { actor } = await resolveCurrentActor({ ipcPort, sessionId });
+    const { ipcPort, fallbackIpcPort, sessionId } = resolveBotmuxAncestorContext();
+    const { actor } = await resolveCurrentActor({ ipcPort, fallbackIpcPort, sessionId });
     process.stdout.write(actor.email);
     return;
   }

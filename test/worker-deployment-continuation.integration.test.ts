@@ -10,11 +10,18 @@ import { killProcessTree } from './helpers/process-tree.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { SessionController } from '../src/core/session-controller.js';
+import { SessionContractStore } from '../src/services/session-contract-store.js';
+import type { DaemonSession } from '../src/core/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-for (const backendType of ['pty', 'tmux'] as const) {
-for (const scenario of ['unfinished', 'completed', 'manual'] as const) {
-  if (scenario === 'manual' && backendType !== 'tmux') continue;
+for (const backendType of ['tmux'] as const) {
+for (const scenario of ['unfinished', 'completed', 'manual', 'opening', 'accepted', 'disconnected', 'superseded', 'unconfirmed'] as const) {
+  const opening = scenario === 'opening';
+  const superseded = scenario === 'superseded';
+  const unconfirmed = scenario === 'unconfirmed';
+  const contracted = scenario === 'accepted' || scenario === 'disconnected' || superseded || unconfirmed;
+  if ((contracted || opening || scenario === 'manual') && backendType !== 'tmux') continue;
   const completed = scenario === 'completed';
   const manual = scenario === 'manual';
   it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`${backendType}: ${scenario} work at the first restored prompt`, async () => {
@@ -68,6 +75,8 @@ setInterval(() => {}, 1000);
     chmodSync(fake, 0o755);
     const messages: WorkerToDaemon[] = [], logs: string[] = [];
     let child: ChildProcess | undefined;
+    let store: SessionContractStore | undefined;
+    const admissions: string[] = [];
     const wait = async (predicate: () => boolean) => {
       const deadline = Date.now() + 22_000;
       while (!predicate()) {
@@ -81,15 +90,65 @@ setInterval(() => {}, 1000);
           BOTMUX_TMUX_SOCKET: 'botmux',
           SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: randomUUID(), LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only' }),
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+      const sessionId = randomUUID();
+      const caller = { senderType: 'user', requestLarkAppId: 'app_test', requestUserOpenId: 'ou_original' } as const;
+      const init: Extract<DaemonToWorker, { type: 'init' }> = {
+        type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', cliId: 'codex',
+        cliPathOverride: fake, cliSessionId: nativeId, workingDir: dataDir, backendType,
+        prompt: opening ? 'original task: write a test' : '', resume: !opening, larkAppId: 'app_test', larkAppSecret: 'test-only',
+        ...(opening ? { turnId: 'om_original', queuedActivationToken: 'activation', trustedCaller: caller } : {
+          deploymentContinuation: { state: 'claimed', turnId: 'om_original', nativeSessionId: nativeId,
+            consumedAt: Date.now() - 1000, workerGeneration: 1, caller } }),
+      };
+      if (contracted) {
+        const ds = { larkAppId: 'app_test', chatId: init.chatId, cliReadyGeneration: 0, initConfig: init,
+          session: { sessionId, status: 'active', cliId: 'codex', larkAppId: 'app_test', backendType,
+            cliSessionId: nativeId, workerGeneration: 2, deploymentContinuation: init.deploymentContinuation },
+        } as unknown as DaemonSession;
+        store = new SessionContractStore(dataDir, ds.larkAppId);
+        const first = new SessionController({ ...ds }, store);
+        const old = first.bindWorker(1);
+        const source = first.bindRuntime('previous', old.worker, { backend: backendType, physicalId: 'old:1',
+          proof: 'process_start', nativeSessionId: nativeId });
+        const execution = first.admitInput('om_original');
+        store.bindQueuedExecution(first.ref, execution, source.ref);
+        store.apply(first.ref, { type: 'execution_phase', execution, runtime: source.ref, phase: 'accepted' });
+        if (scenario === 'disconnected') first.workerLost(old.worker);
+        store.close();
+        store = new SessionContractStore(dataDir, ds.larkAppId);
+        const controller = new SessionController(ds, store);
+        const bootstrap = controller.bindWorker(2);
+        init.sessionContract = bootstrap;
+        let replaced = false;
+        child.on('message', (msg: WorkerToDaemon) => {
+          if (msg.type === 'runtime_binding_started') {
+            const runtime = controller.reserveBinding(msg.bindingId, bootstrap.worker);
+            child!.send({ type: 'runtime_contract_reserved', bindingId: msg.bindingId, runtime, mayStart: true });
+          }
+          if (msg.type === 'runtime_binding') {
+            const runtime = controller.bindReportedRuntime(msg, bootstrap.worker);
+            if (msg.deploymentContinuationTurnId && unconfirmed) return; // lost host reply
+            if (msg.deploymentContinuationTurnId && superseded && !replaced) {
+              replaced = true;
+              const newer = controller.admitInput('om_new');
+              child!.send({ type: 'message', content: 'new request', turnId: newer.turnId, trustedCaller: caller,
+                sessionCommand: { version: 2, execution: newer } } satisfies DaemonToWorker);
+            }
+            const states = controller.store.executions(controller.ref);
+            const assignment = { type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: runtime.ref, mayExecute: true,
+              observerDecision: true, executions: states.filter(e => e.runtime?.runtimeId === runtime.ref.runtimeId).map(e => e.ref),
+              admissionStates: states.map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } satisfies DaemonToWorker;
+            child!.send(assignment);
+            if (msg.deploymentContinuationTurnId) child!.send(assignment);
+          }
+          if (msg.type === 'turn_execution_started' || msg.type === 'native_input_consumed') {
+            admissions.push(controller.ingest(msg, bootstrap.worker).kind);
+          }
+        });
+      }
       child.on('message', message => messages.push(message as WorkerToDaemon));
       child.stdout?.on('data', data => logs.push(data.toString())); child.stderr?.on('data', data => logs.push(data.toString()));
-      child.send({ type: 'init', sessionId: randomUUID(), chatId: 'oc_test', rootMessageId: 'om_root',
-        cliId: 'codex', cliPathOverride: fake, cliSessionId: nativeId, workingDir: dataDir,
-        backendType, prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only',
-        deploymentContinuation: { state: 'claimed', turnId: 'om_original', nativeSessionId: nativeId,
-          consumedAt: Date.now() - 1000, workerGeneration: 1,
-          caller: { senderType: 'user', requestLarkAppId: 'app_test', requestUserOpenId: 'ou_original' } },
-      } satisfies DaemonToWorker);
+      child.send(init);
       if (manual) {
         await wait(() => existsSync(started));
         child.send({ type: 'raw_input', content: '/clear' } satisfies DaemonToWorker);
@@ -103,13 +162,42 @@ setInterval(() => {}, 1000);
         await new Promise(resolve => setTimeout(resolve, 1000));
         expect(readFileSync(input, 'utf8')).toBe('/clear\r');
         expect(messages.some(message => message.type === 'native_input_consumed' && message.turnId === 'om_original')).toBe(false);
+      } else if (unconfirmed) {
+        await wait(() => messages.some(msg => msg.type === 'user_notify' && msg.kind === 'restart_interruption'));
+        expect(messages.filter(msg => msg.type === 'runtime_binding' && msg.deploymentContinuationTurnId).length).toBeGreaterThan(1);
+        expect(existsSync(input) ? readFileSync(input, 'utf8') : '').toBe('');
+      } else if (superseded) {
+        await wait(() => messages.some(msg => msg.type === 'native_input_consumed' && msg.turnId === 'om_new'));
+        const text = readFileSync(input, 'utf8');
+        expect(text).toContain('new request');
+        expect(text.match(/\x1b\[200~/g)).toHaveLength(1);
+        expect(messages.some(msg => msg.type === 'native_input_consumed' && msg.turnId === 'om_original')).toBe(false);
+        expect(messages.some(msg => msg.type === 'user_notify' && msg.kind === 'restart_interruption')).toBe(false);
       } else if (completed) {
         await new Promise(resolve => setTimeout(resolve, 1500));
         expect(existsSync(input) ? readFileSync(input, 'utf8') : '').toBe('');
       } else {
-        await wait(() => messages.some(message => message.type === 'native_input_consumed' && message.turnId === 'om_original'));
+        await wait(() => messages.some(message => (message.type === 'native_input_consumed'
+          || message.type === 'turn_input_rejected') && message.turnId === 'om_original'));
+        expect(messages.find(message => message.type === 'turn_input_rejected')).toBeUndefined();
+        if (contracted) {
+          // Repeated assignments and redraws must not submit a second note.
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          expect(admissions).toEqual(['current', 'current']);
+          const notifications = messages.filter(msg => msg.type === 'user_notify' && msg.kind === 'restart_interruption');
+          expect(notifications).toHaveLength(1);
+          expect(messages.indexOf(notifications[0])).toBeGreaterThan(messages.findIndex(msg => msg.type === 'native_input_consumed'));
+          const executions = store!.executions(init.sessionContract!.session);
+          expect(executions).toHaveLength(1);
+          expect(executions[0]).toMatchObject({ phase: 'accepted', ref: init.sessionContract!.executions![0].ref,
+            runtime: store!.read(init.sessionContract!.session)!.activeRuntime });
+        }
         const text = readFileSync(input, 'utf8');
-        expect(text).not.toContain('original task: write a test');
+        if (opening) {
+          expect(text).toContain('original task: write a test');
+          expect(messages).toContainEqual(expect.objectContaining({ type: 'native_input_consumed',
+            queuedActivationToken: 'activation', ordinaryInteractive: true }));
+        } else expect(text).not.toContain('original task: write a test');
         expect(text.match(/\x1b\[200~/g)).toHaveLength(1);
         expect(messages).toContainEqual(expect.objectContaining({ type: 'managed_turn_origin', turnId: 'om_original',
           trustedCaller: expect.objectContaining({ requestUserOpenId: 'ou_original' }) }));
@@ -117,6 +205,7 @@ setInterval(() => {}, 1000);
       }
     } finally {
       if (child) await killProcessTree(child);
+      store?.close();
       if (backendType === 'tmux') {
         const socket = join(tmuxRoot, `tmux-${process.getuid?.() ?? 0}`, 'botmux');
         try { execFileSync('tmux', ['-S', socket, 'kill-server'], { env: privateTmuxEnv(tmuxRoot), stdio: 'ignore' }); } catch { /* gone */ }

@@ -30,6 +30,13 @@ const mocks = vi.hoisted(() => ({
   replyMessage: vi.fn(async () => 'om_reply'),
   scanMultipleProjects: vi.fn(() => [] as Array<{ name: string; path: string; type: 'repo' | 'worktree'; branch: string }>),
   sendMessage: vi.fn(async () => 'om_join_seed'),
+  sendPrivateReply: vi.fn(async () => 'om_private_result'),
+  updateMessage: vi.fn<(appId: string, messageId: string, card: string) => Promise<void>>(async () => undefined),
+}));
+
+vi.mock('../src/core/private-reply.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/private-reply.js')>(),
+  sendPrivateReply: mocks.sendPrivateReply,
 }));
 
 vi.mock('../src/core/ask-broker.js', async () => ({
@@ -59,6 +66,7 @@ vi.mock('../src/im/lark/client.js', async () => {
     listChatMessages: mocks.listChatMessages,
     replyMessage: mocks.replyMessage,
     sendMessage: mocks.sendMessage,
+    updateMessage: mocks.updateMessage,
   };
 });
 
@@ -148,6 +156,8 @@ beforeEach(() => {
   mocks.replyMessage.mockResolvedValue('om_reply');
   mocks.scanMultipleProjects.mockReturnValue([]);
   mocks.sendMessage.mockResolvedValue('om_join_seed');
+  mocks.sendPrivateReply.mockReset();
+  mocks.sendPrivateReply.mockResolvedValue('om_private_result');
 });
 
 afterEach(() => {
@@ -165,6 +175,41 @@ afterAll(() => {
 });
 
 describe('handleBotAdded — 默认入群任务', () => {
+  it.each(['http_async_fixture', 'http_wait_fixture', 'headless_hl_fixture'])('keeps %s replies withheld even with a scheduled recipient route', async chatId => {
+    const { daemon, registry, types } = modules;
+    const appId = 'app_no_chat_schedule';
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] });
+    const session = { sessionId: 'no-chat-result', larkAppId: appId, chatId, rootMessageId: chatId, scope: 'chat',
+      chatType: 'p2p', status: 'active', title: 'scheduled', createdAt: new Date().toISOString(),
+      scheduledRun: { taskId: 'abcdef12', runId: 'run-private', turnId, resultDelivery: { users: ['ou_owner'], chats: [] } } };
+    daemon.__testOnly_activeSessions.set(types.sessionKey(chatId, appId), { session, larkAppId: appId, chatId, scope: 'chat', chatType: 'p2p' } as any);
+    expect(await daemon.__testOnly_sessionReply(chatId, 'result', 'text', appId, turnId, { sourceSessionId: session.sessionId })).toBe('');
+    expect(mocks.sendPrivateReply).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled(); expect(mocks.replyMessage).not.toHaveBeenCalled();
+  });
+  it('private schedule result delivery precedes the no-chat guard and never falls back to its virtual address', async () => {
+    const { daemon, registry, types } = modules;
+    const appId = 'app_private_schedule';
+    const chatId = 'schedule-private:abcdef12:00000000-0000-4000-8000-000000000001';
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] });
+    const session = { sessionId: 'private-result', larkAppId: appId, chatId, rootMessageId: chatId, scope: 'chat',
+      chatType: 'p2p', status: 'active', title: 'scheduled', createdAt: new Date().toISOString(),
+      scheduledRun: { taskId: 'abcdef12', runId: 'run-private', turnId, resultDelivery: { users: ['ou_owner'], chats: [] } } };
+    const ds = { session, larkAppId: appId, chatId, scope: 'chat', chatType: 'p2p' } as any;
+    daemon.__testOnly_activeSessions.set(types.sessionKey(chatId, appId), ds);
+    expect(await daemon.__testOnly_sessionReply(chatId, 'result', 'text', appId, turnId, { sourceSessionId: session.sessionId })).toBe('om_private_result');
+    expect(mocks.sendPrivateReply).toHaveBeenCalledWith(session, turnId, 'result', 'text', undefined, expect.any(Object));
+    expect(mocks.sendMessage).not.toHaveBeenCalled(); expect(mocks.replyMessage).not.toHaveBeenCalled();
+    mocks.sendPrivateReply.mockRejectedValueOnce(new Error('private_result_failed'));
+    await expect(daemon.__testOnly_sessionReply(chatId, 'result', 'text', appId, turnId, { sourceSessionId: session.sessionId })).rejects.toThrow('private_result_failed');
+    expect(mocks.sendMessage).not.toHaveBeenCalled(); expect(mocks.replyMessage).not.toHaveBeenCalled();
+    delete (session as any).scheduledRun;
+    mocks.sendPrivateReply.mockClear();
+    expect(await daemon.__testOnly_sessionReply(chatId, 'aux', 'text', appId, undefined, { sourceSessionId: session.sessionId })).toBe('');
+    expect(mocks.sendPrivateReply).not.toHaveBeenCalled(); expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
   const cases = [
     { cliId: 'claude-code', mode: 'group', replyMode: 'shared', prompt: undefined, lang: 'zh' },
     { cliId: 'claude-code', mode: 'group', replyMode: 'chat', prompt: '', lang: 'zh' },
@@ -842,6 +887,7 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
 
     const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId));
     expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(ds?.groupJoinStatusCard).toBeUndefined();
     expect(ds?.scope).toBe('chat');
     expect(ds?.session.currentReplyTarget).toBeUndefined();
     // 平铺 chat 没有用户消息可锚定，首轮携带 daemon-owned 合成 turn id（join_ 前缀），
@@ -853,6 +899,86 @@ describe('handleBotAdded — 普通群 shared 路由', () => {
       expect.objectContaining({ turnId: expect.stringMatching(/^join_/) }),
       expect.any(Object),
     );
+  });
+
+  it.each(['chat', 'chat-topic', 'latest-message'] as const)('the opted-in %s join posts one prompt-free status card and updates it in place', async replyMode => {
+    const { daemon, registry } = modules;
+    const botName = 'Test Assistant & Team';
+    const internalPrompt = 'PRIVATE_BOOTSTRAP_PROMPT';
+    const customBody = 'More details? @{botName}';
+    const appId = `app_join_status_${replyMode}`;
+    const chatId = `oc_join_status_${replyMode}`;
+    const { isGroupJoinStatusTurn, publishGroupJoinStatus, settleGroupJoinStatus } =
+      await import('../src/core/group-join-status-card.js');
+    registry.registerBot({
+      larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code', displayName: botName,
+      allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true, groupJoinStatusCard: true,
+      autoStartOnGroupJoinPrompt: internalPrompt, defaultWorkingDir: tempDir(`status-${replyMode}`),
+      regularGroupReplyMode: replyMode === 'latest-message' ? 'shared' : replyMode, disableStreamingCard: true,
+      ...(replyMode === 'latest-message' ? { autoStartOnGroupJoinAnchor: 'latest-message' } : {}),
+      groupJoinStatusCardBody: replyMode === 'chat' ? customBody : undefined,
+    });
+    const existingRoot = 'om_existing_opening_context';
+    if (replyMode === 'latest-message') {
+      mocks.listChatMessages.mockResolvedValueOnce([{
+        message_id: existingRoot, msg_type: 'text', create_time: '1700000000000',
+      }]);
+    }
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const [ds, input, { turnId }] = mocks.forkWorker.mock.calls[0];
+    expect(input.content).toContain(internalPrompt);
+    expect(ds.session.title).not.toContain(internalPrompt);
+    expect(isGroupJoinStatusTurn(ds, turnId)).toBe(true);
+    expect(isGroupJoinStatusTurn(ds, 'om_later_mention')).toBe(false);
+
+    publishGroupJoinStatus(ds, turnId);
+    publishGroupJoinStatus(ds, turnId);
+    const [startCard] = [...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls]
+      .filter(call => call[3] === 'interactive');
+    expect(startCard).toBeDefined();
+    expect(startCard?.[1]).toBe(replyMode === 'latest-message' ? existingRoot : chatId);
+    expect(JSON.parse(startCard![2]).elements[0].text).toMatchObject({
+      tag: 'plain_text',
+      content: replyMode === 'chat' ? `More details? @${botName}` : expect.stringContaining(`@${botName}`),
+    });
+    expect(startCard![2]).not.toContain(internalPrompt);
+
+    await settleGroupJoinStatus(ds, 'om_later_mention', 'completed');
+    expect(mocks.updateMessage).not.toHaveBeenCalled();
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    await settleGroupJoinStatus(ds, turnId, 'completed');
+    expect(mocks.updateMessage).toHaveBeenCalledOnce();
+    const [, messageId, completedCard] = mocks.updateMessage.mock.calls[0];
+    expect(messageId).toBe(replyMode === 'latest-message' ? 'om_reply' : 'om_join_seed');
+    expect(JSON.parse(completedCard).header.template).toBe('green');
+    expect(JSON.parse(completedCard).elements[0].text.content)
+      .toEqual(replyMode === 'chat' ? `More details? @${botName}` : expect.stringContaining(`@${botName}`));
+    expect(completedCard).not.toContain(internalPrompt);
+    expect([...mocks.sendMessage.mock.calls, ...mocks.replyMessage.mock.calls].filter(call => call[3] === 'interactive')).toHaveLength(1);
+  });
+
+  it.each(['shared', 'new-topic', 'topic-group'] as const)('preserves the %s join seed without adding a special status card', async mode => {
+    const { daemon, registry } = modules;
+    const appId = `app_join_preserved_${mode}`;
+    const chatId = `oc_join_preserved_${mode}`;
+    const seed = 'Existing custom kickoff text';
+    registry.registerBot({
+      larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner'], autoStartOnGroupJoin: true, groupJoinStatusCard: true,
+      autoStartOnGroupJoinSeed: seed, defaultWorkingDir: tempDir(`preserved-${mode}`),
+      regularGroupReplyMode: mode === 'topic-group' ? 'chat' : mode,
+    });
+    if (mode === 'topic-group') {
+      mocks.getChatContext.mockImplementationOnce(async () => ({
+        chatId, name: 'Topic group', description: '', mode: 'topic', fetchStatus: 'ok',
+      }));
+    }
+
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    expect(mocks.sendMessage).toHaveBeenCalledExactlyOnceWith(appId, chatId, seed, 'text');
+    const [ds] = mocks.forkWorker.mock.calls[0];
+    expect(ds.groupJoinStatusCard).toBeUndefined();
   });
 
   it('等待仓库选择时把卡片和延迟首轮留在同一个话题', async () => {

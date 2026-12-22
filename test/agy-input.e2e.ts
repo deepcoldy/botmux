@@ -41,7 +41,7 @@ import {
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import { IdleDetector, stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';

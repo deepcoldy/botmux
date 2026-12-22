@@ -218,8 +218,9 @@ describe('maintenance idle suspension', () => {
 
     const candidates = selectIdleSuspendCandidates(activeSessions, { olderThanMs: 7 * day, now });
 
-    expect(candidates).toHaveLength(1);
-    expect(candidates[0]).toMatchObject({
+    expect(candidates).toHaveLength(2);
+    expect(candidates.find(candidate => candidate.sessionId === 'pty')).toMatchObject({ backendType: 'hc' });
+    expect(candidates.find(candidate => candidate.sessionId === 'old')).toMatchObject({
       sessionId: 'old',
       larkAppId: 'cli_test',
       title: 'title-old',
@@ -227,7 +228,7 @@ describe('maintenance idle suspension', () => {
       backendType: 'tmux',
       processTypes: ['botmux __worker', 'tmux session', 'traex', 'traex-code-mode-host'],
     });
-    expect(candidates[0]?.backendTarget).toContain('old');
+    expect(candidates.find(candidate => candidate.sessionId === 'old')?.backendTarget).toContain('old');
   });
 
   it('uses the newest safety clock and rejects future timestamps', () => {
@@ -244,7 +245,7 @@ describe('maintenance idle suspension', () => {
   });
 
   it('covers every resumable backend without depending on a TraeX-specific CLI', () => {
-    const entries = (['tmux', 'herdr', 'zellij', 'zmx', 'hc', 'pty'] as const).map((backend) => {
+    const entries = (['tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const).map((backend) => {
       const session = ds(`old-${backend}`, backend, now - 8 * day);
       session.session.cliId = 'claude-code';
       session.initConfig.cliId = 'claude-code';
@@ -1126,7 +1127,7 @@ describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
     ['mismatched failed turn', (session: any) => { session.lastCliInputTurnId = 'newer-cli-turn'; }],
     ['adopted runtime', (session: any) => { session.initConfig.adoptMode = true; }],
     ['another CLI', (session: any) => { session.initConfig.cliId = 'claude-code'; }],
-    ['PTY runtime', (session: any) => { session.initConfig.backendType = 'pty'; }],
+    ['non-suspendable runtime', (session: any) => { session.initConfig.backendType = 'riff'; }],
     ['chat session', (session: any) => { session.chatId = session.session.chatId = 'oc_chat'; }],
     ['account quota', (session: any) => { session.usageLimit.kind = 'usage'; }],
   ])('retains a limited worker with %s', async (_reason, change) => {
