@@ -489,4 +489,52 @@ describe('Antigravity shared Server production attach wiring', () => {
       expect(JSON.stringify(emitted)).not.toContain('OLD_LATE_REPLY_MUST_NOT_LEAK');
     });
   });
+
+  it('keeps a post-cutoff activity watermark when releasing a pre-cutoff candidate at attach and blocks a later B', () => {
+    const cutoff = 10_000;
+    withTranscript([
+      user('A', 0, 6_000),
+      planner('A foreground tool at 11s', 2, 11_000, true),
+      // Physically appended after the 11s activity but stamped 9s: an
+      // out-of-order old candidate that must not be released as settled.
+      planner('A_DELAYED_9S_CANDIDATE', 1, 9_000),
+    ], path => {
+      const queue = new CodexBridgeQueue(() => 20_000);
+      queue.setLocalTurns(true, cutoff);
+      const emitted: EmittedTurn[] = [];
+      const { scope } = workerScope(path, queue, emitted, cutoff);
+      const attach = loadWorkerFunction<(rolloutPath: string, mode: 'split-live') => void>(
+        'codexBridgeAttach', scope,
+      );
+      attach(path, 'split-live');
+      // The first shortcut must NOT absorb the 9s candidate while the monotonic
+      // activity high-water is already at 11s (>= cutoff).
+      expect(scope.structuredBridgeDriverState?.lastSubstantiveActivityMs).toBe(11_000);
+      expect(scope.structuredBridgeDriverState?.provisionalFinal?.text).toBe('A_DELAYED_9S_CANDIDATE');
+
+      // B arrives only after attach; drive the incremental handoff exactly as
+      // the worker does (the attach-committed state is the drain input).
+      appendFileSync(path, [
+        user('post-attach B', 3, 12_000),
+        planner('A_LATE_FINAL_LEAK_AS_B', 4, 13_000),
+      ].map(record => JSON.stringify(record) + '\n').join(''));
+      const next = scope.structuredBridgeIngestPath(path, scope.codexBridgeOffset, {
+        flushAntigravityTrailingFinal: true,
+      });
+      scope.structuredBridgeDriverState = next.state;
+      scope.codexBridgeOffset = next.newOffset;
+      scope.codexBridgePendingTail = next.pendingTail;
+      queue.ingest(next.events);
+      scope.pruneExpiredStructuredHeadsAndEmit('post-attach B ingest');
+
+      expect(emitted).toContainEqual(expect.objectContaining({
+        isLocal: true,
+        userText: 'post-attach B',
+        finalText: '',
+        terminalStatus: 'ambiguous',
+        terminalErrorCode: 'antigravity_shared_turn_overlap',
+      }));
+      expect(JSON.stringify(emitted)).not.toContain('A_LATE_FINAL_LEAK_AS_B');
+    });
+  });
 });
