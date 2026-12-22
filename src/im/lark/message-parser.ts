@@ -1692,35 +1692,46 @@ const COMPACT_DURATION_SOURCE = [
   '\\d+m(?:\\d+s)?',
   '\\d+s',
 ].join('|');
-const COMPACT_DURATION_RE = new RegExp(`^(?:${COMPACT_DURATION_SOURCE})$`, 'u');
 // 与 reply-card-render.ts 的 replyFooterShortSessionId 字符集保持一致
 // （Unicode 字母/数字、Extended_Pictographic、. _ : -），不要收窄成 ASCII。
 const COMPACT_SHORT_ID_RE = /^[\p{L}\p{N}\p{Extended_Pictographic}._:-]+$/u;
-const COMPACT_AT_TAGS_RE = /^(?:<at\s+id=[^>\s]+><\/at>)(?:\s+<at\s+id=[^>\s]+><\/at>)*$/;
 
 /** Judge whether a flattened single-text carrier-fallback paragraph is a real
  * compact reply-footer timing line. The first segment must be a symbol-led
- * strict duration (the anchor that rejects prose like "⏳ Queued"); every later
- * " · "-separated segment must be a known production tail (twin timer, session
- * id, delimiter-wrapped session name, or recipient at-tag). Free text anywhere
- * fails, so an ordinary body paragraph is preserved. */
+ * strict duration (the anchor that rejects prose like "⏳ Queued"). The rest is
+ * scanned segment-by-segment with U+2063-delimited session names consumed as
+ * atomic tokens, because a session name may itself contain "·" / " · "
+ * (e.g. "接口改造·v2"); a naive split on "·" would shred it. Every tail segment
+ * must be a known production tail (twin timer, session id, delimiter-wrapped
+ * session name, or recipient at-tag). Free text fails, so body prose is kept. */
 function isCompactTimingFooterLine(raw: string): boolean {
-  const segments = raw.trim().split('·').map(segment => segment.trim());
-  if (segments.length === 0 || segments[0] === '') return false;
-  const first = /^(⏳|⏱)\s*(.+)$/u.exec(segments[0]);
-  if (!first || !COMPACT_DURATION_RE.test(first[2]!)) return false;
-  for (let i = 1; i < segments.length; i++) {
-    const segment = segments[i]!;
-    if (segment === '') continue; // 尾部悬空的 "·"（收件人节点被平铺到别处）
-    const timer = /^(?:⏳|⏱)\s*(.+)$/u.exec(segment);
-    if (timer && COMPACT_DURATION_RE.test(timer[1]!)) continue;
-    const sid = /^sid:\s*(.+)$/u.exec(segment);
-    if (sid && COMPACT_SHORT_ID_RE.test(sid[1]!)) continue;
-    // 定界符包裹的会话名段（名字已做清洗，不含 U+2063 / <>）。
-    if (/^\u2063\u2063[^\u2063<>]+\u2063\u2063$/u.test(segment)) continue;
-    // 收件人段：一个或多个 <at id=...></at> 以空格连接；紧凑模式无「发送给：」前缀。
-    if (COMPACT_AT_TAGS_RE.test(segment)) continue;
-    return false;
+  const text = raw.trim();
+  const duration = `(?:${COMPACT_DURATION_SOURCE})`;
+  const first = new RegExp(`^(?:⏳|⏱)\\s*${duration}`, 'u').exec(text);
+  if (!first) return false;
+  let pos = first[0].length;
+  const segmentPatterns: RegExp[] = [
+    new RegExp(`^(?:⏳|⏱)\\s*${duration}`, 'u'), // 配套计时
+    /^sid:\s*[\p{L}\p{N}\p{Extended_Pictographic}._:-]+/u, // 短会话 ID（生产字符集）
+    /^\u2063\u2063[^\u2063<>]+\u2063\u2063/u, // 定界符会话名（内部可含 ·）
+    // 会话名是末段时，右定界符会与尾部目的载体连成 12–17 个 U+2063 并被一起剥掉，
+    // 只剩左定界符；U+2063 前缀只可能来自页脚会话段，按终止形态接受。
+    /^\u2063\u2063[^\u2063<>]+/u,
+    /^(?:<at\s+id=[^>\s]+><\/at>)(?:\s+<at\s+id=[^>\s]+><\/at>)*/u, // 收件人
+  ];
+  while (pos < text.length) {
+    // 段间分隔符：可选空白 + 中点 + 可选空白（允许尾部悬空的 "·"）。
+    const separator = /^\s*·\s*/u.exec(text.slice(pos));
+    if (separator) {
+      pos += separator[0].length;
+      if (pos >= text.length) break;
+      continue;
+    }
+    if (/^\s+$/u.test(text.slice(pos))) break; // 只剩空白
+    const rest = text.slice(pos);
+    const matched = segmentPatterns.find(re => re.exec(rest));
+    if (!matched) return false;
+    pos += matched.exec(rest)![0].length;
   }
   return true;
 }

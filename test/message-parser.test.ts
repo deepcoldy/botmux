@@ -1403,6 +1403,9 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['timer + dot/colon sid + recipient', { executionDurationMs: 6_000, shortSessionId: 'abc.def-' }],
     ['timer + unicode sid + recipient', { executionDurationMs: 6_000, shortSessionId: '接口改造-res' }],
     ['timer + emoji sid + recipient', { executionDurationMs: 6_000, shortSessionId: '😀abcdef' }],
+    // 会话名内部允许含 "·" / " · "（#5844 用例 接口改造·v2），定界符扫描必须整体消费。
+    ['timer + middot session name + recipient', { executionDurationMs: 6_000, shortSessionId: 'a1b2c3d4', sessionName: '接口改造·v2' }],
+    ['timer + spaced-middot session name + recipient', { executionDurationMs: 6_000, shortSessionId: 'a1b2c3d4', sessionName: '名称 · 带空格' }],
   ])('builder-generated carrier fallback strips the full compact tail: %s', (_label, timing) => {
     const raw = buildCanonicalFinalReplyCard({
       markdown: '正文内容',
@@ -1413,6 +1416,7 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
       presentation: {
         footerPreferences: { replyFooterCompact: true, replyFooterSession: true },
         shortSessionId: timing.shortSessionId,
+        sessionName: timing.sessionName,
       },
     }) as string;
     const marked = JSON.parse(markGroupContextCardPurpose(raw, 'message') as string);
