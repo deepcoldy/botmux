@@ -357,6 +357,8 @@ export function commitDetachedTokenLink(input: {
   target: string;
   backup: string;
   linkTarget: string;
+  /** Identity of the target inode that was classified/read. */
+  pinned?: { dev: number; ino: number };
 }, ops: DetachedCommitOps = DEFAULT_COMMIT_OPS): DetachedCommitOutcome {
   // 1. Host must be a resolvable regular file (symlinked host token allowed).
   let hostStat: Stats;
@@ -373,6 +375,22 @@ export function commitDetachedTokenLink(input: {
   } catch (err) {
     if (errnoCode(err) === 'ENOENT') return 'aborted';
     throw err;
+  }
+
+  // 2b. Generation check: if the inode now at `backup` is not the one we
+  // classified, a concurrent writer published a newer file in the move window.
+  // Restore that newer file to `target` and abort instead of discarding it.
+  if (input.pinned) {
+    let backupStat: Stats | undefined;
+    try {
+      backupStat = ops.stat(input.backup);
+    } catch {
+      backupStat = undefined;
+    }
+    if (!backupStat || backupStat.dev !== input.pinned.dev || backupStat.ino !== input.pinned.ino) {
+      try { ops.rename(input.backup, input.target); } catch { /* backup retained */ }
+      return 'aborted';
+    }
   }
 
   // 3. Install the link. EEXIST => a concurrent publisher owns target now.
@@ -528,12 +546,15 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
   if (!isRelinkableToken || !st.isFile()) return;
   let hostRaw: string | undefined;
   let detachedRaw: string | undefined;
+  let pinnedTarget: { dev: number; ino: number } | undefined;
   try {
     hostRaw = readFileSync(source, 'utf8');
   } catch {
     hostRaw = undefined;
   }
   try {
+    const detachedStat = lstatSync(target);
+    pinnedTarget = { dev: detachedStat.dev, ino: detachedStat.ino };
     detachedRaw = readFileSync(target, 'utf8');
   } catch {
     detachedRaw = undefined;
@@ -542,7 +563,7 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
   // Move-aside commit: the detached inode is preserved at `backup` until the
   // host link is verified; restore is an atomic rename (no content rewrite).
   const backup = join(root, `.${file}.backup-${randomUUID()}`);
-  commitDetachedTokenLink({ source, target, backup, linkTarget });
+  commitDetachedTokenLink({ source, target, backup, linkTarget, pinned: pinnedTarget });
 }
 
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {

@@ -426,6 +426,37 @@ describe('Antigravity topic state', () => {
     expect(existsSync(backup)).toBe(false);
   });
 
+  it('commitDetachedTokenLink restores a concurrently published newer inode when the move window changed target', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'old-classified');
+    const pinned = (() => { const s = statSync(target); return { dev: s.dev, ino: s.ino }; })();
+    // In the move call, a concurrent writer first publishes a brand-new inode
+    // (temp + rename) at target; the move then relocates that newer inode to backup.
+    let renameCalls = 0;
+    const ops = {
+      stat: statSync,
+      unlink: unlinkSync,
+      symlink: symlinkSync,
+      rename: ((oldPath: string, newPath: string) => {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          const agyTmp = join(home, 'agy-publish.tmp');
+          writeFileSync(agyTmp, 'NEW_PUBLISHED_BY_AGY');
+          renameSync(agyTmp, oldPath);
+        }
+        return renameSync(oldPath, newPath);
+      }) as typeof renameSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token', pinned }, ops);
+    expect(outcome).toBe('aborted');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('NEW_PUBLISHED_BY_AGY');
+  });
+
   it('commitDetachedTokenLink restores the moved-aside credential when the host vanishes', () => {
     const { home } = fixture();
     const source = join(home, 'host-token');
