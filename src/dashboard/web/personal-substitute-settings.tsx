@@ -16,6 +16,8 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from '../../core/personal-substitute-config.js';
 import { OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
+import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-client.js';
+import { botDefaultsHref } from './bot-defaults.js';
 
 export interface PersonalSubstituteBotOption {
   larkAppId: string;
@@ -24,6 +26,7 @@ export interface PersonalSubstituteBotOption {
   online: boolean;
   legacyReplyAsOwner: boolean;
   readOnlySupported: boolean;
+  ownerGroupFollow: { enabled: boolean };
   defaultOwnerTarget?: SubstituteTarget;
 }
 
@@ -47,10 +50,30 @@ export type PersonalSubstituteSettingsValue = Required<Omit<
   legacyOwnerBotAppIds: string[];
 };
 
+export type PersonalSubstituteBridgeStatusEntry = {
+  pluginId: string;
+  displayName?: string;
+  ready: boolean;
+  authenticated: boolean;
+  capabilities: string[];
+  dashboardRoute?: string;
+  reason?: string;
+  detail?: string;
+  user?: { name?: string };
+};
+
 type BridgeStatus = {
   kind: 'idle' | 'checking' | 'ready' | 'degraded' | 'unavailable';
   count: number;
   inboundCount: number;
+  bridges: PersonalSubstituteBridgeStatusEntry[];
+};
+
+type PlatformStatus = {
+  kind: 'idle' | 'checking' | 'ready' | 'unavailable';
+  key?: string;
+  ownerIdentityComplete?: boolean;
+  probe?: LarkCapabilitiesProbe;
 };
 
 type MigrationStatus = {
@@ -96,9 +119,36 @@ function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
       online: source.online === true,
       legacyReplyAsOwner: source.legacyReplyAsOwner === true,
       readOnlySupported: source.readOnlySupported === true,
+      ownerGroupFollow: {
+        enabled: !!source.ownerGroupFollow
+          && typeof source.ownerGroupFollow === 'object'
+          && (source.ownerGroupFollow as Record<string, unknown>).enabled === true,
+      },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     }];
   });
+}
+
+export function parsePersonalSubstitutePlatformProbe(raw: unknown): LarkCapabilitiesProbe | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.bound !== 'boolean' || typeof value.endpointDeployed !== 'boolean'
+      || typeof value.sendAsUserSupported !== 'boolean'
+      || typeof value.larkUserScopesStatus !== 'string'
+      || typeof value.userAuthorizedSendAsUser !== 'boolean') return null;
+  return {
+    bound: value.bound,
+    endpointDeployed: value.endpointDeployed,
+    sendAsUserSupported: value.sendAsUserSupported,
+    larkUserScopesStatus: value.larkUserScopesStatus,
+    ...(typeof value.larkUserScopesError === 'string' ? { larkUserScopesError: value.larkUserScopesError } : {}),
+    userAuthorizedSendAsUser: value.userAuthorizedSendAsUser,
+    readGroupAsUserSupported: value.readGroupAsUserSupported === true,
+    readP2pAsUserSupported: value.readP2pAsUserSupported === true,
+    ...(typeof value.platformCredentialsUrl === 'string' ? { platformCredentialsUrl: value.platformCredentialsUrl } : {}),
+    ...(typeof value.reason === 'string' ? { reason: value.reason as LarkCapabilitiesProbe['reason'] } : {}),
+    ...(typeof value.status === 'number' ? { status: value.status } : {}),
+  };
 }
 
 /** Friendly, fully editable projection of the machine-wide policy. Runtime-only
@@ -113,6 +163,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
   const ownerPresence = source.ownerPresencePauseMinutes;
   return {
     enabled: source.enabled === true,
+    transport: source.transport === 'platform' ? 'platform' : 'plugin',
     targetBotAppId: typeof source.targetBotAppId === 'string' && source.targetBotAppId.trim()
       ? source.targetBotAppId.trim()
       : null,
@@ -187,6 +238,7 @@ export function personalSubstituteConfigForSave(
 ): PersonalSubstituteSaveConfig {
   return {
     enabled: value.enabled,
+    transport: value.transport,
     targetBotAppId: value.targetBotAppId,
     enableGroup: value.enableGroup,
     enableDm: value.enableDm,
@@ -374,7 +426,8 @@ export function PersonalSubstituteSettingsEditor(props: {
   const selectedTargetRef = useRef(props.value.targetBotAppId);
   selectedTargetRef.current = draft.targetBotAppId;
   const [presenceDraft, setPresenceDraft] = useState(String(props.value.ownerPresencePauseMinutes));
-  const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0, inboundCount: 0 });
+  const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0, inboundCount: 0, bridges: [] });
+  const [platform, setPlatform] = useState<PlatformStatus>({ kind: 'idle' });
   const [migration, setMigration] = useState<MigrationStatus>(null);
   const [migrationPolicyEdited, setMigrationPolicyEdited] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -433,41 +486,89 @@ export function PersonalSubstituteSettingsEditor(props: {
     setTargetRows(rowsFromValue(props.value));
     setOwnerRefresh({ kind: 'idle' });
     setPresenceDraft(String(props.value.ownerPresencePauseMinutes));
+    // Do not reset the platform probe here: a save/refresh supplies a fresh
+    // value object with the same transport/target/owners, and the probe effect
+    // below already re-runs when any of those inputs change. Clearing to a
+    // keyless `idle` made the key-matched view synthesize a perpetual
+    // `checking` with no re-probe, blocking save after a successful save.
     setMigrationPolicyEdited(false);
   }, [props.value]);
 
+  const platformOwnerUnionIds = targetRows.map(row => targetForRow(row)?.unionId?.trim() ?? '');
+  const platformOwnerUnionKey = JSON.stringify(platformOwnerUnionIds);
+
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
-    if (!targetBotAppId) {
-      setBridge({ kind: 'idle', count: 0, inboundCount: 0 });
+    if (!targetBotAppId || draft.transport !== 'plugin') {
+      setBridge({ kind: 'idle', count: 0, inboundCount: 0, bridges: [] });
       return;
     }
     const controller = new AbortController();
-    setBridge({ kind: 'checking', count: 0, inboundCount: 0 });
+    setBridge({ kind: 'checking', count: 0, inboundCount: 0, bridges: [] });
     void (async () => {
       try {
         const query = new URLSearchParams({ platform: 'lark', appId: targetBotAppId });
         const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
         const body = await response.json().catch(() => null) as {
-          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
+          bridges?: Array<Partial<PersonalSubstituteBridgeStatusEntry>>;
         } | null;
         if (controller.signal.aborted) return;
-        const sendBridges = response.ok && body ? (body.bridges ?? []).filter(item =>
+        const rawBridges = response.ok && body && Array.isArray(body.bridges) ? body.bridges : [];
+        const bridges = rawBridges.flatMap((item): PersonalSubstituteBridgeStatusEntry[] => typeof item.pluginId === 'string' && item.pluginId ? [{
+              pluginId: item.pluginId,
+              ...(typeof item.displayName === 'string' ? { displayName: item.displayName } : {}),
+              ready: item.ready === true,
+              authenticated: item.authenticated === true,
+              capabilities: Array.isArray(item.capabilities) ? item.capabilities.filter((v): v is string => typeof v === 'string') : [],
+              ...(typeof item.dashboardRoute === 'string' ? { dashboardRoute: item.dashboardRoute } : {}),
+              ...(typeof item.reason === 'string' ? { reason: item.reason } : {}),
+              ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
+              ...(item.user && typeof item.user === 'object' && typeof item.user.name === 'string' ? { user: { name: item.user.name } } : {}),
+            }] : []);
+        const sendBridges = rawBridges.filter(item =>
           item.ready === true && item.authenticated === true && item.capabilities?.includes('send') === true,
-        ) : [];
+        );
         const count = sendBridges.length;
         const inboundCount = sendBridges.filter(item => item.capabilities?.includes('inbound') === true).length;
         setBridge({
           kind: count === 0 ? 'unavailable' : inboundCount === 0 ? 'degraded' : 'ready',
           count,
           inboundCount,
+          bridges,
         });
       } catch {
-        if (!controller.signal.aborted) setBridge({ kind: 'unavailable', count: 0, inboundCount: 0 });
+        if (!controller.signal.aborted) setBridge({ kind: 'unavailable', count: 0, inboundCount: 0, bridges: [] });
       }
     })();
     return () => controller.abort();
-  }, [draft.targetBotAppId]);
+  }, [draft.targetBotAppId, draft.transport]);
+
+  useEffect(() => {
+    const targetBotAppId = draft.targetBotAppId;
+    if (!targetBotAppId || draft.transport !== 'platform') {
+      setPlatform({ kind: 'idle' });
+      return;
+    }
+    const controller = new AbortController();
+    const key = `${targetBotAppId}\0${platformOwnerUnionKey}`;
+    setPlatform({ kind: 'checking', key });
+    void (async () => {
+      try {
+        const query = new URLSearchParams({ appId: targetBotAppId });
+        for (const unionId of platformOwnerUnionIds.length ? platformOwnerUnionIds : ['']) query.append('unionId', unionId);
+        const response = await fetch(`/api/settings/personal-substitute/platform-status?${query}`, {
+          cache: 'no-store', signal: controller.signal,
+        });
+        const body = await response.json().catch(() => null) as { platform?: unknown; ownerIdentityComplete?: unknown } | null;
+        const probe = response.ok ? parsePersonalSubstitutePlatformProbe(body?.platform) : null;
+        if (controller.signal.aborted) return;
+        setPlatform(probe ? { kind: 'ready', key, probe, ownerIdentityComplete: body?.ownerIdentityComplete === true } : { kind: 'unavailable', key });
+      } catch {
+        if (!controller.signal.aborted) setPlatform({ kind: 'unavailable', key });
+      }
+    })();
+    return () => controller.abort();
+  }, [draft.targetBotAppId, draft.transport, platformOwnerUnionKey]);
 
   const patch = (value: Partial<PersonalSubstituteSettingsValue>) => {
     setMigrationPolicyEdited(true);
@@ -517,6 +618,23 @@ export function PersonalSubstituteSettingsEditor(props: {
   const targetsResolving = targetRows.some(row => row.resolving === true);
   const ownerIdentityUncertain = ownerRefresh.kind === 'refreshing'
     || targetRows.some(row => row.autoOwnerInvalid === true);
+  const platformKey = `${draft.targetBotAppId ?? ''}\0${platformOwnerUnionKey}`;
+  const currentPlatform: PlatformStatus = draft.transport === 'platform' && draft.targetBotAppId
+    ? platform.key === platformKey ? platform : { kind: 'checking', key: platformKey }
+    : { kind: 'idle' };
+  const platformError = !candidate.enabled || candidate.transport !== 'platform'
+    ? null
+    : currentPlatform.kind === 'idle' || currentPlatform.kind === 'checking'
+      ? 'platformChecking'
+      : !currentPlatform.probe || currentPlatform.probe.reason
+        ? 'platformUnavailable'
+        : !currentPlatform.probe.sendAsUserSupported
+          ? 'platformUnsupported'
+          : currentPlatform.ownerIdentityComplete !== true
+            ? 'platformIdentity'
+          : !currentPlatform.probe.userAuthorizedSendAsUser
+            ? 'platformAuthorization'
+            : null;
   const validation = !presenceValid
     ? 'presence'
     : !openIdsValid
@@ -535,7 +653,7 @@ export function PersonalSubstituteSettingsEditor(props: {
                 ? 'readOnly'
                 : commandError
                   ? 'commands'
-                  : null;
+                  : platformError;
   const migrationFeedback: React.ReactNode = migration?.kind === 'success' ? (
     <p className="hint-ok" role="status">{tr('settings.personalSubstituteMigrationSuccess')}</p>
   ) : migration?.kind === 'partial' ? (
@@ -560,6 +678,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         online: false,
         legacyReplyAsOwner: false,
         readOnlySupported: false,
+        ownerGroupFollow: { enabled: false },
       });
     }
     return options;
@@ -779,6 +898,16 @@ export function PersonalSubstituteSettingsEditor(props: {
     }
   }
 
+  const platformProblem = (() => {
+    const probe = currentPlatform.probe;
+    if (!probe?.reason) return null;
+    if (probe.reason === 'unbound' || probe.reason === 'missing_machine_token') {
+      return tr('settings.personalSubstitutePlatformUnbound');
+    }
+    if (probe.reason === 'not_deployed') return tr('settings.personalSubstitutePlatformNotDeployed');
+    return tr('settings.personalSubstitutePlatformProbeFailed', { detail: probe.reason });
+  })();
+
   return (
     <div
       className="settings-personal-substitute"
@@ -838,44 +967,181 @@ export function PersonalSubstituteSettingsEditor(props: {
               {selectedBot.legacyReplyAsOwner ? <span>{tr('settings.personalSubstituteLegacyShort')}</span> : null}
             </div>
           ) : null}
-          {draft.targetBotAppId ? (
-            <div
-              className={`personal-substitute-bridge-status is-${bridge.kind}`}
-              data-testid="personal-substitute-bridge"
-              data-bridge-state={bridge.kind}
-              data-bridge-count={bridge.count}
-              data-bridge-inbound-count={bridge.inboundCount}
-              role="status"
-            >
-              <span aria-hidden="true" />
-              {bridge.kind === 'checking' ? (
-                <p>{tr('settings.personalSubstituteBridgeChecking')}</p>
-              ) : (
-                <div className="personal-substitute-bridge-channels">
-                  <div className={`personal-substitute-bridge-channel ${bridge.count > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="send">
-                    <strong>{tr('settings.personalSubstituteBridgeSendLabel')}</strong>
-                    <span>
-                      {bridge.count > 0
-                        ? tr('settings.personalSubstituteBridgeSendReady', { count: bridge.count })
-                        : tr('settings.personalSubstituteBridgeSendUnavailable')}
-                    </span>
-                  </div>
-                  <div className={`personal-substitute-bridge-channel ${bridge.inboundCount > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="inbound">
-                    <strong>{tr('settings.personalSubstituteBridgeInboundLabel')}</strong>
-                    <span>
-                      {bridge.inboundCount > 0
-                        ? tr('settings.personalSubstituteBridgeInboundReady', { count: bridge.inboundCount })
-                        : tr('settings.personalSubstituteBridgeInboundUnavailable')}
-                    </span>
-                  </div>
-                  {bridge.kind === 'degraded' ? (
-                    <p className="personal-substitute-bridge-inbound-warning" data-testid="personal-substitute-bridge-inbound-warning">
-                      {tr('settings.personalSubstituteBridgeInboundDegraded')}
-                    </p>
-                  ) : null}
-                </div>
-              )}
+          <div className="personal-substitute-transport" data-testid="personal-substitute-transport" role="radiogroup" aria-label={tr('settings.personalSubstituteTransportGroup')}>
+            <FieldTitle help={tr('settings.personalSubstituteTransportGroupHelp')}>{tr('settings.personalSubstituteTransportGroup')}</FieldTitle>
+            <div className="personal-substitute-transport-options">
+              <label className={`personal-substitute-transport-option ${draft.transport === 'platform' ? 'is-selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="personal-substitute-transport"
+                  value="platform"
+                  checked={draft.transport === 'platform'}
+                  disabled={controlsDisabled}
+                  data-testid="personal-substitute-transport-platform"
+                  onChange={() => patch({ transport: 'platform' })}
+                />
+                <span>
+                  <strong>{tr('settings.personalSubstituteTransportPlatform')}</strong>
+                  <small>{tr('settings.personalSubstituteTransportPlatformShort')}</small>
+                </span>
+              </label>
+              <label className={`personal-substitute-transport-option ${draft.transport === 'plugin' ? 'is-selected' : ''}`}>
+                <input
+                  type="radio"
+                  name="personal-substitute-transport"
+                  value="plugin"
+                  checked={draft.transport === 'plugin'}
+                  disabled={controlsDisabled}
+                  data-testid="personal-substitute-transport-plugin"
+                  onChange={() => patch({ transport: 'plugin' })}
+                />
+                <span>
+                  <strong>{tr('settings.personalSubstituteTransportPlugin')}</strong>
+                  <small>{tr('settings.personalSubstituteTransportPluginShort')}</small>
+                </span>
+              </label>
             </div>
+          </div>
+          {draft.targetBotAppId ? (
+            draft.transport === 'platform' ? (
+              <div
+                className="personal-substitute-platform-status"
+                data-testid="personal-substitute-platform"
+                data-platform-state={currentPlatform.probe && !currentPlatform.probe.reason
+                  && currentPlatform.probe.sendAsUserSupported && currentPlatform.ownerIdentityComplete === true
+                  && currentPlatform.probe.userAuthorizedSendAsUser
+                  ? 'ready'
+                  : currentPlatform.kind === 'ready' ? 'degraded' : currentPlatform.kind}
+                data-platform-bound={currentPlatform.probe?.bound === true}
+                data-platform-deployed={currentPlatform.probe?.endpointDeployed === true}
+                data-send-as-user={currentPlatform.probe?.sendAsUserSupported === true}
+                data-user-authorized={currentPlatform.probe?.userAuthorizedSendAsUser === true}
+                data-owner-identity-complete={currentPlatform.ownerIdentityComplete === true}
+                role="status"
+              >
+                <strong>{tr('settings.personalSubstituteTransportPlatform')}</strong>
+                <p className="settings-help">{tr('settings.personalSubstitutePlatformCoverage')}</p>
+                <p className="hint-warn-inline" data-testid="personal-substitute-platform-long-text-warning">
+                  {tr('settings.personalSubstitutePlatformLongTextWarning')}
+                </p>
+                {currentPlatform.kind === 'checking' || currentPlatform.kind === 'idle' ? (
+                  <p>{tr('settings.personalSubstitutePlatformChecking')}</p>
+                ) : null}
+                {currentPlatform.kind === 'unavailable' ? (
+                  <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformProbeFailed', { detail: 'request_failed' })}</p>
+                ) : null}
+                {currentPlatform.probe ? (
+                  <div className="personal-substitute-platform-probe">
+                    <div data-probe="binding" className={currentPlatform.probe.bound ? 'is-ready' : 'is-unavailable'}>
+                      <span>{tr('settings.personalSubstitutePlatformBinding')}</span>
+                      <strong>{currentPlatform.probe.bound ? tr('settings.personalSubstitutePlatformBound') : tr('settings.personalSubstitutePlatformUnbound')}</strong>
+                    </div>
+                    <div data-probe="send" className={currentPlatform.probe.sendAsUserSupported ? 'is-ready' : 'is-unavailable'}>
+                      <span>im:message.send_as_user</span>
+                      <strong>{currentPlatform.probe.sendAsUserSupported ? tr('settings.personalSubstitutePlatformSendSupported') : tr('settings.personalSubstitutePlatformSendUnsupported')}</strong>
+                    </div>
+                    {currentPlatform.ownerIdentityComplete === false ? (
+                      <div data-probe="owner-identity" className="is-unavailable">
+                        <span>{tr('settings.personalSubstitutePlatformOwnerIdentity')}</span>
+                        <strong>{tr('settings.personalSubstitutePlatformOwnerIdentityRequired')}</strong>
+                      </div>
+                    ) : null}
+                    {currentPlatform.probe.sendAsUserSupported && currentPlatform.ownerIdentityComplete === true ? (
+                      <div data-probe="authorization" className={currentPlatform.probe.userAuthorizedSendAsUser ? 'is-ready' : 'is-unavailable'}>
+                        <span>{tr('settings.personalSubstitutePlatformOwnerAuthorization')}</span>
+                        <strong>{currentPlatform.probe.userAuthorizedSendAsUser ? tr('settings.personalSubstitutePlatformOwnerAuthorized') : tr('settings.personalSubstitutePlatformOwnerAuthorizationRequired')}</strong>
+                      </div>
+                    ) : null}
+                    {platformProblem ? <p className="hint-warn-inline" data-testid="personal-substitute-platform-error">{platformProblem}</p> : null}
+                    {currentPlatform.probe.larkUserScopesError ? <code>{currentPlatform.probe.larkUserScopesError}</code> : null}
+                    {currentPlatform.probe.sendAsUserSupported && currentPlatform.ownerIdentityComplete === true && !currentPlatform.probe.userAuthorizedSendAsUser && currentPlatform.probe.platformCredentialsUrl ? (
+                      <a
+                        className="personal-substitute-platform-authorize"
+                        data-testid="personal-substitute-platform-authorize"
+                        href={currentPlatform.probe.platformCredentialsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >{tr('settings.personalSubstitutePlatformAuthorize')}</a>
+                    ) : null}
+                  </div>
+                ) : null}
+                {selectedBot && draft.enableGroup ? (
+                  <div className={`personal-substitute-owner-follow ${selectedBot.ownerGroupFollow.enabled ? 'is-ready' : 'is-unavailable'}`}
+                    data-testid="personal-substitute-owner-follow" data-enabled={selectedBot.ownerGroupFollow.enabled}>
+                    <strong>{tr('settings.personalSubstituteFollowTitle')}</strong>
+                    <span>{selectedBot.ownerGroupFollow.enabled ? tr('settings.personalSubstituteFollowEnabled') : tr('settings.personalSubstituteFollowDisabled')}</span>
+                    <p className="settings-help">{tr('settings.personalSubstituteFollowHelp')}</p>
+                    {!selectedBot.ownerGroupFollow.enabled ? (
+                      <a data-testid="personal-substitute-follow-open" href={botDefaultsHref({ bot: selectedBot.larkAppId, section: 'oncall-owner-group-follow' })}>
+                        {tr('settings.personalSubstituteFollowOpen')}
+                      </a>
+                    ) : null}
+                    <p className="settings-help">{tr('settings.personalSubstituteFollowScopeHelp')}</p>
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div
+                className={`personal-substitute-bridge-status is-${bridge.kind}`}
+                data-testid="personal-substitute-bridge"
+                data-bridge-state={bridge.kind}
+                data-bridge-count={bridge.count}
+                data-bridge-inbound-count={bridge.inboundCount}
+                role="status"
+              >
+                <p className="settings-help">{tr('settings.personalSubstitutePluginCoverage')}</p>
+                {bridge.kind === 'checking' ? (
+                  <p>{tr('settings.personalSubstituteBridgeChecking')}</p>
+                ) : (
+                  <div className="personal-substitute-bridge-channels">
+                    <div className={`personal-substitute-bridge-channel ${bridge.count > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="send">
+                      <strong>{tr('settings.personalSubstituteBridgeSendLabel')}</strong>
+                      <span>
+                        {bridge.count > 0
+                          ? tr('settings.personalSubstituteBridgeSendReady', { count: bridge.count })
+                          : tr('settings.personalSubstituteBridgeSendUnavailable')}
+                      </span>
+                    </div>
+                    <div className={`personal-substitute-bridge-channel ${bridge.inboundCount > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="inbound">
+                      <strong>{tr('settings.personalSubstituteBridgeInboundLabel')}</strong>
+                      <span>
+                        {bridge.inboundCount > 0
+                          ? tr('settings.personalSubstituteBridgeInboundReady', { count: bridge.inboundCount })
+                          : tr('settings.personalSubstituteBridgeInboundUnavailable')}
+                      </span>
+                    </div>
+                    {bridge.kind === 'degraded' ? (
+                      <p className="personal-substitute-bridge-inbound-warning" data-testid="personal-substitute-bridge-inbound-warning">
+                        {tr('settings.personalSubstituteBridgeInboundDegraded')}
+                      </p>
+                    ) : null}
+                  </div>
+                )}
+                {bridge.bridges.length ? (
+                  <ul className="personal-substitute-plugin-list">
+                    {bridge.bridges.map(item => (
+                      <li key={item.pluginId} data-testid="personal-substitute-plugin-entry">
+                        <strong>{item.displayName || item.pluginId}</strong>
+                        <span>
+                          {[
+                            item.ready ? tr('settings.personalSubstitutePluginOnline') : tr('settings.personalSubstitutePluginOffline'),
+                            item.authenticated ? tr('settings.personalSubstitutePluginAuthenticated') : tr('settings.personalSubstitutePluginUnauthenticated'),
+                            `${tr('settings.personalSubstituteBridgeSendLabel')}: ${item.capabilities.includes('send') ? '✓' : '—'}`,
+                            `${tr('settings.personalSubstituteBridgeInboundLabel')}: ${item.capabilities.includes('inbound') ? '✓' : '—'}`,
+                          ].join(' · ')}
+                        </span>
+                        {item.reason || item.detail ? <small>{item.detail || item.reason}</small> : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {bridge.kind !== 'checking' && bridge.inboundCount === 0 ? (
+                  <p className="settings-help">
+                    {tr('settings.personalSubstitutePluginInstallHelp')} <a href="#/plugins">{tr('settings.personalSubstitutePluginOpen')}</a>
+                  </p>
+                ) : null}
+              </div>
+            )
           ) : (
             <p className="settings-help">{tr('settings.personalSubstituteTargetIdleHelp')}</p>
           )}
@@ -1261,6 +1527,11 @@ export function PersonalSubstituteSettingsEditor(props: {
         {validation === 'targetResolution' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteEmailResolutionRequired')}</p> : null}
         {validation === 'targets' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetsRequired')}</p> : null}
         {validation === 'commands' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteCommandsInvalid', { detail: commandError ?? '' })}</p> : null}
+        {validation === 'platformChecking' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformChecking')}</p> : null}
+        {validation === 'platformUnavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformSaveUnavailable')}</p> : null}
+        {validation === 'platformUnsupported' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformSendUnsupported')}</p> : null}
+        {validation === 'platformIdentity' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformOwnerIdentityRequired')}</p> : null}
+        {validation === 'platformAuthorization' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformOwnerAuthorizationRequired')}</p> : null}
       </div>
       <div className="personal-substitute-actions">
         <span className="settings-help" data-testid="personal-substitute-draft-state">

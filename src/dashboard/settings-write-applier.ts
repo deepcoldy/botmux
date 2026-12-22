@@ -315,6 +315,10 @@ export interface SettingsWriteApplierDeps {
     appId: string,
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Live fail-closed probe used only when enabling the central platform transport. */
+  validatePersonalSubstitutePlatform?: (
+    config: import('../global-config.js').PersonalSubstituteGlobalConfig,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   /** Reconcile the stable core Hook command before enabling notification. */
   installCodexNotifierHook?: () => void;
   /** locked_only currently depends on macOS IORegistry. */
@@ -961,6 +965,10 @@ export async function applySettingsWrite(
         personalSubstitutePatch.targetBotAppId,
         personalSubstitutePatch,
       );
+      if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
+    }
+    if (deps.validatePersonalSubstitutePlatform) {
+      const validation = await deps.validatePersonalSubstitutePlatform(personalSubstitutePatch);
       if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
     }
   }

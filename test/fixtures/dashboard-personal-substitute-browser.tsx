@@ -1,6 +1,7 @@
 // Real SettingsPage with deterministic, non-sensitive fixture data. Browser tests
 // provide all API responses; no host configuration is read or written.
 import React from 'react';
+import '../helpers/dashboard-i18n-register.js';
 import { createRoot } from 'react-dom/client';
 import { SettingsPage } from '../../src/dashboard/web/settings-page.js';
 
@@ -12,6 +13,11 @@ declare const __PERSONAL_OWNER_TEST_DEFAULTS__: Record<
 const fixtureParams = new URLSearchParams(window.location.search);
 const emptyScenario = fixtureParams.get('scenario') === 'empty';
 const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
+const platformScenario = ['platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported']
+  .includes(fixtureParams.get('scenario') ?? '');
+const platformReady = fixtureParams.get('scenario') !== 'platform-unauthorized'
+  && fixtureParams.get('scenario') !== 'platform-unsupported';
+const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
@@ -23,6 +29,7 @@ const defaultOwnerTarget = ownerScenario
   : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
 const personalSubstitute = {
   enabled: !emptyScenario,
+  transport: platformScenario ? 'platform' : 'plugin',
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',
   targets: legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
   enableGroup: true,
@@ -58,19 +65,21 @@ const personalSubstitute = {
     botName: '示例 Bot',
     cliId: 'claude-code',
     online: true,
-    legacyReplyAsOwner: true,
+    legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    ownerGroupFollow: { enabled: followEnabled },
     ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
   }, {
     larkAppId: 'cli_demo_other',
     botName: '另一 Bot',
     cliId: 'claude-code',
     online: true,
-    legacyReplyAsOwner: true,
+    legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    ownerGroupFollow: { enabled: followEnabled },
     defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },
   }],
-  legacyOwnerBotAppIds: ['cli_demo_target', 'cli_demo_other'],
+  legacyOwnerBotAppIds: platformScenario ? [] : ['cli_demo_target', 'cli_demo_other'],
 };
 
 (window as any).__personalSubstituteSaves = [];
@@ -97,11 +106,34 @@ const pendingOwnerRefreshes: Array<{
 };
 window.fetch = async (input, init) => {
   const url = String(typeof input === 'string' ? input : input.url);
+  if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+    const unsupported = fixtureParams.get('scenario') === 'platform-unsupported';
+    return Response.json({
+      ok: true,
+      targetBotAppId: 'cli_demo_target',
+      ownerGroupFollow: { enabled: followEnabled },
+      ownerIdentityComplete: true,
+      platform: {
+        bound: true,
+        endpointDeployed: true,
+        sendAsUserSupported: !unsupported,
+        larkUserScopesStatus: 'known',
+        userAuthorizedSendAsUser: platformReady,
+        ...(unsupported || !platformReady ? { larkUserScopesError: 'scope_unavailable' } : {}),
+        readGroupAsUserSupported: false,
+        readP2pAsUserSupported: false,
+        platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+      },
+    });
+  }
   if (url.startsWith('/api/im-user-bridge/status')) {
     return Response.json({
       ok: true,
       available: true,
-      bridges: [{ ready: true, authenticated: true, capabilities: ['send', 'inbound', 'status'] }],
+      bridges: [{
+        pluginId: 'fixture_bridge', displayName: '示例桥接插件', ready: true, authenticated: true,
+        capabilities: ['send', 'inbound', 'status'], user: { name: '示例机主' },
+      }],
     });
   }
   if (url.endsWith('/substitute-targets/resolve') && init?.method === 'POST') {

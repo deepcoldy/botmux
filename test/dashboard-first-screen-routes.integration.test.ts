@@ -1,5 +1,5 @@
 import { isInsideDir } from './helpers/require-fenced-data-dir.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
@@ -10,6 +10,7 @@ import type { ChildProcess } from 'node:child_process';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import { cliAuthBind, signCliAuth } from '../src/dashboard/auth.js';
+import { mergeSafeInsightOverviews } from '../src/services/insight/report.js';
 
 const botmuxDir = join(homedir(), '.botmux');
 if (!isInsideDir(botmuxDir, process.env.__TEST_DATA_DIR_FENCE)) {
@@ -28,6 +29,8 @@ const roleDelays = new Map<string, number>();
 const roleHangs = new Map<string, boolean>();
 const oncallCalls = new Map<string, number>();
 const oncallHangs = new Map<string, boolean>();
+const insightCalls = new Map<string, number>();
+let insightGate: Promise<void> | null = null;
 let child: ChildProcess;
 let logs = '';
 let origin = '';
@@ -68,6 +71,13 @@ async function fakeDaemon(appId: string, botIndex: number, hangOncall = false): 
       const delay = roleDelays.get(appId) ?? 0;
       if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
       body = { larkAppId: appId, profiles: [{ profileId: `role-${appId}`, entryCount: 1, updatedAt: 1, hasCurrentBotEntry: true }] };
+    } else if (path === '/api/insights/summary') {
+      insightCalls.set(appId, (insightCalls.get(appId) ?? 0) + 1);
+      if (insightGate) await insightGate;
+      const limit = Number(new URL(req.url ?? '/', 'http://daemon').searchParams.get('limit') ?? 200);
+      const overview = mergeSafeInsightOverviews([], { limit });
+      overview.meta.totalSessions = insightCalls.get(appId)!;
+      body = { overview };
     } else if (path === '/api/sessions') body = { sessions: [] };
     else if (path === '/api/schedules') body = { schedules: [] };
     res.writeHead(body ? 200 : 404, { 'content-type': 'application/json' });
@@ -174,6 +184,42 @@ afterAll(async () => {
 });
 
 describe('Dashboard first-screen routes', () => {
+  it('serves insights from the authenticated aggregate cache and deduplicates forced refreshes', async () => {
+    insightCalls.clear();
+    const totalCalls = () => [...insightCalls.values()].reduce((sum, count) => sum + count, 0);
+    const first = await request('/api/insights/summary?limit=200');
+    expect(first.status).toBe(200);
+    expect(first.body.overview.meta.totalSessions).toBe(2);
+    expect(totalCalls()).toBe(2);
+
+    const cached = await request('/api/insights/summary?limit=200');
+    expect(cached.body.overview.meta.totalSessions).toBe(2);
+    expect(totalCalls()).toBe(2);
+
+    const anonymous = await loopbackFetch(`${origin}/api/insights/summary?limit=200`, {
+      signal: AbortSignal.timeout(2_000),
+    });
+    expect(anonymous.status).toBe(401);
+    expect(await anonymous.text()).not.toContain('totalSessions');
+    expect(totalCalls()).toBe(2);
+
+    let release!: () => void;
+    insightGate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const left = request('/api/insights/summary?limit=200&refresh=1');
+      const right = request('/api/insights/summary?limit=200&refresh=1');
+      await vi.waitFor(() => expect(totalCalls()).toBe(4), { timeout: 2_000 });
+      release();
+      const [forcedLeft, forcedRight] = await Promise.all([left, right]);
+      expect(forcedLeft.body.overview.meta.totalSessions).toBe(4);
+      expect(forcedRight.body.overview.meta.totalSessions).toBe(4);
+      expect(totalCalls()).toBe(4);
+    } finally {
+      release();
+      insightGate = null;
+    }
+  });
+
   it('targets role discovery to one daemon and keeps the unscoped aggregate contract', async () => {
     roleCalls.clear();
     const scoped = await request('/api/role-profiles?bot=cli_first_a');
