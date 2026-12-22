@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   git-worktree-evidence:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -31,5 +31,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+      - name: Record runner git version
+        run: git --version
       - name: Run git-worktree concurrency tests directly (full output)
         run: bun test test/git-worktree-concurrency.test.ts --timeout=180000
