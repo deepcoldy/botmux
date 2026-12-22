@@ -212,6 +212,43 @@ export function pruneReplyTargets(
   return { through: through ?? '', evictedAt: capEvictedAdmissions(evictedAt, EVICTED_ADMISSIONS_MAX) };
 }
 
+/** Merge older accumulated admissions with the just-evicted batch. The current
+ *  batch is the set a late terminal receipt is most likely to still need, so it
+ *  is retained in full first; history fills only the remaining slots (newest
+ *  first). Trimming purely by timestamp could drop a freshly evicted old turn. */
+function mergeEvictedAdmissions(
+  history: Record<string, string>,
+  batch: Record<string, string>,
+  max: number,
+): Record<string, string> {
+  const batchKeys = Object.keys(batch);
+  if (batchKeys.length >= max) return capEvictedAdmissions(batch, max);
+  const historyBudget = max - batchKeys.length;
+  const historyEntries = Object.entries(history)
+    .filter(([key]) => !(key in batch))
+    .sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  const keptHistory = Object.fromEntries(historyEntries.slice(-historyBudget));
+  return { ...keptHistory, ...batch };
+}
+
+/** Migrate the brief R3 interim shape (an object stored in the watermark field)
+ *  back to the plain ISO string + separate evicted-at map. Runs on every commit,
+ *  even when nothing is newly evicted, so an upgraded session self-heals. */
+function normalizeLegacyPruneField(
+  session: Pick<Session, 'replyTargetsPrunedThrough' | 'replyTargetsEvictedAt'>,
+): void {
+  const current = session.replyTargetsPrunedThrough as unknown;
+  if (!current || typeof current === 'string') return;
+  const record = current as ReplyTargetsPrunedRecord;
+  if (typeof record.through === 'string') session.replyTargetsPrunedThrough = record.through;
+  if (record.evictedAt && Object.keys(record.evictedAt).length > 0) {
+    session.replyTargetsEvictedAt = {
+      ...(session.replyTargetsEvictedAt ?? {}),
+      ...record.evictedAt,
+    };
+  }
+}
+
 /** Apply a prune to a persisted session: keep `replyTargetsPrunedThrough` as the
  *  original ISO high-water string (old daemon/CLI readers keep parsing it) and
  *  accumulate exact evicted admissions in the separate, new optional field. */
@@ -220,14 +257,26 @@ export function commitReplyTargetPrune(
   targets: Record<string, ReplyTargetEntry>,
   pinnedTurnIds: ReadonlySet<string> = EMPTY_PINNED_SET,
 ): void {
-  const pruned = pruneReplyTargets(targets, session.replyTargetsPrunedThrough, pinnedTurnIds);
-  if (!pruned) return;
-  if (pruned.through) session.replyTargetsPrunedThrough = pruned.through;
-  const merged = capEvictedAdmissions(
-    { ...(session.replyTargetsEvictedAt ?? {}), ...pruned.evictedAt },
-    EVICTED_ADMISSIONS_MAX,
+  normalizeLegacyPruneField(session);
+  const pruned = pruneReplyTargets(
+    targets,
+    session.replyTargetsPrunedThrough as string | undefined,
+    pinnedTurnIds,
   );
-  session.replyTargetsEvictedAt = merged;
+  if (pruned) {
+    if (pruned.through) session.replyTargetsPrunedThrough = pruned.through;
+    session.replyTargetsEvictedAt = mergeEvictedAdmissions(
+      session.replyTargetsEvictedAt ?? {},
+      pruned.evictedAt ?? {},
+      EVICTED_ADMISSIONS_MAX,
+    );
+  } else if (session.replyTargetsEvictedAt) {
+    // No new eviction this call, but normalization may have migrated history;
+    // keep the accumulated map bounded.
+    session.replyTargetsEvictedAt = capEvictedAdmissions(
+      session.replyTargetsEvictedAt, EVICTED_ADMISSIONS_MAX,
+    );
+  }
 }
 
 const EMPTY_PINNED_SET: ReadonlySet<string> = new Set();

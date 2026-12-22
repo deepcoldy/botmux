@@ -18,6 +18,7 @@ import {
   beginReplyTargetTurn,
   buildTurnParticipantsFrom,
   collectTurnWindowParticipants,
+  commitReplyTargetPrune,
   cronPinnedTurnIds,
   CRON_TASK_ANCHORS_MAX,
   fallbackTurnId,
@@ -510,6 +511,64 @@ describe('per-turn replyTargets — queued/concurrent turns keep their own ancho
     expect(prunedEvictedAdmittedAtMs(pruned, 'turn-512')).toBe(base + 512_000);
     expect(parsePrunedThroughMs(pruned)).toBe(base + 512_000);
     expect(parsePrunedThroughMs(new Date(base - 1000).toISOString())).toBe(base - 1000);
+  });
+
+  it('normalizes an R3 structured watermark and migrates its admissions with or without a new eviction', () => {
+    const base = Date.parse(NOW);
+    const legacyAdmission = new Date(base - 60_000).toISOString();
+    const session = {
+      replyTargetsPrunedThrough: {
+        through: new Date(base - 1000).toISOString(),
+        evictedAt: { 'r3-turn': legacyAdmission },
+      },
+    } as any;
+    const targets: Record<string, { updatedAt: string }> = {};
+    for (let i = 0; i < 40; i += 1) {
+      targets[`turn-${i}`] = { updatedAt: new Date(base + i * 1000).toISOString() };
+    }
+
+    commitReplyTargetPrune(session, targets);
+
+    expect(typeof session.replyTargetsPrunedThrough).toBe('string');
+    expect(Date.parse(session.replyTargetsPrunedThrough)).toBe(base + 7_000);
+    expect(session.replyTargetsEvictedAt?.['r3-turn']).toBe(legacyAdmission);
+    expect(session.replyTargetsEvictedAt?.['turn-0']).toBe(new Date(base).toISOString());
+
+    const withoutNewEviction = {
+      replyTargetsPrunedThrough: {
+        through: new Date(base - 1000).toISOString(),
+        evictedAt: { 'r3-idle-turn': legacyAdmission },
+      },
+    } as any;
+    commitReplyTargetPrune(withoutNewEviction, {
+      only: { updatedAt: new Date(base).toISOString() },
+    });
+    expect(typeof withoutNewEviction.replyTargetsPrunedThrough).toBe('string');
+    expect(withoutNewEviction.replyTargetsEvictedAt?.['r3-idle-turn']).toBe(legacyAdmission);
+  });
+
+  it('retains a newly evicted old pinned turn when admission history is already full', () => {
+    const base = Date.parse(NOW);
+    const historical = Object.fromEntries(Array.from({ length: 512 }, (_, i) => [
+      `historical-${i}`,
+      new Date(base + 2_000 + i * 1000).toISOString(),
+    ]));
+    const session = {
+      replyTargetsPrunedThrough: new Date(base - 1000).toISOString(),
+      replyTargetsEvictedAt: historical,
+    } as any;
+    const targets: Record<string, { updatedAt: string }> = {
+      oldPinned: { updatedAt: new Date(base).toISOString() },
+    };
+    for (let i = 1; i <= 33; i += 1) {
+      targets[`turn-${i}`] = { updatedAt: new Date(base + i * 1000).toISOString() };
+    }
+
+    commitReplyTargetPrune(session, targets);
+
+    expect(targets.oldPinned).toBeUndefined();
+    expect(session.replyTargetsEvictedAt?.oldPinned).toBe(new Date(base).toISOString());
+    expect(Object.keys(session.replyTargetsEvictedAt ?? {}).length).toBeLessThanOrEqual(512);
   });
 
   it('keeps rootless chat sender A separate from topic sender/root B', () => {
