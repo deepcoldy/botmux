@@ -84,6 +84,20 @@ describe('parseDebugModelsJson', () => {
 });
 
 describe('parseDebugModelCapabilitiesJson', () => {
+  it('keeps a TraeX custom model name as the label and its slug as the launch value', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('flux-route-id'), config_name: ' AgentPlan · GPT-6.2 Sol ' },
+      { ...modelEntry('legacy'), config_name: ' ' },
+      { ...modelEntry('hidden', 'hidden'), config_name: 'Hidden model' },
+    ]);
+
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'flux-route-id', displayName: 'AgentPlan · GPT-6.2 Sol', serviceTiers: [] },
+      { slug: 'legacy', serviceTiers: [] },
+    ]);
+    expect(parseDebugModelsJson(input)).toEqual(['flux-route-id', 'legacy']);
+  });
+
   it('exposes actual context variants and their reasoning limits without leaking backend routing keys', () => {
     const result = parseDebugModelCapabilitiesJson(REAL_SHAPE([{
       ...modelEntry('gpt-6-astra'), context_window: 272000,

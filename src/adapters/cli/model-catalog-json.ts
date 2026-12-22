@@ -88,6 +88,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     if (typeof entry !== 'object' || entry === null) continue;
     const record = entry as {
       slug?: unknown;
+      config_name?: unknown;
       visibility?: unknown;
       service_tiers?: unknown;
       supported_reasoning_levels?: unknown;
@@ -99,6 +100,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     const visibility = record.visibility;
     if (typeof slug !== 'string' || slug.length === 0) continue;
     if (visibility !== 'list') continue;
+    const displayName = typeof record.config_name === 'string' ? record.config_name.trim() : '';
     const serviceTiers = Array.isArray(record.service_tiers)
       ? record.service_tiers
         .map(tier => (typeof tier === 'object' && tier !== null
@@ -131,6 +133,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     const backendVariants = parseBackendVariants(record.business_metadata);
     capabilities.push({
       slug,
+      ...(displayName && displayName !== slug ? { displayName } : {}),
       serviceTiers,
       ...(contextWindow ? { contextWindow } : {}),
       ...(contextVariants.length ? { contextVariants } : {}),

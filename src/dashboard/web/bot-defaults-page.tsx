@@ -6911,6 +6911,7 @@ export function BotAgentSection(props: {
           modelSettings={autoModelSettings} capabilities={detectedModels?.modelCapabilities}
           timeoutSeconds={autoTimeoutSeconds} cooldownSeconds={autoCooldownSeconds}
           candidates={modelCandidates.filter(candidate => candidate.toLowerCase() !== 'auto')}
+          modelLabels={modelLabels}
           busy={agentBusy} onModels={models => {
             const current = autoDraftRef.current;
             const settings = Object.fromEntries(models.filter(Boolean).map(model => {
