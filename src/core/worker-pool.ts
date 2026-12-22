@@ -14522,6 +14522,8 @@ type RemoteClosePreparation =
       runnerRequestId?: string;
       taskId?: string;
       residual?: CloseResidual;
+      /** Legacy TMates retirement outbox to atomically persist with the close. */
+      legacyTMatesRetirement?: { remoteTaskId?: string };
       /** Move this still-uncancellable lineage into the PARKED slot as part of the
        *  durable close, so the residual decision survives and replays. */
       parkMojoLineage?: string;
@@ -15590,6 +15592,9 @@ async function prepareRemoteRunnerExplicitClose(
         reason: LEGACY_TMATES_RESIDUAL_REASON,
         ...(taskId ? { taskId } : {}),
       },
+      // Persisted atomically with status=closed so the user-facing warning is
+      // retried across crashes / IM failures until delivery is confirmed.
+      legacyTMatesRetirement: { ...(taskId ? { remoteTaskId: taskId } : {}) },
     };
   }
   if (!ds || !ownsControl() || !remoteRunnerCloseWorkerReady(ds)) {
@@ -19989,6 +19994,9 @@ async function closeSessionBody(
         cleanupBridgeMarkers: !hadLiveWorker,
         ...(opts?.workspaceRetirement ? { workspaceRetirement: opts.workspaceRetirement } : {}),
         ...(prepared.parkMojoLineage ? { parkMojoLineage: prepared.parkMojoLineage } : {}),
+        ...(prepared.legacyTMatesRetirement
+          ? { parkLegacyTMatesRetirement: prepared.legacyTMatesRetirement }
+          : {}),
         // Park a LOCAL residual so an idempotent re-close still reports it — the
         // journal (its runtime home) is wiped by this same transaction. Remote
         // residuals (incl. legacy TMates) are not local-subtree proofs and must

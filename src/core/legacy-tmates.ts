@@ -30,28 +30,50 @@ export function isLegacyTMatesWrapper(wrapperCli?: string | null): boolean {
 }
 
 export interface LegacyTMatesSessionLike {
-  remoteBackendState?: { provider?: string | null; remoteSessionId?: string | null } | null;
+  remoteBackendState?: {
+    provider?: string | null;
+    remoteSessionId?: string | null;
+    /** The real TMates run id (numeric); `remoteSessionId` is only a local runner UUID. */
+    agentThreadId?: string | null;
+    providerState?: { runId?: unknown } | null;
+  } | null;
   cliLaunchSnapshot?: { wrapperCli?: string | null } | null;
   wrapperCli?: string | null;
+  agentFrozen?: boolean;
 }
 
 /**
  * True only for a session that was actually a TMates remote session. The
- * durable provider state is authoritative; the frozen wrapper is the fallback
- * for rows that never persisted provider state.
+ * durable provider state is authoritative. For the wrapper fallback the frozen
+ * launch snapshot has strict authority: when `cliLaunchSnapshot` exists, its
+ * `wrapperCli: null` means "explicitly no wrapper" and must NOT fall through to
+ * the row's stale `wrapperCli` (mirrors the old `sessionWrapperCli` contract).
+ * Only a row without a launch snapshot uses the persisted row wrapper.
  */
 export function sessionIsLegacyTMates(session: LegacyTMatesSessionLike | null | undefined): boolean {
   if (!session) return false;
   if (session.remoteBackendState?.provider === LEGACY_TMATES_PROVIDER) return true;
-  return isLegacyTMatesWrapper(session.cliLaunchSnapshot?.wrapperCli ?? session.wrapperCli);
+  if (session.cliLaunchSnapshot) {
+    return isLegacyTMatesWrapper(session.cliLaunchSnapshot.wrapperCli);
+  }
+  return isLegacyTMatesWrapper(session.wrapperCli);
 }
 
-/** The surviving remote id, when the durable state knew it. */
+/**
+ * The user-meaningful TMates run id. The old provider set
+ * `remoteSessionId = randomUUID()` (a local runner handle) but used
+ * `agentThreadId` — a numeric TMates run id — for detail/input/stop. Never
+ * surface the runner UUID as the cloud task id the operator must locate.
+ */
 export function legacyTMatesRemoteTaskId(
   session: LegacyTMatesSessionLike | null | undefined,
 ): string | undefined {
-  const id = session?.remoteBackendState?.remoteSessionId;
-  return typeof id === 'string' && id.trim() ? id.trim() : undefined;
+  const state = session?.remoteBackendState;
+  const candidates = [state?.agentThreadId, state?.providerState?.runId];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
 }
 
 /**

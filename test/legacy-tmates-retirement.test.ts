@@ -35,6 +35,19 @@ describe('legacy TMates recognition (strict, session-scoped)', () => {
     })).toBe(true);
   });
 
+  it('respects a frozen snapshot wrapperCli:null and never falls back to the stale row wrapper', () => {
+    // Kimi R2 P2-1: null is the authoritative "explicitly no wrapper".
+    expect(sessionIsLegacyTMates({
+      remoteBackendState: { provider: 'test-provider' },
+      cliLaunchSnapshot: { wrapperCli: null },
+      wrapperCli: LEGACY_TMATES_WRAPPER,
+    })).toBe(false);
+    expect(sessionIsLegacyTMates({
+      cliLaunchSnapshot: { wrapperCli: null },
+      wrapperCli: LEGACY_TMATES_WRAPPER,
+    })).toBe(false);
+  });
+
   it('does not classify a migrated/generic remote-runner session', () => {
     expect(sessionIsLegacyTMates({ remoteBackendState: { provider: 'test-provider' } })).toBe(false);
     expect(sessionIsLegacyTMates({ cliLaunchSnapshot: { wrapperCli: 'botmux remote-runner' } })).toBe(false);
@@ -44,8 +57,25 @@ describe('legacy TMates recognition (strict, session-scoped)', () => {
     expect(sessionIsLegacyTMates(undefined)).toBe(false);
   });
 
-  it('extracts a trimmed remote task id only when present', () => {
-    expect(legacyTMatesRemoteTaskId({ remoteBackendState: { provider: 'tmates', remoteSessionId: ' abc ' } })).toBe('abc');
+  it('uses the real numeric TMates run id (agentThreadId), not the runner UUID', () => {
+    // Kimi R2 P2-4: remoteSessionId is a randomUUID runner handle; agentThreadId
+    // is the run id used by detail/input/stop.
+    expect(legacyTMatesRemoteTaskId({
+      remoteBackendState: {
+        provider: 'tmates',
+        remoteSessionId: '7b5c0ee4-7db4-4f0d-9392-runner-uuid',
+        agentThreadId: '123456',
+      },
+    })).toBe('123456');
+  });
+
+  it('falls back to providerState.runId but never surfaces the runner UUID', () => {
+    expect(legacyTMatesRemoteTaskId({
+      remoteBackendState: { provider: 'tmates', providerState: { runId: '4242' } },
+    })).toBe('4242');
+    expect(legacyTMatesRemoteTaskId({
+      remoteBackendState: { provider: 'tmates', remoteSessionId: '7b5c0ee4-uuid' },
+    })).toBeUndefined();
     expect(legacyTMatesRemoteTaskId({ remoteBackendState: { provider: 'tmates' } })).toBeUndefined();
     expect(legacyTMatesRemoteTaskId({})).toBeUndefined();
   });

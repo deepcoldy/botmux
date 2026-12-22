@@ -4266,9 +4266,6 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // fail-closed containment shape as XPI shared-cwd recovery below.
   const principalLaneStartupNotices: PrincipalLaneStartupNotice[] = [];
   const principalLaneQuarantined = new Set<string>();
-  // Legacy TMates rows retired during this restore pass; delivered after the IM
-  // dispatcher is up (same boundary as the other startup notices).
-  const legacyTMatesNotices: LegacyTMatesRetirementStartupNotice[] = [];
   for (let activeIndex = 0; activeIndex < active.length; activeIndex++) {
     const session = active[activeIndex]!;
     if (!session.principalLane
@@ -4419,9 +4416,28 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // should clean up after prior crashes/SIGKILLs.
   sweepDeadPidMarkers();
 
+  // Durable legacy TMates outbox sweep: collect every row whose retirement
+  // notice is still pending (just retired this pass, or left undelivered by a
+  // prior crash/IM failure). Runs even when there are no ACTIVE sessions to
+  // restore, because the marker lives on a closed row. Delivery is confirmed by
+  // the daemon, which clears the marker; until then it is retried each boot.
+  const collectLegacyTMatesNotices = (): LegacyTMatesRetirementStartupNotice[] =>
+    sessionStore.listSessions().flatMap(s => {
+      const marker = s.legacyTMatesRetirementNotice;
+      if (!marker || marker.noticePending !== true) return [];
+      return [{
+        kind: 'legacy_tmates_retirement' as const,
+        sessionId: s.sessionId,
+        ...(s.larkAppId ? { larkAppId: s.larkAppId } : {}),
+        ...(s.chatId ? { chatId: s.chatId } : {}),
+        ...(s.rootMessageId ? { rootMessageId: s.rootMessageId } : {}),
+        ...(marker.remoteTaskId ? { remoteTaskId: marker.remoteTaskId } : {}),
+      }];
+    });
+
   if (active.length === 0) {
     logger.info('No active sessions to restore');
-    const notices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
+    const notices = [...principalLaneStartupNotices, ...xpiQuarantineNotices, ...collectLegacyTMatesNotices()];
     return notices.length > 0 ? notices : undefined;
   }
 
@@ -4450,46 +4466,30 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // True when this row's durable activation-tail promotion failed transiently
     // and it was registered as a quarantined owner (see the promotion block).
     let quarantinedActivationTailPromotion = false;
-    // Dispatcher/IPC may create and register this exact persisted row while
-    // startup restore is running. The runtime object is authoritative; never
-    // rebuild or later close it as a collision loser.
-    if (runtimeWinnerFor(session.sessionId)) {
-      logger.debug(`[${session.sessionId.substring(0, 8)}] Already registered by live runtime during restore; skipping snapshot row`);
-      continue;
-    }
-    // Legacy TMates rows: the integration and its cancel protocol are removed.
-    // Retire the LOCAL row through the normal close transaction (the remote-runner
-    // prepare returns a deterministic remote residual instead of waking a runner
-    // that can no longer handshake), record a startup notice, and skip
-    // registration/reattach. The close is idempotent: a crash before commit leaves
-    // the row active and this retries next boot; after commit status=closed and
-    // the row is filtered out by the active list. History/transcript are kept.
+    // Legacy TMates rows take precedence over the live-runtime-winner skip:
+    // startup ingress/IPC may have registered the row first, but it still must be
+    // retired through its normal close transaction (which closes the live owner
+    // too). The close atomically parks a durable pending notice; the end-of-
+    // restore sweep collects it (plus leftovers from prior boots) for delivery.
+    // The close is idempotent: a crash before commit leaves the row active and
+    // this retries next boot; after commit status=closed and the row is filtered.
     if (sessionIsLegacyTMates(session)) {
       const remoteTaskId = legacyTMatesRemoteTaskId(session);
       try {
         const retired = await closeSession(session.sessionId);
-        if (retired?.ok) {
-          legacyTMatesNotices.push({
-            kind: 'legacy_tmates_retirement',
-            sessionId: session.sessionId,
-            larkAppId: session.larkAppId,
-            chatId: session.chatId,
-            ...(session.rootMessageId ? { rootMessageId: session.rootMessageId } : {}),
-            ...(remoteTaskId ? { remoteTaskId } : {}),
-          });
-          logger.warn(
-            `[${session.sessionId.substring(0, 8)}] Restored legacy TMates session retired locally`
-            + ` (remote task not cancellable${remoteTaskId ? ` ${remoteTaskId}` : ''})`,
-          );
-        } else {
+        if (!retired?.ok) {
           // Do not loop forever or register a broken reattach: keep the row
-          // active but quarantine it for operator inspection, matching the
-          // other un-recoverable restore rows.
+          // active but quarantine it for operator inspection.
           logger.error(
             `[${session.sessionId.substring(0, 8)}] Legacy TMates retirement close refused: `
             + `${retired?.error ?? 'no_result'}; quarantining row`,
           );
           quarantineUnregisteredRestoreSession(session, 'legacy_tmates_retirement_failed');
+        } else {
+          logger.warn(
+            `[${session.sessionId.substring(0, 8)}] Restored legacy TMates session retired locally`
+            + ` (remote task not cancellable${remoteTaskId ? ` ${remoteTaskId}` : ''})`,
+          );
         }
       } catch (err) {
         logger.error(
@@ -4500,6 +4500,13 @@ async function restoreActiveSessionsBeforeCapacityReady(
           quarantineUnregisteredRestoreSession(session, 'legacy_tmates_retirement_failed');
         } catch { /* quarantine is best-effort; the row stays on disk */ }
       }
+      continue;
+    }
+    // Dispatcher/IPC may create and register this exact persisted row while
+    // startup restore is running. The runtime object is authoritative; never
+    // rebuild or later close it as a collision loser.
+    if (runtimeWinnerFor(session.sessionId)) {
+      logger.debug(`[${session.sessionId.substring(0, 8)}] Already registered by live runtime during restore; skipping snapshot row`);
       continue;
     }
     // Principal lanes share one visible Lark chat anchor but must never share
@@ -5597,6 +5604,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
 
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
+  const legacyTMatesNotices = collectLegacyTMatesNotices();
   const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices, ...legacyTMatesNotices];
   return startupNotices.length > 0 ? startupNotices : undefined;
 }

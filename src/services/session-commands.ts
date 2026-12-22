@@ -49,6 +49,12 @@ type DaemonCloseOptions = {
    * re-close of the already-closed row still reports `closed_with_residual`.
    */
   parkLocalResidual?: Session['mojoLocalResidual'];
+  /**
+   * Atomically park the legacy TMates retirement outbox as PART of the close,
+   * so "closed + pending user notice" survive a crash and are retried until the
+   * IM delivery is confirmed.
+   */
+  parkLegacyTMatesRetirement?: { remoteTaskId?: string };
   /** Riff cancellation completed before this transition; drop its retry handle. */
   clearRiffParentTaskId?: boolean;
   /**
@@ -251,6 +257,23 @@ function applyClose(row: Session, command: SessionCloseCommand, now: Date): Sess
   if (command.parkLocalResidual && row.mojoLocalResidual !== command.parkLocalResidual) {
     row.mojoLocalResidual = command.parkLocalResidual;
     changed = true;
+  }
+  // Atomic legacy TMates retirement outbox: set in the same close transition so
+  // a crash cannot leave the row closed without the pending remote-residual
+  // notice. Idempotent: an existing pending marker keeps its original retiredAt.
+  if (command.parkLegacyTMatesRetirement) {
+    const remoteTaskId = command.parkLegacyTMatesRetirement.remoteTaskId?.trim() || undefined;
+    const existing = row.legacyTMatesRetirementNotice;
+    const nextNotice = {
+      ...(existing?.remoteTaskId ? { remoteTaskId: existing.remoteTaskId } : {}),
+      ...(remoteTaskId ? { remoteTaskId } : {}),
+      noticePending: true as const,
+      retiredAt: existing?.retiredAt ?? now.toISOString(),
+    };
+    if (JSON.stringify(row.legacyTMatesRetirementNotice) !== JSON.stringify(nextNotice)) {
+      row.legacyTMatesRetirementNotice = nextNotice;
+      changed = true;
+    }
   }
   if (command.parkMojoLineage) {
     // Keep both ids when a different one was already parked: each is the only

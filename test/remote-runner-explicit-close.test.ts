@@ -471,7 +471,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       version: 1,
       provider: 'tmates',
       generation: 3,
-      remoteSessionId: 'tmates-rs-1',
+      // remoteSessionId is the local runner UUID; agentThreadId is the real run id.
+      remoteSessionId: '7b5c0ee4-runner-uuid',
+      agentThreadId: '123456',
     };
     sessionStore.updateSession(ds.session);
     const wake = vi.fn(async () => false);
@@ -481,9 +483,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(result).toMatchObject({
       ok: true,
       outcome: 'closed_with_residual',
-      residual: { reason: 'legacy_tmates_integration_removed', taskId: 'tmates-rs-1' },
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
     });
-    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+    const row = sessionStore.getSession(ds.session.sessionId);
+    expect(row?.status).toBe('closed');
+    // Durable outbox marker is atomic with the close.
+    expect(row?.legacyTMatesRetirementNotice).toMatchObject({
+      noticePending: true,
+      remoteTaskId: '123456',
+    });
     expect(wake).not.toHaveBeenCalled();
   });
 
@@ -503,6 +511,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     });
     expect((result as { residual?: { taskId?: string } }).residual?.taskId).toBeUndefined();
     expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice?.noticePending).toBe(true);
   });
 
   it('retires a legacy tmates row through the worker-less restore path (no registered ds)', async () => {
@@ -511,20 +520,42 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       version: 1,
       provider: 'tmates',
       generation: 1,
-      remoteSessionId: 'tmates-restore-1',
+      remoteSessionId: 'runner-uuid',
+      agentThreadId: '987654',
     };
     sessionStore.updateSession(ds.session);
     // Simulate startup restore: the row is persisted but no runtime owner is
     // registered yet, so closeSessionBody loads `stored` and must still retire.
     setActiveSessionsRegistry(new Map());
 
-    const result = await closeSession(ds.session.sessionId, { explicitClose: true });
+    const result = await closeSession(ds.session.sessionId);
     expect(result).toMatchObject({
       ok: true,
       outcome: 'closed_with_residual',
-      residual: { reason: 'legacy_tmates_integration_removed', taskId: 'tmates-restore-1' },
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '987654' },
     });
     expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+  });
+
+  it('does not retire a generic provider when the frozen snapshot explicitly nulls the wrapper', async () => {
+    // Kimi R2 P2-1: snapshot.wrapperCli=null is authoritative; the stale row
+    // wrapperCli must not resurrect the legacy classification.
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1, provider: 'test-provider', generation: 1, remoteSessionId: 'remote-1',
+    };
+    ds.session.wrapperCli = 'botmux tmates-runner';
+    ds.session.cliLaunchSnapshot = { wrapperCli: null } as never;
+    sessionStore.updateSession(ds.session);
+    __testOnly_setRemoteRunnerExplicitCloseWake(async () => false);
+
+    await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({
+      ok: false,
+      error: 'remote_runner_worker_missing',
+    });
+    const row = sessionStore.getSession(ds.session.sessionId);
+    expect(row?.status).toBe('active');
+    expect(row?.legacyTMatesRetirementNotice).toBeUndefined();
   });
 
   it('does not retire a migrated remote-runner session whose wrapper is not legacy tmates', async () => {

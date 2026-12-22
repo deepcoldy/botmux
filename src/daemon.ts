@@ -1170,6 +1170,7 @@ import {
   type XpiSharedCwdStartupNotice,
 } from './core/xpi-shared-cwd-admission.js';
 import {
+  isLegacyTMatesWrapper,
   legacyTMatesStartupNoticeText,
   type LegacyTMatesRetirementStartupNotice,
 } from './core/legacy-tmates.js';
@@ -28383,6 +28384,9 @@ async function notifyLegacyTMatesRetirement(
       'text',
       notice.larkAppId ?? larkAppId,
     );
+    // Delivery confirmed: retire the durable outbox marker so the next boot does
+    // not re-notify. A throw above leaves noticePending set for retry.
+    sessionStore.clearLegacyTMatesRetirementNotice(notice.sessionId);
   } catch (error) {
     // The local row is already closed atomically; a failed proactive ping must
     // not disturb startup. The residual remains visible on the closed session
@@ -40641,7 +40645,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires durable coordination primary mode');
     }
     const usesRemoteRunner = cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner';
-    if (usesRemoteRunner && !cfg.remoteRunner?.requiredCapabilities?.includes('turn_recovery')) {
+    // A legacy TMates bot relied on the removed provider's synthesized
+    // turn_recovery capability. It must reach restore and be locally retired
+    // instead of hard-failing startup before the migration path can run.
+    const isLegacyTMatesBot = isLegacyTMatesWrapper(cfg.wrapperCli);
+    if (usesRemoteRunner && !isLegacyTMatesBot
+        && !cfg.remoteRunner?.requiredCapabilities?.includes('turn_recovery')) {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires remoteRunner turn_recovery');
     }
   }

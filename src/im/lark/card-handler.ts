@@ -32,7 +32,8 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
-import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { LEGACY_TMATES_RESIDUAL_REASON } from '../../core/legacy-tmates.js';
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
@@ -1308,9 +1309,14 @@ export async function commitRepoSelection(
           '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
         );
       } else if (switched.error === 'close_residual') {
+        const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
         await sessionReply(
           rootId,
-          closeResidualIsLocal(switched.residual)
+          legacyTMates
+            ? '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
+              + `⚠️ ${closeResidualClause(switched.residual)}\n`
+              + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。'
+            : closeResidualIsLocal(switched.residual)
             ? '⚠️ 原会话已在本地关闭、远端会话已取消，但**本机可能残留带凭证的子进程未确认终止**'
               + `（${describeCloseResidual(switched.residual)}），请人工核查该主机进程。\n`
               + '**未创建新会话** —— 请先确认该子进程已终止，再重新切换仓库。'
@@ -5211,14 +5217,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // Closed locally, with a residual. A LOCAL-subtree residual has no taskId,
         // so the old wording rendered "远端会话 undefined 未被取消" and pointed the
         // operator at a nonexistent remote session (round-11 P1-2).
+        const legacyTMates = closed.residual.reason === LEGACY_TMATES_RESIDUAL_REASON;
         return {
           toast: {
             type: 'warning',
-            content: closeResidualIsLocal(closed.residual)
-              ? `会话已在本地关闭、远端会话已取消，但本机可能残留带凭证子进程未确认终止`
-                + `（${describeCloseResidual(closed.residual)}），请人工核查该主机进程。`
-              : `会话已在本地关闭，但远端会话 ${closed.residual.taskId} 未被取消`
-                + '（控制面无法验证），需要人工清理。',
+            content: legacyTMates
+              ? `会话已在本地关闭。${closeResidualClause(closed.residual)}`
+              : closeResidualIsLocal(closed.residual)
+                ? `会话已在本地关闭、远端会话已取消，但本机可能残留带凭证子进程未确认终止`
+                  + `（${describeCloseResidual(closed.residual)}），请人工核查该主机进程。`
+                : `会话已在本地关闭，但远端会话 ${closed.residual.taskId} 未被取消`
+                  + '（控制面无法验证），需要人工清理。',
           },
         };
       }

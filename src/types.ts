@@ -892,6 +892,18 @@ export interface Session {
   principalLaneQueuedTurns?: PrincipalLaneQueuedTurn[];
   /** Pending notices are deliberately separate from the runnable FIFO. */
   principalLaneDispatchUnknownNotices?: PrincipalLaneDispatchUnknownNotice[];
+  /**
+   * Durable outbox for a locally-retired legacy TMates session. Written in the
+   * SAME close transaction as status='closed'; the boot/startup notice is
+   * retried until the IM send is confirmed, then the field is removed. The
+   * remote task id is the real numeric TMates run id (agentThreadId), never the
+   * local runner UUID.
+   */
+  legacyTMatesRetirementNotice?: {
+    remoteTaskId?: string;
+    noticePending: true;
+    retiredAt: string;
+  };
   /** Legacy source could not prove its original human identity. This disables
    * only principal-lane routing; the original single-principal session remains
    * usable. */

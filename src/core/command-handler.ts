@@ -4645,6 +4645,9 @@ export async function handleCommand(
                 '✅ 会话已在本地关闭，聊天记录保留。\n'
                 + `⚠️ ${closeResidualClause(closed.residual)}`,
               );
+              // Immediate warning delivered: confirm the durable outbox so the
+              // next boot does not re-notify. A failed send leaves it pending.
+              sessionStore.clearLegacyTMatesRetirementNotice(targetSessionId);
               break;
             }
             await sessionReply(
@@ -5787,9 +5790,18 @@ export async function handleCommand(
                   '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
                 );
               } else if (switched.error === 'close_residual') {
+                const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
                 const isLocal = closeResidualIsLocal(switched.residual);
                 logger.warn(`[${logTag}] Repo switch stopped: old session closed with `
                   + `${isLocal ? 'an unproven local host subtree' : 'an uncancelled remote lineage'}`);
+                if (legacyTMates) {
+                  await sessionReply(
+                    rootId,
+                    '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
+                    + `⚠️ ${closeResidualClause(switched.residual)}\n`
+                    + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。',
+                  );
+                } else {
                 await sessionReply(
                   rootId,
                   isLocal
@@ -5800,6 +5812,7 @@ export async function handleCommand(
                       + `需要人工清理：\`${switched.residual.taskId}\`。\n`
                       + '**未创建新会话** —— 请先处理遗留的远端会话，再重新切换仓库。',
                 );
+                }
               } else if (switched.error === 'close_refused') {
                 // Silence here would be the worst outcome: the old session is
                 // still active AND its remote session is still running, but the

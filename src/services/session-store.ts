@@ -3664,6 +3664,8 @@ export function closeSession(
      * all-clear while the containment handle and blocker are still held.
      */
     parkLocalResidual?: 'local_subtree_unprovable_on_platform' | 'local_subtree_boundary_unproven';
+    /** Atomically persist the legacy TMates retirement notice outbox. */
+    parkLegacyTMatesRetirement?: { remoteTaskId?: string };
   } = {},
 ): void {
   loadForWrite();
@@ -3710,6 +3712,7 @@ export function closeSession(
       ...(opts.workspaceRetirement ? { workspaceRetirement: opts.workspaceRetirement } : {}),
       ...(opts.parkMojoLineage ? { parkMojoLineage: opts.parkMojoLineage } : {}),
       ...(opts.parkLocalResidual ? { parkLocalResidual: opts.parkLocalResidual } : {}),
+      ...(opts.parkLegacyTMatesRetirement ? { parkLegacyTMatesRetirement: opts.parkLegacyTMatesRetirement } : {}),
       ...(opts.clearRiffParentTaskId ? { clearRiffParentTaskId: true } : {}),
     }, { now: new Date() });
     if (applied.outcome === 'applied') {
@@ -4626,6 +4629,20 @@ export function readExecutionCapacityRecord(botId: string, sessionId: string): E
     const hit = readLegacyCapacityRow(store.db);
     return hit ? parseExecutionCapacityState(hit.value, botId).records[sessionId] : undefined;
   });
+}
+
+/**
+ * Confirm delivery of the legacy TMates retirement notice and remove its
+ * durable outbox marker. Called only after the IM send succeeded; a failed send
+ * leaves `noticePending` set so the next boot sweep retries.
+ */
+export function clearLegacyTMatesRetirementNotice(sessionId: string): void {
+  mutateOwnedSessionsAtomically([sessionId], rows => {
+    const row = rows.get(sessionId);
+    if (row?.legacyTMatesRetirementNotice) {
+      row.legacyTMatesRetirementNotice = undefined;
+    }
+  }, { nonblocking: true });
 }
 
 export function mutateOwnedSessionsAtomically<T>(
