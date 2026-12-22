@@ -8261,6 +8261,31 @@ describe('handleCommand', () => {
       expect(requestSessionRestart).not.toHaveBeenCalled();
     });
 
+    it('does not ask for a repo choice during auto-worktree preparation', async () => {
+      // Auto-worktree staging already chose the repo (mode auto_worktree,
+      // pendingRepo true, worktreeCreating). /restart must not re-request a pick.
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: true,
+        worker: null,
+        hasHistory: false,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        worktreeCreating: true,
+        session: makeSession({
+          queued: true,
+          queuedPrompt: 'first prompt',
+          pendingRepoSetup: { mode: 'auto_worktree', baseDir: '/tmp/proj', turnId: 'turn-1', prompt: 'first prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), deps, LARK_APP_ID);
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).not.toContain('仓库选择');
+      expect(requestSessionRestart).not.toHaveBeenCalled();
+    });
+
     it('should prompt to run /repo first when index given but no cached scan', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);

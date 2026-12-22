@@ -224,4 +224,17 @@ describe('restartBlockedMessage', () => {
     expect(msg).toContain('排队中的待办');
     expect(msg).not.toContain('仓库选择');
   });
+
+  it('does not ask to choose a repo while an auto-worktree is being prepared', () => {
+    // stagePendingRepoSetup also stages mode 'auto_worktree' after the repo is
+    // already chosen; the system is creating the worktree. Elevating to the
+    // repo wording here would wrongly tell the user to pick a repo again.
+    const autoWorktree = session({
+      queued: true,
+      pendingRepoSetup: { mode: 'auto_worktree', turnId: 'turn-1', prompt: 'first prompt' } as never,
+    });
+    const msg = restartBlockedMessage(autoWorktree);
+    expect(msg).not.toContain('仓库选择');
+    expect(msg).toContain('排队');
+  });
 });

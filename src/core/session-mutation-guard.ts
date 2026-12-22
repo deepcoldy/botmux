@@ -127,6 +127,10 @@ function pickRestartBlockReason(
   if (reasons.length === 0) return undefined;
   if (
     session.queuedActivationPending !== true
+    // Only a manual picker still needs the operator to choose a directory. An
+    // auto_worktree setup already chose the repo and is preparing the worktree,
+    // so elevating repository_setup here would wrongly ask for a pick again.
+    && session.pendingRepoSetup?.mode === 'picker'
     && reasons.includes('repository_setup')
     && !reasons.includes('codex_app_dispatch')
     && !reasons.includes('principal_lane_tail')
