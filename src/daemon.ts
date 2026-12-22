@@ -707,6 +707,7 @@ import {
 } from './services/schedule-until-done.js';
 import { scanMultipleProjects } from './services/project-scanner.js';
 import { buildQuotaExhaustedCard, buildRepoSelectCard, buildStreamingCard, getCliDisplayName } from './im/lark/card-builder.js';
+import { publishTopicStartCard } from './im/lark/topic-start-card.js';
 import { codexServiceTierBadge } from './services/codex-service-tier.js';
 import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.js';
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
@@ -31654,6 +31655,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
+      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -31704,6 +31706,11 @@ async function startInitialPassthroughSession(args: {
   if (missingDir) {
     // 已 durable staging（picker，含 rawInput）且通过放弃闸：缺目录选仓卡接管投递。
     onDurablyAdmitted?.();
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      ds.initialStartPending = false;
+      await publishTopicStartCard(ds, activeSessions, sessionReply);
+      return;
+    }
     await publishMissingStartDirPicker(ds, missingDir);
     announcePendingRepoSession(ds);
     return;
@@ -31717,6 +31724,10 @@ async function startInitialPassthroughSession(args: {
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
     onDurablyAdmitted?.();
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      await publishTopicStartCard(ds, activeSessions, sessionReply, { projects });
+      return;
+    }
     const cardJson = buildRepoSelectCard(projects, getSessionWorkingDir(ds), anchor, localeForBot(larkAppId), getBot(larkAppId).config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
     let repoCardMessageId: string | undefined;
     try {
@@ -33874,6 +33885,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
+      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -33969,6 +33981,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
     markIngressAdmitted(ctx);
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      ds.initialStartPending = false;
+      await publishTopicStartCard(ds, activeSessions, sessionReply);
+      return;
+    }
     await publishMissingStartDirPicker(ds, missingDir);
     announcePendingRepoSession(ds);
     return;
@@ -33987,6 +34004,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
     markIngressAdmitted(ctx);
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      await publishTopicStartCard(ds, activeSessions, sessionReply, { projects });
+      return;
+    }
     const currentCwd = getSessionWorkingDir(ds);
     const cardJson = buildRepoSelectCard(projects, currentCwd, anchor, localeForBot(larkAppId), getBot(larkAppId).config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
     let repoCardMessageId: string | undefined;
@@ -37548,7 +37569,9 @@ async function handleThreadReplyAdmittedInner(
       markIngressAdmitted(ctx);
       const pendingReplyKey = ds.worktreeCreating
         ? 'daemon.worktree_building_wait'
-        : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
+        : ds.session.pendingRepoSetup?.requiresConfirmation
+          ? ds.repoCardMessageId ? 'card.topic_start.waiting' : 'card.topic_start.reopen'
+          : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
       await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return;
     }
@@ -37882,6 +37905,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
+        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });
@@ -37933,6 +37957,11 @@ async function handleThreadReplyAdmittedInner(
     if (missingDir) {
       // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
       markIngressAdmitted(ctx);
+      if (newDs.session.pendingRepoSetup?.requiresConfirmation) {
+        newDs.initialStartPending = false;
+        await publishTopicStartCard(newDs, activeSessions, sessionReply);
+        return;
+      }
       await publishMissingStartDirPicker(newDs, missingDir);
       announcePendingRepoSession(newDs);
       return;
@@ -37948,6 +37977,10 @@ async function handleThreadReplyAdmittedInner(
       lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
       markIngressAdmitted(ctx);
+      if (newDs.session.pendingRepoSetup?.requiresConfirmation) {
+        await publishTopicStartCard(newDs, activeSessions, sessionReply, { projects });
+        return;
+      }
       const currentCwd = getSessionWorkingDir(newDs);
       const cardJson = buildRepoSelectCard(projects, currentCwd, anchor, localeForBot(larkAppId), getBot(larkAppId).config.worktreeMultiPicker, undefined, recentRepoChoices(newDs, projects));
       let repoCardMessageId: string | undefined;

@@ -9,7 +9,7 @@ export function stagePendingRepoSetup(
   ds: DaemonSession,
   args: Pick<PendingRepoSetup, 'mode'> & Partial<Pick<
     PendingRepoSetup,
-    'baseDir' | 'turnId' | 'force' | 'worktreePath' | 'branch' | 'reuseExisting' | 'targetSubdir' | 'linkRefMode'
+    'baseDir' | 'turnId' | 'force' | 'worktreePath' | 'branch' | 'reuseExisting' | 'targetSubdir' | 'linkRefMode' | 'requiresConfirmation'
   >>,
 ): void {
   const effectiveLinkRefMode = args.linkRefMode
@@ -36,6 +36,11 @@ export function stagePendingRepoSetup(
   };
   const setup: PendingRepoSetup = {
     mode: args.mode,
+    ...(args.mode === 'picker' && (args.requiresConfirmation || prior.pendingRepoSetup?.requiresConfirmation) ? {
+      requiresConfirmation: true,
+      repoCardMessageId: prior.pendingRepoSetup?.repoCardMessageId,
+      preparedWorktree: prior.pendingRepoSetup?.preparedWorktree,
+    } : {}),
     linkRefMode: effectiveLinkRefMode,
     prompt: ds.pendingPrompt ?? '',
     ...(ds.pendingRawInput ? { rawInput: ds.pendingRawInput } : {}),

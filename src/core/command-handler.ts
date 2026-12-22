@@ -5352,6 +5352,27 @@ export async function handleCommand(
           break;
         }
         const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/i, '').trim();
+        if (ds?.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation) {
+          if (ds.initialStartPending || ds.worktreeCreating || ds.pendingRepoCommitInFlight) {
+            await replyHere(t('cmd.repo.worktree_in_progress', undefined, loc));
+            break;
+          }
+          if (resetOnlyLoops || /^wt(?:\s|$)/i.test(repoArg)) {
+            await replyHere(t('card.topic_start.waiting', undefined, loc));
+            break;
+          }
+          const selectedPath = !repoArg ? undefined
+            : /^here$/i.test(repoArg) ? getSessionWorkingDir(ds)
+            : /^\d+$/.test(repoArg) ? lastRepoScan.get(ds.chatId)?.[Number(repoArg) - 1]?.path
+            : resolveRepoSelection(repoArg, getProjectScanDirs(ds))?.path;
+          if (repoArg && !selectedPath) {
+            await replyHere(t('cmd.repo.path_not_found', { arg: repoArg }, loc));
+            break;
+          }
+          const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
+          await publishTopicStartCard(ds, activeSessions, sessionReply, { selectedPath });
+          break;
+        }
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;

@@ -3377,15 +3377,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(ds.session.pendingRepoSetup?.turnId).toBe('om_msg_pr2');
   });
 
-  // A failing repo card used to escape this handler and land here as an
-  // "admitted, do not resend" notice. That was the least-bad reading of a wedge:
-  // the turn was durably staged behind a picker that did not exist, so every
-  // follow-up hit 「请先在上方卡片中选择仓库」 and a restart re-published the same
-  // card. The publish sites now degrade instead — no picker means fork with the
-  // default cwd — so the turn actually runs. The invariant this case was written
-  // for still holds and is what it now pins: a failed card never advises a
-  // resend and never duplicates the queue item.
-  it('new topic staged + queued durably: a failing repo card degrades to a working session instead of wedging', async () => {
+  it('a failing startup form keeps the opening staged without forking or asking for a resend', async () => {
     const anchor = 'om_msg_nt_admitted';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3403,12 +3395,23 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleNewTopic(makeEventData(anchor, 'start a durable task'), makeCtx(anchor, anchor));
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({ requiresConfirmation: true, turnId: anchor });
     expect(ds?.repoCardMessageId).toBeUndefined();
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
     expect(repliedText()).not.toContain(chooseRepoNotice());
     expect(readFileSync(`${mocks.dataDir}/queues/${anchor}.jsonl`, 'utf-8').split('\n').filter(Boolean)).toHaveLength(1);
+
+    mocks.replyMessage.mockResolvedValue('om_reopened_startup');
+    const repoMessageId = 'om_pick_path';
+    await handleThreadReply(makeEventData(repoMessageId, '/repo /tmp', anchor), makeCtx(anchor, repoMessageId));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+    expect(ds.pendingRepo).toBe(true);
+    const restartMessageId = 'om_restart_unconfirmed';
+    await handleThreadReply(makeEventData(restartMessageId, '/restart', anchor), makeCtx(anchor, restartMessageId));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
   it('keeps the real new-topic handler pending until marginal admission reaches a terminal decision', async () => {
@@ -3449,10 +3452,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     }));
   });
 
-  // 同一降级的另外两个发卡点。三处的 fallback 各自不同（raw passthrough 走
-  // forkReservedInitialRawSession，auto-create 走 noteTurnReceived +
-  // forkReservedInitialSession），所以分别钉住，避免只在一处补了兜底。
-  it('initial raw passthrough: a failing repo card runs the command on the default cwd', async () => {
+  it('initial raw passthrough: a failing startup form retains the command for confirmation', async () => {
     const anchor = 'om_msg_raw_passthrough';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3470,15 +3470,16 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleNewTopic(makeEventData(anchor, '/goal ship the fix'), makeCtx(anchor, anchor));
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
     expect(ds?.repoCardMessageId).toBeUndefined();
-    // The raw command survives the degradation — it is what gets executed.
-    expect(ds?.pendingRawInput).toBe('/goal ship the fix');
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({
+      requiresConfirmation: true, rawInput: '/goal ship the fix',
+    });
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
   });
 
-  it('thread auto-create: a failing repo card forks the new session on the default cwd', async () => {
+  it('thread auto-create: a failing startup form keeps the first reply pending', async () => {
     const anchor = 'om_autocreate_root';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3499,9 +3500,12 @@ describe('durable admission then failing status reply → no resend advice (PR #
     );
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({
+      requiresConfirmation: true, turnId: 'om_autocreate_msg',
+    });
     expect(ds?.repoCardMessageId).toBeUndefined();
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
     expect(repliedText()).not.toContain(chooseRepoNotice());
   });

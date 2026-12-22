@@ -1,0 +1,174 @@
+import { existsSync } from 'node:fs';
+import { getBot } from '../../bot-registry.js';
+import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
+import { modelPinMatchesCli } from '../../core/model-pin.js';
+import { limitModelOptions } from '../../core/model-value-pattern.js';
+import { plannedOpeningBackendType } from '../../core/opening-backend.js';
+import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
+import { recentRepoChoices } from '../../core/recent-repo-choices.js';
+import { announcePendingRepoSession } from '../../core/session-activity.js';
+import { getProjectScanDirs, getSessionWorkingDir } from '../../core/session-manager.js';
+import { activeSessionKey, sessionAnchorId, type DaemonSession } from '../../core/types.js';
+import { validateWorkingDir } from '../../core/working-dir.js';
+import { repoPickerScanOptions } from '../../global-config.js';
+import { localeForBot, t, type Locale } from '../../i18n/index.js';
+import { scanMultipleProjects, type ProjectInfo } from '../../services/project-scanner.js';
+import { logger } from '../../utils/logger.js';
+import { cardHeader, plainText } from './card-primitives.js';
+import { deleteMessage } from './client.js';
+import { sanitizeCardModelLabel, sessionModelPickerData, truncateUtf8Bytes } from './session-model-picker.js';
+
+export const TOPIC_START_ACTION = 'topic_start_submit';
+export const TOPIC_START_DEFAULT = '__default__';
+
+export function topicStartModelTarget(ds: DaemonSession) {
+  const bot = getBot(ds.larkAppId).config;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.cliId;
+  return { cliId, backendType: plannedOpeningBackendType(ds, cliId, bot) };
+}
+
+export function topicStartCanChooseModel(ds: DaemonSession): boolean {
+  const bot = getBot(ds.larkAppId).config;
+  const target = topicStartModelTarget(ds);
+  return !ds.session.dispatchLaunchSpec && modelPinMatchesCli({ ...ds.session, cliId: target.cliId }, bot)
+    && botAcceptsLaunchModel(target);
+}
+
+export function topicStartInheritedModelLabel(pinnedModel: string | undefined, loc: Locale): string {
+  return pinnedModel
+    ? t('card.topic_start.pinned_model', { model: pinnedModel }, loc)
+    : t('card.topic_start.default_model', undefined, loc);
+}
+
+export function buildTopicStartCard(options: {
+  rootId: string;
+  sessionId: string;
+  projects: readonly ProjectInfo[];
+  defaultDir?: string;
+  selectedPath?: string;
+  models?: readonly string[];
+  modelLabels?: Readonly<Record<string, string>>;
+  pinnedModel?: string;
+  locale: Locale;
+}): string {
+  const { projects, defaultDir, selectedPath, locale: loc } = options;
+  const repoOptions = (items: readonly ProjectInfo[], limit: number) => items
+    .filter(p => Buffer.byteLength(p.path) <= 512)
+    .slice(0, limit)
+    .map(p => ({ text: plainText(truncateUtf8Bytes(`${p.name} (${p.branch})`, 100)), value: p.path }));
+  const directories = [
+    ...(defaultDir ? [{ text: plainText(t('card.topic_start.default_dir', { path: truncateUtf8Bytes(defaultDir, 100) }, loc)), value: TOPIC_START_DEFAULT }] : []),
+    ...repoOptions(projects, defaultDir ? 49 : 50),
+  ];
+  const worktrees = repoOptions(projects.filter(p => p.type === 'repo'), 50);
+  const models = limitModelOptions(options.models ?? [], options.pinnedModel, true);
+  const modelLabel = topicStartInheritedModelLabel(options.pinnedModel, loc);
+  const select = (name: string, label: string, values: typeof directories, initial?: string) => ({
+    tag: 'select_static', name, width: 'fill', placeholder: plainText(label), options: values,
+    ...(initial ? { initial_option: initial } : {}),
+  });
+  const submit = (worktree: boolean) => ({
+    tag: 'button',
+    name: worktree ? 'topic_start_worktree' : TOPIC_START_ACTION,
+    type: worktree ? 'default' : 'primary',
+    text: plainText(t(worktree ? 'card.topic_start.create_worktree' : 'card.topic_start.confirm', undefined, loc)),
+    action_type: 'form_submit',
+    value: {
+      action: TOPIC_START_ACTION, root_id: options.rootId, session_id: options.sessionId,
+      ...(worktree ? { worktree: 'true' } : {}),
+    },
+  });
+  const manualPath = selectedPath && !directories.some(option => option.value === selectedPath) ? selectedPath : undefined;
+  const elements = [
+    ...(directories.length ? [select('topic_start_repo', t('card.topic_start.choose_repo', undefined, loc), directories,
+      selectedPath && !manualPath ? selectedPath : defaultDir ? TOPIC_START_DEFAULT : undefined)] : []),
+    {
+      tag: 'input', name: 'topic_start_path', width: 'fill',
+      placeholder: plainText(t('card.topic_start.manual_path', undefined, loc)),
+      ...(manualPath ? { default_value: manualPath } : {}),
+    },
+    ...(models.length ? [select('topic_start_model', t('card.topic_start.choose_model', undefined, loc), [
+      { text: plainText(modelLabel), value: TOPIC_START_DEFAULT },
+      ...models.map(model => ({
+        text: plainText(truncateUtf8Bytes(sanitizeCardModelLabel(options.modelLabels?.[model]) ?? model, 100)),
+        value: model,
+      })),
+    ], TOPIC_START_DEFAULT)] : [{ tag: 'markdown', content: modelLabel }]),
+    submit(false),
+    ...(worktrees.length ? [
+      { tag: 'hr' },
+      {
+        tag: 'multi_select_static', name: 'topic_start_worktree_repos', width: 'fill',
+        placeholder: plainText(t('card.repo.placeholder_worktree_multi', undefined, loc)), options: worktrees,
+      },
+      {
+        tag: 'input', name: 'topic_start_branch', width: 'fill',
+        placeholder: plainText(t('card.repo.worktree_branch_placeholder', undefined, loc)),
+      },
+      submit(true),
+    ] : []),
+  ];
+  return JSON.stringify({
+    schema: '2.0', config: { update_multi: true, width_mode: 'default' },
+    header: cardHeader(t('card.topic_start.title', undefined, loc), 'blue'),
+    body: { elements: [{ tag: 'form', name: 'topic_start', elements }] },
+  });
+}
+
+const posting = new WeakSet<DaemonSession>();
+
+export async function publishTopicStartCard(
+  ds: DaemonSession,
+  activeSessions: Map<string, DaemonSession>,
+  reply: (anchor: string, content: string, msgType?: string, appId?: string) => Promise<string>,
+  options?: { projects?: ProjectInfo[]; selectedPath?: string },
+): Promise<void> {
+  const key = activeSessionKey(ds);
+  const oldCard = ds.repoCardMessageId;
+  const current = () => activeSessions.get(key) === ds && ds.pendingRepo
+    && ds.session.pendingRepoSetup?.requiresConfirmation && ds.repoCardMessageId === oldCard
+    && !ds.initialStartPending && !ds.pendingRepoCommitInFlight && !ds.worktreeCreating;
+  if (!current() || posting.has(ds)) return;
+  posting.add(ds);
+  const anchor = sessionAnchorId(ds);
+  const loc = localeForBot(ds.larkAppId);
+  const withdraw = (id: string) => { void deleteMessage(ds.larkAppId, id).catch(() => {}); };
+  let messageId: string | undefined;
+  try {
+    const projects = options?.projects ?? scanMultipleProjects(
+      getProjectScanDirs(ds).filter(existsSync), 3, repoPickerScanOptions(),
+    );
+    const recent = recentRepoChoices(ds, projects);
+    const ordered = [...new Map([...recent, ...projects].map(project => [project.path, project])).values()];
+    const cfg = topicStartCanChooseModel(ds)
+      ? await sessionModelPickerData(ds, { includeLoad: false }).catch(() => undefined)
+      : undefined;
+    if (!current()) return;
+    const cwd = getSessionWorkingDir(ds);
+    messageId = await reply(anchor, buildTopicStartCard({
+      rootId: anchor, sessionId: ds.session.sessionId, projects: ordered,
+      defaultDir: validateWorkingDir(cwd, loc).ok ? cwd : undefined,
+      selectedPath: options?.selectedPath,
+      models: cfg?.canApply() ? cfg.models : undefined,
+      modelLabels: cfg?.modelLabels, pinnedModel: ds.session.modelPin?.model, locale: loc,
+    }), 'interactive', ds.larkAppId);
+    if (!messageId) throw new Error('empty card message id');
+    if (!current()) {
+      withdraw(messageId);
+      return;
+    }
+    persistPendingRepoCardMessageId(ds, messageId);
+    ds.repoCardMessageId = messageId;
+    if (oldCard && oldCard !== messageId) withdraw(oldCard);
+    announcePendingRepoSession(ds);
+  } catch (err) {
+    if (messageId && messageId !== ds.repoCardMessageId) withdraw(messageId);
+    logger.warn(`[${ds.session.sessionId.slice(0, 8)}] Topic startup card failed: ${String(err)}`);
+    if (current()) {
+      await reply(anchor, t('card.topic_start.reopen', undefined, loc), 'text', ds.larkAppId).catch(() => {});
+      announcePendingRepoSession(ds);
+    }
+  } finally {
+    posting.delete(ds);
+  }
+}

@@ -197,6 +197,9 @@ import { deleteMessage, sendUserMessage } from '../src/im/lark/client.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { sessionKey } from '../src/core/types.js';
+import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { buildTopicStartCard, TOPIC_START_DEFAULT } from '../src/im/lark/topic-start-card.js';
+import { localeForBot, t } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ProjectInfo } from '../src/services/project-scanner.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -335,6 +338,160 @@ afterEach(async () => {
 });
 
 // ─── Tests ────────────────────────────────────────────────────────────────
+
+describe('topic startup form', () => {
+  function pendingTopic() {
+    const ds = makeDs({ pendingRepo: true, pendingPrompt: 'first task', worker: null });
+    ds.session.pendingRepoSetup = {
+      mode: 'picker', requiresConfirmation: true, prompt: 'first task', repoCardMessageId: 'om_card',
+    };
+    return ds;
+  }
+
+  function submit(ds: DaemonSession, form: Record<string, unknown>, worktree = false) {
+    const json = buildTopicStartCard({
+      rootId: ROOT_ID, sessionId: ds.session.sessionId, locale: 'en',
+      defaultDir: tmpdir(), projects: PROJECTS, models: ['choose-me'],
+    });
+    const elements = JSON.parse(json).body.elements[0].elements;
+    const button = elements.filter((element: any) => element.action_type === 'form_submit')[worktree ? 1 : 0];
+    return {
+      operator: { open_id: OWNER },
+      action: { value: button.value, form_value: form },
+      context: { open_message_id: 'om_card' },
+    };
+  }
+
+  it.each(['traex', 'claude-code'] as const)('persists the submitted directory and %s model before the opening fork', async (cliId) => {
+    const ds = pendingTopic();
+    ds.session.cliId = cliId;
+    const bot = getBot(APP_ID);
+    bot.config = { ...bot.config, cliId, customModels: ['choose-me'], customModelsOnly: true };
+    vi.mocked(getBot).mockReturnValue(bot);
+    const { deps, sessionReply } = makeDeps(ds);
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-topic-start-'));
+    try {
+      vi.mocked(forkWorker).mockImplementationOnce(runtime => {
+        expect(runtime.session.workingDir).toBe(dir);
+        expect(runtime.session.modelPin?.model).toBe('choose-me');
+        expect(resolveSessionLaunchModel(runtime, bot.config)).toBe('choose-me');
+        expect(updateSession).toHaveBeenLastCalledWith(runtime.session, { modelPinWrite: true });
+        return true;
+      });
+      const event = submit(ds, { topic_start_path: dir, topic_start_model: 'choose-me' });
+      await handleCardAction(event, deps, APP_ID);
+      await handleCardAction(event, deps, APP_ID);
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(ds.pendingRepo).toBe(false);
+      const loc = localeForBot(APP_ID);
+      expect(sessionReply).toHaveBeenCalledWith(ROOT_ID, t('card.topic_start.confirmed', {
+        name: basename(dir),
+        modelChoice: t('card.topic_start.confirmed_model', { model: 'choose-me' }, loc),
+      }, loc), undefined, APP_ID);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms both the directory and default model choice', async () => {
+    const ds = pendingTopic();
+    const { deps, sessionReply } = makeDeps(ds);
+    const dir = tmpdir();
+    await handleCardAction(submit(ds, { topic_start_path: dir, topic_start_model: TOPIC_START_DEFAULT }), deps, APP_ID);
+    const loc = localeForBot(APP_ID);
+    expect(sessionReply).toHaveBeenCalledWith(ROOT_ID, t('card.topic_start.confirmed', {
+      name: basename(dir), modelChoice: t('card.topic_start.default_model', undefined, loc),
+    }, loc), undefined, APP_ID);
+    expect(ds.session.modelPin).toBeUndefined();
+  });
+
+  it('leaves the topic waiting when the card is stale or the model disappeared', async () => {
+    const ds = pendingTopic();
+    const bot = getBot(APP_ID);
+    bot.config = { ...bot.config, customModels: ['current'], customModelsOnly: true };
+    vi.mocked(getBot).mockReturnValue(bot);
+    const { deps } = makeDeps(ds);
+    const stale = submit(ds, { topic_start_path: tmpdir() });
+    stale.context.open_message_id = 'om_old_card';
+    await handleCardAction(stale, deps, APP_ID);
+    await handleCardAction(submit(ds, { topic_start_path: tmpdir(), topic_start_model: 'choose-me' }), deps, APP_ID);
+    await handleCardAction(makeSelectEvent('repo_switch', tmpdir()), deps, APP_ID);
+    await handleCardAction(makeSkipEvent(), deps, APP_ID);
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingPrompt).toBe('first task');
+    expect(ds.repoCardMessageId).toBe('om_card');
+  });
+
+  it('rolls back a rejected launch and keeps the form usable', async () => {
+    const ds = pendingTopic();
+    const pin = { model: 'header-model', source: 'topic-header' as const, setAt: '2026-12-22', setBy: OWNER };
+    ds.session.modelPin = pin;
+    const bot = getBot(APP_ID);
+    bot.config = { ...bot.config, customModels: ['choose-me'], customModelsOnly: true };
+    vi.mocked(getBot).mockReturnValue(bot);
+    const { deps, sessionReply } = makeDeps(ds);
+    vi.mocked(forkWorker).mockReturnValueOnce(false);
+    await handleCardAction(submit(ds, { topic_start_path: tmpdir(), topic_start_model: 'choose-me' }), deps, APP_ID);
+    expect(ds.session.modelPin).toEqual(pin);
+    expect(ds.session.workingDir).toBeUndefined();
+    expect(ds.pendingPrompt).toBe('first task');
+    expect(ds.repoCardMessageId).toBe('om_card');
+    await handleCardAction(submit(ds, { topic_start_path: tmpdir() }), deps, APP_ID);
+    expect(ds.session.modelPin).toEqual(pin);
+    expect(ds.pendingRepo).toBe(false);
+    const loc = localeForBot(APP_ID);
+    expect(sessionReply).toHaveBeenCalledWith(ROOT_ID, t('card.topic_start.confirmed', {
+      name: basename(tmpdir()),
+      modelChoice: t('card.topic_start.pinned_model', { model: pin.model }, loc),
+    }, loc), undefined, APP_ID);
+  });
+
+  it('never forks after close during preparation', async () => {
+    const ds = pendingTopic();
+    const { deps } = makeDeps(ds);
+    const bots = deferred<Awaited<ReturnType<typeof getAvailableBots>>>();
+    vi.mocked(getAvailableBots).mockReturnValueOnce(bots.promise);
+    const running = handleCardAction(submit(ds, { topic_start_path: tmpdir() }), deps, APP_ID);
+    await vi.waitFor(() => expect(getAvailableBots).toHaveBeenCalled());
+    await handleCardAction(submit(ds, { topic_start_path: tmpdir() }), deps, APP_ID);
+    deps.activeSessions.delete(sessionKey(ROOT_ID, APP_ID));
+    bots.resolve([]);
+    await running;
+    expect(forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('retries a failed worktree creation and starts only the successful attempt', async () => {
+    const ds = pendingTopic();
+    const { deps } = makeDeps(ds);
+    const event = submit(ds, { topic_start_worktree_repos: [tmpdir()] }, true);
+    vi.mocked(createRepoWorktree).mockRejectedValueOnce(new Error('git fetch failed'));
+    vi.mocked(createRepoWorktree).mockResolvedValueOnce({ path: tmpdir(), branch: 'topic', baseRef: 'main' });
+    await handleCardAction(event, deps, APP_ID);
+    await vi.waitFor(() => expect(ds.worktreeCreating).toBe(false));
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(ds.repoCardMessageId).toBe('om_card');
+    await handleCardAction(event, deps, APP_ID);
+    await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
+    expect(createRepoWorktree).toHaveBeenCalledTimes(2);
+    expect(forkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses a completed worktree if the first confirmed launch is rejected', async () => {
+    const ds = pendingTopic();
+    const { deps } = makeDeps(ds);
+    const event = submit(ds, { topic_start_worktree_repos: [tmpdir()] }, true);
+    vi.mocked(createRepoWorktree).mockResolvedValueOnce({ path: tmpdir(), branch: 'topic', baseRef: 'main' });
+    vi.mocked(forkWorker).mockReturnValueOnce(false);
+    await handleCardAction(event, deps, APP_ID);
+    await vi.waitFor(() => expect(ds.worktreeCreating).toBe(false));
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.pendingRepoSetup?.preparedWorktree?.creation.path).toBe(tmpdir());
+    await handleCardAction(event, deps, APP_ID);
+    await vi.waitFor(() => expect(ds.pendingRepo).toBe(false));
+    expect(createRepoWorktree).toHaveBeenCalledTimes(1);
+    expect(forkWorker).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('repo select card — plain switch', () => {
   it('refuses a card repo switch over a live Riff generation before teardown or refork', async () => {
