@@ -42789,7 +42789,7 @@ function setupWorkerHandlers(
           // 文本，不是卡片。
           const warning = tr(
             'worker.claude_terminal_failure_unrecovered',
-            { errorCode: failureCode },
+            { cliName: storedSessionCliDisplayName(ds), errorCode: failureCode },
             loc,
           );
           if (refusalReplay !== 'failed' || (!refusalReplayBehindNewerTurn && ds.session.status === 'active')) {
