@@ -368,11 +368,16 @@ function completeTurn(request) {
     const answer = finalText ?? (request.params.outputSchema
       ? JSON.stringify({ title: '排查图片安全错误码' })
       : `fake answer ${turnAttempt}`);
-    if (behavior === 'lost-terminal-after-answer' || behavior === 'lost-terminal'
-        || behavior.startsWith('lost-final') || behavior === 'foreign-final') {
+    if (behavior === 'unphased') {
+      for (const text of ['Checking logs.', 'Checking results.']) {
+        const item = { type: 'agentMessage', id: text, phase: null, text };
+        notify('item/agentMessage/delta', { threadId, turnId, itemId: item.id, delta: text });
+        notify('item/completed', { threadId, turnId, item });
+      }
+    } else if (behavior.startsWith('lost-terminal') || behavior.startsWith('lost-final') || behavior === 'foreign-final') {
       const items = [
         { type: 'userMessage', clientId: request.params.clientUserMessageId },
-        { type: 'agentMessage', phase: 'final_answer', text: 'verified reply',
+        { type: 'agentMessage', phase: behavior === 'lost-terminal-unphased' ? null : 'final_answer', text: 'verified reply',
           ...(behavior === 'foreign-final' ? { delivery: 'async' } : {}) },
       ];
       if (behavior === 'lost-final-multiple-users') {
@@ -398,7 +403,7 @@ function completeTurn(request) {
       notify('item/completed', { threadId, turnId, item: { id: 'verified', ...reconciledTurn.items[1] } });
       return;
     }
-    if (behavior === 'lost-terminal') return;
+    if (behavior.startsWith('lost-terminal')) return;
     if (behavior.startsWith('history-')) {
       reconciledTurn = {
         id: turnId,
@@ -732,7 +737,7 @@ function handle(request) {
     return;
   }
   if (request.method === 'thread/start') {
-    respond(request.id, { thread: { id: 'thread-fake' }, model: 'gpt-6-astra' });
+    respond(request.id, { thread: { id: 'thread-fake', path: process.env.FAKE_CODEX_THREAD_PATH }, model: 'gpt-6-astra' });
     return;
   }
   if (behavior === 'side-question') {

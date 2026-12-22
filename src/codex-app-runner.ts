@@ -16,7 +16,7 @@ import {
 } from './adapters/cli/codex-app-turn.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from './services/codex-app-runner-protocol.js';
-import { CODEX_RATE_LIMIT_ERROR_CODE } from './services/codex-transcript.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE, findCodexRolloutBySessionId, readCodexTurnFinal } from './services/codex-transcript.js';
 import { codexAppTurnFailureCode } from './services/codex-app-failure.js';
 import { captureCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
 import {
@@ -126,9 +126,9 @@ interface ActiveTurn {
   startedAtMs: number;
   lastActivityMarkerAtMs: number;
   finalText: string;
+  lastNonFinalMessage?: string;
   failureCode?: string;
   userInputFailure?: string;
-  allAgentText: string;
   itemText: Map<string, string>;
   asyncItemIds: Set<string>;
   knownAgentItemIds: Set<string>;
@@ -863,6 +863,7 @@ connectControlSocket();
 
 let client!: AppServerClient;
 let threadId = args.threadId;
+let threadRolloutPath: string | undefined;
 let pendingThreadTitle: { threadId: string; name?: string; attempts: number; writing?: boolean } | undefined;
 let titleWritesStopped = false;
 const browserBroker = args.browserFamily
@@ -1111,7 +1112,6 @@ function makeTurn(clientUserMessageId: string | undefined, requestKind: 'start' 
     lastActivityMarkerAtMs: 0,
     serverStarted: false,
     finalText: '',
-    allAgentText: '',
     itemText: new Map(),
     asyncItemIds: new Set(),
     knownAgentItemIds: new Set(),
@@ -1646,6 +1646,18 @@ function isProvenTerminalCompactTurn(turn: JsonObject): boolean {
   return turn?.status === 'completed' || turn?.status === 'failed' || turn?.status === 'interrupted';
 }
 
+function recordedTurnAnswer(nativeTurnId: string): string | undefined {
+  if (!threadId || !nativeTurnId) return undefined;
+  const path = threadRolloutPath || findCodexRolloutBySessionId(threadId);
+  return path ? readCodexTurnFinal(path, nativeTurnId) : undefined;
+}
+
+function isConfirmedAnswer(item: JsonObject, nativeTurnId: string): boolean {
+  return item?.type === 'agentMessage' && item.delivery !== 'async' && item.questions == null
+    && typeof item.text === 'string' && !!item.text.trim()
+    && (item.phase === 'final_answer' || (item.phase == null && item.text === recordedTurnAnswer(nativeTurnId)));
+}
+
 /** Rebuild only from content causally after the exact user item. Never reuse
  * streamed text from a different native turn during identity reconciliation. */
 function rebuildReconciledFinal(turn: JsonObject, userItemIndex: number): string {
@@ -1655,6 +1667,8 @@ function rebuildReconciledFinal(turn: JsonObject, userItemIndex: number): string
   );
   if (finalAnswers.length > 0) return String(finalAnswers.at(-1)?.text ?? '');
   if (turn?.error?.message) return `Codex App turn failed: ${String(turn.error.message)}`;
+  const last = following.at(-1);
+  if (turn.status === 'completed' && isConfirmedAnswer(last, turn.id)) return last.text;
   return '';
 }
 
@@ -1676,11 +1690,13 @@ function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, 
   if (activeTurn !== turn || turn.completed || !isTerminalNativeTurn(nativeTurn)) return;
   if (exactIndex !== undefined) {
     turn.finalText = rebuildReconciledFinal(nativeTurn, exactIndex);
-    turn.allAgentText = '';
     turn.itemText.clear();
     turn.knownAgentItemIds.clear();
   } else if (nativeTurn?.error?.message && !turn.finalText) {
     turn.finalText = `Codex App turn failed: ${String(nativeTurn.error.message)}`;
+  } else if (!nativeTurn.error && (nativeTurn.status === 'completed' || nativeTurn.status === undefined)) {
+    const recorded = recordedTurnAnswer(nativeTurn.id);
+    if (recorded !== undefined && recorded !== turn.lastNonFinalMessage) turn.finalText = recorded;
   }
   applyNativeFailure(turn, nativeTurn);
   if (typeof nativeTurn?.id === 'string') {
@@ -1711,7 +1727,6 @@ function reportIdentityConflict(turn: ActiveTurn, observedNativeTurnId?: string,
   // the session "busy" forever. Emit one explicit error final under the stable
   // client turn id; never reuse untrusted native text.
   turn.finalText = `Codex App turn failed: ${message}`;
-  turn.allAgentText = '';
   turn.itemText.clear();
   turn.knownAgentItemIds.clear();
   if (turn.nativeTurnId && nativeActiveTurnId === turn.nativeTurnId) {
@@ -2142,11 +2157,14 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
   }
 
   const item = params.item;
+  if (msg.method === 'item/completed' && item?.type === 'agentMessage') {
+    // Codex can record an explicit commentary-only ending as last_agent_message.
+    turn.lastNonFinalMessage = item.phase === 'commentary' || item.delivery === 'async' ? item.text : undefined;
+  }
   if (msg.method === 'item/completed' && item?.type === 'agentMessage' && item.delivery === 'async') {
     const id = String(item.id);
     turn.asyncItemIds.add(id);
     turn.itemText.delete(id);
-    turn.allAgentText = [...turn.itemText.values()].join('');
     // Plain async notices and async questions share the same delivery tag.
     // Only an item with a question payload belongs to the ask broker.
     if (item.questions != null) {
@@ -2192,7 +2210,6 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     const itemId = String(params.itemId ?? '');
     if (turn.asyncItemIds.has(itemId)) return;
     turn.itemText.set(itemId, (turn.itemText.get(itemId) ?? '') + delta);
-    turn.allAgentText = [...turn.itemText.values()].join('');
     // If started is missing, wait for completed to identify delivery before
     // displaying it. An async question must never leak through a delta first.
     if (turn.knownAgentItemIds.has(itemId)) output.display(delta);
@@ -2210,8 +2227,6 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
       if (!turn.knownAgentItemIds.has(id)) output.display(String(turn.itemText.get(id) ?? item.text ?? ''));
       turn.knownAgentItemIds.add(id);
       if (item.phase === 'final_answer') turn.finalText = String(item.text ?? '');
-      else if (!turn.itemText.has(id) && item.text) turn.itemText.set(id, String(item.text));
-      turn.allAgentText = [...turn.itemText.values()].join('');
     }
     return;
   }
@@ -2352,6 +2367,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         throw new Error(`Strict resume expected thread ${threadId}, received ${resumedThreadId}`);
       }
       threadId = resumedThreadId;
+      threadRolloutPath = resumed.thread.path;
       currentModel = resumed.model;
       // Resume restores the original provider. Only an explicit session pin
       // may replace its settings, before the first turn can be dispatched.
@@ -2452,6 +2468,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
   const startedThreadId = String(started.thread.id);
   threadId = startedThreadId;
+  threadRolloutPath = started.thread.path;
   currentModel = started.model;
   args.resumePin = undefined;
   threadReady = true;
@@ -2708,7 +2725,6 @@ function settleSteeredCompletion(turn: ActiveTurn, nativeTurn: JsonObject): void
   if (verdict.lastIndex >= 0) {
     // Rebuild the real answer from the LAST accepted member's user item.
     turn.finalText = rebuildReconciledFinal(nativeTurn, verdict.lastIndex);
-    turn.allAgentText = '';
     turn.itemText.clear();
     turn.knownAgentItemIds.clear();
   }
@@ -2773,7 +2789,6 @@ async function reconcileSteeredGroupFromHistory(
     if (matches.length === 1) {
       const { turn: matched, lastIndex } = matches[0];
       turn.finalText = rebuildReconciledFinal(matched, lastIndex);
-      turn.allAgentText = '';
       turn.itemText.clear();
       turn.knownAgentItemIds.clear();
       turn.terminalCompletion = matched;
@@ -3034,7 +3049,7 @@ function finalizeAcceptedGroup(turn: ActiveTurn): void {
     if (!turn.knownAgentItemIds.has(id) && !turn.asyncItemIds.has(id)) output.display(text);
   }
   const cancelled = turn.failureCode === 'cancelled';
-  const finalText = cancelled ? '' : (turn.userInputFailure || turn.finalText || turn.allAgentText).trim();
+  const finalText = cancelled ? '' : (turn.userInputFailure || turn.finalText).trim();
   const completedAtMs = Date.now();
   const lastIndex = group.length - 1;
   for (let index = 0; index < group.length; index++) {
@@ -3087,8 +3102,9 @@ async function readNativeAnswer(tid: string, turn: ActiveTurn) {
     const users = row.items.filter((item: JsonObject) => item?.type === 'userMessage');
     const last = row.items.at(-1);
     if (users.length === 1 && (!turn.clientUserMessageId || users[0].clientId === turn.clientUserMessageId)
-      && last?.type === 'agentMessage' && last.phase === 'final_answer' && last.delivery !== 'async'
-      && last.questions == null && typeof last.text === 'string' && last.text.trim()) return { row, text: last.text };
+      && isConfirmedAnswer(last, row.id)) {
+      return { row, text: last.text };
+    }
   }
 }
 
@@ -3241,7 +3257,6 @@ async function runTurn(message: QueuedInput): Promise<void> {
         turn.pendingCompletions.length = 0;
         turn.pendingNotifications.length = 0;
         turn.finalText = '';
-        turn.allAgentText = '';
         turn.itemText.clear();
         turn.knownAgentItemIds.clear();
         writeLine('[codex-app] captured native turn completed before steer acceptance; starting the same client-id input as a new turn');

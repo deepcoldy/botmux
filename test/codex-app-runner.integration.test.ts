@@ -758,7 +758,8 @@ function readRequests(logPath: string): Array<Record<string, any>> {
 
 async function exerciseRunner(opts: {
   version: string;
-  behavior?: 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
+  rollout?: string;
+  behavior?: 'unphased' | 'lost-terminal-unphased' | 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
@@ -790,10 +791,17 @@ async function exerciseRunner(opts: {
     ],
     clientUserMessageId: 'om_integration_123',
   };
+  const rolloutPath = join(dir, 'rollout.jsonl');
+  if (opts.rollout !== undefined) writeFileSync(rolloutPath, opts.rollout);
   const harness = startRunner(
     fakeCodex, dir, logPath, opts.version, opts.behavior ?? 'success', control.bootstrap.path,
-    opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
-      : opts.behavior?.startsWith('lost-terminal') ? { env: { BOTMUX_TEST_STALL_MS: '200' } } : {},
+    {
+      ...(opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] } : {}),
+      env: {
+        ...(opts.behavior?.startsWith('lost-terminal') ? { BOTMUX_TEST_STALL_MS: '200' } : {}),
+        ...(opts.rollout !== undefined ? { FAKE_CODEX_THREAD_PATH: rolloutPath } : {}),
+      },
+    },
   );
 
   try {
@@ -879,6 +887,49 @@ it.each(['same-id', 'bad-parent', 'ephemeral', 'missing-id'] as const)('native p
     await control.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function taskComplete(turn: number, text: string | null): string {
+  return JSON.stringify({
+    type: 'event_msg', payload: { type: 'task_complete', turn_id: `turn-fake-${turn}`, last_agent_message: text },
+  }) + '\n';
+}
+
+it('uses only the matching task_complete for unphased messages and preserves terminal progress', async () => {
+  const rollout = taskComplete(1, 'BOTMUX_NOTHING_TO_SEND') + taskComplete(2, '最终答复') + taskComplete(3, 'another turn');
+  const { finals, output } = await exerciseRunner({ version: '0.179.0', behavior: 'unphased', rollout, turnCount: 2 });
+  expect(finals.map(f => f.content)).toEqual(['BOTMUX_NOTHING_TO_SEND', '最终答复']);
+  expect(output).toContain('Checking logs.');
+  expect(output).toContain('Checking results.');
+});
+
+it.each([
+  ['missing', undefined],
+  ['empty', taskComplete(1, null)],
+  ['incomplete', taskComplete(1, 'partial').slice(0, -1)],
+  ['foreign', taskComplete(2, 'foreign')],
+] as const)('never substitutes unphased progress for a %s final', async (_name, rollout) => {
+  const { final } = await exerciseRunner({ version: '0.179.0', behavior: 'unphased', rollout });
+  expect(final.content).toBe('');
+});
+
+it('prefers the recorded terminal over an earlier final_answer item', async () => {
+  const { final } = await exerciseRunner({ version: '0.179.0', rollout: taskComplete(1, 'recorded answer') });
+  expect(final.content).toBe('recorded answer');
+});
+
+it('recovers a lost completion with matching unphased history and task_complete', async () => {
+  const { final, requests } = await exerciseRunner({
+    version: '0.179.0', behavior: 'lost-terminal-unphased', rollout: taskComplete(1, 'verified reply'),
+  });
+  expect(final.content).toBe('verified reply');
+  expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
+  expect(requests.filter(r => r.method === 'thread/turns/list')).toHaveLength(1);
+});
+
+it('does not replace a failed turn with a recorded answer', async () => {
+  const { final } = await exerciseRunner({ version: '0.179.0', behavior: 'capacity-error', rollout: taskComplete(1, 'ignored') });
+  expect(final.content).toContain('Selected model is at capacity');
 });
 
 it.each(['lost-terminal-after-answer', 'lost-terminal', 'lost-final', 'foreign-final'] as const)('native empty reply readback %s never replays a turn', async behavior => {
@@ -1458,8 +1509,11 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
         sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_async_input', dispatchAttempt: 1, ipcPort: port,
       }), { mode: 0o600 });
+      const rolloutPath = join(dir, 'rollout.jsonl');
+      if (outcome === 'overlap') writeFileSync(rolloutPath, taskComplete(1, 'Independent work completed'));
       harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `async-user-input-${outcome}`, control.bootstrap.path, {
         env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          ...(outcome === 'overlap' ? { FAKE_CODEX_THREAD_PATH: rolloutPath } : {}),
           BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test',
           BOTMUX_WORKFLOW: outcome === 'workflow' ? '1' : '0' },
       });
@@ -1524,7 +1578,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
               expect(control.markers.filter(m => m.kind === 'commentary').map(m => m.payload)).toEqual([
                 { turnId: 'om_async_input', entries: [{ kind: 'text', text: 'Independent work completed' }] },
               ]);
-              expect(control.finals[0].content).toBe('Example: Which environment?\nPPE (Recommended) / Production END EXAMPLE\nIndependent work completed');
+              expect(control.finals[0].content).toBe('');
               // The final came over the control socket; stdout has its own pipe.
               await waitFor(harness, () => harness.stdout.includes('END EXAMPLE'));
               expect(harness.stdout.match(/END EXAMPLE/g)).toHaveLength(1);
