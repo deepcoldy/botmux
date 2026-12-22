@@ -77,7 +77,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
   if (command.type === 'hello') {
     emit({
       type: 'hello', requestId: command.requestId, provider: 'takeover-provider',
-      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery'],
+      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery','turn_cot'],
     });
   } else if (command.type === 'resume') {
     const state = command.state;
@@ -93,6 +93,11 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     };
     const progress = { protocol, version, type: 'progress', turnId: 'om_turn_survived', content: 'still running' };
     process.stdout.write(JSON.stringify(ready) + '\\n' + JSON.stringify(progress) + '\\n');
+    emit({ type: 'turn_cot', turnId: 'om_turn_survived', dispatchAttempt: 8, entries: [
+      { kind: 'thinking', id: 'step', text: 'Checking totals' },
+      { kind: 'tool_call', id: 'lookup', name: 'Lookup' },
+      { kind: 'tool_result', id: 'lookup' },
+    ] });
     const releaseTimer = setInterval(() => {
       if (!fs.existsSync(${JSON.stringify(releaseRecoveredFinalPath)})) return;
       clearInterval(releaseTimer);
@@ -269,6 +274,14 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         status: 'completed',
       }),
     ]));
+    expect(messages.filter(message => message.type === 'thinking_update')).toEqual([expect.objectContaining({
+      sessionId: 'sid-remote-takeover', turnId: 'om_turn_survived', dispatchAttempt: 8,
+      entries: [
+        { kind: 'thinking', text: 'Checking totals' },
+        { kind: 'tool_call', id: 'lookup', name: 'Lookup', args: '' },
+        { kind: 'tool_result', id: 'lookup', result: '' },
+      ],
+    })]);
     expect(messages).toContainEqual(expect.objectContaining({
       type: 'link_ref_restore_mode',
       sessionId: 'sid-remote-takeover',

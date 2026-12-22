@@ -10,33 +10,91 @@ import {
   readPluginSupervisorDesired,
   readPluginSupervisorResult,
   readPluginSupervisorState,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
 } from './supervisor-store.js';
 import { changePluginService, pluginSupervisorAlive, shutdownPluginSupervisor } from './supervisor-client.js';
+import { resolvePluginServiceRuntime } from './service-runtime.js';
 import { botmuxHome } from './paths.js';
 import {
   clearStandalonePluginSupervisorSwapJournal,
   readStandalonePluginSupervisorSwapJournal,
+  standalonePluginSupervisorSwapOwnerStatus,
   writeStandalonePluginSupervisorSwapJournal,
+  type StandalonePluginSupervisorSwapJournal,
 } from './standalone-update-journal.js';
 import { FileLockTimeoutError } from '../../utils/file-lock.js';
+import { readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
+
+function supervisorCapabilitiesReady(required: readonly string[]): boolean {
+  if (required.length === 0) return true;
+  const result = readPluginSupervisorResult();
+  return !!result && pluginSupervisorAlive(result)
+    && required.every(capability => result.capabilities?.includes(capability));
+}
 
 /** Stop the old compile-mode host BEFORE its executable is replaced, then
  * restore the journaled running set. The journal is durable BEFORE the first
  * stop, so a killed worker never has to reconstruct intent from partial stops.
  * The resume closure is idempotent and also used when activation rolls back. */
+export interface StandalonePluginSupervisorResumeOptions {
+  /** The updater already probed the selected target; do not guess from an
+   * optional on-disk marker (legacy <= v3.83.1 JIT binaries have none). */
+  targetCompileMode?: 'jit' | 'aot';
+}
+
 export async function prepareStandalonePluginSupervisorSwap(
-  options: { requireCompileModeChange?: boolean } = {},
-): Promise<() => Promise<void>> {
+  options: {
+    requireCompileModeChange?: boolean;
+    requireCapabilities?: readonly string[];
+    /** Mark a synchronous updater's activation as owned until success/rollback. */
+    activation?: boolean;
+  } = {},
+): Promise<(resumeOptions?: StandalonePluginSupervisorResumeOptions) => Promise<void>> {
   if (!readPluginSupervisorResult() && !readStandalonePluginSupervisorSwapJournal()) return async () => {};
+  const activationOwner = options.activation
+    ? { pid: process.pid, processStart: readFleetDurableProcessIdentity(process.pid) }
+    : undefined;
+  if (options.activation && !activationOwner?.processStart) {
+    throw new Error('plugin_supervisor_update_owner_unknown');
+  }
+  const adoptJournal = (
+    current: StandalonePluginSupervisorSwapJournal,
+  ): StandalonePluginSupervisorSwapJournal => {
+    if (current.phase !== 'activation') return current;
+    const own = activationOwner && current.owner?.pid === activationOwner.pid
+      && current.owner.processStart === activationOwner.processStart;
+    if (own) return current;
+    if (standalonePluginSupervisorSwapOwnerStatus(current) !== 'dead') {
+      throw new Error('plugin_supervisor_update_active: activation owner is live or unverified');
+    }
+    // A crashed updater cannot settle its activation. Preserve the running set
+    // and intent fences, but make the orphaned journal adoptable exactly once.
+    const { phase: _phase, owner: _owner, ...adopted } = current;
+    writeStandalonePluginSupervisorSwapJournal(adopted);
+    return adopted;
+  };
   let armed = false;
   let resumed = false;
-  const resume = async () => {
+  const resume = async (resumeOptions: StandalonePluginSupervisorResumeOptions = {}) => {
     if (resumed) return;
     resumed = true;
     await withPluginServiceLock(async () => {
-      const journal = readStandalonePluginSupervisorSwapJournal();
-      if (!journal) return; // another worker already finished the complete resume
+      const stored = readStandalonePluginSupervisorSwapJournal();
+      if (!stored) return; // another worker already finished the complete resume
+      let journal = adoptJournal(stored);
+      if (journal.phase === 'activation') {
+        // Reaching resume means activation has already committed or rolled back.
+        // Hold the lifecycle lock while converting to an ordinary resumable
+        // handoff, so a failed/crashed resume cannot block recovery forever when
+        // the updater lives inside a long-running dashboard process.
+        const { phase: _phase, owner: _owner, ...resumable } = journal;
+        journal = resumable;
+        writeStandalonePluginSupervisorSwapJournal(journal);
+      }
       const desired = readPluginSupervisorDesired();
+      const target = resumeOptions.targetCompileMode
+        ? { standalone: true, aot: resumeOptions.targetCompileMode === 'aot' }
+        : undefined;
       const errors: string[] = [];
       for (const [id, item] of Object.entries(journal.services)) {
         const current = desired.services[id];
@@ -44,35 +102,69 @@ export async function prepareStandalonePluginSupervisorSwap(
         // operator has already started/stopped/reconfigured this member; do not
         // let the old snapshot override it or cancel unrelated members' resume.
         if (!current || (current.intentRevision ?? '') !== (item.intentRevision ?? '')) continue;
-        try { await changePluginService(id, 'start', item.spec, { source: 'swap' }); }
-        catch (error) { errors.push(`${id}:${error instanceof Error ? error.message : String(error)}`); }
+        try {
+          // The installed executable may have changed compile mode (including
+          // rollback to a legacy JIT host) after this spec was captured. Rebuild
+          // JS command/argv/env for that target; legacy hosts ignore jsRuntime
+          // and directly execute this fallback. Keep shebang specs in their
+          // placeholder wire form so a recovering old host cannot bypass it.
+          const resumedSpec = item.spec.external.runtime?.resolveOnSpawn === 'shebang'
+            ? item.spec
+            : resolvePluginServiceRuntime(item.spec, target);
+          await changePluginService(id, 'start', resumedSpec, { source: activationOwner ? 'activation' : 'swap' });
+        } catch (error) { errors.push(`${id}:${error instanceof Error ? error.message : String(error)}`); }
       }
       if (errors.length > 0) throw new Error(`plugin_supervisor_resume_failed:${errors.join(';')}`);
       clearStandalonePluginSupervisorSwapJournal();
+    }).catch(error => {
+      // Durable phase transitions and member starts are retryable under the
+      // lifecycle lock. Do not strand a live long-running updater behind a
+      // one-shot in-memory latch after a transient write/start failure.
+      resumed = false;
+      throw error;
     });
   };
   try {
     await withPluginServiceLock(async () => {
-      let journal = readStandalonePluginSupervisorSwapJournal();
+      const stored = readStandalonePluginSupervisorSwapJournal();
+      let journal = stored ? adoptJournal(stored) : undefined;
+      if (journal && activationOwner
+        && (journal.phase !== 'activation' || journal.owner?.pid !== activationOwner.pid
+          || journal.owner.processStart !== activationOwner.processStart)) {
+        journal = {
+          ...journal, phase: 'activation',
+          owner: { pid: activationOwner.pid, processStart: activationOwner.processStart! },
+        };
+        writeStandalonePluginSupervisorSwapJournal(journal);
+      }
       const host = options.requireCompileModeChange ? standalonePluginSupervisorMode() : undefined;
-      if (journal && host?.found && host.same) {
+      const requiredCapabilities = options.requireCapabilities ?? [];
+      const hostReady = (options.requireCompileModeChange === true || requiredCapabilities.length > 0)
+        && (options.requireCompileModeChange !== true || (host?.found === true && host.same))
+        && supervisorCapabilitiesReady(requiredCapabilities);
+      if (journal && hostReady) {
         // A worker died after the new host had already started. Do not stop that
         // new host again; the idempotent resume below finishes/clears the journal.
         armed = true;
         return;
       }
-      if (!journal && options.requireCompileModeChange && (!host?.found || host.same)) return;
+      if (!journal && options.requireCompileModeChange && !host?.found) return;
+      if (!journal && hostReady) return;
       if (!journal) {
         const desired = readPluginSupervisorDesired();
         journal = {
           revision: desired.revision,
           target: '',
           services: Object.fromEntries(Object.entries(desired.services).filter(([, item]) => item.running)),
+          ...(activationOwner ? {
+            phase: 'activation' as const,
+            owner: { pid: activationOwner.pid, processStart: activationOwner.processStart! },
+          } : {}),
         };
         writeStandalonePluginSupervisorSwapJournal(journal);
       }
       armed = true;
-      await shutdownPluginSupervisor({ source: 'swap' });
+      await shutdownPluginSupervisor({ source: activationOwner ? 'activation' : 'swap' });
     });
   } catch (error) {
     // A half-stopped host must not turn a failed update into an unexplained
@@ -105,7 +197,8 @@ function standalonePluginSupervisorMode(): { found: boolean; same: boolean } {
 
 function standalonePluginSupervisorNeedsSwap(): boolean {
   const host = standalonePluginSupervisorMode();
-  return host.found && !host.same;
+  return host.found && (!host.same
+    || !supervisorCapabilitiesReady([PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME]));
 }
 
 /** The released old updater kills a synchronous post-swap --version probe after
@@ -145,7 +238,10 @@ export async function runStandalonePluginSupervisorSwapWorker(): Promise<void> {
   if (!isStandaloneBinary()) return;
   for (;;) {
     try {
-      const resume = await prepareStandalonePluginSupervisorSwap({ requireCompileModeChange: true });
+      const resume = await prepareStandalonePluginSupervisorSwap({
+        requireCompileModeChange: true,
+        requireCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME],
+      });
       await resume();
       return;
     } catch (error) {

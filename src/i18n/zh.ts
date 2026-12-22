@@ -110,6 +110,8 @@ export const messages: Record<string, string> = {
   'card.action.details_opening': '正在当前会话中打开执行明细。',
   'card.action.details_existing': '本轮执行明细已在当前会话中显示。',
   'card.btn.open_terminal': '🖥️ 打开 Web 终端',
+  // 流式状态卡主按钮行首位的精简文案：完整标签在窄卡主行太占地方。
+  'card.btn.terminal': '🖥️ 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
   'card.group_join.title': '入群预排查',
   'card.group_join.working': '入群预排查 · 进行中',
@@ -1153,7 +1155,7 @@ export const messages: Record<string, string> = {
   'card.platform_authorization.body': 'Bot「{bot}」在机器「{machine}」上需要你的 {services} 平台授权。此卡片仅你本人可见。',
   'card.platform_authorization.schedule_body': '你创建的定时任务将在 Bot「{bot}」、机器「{machine}」上以你的身份使用 {services}。请先补齐平台授权，避免无人值守触发时命令被拒绝。',
   'card.platform_authorization.button': '前往平台一键授权',
-  'card.platform_authorization.hint': '授权后自动继续被暂停的操作。链接只含请求编号，不包含任何凭据。',
+  'card.platform_authorization.pending_hint': '授权后请查看原会话。若操作没有自动继续，请在原会话重试。链接只含请求编号，不包含任何凭据。',
   'card.platform_authorization.manual_hint': '授权后回到原会话重试。链接只含请求编号，不包含任何凭据。',
   'card.platform_authorization.schedule_hint': '任务已创建，预检失败也不会阻断创建。请现在完成授权，后续触发即可使用。',
   'card.platform_authorization.done_body': '本轮授权已刷新，被暂停的操作会自动继续。',
