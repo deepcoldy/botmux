@@ -196,6 +196,26 @@ export function groupContextReadPolicy(chatId: string, dataDir: string = config.
   return groupContextReadState(chatId, dataDir).policy;
 }
 
+/**
+ * Chat IDs whose group-context setting is enabled in the shared registry.
+ * The `/context-sharing` command is sessionless, so enablement can exist with
+ * zero model sessions; startup reconciliation must use this record rather than
+ * the session list. The registry is deliberately group-wide across managed
+ * apps (see getGroupContextSettings appId handling).
+ */
+export function listEnabledGroupContextChatIds(dataDir: string = config.session.dataDir): string[] {
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    return Object.keys(registry.configs).filter(chatId => registry.configs[chatId]?.enabled === true);
+  } catch (error) {
+    logger.warn(
+      `[group-context-settings] failed to list enabled chats; skipping recall reconcile: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return [];
+  }
+}
+
 function validatePatch(patch: Partial<GroupContextSettings>): void {
   if (!isRecord(patch)) throw new Error('group context settings patch must be an object');
   const supported = new Set(['enabled', 'mode', 'allowHistoryLookup', 'maxContextChars', 'retentionDays', 'maxMessages']);

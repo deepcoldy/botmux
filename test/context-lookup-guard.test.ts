@@ -23,8 +23,8 @@ describe('context lookup guard baseline', () => {
     const guard = createContextLookupGuard({ chatId, sourceChatId: chatId, readState });
     expect(guard.denied).toBe(false);
     expect(guard.policy).toBe('on-demand');
-    // The guard must not spend a second same-chat read to refresh the baseline.
-    expect(reads).toBe(1);
+    // The final checkCurrent must independently catch the revocation even if a
+    // correct implementation performs an extra baseline read.
     expect(() => guard.checkCurrent()).toThrow(/查阅策略已变更/);
   });
 

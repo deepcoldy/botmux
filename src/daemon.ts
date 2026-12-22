@@ -466,12 +466,13 @@ import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsage
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
-import { getGroupContextSettings, groupContextReadPolicy } from './services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
 import { groupContextQuery } from './services/group-context.js';
 import { groupContextEpoch } from './services/group-context-prompt.js';
+import { shouldReconcileRecallForApp } from './services/group-context-recall-gate.js';
 import { confirmNativeGroupContextTurn, confirmNativeGroupContextInput } from './services/group-context-native.js';
 import { resolveInboundAudio } from './im/lark/audio-transcribe.js';
 import { expandMergeForward } from './im/lark/merge-forward.js';
@@ -43237,15 +43238,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // deployments that actually enable group context: the recall event feeds
       // group-context tombstones and the Dashboard live-history recall marker.
       // The helper can submit an incremental subscription add when the cached
-      // open-platform login is valid, so default-off bots must not acquire it as
-      // a startup side effect. New bots already subscribe it via setup's
-      // optional-event list; a global Dashboard-only backfill is a separate,
-      // maintainer-accepted change.
-      const hasEnabledGroupContextRoom = sessionStore.listSessions().some(session =>
-        session.larkAppId === cfg.larkAppId
-        && session.chatType !== 'p2p'
-        && getGroupContextSettings(cfg.larkAppId, session.chatId).enabled);
-      if (hasEnabledGroupContextRoom) {
+      // open-platform login is valid, so a deployment with no enabled group must
+      // not acquire it as a startup side effect. Enablement is read from the
+      // sessionless settings registry (the command creates no model session);
+      // legacy own-store rows missing larkAppId are normalized to this app.
+      if (shouldReconcileRecallForApp({
+        appId: cfg.larkAppId,
+        enabledChatIds: listEnabledGroupContextChatIds(),
+        sessions: sessionStore.listSessions(),
+        isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
+      })) {
         ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
           logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
         });
