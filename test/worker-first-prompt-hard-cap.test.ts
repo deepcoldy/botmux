@@ -32,6 +32,7 @@
  * only affects adapter delays — so this file pays the real wall clock.
  */
 import { type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -115,7 +116,11 @@ async function runScenario(scenario: Scenario): Promise<ScenarioRun> {
   const logs: string[] = [];
   // tmux names use the session id's short leading segment; put the entropy
   // first so the three concurrent scenarios cannot share one persistent pane.
-  const sessionId = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}-hardcap`;
+  // The first 8 chars feed the tmux socket/session name, so the random entropy
+  // must lead: a timestamp-only prefix collides when the three concurrent
+  // scenarios start in the same millisecond under high-load CI (duplicate
+  // session: bmx-<prefix>).
+  const sessionId = `${randomBytes(6).toString('hex')}${Date.now().toString(36)}-hardcap`;
   // Node, not "whatever runs this file": the whole point here is a real PTY, and
   // node-pty's `tty.ReadStream` closes the master on the first EAGAIN read under
   // Bun — the kernel then SIGHUPs the fake CLI ~5ms after spawn, so the held
