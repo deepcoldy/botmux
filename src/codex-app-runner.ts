@@ -3263,6 +3263,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
         turn.pendingCompletions.length = 0;
         turn.pendingNotifications.length = 0;
         turn.finalText = '';
+        turn.lastNonFinalMessage = undefined;
         turn.itemText.clear();
         turn.knownAgentItemIds.clear();
         writeLine('[codex-app] captured native turn completed before steer acceptance; starting the same client-id input as a new turn');
