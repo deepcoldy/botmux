@@ -429,6 +429,34 @@ export class TurnSendLedger {
     return record?.dispatchAttempt === key.dispatchAttempt ? record?.final : undefined;
   }
 
+  /** Completed finals recorded for one session. Terminal receipts use this to
+   *  detect a final that already answered the same visible position after a
+   *  queued duplicate turn's inbound message arrived, so that turn cannot
+   *  later post a contradictory "no reply needed" receipt. */
+  listFinalsForSession(filter: { larkAppId: string; sessionId: string }): TurnSendLedgerRecord[] {
+    const records: TurnSendLedgerRecord[] = [];
+    const collect = (directory: string): void => {
+      let directoryStat;
+      try { directoryStat = lstatSync(directory); } catch { return; }
+      if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return;
+      for (const file of readdirSync(directory).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+        try {
+          const record = this.readPath(join(directory, file));
+          if (record.larkAppId !== filter.larkAppId || record.sessionId !== filter.sessionId || !record.final) continue;
+          records.push(record);
+        } catch {
+          // A torn or foreign record must not hide a valid final for another turn.
+        }
+      }
+    };
+    // Current per-session layout.
+    try { collect(this.sessionDirectory(filter.sessionId)); } catch { /* unsafe path */ }
+    // Legacy flat layout (<ledger-root>/<hash>.json): readFinalForAttempt still
+    // reads it via legacyPath, so the cross-turn matcher must see it too.
+    collect(this.directory);
+    return records;
+  }
+
   private write(key: TurnSendLedgerKey, record: TurnSendLedgerRecord): void {
     atomicWriteFileSync(this.recordPath(key), JSON.stringify(record), {
       mode: 0o600,
