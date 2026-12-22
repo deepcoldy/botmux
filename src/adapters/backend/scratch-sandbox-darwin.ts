@@ -324,6 +324,22 @@ export function buildMacScratchProfile(input: {
     lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
   }
+  // A subpath read carve is not enough for realpath()/canonicalize: the loader
+  // lstats every ancestor, and a broad `deny file-read*` seal on e.g. ~/.botmux
+  // denies that metadata walk before the deep allow is reached. Re-open METADATA
+  // (literal directory entry only — never contents, never write) for every
+  // ancestor of each final read-only carve, emitted LAST so it wins over the seal.
+  // No write/clone rule is added here.
+  const carveMetadataAncestors = new Set<string>();
+  for (const raw of input.finalReadOnlyCarvePaths ?? []) {
+    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
+    for (let cur = dirname(raw); cur && cur !== dirname(cur); cur = dirname(cur)) {
+      carveMetadataAncestors.add(cur);
+    }
+  }
+  for (const dir of [...carveMetadataAncestors].sort((a, b) => a.length - b.length || a.localeCompare(b))) {
+    lines.push(`(allow file-read-metadata (literal "${escSb(dir)}"))`);
+  }
   for (const raw of input.finalWritableCarvePaths ?? []) {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
     lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);

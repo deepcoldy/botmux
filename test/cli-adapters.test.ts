@@ -3308,6 +3308,11 @@ describe('pi buildArgs', () => {
     });
     expect(profile).toContain(`(allow file-read* (subpath "${extDir}"))`);
     expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
+    // Sealed ancestors must keep metadata readable so realpath() can walk to the carve.
+    expect(profile).toContain('(allow file-read-metadata (literal "/Users/u/.botmux/pi-skills"))');
+    expect(profile).toContain('(allow file-read-metadata (literal "/Users/u/.botmux"))');
+    // The RO carve must not introduce any write allow for the extension tree.
+    expect(profile).not.toContain(`(allow file-write* (subpath "${extDir}"))`);
   });
 
   it('extracts the --extension value(s) from the final argv in both forms', () => {
