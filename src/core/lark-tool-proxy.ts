@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createServer as createNetServer, createConnection, type AddressInfo, type Server, type Socket } from 'node:net';
 import type { Client } from '@larksuiteoapi/node-sdk';
 import { canonicalHostedLarkOpenApiPathname } from '../im/lark/hosted/hosted-path.js';
+import { larkHosts, type Brand } from '../im/lark/lark-hosts.js';
 
 const LIMIT = 8 * 1024 * 1024;
 const REQUEST_HEADERS = new Set(['content-type', 'accept', 'range', 'if-match', 'if-none-match', 'user-agent']);
@@ -48,6 +49,35 @@ export async function executeHostedLarkToolRequest(client: Client, request: Lark
   if (body.length > LIMIT) throw new Error('lark_tool_proxy_response_limit');
   const headers = Object.fromEntries(Object.entries(response.headers ?? {})
     .filter(([k, v]) => RESPONSE_HEADERS.has(k.toLowerCase()) && typeof v === 'string').map(([k, v]) => [k.toLowerCase(), v as string]));
+  return { status: response.status, headers, body: body.toString('base64') };
+}
+
+/** Execute one read-only API request with a host-held user access token.
+ *  The token never enters the response or any worker-visible artifact. */
+export async function executeOwnerReadLarkToolRequest(input: {
+  brand: Brand;
+  openApiBaseUrl?: string;
+  token: string;
+  request: LarkToolProxyRequest;
+  signal?: AbortSignal;
+}): Promise<LarkToolProxyResponse> {
+  validateLarkToolProxyRequest(input.request);
+  if (!input.token) throw new Error('owner_read_token_unavailable');
+  const url = new URL(input.request.path, larkHosts(input.brand, input.openApiBaseUrl).openApi).toString();
+  const response = await fetch(url, {
+    method: input.request.method,
+    headers: { ...input.request.headers, authorization: `Bearer ${input.token}` },
+    ...(input.request.body ? { body: Buffer.from(input.request.body, 'base64') } : {}),
+    redirect: 'manual',
+    signal: input.signal ?? AbortSignal.timeout(120_000),
+  });
+  const body = Buffer.from(await response.arrayBuffer());
+  if (body.length > LIMIT) throw new Error('owner_read_response_limit');
+  const headers: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (RESPONSE_HEADERS.has(lower)) headers[lower] = value;
+  });
   return { status: response.status, headers, body: body.toString('base64') };
 }
 
@@ -102,6 +132,9 @@ export async function startLarkToolProxy(input: {
   brand: 'feishu' | 'lark'; forward: (request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>;
   /** Restrict both listeners to these loopback ports; random ports when absent. */
   ports?: readonly number[];
+  /** Which token env carries the local random proxy token. Default `tenant` keeps
+   *  the hosted bot transport unchanged; `user` serves a delegated user read. */
+  tokenEnv?: 'tenant' | 'user';
 }): Promise<{ env: NodeJS.ProcessEnv; close(): Promise<void> }> {
   const host = input.brand === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn';
   const directory = mkdtempSync(join(tmpdir(), 'botmux-lark-proxy-'));
@@ -170,8 +203,9 @@ export async function startLarkToolProxy(input: {
       socket.on('data', accept);
     });
     const port = await listenLoopback(proxy, input.ports);
+    const tokenKey = input.tokenEnv === 'user' ? 'LARKSUITE_CLI_USER_ACCESS_TOKEN' : 'LARKSUITE_CLI_TENANT_ACCESS_TOKEN';
     return { env: { LARKSUITE_CLI_PROXY_ENABLE: '1', LARKSUITE_CLI_PROXY_ADDRESS: `http://127.0.0.1:${port}`,
-      LARKSUITE_CLI_CA_PATH: cert, LARKSUITE_CLI_TENANT_ACCESS_TOKEN: token, LARK_CLI_NO_PROXY_WARN: '1' }, close };
+      LARKSUITE_CLI_CA_PATH: cert, [tokenKey]: token, LARK_CLI_NO_PROXY_WARN: '1' }, close };
   } catch (error) {
     await close();
     throw new Error(error instanceof Error && error.message === 'lark_tool_hosted_proxy_ports_exhausted'

@@ -58,6 +58,7 @@ import {
 import type { Brand } from '../../im/lark/lark-hosts.js';
 import { TURN_REPLY_CARD_MAX_BYTES } from '../../im/lark/turn-reply-card-size.js';
 import { SuperAgentStore, superAgentDbPath, type SuperAgentRouterState } from './store.js';
+import type { SignedOwnerReadDelegation } from '../owner-read-delegation.js';
 
 export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
 export const SUPERAGENT_ROUTER_CALLBACK_ROUTE = '/api/superagent/router-callback';
@@ -114,6 +115,8 @@ export interface SuperAgentWorkerDeliverPayload {
   turnId: string;
   prompt: string;
   ownerOpenId?: string;
+  /** Signed Owner -> Router -> Worker read delegation for this exact turn. */
+  ownerReadDelegation?: SignedOwnerReadDelegation;
   workingDir?: string;
 }
 
@@ -155,6 +158,19 @@ export interface SuperAgentServiceDeps {
   isDmOpenToEveryone?: () => boolean;
   /** 外部 host-admin 请求明确 isOwner 时，为合成 Router 回合提供本 Bot 的 Owner 身份。 */
   getRouterOwnerOpenId?: () => string | undefined;
+  /** Router 侧：仅当前回合发起人是 Router Owner 且目标 Worker 在 allowlist 时签发只读委派。 */
+  mintOwnerReadDelegation?: (input: {
+    routerAppId: string;
+    routerSessionId?: string;
+    routerTurnId: string;
+    ticketId: string;
+    turnId: string;
+    workerAppId: string;
+    workerChatId: string;
+    workerThreadRoot?: string;
+    requesterOpenId?: string;
+    requesterIsOwner?: boolean;
+  }) => Promise<SignedOwnerReadDelegation | undefined>;
   /** 在指定群/私聊发一条文本消息，返回飞书 messageId（om_...）。 */
   sendText: (chatId: string, text: string, uuid?: string) => Promise<string>;
   /** 在指定群/私聊发一条飞书 JSON 2.0 卡片消息（可选，失败时回退 sendText）。 */
@@ -189,6 +205,8 @@ export interface SuperAgentServiceDeps {
     workingDir?: string;
     /** adopt/已有工单：精确恢复原 session，禁止按锚点另建替代会话。 */
     resumeSessionId?: string;
+    ticketId?: string;
+    ownerReadDelegation?: SignedOwnerReadDelegation;
   }) => Promise<{ sessionId: string; created: boolean }>;
   /** 列出本机在线 Bot 的可发现会话（供 Router 搜索并中途桥接已有非 Super-Agent 工作会话）。 */
   listPeerSessions?: (opts?: {
@@ -554,6 +572,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     prompt: string;
     ownerOpenId?: string;
     workingDir?: string;
+    /** Router turn facts used only to mint the signed Owner read delegation. */
+    routerSessionId?: string;
+    routerTurnId?: string;
+    requesterOpenId?: string;
+    requesterIsOwner?: boolean;
   }): Promise<{ sessionId?: string; created?: boolean }> {
     if (input.workerAppId === deps.larkAppId) {
       const res = await deps.deliverLocalWorkerTurn({
@@ -565,12 +588,30 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         sessionTitle: `${input.ticket.ticketId} · ${input.ticket.title}`,
         workingDir: input.workingDir ?? input.ticket.workingDir,
         ...(input.workerSessionId ? { resumeSessionId: input.workerSessionId } : {}),
+        ticketId: input.ticket.ticketId,
       });
       return { sessionId: res.sessionId, created: res.created };
     }
 
     if (!deps.deliverPeerWorkerTurn) {
       throw new SuperAgentError(503, 'peer_worker_delivery_unavailable', `未配置跨 Bot 投递通道，无法路由到 ${input.workerAppId}`);
+    }
+    let ownerReadDelegation: SignedOwnerReadDelegation | undefined;
+    if (input.requesterOpenId && input.requesterIsOwner !== false && deps.mintOwnerReadDelegation) {
+      try {
+        ownerReadDelegation = await deps.mintOwnerReadDelegation({
+          routerAppId: deps.larkAppId,
+          ...(input.routerSessionId ? { routerSessionId: input.routerSessionId } : {}),
+          routerTurnId: input.routerTurnId ?? input.ticket.originMessageId ?? input.turnId,
+          ticketId: input.ticket.ticketId,
+          turnId: input.turnId,
+          workerAppId: input.workerAppId,
+          workerChatId: input.workerChatId,
+          ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+          requesterOpenId: input.requesterOpenId,
+          requesterIsOwner: input.requesterIsOwner,
+        });
+      } catch { ownerReadDelegation = undefined; }
     }
     const peerRes = await deps.deliverPeerWorkerTurn(input.workerAppId, {
       routerAppId: deps.larkAppId,
@@ -582,6 +623,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ...(input.workerSessionId ? { workerSessionId: input.workerSessionId } : {}),
       turnId: input.turnId,
       prompt: input.prompt,
+      ...(ownerReadDelegation ? { ownerReadDelegation } : {}),
       // 注意：绝不跨应用传递 app-scoped open_id（遵循 CLAUDE.md 身份边界铁律）
       ...(input.workingDir ?? input.ticket.workingDir ? { workingDir: input.workingDir ?? input.ticket.workingDir } : {}),
     });
@@ -803,6 +845,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           turnId: turnClaim.turnId,
           prompt,
           ownerOpenId: workerAppId === deps.larkAppId ? (message.senderOpenId ?? fresh.ownerOpenId) : undefined,
+          routerTurnId: message.messageId,
+          requesterOpenId: message.senderOpenId,
+          requesterIsOwner: senderIsOwner,
         });
         handoff.ticketIds.add(fresh.ticketId);
         if (!leaseOwned(deps.larkAppId, claim.event)) return superseded();
@@ -1205,6 +1250,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           prompt: workerPrompt,
           ownerOpenId: target.larkAppId === deps.larkAppId ? caller.ownerOpenId : undefined,
           workingDir: ticket.workingDir,
+          routerSessionId: caller.sessionId,
+          routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
+          requesterOpenId: caller.callerOpenId,
         });
         if (res.sessionId) {
           sessionId = res.sessionId;
@@ -1401,6 +1449,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           prompt: workerPrompt,
           ownerOpenId: workerAppId === deps.larkAppId ? caller.ownerOpenId : undefined,
           workingDir: ticket.workingDir,
+          routerSessionId: caller.sessionId,
+          routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
+          requesterOpenId: caller.callerOpenId,
         });
         sessionId = res.sessionId;
         if (sessionId) {
@@ -1546,6 +1597,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       turnId: routeTurnId,
       prompt,
       ownerOpenId: workerAppId === deps.larkAppId ? (caller.ownerOpenId ?? ticket.ownerOpenId) : undefined,
+      routerSessionId: caller.sessionId,
+      routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
+      requesterOpenId: caller.callerOpenId,
     });
 
     const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {
@@ -2541,6 +2595,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       sessionTitle: `${payload.ticketId} · ${payload.ticketTitle}`,
       workingDir: payload.workingDir,
       ...(payload.workerSessionId ? { resumeSessionId: payload.workerSessionId } : {}),
+      ticketId: payload.ticketId,
+      ...(payload.ownerReadDelegation ? { ownerReadDelegation: payload.ownerReadDelegation } : {}),
     });
   }
 

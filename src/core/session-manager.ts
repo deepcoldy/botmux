@@ -123,6 +123,7 @@ import { codexRpcEligible } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import type { AcceptedCommandInput, ChatContext, CliTurnPayload, CodexAppAdditionalContextEntry, CodexAppTurnInput, LarkAttachment, LarkMention, ScheduledTask, Session, SubstituteTrigger, TrustedCaller } from '../types.js';
 import { reconcileClosedSessionTurns } from '../services/session-turns.js';
+import type { OwnerReadTurnIdentity } from './owner-read-delegation.js';
 import { trustedCallerForScheduledTask } from './scheduled-turn-provenance.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { addCodexAppContext } from '../utils/codex-app-context.js';
@@ -7686,6 +7687,8 @@ export interface OwnerBatchTurnInput {
   resumeClosedSessionId?: string;
   /** 新会话的显式工作目录（Super-Agent route --repo / adopt 继承值）。 */
   workingDir?: string;
+  /** Verified Owner -> Router -> Worker read delegation bound to this exact turn. */
+  ownerReadDelegation?: OwnerReadTurnIdentity;
 }
 
 const SUPERAGENT_ACCEPTED_TURN_MEMORY = 256;
@@ -7724,6 +7727,8 @@ export async function deliverOwnerBatchTurn(
     prepareTurnIdentity?: (session: DaemonSession, turnId: string) => void | Promise<void>;
     /** 在 session key 锁内同步重验自续跑准入；最终发送前不得引入任何 microtask 间隔。 */
     assertTurnAdmission?: (session: DaemonSession) => void;
+    /** Remember the verified Owner read delegation for this exact session + turn. */
+    bindOwnerReadDelegation?: (session: DaemonSession, turnId: string) => void;
   },
 ): Promise<{ sessionId: string; created: boolean }> {
   const bot = getAllBots().find(b => b.config.larkAppId === input.larkAppId);
@@ -7853,6 +7858,7 @@ export async function deliverOwnerBatchTurn(
       }
       if (isRelayableRealSession(existing) || existing.session.suspendedColdResume) {
         await runtime?.prepareTurnIdentity?.(existing, turnId);
+        runtime?.bindOwnerReadDelegation?.(existing, turnId);
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           throw new Error(`steward session ${existing.session.sessionId} is no longer active`);
         }
@@ -7986,6 +7992,7 @@ export async function deliverOwnerBatchTurn(
     ensureSessionWhiteboard(ds);
     try {
       await runtime?.prepareTurnIdentity?.(ds, turnId);
+      runtime?.bindOwnerReadDelegation?.(ds, turnId);
     } catch (err) {
       sessionStore.closeSession(session.sessionId);
       throw err;
