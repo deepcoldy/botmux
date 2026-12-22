@@ -2033,7 +2033,8 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(card).toContain('"pin_more_actions"');
     expect(card).toContain('为所有人固定展开');
     const result = parseApiMessage(makeMsg('interactive', card));
-    expect(result.content).toContain('[🖥️ 打开 Web 终端](https://term.example/t)');
+    // 流式状态卡的终端按钮使用精简文案 card.btn.terminal（🖥️ 终端），链接仍保留。
+    expect(result.content).toContain('[🖥️ 终端](https://term.example/t)');
     expect(result.content).not.toContain('终端按键');
     for (const key of ['×', '^C', '⇥', '␣', '↵', '←', '↑', '↓', '→', '▲', '▼']) {
       expect(result.content).not.toContain(`[${key}]`);

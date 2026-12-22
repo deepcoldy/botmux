@@ -100,19 +100,36 @@ describe('streaming-card folded layout', () => {
   });
 
   it.each(['codex-app', 'codex', 'traex', 'claude-code'] as const)(
-    'keeps the %s terminal link inside collapsed More Actions', cli => {
+    'pins the compact %s terminal button first in the primary row, outside More Actions', cli => {
       const card = build({ cli });
+      const primary = card.elements.find((element: any) => element.tag === 'action' && element.layout === 'flow');
       const panel = moreActionsPanel(card);
       const terminalButtons = buttons(card).filter(button => button.multi_url);
-      expect(panel.expanded).toBe(false);
       expect(terminalButtons).toHaveLength(1);
-      expect(buttons(panel)).toContain(terminalButtons[0]);
-      expect(terminalButtons[0].type).toBe('default');
+      // First position of the primary action row, before execution details /
+      // retry / compact / stop / restart / close.
+      expect(primary.actions[0]).toBe(terminalButtons[0]);
+      expect(primary.actions[0].text.content).toBe('🖥️ 终端');
+      expect(primary.actions[0].type).toBe('primary');
+      // It must not also live in (or be duplicated into) the collapsed panel.
+      expect(panel).toBeDefined();
+      expect(buttons(panel)).not.toContain(terminalButtons[0]);
+      expect(buttons(panel).some(button => button.multi_url)).toBe(false);
+      expect(panel.expanded).toBe(false);
       expect(terminalButtons[0].multi_url).toEqual(
         buttons(build({ cli, folded: false })).find(button => button.multi_url).multi_url,
       );
     },
   );
+
+  it('renders the English compact terminal label on the primary row', () => {
+    const card = JSON.parse(buildStreamingCard(
+      'session', 'root', 'https://terminal.example.test/s/session', 'Task', '', 'working', 'codex',
+      'hidden', 'nonce', undefined, false, true, 'en',
+    ));
+    const primary = card.elements.find((element: any) => element.tag === 'action' && element.layout === 'flow');
+    expect(primary.actions[0].text.content).toBe('🖥️ Terminal');
+  });
 
   it.each([true, false])('keeps terminal visibility guards in folded=%s layout', folded => {
     expect(buttons(build({ folded, hidden: ['terminal'] })).some(button => button.multi_url)).toBe(false);
@@ -126,14 +143,16 @@ describe('streaming-card folded layout', () => {
     expect(buttons(moreActionsPanel(card)).some(button => button.value?.action === 'open_execution_details')).toBe(false);
   });
 
-  it('restores the original direct action row and order without a More Actions panel', () => {
+  it('keeps the direct action row in classic layout with the terminal pinned first', () => {
     const card = build({ folded: false });
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
     expect(actions(card)).toEqual([
-      'toggle_display', 'terminal', 'get_write_link', 'compact_session', 'stop_turn', 'restart', 'close',
+      'terminal', 'toggle_display', 'get_write_link', 'compact_session', 'stop_turn', 'restart', 'close',
     ]);
     expect(card.elements.find((element: any) => element.tag === 'action').layout).toBeUndefined();
-    expect(buttons(card).find(button => button.multi_url).type).toBe('primary');
+    const terminal = buttons(card).find(button => button.multi_url);
+    expect(terminal.type).toBe('primary');
+    expect(terminal.text.content).toBe('🖥️ 终端');
   });
 
   it.each(['codex', 'claude-code', 'traex', 'mojo'] as const)(
