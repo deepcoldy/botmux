@@ -196,4 +196,32 @@ describe('restartBlockedMessage', () => {
     }));
     expect(codexApp).toContain('Codex App');
   });
+
+  it('names repo selection for the real staged picker that also sets queued', () => {
+    // stagePendingRepoSetup writes both queued=true and pendingRepoSetup for
+    // the normal picker. Canonical reason order puts queued_todo first, but the
+    // actionable blocker is the repo choice.
+    const stagedPicker = session({
+      queued: true,
+      queuedPrompt: 'first prompt',
+      pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' } as never,
+    });
+    const msg = restartBlockedMessage(stagedPicker);
+    expect(msg).toContain('仓库选择');
+    expect(msg).not.toContain('排队中的待办');
+  });
+
+  it('keeps the queued wording once an activation head is pending', () => {
+    // Activation in flight: the same combined opening now carries a promoted
+    // activation head, so the queue/activation wording must stay (restart may
+    // replay it), not jump back to the repo picker.
+    const activationInFlight = session({
+      queued: true,
+      queuedActivationPending: true,
+      pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' } as never,
+    });
+    const msg = restartBlockedMessage(activationInFlight);
+    expect(msg).toContain('排队中的待办');
+    expect(msg).not.toContain('仓库选择');
+  });
 });

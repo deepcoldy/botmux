@@ -114,12 +114,34 @@ const RESTART_BLOCKED_TEXT: Record<ProtectedSessionMutationReason, string> = {
   initial_start: '当前会话正在首次启动，暂不能重启；请等待启动完成或关闭会话。',
 };
 
+/** Choose the owner whose wording tells the operator what to act on. In the
+ *  pre-activation staging regime (no promoted activation head), a staged repo
+ *  picker and its queued opening are the same unstarted opening: name the
+ *  actionable repo choice instead of the incidental queued marker. Once an
+ *  activation head is pending, keep canonical order so the in-flight and
+ *  parked-picker wording is unchanged. Independent live owners stay specific. */
+function pickRestartBlockReason(
+  reasons: ProtectedSessionMutationReason[],
+  session: ProtectedSessionMutationState,
+): ProtectedSessionMutationReason | undefined {
+  if (reasons.length === 0) return undefined;
+  if (
+    session.queuedActivationPending !== true
+    && reasons.includes('repository_setup')
+    && !reasons.includes('codex_app_dispatch')
+    && !reasons.includes('principal_lane_tail')
+  ) {
+    return 'repository_setup';
+  }
+  return reasons[0];
+}
+
 /** Restart refusal wording for the first reason that actually blocks restart. */
 export function restartBlockedMessage(
   value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
 ): string {
   const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
-  const reason = restartBlockingReasons(value)[0];
+  const reason = pickRestartBlockReason(restartBlockingReasons(value), session);
   if (!reason) return '当前会话仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。';
   if (reason === 'codex_app_dispatch' && session.cliId !== 'codex-app') {
     return '当前会话仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。';

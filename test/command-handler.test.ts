@@ -8234,6 +8234,33 @@ describe('handleCommand', () => {
       expect(killWorker).not.toHaveBeenCalled();
     });
 
+    it('words a normal staged repo picker as a repo choice, not a queued todo', async () => {
+      // Production's normal picker path sets pendingRepo and stages the opening
+      // (stagePendingRepoSetup writes both queued=true and pendingRepoSetup).
+      // pendingRepo makes onlyUnstartedOpeningHolds() false, so /restart reaches
+      // the ownership guard instead of the missing-dir /repo interception.
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: true,
+        worker: null,
+        hasHistory: false,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          queued: true,
+          queuedPrompt: 'first prompt',
+          pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), deps, LARK_APP_ID);
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('仓库选择');
+      expect(said[0]).not.toContain('排队中的待办');
+      expect(requestSessionRestart).not.toHaveBeenCalled();
+    });
+
     it('should prompt to run /repo first when index given but no cached scan', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
