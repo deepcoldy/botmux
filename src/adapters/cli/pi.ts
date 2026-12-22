@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveCommand } from './registry.js';
+import { isBunVirtualFsPath } from './fs-policy.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { preparePiInitialPromptArg } from './pi-initial-prompt.js';
@@ -56,7 +57,12 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
     resolve(here, 'pi-turn-boundary-extension.mjs'),
     resolve(here, 'pi-turn-boundary-extension.ts'),
   ]) {
-    if (existsSync(candidate)) return candidate;
+    // In a `bun build --compile` binary these candidates live in the process-
+    // private `/$bunfs` VFS. `existsSync` reports them inside THIS process, but
+    // the external `pi` child (and the bwrap sandbox) cannot see that path;
+    // handing it over makes pi treat `--extension` as fatal. Fall through to
+    // materialize the embedded source on a real host path instead.
+    if (existsSync(candidate) && !isBunVirtualFsPath(candidate)) return candidate;
   }
 
   // Inside a compiled binary, materialize the embedded extension source

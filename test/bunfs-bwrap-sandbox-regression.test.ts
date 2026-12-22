@@ -106,6 +106,8 @@ describe('fs-policy Bun virtual filesystem boundary', () => {
 });
 
 describe('worker.ts standalone binary sandbox path derivation', () => {
+  // 源码结构护栏(K1/K3)：该推导埋在 spawnCliBody 超大闭包里、没有可导出 seam；
+  // 守的是编译态 import.meta.url 落在 /$bunfs VFS 会让 bwrap 启动即崩的高危回归。
   it('guards botmuxInstallRoot, botmuxDependencyRoot, and botmuxInstallRootMaskPaths against standalone binaries', () => {
     const installRootLine = WORKER_SRC.match(/const botmuxInstallRoot\s*=[^;]+;/);
     expect(installRootLine?.[0]).toBeDefined();
@@ -120,6 +122,8 @@ describe('worker.ts standalone binary sandbox path derivation', () => {
     expect(maskCall![0]).toContain('botmuxInstallRoot ?');
   });
 
+  // 源码结构护栏(K1/K3)：worker.ts 内所有 import.meta.url 推导都必须在编译态
+  // 被隔离或改走自 spawn 入口，否则 VFS 路径会漏进 bwrap/子进程参数。
   it('keeps every fileURLToPath(import.meta.url) in src/worker.ts guarded against standalone /$bunfs escape', () => {
     const lines = WORKER_SRC.split('\n');
     const unguarded: string[] = [];

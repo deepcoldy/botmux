@@ -110,7 +110,21 @@ exec sleep 120
       });
       child.stdout?.on('data', chunk => logs.push(String(chunk)));
       child.stderr?.on('data', chunk => logs.push(String(chunk)));
-      child.on('message', msg => ipcMessages.push(msg));
+      child.on('message', msg => {
+        ipcMessages.push(msg);
+        // Standalone `__worker` is fail-closed: it creates the CLI process only
+        // after the parent (the daemon in production) acks the persisted
+        // backend/target. This harness plays that parent role, otherwise the
+        // worker waits 15s and exits before ever launching the fake CLI.
+        if (msg && typeof msg === 'object'
+          && (msg as { type?: string }).type === 'persistent_backend_target'
+          && typeof (msg as { persistId?: string }).persistId === 'string') {
+          child.send({
+            type: 'persistent_backend_target_ack',
+            persistId: (msg as { persistId: string }).persistId,
+          });
+        }
+      });
 
       child.send({
         type: 'init',
