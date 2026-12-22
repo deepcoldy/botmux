@@ -9,6 +9,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, re
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME,
   ANTIGRAVITY_SHARED_OAUTH_BASENAMES,
   ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
   ANTIGRAVITY_UNIFIED_SESSION_BASENAME,
@@ -234,6 +235,72 @@ function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean):
   }
 }
 
+const ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES = new Set<string>([
+  ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME,
+  ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME,
+]);
+
+function lstatOrUndefined(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+/**
+ * Link a shared host Antigravity file into an isolated topic store, and
+ * atomically re-link detached regular OAuth token files back to the host.
+ *
+ * `agy` refreshes OAuth tokens via temp-file + `rename()`, which replaces a
+ * Botmux-created symlink with a standalone regular file. Subsequent host
+ * account switches or sign-outs then update only `~/.gemini/antigravity-cli/`,
+ * leaving old isolated topics stuck on the stale token even across `/restart`.
+ * Replacing via a sibling temp symlink + `renameSync` leaves no missing-token
+ * window, removing stale detached regular tokens when the host source is gone
+ * mirrors a dangling symlink on logout/flavor switch, and any foreign symlink
+ * or non-OAuth-token regular file is preserved untouched.
+ */
+function ensureSharedAntigravityFileLink(shared: string, root: string, file: string): void {
+  const source = join(shared, file);
+  const target = join(root, file);
+  const isRelinkableToken = ANTIGRAVITY_RELINKABLE_OAUTH_TOKEN_BASENAMES.has(file);
+  if (!existsSync(source)) {
+    if (!isRelinkableToken) return;
+    const st = lstatOrUndefined(target);
+    if (st?.isFile()) {
+      try {
+        unlinkSync(target);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+    }
+    return;
+  }
+  const linkTarget = join('..', '..', file);
+  let st = lstatOrUndefined(target);
+  if (!st) {
+    try {
+      symlinkSync(linkTarget, target);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      st = lstatOrUndefined(target);
+      if (!st) return;
+    }
+  }
+  if (!isRelinkableToken || !st.isFile()) return;
+  const tmpLink = join(root, `.${file}.${randomUUID()}.tmp`);
+  symlinkSync(linkTarget, tmpLink);
+  try {
+    renameSync(tmpLink, target);
+  } catch (err) {
+    try { unlinkSync(tmpLink); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
+}
+
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
   // The CLI's file-fallback OAuth identity (legacy single file and the agy
   // >=1.5.30 unified pair), MCP OAuth tokens and user settings remain shared;
@@ -242,9 +309,7 @@ function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCach
   // Each basename is linked only when present, so old/new layouts and coexistence
   // are all handled without failing on a missing flavor.
   for (const file of [...ANTIGRAVITY_SHARED_OAUTH_BASENAMES, 'mcp_oauth_tokens.json', 'settings.json', 'installation_id']) {
-    const source = join(shared, file);
-    const target = join(root, file);
-    if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
+    ensureSharedAntigravityFileLink(shared, root, file);
   }
   // Keep the isolated selector aligned with the host's selected slot across
   // repeated prepares/syncs, including migrating a stale synthesized flag away

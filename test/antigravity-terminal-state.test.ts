@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -507,6 +507,119 @@ describe('Antigravity terminal topic state isolation', () => {
     syncAntigravityTerminalSharedLinks(root, home);
     expect(readFileSync(linkPath, 'utf8')).toBe('restored-active-token');
     expect(readFileSync(mcpLinkPath, 'utf8')).toContain('"token":"restored"');
+  });
+
+  it('re-links detached regular oauth token files back to the shared host store on restart and sync', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'old-legacy@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'old-unified@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'detached-token' });
+    const legacyTarget = join(root, 'antigravity-oauth-token');
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    expect(lstatSync(legacyTarget).isSymbolicLink()).toBe(true);
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+
+    // Simulate agy refreshing OAuth tokens via atomic temp-file rename inside
+    // --app_data_dir, replacing the Botmux symlinks with standalone regular files.
+    const legacyTmp = join(root, '.antigravity-oauth-token.refresh');
+    const unifiedTmp = join(root, '.antigravity-oauth-token-unified.refresh');
+    writeFileSync(legacyTmp, JSON.stringify({ id_token_email: 'stale-legacy@example.test' }), { mode: 0o600 });
+    renameSync(legacyTmp, legacyTarget);
+    writeFileSync(unifiedTmp, JSON.stringify({ unified: true, id_token_email: 'stale-unified@example.test' }), { mode: 0o600 });
+    renameSync(unifiedTmp, unifiedTarget);
+    expect(lstatSync(legacyTarget).isFile()).toBe(true);
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+
+    // Host switches to a new subscription account.
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'new-legacy@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'new-unified@example.test' }));
+
+    // Restarting/re-preparing the same topic store must repair detached regular
+    // token files back into relative symlinks pointing at the shared host files.
+    prepareAntigravityTerminalState({ home, sessionId: 'detached-token' });
+    for (const [name, target, expectedEmail] of [
+      ['antigravity-oauth-token', legacyTarget, 'new-legacy@example.test'],
+      ['antigravity-oauth-token-unified', unifiedTarget, 'new-unified@example.test'],
+    ] as const) {
+      expect(lstatSync(target).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(target)).toBe(join('..', '..', name));
+      expect(readFileSync(target, 'utf8')).toContain(expectedEmail);
+    }
+
+    // Detached again later -> syncAntigravityTerminalSharedLinks also repairs it.
+    writeFileSync(unifiedTmp, JSON.stringify({ unified: true, id_token_email: 'stale-again@example.test' }), { mode: 0o600 });
+    renameSync(unifiedTmp, unifiedTarget);
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+    syncAntigravityTerminalSharedLinks(root, home);
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(unifiedTarget)).toBe(join('..', '..', 'antigravity-oauth-token-unified'));
+    expect(readFileSync(unifiedTarget, 'utf8')).toContain('new-unified@example.test');
+    expect(readdirSync(root).some(name => name.endsWith('.tmp'))).toBe(false);
+  });
+
+  it('removes stale detached regular oauth token files when the host logs out or switches token flavor', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'old@example.test' }));
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified-session'), '');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'detached-logout' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+
+    // Simulate agy detaching unified token via atomic rename.
+    const tmp = join(root, '.antigravity-oauth-token-unified.refresh');
+    writeFileSync(tmp, JSON.stringify({ unified: true, id_token_email: 'stale@example.test' }), { mode: 0o600 });
+    renameSync(tmp, unifiedTarget);
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+
+    // Host signs out of unified (removes unified token & flag).
+    rmSync(join(shared, 'antigravity-oauth-token-unified'));
+    rmSync(join(shared, 'antigravity-oauth-token-unified-session'));
+    prepareAntigravityTerminalState({ home, sessionId: 'detached-logout' });
+    expect(existsSync(unifiedTarget)).toBe(false);
+    const loggedOutLayout = resolveAntigravityCredentialLayoutFromCliDir(root);
+    expect(existsSync(selectAntigravityTokenPath(loggedOutLayout))).toBe(false);
+
+    // Also verify unified -> legacy flavor switch cleans detached unified and links legacy.
+    writeFileSync(unifiedTarget, JSON.stringify({ unified: true, id_token_email: 'stale2@example.test' }), { mode: 0o600 });
+    writeFileSync(join(shared, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'legacy@example.test' }));
+    syncAntigravityTerminalSharedLinks(root, home);
+    expect(existsSync(unifiedTarget)).toBe(false);
+    const legacyTarget = join(root, 'antigravity-oauth-token');
+    expect(lstatSync(legacyTarget).isSymbolicLink()).toBe(true);
+    expect(readFileSync(legacyTarget, 'utf8')).toContain('legacy@example.test');
+  });
+
+  it('preserves foreign symlinks at oauth token names and regular files at non-oauth shared basenames', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'host@example.test' }));
+    writeFileSync(join(shared, 'settings.json'), '{"theme":"host"}');
+    writeFileSync(join(shared, 'mcp_oauth_tokens.json'), '{"host":true}');
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'foreign-token-link' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    const customToken = join(home, 'custom-oauth-token');
+    writeFileSync(customToken, JSON.stringify({ unified: true, id_token_email: 'custom@example.test' }));
+    rmSync(unifiedTarget, { force: true });
+    symlinkSync(customToken, unifiedTarget);
+
+    // Standalone regular files for non-oauth basenames must not be replaced.
+    const settingsTarget = join(root, 'settings.json');
+    const mcpTarget = join(root, 'mcp_oauth_tokens.json');
+    rmSync(settingsTarget, { force: true });
+    rmSync(mcpTarget, { force: true });
+    writeFileSync(settingsTarget, '{"theme":"local-override"}');
+    writeFileSync(mcpTarget, '{"local":true}');
+
+    prepareAntigravityTerminalState({ home, sessionId: 'foreign-token-link' });
+    syncAntigravityTerminalSharedLinks(root, home);
+
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(unifiedTarget)).toBe(customToken);
+    expect(readFileSync(unifiedTarget, 'utf8')).toContain('custom@example.test');
+    expect(lstatSync(settingsTarget).isFile()).toBe(true);
+    expect(readFileSync(settingsTarget, 'utf8')).toBe('{"theme":"local-override"}');
+    expect(lstatSync(mcpTarget).isFile()).toBe(true);
+    expect(readFileSync(mcpTarget, 'utf8')).toBe('{"local":true}');
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {

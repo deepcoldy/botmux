@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
@@ -212,6 +212,26 @@ describe('Antigravity topic state', () => {
     const mapPath = (path: string) => path.replace(home + '/', scratchHome + '/');
     expect(antigravitySessionStateDir('topic-a', home)).toBe(shared);
     expect(antigravitySessionStateDir('topic-a', home, mapPath)).toBe(antigravityAcpStateDir('topic-a', home));
+  });
+
+  it('re-links detached regular oauth token files back to the shared host store on re-prepare', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'old@example.test' }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'topic-detached' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+
+    const tmp = join(root, '.refresh-token');
+    writeFileSync(tmp, JSON.stringify({ unified: true, id_token_email: 'stale@example.test' }), { mode: 0o600 });
+    renameSync(tmp, unifiedTarget);
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'new@example.test' }));
+    prepareAntigravityAcpState({ home, sessionId: 'topic-detached' });
+
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(unifiedTarget)).toBe(join('..', '..', 'antigravity-oauth-token-unified'));
+    expect(readFileSync(unifiedTarget, 'utf8')).toContain('new@example.test');
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {
