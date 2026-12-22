@@ -86,6 +86,10 @@ export interface AntigravityNativeLogState {
   latestInput?: { readonly sequence: number; readonly text: string; readonly occurredAtMs?: number };
   quota?: AntigravityNativeQuotaRefusal;
   executorError?: AntigravityNativeExecutorError;
+  /** Input sequence for which a user-cancel executor line was observed. A late
+   *  provider error on that same input must not re-arm automatic recovery.
+   *  Reset on the next HandleUserInput. */
+  cancelledInputSequence?: number;
 }
 
 function normalizeLineEndings(text: string): string {
@@ -264,7 +268,20 @@ export function ingestAntigravityNativeLogLine(
     };
     state.quota = undefined;
     state.executorError = undefined;
+    state.cancelledInputSequence = undefined;
     return;
+  }
+
+  // Latch a user cancellation for the current input. The classifier excludes
+  // cancellations, so detect them directly before the error/quota branches. A
+  // late classified provider error on the same input must not re-arm recovery.
+  const markerIdx = line.indexOf(EXECUTOR_ERROR_MARKER);
+  if (
+    markerIdx >= 0
+    && state.inputSequence > 0
+    && CANCELED_ERROR_RE.test(line.slice(markerIdx + EXECUTOR_ERROR_MARKER.length).trim())
+  ) {
+    state.cancelledInputSequence = state.inputSequence;
   }
 
   const quota = parseNativeQuotaRefusal(line, state.inputSequence, nowMs);
@@ -285,8 +302,22 @@ export function ingestAntigravityNativeLogLine(
     nowMs,
   );
   if (executorError) {
-    state.executorError = executorError;
-    state.quota = undefined;
+    let nextError = executorError;
+    // A cancellation observed for this input fences any late provider error so
+    // a lost native terminal cannot turn the user's stop into a resume.
+    if (
+      state.cancelledInputSequence !== undefined
+      && nextError.inputSequence === state.cancelledInputSequence
+    ) {
+      nextError = { ...nextError, retryable: false };
+    }
+    // Quota owns the recovery policy for this input until the next HandleUserInput.
+    // A later non-quota executor line only supplements the diagnostic; it must
+    // not erase quota ownership or convert the input into ordinary retryable recovery.
+    if (state.quota && state.quota.inputSequence === nextError.inputSequence) {
+      nextError = { ...nextError, retryable: false };
+    }
+    state.executorError = nextError;
     return;
   }
 

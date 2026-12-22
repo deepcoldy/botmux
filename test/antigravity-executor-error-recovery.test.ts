@@ -183,6 +183,64 @@ describe('Antigravity native log executor error correlation', () => {
     expect(currentAntigravityNativeExecutorError(rateLimitState, 'task A')?.retryable).toBe(false);
   });
 
+  it('does not re-arm recovery when a cancel precedes a late same-input provider error', () => {
+    // Reverse ordering of the case above: cancel is observed first, then a late
+    // classified 503/404 arrives after the native terminal was lost. The cancel
+    // latch must fence the late error so it cannot dispatch [BOTMUX_RECOVERY].
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_CANCEL_LINE('E1221 08:01:15.000000'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_404_LINE('E1221 08:01:19.000000'), refNow);
+
+    const error = currentAntigravityNativeExecutorError(state, 'task A');
+    expect(error).toMatchObject({ errorCode: 'provider_server_error', retryable: false });
+    const decision = evaluateAntigravityExecutorErrorSettlement({
+      executorError: error,
+      consumedEpisodeKeys: new Set<string>(), hasQuotaRefusal: false, adoptMode: false,
+      restoredFromJournal: false, ownerMatchesWrittenTurn: true,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    });
+    expect(decision).toEqual({ settle: 'failed', error });
+    if (decision.settle === 'failed') expect(decision.error.retryable).toBe(false);
+
+    // The fence resets on the next input, so a genuinely new turn can retry.
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task B'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_404_LINE('E1221 08:02:00.000000'), refNow);
+    expect(currentAntigravityNativeExecutorError(state, 'task B')?.retryable).toBe(true);
+  });
+
+  it('keeps quota ownership when a same-input provider error follows the quota refusal', () => {
+    // quota -> 503 ordering: the later non-quota error must not erase state.quota
+    // or convert the input into ordinary retryable providerRecovery.
+    const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);
+    const state: AntigravityNativeLogState = { inputSequence: 0 };
+    ingestAntigravityNativeLogLine(state, INPUT_LINE('task A'), refNow);
+    ingestAntigravityNativeLogLine(state, EXECUTOR_QUOTA_LINE('E1221 08:02:00.000000', '2h'), refNow);
+    expect(currentAntigravityNativeQuota(state, 'task A')).toBeDefined();
+
+    ingestAntigravityNativeLogLine(
+      state,
+      'E1221 08:02:09.000000 93393 errorreport.go:271] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): service unavailable',
+      refNow,
+    );
+
+    const quota = currentAntigravityNativeQuota(state, 'task A');
+    const error = currentAntigravityNativeExecutorError(state, 'task A');
+    expect(quota).toBeDefined();
+    expect(error).toMatchObject({ errorCode: 'provider_server_error', retryable: false });
+    expect(evaluateAntigravityExecutorErrorSettlement({
+      executorError: error,
+      consumedEpisodeKeys: new Set<string>(), hasQuotaRefusal: Boolean(quota), adoptMode: false,
+      restoredFromJournal: false, ownerMatchesWrittenTurn: true,
+      hasProvisionalFinal: false, hasDeliveredFinalMarker: false, screenBusy: false,
+      programStatusBlocked: false, programStatusHeldWorking: false,
+      backgroundWorkHolds: false, idleObserved: true,
+    })).toEqual({ settle: 'none' });
+  });
+
   it('blocks automatic recovery without discarding the provider diagnostic when a later executor error is unclassified/local', () => {
     const state: AntigravityNativeLogState = { inputSequence: 0 };
     const refNow = Date.UTC(2026, 11, 21, 8, 5, 0);

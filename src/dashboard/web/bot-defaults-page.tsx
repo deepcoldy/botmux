@@ -2908,8 +2908,11 @@ export function BotDefaultsCard(props: {
             {bot.cliId === 'claude-code' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('prompt-cache')}><PromptCacheSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
-            {/* 暂态故障自动续跑接 Claude Code 与 Antigravity 的普通轮次（Codex 容量续跑另有开关）。 */}
-            {isProviderRecoveryCli(bot.cliId) ? (
+            {/* 暂态故障自动续跑接 Claude Code 与 Antigravity 终端模式的普通轮次（Codex 容量续跑另有开关）。
+                Antigravity ACP 传输在 daemon eligibility 与 worker 原生读取中均不挂接，
+                展示并保存该设置只会成为无效开关，故对 ACP Bot 隐藏（与远端 CLI 假选择同处理）。 */}
+            {isProviderRecoveryCli(bot.cliId)
+              && !(bot.cliId === 'antigravity' && bot.antigravityTransport === 'acp') ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('provider-recovery')}><ProviderRecoverySection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('startup-commands')}><StartupCommandsSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
