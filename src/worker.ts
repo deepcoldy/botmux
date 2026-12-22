@@ -783,6 +783,7 @@ import {
   recoverAntigravityFinal,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
+  clearAntigravitySharedTurnBlock,
   clearAntigravityTranscriptTurnState,
   clearOrphanedAntigravityPendingTasks,
   evaluateAntigravityOrphanReleaseEvidence,
@@ -793,6 +794,7 @@ import {
   isSameAntigravityConversation,
   mapAntigravityCompactOffsetToFull,
   hasAntigravityPendingTasks,
+  hasUnresolvedAntigravitySharedPredecessor,
   hasAntigravityTranscriptPendingTasks,
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
@@ -1150,7 +1152,6 @@ import {
 } from './utils/runner-program-status-recovery.js';
 import {
   inspectPostTerminalComposer,
-  isTypeAheadBlockedByBypass,
   resolvePtyInputPolicy,
 } from './utils/pty-input-policy.js';
 import {
@@ -3397,6 +3398,8 @@ let sandboxRelayCapability: {
   turnId?: string;
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
+  /** Present when this Codex App daemon negotiates exact origin application ACKs. */
+  applied?: Promise<boolean>;
 } | null = null;
 let sandboxPolicyCapability: string | null = null;
 let readIsolationOriginCapabilityFile: string | null = null;
@@ -10105,7 +10108,8 @@ function notifySessionRenameBlockedRecoveryCancelled(): void {
  * vetoes it. Unknown/unjudged evidence may recover after a receipt or the cap;
  * an ordinary busy `occupied` surface still waits for a real terminal. */
 function restoreSessionRenameReadiness(surface: SessionRenameSurface | undefined, opts: { preserveReattachGate?: boolean } = {}): void {
-  if (idleDetector?.programStatusHeldBusy?.() || programStatusBlockedHoldsTypeAhead()) {
+  if (idleDetector?.programStatusHeldBusy?.() || programStatusBlockedHoldsTypeAhead()
+    || (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy())) {
     return;
   }
   if (surface === 'occupied' || surface === 'blocked' || surface === 'unsubmitted') return;
@@ -11068,6 +11072,7 @@ function setCaptureIdentity(
     currentPromotedFromTurnId = currentBotmuxTurnId;
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
+    currentPromotedFromReplayEligible = false;
   }
   if (changed && hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter)) {
     minimaxFinalReceiver.reset({
@@ -11110,6 +11115,9 @@ function setCaptureIdentity(
 let currentVcMeetingImTurnOrigin: VcMeetingImTurnOrigin | undefined;
 let currentTurnSteerPromoted = false;
 let currentPromotedAbsorbedTurn = false;
+/** Ordinary unconsumed promotions may replay the previous host after a lost
+ * sender result. Consumed-but-not-absorbed successors must not inherit it. */
+let currentPromotedFromReplayEligible = false;
 let currentPromotedFromTurnId: string | undefined;
 let currentPromotedFromDispatchAttempt: number | undefined;
 const onlyloopsRunnerState: {
@@ -12989,7 +12997,7 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
     ? activeIdentity.dispatchAttempt
     : fallbackTurnId ? currentBotmuxDispatchAttempt : undefined;
   const authorityLinkRefMode = currentBotmuxLinkRefMode;
-  const capability = {
+  const capability: NonNullable<typeof sandboxRelayCapability> = {
     token: randomBytes(32).toString('hex'),
     ...(authorityTurnId ? { turnId: authorityTurnId } : {}),
     ...(authorityDispatchAttempt !== undefined
@@ -13092,28 +13100,50 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
       publishedOriginContractScope = explicitOrigin && execution
         ? { ...explicitOrigin, executionId: execution.executionId, contractGranted: opts.contractGranted === true }
         : undefined;
+      const ackGeneration = isCodexAppCliId(lastInitConfig?.cliId)
+        ? lastInitConfig?.managedOriginAckGeneration
+        : undefined;
+      const requestId = ackGeneration !== undefined && Number.isSafeInteger(ackGeneration) && ackGeneration > 0
+        ? randomBytes(16).toString('hex')
+        : undefined;
+      const publish = () => send({
+        type: 'managed_turn_origin',
+        sessionId,
+        capability: capability.token,
+        policyCapability,
+        ...(requestId && ackGeneration !== undefined
+          ? { requestId, workerGeneration: ackGeneration }
+          : {}),
+        ...(activeIdentity.turnId ? {
+          trustedCaller: activeIdentity.caller ?? null,
+          identityTurnId: activeIdentity.identityTurnId ?? activeIdentity.turnId,
+          ...(activeIdentity.speakers?.length ? { speakers: [...activeIdentity.speakers] } : {}),
+          ...(activeIdentity.provenanceIncomplete ? { provenanceIncomplete: true } : {}),
+        } : capability.turnId ? { trustedCaller: null } : {}),
+        ...(readIsolationOriginChannelId
+          ? { originChannelId: readIsolationOriginChannelId }
+          : {}),
+        ...(capability.turnId ? { turnId: capability.turnId } : {}),
+        ...(capability.dispatchAttempt !== undefined
+          ? { dispatchAttempt: capability.dispatchAttempt }
+          : {}),
+        ...(authorityLinkRefMode ? { linkRefMode: authorityLinkRefMode } : {}),
+      });
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
-        send({
-          type: 'managed_turn_origin',
-          sessionId,
-          capability: capability.token,
-          policyCapability,
-          ...(activeIdentity.turnId ? {
-            trustedCaller: activeIdentity.caller ?? null,
-            identityTurnId: activeIdentity.identityTurnId ?? activeIdentity.turnId,
-            ...(activeIdentity.speakers?.length ? { speakers: [...activeIdentity.speakers] } : {}),
-            ...(activeIdentity.provenanceIncomplete ? { provenanceIncomplete: true } : {}),
-          } : capability.turnId ? { trustedCaller: null } : {}),
-          ...(readIsolationOriginChannelId
-            ? { originChannelId: readIsolationOriginChannelId }
-            : {}),
-          ...(capability.turnId ? { turnId: capability.turnId } : {}),
-          ...(capability.dispatchAttempt !== undefined
-            ? { dispatchAttempt: capability.dispatchAttempt }
-            : {}),
-          ...(authorityLinkRefMode ? { linkRefMode: authorityLinkRefMode } : {}),
-        });
+        if (requestId && ackGeneration !== undefined) {
+          capability.applied = waitForManagedOriginApplied(requestId, {
+            sessionId,
+            workerGeneration: ackGeneration,
+            ...(capability.turnId ? { turnId: capability.turnId } : {}),
+            ...(capability.dispatchAttempt !== undefined
+              ? { dispatchAttempt: capability.dispatchAttempt }
+              : {}),
+            capability: capability.token,
+          }, publish);
+        } else {
+          publish();
+        }
       } finally {
         pendingManagedTurnOriginScope = undefined;
       }
@@ -13603,10 +13633,13 @@ function writeCliPidMarker(): void {
               }
             }
             if (parsed && parsed.turnId === currentBotmuxTurnId
-              && parsed.promotedAbsorbedTurn === true
               && typeof parsed.promotedFromTurnId === 'string'
               && isValidMarkerIdentityTurnId(parsed.promotedFromTurnId)) {
-              currentPromotedAbsorbedTurn = true;
+              // Replay lineage is independent from the absorbed flag: ordinary
+              // unconsumed promotion needs it too, and a worker rewrite must not
+              // erase it before the sender's lost-result retry arrives.
+              currentPromotedFromReplayEligible = true;
+              currentPromotedAbsorbedTurn = parsed.promotedAbsorbedTurn === true;
               currentPromotedFromTurnId = parsed.promotedFromTurnId;
               currentPromotedFromDispatchAttempt = typeof parsed.promotedFromDispatchAttempt === 'number'
                 ? parsed.promotedFromDispatchAttempt
@@ -13684,8 +13717,8 @@ function writeCliPidMarker(): void {
           ...(currentHostSettled.length > 0 ? { settledAbsorbedTurns: currentHostSettled } : {}),
           ...(procStart ? { procStart } : {}),
           ...(currentTurnSteerPromoted ? { steerPromotedTurn: true } : {}),
-          ...(currentTurnSteerPromoted && currentPromotedAbsorbedTurn && currentPromotedFromTurnId ? {
-            promotedAbsorbedTurn: true as const,
+          ...(currentTurnSteerPromoted && currentPromotedFromReplayEligible && currentPromotedFromTurnId ? {
+            ...(currentPromotedAbsorbedTurn ? { promotedAbsorbedTurn: true as const } : {}),
             promotedFromTurnId: currentPromotedFromTurnId,
             ...(currentPromotedFromDispatchAttempt !== undefined
               ? { promotedFromDispatchAttempt: currentPromotedFromDispatchAttempt } : {}),
@@ -13983,6 +14016,7 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
   currentPromotedAbsorbedTurn = next.inputConsumed === true
     && next.absorbedIntoTurnId === prevTurnId
     && next.absorbedIntoDispatchAttempt === prevDispatchAttempt;
+  currentPromotedFromReplayEligible = currentPromotedAbsorbedTurn || next.inputConsumed !== true;
   rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
   markActiveTurnStarted(next);
   writeCliPidMarker();
@@ -14017,6 +14051,7 @@ function promoteOnlyLoopsQueuedTurn(
   currentVcMeetingImTurnOrigin = next.vcMeetingImTurnOrigin;
   currentTurnSteerPromoted = true;
   currentPromotedAbsorbedTurn = false;
+  currentPromotedFromReplayEligible = next.inputConsumed !== true;
   rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
   markActiveTurnStarted(next);
   writeCliPidMarker();
@@ -14671,6 +14706,17 @@ const codexAppPendingDaemonAcks = new Map<string, {
   resolve: (ok: boolean) => void;
   timer: NodeJS.Timeout;
 }>();
+const managedOriginAppliedAcks = new Map<string, {
+  expected: {
+    sessionId: string;
+    workerGeneration: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+    capability: string;
+  };
+  resolve: (ok: boolean) => void;
+  timer: NodeJS.Timeout;
+}>();
 let codexAppCompletionAwaitingFinal = false;
 let codexAppSteeredRateLimitCapture: { nativeTurnId: string; turnId: string; dispatchAttempt?: number } | undefined;
 let codexAppControlBootstrapPathForSpawn: string | undefined;
@@ -15047,6 +15093,11 @@ function stopCodexAppControlChannel(
     pending.resolve(false);
   }
   codexAppPendingDaemonAcks.clear();
+  for (const pending of managedOriginAppliedAcks.values()) {
+    clearTimeout(pending.timer);
+    pending.resolve(false);
+  }
+  managedOriginAppliedAcks.clear();
   codexAppControlChannelId++;
   codexAppDisconnectedOwner = undefined;
   codexAppControlRotation = undefined;
@@ -25888,6 +25939,7 @@ function structuredBridgeIngestPath(
     flushOmpTrailingFinal?: boolean;
     flushAntigravityTrailingFinal?: boolean;
     expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
+    sharedTurnOverlapSinceMs?: number;
     cursorRecoverySnapshot?: CursorDrainResult;
   } = {},
 ): StructuredBridgeDrainResult {
@@ -25911,6 +25963,9 @@ function structuredBridgeIngestPath(
       // transcript text verbatim, so a synthesised token would leak into Lark.
       adoptMode: lastInitConfig?.adoptMode === true,
       sharedServerMode: lastInitConfig?.sharedServer?.transport === 'agy-connect',
+      ...(opts.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: opts.sharedTurnOverlapSinceMs }
+        : {}),
       backendType: lastInitConfig?.cliId === 'cursor' ? effectiveBackendType : undefined,
       cursorInputMarkers: lastInitConfig?.cliId === 'cursor' && lastInitConfig.promptInjection !== 'none',
       cursorTranscriptIdentity: cursorLaunch?.identity,
@@ -26638,30 +26693,73 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // the live events too, silently dropping anything the user did
     // between adopt and rollout-discovery — that's the user-reported
     // "iTerm 手动输入飞书没收到" symptom under late-attach.
-    const result = structuredBridgeIngestPath(rolloutPath, 0);
     const adoptStart = codexAdoptStartMs ?? Date.now();
     const antigravity = structuredBridgeIs('antigravity');
+    const antigravityShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect';
     // Native agy transcript timestamps have second precision.
     const cutoff = antigravity ? Math.floor(adoptStart / 1_000) * 1_000 : adoptStart - 5_000;
+    const result = structuredBridgeIngestPath(
+      rolloutPath,
+      0,
+      antigravityShared ? { sharedTurnOverlapSinceMs: cutoff } : {},
+    );
+    let splitDriverState = result.state as AntigravityTranscriptState | undefined;
+    const splitEvents = [...result.events];
+    if (
+      antigravityShared
+      && !result.pendingTail
+      && splitDriverState?.provisionalFinal
+      && (typeof hasAntigravityPendingTasks !== 'function' || !hasAntigravityPendingTasks(splitDriverState))
+      && !splitDriverState.endedWithError
+      && splitDriverState.provisionalFinal.timestampMs < cutoff
+      && (splitDriverState.lastSubstantiveActivityMs === undefined
+        || splitDriverState.lastSubstantiveActivityMs < cutoff)
+    ) {
+      // Pre-cutoff completed turn: release its clean provisional final into
+      // history so it is absorbed instead of promoted as an open live turn.
+      splitEvents.push(splitDriverState.provisionalFinal);
+      splitDriverState = typeof clearAntigravityTranscriptTurnState === 'function'
+        ? clearAntigravityTranscriptTurnState(splitDriverState, { clearSharedTurnBlock: true })
+        : undefined;
+    }
     const journalPath = codexAdoptJournalPath() ?? structuredBridgeJournalPath();
     const recover = journalPath && !codexAdoptRecoveryAttempted;
     const traexSplit = structuredBridgeIs('traex') && lastInitConfig?.adoptMode
-      ? splitTraexAdoptEvents(result.events, cutoff) : undefined;
+      ? splitTraexAdoptEvents(splitEvents, cutoff) : undefined;
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, traexSplit.localSinceMs);
     const baseline = recover
-      ? restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff)
-      : { ...(traexSplit ?? splitCodexEventsByCutoff(result.events, cutoff)), restored: 0 };
+      ? restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, splitEvents, cutoff)
+      : { ...(traexSplit ?? splitCodexEventsByCutoff(splitEvents, cutoff)), restored: 0 };
+    if (
+      antigravityShared
+      && !result.pendingTail
+      && splitDriverState?.sharedTurnAttributionBlocked
+      && baseline.live.length === 0
+      && (typeof hasAntigravityPendingTasks !== 'function' || !hasAntigravityPendingTasks(splitDriverState))
+      && splitDriverState.sharedBlockedSettledAtMs !== undefined
+      && splitDriverState.sharedBlockedSettledAtMs < cutoff
+      && (splitDriverState.sharedBlockedLastActivityMs === undefined
+        || splitDriverState.sharedBlockedLastActivityMs < cutoff)
+    ) {
+      // Only clear a historical overlap block when the entire pre-cutoff
+      // episode cleanly converged before `cutoff` (text-only final strictly
+      // before cutoff, zero pending tasks/subagents, zero post-cutoff blocked
+      // activity). Any unsettled overlap tail crossing `cutoff` stays blocked.
+      splitDriverState = typeof clearAntigravitySharedTurnBlock === 'function'
+        ? clearAntigravitySharedTurnBlock(splitDriverState)
+        : undefined;
+    }
     const promotedInputIds = new Set(traexSplit?.live.filter(event => event.timestampMs < cutoff && event.kind === 'user').map(event => event.uuid));
     const promotedInputs = baseline.history.filter(event => promotedInputIds.has(event.uuid));
-    const recoveredShared = antigravity && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+    const recoveredShared = antigravityShared
       ? recoverAntigravitySplitOpenInputs(
           baseline.history,
           baseline.live,
-          (result.state as AntigravityTranscriptState | undefined)?.hasOpenTurn
-            ? (result.state as AntigravityTranscriptState).sourceTurnId
+          splitDriverState?.hasOpenTurn
+            ? splitDriverState.sourceTurnId
             : undefined,
-          (result.state as AntigravityTranscriptState | undefined)?.sharedTurnAttributionBlocked
-            ? (result.state as AntigravityTranscriptState).sharedBlockedSourceTurnId
+          splitDriverState?.sharedTurnAttributionBlocked
+            ? splitDriverState.sharedBlockedSourceTurnId
             : undefined,
         )
       : { history: baseline.history, recovered: [] };
@@ -26685,9 +26783,18 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     codexBridgeQueue.absorb(history);
     codexBridgeQueue.ingest(live);
     if (traexSplit) codexBridgeQueue.setLocalTurns(true, codexAdoptStartMs ?? Date.now());
-    if (antigravity && live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')) {
-      // The submit and its provisional final can both precede late binding.
-      structuredBridgeDriverState = result.state;
+    if (
+      antigravity
+      && (
+        live.some(event => event.kind === 'user' || event.kind === 'scheduled_turn_start')
+        || splitDriverState?.sharedTurnAttributionBlocked === true
+        || (antigravityShared && Boolean(result.pendingTail) && splitDriverState?.hasOpenTurn === true)
+      )
+    ) {
+      // The submit and its provisional final can both precede late binding,
+      // and any unsettled cross-cutoff shared-turn overlap must stay armed
+      // until an authoritative `program-status = idle` drains EOF cleanly.
+      structuredBridgeDriverState = splitDriverState;
     }
     if (restored > 0) log(`Codex adopt restored ${restored} pending turn(s) without re-submitting input`);
     pruneExpiredStructuredHeadsAndEmit('structured split-live attach');
@@ -29390,6 +29497,10 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           && activeTurnAuthority.snapshot()?.turnId !== undefined
           && activeTurnAuthority.snapshot()?.turnId !== ownerTurnId)))
       || false;
+    const interruptedSharedPredecessorRedrive = typeof antigravitySharedPredecessorRedriveIsCurrent === 'function'
+      && antigravitySharedPredecessorRedriveIsCurrent()
+      && (typeof antigravitySharedPredecessorUnresolved !== 'function'
+        || !antigravitySharedPredecessorUnresolved());
     if (shouldReleaseHeldWorkingAfterAntigravityInterrupted({
       ownerSettled: owner.finalText !== undefined,
       heldWorking: idleDetector?.programStatusHeldWorking() === true,
@@ -29397,8 +29508,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       hasUnresolvedBridgeTurn,
       hasPendingLocalPassthrough,
       hasSuccessorIdentity,
+      sharedPredecessorRedrive: interruptedSharedPredecessorRedrive,
     })) {
-      idleDetector?.fireIdle();
+      if (interruptedSharedPredecessorRedrive
+        && typeof releaseAntigravitySharedPredecessorRedrive === 'function') {
+        releaseAntigravitySharedPredecessorRedrive(idleDetector);
+      } else {
+        idleDetector?.fireIdle();
+      }
     }
     return;
   }
@@ -29632,13 +29749,27 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   // the held candidate as `assistant_final` AND left neither pending background
   // tasks nor an active started turn (a concurrent tool call or follow-up
   // USER_INPUT can clear `provisionalFinal` without ending the live turn).
+  // A queued head parked on a transcript predecessor whose early OSC idle was
+  // consumed by the blocked cycle is re-driven here: the candidate final just
+  // cleared the predecessor, so the heldWorking requirement does not apply.
+  const sharedPredecessorRedrive = typeof antigravitySharedPredecessorRedriveIsCurrent === 'function'
+    && antigravitySharedPredecessorRedriveIsCurrent()
+    && (typeof antigravitySharedPredecessorUnresolved !== 'function'
+      || !antigravitySharedPredecessorUnresolved());
   if (shouldFireIdleAfterAntigravityQuietFlush({
     flushedCandidateFinal,
     heldWorking: idleDetector?.programStatusHeldWorking() === true,
     hasPendingTasks: hasAntigravityPendingTasks(antigravityBridgeState()),
     hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
+    sharedPredecessorRedrive,
   })) {
-    idleDetector?.fireIdle();
+    if (sharedPredecessorRedrive
+      && typeof releaseAntigravitySharedPredecessorRedrive === 'function') {
+      // Unified release: clear the episode marker, fire idle, and kick flush.
+      releaseAntigravitySharedPredecessorRedrive(idleDetector);
+    } else {
+      idleDetector?.fireIdle();
+    }
   }
   // A surviving pane can already be idle when a replacement worker attaches.
   // The viewport just confirmed completion, even without a new ready edge.
@@ -34694,7 +34825,16 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
     inflightInputs.retireTurn(turnId);
   }
   send({ type: 'queued_turn_cancel_result', requestId, turnId, status });
-  if (removed > 0 && isPromptReady) void flushPending();
+  if (removed > 0) {
+    // A shared-predecessor park is episode-scoped: canceling the parked head
+    // must transfer the wait to the new head (or release immediately if the
+    // predecessor already settled in the race window). Otherwise the marker
+    // stays pinned to the cancelled item and the successor loses its edge.
+    if (typeof refreshAntigravitySharedPredecessorParkAfterHeadChange === 'function') {
+      refreshAntigravitySharedPredecessorParkAfterHeadChange();
+    }
+    if (isPromptReady) void flushPending();
+  }
 }
 
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
@@ -36990,6 +37130,37 @@ function decodeCodexAppPayload(payload: string): any | undefined {
 }
 
 const CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS = 30_000;
+const CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS')
+  ?? CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS;
+
+function waitForManagedOriginApplied(
+  requestId: string,
+  expected: {
+    sessionId: string;
+    workerGeneration: number;
+    turnId?: string;
+    dispatchAttempt?: number;
+    capability: string;
+  },
+  publish: () => void,
+): Promise<boolean> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      if (!managedOriginAppliedAcks.delete(requestId)) return;
+      log(`Timed out waiting for daemon to apply managed origin ${expected.turnId?.slice(0, 12) ?? '-'}`);
+      resolve(false);
+    }, CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS);
+    timer.unref?.();
+    managedOriginAppliedAcks.set(requestId, { expected, resolve, timer });
+    try {
+      publish();
+    } catch {
+      clearTimeout(timer);
+      managedOriginAppliedAcks.delete(requestId);
+      resolve(false);
+    }
+  });
+}
 
 function waitForCodexAppDaemonPersistence(
   requestId: string,
@@ -37122,6 +37293,53 @@ function restoreCodexAppAttestedTurn(
   });
   publishSandboxRelayCapability();
   log('Restored active Codex App human turn from the authenticated generation and exact durable dispatch');
+}
+
+async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAttempt?: number }): Promise<boolean> {
+  const capability = sandboxRelayCapability;
+  const ackGeneration = lastInitConfig?.managedOriginAckGeneration;
+  const exact = () => codexAppTurnDispatchQueue.head() === head
+    && currentBotmuxTurnId === head.turnId
+    && currentBotmuxDispatchAttempt === head.dispatchAttempt
+    && activeAuthorityMatchesMarker(head)
+    && sandboxRelayCapability === capability
+    && capability?.turnId === head.turnId
+    && capability.dispatchAttempt === head.dispatchAttempt;
+  if (!exact() || !capability) return false;
+  // Absence means an old daemon: preserve the previous handshake instead of
+  // waiting forever. A negotiated publication without a promise is malformed
+  // or failed before IPC and must not acquire an implicit compatibility pass.
+  if (ackGeneration === undefined) return true;
+  if (!capability.applied || !await capability.applied) return false;
+  // The daemon ACK and this await may cross an operator action or a worker
+  // replacement. Only the exact same still-current publication may proceed.
+  return lastInitConfig?.managedOriginAckGeneration === ackGeneration && exact();
+}
+
+// A signed submission is a runner dequeue, not proof of native acceptance.
+// The dispatch head owns the attempt. Only a separate queue entry may take
+// over here, never an input folded into a running turn by turn/steer.
+async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string): Promise<boolean> {
+  const head = codexAppTurnDispatchQueue.head();
+  if (!head || head.turnId !== replyTurnId) return false;
+  if (currentBotmuxTurnId !== head.turnId || currentBotmuxDispatchAttempt !== head.dispatchAttempt) {
+    const next = queuedTypeAheadTurns[0];
+    if (next?.turnId !== head.turnId || next.dispatchAttempt !== head.dispatchAttempt) return false;
+
+    // On reattach the daemon may already have committed the predecessor's
+    // final. Its replay is ACKed without running the old worker's terminal
+    // handler, so the PID marker can still name that retired owner.
+    if (head.recovered && currentBotmuxTurnId
+        && codexAppGenerationCommits.some(commit => commit.generation === generation)
+        && !codexAppTurnDispatchQueue.findExact(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+      releaseActiveTurnAuthority('turn_terminal', {
+        turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+      });
+    }
+    if (activeTurnAuthority.snapshot()) return false;
+    advanceQueuedTypeAheadTurn('codex_app_submitted');
+  }
+  return confirmCodexAppSubmittedOrigin(head);
 }
 
 async function handleTrustedCodexAppMarker(
@@ -38211,6 +38429,12 @@ async function handleTrustedCodexAppMarker(
         failCodexAppControlGeneration(
           'Codex App runner submitted the next turn before the required final transaction',
         );
+        return false;
+      }
+      // Older runners omit the reply id. Never infer a handoff from liveness alone.
+      if (activity.phase === 'submitted' && payload.replyTurnId !== undefined
+          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation)) {
+        failCodexAppControlGeneration('Codex App submission could not acquire the dispatch head identity');
         return false;
       }
       codexAppReadyAuthority.beginWork();
@@ -39836,7 +40060,24 @@ function onPtyData(data: string, isLiveStream = true): void {
           scheduleStaleProgramStatusCheck();
         }
       }
-      if (statusEvent.state === 'working') noteAntigravityWorkingOwner();
+      if (statusEvent.state === 'working') {
+        noteAntigravityWorkingOwner();
+        // Shared Antigravity Server (`agy-connect`) can start a turn externally
+        // (WebUI/SSH) while BotMux is still marked idle (`isPromptReady`).
+        // Revoke prompt readiness immediately so incoming Lark messages queue
+        // behind the external turn instead of writing into PTY and tripping
+        // `antigravity_shared_turn_overlap`; the matching `program-status = idle`
+        // edge re-drives `flushPending()`.
+        if (
+          statusEvent.id === undefined
+          && isPromptReady
+          && lastInitConfig?.cliId === 'antigravity'
+          && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+          && idleDetector?.programStatusHeldWorking() === true
+        ) {
+          revokePromptReadiness();
+        }
+      }
       if (statusEvent.state === 'working' || statusEvent.state === 'blocked') {
         holdStructuredStartLeasesWhileProgramStatusBusy();
       }
@@ -40778,6 +41019,32 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
+function maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle(): boolean {
+  if (typeof structuredBridgeIs !== 'function' || !structuredBridgeIs('antigravity')) return false;
+  if (lastInitConfig?.sharedServer?.transport !== 'agy-connect') return false;
+  const current = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (!current?.sharedTurnAttributionBlocked) return false;
+  // Drain to EOF while the block is still armed so any late PLANNER_RESPONSE
+  // from the overlapped episode is discarded before unlocking future turns.
+  // Require a confirmed ingest that actually reached EOF (`read` or `idle`),
+  // never unlocking across rebind pauses, missing baselines, or `hold`/`skip`.
+  if (typeof codexBridgeIngest !== 'function') return false;
+  const ingested = codexBridgeIngest();
+  if (!ingested) return false;
+  if (lastStructuredDrainReadKind !== 'read' && lastStructuredDrainReadKind !== 'idle') return false;
+  const afterDrain = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (!afterDrain?.sharedTurnAttributionBlocked) return false;
+  if (hasAntigravityPendingTasks(afterDrain)) return false;
+  if (typeof codexBridgePendingTail === 'string' && codexBridgePendingTail.length > 0) return false;
+  if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) return false;
+  const hasUnresolvedBridgeTurn = typeof codexBridgeQueue?.peek === 'function'
+    && codexBridgeQueue.peek().some(turn => turn.finalText === undefined && !turn.passedBySuccessor);
+  if (hasUnresolvedBridgeTurn) return false;
+  structuredBridgeDriverState = clearAntigravitySharedTurnBlock(afterDrain);
+  log('[antigravity] cleared sharedTurnAttributionBlocked on authoritative program-status idle');
+  return true;
+}
+
 function markPromptReady(source?: IdleEvidenceSource, opts?: {
   promptEvidenceConfirmed?: boolean;
   nativeWakeReadyEvidence?: NativeWakeReadyEvidence;
@@ -41241,6 +41508,9 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  if (source === 'program-status' && typeof maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle === 'function') {
+    maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle();
+  }
   if (typeof observeTurnInactivityPromptReady === 'function') observeTurnInactivityPromptReady(true);
   // Reaching the accepted commit means lifecycle/admission guards passed, but
   // not that a real prompt was seen: a hard-cap / evidence-less gate forced
@@ -43490,12 +43760,134 @@ async function admitTraexAutoModelPendingInput(item: PendingCliInput): Promise<b
   }
 }
 
+/** True when Antigravity shared Server (`agy-connect`) authoritatively reports
+ *  an active turn (working/blocked) or tracked background work. Used to veto
+ *  async admission continuations and pre-write commits if an external WebUI/SSH
+ *  turn starts while a queued BotMux write is awaiting admission. */
+function antigravitySharedServerBusy(): boolean {
+  if ((cliAdapter?.id !== 'antigravity' && lastInitConfig?.cliId !== 'antigravity')
+    || lastInitConfig?.sharedServer?.transport !== 'agy-connect') {
+    return false;
+  }
+  if (idleDetector?.programStatusActive?.() && idleDetector?.programStatusHeldBusy?.()) {
+    return true;
+  }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (typeof hasAntigravityPendingTasks === 'function' && driverState && hasAntigravityPendingTasks(driverState)) {
+    return true;
+  }
+  // An earlier shared turn can still be open in the transcript even when OSC
+  // already published an early idle (trailing final not yet drained). Writing
+  // now makes the drainer classify both turns as antigravity_shared_turn_overlap.
+  // Wait for the transcript terminal/quiet drain to clear the predecessor and
+  // redrive; the sticky attribution-blocked boundary also vetoes until recovery.
+  if (typeof hasUnresolvedAntigravitySharedPredecessor === 'function'
+    && hasUnresolvedAntigravitySharedPredecessor(driverState)) {
+    return true;
+  }
+  if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+    return true;
+  }
+  return false;
+}
+
+/** Whether the transcript still holds an unresolved shared-Server predecessor
+ *  (the specific busy source whose release arrives via transcript settlement
+ *  rather than a future OSC edge). */
+function antigravitySharedPredecessorUnresolved(): boolean {
+  if ((cliAdapter?.id !== 'antigravity' && lastInitConfig?.cliId !== 'antigravity')
+    || lastInitConfig?.sharedServer?.transport !== 'agy-connect') {
+    return false;
+  }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  return typeof hasUnresolvedAntigravitySharedPredecessor === 'function'
+    && hasUnresolvedAntigravitySharedPredecessor(driverState);
+}
+
+/** A queued head parked behind an unresolved shared predecessor whose early
+ *  OSC idle was already consumed by the blocked write cycle. The quiet-final
+ *  release uses this to re-drive the full ready/flush chain once the transcript
+ *  clears, instead of waiting for an OSC idle that will not arrive. */
+let antigravitySharedPredecessorRedrive: {
+  generation: number;
+  backend: unknown;
+  turnId?: string;
+  dispatchAttempt?: number;
+} | null = null;
+
+function armAntigravitySharedPredecessorRedrive(item?: PendingCliInput): void {
+  if (!antigravitySharedPredecessorUnresolved()) return;
+  antigravitySharedPredecessorRedrive = {
+    generation: cliSpawnGeneration,
+    backend,
+    turnId: item?.turnId,
+    dispatchAttempt: item?.dispatchAttempt,
+  };
+}
+
+function clearAntigravitySharedPredecessorRedrive(): void {
+  antigravitySharedPredecessorRedrive = null;
+}
+
+/** Whether the armed wait still belongs to the current worker generation and
+ *  backend. The marker is an *episode* wait for the shared predecessor, not a
+ *  pin to one queue item: cancelling/coalescing/expiring the parked head moves
+ *  the wait to the new head (see transfer...), and the actual write safety is
+ *  owned by the live queue (a cancelled item is removed and never resurrected
+ *  by the flush kick). A restart/backend replacement invalidates it. */
+function antigravitySharedPredecessorRedriveIsCurrent(): boolean {
+  const marker = antigravitySharedPredecessorRedrive;
+  if (!marker) return false;
+  return marker.generation === cliSpawnGeneration && marker.backend === backend;
+}
+
+/** Move the episode ownership hint to the current queue head after a
+ *  cancel/coalesce/expiry replaced the parked item (or clear it when empty). */
+function transferAntigravitySharedPredecessorRedrive(): void {
+  const marker = antigravitySharedPredecessorRedrive;
+  if (!marker || !antigravitySharedPredecessorRedriveIsCurrent()) return;
+  const head = pendingMessages[0];
+  marker.turnId = head?.turnId;
+  marker.dispatchAttempt = head?.dispatchAttempt;
+}
+
+/** Terminal-independent release: consume the marker, let the detector publish
+ *  a fresh idle edge (full ready/flush chain), and schedule one serialized
+ *  flush kick for the branch where fireIdle is a no-op because the detector
+ *  still reports idle. Every flush re-checks the busy/ownership gates. */
+function releaseAntigravitySharedPredecessorRedrive(idleDetectorInstance?: IdleDetector | null): void {
+  if (!antigravitySharedPredecessorRedrive) return;
+  clearAntigravitySharedPredecessorRedrive();
+  idleDetectorInstance?.fireIdle();
+  queueMicrotask(() => { void flushPending(); });
+}
+
+/** Re-evaluate the park after a queue-head mutation (cancel/coalesce/expiry).
+ *  Transfers the hint to the new head; if the predecessor already settled in
+ *  the race window, release immediately instead of waiting for another tick. */
+function refreshAntigravitySharedPredecessorParkAfterHeadChange(): void {
+  if (!antigravitySharedPredecessorRedrive) return;
+  if (!antigravitySharedPredecessorRedriveIsCurrent()) {
+    clearAntigravitySharedPredecessorRedrive();
+    return;
+  }
+  transferAntigravitySharedPredecessorRedrive();
+  if (!antigravitySharedPredecessorUnresolved()
+    && !hasAntigravityPendingTasks(antigravityBridgeState())
+    && !(idleDetector?.programStatusHeldBusy?.())) {
+    releaseAntigravitySharedPredecessorRedrive(idleDetector);
+  }
+}
+
 function runtimePtyInputPolicy(): ReturnType<typeof resolvePtyInputPolicy> {
   const policy = resolvePtyInputPolicy(
-    cliAdapter ?? {},
+    cliAdapter ?? { id: lastInitConfig?.cliId },
     backendScreenEvidenceIsAuthoritativeForMutation(),
     codexAppRuntimeTypeAheadReady(),
-    isTypeAheadBlockedByBypass(cliAdapter ?? { id: lastInitConfig?.cliId }, lastInitConfig?.disableCliBypass),
+    {
+      disableCliBypass: lastInitConfig?.disableCliBypass,
+      sharedServerTransport: lastInitConfig?.sharedServer?.transport,
+    },
   );
   return traexAutoModelInputHold()
     ? { ...policy, supportsTypeAhead: false, allowBackToBackWrites: false }
@@ -44656,6 +45048,12 @@ async function flushPending(): Promise<void> {
         beginCliWriteCycle();
       }
       if (webTerminalInputWireDirty()) break;
+      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+        if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+          armAntigravitySharedPredecessorRedrive(pendingMessages[0]);
+        }
+        break;
+      }
       // The auto-model admission above awaits: a lifecycle path may have retired
       // or shifted the head during it, before the next pendingMessages[0] dereference.
       if (pendingMessages.length === 0) break;
@@ -44766,6 +45164,12 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (webTerminalInputWireDirty()) break;
+      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+        if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+          armAntigravitySharedPredecessorRedrive(pendingMessages[0]);
+        }
+        break;
+      }
       // Settling the opening composer and question/model checks can await.
       // Retain the exact queue head if this busy-reattach lease changed; no
       // dequeue, rename Enter, or new prompt-ready state has occurred.
@@ -44794,6 +45198,15 @@ async function flushPending(): Promise<void> {
         if (backend !== gateBackend || cliSpawnGeneration !== gateGeneration || cliRestartInProgress
           || promptReadinessRevision !== gateRevision || webTerminalInputGeneration !== gateWebGeneration
           || webTerminalInputWireDirty()) { keepPromptReadyAfterHold(); break; }
+        if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+          // Retain the scheduled item without restoring readiness. A program-status
+          // busy source re-drives on its matching idle edge; a transcript
+          // predecessor source is re-driven by the quiet-final settlement marker.
+          if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+            armAntigravitySharedPredecessorRedrive(scheduledHead);
+          }
+          break;
+        }
         if (pendingMessages[0] !== scheduledHead) { keepPromptReadyAfterHold(); continue; }
         if (decision === 'reject') {
           cancelScheduledAdmissionRetry(scheduledHead);
@@ -45018,7 +45431,9 @@ async function flushPending(): Promise<void> {
       let lateScheduledHold: 'reject' | 'retain' | undefined;
       const recordScheduledHold = (decision: 'reject' | 'retain') => { lateScheduledHold = decision; };
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
-        && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
+        && cliInterruptGeneration === writeInterruptGeneration
+        && !webTerminalInputWireDirty()
+        && !(typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy());
       let normalWritePrepared = false;
       // Opaque identity allocated by each established type-ahead preparation.
       // It separates physical writes of the same turnId across retries and
@@ -45032,6 +45447,7 @@ async function flushPending(): Promise<void> {
       // admission returned allow, before the adapter or any preparation ran.
       let retiredAfterAdmission = false;
       let retiredBeforeSubmit = false;
+      let antigravitySharedBusyBeforeSubmit = false;
       let webWireWriteRefused = false;
       let waitForOnlyLoopsReady = false;
       let reattachSteerWriteRefused = false;
@@ -45931,6 +46347,13 @@ async function flushPending(): Promise<void> {
                     settleScheduledCliInputHold(item, held, recordScheduledHold);
                     return false;
                   }
+                  if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+                    antigravitySharedBusyBeforeSubmit = true;
+                    if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+                      armAntigravitySharedPredecessorRedrive(item);
+                    }
+                    return false;
+                  }
                   // The precheck may also have waited through a prompt-ready
                   // edge. Re-open the write cycle immediately before actual paste
                   // so composerOwned/readiness cannot describe that stale window.
@@ -45977,6 +46400,67 @@ async function flushPending(): Promise<void> {
           itemsDroppedInThisFlush++;
           keepPromptReadyAfterHold();
           continue;
+        }
+        if (antigravitySharedBusyBeforeSubmit && !normalWritePrepared && writeContinuationIsCurrent()) {
+          // An external WebUI/SSH turn became active during the adapter's
+          // pre-write await before beforeSubmit(). No payload bytes or turn
+          // state were committed; never resurrect a queue-owned item that a
+          // lifecycle path retired during the await, and otherwise keep it
+          // parked without restoring readiness until `program-status = idle`.
+          if (deferredQueueOwned && !pendingMessages.includes(item)) {
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            continue;
+          }
+          if (!deferredQueueOwned && !pendingMessages.includes(item)) pendingMessages.unshift(item);
+          log('Retained untouched Antigravity shared-server input after external turn became active before submit');
+          break;
+        }
+        if (
+          lastInitConfig?.cliId === 'antigravity'
+          && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+          && result?.submitted === false
+          && result.submissionDisposition === 'untouched'
+          && result.failureReason === 'antigravity_shared_server_paste_unverified'
+          && !normalWritePrepared
+          && writeContinuationIsCurrent()
+        ) {
+          // A lifecycle path (cancel, STOP, coalesce, durable expiry) may have
+          // retired and settled this exact queue-owned item while the adapter
+          // awaited live-binary proof before beforeSubmit(). Never resurrect
+          // it, never double-settle it, and never trigger a restart for it.
+          if (deferredQueueOwned && !pendingMessages.includes(item)) {
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            continue;
+          }
+          // Shared-server mode refuses legacy multi-line PTY writes when
+          // bracketed paste cannot be verified (e.g. reattach with missing
+          // version record and failed live-binary proof). Replace an
+          // unverified reattached pane with a fresh thin `--server` client
+          // while preserving the untouched queue item; on a fresh spawn
+          // without a verified version, fail closed without looping restarts.
+          if (
+            lastSpawnPersistentReattach
+            && !cliRestartInProgress
+            && !lastInitConfig.adoptMode
+            && !lastInitConfig.executionCapacityObservation
+            && !!lastInitConfig.cliSessionId
+            && !isRemoteBackendType(effectiveBackendType)
+            && typeof restartCliProcess === 'function'
+          ) {
+            if (!deferredQueueOwned && !pendingMessages.includes(item)) pendingMessages.unshift(item);
+            log('Antigravity shared-server reattach could not verify bracketed paste; respawning fresh thin client with pending input preserved');
+            void restartCliProcess(
+              'Antigravity shared-server reattach could not verify bracketed paste',
+              { immediate: true, preservePending: true, restartSharedClient: true },
+            );
+            break;
+          }
+          // Fresh spawn (or non-restartable context): clear `untouched` so the
+          // standard pre-write refusal path below splices `item` once and runs
+          // explicit failure settlement instead of looping restarts.
+          result = { submitted: false, failureReason: result.failureReason };
         }
         if (recoveryFailureReason) {
           result = { ...result, submitted: false };
@@ -46574,6 +47058,20 @@ async function flushPending(): Promise<void> {
           }
           log(`Retained queue-owned untouched ${cliName()} input without failure settlement`);
           break;
+        }
+        if (deferredQueueOwned && !normalWritePrepared && result.submissionDisposition !== 'untouched') {
+          // A pre-write hard refusal (e.g. invalid paste control char or active
+          // partial-fragment fence) returned before beforeSubmit without marking
+          // the item retained. If a lifecycle path retired this exact item
+          // during the adapter await, do not double-settle it; otherwise remove
+          // it from the queue so it is not retried on every later flush.
+          const failedQueueIndex = pendingMessages.indexOf(item);
+          if (failedQueueIndex < 0) {
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            continue;
+          }
+          pendingMessages.splice(failedQueueIndex, 1);
         }
         codexAppPromptReplay.cancelSubmission(
           codexAppTurnLiveness,
@@ -47994,7 +48492,13 @@ function wireIdleDetectorBusyTransition(detector: IdleDetector, label: string): 
 }
 
 function setupAdoptIdleDetection(cfg: Extract<DaemonToWorker, { type: 'init' }>, label: string): void {
-  idleDetector = new IdleDetector(adoptIdleAdapter(cfg));
+  const antigravitySharedExternalTurns = cfg.cliId === 'antigravity'
+    && cfg.sharedServer?.transport === 'agy-connect';
+  idleDetector = new IdleDetector(
+    adoptIdleAdapter(cfg),
+    undefined,
+    antigravitySharedExternalTurns ? { programStatusExternalTurnsAfterFirstReady: true } : undefined,
+  );
   wireIdleDetectorBusyTransition(idleDetector, `${label} adopt mode`);
   idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
     const readinessRevision = promptReadinessRevision;
@@ -58579,10 +59083,16 @@ async function spawnCliBody(
   // quiescence, repeatedly triggering markPromptReady() and duplicate cards.
   // (For mojo it is also actively harmful — see MojoBackend.settleTurn.)
   if (!isRemoteBackendType(effectiveBackendType)) {
-    idleDetector = new IdleDetector(cliAdapter, () => {
-      if (backend !== observedBackend || !backendScreenEvidenceIsAuthoritativeForMutation()) return '';
-      return stripAnsiScreenText(captureBackendScreen(observedBackend));
-    });
+    const antigravitySharedExternalTurns = cfg.cliId === 'antigravity'
+      && cfg.sharedServer?.transport === 'agy-connect';
+    idleDetector = new IdleDetector(
+      cliAdapter,
+      () => {
+        if (backend !== observedBackend || !backendScreenEvidenceIsAuthoritativeForMutation()) return '';
+        return stripAnsiScreenText(captureBackendScreen(observedBackend));
+      },
+      antigravitySharedExternalTurns ? { programStatusExternalTurnsAfterFirstReady: true } : undefined,
+    );
     webTerminalInputGenerationAtSpawn = webTerminalInputGeneration;
     // A new CLI process starts with no closed turn of its own.
     claudeTranscriptTurnEnd.reset();
@@ -67361,6 +67871,24 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       pending.resolve(msg.ok);
       if (!msg.ok) {
         log(`Daemon rejected Codex App dispatch persistence: ${msg.error ?? 'unknown error'}`);
+      }
+      break;
+    }
+
+    case 'managed_turn_origin_applied': {
+      const pending = managedOriginAppliedAcks.get(msg.requestId);
+      if (!pending) break;
+      managedOriginAppliedAcks.delete(msg.requestId);
+      clearTimeout(pending.timer);
+      const expected = pending.expected;
+      const exact = msg.sessionId === expected.sessionId
+        && msg.workerGeneration === expected.workerGeneration
+        && msg.turnId === expected.turnId
+        && msg.dispatchAttempt === expected.dispatchAttempt
+        && msg.capability === expected.capability;
+      pending.resolve(msg.ok === true && exact);
+      if (!msg.ok || !exact) {
+        log(`Daemon did not apply the exact managed origin: ${msg.error ?? (exact ? 'unknown error' : 'ACK identity mismatch')}`);
       }
       break;
     }

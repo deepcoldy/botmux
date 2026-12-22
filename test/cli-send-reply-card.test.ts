@@ -1265,6 +1265,8 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
     { name: 'remote on + bound', remoteAccess: true, bound: true, linked: true },
     { name: 'remote on + unbound', remoteAccess: true, bound: false, linked: false },
     { name: 'remote off + bound', remoteAccess: false, bound: true, linked: false },
+    // 新默认：config 里没有 remoteAccess 键，但 platform.json 有效 → 仍走平台入口。
+    { name: 'remote unset + bound defaults on', remoteAccess: undefined, bound: true, linked: true },
   ])('$name', async ({ remoteAccess, bound, linked }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-local-console-'));
     const dataDir = join(root, 'data');

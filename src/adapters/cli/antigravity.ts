@@ -16,7 +16,7 @@ import {
   isAntigravityNativeLimit,
   type CliUsageLimitState,
 } from '../../utils/cli-usage-limit.js';
-import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec, WriteInputContext } from './types.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
@@ -1204,6 +1204,9 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
       sharedServerMode: ctx.sharedServerMode,
+      ...(ctx.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: ctx.sharedTurnOverlapSinceMs }
+        : {}),
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
@@ -1597,7 +1600,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return discoverAntigravitySessions(HISTORY_PATH, limit, exclude);
     },
 
-    async writeInput(pty: PtyHandle, content: string) {
+    writeInputDefersPreparation: true,
+
+    async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const writeId = ++writeInputSeq;
       if (fragmentFenceWriteId !== undefined) {
         // Lifting this mutation fence requires fresh, authoritative viewport
@@ -1642,6 +1647,18 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         // ESC can terminate a paste frame and turn payload into live keys.
         if (content.includes('\x1b')) return { submitted: false, failureReason: 'antigravity_paste_control_character' };
         content = content.replace(/\r\n?/g, '\n');
+      } else if (sharedServerAttached) {
+        // Shared Server (`--server`, agy >= 1.6.0) must not fall back to the
+        // multi-line legacy M-Enter + 300ms delay path: external WebUI/SSH
+        // turns can start during those awaits before the trailing Enter and
+        // trigger `antigravity_shared_turn_overlap` with partial composer text.
+        // Refuse cleanly before `beforeSubmit()` so the worker keeps the item
+        // untouched and respawns a fresh thin client with verified paste.
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'antigravity_shared_server_paste_unverified',
+        };
       }
       try {
         const screen = pty.captureCurrentScreen?.();
@@ -1655,6 +1672,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           await delay(50);
         }
       } catch { /* Screen probe or Escape dismiss is best-effort before normal submit. */ }
+      context?.onInputPrepared?.(content);
+      if (context?.beforeSubmit?.() === false) {
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'Antigravity input ownership changed before submission',
+        };
+      }
       // agy 1.5.4 accepts complete bracketed-paste frames. Older/unknown
       // versions retain the original M-Enter soft-newline contract. A write
       // acknowledgement is not submission evidence: both paths still use the

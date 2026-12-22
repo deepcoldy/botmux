@@ -798,8 +798,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.cliId = 'antigravity';
-    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
-    ds.activeModel = 'gemini-4-neon-medium';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon' });
+    ds.activeModel = 'gemini-4-neon';
     ds.activeReasoningEffort = 'medium';
     ds.workerReady = true;
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
@@ -837,8 +837,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.cliId = 'antigravity';
-    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
-    ds.activeModel = 'gemini-4-neon-medium';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon' });
+    ds.activeModel = 'gemini-4-neon';
     ds.activeReasoningEffort = 'medium';
     ds.workerReady = true;
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');

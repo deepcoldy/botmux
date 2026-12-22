@@ -15,17 +15,31 @@ export const CLOSED_HISTORY_SEARCH_DEBOUNCE_MS = 250;
  * screen, and a toast per keystroke would be noise. Pass '' to disable the
  * lookup, or a null owner for metadata-only search.
  */
+export function useSessionContentSearch(
+  query: string,
+  owner: string,
+  searches: Pick<typeof store, 'searchContent'> = store,
+): void {
+  useEffect(() => {
+    if (!query.trim()) return undefined;
+    const timer = setTimeout(() => {
+      searches.searchContent(query, owner).catch(() => undefined);
+    }, CLOSED_HISTORY_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query, searches, owner]);
+}
+
 export function useClosedHistorySearch(
   query: string,
   searches: Pick<typeof store, 'searchClosedSessions' | 'searchContent'> = store,
   owner: string | null = 'default',
 ): void {
+  useSessionContentSearch(owner === null ? '' : query, owner ?? 'default', searches);
   useEffect(() => {
     if (!query.trim()) return undefined;
     const timer = setTimeout(() => {
       searches.searchClosedSessions(query).catch(() => undefined);
-      if (owner !== null) searches.searchContent(query, owner).catch(() => undefined);
     }, CLOSED_HISTORY_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [query, searches, owner]);
+  }, [query, searches]);
 }

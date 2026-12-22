@@ -1207,4 +1207,72 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
     const lookup = vi.fn(() => { throw new Error('store unreadable'); });
     expect(resolveSessionId({ MCP_VM_CONVERSATION_ID: '38450000000000001' }, lookup)).toBeUndefined();
   });
+
+  it('resolves Antigravity shared-server sessions via ANTIGRAVITY_ROOT_CONVERSATION_ID / ANTIGRAVITY_CONVERSATION_ID', () => {
+    const rootUuid = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+    const childUuid = 'f7425129-8cdf-4cd2-952a-abed5ec354fe';
+    const lookup = vi.fn(() => 's-agy');
+    expect(resolveSessionId({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: rootUuid,
+      ANTIGRAVITY_CONVERSATION_ID: childUuid,
+    }, lookup)).toBe('s-agy');
+    expect(lookup).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: rootUuid,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const lookupChild = vi.fn(() => 's-agy-2');
+    expect(resolveSessionId({ ANTIGRAVITY_CONVERSATION_ID: childUuid }, lookupChild)).toBe('s-agy-2');
+    expect(lookupChild).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: childUuid,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const lookupBad = vi.fn(() => 's-never');
+    expect(resolveSessionId({ ANTIGRAVITY_CONVERSATION_ID: 'not-a-uuid' }, lookupBad)).toBeUndefined();
+    expect(resolveSessionId({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: '',
+      ANTIGRAVITY_CONVERSATION_ID: childUuid,
+    }, lookupBad)).toBeUndefined();
+    expect(resolveSessionId({
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: '   ',
+      ANTIGRAVITY_CONVERSATION_ID: childUuid,
+    }, lookupBad)).toBeUndefined();
+    expect(lookupBad).not.toHaveBeenCalled();
+
+    const lookupUpper = vi.fn(() => 's-agy-upper');
+    expect(resolveSessionId({
+      ANTIGRAVITY_CONVERSATION_ID: rootUuid.toUpperCase(),
+    }, lookupUpper)).toBe('s-agy-upper');
+    expect(lookupUpper).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: rootUuid.toLowerCase(),
+      requireSharedServerTransport: 'agy-connect',
+    });
+  });
+
+  it('resolves mixed Doubao/Antigravity identities without letting variable order select another session', () => {
+    const env = {
+      MCP_VM_CONVERSATION_ID: '38450000000000001',
+      ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74',
+    };
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'doubao' ? 's-doubao' : 's-agy');
+    expect(resolveSessionId(env, conflict)).toBeUndefined();
+    expect(conflict).toHaveBeenCalledWith({ cliId: 'doubao', cliSessionId: env.MCP_VM_CONVERSATION_ID });
+    expect(conflict).toHaveBeenCalledWith({
+      cliId: 'antigravity',
+      cliSessionId: env.ANTIGRAVITY_CONVERSATION_ID,
+      requireSharedServerTransport: 'agy-connect',
+    });
+
+    const onlyAgy = vi.fn((opts: { cliId: string }) => opts.cliId === 'antigravity' ? 's-agy' : undefined);
+    expect(resolveSessionId(env, onlyAgy)).toBe('s-agy');
+    expect(onlyAgy).toHaveBeenCalledTimes(2);
+
+    const sameOwner = vi.fn(() => 's-shared');
+    expect(resolveSessionId(env, sameOwner)).toBe('s-shared');
+    expect(sameOwner).toHaveBeenCalledTimes(2);
+  });
 });

@@ -214,6 +214,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
       let msg: any;
       publish({activeIdentity,sessionId:'test-session',capability:{token:'fake-capability',turnId},
         policyCapability:'fake-policy',readIsolationOriginChannelId:undefined,authorityLinkRefMode:undefined,
+        requestId: undefined, ackGeneration: undefined,
         send: (value: any) => {msg=value;}});
       const callerOpenId=originCaller(msg,ds,gatewayCaller);
       ds.managedTurnOrigin = {turnId, trustedCaller:msg.trustedCaller,callerOpenId};

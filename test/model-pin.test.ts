@@ -63,71 +63,85 @@ describe('explicit topic launch choice', () => {
     expect(resolveSessionLaunchEffort(ds, sameModelBot, pin.model, 'low')).toBe('low');
     expect(modelPinView(ds.session, sameModelBot, { adopted: true, model: pin.model, effort: 'low' })?.active).toBe(false);
   });
-  it('only replaces inherited effort for the matching Antigravity variant', () => {
+  it('omits standalone effort for Antigravity built-in tier and orchestrator models while keeping it for unsuffixed base models', () => {
     const agy = { cliId: 'antigravity' as const };
     const variant = 'gemini-4-neon-low';
     const modelPin: ModelPin = { ...pin, model: variant, effort: undefined };
     const ds = { session: { ...agy, modelPin } };
-    expect(resolveSessionLaunchEffort(ds, agy, variant, 'medium')).toBe('low');
-    expect(resolveSessionLaunchEffort(ds, agy, 'gemini-4-neon-high', 'medium')).toBe('medium');
-    expect(resolveSessionLaunchEffort({ ...ds, adoptedFrom: {} }, agy, variant, 'medium')).toBe('medium');
+    // Hyphenated tier models encode their own tier; launch always omits --effort.
+    expect(resolveSessionLaunchEffort(ds, agy, variant, 'medium')).toBeUndefined();
+    expect(resolveSessionLaunchEffort(ds, agy, 'gemini-4-neon-high', 'medium')).toBeUndefined();
+    expect(resolveSessionLaunchEffort({ ...ds, adoptedFrom: {} }, agy, variant, 'medium')).toBeUndefined();
     modelPin.effort = 'high';
-    expect(resolveSessionLaunchEffort(ds, agy, variant, 'medium')).toBe('high');
+    expect(resolveSessionLaunchEffort(ds, agy, variant, 'medium')).toBeUndefined();
     delete modelPin.effort;
+    // Unsuffixed base family models keep standalone effort.
     modelPin.model = 'gemini-4-neon';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBe('medium');
-    modelPin.model = 'gemini-4-neon-xhigh';
-    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
-    // agy serves the same tier-suffix convention for its Claude models and
-    // Hydrogen variants; a stale effort conflicts there too.
-    modelPin.model = 'claude-opus-5-5-high';
+    modelPin.effort = 'high';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBe('high');
-    modelPin.model = 'claude-sonnet-5-5-medium';
-    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'high')).toBe('medium');
-    modelPin.model = 'gemini-4-hydrogen-xhigh';
-    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
-    modelPin.model = 'gemini-3.1-pro-low-thinking';
-    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    delete modelPin.effort;
+    // Hyphenated tier & orchestrator & -thinking models all omit --effort.
+    for (const disallowed of [
+      'gemini-4-neon-xhigh',
+      'claude-opus-5-5-high',
+      'claude-sonnet-5-5-medium',
+      'gemini-4-hydrogen-xhigh',
+      'gemini-pro-orchestrator',
+      'gemini-pro-orchestrator-neon',
+      'gemini-3.1-pro-low-thinking',
+      'claude-opus-4-6-thinking',
+    ]) {
+      modelPin.model = disallowed;
+      expect(resolveSessionLaunchEffort(ds, agy, disallowed, 'medium')).toBeUndefined();
+    }
+    // An explicit pin effort on a disallowed model is still dropped at launch.
     modelPin.model = 'claude-opus-4-6-thinking';
-    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
-    // An explicit pin effort on a -thinking id is still dropped at launch: agy
-    // rejects --effort for these models regardless of where the level came from.
     modelPin.effort = 'medium';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
     modelPin.effort = 'low';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, undefined)).toBeUndefined();
     delete modelPin.effort;
   });
-  it('reports no Antigravity effort levels for -thinking ids and rejects explicit efforts at write time', () => {
+  it('reports no Antigravity effort levels for built-in tier, orchestrator, and -thinking ids and rejects explicit efforts at write time', () => {
     expect(reasoningEffortsForCliModel('antigravity', 'gemini-3.1-pro-low-thinking')).toEqual([]);
     expect(reasoningEffortsForCliModel('antigravity', 'claude-opus-4-6-thinking')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-4-neon-high')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-4-neon-xhigh')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'claude-opus-5-5-medium')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-pro-orchestrator')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-pro-orchestrator-neon')).toEqual([]);
     // The suffix rule is case/whitespace tolerant, matching the resolver.
     expect(reasoningEffortsForCliModel('antigravity', 'Gemini-X-THINKING ')).toEqual([]);
-    // Ordinary tier models keep the verified Antigravity table.
-    expect(reasoningEffortsForCliModel('antigravity', 'gemini-4-neon-high')).toEqual(['low', 'medium', 'high']);
+    // Unsuffixed base models and empty (CLI default) keep the verified Antigravity table.
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-4-neon')).toEqual(['low', 'medium', 'high']);
+    expect(reasoningEffortsForCliModel('antigravity', undefined)).toEqual(['low', 'medium', 'high']);
     expect(validateModelPin({ model: 'gemini-3.1-pro-low-thinking', effort: 'medium' }, { cliId: 'antigravity' })).toBeTruthy();
     expect(validateModelPin({ model: 'claude-opus-4-6-thinking', effort: 'high' }, { cliId: 'antigravity' })).toBeTruthy();
-    // Model-only pins and ordinary tier models remain valid writes.
+    expect(validateModelPin({ model: 'gemini-4-neon-high', effort: 'high' }, { cliId: 'antigravity' })).toBeTruthy();
+    expect(validateModelPin({ model: 'gemini-pro-orchestrator', effort: 'low' }, { cliId: 'antigravity' })).toBeTruthy();
+    // Model-only pins and unsuffixed base models remain valid writes.
     expect(validateModelPin({ model: 'gemini-3.1-pro-low-thinking' }, { cliId: 'antigravity' })).toBeUndefined();
-    expect(validateModelPin({ model: 'gemini-4-neon-high', effort: 'high' }, { cliId: 'antigravity' })).toBeUndefined();
+    expect(validateModelPin({ model: 'gemini-4-neon-high' }, { cliId: 'antigravity' })).toBeUndefined();
+    expect(validateModelPin({ model: 'gemini-4-neon', effort: 'high' }, { cliId: 'antigravity' })).toBeUndefined();
   });
-  it('gates effort on the FINAL effective model for -thinking ids, independent of the level source', () => {
-    // #5289: the -thinking rule used to live only inside the modelPin branch.
-    // A session without a pin (or with a suspended/mismatched pin) returned the
-    // stale inherited `prior` verbatim, so a residual medium/high still reached
-    // argv and agy rejected the launch.
+  it('gates effort on the FINAL effective model for disallowed Antigravity ids, independent of the level source', () => {
+    // #5289: the disallowed-effort rule applies uniformly on the FINAL model
+    // independent of where the residual level came from.
     const agy = { cliId: 'antigravity' as const };
     const thinking = 'gemini-3.1-pro-low-thinking';
     const otherThinking = 'claude-opus-4-6-thinking';
     const noPin: any = { session: { cliId: 'antigravity' } };
-    // Residual session-row effort on the bot-default thinking model.
+    // Residual session-row effort on disallowed Antigravity models.
     expect(resolveSessionLaunchEffort(noPin, agy, thinking, 'medium')).toBeUndefined();
     expect(resolveSessionLaunchEffort(noPin, agy, otherThinking, 'high')).toBeUndefined();
+    expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon-high', 'medium')).toBeUndefined();
+    expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-pro-orchestrator', 'high')).toBeUndefined();
     // A mismatched pin falls back to `prior`; the final model still decides.
-    const mismatched: any = { session: { cliId: 'antigravity', modelPin: { ...pin, model: 'gemini-4-neon-high' } } };
+    const mismatched: any = { session: { cliId: 'antigravity', modelPin: { ...pin, model: 'gemini-4-neon' } } };
     expect(resolveSessionLaunchEffort(mismatched, agy, thinking, 'medium')).toBeUndefined();
     // An adopt-suspended pin returns `prior`; same final-model gate.
-    const adopted: any = { session: { cliId: 'antigravity', modelPin: { ...pin, model: 'gemini-4-neon-high' } }, adoptedFrom: {} };
+    const adopted: any = { session: { cliId: 'antigravity', modelPin: { ...pin, model: 'gemini-4-neon' } }, adoptedFrom: {} };
     expect(resolveSessionLaunchEffort(adopted, agy, thinking, 'medium')).toBeUndefined();
     // A stale frozen dispatch spec must not bypass the model constraint, while
     // its priority boundary is preserved for effort-capable models.
@@ -136,12 +150,20 @@ describe('explicit topic launch choice', () => {
     };
     expect(resolveSessionLaunchEffort(staleDispatch, agy, thinking, 'medium')).toBeUndefined();
     const supportedDispatch: any = {
-      session: { cliId: 'antigravity', modelPin: { ...pin }, dispatchLaunchSpec: { effective: { model: 'gemini-4-neon-high', reasoningEffort: 'high' } } },
+      session: { cliId: 'antigravity', modelPin: { ...pin }, dispatchLaunchSpec: { effective: { model: 'gemini-4-neon', reasoningEffort: 'high' } } },
     };
-    expect(resolveSessionLaunchEffort(supportedDispatch, agy, 'gemini-4-neon-high', 'medium')).toBe('high');
-    // Positive controls: ordinary Antigravity tier models keep the residual level.
-    expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon-high', 'medium')).toBe('medium');
-    expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon-medium', 'high')).toBe('high');
+    expect(resolveSessionLaunchEffort(supportedDispatch, agy, 'gemini-4-neon', 'medium')).toBe('high');
+    // Positive controls: unsuffixed effort-capable Antigravity models keep the residual level.
+    expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon', 'medium')).toBe('medium');
+    expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-3.5-flash', 'high')).toBe('high');
+    // Out-of-table legacy levels on a base model are launch-filtered (the saved
+    // session value is preserved by worker-pool, but must not reach argv/ACP).
+    for (const bad of ['xhigh', 'max', 'ultra'] as const) {
+      expect(resolveSessionLaunchEffort(noPin, agy, 'gemini-4-neon', bad)).toBeUndefined();
+    }
+    // Space-separated native orchestrator display labels are disallowed too.
+    expect(resolveSessionLaunchEffort(noPin, agy, 'Gemini Orchestrator', 'high')).toBeUndefined();
+    expect(resolveSessionLaunchEffort(noPin, agy, 'Native Orchestrator', 'high')).toBeUndefined();
     // Other CLIs keep their existing no-pin inheritance unchanged.
     expect(resolveSessionLaunchEffort({ session: { cliId: 'codex' } }, { cliId: 'codex' }, 'gpt-6.1-terra', 'medium')).toBe('medium');
   });
