@@ -31,7 +31,7 @@ import {
   normalizeRemoteRunnerBackendState,
   normalizeRemoteRunnerSteerSenderOpenId,
   normalizeRemoteRunnerUsageReport,
-  parseRemoteRunnerProviderLine,
+  parseRemoteRunnerEventLine,
   projectRemoteRunnerTrustedCaller,
   remoteRunnerCommand,
   remoteRunnerOutboundUsesHostFiles,
@@ -231,7 +231,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   private startupProgressCb: ((stage: string) => void) | null = null;
   private turnNoticeCb: ((notice: string) => void) | null = null;
   private externalAuthorizationCb: ((turnId: string) => void) | null = null;
-  private turnCotCb?: (turnId: string, entries: RemoteRunnerTurnCotEntry[]) => void;
+  private turnCotCb?: (turnId: string, entries: RemoteRunnerTurnCotEntry[], dispatchAttempt?: number) => void;
   private publicProcessEntries: RemoteRunnerTurnCotEntry[] = [];
   private turnActivityCb: ((kind: string) => void) | null = null;
   private turnTodosCb: ((todos: RemoteRunnerTurnTodos) => void) | null = null;
@@ -754,6 +754,11 @@ export class RemoteRunnerBackend implements SessionBackend {
     this.activeTurnHostContext = structuredClone(context);
     this.recoveredTurnHostContextPending = false;
     beforeReplay?.();
+    // Cumulative display snapshots share one slot outside the bounded business
+    // queue. Publish the latest one before a deferred final can settle the turn.
+    if (this.publicProcessEntries.length) {
+      this.turnCotCb?.(turnId, this.publicProcessEntries, this.activeTurnDispatchAttempt);
+    }
     const deferred = this.deferredRecoveredEvents.splice(0);
     for (const event of deferred) {
       if (!this.activeTurnId) break;
@@ -802,7 +807,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   onExternalAuthorizationRequested(cb: (turnId: string) => void): void {
     this.externalAuthorizationCb = cb;
   }
-  onTurnCot(cb: (turnId: string, entries: RemoteRunnerTurnCotEntry[]) => void): void {
+  onTurnCot(cb: (turnId: string, entries: RemoteRunnerTurnCotEntry[], dispatchAttempt?: number) => void): void {
     this.turnCotCb = cb;
   }
 
@@ -1078,7 +1083,7 @@ export class RemoteRunnerBackend implements SessionBackend {
       const line = this.stdoutBuffer.slice(0, newline);
       this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
       if (!line.trim()) continue;
-      const event = parseRemoteRunnerProviderLine(line);
+      const event = parseRemoteRunnerEventLine(line, true);
       if (event === 'invalid_turn_cot') {
         logger.warn('[remote-runner] dropped invalid public process snapshot');
         continue;
@@ -1121,13 +1126,15 @@ export class RemoteRunnerBackend implements SessionBackend {
       return;
     }
     if (event.type === 'turn_cot') {
-      if (!this.providerCapabilities.has('turn_cot') || this.recoveredTurnHostContextPending
-          || event.turnId !== this.activeTurnId || !this.activeTurnAccepted) return;
+      if (!this.providerCapabilities.has('turn_cot') || !this.activeTurnAccepted
+          || event.turnId !== this.activeTurnId || event.dispatchAttempt !== this.activeTurnDispatchAttempt) return;
       const prior = this.publicProcessEntries;
       if (event.entries.length <= prior.length
           || !prior.every((entry, i) => isDeepStrictEqual(entry, event.entries[i]))) return;
       this.publicProcessEntries = event.entries;
-      this.turnCotCb?.(event.turnId, event.entries);
+      if (!this.recoveredTurnHostContextPending) {
+        this.turnCotCb?.(event.turnId, event.entries, event.dispatchAttempt);
+      }
       return;
     }
     if (event.type === 'turn_activity') {

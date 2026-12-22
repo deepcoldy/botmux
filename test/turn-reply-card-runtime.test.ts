@@ -601,6 +601,22 @@ describe('reply-card runtime eligibility and recovery', () => {
     });
   });
 
+  it.each(['absent', 'unsupported', 'replaced', 'supported'])('uses only live remote stop capability (%s)', async state => {
+    const ds = session({ worker: { killed: false } as DaemonSession['worker'] });
+    ds.session.cliId = 'remote-runner';
+    ds.session.backendType = 'remote-runner';
+    if (state !== 'absent') ds.activeTurnControls = {
+      worker: state === 'replaced' ? {} : ds.worker, steer: false, interrupt: state !== 'unsupported',
+    };
+    const send = vi.fn(async (_body: string) => 'om_remote');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    expect(send.mock.calls[0][0].includes('"stop_turn"')).toBe(state === 'supported');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed' }, send);
+    expect(new TurnReplyCardStore(dir).read({
+      larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode',
+    })?.phase).toBe('completed');
+  });
+
   it.each((['traex', 'pi', 'doubao', 'remote-runner'] as const).flatMap(cliId => [
     'legacy', 'api-only', 'adopt', 'headless', 'remote', 'document', 'vc', 'scheduled', 'non-lark',
   ].map(entry => ({ cliId, entry }))))('keeps $cliId $entry on the established path', ({ cliId, entry }) => {

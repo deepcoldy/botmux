@@ -340,4 +340,8 @@ provider 按现有协议先 ACK `status: busy`，可发 `progress`，最后发 `
 {"protocol":"botmux.remote-runner","version":1,"type":"turn_cot","turnId":"om_example","entries":[{"kind":"thinking","id":"step-1","text":"正在核对订单数量。"},{"kind":"tool_call","id":"lookup-1","name":"订单查询","subject":"今日订单"},{"kind":"tool_result","id":"lookup-1","result":"共 12 笔"}]}
 ```
 
-后续快照保留已有条目及顺序，在末尾追加。工具结果沿用调用 ID。`thinking.text` 是写给用户的进度说明；所有字段都只可包含可公开的摘要，provider 必须在发送前移除凭据、原始工具参数、私有推理及敏感结果。每次最多 128 项，整行最多 64 KiB。工具名、可选主题、进度说明和可选结果的长度上限分别为 120、300、2,000 和 2,000 个 UTF-16 单元。无效快照被丢弃，正常的 final 结算可继续。
+- 逐字回传当前 `turn` 或 `recoveredTurn` 的 `turnId` 和 `dispatchAttempt`。后者若缺省，事件也须省略。重试时重新累计，宿主丢弃与当前尝试不符的快照。
+- 保留已有条目及顺序，在末尾追加。每个 `tool_call.id` 在一次尝试中唯一；`tool_result` 必须引用此前的调用，每个调用最多对应一个结果。恢复上下文期间只保留最新一份有效快照，恢复后先发布过程再处理暂存的终态。
+- `thinking.text` 是写给用户的进度说明。provider 必须在发送前移除凭据、原始工具参数、私有推理及敏感结果。宿主会拒绝常见凭据形式、标签和图片标记。每次最多 128 项，整行最多 64 KiB。工具名、可选主题、进度说明和可选结果上限分别为 120、300、2,000 和 2,000 个 UTF-16 单元。有效 v1 帧内的不合规快照会被丢弃。非法 JSON、版本不匹配或超过 4 MiB 的单行仍按全局协议关闭连接。
+
+原生思考区可承载被动进度。provider 显式发送 `outbound_message` 进度时需要真实消息 ID，答复卡会接管本轮后续进度，最终答复沿用同一条消息。只有当前 worker 已确认支持 `terminal_input` 时，动态卡才允许停止。点击停止后以远端返回的实际终态为准。

@@ -57,7 +57,12 @@ describe('remote-runner protocol & backend enhancements', () => {
       [{ ...call, args: 'private input' }], [{ ...call, subject: '<at id=all>all</at>' }],
       [{ ...call, name: 'a'.repeat(121) }], [{ ...call, subject: 'a'.repeat(301) }],
       [{ kind: 'tool_result', id: 'lookup', result: 'a'.repeat(2001) }],
-      Array(129).fill(call), Array(12).fill({ kind: 'thinking', id: 'step', text: '文'.repeat(2000) }),
+      [call, call], [{ kind: 'tool_result', id: call.id }, call],
+      [call, { kind: 'tool_result', id: call.id }, { kind: 'tool_result', id: call.id }],
+      [{ ...call, subject: 'Authorization: Bearer example' }],
+      [{ kind: 'thinking', id: 'step', text: 'password=example' }],
+      [call, { kind: 'tool_result', id: call.id, result: '--api-key example' }],
+      Array.from({ length: 129 }, (_, i) => ({ ...call, id: String(i) })), Array(12).fill({ kind: 'thinking', id: 'step', text: '文'.repeat(2000) }),
     ]) expect(parse(invalid)).toBeUndefined();
   });
 
@@ -139,6 +144,89 @@ describe('remote-runner protocol & backend enhancements', () => {
       generation: 2,
       remoteSessionId: 'rs-2',
     }));
+  });
+
+  it.each([1, 128])('restores the latest of %i snapshots before the queued final', async count => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-cot-recovery-'));
+    dirs.push(dir);
+    const bin = writeProvider(dir, 'provider.mjs', `
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  const turnId = 'om_resume';
+  if (cmd.type === 'hello') {
+    emit({ type: 'hello', requestId: cmd.requestId, provider: 'recovery',
+      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery','turn_cot'] });
+  } else if (cmd.type === 'resume') {
+    emit({ type: 'ready', requestId: cmd.requestId, state: cmd.state,
+      recoveredTurn: { turnId, generation: 1, dispatchAttempt: 3, startedAtMs: 1000 } });
+    const entries = [];
+    for (let i = 0; i < ${count}; i++) {
+      entries.push({ kind: 'tool_call', id: String(i), name: 'Lookup' });
+      emit({ type: 'turn_cot', turnId, dispatchAttempt: 3, entries });
+    }
+    emit({ type: 'final', turnId, content: 'done' });
+    emit({ type: 'access_url', url: 'https://example.com/' });
+  }
+});
+`);
+    const backend = new RemoteRunnerBackend({ expectedProvider: 'recovery' }, 'sid', {
+      version: 1, provider: 'recovery', generation: 1, remoteSessionId: 'remote',
+    });
+    backends.push(backend);
+    const observed: string[] = [];
+    const drained = new Promise<string>(resolve => backend.onAccessUrl(resolve));
+    backend.onTurnCot((turnId, entries, attempt) => observed.push([turnId, entries.length, attempt].join('/')));
+    const final = new Promise<void>(resolve => backend.onTurnFinal(text => { observed.push(text); resolve(); }));
+    backend.spawn(bin, [], { cwd: dir, cols: 80, rows: 24, env: process.env as Record<string, string> });
+    await backend.waitUntilReady();
+    await drained;
+    expect(observed).toEqual([]);
+    expect(backend.setRecoveredTurnHostContext('om_resume', {})).toBe(true);
+    await final;
+    expect(observed).toEqual([`om_resume/${count}/3`, 'done']);
+  });
+
+  it('ignores missing and stale attempt snapshots before checking the new prefix', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-cot-retry-'));
+    dirs.push(dir);
+    const bin = writeProvider(dir, 'provider.mjs', `
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  const { requestId, turnId, dispatchAttempt } = cmd;
+  if (cmd.type === 'hello') {
+    emit({ type: 'hello', requestId, provider: 'retry',
+      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_cot'] });
+  } else if (cmd.type === 'start') {
+    emit({ type: 'ready', requestId, state: { version, provider: 'retry', generation: 1, remoteSessionId: 'r' } });
+  } else if (cmd.type === 'turn') {
+    emit({ type: 'status', requestId, status: 'busy' });
+    const old = { type: 'turn_cot', turnId, entries: [{ kind: 'tool_call', id: 'old', name: 'Old' }] };
+    if (dispatchAttempt === 1) {
+      emit({ ...old, dispatchAttempt });
+      emit({ type: 'failure', turnId, code: 'retry', message: 'retry', status: 'failed', retryable: true });
+    } else {
+      emit(old);
+      emit({ ...old, dispatchAttempt: 1 });
+      emit({ ...old, dispatchAttempt, entries: [{ kind: 'tool_call', id: 'new', name: 'New' }] });
+      emit({ type: 'final', turnId, content: 'done' });
+    }
+  }
+});
+`);
+    const backend = new RemoteRunnerBackend({ expectedProvider: 'retry' }, 'sid');
+    backends.push(backend);
+    const seen: unknown[] = [];
+    backend.onTurnCot((_, entries, attempt) => seen.push([attempt, entries[0].id]));
+    const failed = new Promise(resolve => backend.onTurnFailure(resolve));
+    const final = new Promise<string>(resolve => backend.onTurnFinal(resolve));
+    backend.spawn(bin, [], { cwd: dir, cols: 80, rows: 24, env: process.env as Record<string, string> });
+    await backend.waitUntilReady();
+    const input = { turnId: 'om_retry', content: 'work' };
+    await backend.submitTurn({ ...input, dispatchAttempt: 1 });
+    await failed;
+    await backend.submitTurn({ ...input, dispatchAttempt: 2 });
+    await expect(final).resolves.toBe('done');
+    expect(seen).toEqual([[1, 'old'], [2, 'new']]);
   });
 
   it.each([true, false])('negotiates optional capabilities and preserves turn settlement (turn_cot=%s)', async (supportsCot) => {
@@ -316,7 +404,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     expect(activities).toEqual(['test']);
     const call = { kind: 'tool_call', id: 'lookup', name: 'Lookup' };
     expect(processSnapshots.mock.calls).toEqual(supportsCot ? [
-      ['turn-steer-host', [call]], ['turn-steer-host', [call, { kind: 'tool_result', id: 'lookup' }]],
+      ['turn-steer-host', [call], undefined], ['turn-steer-host', [call, { kind: 'tool_result', id: 'lookup' }], undefined],
     ] : []);
     expect(todoCounts).toEqual([1]);
     expect(authorizationTurns).toEqual(['turn-steer-host']);

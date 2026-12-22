@@ -34151,7 +34151,11 @@ function stopRemoteRunnerTurn(
   });
 }
 
-async function handleStopActiveTurn(requestId: string, deadline: number, issuedAt?: number): Promise<void> {
+async function handleStopActiveTurn({ requestId, deadline, issuedAt, target }: Extract<DaemonToWorker, { type: 'stop_active_turn' }>): Promise<void> {
+  if (target && (target.turnId !== currentBotmuxTurnId || target.dispatchAttempt !== currentBotmuxDispatchAttempt)) {
+    send({ type: 'stop_active_turn_result', requestId, outcome: 'no_active_turn' });
+    return;
+  }
   const stopping = effectiveBackendType === 'remote-runner' && backend
     ? stopRemoteRunnerTurn(backend, deadline, issuedAt)
     : null;
@@ -58629,8 +58633,8 @@ async function spawnCliBody(
     if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
     send({ type: 'external_authorization_requested', turnId });
   }));
-  backend.onTurnCot?.(bindSessionRuntimeCallback((turnId, snapshot) => {
-    if (backend !== observedBackend || turnId !== currentBotmuxTurnId) return;
+  backend.onTurnCot?.(bindSessionRuntimeCallback((turnId, snapshot, dispatchAttempt) => {
+    if (backend !== observedBackend || turnId !== currentBotmuxTurnId || dispatchAttempt !== currentBotmuxDispatchAttempt) return;
     const entries = snapshot.map((entry): CotEntry => {
       switch (entry.kind) {
         case 'thinking': return { kind: 'thinking', text: entry.text };
@@ -58641,7 +58645,7 @@ async function spawnCliBody(
     send({
       type: 'thinking_update', turnId, entries,
       ...(sessionId ? { sessionId } : {}),
-      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     });
   }));
   backend.onTurnActivity?.(bindSessionRuntimeCallback((kind) => {
@@ -68562,7 +68566,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'stop_active_turn': {
-      await handleStopActiveTurn(msg.requestId, msg.deadline, msg.issuedAt);
+      await handleStopActiveTurn(msg);
       break;
     }
 

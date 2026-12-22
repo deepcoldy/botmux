@@ -445,7 +445,7 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
@@ -1259,6 +1259,7 @@ export function getDaemonReplyCardRenderSnapshot(
     }
   }
   return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId),
+    ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
 
@@ -23473,6 +23474,7 @@ export function stopActiveWorkerTurn(
   ds: DaemonSession,
   budgetMs = 15_000,
   issuedAt?: number,
+  target?: Extract<DaemonToWorker, { type: 'stop_active_turn' }>['target'],
 ): Promise<ActiveTurnStopResult> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve({ outcome: 'no_active_turn' });
@@ -23498,6 +23500,7 @@ export function stopActiveWorkerTurn(
     const onMessage = (msg: WorkerToDaemon): void => {
       if (msg.type === 'turn_terminal') {
         if (msg.sessionId !== ds.session.sessionId) return;
+        if (target && (msg.turnId !== target.turnId || msg.dispatchAttempt !== target.dispatchAttempt)) return;
         if (stoppingTurnId !== undefined) {
           if (msg.turnId === stoppingTurnId) byTerminal(msg.turnId, msg.status);
           return;
@@ -23537,6 +23540,7 @@ export function stopActiveWorkerTurn(
       try {
         worker.send({
           type: 'stop_active_turn',
+          ...(target ? { target } : {}),
           requestId,
           deadline,
           ...(issuedAt !== undefined ? { issuedAt } : {}),
