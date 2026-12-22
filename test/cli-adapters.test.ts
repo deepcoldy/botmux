@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -2887,6 +2887,80 @@ describe('pi buildArgs', () => {
       const fixed = materializePiTurnBoundaryExtension();
       expect(fixed).toBe(extPath);
       expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('tightens a world-writable extensions directory so a later writer cannot swap the hash file', () => {
+    // Kimi R3: a pre-created 0777 extensions dir lets another local writer
+    // rename-replace the hash file in the window after materialize returns and
+    // before pi loads it. We own the dir, so strip group/other write bits.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-dir-trust-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true, mode: 0o755 });
+    chmodSync(extDir, 0o777);
+    try {
+      const extPath = materializePiTurnBoundaryExtension();
+      expect(extPath).toBeTruthy();
+      const mode = lstatSync(extDir).mode & 0o777;
+      expect(mode & 0o022).toBe(0); // no group/other write
+      expect(existsSync(extPath!)).toBe(true);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      chmodSync(extDir, 0o755); // let rm work under restrictive umask/root
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when a directory-chain component is a symlink', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-chain-symlink-'));
+    const targetDir = mkdtempSync(join(fence!, 'pi-chain-target-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const piSkillsDir = join(customRoot, 'pi-skills');
+    mkdirSync(piSkillsDir, { recursive: true });
+    symlinkSync(targetDir, join(piSkillsDir, 'extensions'), 'dir');
+    try {
+      // The chain contains a symlinked extensions component → refuse rather
+      // than materialize through an untrusted link.
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns undefined and keeps the wrong-content file when the atomic write fails', () => {
+    // Fault-injection regression (Kimi R3): deleting the final strict verification
+    // would make the catch path return a readable-but-wrong extension. Force the
+    // commit to fail after a wrong-content leaf is already present.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-write-fail-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+    writeFileSync(extPath, 'wrong content that must never be returned', 'utf8');
+    try {
+      const result = materializePiTurnBoundaryExtension(() => {
+        throw new Error('ENOSPC: simulated write failure');
+      });
+      expect(result).toBeUndefined();
+      expect(readFileSync(extPath, 'utf8')).toBe('wrong content that must never be returned');
     } finally {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;

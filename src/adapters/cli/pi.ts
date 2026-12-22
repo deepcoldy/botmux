@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -37,21 +37,24 @@ export const PI_BUILTIN_SKILLS_DIR = join(PI_PLUGIN_DIR, 'skills');
 const piThinkingLevels = new Set<string>(PI_REASONING_EFFORTS);
 
 /** Absolute path to the turn-boundary extension handed to Pi via `--extension`,
- *  or `undefined` when no readable copy exists on disk.
+ *  or `undefined` when no verified copy can be produced on disk.
  *
- *  Returning `undefined` matters more than it looks: Pi treats an unloadable
- *  `--extension` as FATAL (`Failed to load extension … Extension path does not
- *  exist` → exit 1), so handing it a path that is not really there would take
- *  down every Pi session rather than merely lose the boundary marker. The
- *  caller therefore omits the flag entirely in that case and the reader falls
- *  back to its timeout backstop — degraded, not broken.
+ *  Pi treats an unloadable `--extension` as FATAL (`Failed to load extension …
+ *  Extension path does not exist` → exit 1), so handing it a path that is not
+ *  really there would take down every Pi session. The Pi/OMP adapter's buildArgs
+ *  therefore treats `undefined` as a hard failure and THROWS (the session refuses
+ *  to start) rather than launching without the extension: the extension also
+ *  carries the system-prompt injection, and starting without it is not the
+ *  supported degraded mode. The pure `buildPiArgs` helper alone omits the flag
+ *  when its `turnBoundaryExtension` option is explicitly `undefined` (test/raw
+ *  argv path), where the transcript reader's timeout backstop applies.
  *
  *  Inside a `bun build --compile` binary the module graph lives in the virtual
  *  `/$bunfs/` root, so `__dirname`-derived candidates resolve to paths that exist
  *  only inside this process. To ensure external `pi` processes and sandboxes can
  *  load the extension in compiled form, we materialize the embedded JS source to
- *  a real path on disk inside `<botmuxHome>/pi-skills/extensions/` (the same
- *  `pi-skills` tree fs-policy grants read-only). */
+ *  a verified real path on disk inside `<botmuxHome>/pi-skills/extensions/` (the
+ *  same `pi-skills` tree fs-policy grants read-only). */
 export function piTurnBoundaryExtensionPath(): string | undefined {
   // Inside a `bun build --compile` binary the module graph lives in the virtual
   // `/$bunfs/` root: `existsSync` succeeds there, but the path exists ONLY in
@@ -137,22 +140,111 @@ function isVerifiedExtensionLeaf(extPath: string): boolean {
   }
 }
 
+function currentProcessUid(): number | undefined {
+  try {
+    return typeof process.getuid === 'function' ? process.getuid() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A directory whose group/other write bit is set without the sticky bit lets an
+ *  unrelated local user rename/delete entries (including the hash extension) in
+ *  the window after materialize returns and before pi loads the file. */
+function isUnsafeWritableDir(mode: number): boolean {
+  return (mode & 0o022) !== 0 && (mode & 0o1000) === 0;
+}
+
+/**
+ * Verify and tighten the directory chain that contains the extension.
+ *
+ * The hash file is loaded by an external pi/OMP process AFTER materialize
+ * returns, so verifying the leaf once cannot close the swap window: another
+ * writer able to rename entries in the containing directory could replace the
+ * hash file in that gap. We therefore walk from the extensions dir up to the
+ * canonical botmux home and require every component to be a real directory (no
+ * symlink) with no group/other write. Directories owned by this process are
+ * tightened in place (strip group/other write); a foreign-owned unsafe chain
+ * component cannot be repaired and makes the chain untrusted. OS ancestors above
+ * the home are checked read-only (never repaired): a world/group-writable,
+ * non-sticky ancestor could rename the home root itself.
+ *
+ * Returns false when the chain cannot be made safe; the caller then refuses to
+ * start rather than load a swappable extension.
+ */
+function hardenExtensionChain(homeDir: string, extDir: string): boolean {
+  const uid = currentProcessUid();
+  const managed: string[] = [];
+  let cur = extDir;
+  for (let i = 0; i < 64; i++) {
+    managed.push(cur);
+    if (cur === homeDir) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  managed.reverse(); // home first, extensions last
+  for (const dir of managed) {
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      return false;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (isUnsafeWritableDir(st.mode)) {
+      if (uid !== undefined && st.uid === uid) {
+        try {
+          chmodSync(dir, st.mode & ~0o022);
+        } catch {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+
+  // OS ancestors above the canonical home: read-only trust check.
+  cur = dirname(homeDir);
+  for (let i = 0; i < 64 && cur !== dirname(cur); i++) {
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink() || (st.isDirectory() && isUnsafeWritableDir(st.mode))) return false;
+    cur = dirname(cur);
+  }
+  return true;
+}
+
+/** Writer seam (defaults to the atomic temp+rename helper) so fault injection can
+ *  force a failed commit without relying on root-bypassed permission bits. */
+type ExtensionWriter = typeof atomicWriteFileSync;
+
 /** Materializes the embedded turn-boundary extension JS file into
  *  `<botmuxHome>/pi-skills/extensions/pi-turn-boundary-extension.<hash>.js`.
- *  Writes are atomic (temp file + rename, never following a pre-existing leaf
- *  symlink) so a concurrent `pi` spawn can only ever observe the complete new
- *  content; the returned path uses the canonical home namespace the sandbox
- *  binds. Returns undefined (caller omits --extension → timeout backstop) when
- *  no verified regular file with the exact source can be produced. */
-export function materializePiTurnBoundaryExtension(): string | undefined {
-  const extDir = join(canonicalPiHomeDir(), 'pi-skills', 'extensions');
+ *  The directory chain is hardened against cross-user swap, writes are atomic
+ *  (temp file + rename, never following a pre-existing leaf symlink), and the
+ *  returned path is accepted only after a strict regular-file + exact-content
+ *  check. Returns undefined when no verified file can be produced; the Pi/OMP
+ *  adapter's buildArgs then THROWS and the session refuses to start (this is a
+ *  fail-closed security boundary, not a degraded timeout-backstop path). */
+export function materializePiTurnBoundaryExtension(
+  writeExtension: ExtensionWriter = atomicWriteFileSync,
+): string | undefined {
+  const homeDir = canonicalPiHomeDir();
+  const extDir = join(homeDir, 'pi-skills', 'extensions');
   const extPath = join(extDir, piTurnBoundaryExtensionFileName());
   try {
     mkdirSync(extDir, { recursive: true, mode: 0o755 });
+    if (!hardenExtensionChain(homeDir, extDir)) return undefined;
     if (!isVerifiedExtensionLeaf(extPath)) {
       // followTargetSymlink:false → the rename replaces a symlink leaf instead
       // of writing through it to an arbitrary victim target.
-      atomicWriteFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644, followTargetSymlink: false });
+      writeExtension(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644, followTargetSymlink: false });
     }
   } catch {
     // Write failed (read-only mount / ENOSPC / bad chain): fall through to the
