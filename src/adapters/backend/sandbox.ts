@@ -34,7 +34,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
+import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, isBunVirtualFsPath, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapSupportsRoBindFd, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary, resolveEntrySpawn } from '../../core/self-spawn.js';
@@ -1582,6 +1582,18 @@ export function prepareDirectSandbox(opts: {
   // either break the mask (bwrap bind fails) or leak host mountpoints with no
   // record to reclaim them.
   const createdMasks: MaskMountEntry[] = [];
+  // Bun's /$bunfs is a process-private virtual FS with no host target. A deny
+  // mask there cannot be pre-created on the host: createMaskMount would mkdir
+  // /$bunfs at the host root (EACCES for an unprivileged daemon, a stray
+  // host-root mountpoint for root), and under a read-write '/' ancestor bwrap
+  // would materialise the missing target on the host too. Refuse the spawn
+  // fail-closed before touching the host; buildFsPolicy already rejects such
+  // paths from user config, this guards hand-built/persisted policies.
+  if (compiled.maskMounts.some(m => isBunVirtualFsPath(m.path))) {
+    rollbackSandboxSetup(sessionRoot, []);
+    console.error('[sandbox] refusing to materialise a Bun virtual-FS deny mask on the host (/$bunfs) — aborting spawn (fail closed)');
+    return null;
+  }
   try {
     for (const m of compiled.maskMounts) {
       if (namespaceMasks.has(m.path)) continue;

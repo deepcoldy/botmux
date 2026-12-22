@@ -216,7 +216,7 @@ import {
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
 import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
-import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries } from './adapters/cli/install-root-masks.js';
+import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
 import { pluginsHome } from './core/plugins/paths.js';
@@ -54640,11 +54640,25 @@ async function spawnCliBody(
         if (!deniedHostCliRoots.length) return true;
         return !deniedHostCliRoots.some(root => dir === root || dir.startsWith(`${root}/`));
       });
+    // qodercli/codex-app are self-running adapters whose resolvedBin IS the
+    // botmux binary. The ~/.qoder/bin tree carve must follow the REAL
+    // second-stage CLI binary (sandboxExtraExecPaths), not the self binary: if
+    // a standalone botmux is installed under ~/.qoder/bin, deriving the carve
+    // from resolvedBin would re-open that whole directory and expose unrelated
+    // siblings. When the self binary is the only candidate, pass '' so the
+    // tree carve is empty (qoderIsolationPlan below still handles real layouts).
+    const carveSourceBin = selectCliExecutableCarveBin({
+      standaloneBinary: sandboxInstallLayout.standaloneBinary,
+      installRoot: botmuxInstallRoot,
+      resolvedBin: cliAdapter.resolvedBin,
+      extraExecPaths: adapterExtraExecPaths,
+      canonicalize: canonical,
+    });
     const execCarve = [
       ...buildCliExecutableReadCarveOuts({
         homeDir: sandboxHome,
         cliId: cliAdapter.id,
-        resolvedBin: canonical(cliAdapter.resolvedBin),
+        resolvedBin: carveSourceBin,
       }).map(canonical),
       ...(qoderIsolationPlan?.readOnlyCarveOutPaths ?? []),
     ];

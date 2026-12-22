@@ -648,7 +648,8 @@ export class FsPolicyConfigError extends Error {
     | 'working-dir-in-botmux-home'
     | 'working-dir-is-host-only'
     | 'bots-config-in-carveout'
-    | 'invalid-sandbox-home';
+    | 'invalid-sandbox-home'
+    | 'sandbox-path-bun-virtual-fs';
   constructor(kind: FsPolicyConfigError['kind'], message: string) {
     super(message);
     this.name = 'FsPolicyConfigError';
@@ -1024,6 +1025,21 @@ export function computeNoTransportAuthorityRoots(input: {
  * Pure — the worker canonicalizes and existence-filters all ctx paths first.
  */
 export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
+  // A Bun virtual-FS deny cannot be materialised by the host sandbox: the path
+  // has no host target and, under a read-write host ancestor, bwrap would
+  // create it on the host (EACCES for an unprivileged daemon, a host-root
+  // mountpoint for root). Reject it explicitly at the config boundary instead
+  // of silently dropping the security rule or half-preserving it into the
+  // host mask lifecycle. Virtual ALLOW entries are still dropped below (they
+  // can never be a bind source).
+  for (const denied of ctx.userPaths?.deny ?? []) {
+    if (isBunVirtualFsPath(denied)) {
+      throw new FsPolicyConfigError(
+        'sandbox-path-bun-virtual-fs',
+        `sandbox deny path ${denied} is inside Bun's private virtual filesystem (/$bunfs), which does not exist on the host and cannot be masked by the file sandbox; remove it from sandboxPaths.deny`,
+      );
+    }
+  }
   const canonicalizeUserPaths = (paths: readonly string[] | undefined, keepOriginal = false): string[] | undefined => {
     if (!paths) return undefined;
     if (!ctx.resolveRealPath) return [...paths];

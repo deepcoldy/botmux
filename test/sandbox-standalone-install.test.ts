@@ -28,9 +28,13 @@ import {
   botmuxInstallRootMaskPaths,
   resolveSandboxInstallLayout,
   filterSelfBinaryExecEntries,
+  selectCliExecutableCarveBin,
 } from '../src/adapters/cli/install-root-masks.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
+import { buildCliExecutableReadCarveOuts } from '../src/adapters/cli/read-isolation.js';
 import { execEntriesWithCliIdentityShell } from '../src/utils/child-env.js';
+import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
 import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 
 const BUNFS_ENTRY = '/$bunfs/root/cli.js';
@@ -220,37 +224,24 @@ describe('Bun virtual filesystem policy boundary', () => {
   });
 
   it.each(['linux', 'darwin'] as const)(
-    'keeps an explicit virtual DENY effective under a broad ancestor allow on %s',
+    'explicitly rejects a virtual DENY in user config instead of materialising it on the host on %s',
     platform => {
-      // A broad rw ancestor (e.g. user sandboxPaths readWrite ['/']) would
-      // re-open the virtual name; the explicit deny must survive builder merge
-      // and compile to a real mask / Seatbelt deny instead of being silently
-      // deleted by the virtual-path filter.
-      const policy = buildFsPolicy(context(platform, {
+      // A virtual deny cannot be realised by the host sandbox: under a read-write
+      // '/' ancestor bwrap/createMaskMount would mkdir /$bunfs on the host
+      // (EACCES unprivileged, host-root mountpoint as root). Fail the config
+      // closed with a typed error rather than silently dropping or half-applying it.
+      expect(() => buildFsPolicy(context(platform, {
         userPaths: { readWrite: ['/'], deny: ['/$bunfs/private'] },
-      }));
-      expect(policy.rules.some(r => r.access === 'deny' && r.path === '/$bunfs/private')).toBe(true);
-
-      const compiled = compileToBwrap(policy, {
-        emptyDir: '/tmp/botmux-empty', emptiesDir: '/tmp/botmux-empties', chdir: '/home/u/proj',
-      });
-      const mask = compiled.maskMounts.find(m => m.path === '/$bunfs/private');
-      expect(mask).toBeDefined();
-      // The virtual path is the mask DESTINATION, never a bind SOURCE: every
-      // --ro-bind/--bind source must be a real host dir.
-      const args = compiled.args;
-      for (let i = 0; i < args.length; i += 1) {
-        if (args[i] === '--ro-bind' || args[i] === '--bind') {
-          expect(args[i + 1]).not.toContain('$bunfs');
-        }
-      }
-      expect(args).toContain('/$bunfs/private');
-
-      const seatbelt = compileToSeatbelt(policy);
-      expect(seatbelt).toContain('(deny file-read* (subpath "/$bunfs/private"))');
-      expect(seatbelt).toContain('(deny file-write* (subpath "/$bunfs/private"))');
+      }))).toThrowError(/sandbox-path-bun-virtual-fs|private virtual filesystem/);
     },
   );
+
+  it('does not reject a virtual ALLOW in user config (dropped as an unusable bind source)', () => {
+    const policy = buildFsPolicy(context('linux', {
+      userPaths: { readOnly: ['/$bunfs/root/user'] },
+    }));
+    expect(JSON.stringify(policy)).not.toContain('$bunfs');
+  });
 
   it('keeps a virtual deny at the raw compiler boundary when an ancestor allow is reachable', () => {
     const policy: FsPolicy = {
@@ -268,6 +259,40 @@ describe('Bun virtual filesystem policy boundary', () => {
     expect(compiled.maskMounts.some(m => m.path === '/$bunfs/private')).toBe(true);
     expect(compileToSeatbelt(policy)).toContain('(deny file-read* (subpath "/$bunfs/private"))');
   });
+
+  it.skipIf(process.platform !== 'linux' || !bwrapUsable)(
+    'prepareDirectSandbox refuses a virtual-FS deny mask without creating /$bunfs on the host',
+    () => {
+      const root = scratch();
+      const data = join(root, 'data');
+      mkdirSync(data, { recursive: true });
+      const hostVirtualBefore = existsSync('/$bunfs');
+      // Hand-built policy bypasses buildFsPolicy's config rejection; the
+      // prepare lifecycle must still fail closed before host pre-creation.
+      const policy: FsPolicy = {
+        rules: [
+          { path: '/', access: 'readWrite', source: 'user' },
+          { path: '/$bunfs/private', access: 'deny', source: 'user' },
+        ],
+        net: true,
+        writeRegexes: [],
+        denyRegexes: [],
+      };
+      const plan = prepareDirectSandbox({
+        sessionId: 'virtual-deny-lifecycle',
+        dataDir: data,
+        policy,
+        home: root,
+        chdir: root,
+        cliBin: '/bin/sh',
+        cliArgs: ['-c', 'true'],
+      });
+      expect(plan).toBeNull();
+      // The guard must not materialise the virtual root on the real host.
+      expect(existsSync('/$bunfs')).toBe(hostVirtualBefore);
+      if (!hostVirtualBefore) expect(existsSync('/$bunfs')).toBe(false);
+    },
+  );
 
   it('normalizes virtual paths as unusable host paths', () => {
     expect(normalizeFsPath('/$bunfs')).toBeNull();
@@ -433,5 +458,101 @@ describe('filterSelfBinaryExecEntries — standalone self runner parent-dir leak
     } finally {
       process.execPath = savedExecPath;
     }
+  });
+});
+
+describe('selectCliExecutableCarveBin — qoder self-derived carve', () => {
+  const id = (p: string) => p;
+  it('uses the real second-stage qoder bin when resolvedBin is the standalone self binary', () => {
+    const out = selectCliExecutableCarveBin({
+      standaloneBinary: true,
+      installRoot: '/custom/real-botmux',
+      resolvedBin: '/custom/bin/botmux-link',
+      extraExecPaths: ['/real-qoder/qodercli'],
+      canonicalize: (p) => (p === '/custom/bin/botmux-link' ? '/custom/real-botmux' : p),
+    });
+    expect(out).toBe('/real-qoder/qodercli');
+  });
+
+  it('returns empty when the only candidate is the self binary', () => {
+    const out = selectCliExecutableCarveBin({
+      standaloneBinary: true,
+      installRoot: '/home/u/.qoder/bin/botmux',
+      resolvedBin: '/home/u/.qoder/bin/botmux',
+      extraExecPaths: [],
+      canonicalize: id,
+    });
+    expect(out).toBe('');
+  });
+
+  it('keeps the adapter bin for source/npm layouts', () => {
+    const out = selectCliExecutableCarveBin({
+      standaloneBinary: false,
+      installRoot: '/opt/botmux',
+      resolvedBin: '/root/.bun/bin/bun',
+      extraExecPaths: ['/usr/bin/qodercli'],
+      canonicalize: id,
+    });
+    expect(out).toBe('/root/.bun/bin/bun');
+  });
+
+  it('qoder: no ~/.qoder/bin carve when the real qoder lives outside it (sibling stays denied)', () => {
+    const root = scratch();
+    const home = join(root, 'home');
+    const qoderBin = join(home, '.qoder', 'bin');
+    mkdirSync(qoderBin, { recursive: true });
+    const selfBin = join(qoderBin, 'botmux');
+    writeFileSync(selfBin, '#!/bin/sh\n'); chmodSync(selfBin, 0o755);
+    const sibling = join(qoderBin, 'unrelated');
+    writeFileSync(sibling, 'secret');
+    const realQoderDir = join(root, 'real-qoder');
+    mkdirSync(realQoderDir, { recursive: true });
+    const realQoder = join(realQoderDir, 'qodercli');
+    writeFileSync(realQoder, '#!/bin/sh\n'); chmodSync(realQoder, 0o755);
+
+    const safe = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const carveBin = selectCliExecutableCarveBin({
+      standaloneBinary: true,
+      installRoot: safe(selfBin),
+      resolvedBin: selfBin,
+      extraExecPaths: [realQoder],
+      canonicalize: safe,
+    });
+    const carve = buildCliExecutableReadCarveOuts({ homeDir: home, cliId: 'qodercli', resolvedBin: carveBin });
+    expect(carve).toEqual([]);
+
+    // Worker merges execCarve into execPaths; with an empty carve the
+    // ~/.qoder/bin tree is not granted, so a sibling stays inaccessible.
+    const policy = buildFsPolicy(context('linux', {
+      homeDir: home,
+      botmuxHome: join(home, '.botmux'),
+      execPaths: carve,
+      mandatoryDenyPaths: [join(home, '.qoder')],
+    }));
+    expect(policy.rules.some(r => r.path === qoderBin && r.access === 'readOnly')).toBe(false);
+    expect(accessForPath(policy.rules, sibling).access).toBe('deny');
+  });
+
+  it('qoder: standard layout still carves ~/.qoder/bin from the real qoder binary', () => {
+    const root = scratch();
+    const home = join(root, 'home');
+    const qoderBin = join(home, '.qoder', 'bin');
+    mkdirSync(qoderBin, { recursive: true });
+    const realQoder = join(qoderBin, 'qodercli');
+    writeFileSync(realQoder, '#!/bin/sh\n'); chmodSync(realQoder, 0o755);
+    const selfBin = join(home, '.botmux', 'bin', 'botmux');
+    mkdirSync(dirname(selfBin), { recursive: true });
+    writeFileSync(selfBin, '#!/bin/sh\n'); chmodSync(selfBin, 0o755);
+
+    const safe = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const carveBin = selectCliExecutableCarveBin({
+      standaloneBinary: true,
+      installRoot: safe(selfBin),
+      resolvedBin: selfBin,
+      extraExecPaths: [realQoder],
+      canonicalize: safe,
+    });
+    const carve = buildCliExecutableReadCarveOuts({ homeDir: home, cliId: 'qodercli', resolvedBin: carveBin });
+    expect(carve.map(safe)).toContain(safe(qoderBin));
   });
 });

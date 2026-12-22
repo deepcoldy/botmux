@@ -160,6 +160,38 @@ export function filterSelfBinaryExecEntries(
   });
 }
 
+/**
+ * Select the executable path to feed the data-root read-carve derivation
+ * ({@link buildCliExecutableReadCarveOuts}).
+ *
+ * Self-running adapters (qodercli/codex-app) set `resolvedBin = process.execPath`,
+ * i.e. the botmux binary. In standalone form that is the exact installRoot file;
+ * a tree carve keyed off it would re-open the botmux binary's directory (e.g.
+ * `~/.qoder/bin`) and expose siblings when botmux is installed there. When the
+ * resolved bin IS the self binary, prefer the REAL second-stage CLI entry from
+ * `extraExecPaths`; if none exists, return '' so the tree carve stays empty
+ * (the read-isolation plan supplies the real carve). Non-standalone layouts
+ * keep the adapter bin unchanged.
+ */
+export function selectCliExecutableCarveBin(input: {
+  standaloneBinary: boolean;
+  installRoot: string;
+  resolvedBin: string;
+  extraExecPaths: readonly string[];
+  canonicalize?: (path: string) => string;
+}): string {
+  const canonicalize = input.canonicalize ?? ((path: string) => {
+    try { return realpathSync(path); } catch { return path; }
+  });
+  const adapterBin = canonicalize(input.resolvedBin);
+  if (input.standaloneBinary && adapterBin === canonicalize(input.installRoot)) {
+    return input.extraExecPaths
+      .map(p => canonicalize(p))
+      .find(p => !!p && p !== adapterBin) ?? '';
+  }
+  return adapterBin;
+}
+
 export interface InstallRootMaskResult {
   paths: string[];
   /** Set when git could not list the checkout and the fixed fallback was used. */

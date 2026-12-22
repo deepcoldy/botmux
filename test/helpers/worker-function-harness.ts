@@ -12,7 +12,7 @@ import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { stripAnsiScreenText } from '../../src/utils/idle-detector.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
 import { traeSessionsRoot } from '../../src/services/traex-paths.js';
-import { resolveSandboxInstallLayout } from '../../src/adapters/cli/install-root-masks.js';
+import { resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from '../../src/adapters/cli/install-root-masks.js';
 /**
  * Execute ONE real function or named callback of src/worker.ts against an injected
  * module scope, without importing the worker (its module body installs process
@@ -1022,6 +1022,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // AST-extracted spawnCliBody cannot see worker.ts's static import, so bind
     // the real pure implementation (source/npm layout under the test runtime).
     if (key === 'resolveSandboxInstallLayout') return resolveSandboxInstallLayout;
+    // Same for the standalone self-entry/carve filters used deeper in spawnCliBody.
+    if (key === 'filterSelfBinaryExecEntries') return filterSelfBinaryExecEntries;
+    if (key === 'selectCliExecutableCarveBin') return selectCliExecutableCarveBin;
     // #3952 added model-removal evidence calls inside emitReadyCodexTurns /
     // handleExactTurnInterrupt; extracted-function harnesses resolve the real
     // pure policy instead of falling back to an undefined global.
