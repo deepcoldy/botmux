@@ -22,6 +22,8 @@ export function platformAuthorizationContinuationPrompt(): string {
   ].join('\n');
 }
 
+export type AuthorizationCompletion = 'manual' | 'submitted' | 'unconfirmed';
+
 interface Wait {
   ds: DaemonSession;
   openId: string;
@@ -33,7 +35,7 @@ interface Wait {
   isCurrent: () => boolean;
   status: () => Promise<CredentialRequestStatusResult>;
   refresh: () => Promise<boolean>;
-  completeCard: () => Promise<void>;
+  completeCard: (completion: AuthorizationCompletion) => Promise<void>;
   autoContinue: boolean;
   /** Whether normal polling has begun; deferred delivery activates on its first successful card write. */
   activated: boolean;
@@ -41,7 +43,6 @@ interface Wait {
   pendingDeliveries?: Set<object>;
   ready?: boolean;
   refreshed?: boolean;
-  cardRendered?: boolean;
   nextPollIndex?: number;
   timer?: NodeJS.Timeout;
 }
@@ -141,19 +142,17 @@ export function createPlatformAuthorizationContinuation(deps: {
       return;
     }
     if (!current(wait)) { drop(wait, 'terminated'); return; }
-    // Completion rendering is best effort and at most once per Wait. In
-    // particular, retryable dispatch outcomes must not send another ephemeral
-    // completion card every five seconds for the rest of the wait window.
-    if (!wait.cardRendered) {
-      wait.cardRendered = true;
-      await wait.completeCard().catch(error => {
+    // Retire before the best-effort write: a slow or failed card must never
+    // reopen dispatch, and a retryable attempt is not a completion.
+    async function finish(completion: AuthorizationCompletion): Promise<void> {
+      drop(wait, completion === 'unconfirmed' ? 'terminated' : 'completed', completion === 'submitted');
+      try {
+        await wait.completeCard(completion);
+      } catch (error) {
         logger.warn(`[platform-auth] completion card not refreshed: ${error instanceof Error ? error.message : String(error)}`);
-      });
+      }
     }
-    if (!wait.autoContinue) {
-      drop(wait, 'completed');
-      return;
-    }
+    if (!wait.autoContinue) return finish('manual');
     let dispatchedOutcome: 'submitted' | 'dispatch_unknown' | undefined;
     const outcome = await continueAfter(wait.ds, {
       turnId: wait.turnId,
@@ -170,21 +169,12 @@ export function createPlatformAuthorizationContinuation(deps: {
         retire(keyOf(wait), dispatchOutcome === 'submitted' ? 'completed' : 'terminated', dispatchOutcome === 'submitted');
       },
     });
-    if (outcome === 'submitted') {
-      drop(wait, 'completed', true);
-      logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
-      return;
-    }
-    if (outcome === 'dispatch_unknown' || dispatchedOutcome !== undefined) {
-      drop(wait, dispatchedOutcome === 'submitted' ? 'completed' : 'terminated', dispatchedOutcome === 'submitted');
-      logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
-      return;
-    }
-    if (RETRYABLE.has(outcome) && current(wait) && now() < wait.until) {
+    if (waits.get(keyOf(wait)) !== wait) return;
+    if (!dispatchedOutcome && RETRYABLE.has(outcome) && current(wait) && now() < wait.until) {
       schedule(wait, CONTINUATION_RETRY_MS);
       return;
     }
-    drop(wait, 'terminated');
+    await finish((dispatchedOutcome ?? outcome) === 'submitted' ? 'submitted' : 'unconfirmed');
     logger.info(`[platform-auth] continuation ${wait.ds.session.sessionId.slice(0, 8)} request=${wait.requestId}: ${outcome}`);
   }
 

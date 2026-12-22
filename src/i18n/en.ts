@@ -1162,6 +1162,7 @@ export const messages: Record<string, string> = {
   'card.platform_authorization.manual_hint': 'Return to the original conversation and retry after authorization. The link contains only a request id, never a credential.',
   'card.platform_authorization.schedule_hint': 'The task has already been created; a precheck failure never blocks creation. Authorize now for later runs.',
   'card.platform_authorization.done_body': 'The authorization was refreshed and the paused action will continue automatically.',
+  'card.platform_authorization.done_unconfirmed': 'Authorization refreshed. Check the original conversation to see whether the action resumed before retrying.',
   'card.platform_authorization.done_manual': 'Platform authorization completed. Return to the original conversation and retry.',
   'card.platform_authorization.done_schedule': 'Authorization is ready for future schedule runs.',
   'provider_auth.platform_in_place': 'botmux: the requester must authorize on the central platform. A one-click authorization card was delivered to them in this conversation; the command did not run. Do not ask for or relay any link. The original turn continues automatically after authorization. End this turn now; do not ask them to send another message to confirm or retry.',

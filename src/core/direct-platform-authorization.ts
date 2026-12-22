@@ -19,6 +19,7 @@ import {
 import { findActiveBySessionId } from './worker-pool.js';
 import {
   platformAuthorizationContinuation,
+  type AuthorizationCompletion,
 } from './platform-authorization-continuation.js';
 
 export interface DirectPlatformAuthorizationDeliveryOptions {
@@ -87,8 +88,8 @@ export function directPlatformAuthorizationDelivery(
     try { botName = getBot(ds.larkAppId).botName || botName; } catch { /* id remains a safe label */ }
     const uuid = `platform-authorization:${ds.session.sessionId}:${turnId}:${request.requestId}`;
     let delivery: { kind: 'ephemeral' | 'message'; messageId: string };
-    const completeCard = async () => {
-      const done = buildPlatformAuthorizationCard({ ...cardInput, done: true }, locale);
+    const completeCard = async (completion: AuthorizationCompletion) => {
+      const done = buildPlatformAuthorizationCard({ ...cardInput, completion }, locale);
       const beforeWrite = () => { if (!waitCurrent()) throw new Error('authorization wait superseded'); };
       if (delivery.kind === 'message') {
         try {
@@ -124,7 +125,7 @@ export function directPlatformAuthorizationDelivery(
     // direct manual hint. The initial card intentionally uses the cautious
     // pending wording rather than promising a restart (the write can still be
     // in flight when the wait is superseded); the completion card confirms
-    // continuation only after registration and credential refresh.
+    // continuation only after worker submission.
     const cardInput = {
       services: request.tools, botName, machineName,
       authorizeUrl: request.authorizeUrl, schedule,
