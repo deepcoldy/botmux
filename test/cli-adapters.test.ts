@@ -60,6 +60,7 @@ import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapte
 import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
+import { buildMacScratchProfile } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
 import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR, parseOmpModelsJson } from '../src/adapters/cli/oh-my-pi.js';
@@ -3266,6 +3267,49 @@ describe('pi buildArgs', () => {
     expect(accessForPath(policy.rules, join(verifiedDir, 'x.js')).access).toBe('readOnly');
   });
 
+  it('keeps adapter-verified extension roots read-only in no-transport mode and carves them on Darwin', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-verified-notransport-'));
+    const dataDir = join(customRoot, 'data');
+    const verifiedDir = join(dataDir, 'pi-skills', 'extensions');
+    const policy = buildFsPolicy({
+      platform: 'darwin',
+      homeDir: customRoot,
+      osUserHomeDir: customRoot,
+      botmuxHome: customRoot,
+      defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+      sessionDataDir: dataDir,
+      sessionId: 'sess-pi-notransport',
+      workingDir: join(fence!, 'pi-nt-proj'),
+      currentAppId: 'cli_self',
+      botHome: join(customRoot, 'bots', 'cli_self'),
+      cliId: 'pi',
+      larkTransportEnabled: false,
+      verifiedReadonlyRoots: [verifiedDir],
+    } as Parameters<typeof buildFsPolicy>[0]);
+    // The verified root is emitted as a readOnly rule despite no-transport.
+    expect(accessForPath(policy.rules, join(verifiedDir, 'x.js')).access).toBe('readOnly');
+    // And it is queued as a final Seatbelt carve (last-emitted allow).
+    expect(policy.finalReadOnlyCarvePaths).toContain(verifiedDir);
+  });
+
+  it('emits the verified extension dir as a last-emitted macOS read-only carve', () => {
+    // Kimi #3: the Darwin scratch HOME seal must not hide the extension. The
+    // finalReadOnlyCarvePaths are emitted AFTER the seal as allow file-read +
+    // deny write; assert the exact subpath is present in the SBPL.
+    const extDir = '/Users/u/.botmux/pi-skills/extensions';
+    const profile = buildMacScratchProfile({
+      homeReal: '/Users/u',
+      homeCloneRoot: '/tmp/clone',
+      sessionRoot: '/tmp/sess',
+      writable: ['/tmp/clone'],
+      finalReadOnlyCarvePaths: [extDir],
+    });
+    expect(profile).toContain(`(allow file-read* (subpath "${extDir}"))`);
+    expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
+  });
+
   it('pi/omp adapters declare only the resolved extension directory as a sandbox readonly root', () => {
     const fence = process.env.__TEST_DATA_DIR_FENCE;
     expect(fence).toBeTruthy();
@@ -3281,11 +3325,23 @@ describe('pi buildArgs', () => {
       // resolves to the sibling src/adapters/cli dir; compiled to pi-skills).
       expect(roots[0]).toBe(dirname(resolved));
       expect(isAbsolute(roots[0])).toBe(true);
+      // The no-transport/Darwin verified channel declares the same dir.
+      expect(pi.sandboxVerifiedReadonlyPaths?.()).toEqual(roots);
 
       const omp = createOhMyPiAdapter('/bin/omp');
       const ompRoots = omp.sandboxReadonlyPaths?.() ?? [];
       expect(ompRoots.length).toBe(1);
       expect(ompRoots[0]).toBe(dirname(resolved));
+      expect(omp.sandboxVerifiedReadonlyPaths?.()).toEqual(ompRoots);
+
+      // Kimi #1: an INJECTED resolver must drive BOTH argv and the grant — the pi
+      // adapter must close over its instance resolver, not the global default.
+      const injected = '/custom/pi/verified-extension.js';
+      const injectedPi = createPiAdapter('/bin/pi', () => injected);
+      expect(injectedPi.sandboxReadonlyPaths?.()).toEqual([dirname(injected)]);
+      expect(injectedPi.sandboxVerifiedReadonlyPaths?.()).toEqual([dirname(injected)]);
+      const injectedOmp = createOhMyPiAdapter('/bin/omp', () => injected);
+      expect(injectedOmp.sandboxReadonlyPaths?.()).toEqual([dirname(injected)]);
     } finally {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = prevDataDir;

@@ -55092,6 +55092,15 @@ async function spawnCliBody(
     const pinnedReadOnlyDirectory = declaredPinnedReadonlyPath
       ? resolveSandboxPinnedReadonlyDirectory(expandTildeLexical(declaredPinnedReadonlyPath))
       : undefined;
+    // Adapter-resolved roots the adapter has already trust-verified for this spawn
+    // (e.g. the Pi turn-boundary extension directory). They survive no-transport
+    // dropAuthority and are appended to the Darwin final read-only carve.
+    const adapterVerifiedReadonlyRoots = keepExisting(
+      [...(cliAdapter.sandboxVerifiedReadonlyPaths?.({
+        ...childEnv,
+        ...perBotInjectEnv,
+      }) ?? [])].map(expandTildeLexical),
+    );
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -55228,6 +55237,9 @@ async function spawnCliBody(
         // through keepExisting/realpath, which would reopen the replacement race.
         ...(pinnedReadOnlyDirectory ? [pinnedReadOnlyDirectory.path] : []),
       ],
+      // Trust-verified adapter code roots: precise per-spawn, exempt from
+      // no-transport dropAuthority; also fed to the Darwin final carve below.
+      verifiedReadonlyRoots: adapterVerifiedReadonlyRoots,
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
       // User-configured Compiled Wiki roots NEVER enter here — they pass through
@@ -55704,7 +55716,16 @@ async function spawnCliBody(
         cliArgs: sandboxWrapperLaunch?.args ?? args,
         denyPaths: scratchDeny,
         subpathDenyPaths: scratchBytedcliDenyPaths,
-        subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
+        subpathNativeReadOnlyPaths: [
+          ...scratchBytedcliNativeCarves,
+          // Re-open the adapter-verified extension dir AFTER the HOME seal so the
+          // Pi/OMP extension stays readable on macOS scratch (final carve). The
+          // resolver has already materialized + trust-verified this absolute dir.
+          ...(cliAdapter.sandboxVerifiedReadonlyPaths?.({
+            ...childEnv,
+            ...perBotInjectEnv,
+          }) ?? []),
+        ],
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
       });

@@ -165,6 +165,13 @@ export interface FsPolicyContext {
   execPaths?: readonly string[];
   /** Trusted runtime read-only roots (skill/plugin dirs, botmux dist). */
   readonlyRoots?: readonly string[];
+  /** Precise read-only roots the ADAPTER has itself resolved and trust-verified
+   *  for this spawn (e.g. the materialized Pi turn-boundary extension directory).
+   *  Unlike readonlyRoots these are NOT passed through dropAuthority (they are
+   *  non-secret code roots already audited end-to-end by the adapter) and are also
+   *  appended to finalReadOnlyCarvePaths so the Darwin scratch HOME seal re-opens
+   *  them last. Keep this to exact verified directories, never broad parents. */
+  verifiedReadonlyRoots?: readonly string[];
   /** Read-only roots the daemon generated for THIS session under
    *  sessionDataDir (runtime skill delivery dirs, Pi initial-prompt dir).
    *  Unlike readonlyRoots they are NOT dropped for a no-transport turn, but only
@@ -1339,6 +1346,10 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   }
   push(dropAuthority(ctx.extraWritePaths), 'readWrite', 'internal');
   push(dropAuthority(ctx.readonlyRoots), 'readOnly', 'internal');
+  // Adapter-resolved + end-to-end trust-verified code roots (the Pi extension
+  // dir). Emit directly so a no-transport turn does not drop them; they are exact
+  // per-spawn directories, not broad static grants.
+  push(ctx.verifiedReadonlyRoots ?? [], 'readOnly', 'internal');
   // Session-owned read-only roots: directories the daemon generated for THIS
   // session under the botmux data dir (runtime skill delivery, Pi's long
   // initial prompt). They carry no Feishu credential, so they skip
@@ -2005,7 +2016,12 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       .map(normalizeFsPath)
       .filter((p): p is string => p !== null))],
     finalReadOnlyPaths,
-    finalReadOnlyCarvePaths: effectiveNativeHostBytedcliPaths,
+    // Adapter-verified extension roots must also survive the Darwin HOME seal as
+    // last-emitted read carves (Seatbelt last-match-wins).
+    finalReadOnlyCarvePaths: [
+      ...effectiveNativeHostBytedcliPaths,
+      ...(ctx.verifiedReadonlyRoots ?? []),
+    ],
     suppressedAuthorityPaths: suppressedAuthorityPaths.length
       ? [...new Set(suppressedAuthorityPaths)].sort()
       : undefined,

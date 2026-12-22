@@ -243,6 +243,11 @@ export function createOhMyPiAdapter(
       const ext = resolveExtensionPath();
       return ext ? [dirname(ext)] : [];
     },
+    // Survives no-transport dropAuthority and the Darwin HOME seal via the final carve.
+    sandboxVerifiedReadonlyPaths: () => {
+      const ext = resolveExtensionPath();
+      return ext ? [dirname(ext)] : [];
+    },
     async detectModels(options) {
       return detectModelsViaExec(
         bin,

@@ -1448,6 +1448,15 @@ export interface CliAdapter {
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
 
+  /** Adapter-resolved read-only roots that have ALREADY passed the adapter's own
+   *  trust/identity verification (e.g. the materialized Pi turn-boundary extension
+   *  directory). Unlike `sandboxReadonlyPaths`, these are exempt from the
+   *  no-transport `dropAuthority` filter and are appended to the Darwin scratch
+   *  `finalReadOnlyCarvePaths`, so a verified code root remains readable after the
+   *  broad HOME/authority seal. Return ONLY precise, non-secret paths the adapter
+   *  has verified (never a broad parent directory). Missing/empty → none. */
+  sandboxVerifiedReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
+
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch
    *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement

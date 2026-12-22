@@ -349,17 +349,6 @@ export function materializePiTurnBoundaryExtension(
   return undefined;
 }
 
-/** Per-spawn read-only root for the EXACT extension directory that was selected
- *  and verified. The worker feeds this through `CliAdapter.sandboxReadonlyPaths`,
- *  so the sandbox authorizes/binds only this concrete path (pi/omp only) instead
- *  of a broad static `<sessionDataDir>/pi-skills` rule that a pre-planted symlink
- *  could redirect to a secret target even when the fallback is unused. Returns an
- *  empty list when no verified extension could be resolved (buildArgs then throws). */
-export function piTurnBoundaryExtensionReadonlyRoots(): string[] {
-  const ext = piTurnBoundaryExtensionPath();
-  return ext ? [dirname(ext)] : [];
-}
-
 /**
  * Transcript dir of ONE botmux session under the oncall file sandbox:
  * `~/.pi/agent/sessions/botmux/<sessionId>` (the oh-my-pi / ebsd shape). The
@@ -626,10 +615,20 @@ export function createPiAdapter(
     authPaths: ['~/.pi/agent'],
     resolvedBin: bin,
     detectModels: discoverPiLocalModels,
-    // Grant only the concretely selected + verified extension directory for this
-    // spawn (covers the data-root fallback without a broad static <sd>/pi-skills
-    // rule that a symlink could redirect).
-    sandboxReadonlyPaths: () => piTurnBoundaryExtensionReadonlyRoots(),
+    // Grant ONLY the extension directory this adapter's argv actually uses. The
+    // instance resolver is injectable (tests / callers), so the grant must close
+    // over the SAME resolveExtensionPath as buildArgs — never the global default —
+    // otherwise an injected custom extension file would get a mismatched grant.
+    sandboxReadonlyPaths: () => {
+      const ext = resolveExtensionPath();
+      return ext ? [dirname(ext)] : [];
+    },
+    // Trust-verified code root: survives no-transport dropAuthority and is added
+    // to the Darwin scratch final read-only carve after the HOME seal.
+    sandboxVerifiedReadonlyPaths: () => {
+      const ext = resolveExtensionPath();
+      return ext ? [dirname(ext)] : [];
+    },
 
     buildArgs({
       sessionId,
