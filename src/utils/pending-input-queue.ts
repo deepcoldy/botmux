@@ -37,6 +37,9 @@ export interface PendingCliInput {
    * receives `content`. */
   logicalContent?: string;
   turnId?: string;
+  /** Original logical turn ID preserved across Antigravity Eligibility Check
+   *  recovery retries so per-turn restart caps hold across fresh turn IDs. */
+  eligibilityRecoveryOriginTurnId?: string;
   structuredSourceTurnIds?: string[];
   replyTurnId?: string;
   dispatchAttempt?: number;

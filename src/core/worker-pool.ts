@@ -548,6 +548,7 @@ import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
 import { RestartCoordinator, prepareWorkerStartWithRestartReconciliation, type RestartObserver, type RestartSource } from './restart-coordinator.js';
+import { AntigravityEligibilityDaemonRecovery } from '../services/antigravity-eligibility-recovery.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
 import { applySessionOwnerEnv, scrubWorkflowWorkerEnv } from '../utils/child-env.js';
 import { getLinkRefRuntime } from '../services/link-ref-runtime.js';
@@ -12479,6 +12480,8 @@ export function killWorker(
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
+  ds.antigravityEligibilityRecovery?.cancel();
+  ds.antigravityEligibilityRecovery = undefined;
   try {
     clearUsageLimitState(ds);
   } catch (error) {
@@ -12601,6 +12604,8 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
+  ds.antigravityEligibilityRecovery?.cancel();
+  ds.antigravityEligibilityRecovery = undefined;
   clearUsageLimitState(ds);
   ds.workerReady = false;
   // SIGTERM below makes the worker killCli() — the CLI prompt is gone.
@@ -12661,6 +12666,8 @@ function clearTransferWorkerState(
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds, worker);
   ds.antigravityRotation = undefined;
+  ds.antigravityEligibilityRecovery?.cancel();
+  ds.antigravityEligibilityRecovery = undefined;
   clearUsageLimitState(ds);
   ds.workerReady = false;
   // The transfer detaches this worker/CLI pair; the replacement must re-prove
@@ -13751,10 +13758,11 @@ export interface SessionRestartRequest {
  * restart stays distinguishable from IM `/restart` in the worker's message.
  * The worker does not branch on it.
  */
-function restartIpcReason(source: RestartSource): { reason?: 'operator' | 'cli_crash' | 'account_rotation' } {
+function restartIpcReason(source: RestartSource): { reason?: 'operator' | 'cli_crash' | 'account_rotation' | 'eligibility_recovery' } {
   if (source === 'cli_crash') return { reason: 'cli_crash' };
   if (source === 'dashboard') return { reason: 'operator' };
   if (source === 'account_rotation') return { reason: 'account_rotation' };
+  if (source === 'eligibility_recovery') return { reason: 'eligibility_recovery' };
   return {};
 }
 
@@ -13802,6 +13810,9 @@ export function requestSessionRestart(
     return undefined;
   }
   if ((opts.topicEffort || opts.applyModelPinNow) && (isSessionRestartInFlight(ds) || !ds.worker || ds.worker.killed)) return undefined;
+  if (observer.source !== 'eligibility_recovery') {
+    ds.antigravityEligibilityRecovery?.cancel();
+  }
   const start: { failure?: { error: unknown } } = {};
   const cwdMove = opts.updateWorkingDir ? { updateWorkingDir: opts.updateWorkingDir } : {};
   let settingAttempt: string | undefined;
@@ -22052,9 +22063,11 @@ export function sendWorkerSessionInput(
   }
   if ((message.type === 'term_action' && (message.key === 'ctrlc' || message.key === 'esc'))
     || message.type === 'raw_input' || message.type === 'inject_command') {
+    ds.antigravityEligibilityRecovery?.cancel();
     cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous),
       deploymentContinuationAuthority(ds)?.turnId, true);
   } else if (message.type === 'message') {
+    ds.antigravityEligibilityRecovery?.cancel();
     cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   }
   const controller = controllerForSession(ds);
@@ -23519,6 +23532,9 @@ export function interruptExactWorkerTurn(
 ): Promise<ExactTurnInterruptResult> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve({ ok: false, reason: 'no_worker' });
+  if (!modelRemoval && ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(turnId)) {
+    return Promise.resolve({ ok: true, confirmation: 'interrupt_delivered' });
+  }
   const controller = controllerForSession(ds);
   const currentRuntime = controller?.currentRuntime();
   const execution = controller?.store.executions(controller.ref).filter(value => {
@@ -23691,6 +23707,10 @@ export function cancelQueuedWorkerTurn(
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve('no_worker');
   const markCancelled = pendingCancellation(ds, turnId);
+  if (ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(turnId)) {
+    if (markCancelled?.()) publishWaitingStateChange(ds);
+    return Promise.resolve('queued_removed');
+  }
   const requestId = randomUUID();
   return new Promise(resolve => {
     let settled = false;
@@ -26824,6 +26844,8 @@ function sendWorkerInputUnmetered(
      *  sent together with such a failed input (core/failed-turn-rewind.ts). */
     failedTurnResendOf?: string;
     failedTurnEditedInput?: true;
+    /** Original logical turn ID preserved across Antigravity Eligibility Check recovery retries. */
+    eligibilityRecoveryOriginTurnId?: string;
   } = {},
   executionCapacityReceipt?: ExecutionCapacityReceipt,
 ): boolean {
@@ -27083,6 +27105,7 @@ function sendWorkerInputUnmetered(
     ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
     ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.atMostOnce ? { atMostOnce: true } : {}),
+    ...(opts.eligibilityRecoveryOriginTurnId ? { eligibilityRecoveryOriginTurnId: opts.eligibilityRecoveryOriginTurnId } : {}),
     ...(opts.purgeUndersizedImages ? { purgeUndersizedImages: true as const } : {}),
     ...(opts.purgeToolImages ? { purgeToolImages: true as const } : {}),
     ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
@@ -37503,6 +37526,241 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'antigravity_eligibility_recovery': {
+        if (!ownsLifecycleMutation() || ds.worker !== worker) break;
+        const effectiveCliId = sessionCliId(ds, getBot(ds.larkAppId).config);
+        if (effectiveCliId !== 'antigravity') break;
+        const loc = botLocale(getBot(ds.larkAppId).config);
+        const cliLabel = 'Antigravity';
+        const recovery = ds.antigravityEligibilityRecovery ??= new AntigravityEligibilityDaemonRecovery();
+
+        const capturedTurnId = msg.turnId;
+        const canReplayCapturedTurn = Boolean(
+          msg.replayEligible
+          && capturedTurnId
+          && ds.lastCliInputTurnId === capturedTurnId
+          && ds.lastCliInput?.trim(),
+        );
+        const failedTurnForAttachments = ds.session.lastFailedTurn;
+        const capturedAttachments = failedTurnForAttachments && failedTurnForAttachments.turnId === capturedTurnId && failedTurnForAttachments.attachments?.length
+          ? structuredClone(failedTurnForAttachments.attachments)
+          : (ds.session.lastCliInputTurnId === capturedTurnId && ds.session.lastAttachments?.length
+            ? structuredClone(ds.session.lastAttachments)
+            : undefined);
+        const capturedLocalImages = ds.session.lastCliInputTurnId === capturedTurnId && ds.session.lastLocalImages?.length
+          ? [...ds.session.lastLocalImages]
+          : undefined;
+        const capturedPayload = canReplayCapturedTurn
+          ? {
+              sourceTurnId: capturedTurnId,
+              cliInput: ds.lastCliInput!,
+              userPrompt: ds.lastUserPrompt ?? ds.lastCliInput!,
+              ...(ds.lastCliInputIsFollowUp ? { isFollowUp: true as const } : {}),
+              ...(capturedTurnId && isSilentScheduledTurn(ds, capturedTurnId) ? { silent: true as const } : {}),
+              ...(capturedAttachments?.length ? { attachments: capturedAttachments } : {}),
+              ...(capturedLocalImages?.length ? { localImages: capturedLocalImages } : {}),
+            }
+          : undefined;
+
+        const isStaticRestartIneligible = (): boolean => (
+          isSharedAdoptSession(ds)
+          || Boolean(ds.adoptedFrom || ds.initConfig?.adoptMode)
+          || isRemoteBackendSession(ds)
+        );
+
+        const canStartRestart = (): boolean => (
+          ds.session.status === 'active'
+          && Boolean(ds.worker && !ds.worker.killed && ds.worker === worker)
+          && !isStaticRestartIneligible()
+          && !isSessionTransferring(ds)
+          && !hasProtectedSessionMutationOwnership(ds)
+          && !Boolean(ds.session.pendingForkSession)
+          && !isSessionRestartInFlight(ds)
+          && !Boolean(ds.antigravityRotation?.inFlightToken)
+        );
+
+        const hasManualIntervention = (startedAtLastMessageAt: number, expectedTurnId?: string): boolean => (
+          ds.lastMessageAt > startedAtLastMessageAt
+          || Boolean(ds.pendingPrompt)
+          || Boolean(ds.pendingFollowUps?.length)
+          || Boolean(ds.pendingFollowUpTurnIds?.length)
+          || (expectedTurnId !== undefined && ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== expectedTurnId)
+          || hasProtectedSessionMutationOwnership(ds)
+        );
+
+        const notifyFallbackFailure = (info: {
+          readonly turnId?: string;
+          readonly attempts: number;
+          readonly reason: 'restart_ineligible' | 'exhausted' | 'superseded';
+        }): void => {
+          const text = info.reason === 'superseded'
+            ? tr('worker.antigravity_eligibility_superseded', { cliName: cliLabel }, loc)
+            : info.reason === 'restart_ineligible'
+              ? tr(
+                  isStaticRestartIneligible()
+                    ? 'worker.antigravity_eligibility_restart_ineligible'
+                    : 'worker.antigravity_eligibility_restart_unavailable',
+                  { cliName: cliLabel },
+                  loc,
+                )
+              : info.attempts <= 0
+                ? tr('worker.antigravity_eligibility_restart_unavailable', { cliName: cliLabel }, loc)
+                : tr('worker.antigravity_eligibility_exhausted', { cliName: cliLabel, attempts: info.attempts }, loc);
+          const notifyTurnId = info.turnId ?? capturedTurnId;
+          void (async () => {
+            if (notifyTurnId && ownsLifecycleMutation()) {
+              try {
+                if (await retireReplyCardDisplay(
+                  ds,
+                  { turnId: notifyTurnId, message: text },
+                  (body, type, uuid, beforeWrite) => scopedReply(body, type, notifyTurnId, { uuid, beforeWrite }),
+                  ownsLifecycleMutation,
+                )) {
+                  return;
+                }
+              } catch { /* fall back to sendTurnNotice */ }
+              if (!ownsLifecycleMutation()) return;
+            }
+            await sendTurnNotice(
+              ds,
+              { kind: 'user_notify', turnId: fallbackTurnId(ds, notifyTurnId), msgType: 'text', content: text },
+              ownsLifecycleMutation,
+            );
+          })().catch((err: any) => {
+            logger.warn(`[${t}] Failed to deliver Antigravity eligibility recovery fallback notice: ${err?.message ?? err}`);
+          });
+        };
+
+        // If the worker expected daemon-mediated replay for this turn, but a
+        // newer turn already replaced `lastCliInputTurnId` (or the captured
+        // input is missing), retire the superseded turn with a clear notice
+        // instead of silently dropping it or restarting over the newer turn.
+        if (msg.replayEligible && capturedTurnId && !canReplayCapturedTurn) {
+          notifyFallbackFailure({
+            turnId: capturedTurnId,
+            attempts: Math.max(0, msg.attempt - 1),
+            reason: ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== capturedTurnId
+              ? 'superseded'
+              : 'restart_ineligible',
+          });
+          break;
+        }
+
+        recovery.schedule(
+          {
+            turnId: capturedTurnId,
+            originTurnId: msg.originTurnId ?? capturedTurnId,
+            attempt: msg.attempt,
+            maxAttempts: msg.maxAttempts,
+            delayMs: msg.delayMs,
+            replayEligible: Boolean(capturedPayload),
+            replayPayload: capturedPayload,
+            startedAtLastMessageAt: ds.lastMessageAt,
+          },
+          {
+            isStillOwned: () => ownsLifecycleMutation() && ds.session.status === 'active' && ds.worker === worker,
+            hasManualIntervention,
+            canStartRestart,
+            requestRestart: onSettled => {
+              const req = requestSessionRestart(ds, {
+                source: 'eligibility_recovery',
+                notify: status => onSettled(status),
+              });
+              return { started: Boolean(req && !req.startFailure && !req.joined), attemptId: req?.attemptId };
+            },
+            replayTurn: (payload, originTurnId) => {
+              if (!ds.worker || ds.worker.killed || ds.worker !== worker) return { accepted: false };
+              const retryTurnId = `agy-elig-${randomUUID()}`;
+              const caller = payload.sourceTurnId
+                ? failedTurnCaller(ds, payload.sourceTurnId, { includeRecordedCaller: true })
+                : undefined;
+              const recoveredCaller: TrustedCaller | undefined = caller
+                ? { ...caller, source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' }
+                : undefined;
+              const previousFailedTurnRecovery = ds.session.failedTurnRecovery;
+              const previousActiveInteractiveTurn = ds.activeInteractiveTurn;
+              let armedSilent = false;
+              let rollbackReplyRouting: (() => void) | undefined;
+              let accepted = false;
+              let replayInput: CliTurnPayload | undefined;
+              try {
+                rollbackReplyRouting = inheritTurnReplyRouting(ds, payload.sourceTurnId, retryTurnId);
+                if (caller && recoveredCaller) {
+                  const priorReply = payload.sourceTurnId
+                    ? pickTurnReplyTarget(ds.session, payload.sourceTurnId)
+                    : undefined;
+                  ds.session.failedTurnRecovery = {
+                    originalTurnId: originTurnId,
+                    turnId: retryTurnId,
+                    caller: { ...caller },
+                  };
+                  const existingTarget = ds.session.replyTargets?.[retryTurnId];
+                  ds.session.replyTargets = {
+                    ...ds.session.replyTargets,
+                    [retryTurnId]: {
+                      ...existingTarget,
+                      rootMessageId: existingTarget?.rootMessageId ?? priorReply?.rootMessageId ?? ds.session.rootMessageId,
+                      senderOpenId: caller.requestUserOpenId,
+                      participants: priorReply?.participants ?? [{ openId: caller.requestUserOpenId, isBot: false }],
+                      updatedAt: new Date().toISOString(),
+                    },
+                  };
+                  const controller = trustedSessionController(ds);
+                  ds.activeInteractiveTurn = {
+                    turnId: retryTurnId,
+                    caller: recoveredCaller,
+                    userPrompt: payload.userPrompt,
+                    ...(controller ? { controller } : {}),
+                  };
+                  if (payload.silent || (payload.sourceTurnId && isSilentScheduledTurn(ds, payload.sourceTurnId))) {
+                    armSilentScheduledTurn(ds, retryTurnId);
+                    armedSilent = true;
+                  }
+                }
+                replayInput = prepareFollowUpReforkInput(ds, {
+                  content: payload.cliInput,
+                  ...(payload.isFollowUp ? { isFollowUp: true as const } : {}),
+                  ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
+                  ...(payload.localImages?.length ? { localImages: [...payload.localImages] } : {}),
+                });
+                accepted = sendWorkerInput(
+                  ds,
+                  replayInput,
+                  retryTurnId,
+                  {
+                    ...(recoveredCaller ? { trustedCaller: recoveredCaller } : {}),
+                    eligibilityRecoveryOriginTurnId: originTurnId,
+                  },
+                );
+              } catch (err: any) {
+                logger.warn(`[${t}] Antigravity eligibility recovery replay failed before acceptance: ${err?.message ?? err}`);
+              }
+              if (!accepted) {
+                rollbackReplyRouting?.();
+                ds.session.failedTurnRecovery = previousFailedTurnRecovery;
+                ds.activeInteractiveTurn = previousActiveInteractiveTurn;
+                if (armedSilent) disarmSilentScheduledTurn(ds, retryTurnId);
+                try { sessionStore.updateSession(ds.session); } catch { /* ignore */ }
+                return { accepted: false };
+              }
+              try {
+                rememberLastCliInput(ds, payload.userPrompt, replayInput!, retryTurnId);
+                noteReplyCardTurnStarted(ds, retryTurnId);
+                advancePendingStreamingCardTurn(ds);
+                persistStreamCardState(ds);
+                sessionStore.updateSession(ds.session);
+              } catch (err: any) {
+                logger.warn(`[${t}] Post-replay metadata persistence failed after Antigravity eligibility recovery: ${err?.message ?? err}`);
+              }
+              logger.info(`[${t}] Antigravity Eligibility Check auto-recovery replayed turn ${originTurnId.substring(0, 12)} as ${retryTurnId.substring(0, 18)} (attempt ${msg.attempt}/${msg.maxAttempts})`);
+              return { accepted: true };
+            },
+            notifyFallbackFailure,
+          },
+        );
+        break;
+      }
+
       case 'cli_install_changed': {
         if (!ownsLifecycleMutation()) break;
         const cliId = sessionCliId(ds, getBot(ds.larkAppId).config);
@@ -38561,6 +38819,9 @@ function setupWorkerHandlers(
           }
           ds.lastDirectTerminalInputAt = Math.max(ds.lastDirectTerminalInputAt ?? 0, msg.at);
           callbacks?.onTerminalInputSubmitted?.(ds, msg.at);
+        }
+        if (ds.antigravityEligibilityRecovery?.isActive()) {
+          ds.antigravityEligibilityRecovery.cancel();
         }
         if (msg.submitted && ds.antigravityRotation) {
           if (ds.antigravityRotation.inFlightToken) {
@@ -45163,7 +45424,8 @@ function setupWorkerHandlers(
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
         || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
-        || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack') && ds.worker === worker) {
+        || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack'
+        || msg.type === 'antigravity_eligibility_recovery') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
           : msg.type === 'queued_activation_submitted'
@@ -45850,6 +46112,8 @@ function setupWorkerHandlers(
       if (!failedActiveRestart && ds.antigravityRotation?.inFlightToken) {
         ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
       }
+      ds.antigravityEligibilityRecovery?.cancel();
+      ds.antigravityEligibilityRecovery = undefined;
       clearPendingSuspendClaim(ds, 'worker exited');
       // A held predecessor journal still owns the head. Keep successor tail
       // entries tagged for the replacement until that journal is released;

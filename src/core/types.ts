@@ -1383,6 +1383,16 @@ export interface DaemonSession {
   antigravityAccountId?: string;
   /** In-flight and per-turn state for Antigravity quota-limit auto-rotation. */
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
+  /** Daemon-managed backoff + single-session restart + fresh-turn replay for Antigravity Eligibility Check failures. */
+  antigravityEligibilityRecovery?: import('../services/antigravity-eligibility-recovery.js').AntigravityEligibilityDaemonRecovery<{
+    readonly sourceTurnId?: string;
+    readonly cliInput: string;
+    readonly userPrompt: string;
+    readonly isFollowUp?: true;
+    readonly silent?: true;
+    readonly attachments?: NonNullable<import('../types.js').FailedTurnRecord['attachments']>;
+    readonly localImages?: readonly string[];
+  }>;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
   /** Shared bounded interval for live-card usage and waiting-time PATCHes.
