@@ -252,6 +252,61 @@ describe('ordinary IM delivery through the strict session contract', () => {
     expect(s.worker.send).toHaveBeenCalledTimes(1);
   });
 
+  it('quietly settles a late native consumption receipt from a retired runtime', async () => {
+    const s = fixture(); const turnId = 'om_late_native_retired';
+    s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+    const execution = s.wire.at(-1).sessionCommand.execution;
+    s.eventScope.recordSubmission(turnId);
+    s.store.bindQueuedExecution(s.controller.ref, execution, s.binding.runtime!);
+    s.store.apply(s.controller.ref, { type: 'execution_phase', runtime: s.binding.runtime!, execution, phase: 'submitting' }, 'write');
+    // A genuine runtime replacement activates BEFORE the old runtime's consume receipt arrives.
+    const nextRuntime = s.controller.reserveBinding('late-replacement', s.producer);
+    s.controller.bindRuntime('late-replacement', s.producer,
+      { backend: 'tmux', physicalId: '222:start', proof: 'process_start' });
+    const replacement = s.eventScope.beginRuntime();
+    s.eventScope.assign(replacement.bindingId, nextRuntime);
+    // Authenticated late native consume stamped with the retired runtime is
+    // refused for current-runtime callbacks but settles the delivery tracker.
+    await s.handle(s.receipt('native_input_consumed', s.wire.at(-1)));
+    expect(s.pending.size).toBe(0);
+    expect(s.env.recordWorkerCommittedTurn).toHaveBeenCalledTimes(1);
+    // The old runtime's failed terminal still lands as an immutable historical fact.
+    await s.handle({ ...s.receipt('turn_terminal', s.wire.at(-1)), status: 'failed' });
+    expect(s.store.execution(s.controller.ref, execution.executionId)?.phase).toBe('failed');
+    // The new runtime's reconciliation rejection must not turn a real consume into a false unknown.
+    await s.handle({ ...s.receipt('turn_input_rejected', s.wire.at(-1), replacement), reason: 'execution_reconciliation_required' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.reports).not.toHaveBeenCalled();
+    expect(s.pending.size).toBe(0);
+    expect(s.worker.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles a late native receipt from a replaced worker generation without touching the new one', async () => {
+    const s = fixture(); const turnId = 'om_late_native_worker_gen';
+    s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+    const oldRecord = [...s.pending.values()][0]!;
+    const execution = s.wire.at(-1).sessionCommand.execution;
+    s.eventScope.recordSubmission(turnId);
+    s.store.bindQueuedExecution(s.controller.ref, execution, s.binding.runtime!);
+    // A new worker generation takes over the contract store and active runtime.
+    s.ds.workerGeneration = s.ds.session.workerGeneration = 2;
+    const producer2 = s.controller.bindWorker(2).worker;
+    const nextRuntime = s.controller.reserveBinding('gen2-runtime', producer2);
+    s.controller.bindRuntime('gen2-runtime', producer2,
+      { backend: 'tmux', physicalId: '333:start', proof: 'process_start' });
+    const replacement = s.eventScope.beginRuntime();
+    s.eventScope.assign(replacement.bindingId, nextRuntime);
+    // The OLD generation's authenticated late consume still settles its own record.
+    await s.handle(s.receipt('native_input_consumed', s.wire.at(-1)));
+    expect(s.pending.has(oldRecord.key)).toBe(false);
+    expect(s.pending.size).toBe(0);
+    expect(s.env.recordWorkerCommittedTurn).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.reports).not.toHaveBeenCalled();
+  });
+
   it.each(['thread', 'chat'] as const)('routes the unconfirmed outcome through the original %s reply target', async scope => {
     const s = fixture(); const turnId = 'om_routed_failure';
     s.ds.scope = scope; s.ds.session.rootMessageId = 'om_original_root';

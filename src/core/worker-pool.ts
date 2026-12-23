@@ -45376,6 +45376,24 @@ function setupWorkerHandlers(
     let admission = sessionController.ingest(msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
       contractWorker, recoveredOrigin, suppressOutputProjection ? { suppressOutputProjection: true } : undefined);
     if (admission.kind === 'reject') {
+      // A late native-consumption receipt stamped with a retired runtime is
+      // refused by the scope gate for current-runtime callbacks, but its
+      // envelope and exact execution were authenticated before that gate. It
+      // still proves this delivery was consumed, so settle the ordinary-IM
+      // tracker delivery-only: completeWorkerOrdinaryImDelivery re-validates
+      // the full context and ignores cross-execution claims. Do NOT fall through
+      // to the normal switch — that would re-authorize retired-runtime state.
+      if (msg.type === 'native_input_consumed' && admission.reason === 'stale_runtime_scope') {
+        try {
+          completeWorkerOrdinaryImDelivery(
+            worker,
+            msg.turnId,
+            msg.sessionContract as unknown as WorkerContractContext | undefined,
+          );
+        } catch (err) {
+          logger.warn(`[${tag(ds)}] Could not settle late native consumption: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       logRejected(admission.reason);
       if (msg.type === 'managed_turn_origin_revoked') {
         // Record tombstone synchronously before awaiting flushPrimary(), then
