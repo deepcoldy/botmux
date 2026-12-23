@@ -344,25 +344,32 @@ function summaryMeta(
 
   const settledChildren = children.filter(isTaskProgressChildSettled).length;
   const childRatio = `${settledChildren}/${children.length}`;
+  const reportedChildren = children.filter(c => c.state === 'reported').length;
+  // The reported-subtask aggregate is shared by the ordinary summary and the
+  // terminal summary: a turn-end prefix must not hide a delivered child result.
+  const reportedSummary = reportedChildren > 0 && !hasFailure
+    ? (() => {
+        const label = reportedChildren === settledChildren
+          ? (en ? 'Reported' : '已回报')
+          : (en ? 'Finished' : '已结束');
+        const childSummary = `${label} · ${childRatio}`;
+        return todos && todos.total > 0
+          ? `${en ? 'Steps' : '步骤'} ${todos.done}/${todos.total} · ${childSummary}`
+          : childSummary;
+      })()
+    : undefined;
   // The turn is over, so unfinished steps are no longer in progress. After an ordinary
   // completion its subagents may still run: with no step left over, that label stays.
   if (turnEnd && !settled && !hasFailure && (turnEnd.label || todos?.remaining || settledChildren === children.length)) {
     const label = turnEnd.label ?? (en ? 'Turn ended' : '本轮已结束');
     const steps = todos && todos.total > 0 ? `${todos.done}/${todos.total}` : undefined;
-    const tagText = `${label} · ${(todos?.remaining || !children.length) && steps ? steps : childRatio}`;
+    const ratioPart = (todos?.remaining || !children.length) && steps ? steps : childRatio;
+    const tagText = reportedSummary ? `${label} · ${reportedSummary}` : `${label} · ${ratioPart}`;
     return { tagColor: 'grey', tagText,
       collapsedTitle: en ? `Task progress (${tagText})` : `任务进度（${tagText}）` };
   }
-  const reportedChildren = children.filter(c => c.state === 'reported').length;
-  if (reportedChildren > 0 && !hasFailure) {
-    const label = reportedChildren === settledChildren
-      ? (en ? 'Reported' : '已回报')
-      : (en ? 'Finished' : '已结束');
-    const childSummary = `${label} · ${childRatio}`;
-    const tagText = todos && todos.total > 0
-      ? `${en ? 'Steps' : '步骤'} ${todos.done}/${todos.total} · ${childSummary}`
-      : childSummary;
-    return { tagColor: settled ? 'grey' : 'blue', tagText, collapsedTitle: tagText };
+  if (reportedSummary) {
+    return { tagColor: settled ? 'grey' : 'blue', tagText: reportedSummary, collapsedTitle: reportedSummary };
   }
 
   if (todos && todos.total > 0) {

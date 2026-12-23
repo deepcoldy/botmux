@@ -236,23 +236,94 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   });
 
   it.each([
-    ['cancelled', '已停止', 'Stopped'],
-    ['failed', '执行失败', 'Failed'],
-    ['ambiguous', '执行状态待确认', 'Interrupted'],
-    ['superseded', '已由后续消息接续', 'Continued in a later message'],
-    ['completed', '本轮已结束', 'Turn ended'],
-  ] as const)('stops claiming progress once the turn is %s', (phase, zh, enLabel) => {
+    ['cancelled'],
+    ['failed'],
+    ['ambiguous'],
+    ['superseded'],
+  ] as const)('terminal %s tag leads with the same phase label as the card status line', (phase) => {
     const progress = sampleRunningProgress();
     progress.children = [];
-    const line = (over: Partial<TurnReplyCardRecord>, locale: 'zh' | 'en' = 'zh') => {
-      const card = JSON.parse(buildTurnReplyCard(makeTurnRecord(over), {
+    const render = (locale: 'zh' | 'en') => {
+      const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase }), {
         showProcess: true, showToolResults: false, canStop: false, taskProgress: progress, locale,
       }));
-      return card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+      const status = card.body.elements.find((e: any) => e.element_id === 'botmux_turn_status')?.content ?? '';
+      const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+      const statusLabel = status.match(/\*\*([^*]+)\*\*/)?.[1]?.trim() ?? '';
+      const tag = plan.match(/<text_tag color='([a-z]+)'>([\s\S]*?)<\/text_tag>/);
+      return { statusLabel, color: tag?.[1] ?? '', tagText: tag?.[2] ?? '' };
     };
-    expect(line({ phase: 'working' })).toContain("<text_tag color='blue'>进行中 · 2/4</text_tag>");
-    expect(line({ phase })).toContain(`<text_tag color='neutral'>${zh} · 2/4</text_tag>`);
-    expect(line({ phase }, 'en')).toContain(`<text_tag color='neutral'>${enLabel} · 2/4</text_tag>`);
+    for (const locale of ['zh', 'en'] as const) {
+      const { statusLabel, color, tagText } = render(locale);
+      expect(statusLabel).toBeTruthy();
+      expect(color).toBe('neutral');
+      // The tag state follows the same phase label the card header already shows.
+      expect(tagText.startsWith(`${statusLabel} · `)).toBe(true);
+      expect(tagText).toContain('2/4');
+    }
+  });
+
+  it('completed with unfinished steps renders a neutral ended tag instead of the live blue tag', () => {
+    const progress = sampleRunningProgress();
+    progress.children = [];
+    for (const locale of ['zh', 'en'] as const) {
+      const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase: 'completed' }), {
+        showProcess: true, showToolResults: false, canStop: false, taskProgress: progress, locale,
+      }));
+      const statusLabel = (card.body.elements.find((e: any) => e.element_id === 'botmux_turn_status')?.content ?? '').match(/\*\*([^*]+)\*\*/)?.[1]?.trim() ?? '';
+      const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+      expect(plan).toContain("<text_tag color='neutral'>");
+      expect(plan).not.toContain("color='blue'");
+      expect(plan).toContain('2/4');
+      // The header says "completed"; the progress tag separately says the turn ended
+      // while steps remain, so its leading label is not the header's completion word.
+      const tagLabel = plan.match(/<text_tag color='neutral'>([^·]+?)\s*·/)?.[1]?.trim() ?? '';
+      expect(tagLabel).toBeTruthy();
+      expect(tagLabel).not.toBe(statusLabel);
+    }
+  });
+
+  it('keeps the live working tag blue while the turn is not terminal', () => {
+    const progress = sampleRunningProgress();
+    progress.children = [];
+    const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase: 'working' }), {
+      showProcess: true, showToolResults: false, canStop: false, taskProgress: progress,
+    }));
+    const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+    expect(plan).toContain("<text_tag color='blue'>");
+    expect(plan).toContain('2/4');
+  });
+
+  it('keeps the reported-subtask aggregate in the terminal tag and collapsed title', () => {
+    // Unfinished steps plus a subtask that already reported back.
+    const overlap: SessionTaskProgressSnapshot = {
+      todos: {
+        total: 4, done: 2, remaining: 2, hasInProgress: true,
+        items: [
+          { status: 'completed', text: 'a' }, { status: 'completed', text: 'b' },
+          { status: 'in_progress', text: 'c' }, { status: 'pending', text: 'd' },
+        ],
+      },
+      children: [
+        { kind: 'subagent', id: 'reported_1', title: '已回报子任务', state: 'reported' },
+      ],
+    };
+    const tag = (turnEnd?: { label?: string }, collapsed = false) => {
+      const [element] = buildTaskProgressElements(overlap, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID, turnEnd, collapsed,
+      }) as any[];
+      return collapsed ? element.header.title.content : element.content.split('\n')[0];
+    };
+    // Baseline aggregate the terminal composition must preserve.
+    expect(tag(undefined)).toContain('步骤 2/4 · 已回报 · 1/1');
+    // Ordinary completion and an explicit stop both prefix the end label but keep the result.
+    for (const turnEnd of [{}, { label: '已停止' }]) {
+      const expanded = tag(turnEnd);
+      expect(expanded).toContain("<text_tag color='neutral'>");
+      expect(expanded).toContain('步骤 2/4 · 已回报 · 1/1');
+      const collapsedTitle = tag(turnEnd, true);
+      expect(collapsedTitle).toContain('步骤 2/4 · 已回报 · 1/1');
+    }
   });
 
   it('names how the turn ended, and keeps real outcomes', () => {
