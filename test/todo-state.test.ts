@@ -591,6 +591,47 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     append(1_000, todos([sB, 'completed']));
     expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
   });
+
+  it('uses block order for source LWW when one entry has TodoWrite then TaskUpdate', () => {
+    // 同一 entry [TodoWrite(A in_progress) block0, TaskUpdate(A completed) block1]：
+    // 最后块是完成，块级顺序决胜应让 Task* 来源胜出。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'tw0', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }] } },
+        { type: 'tool_use', id: 'tu1', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } },
+      ] },
+    });
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('inherits completion across rewrites by full text, not truncated display key', () => {
+    // 上一轮长文本 A completed，本轮写入截断后同键但全文不同的 B completed：
+    // earlier 链按全文继承，不能把 A 的旧时刻给 B。
+    const common = 'z'.repeat(119);
+    const sA = `${common}Aa`;
+    const sB = `${common}Bb`;
+    const displayKey = `${common}…`;
+    append(-9_000, todos([sA, 'completed']));
+    append(1_000, todos([sB, 'completed']));
+    expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
+  });
+
+  it('folds multiple TodoWrite blocks within one entry in block order', () => {
+    // 同一 entry [TodoWrite(A in_progress), TodoWrite(A completed)]：
+    // 前一块的重开必须生效，后一块完成取本条时间，不能只折最后一块而借旧 Task 时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'tw-a', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }] } },
+        { type: 'tool_use', id: 'tw-b', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'completed' }] } },
+      ] },
+    });
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
