@@ -266,46 +266,34 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
     const mockClient = {
       release: vi.fn(),
       query: vi.fn(async (sql: string, params: any[] = []) => {
-        const trimmed = sql.trim();
-        if (trimmed === 'BEGIN' || trimmed === 'COMMIT' || trimmed === 'ROLLBACK' || trimmed.startsWith('SELECT pg_advisory_xact_lock')) {
+        const norm = sql.replace(/\s+/g, ' ').trim();
+        if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(norm) || /pg_advisory_xact_lock/i.test(norm)) {
           return { rowCount: 0, rows: [] };
         }
-        if (trimmed.startsWith('SELECT version,instance_id,state')) {
+        if (/^SELECT\b.*\bFROM\s+feedback_storage_meta\b/i.test(norm)) {
           return { rowCount: 1, rows: [{ version: 1, instance_id: 'inst-1', state: 'active' }] };
         }
-        if (trimmed.startsWith('INSERT INTO ')) {
-          const match = trimmed.match(/^INSERT INTO (\w+)\(([^)]+)\)/);
-          if (match) {
-            const [, table, colsRaw] = match;
-            const cols = colsRaw.split(',').map(c => c.trim());
-            const rec = Object.fromEntries(cols.map((c, i) => [c, params[i]]));
-            if (table === 'responses' && !tables.responses.has(rec.response_id)) tables.responses.set(rec.response_id, rec);
-            if (table === 'deliveries' && !tables.deliveries.has(rec.delivery_id)) tables.deliveries.set(rec.delivery_id, rec);
-            if (table === 'turn_terminals') {
-              const key = `${rec.bot_app_id}|${rec.session_id}|${rec.turn_id}|${rec.dispatch_attempt}`;
-              if (!tables.turn_terminals.has(key)) tables.turn_terminals.set(key, rec);
-            }
-            if (table === 'turn_completion_events' && !tables.turn_completion_events.has(rec.delivery_id)) {
-              tables.turn_completion_events.set(rec.delivery_id, rec);
-            }
+        const insertMatch = norm.match(/^INSERT INTO (\w+)\s*\(([^)]+)\)/i);
+        if (insertMatch) {
+          const [, table, colsRaw] = insertMatch;
+          const cols = colsRaw.split(',').map(c => c.trim());
+          const rec = Object.fromEntries(cols.map((c, i) => [c, params[i]]));
+          if (table === 'responses' && !tables.responses.has(rec.response_id)) tables.responses.set(rec.response_id, rec);
+          if (table === 'deliveries' && !tables.deliveries.has(rec.delivery_id)) tables.deliveries.set(rec.delivery_id, rec);
+          if (table === 'turn_terminals') {
+            const key = `${rec.bot_app_id}|${rec.session_id}|${rec.turn_id}|${rec.dispatch_attempt}`;
+            if (!tables.turn_terminals.has(key)) tables.turn_terminals.set(key, rec);
+          }
+          if (table === 'turn_completion_events' && !tables.turn_completion_events.has(rec.delivery_id)) {
+            tables.turn_completion_events.set(rec.delivery_id, rec);
           }
           return { rowCount: 1, rows: [] };
         }
-        if (trimmed.startsWith('SELECT content_hash,content_ref FROM responses WHERE response_id=')) {
+        if (/^SELECT\b.*\bFROM\s+responses\b.*\bWHERE\s+response_id\s*=/i.test(norm)) {
           const row = tables.responses.get(params[0]);
           return { rowCount: row ? 1 : 0, rows: row ? [row] : [] };
         }
-        if (trimmed.startsWith('SELECT * FROM deliveries WHERE delivery_id=')) {
-          const row = tables.deliveries.get(params[0]);
-          return { rowCount: row ? 1 : 0, rows: row ? [{ ...row }] : [] };
-        }
-        if (trimmed.startsWith('SELECT delivery_id FROM deliveries WHERE bot_app_id=')) {
-          const rows = [...tables.deliveries.values()]
-            .filter(d => d.bot_app_id === params[0] && d.session_id === params[1] && d.turn_id === params[2] && (d.dispatch_attempt ?? 0) === params[3])
-            .map(d => ({ delivery_id: d.delivery_id }));
-          return { rowCount: rows.length, rows };
-        }
-        if (trimmed.startsWith('SELECT d.*,r.content_hash')) {
+        if (/^SELECT\b.*\bFROM\s+deliveries\s+d\s+JOIN\s+responses\s+r\b/i.test(norm)) {
           const d = tables.deliveries.get(params[0]);
           const r = d ? tables.responses.get(d.response_id) : undefined;
           const t = d ? tables.turn_terminals.get(`${d.bot_app_id}|${d.session_id}|${d.turn_id}|${d.dispatch_attempt ?? 0}`) : undefined;
@@ -320,15 +308,25 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
             }],
           };
         }
-        if (trimmed.startsWith('SELECT payload_json FROM turn_completion_events')) {
+        if (/^SELECT\b.*\bFROM\s+deliveries\b.*\bWHERE\s+delivery_id\s*=/i.test(norm)) {
+          const row = tables.deliveries.get(params[0]);
+          return { rowCount: row ? 1 : 0, rows: row ? [{ ...row }] : [] };
+        }
+        if (/^SELECT\s+delivery_id\s+FROM\s+deliveries\b/i.test(norm)) {
+          const rows = [...tables.deliveries.values()]
+            .filter(d => d.bot_app_id === params[0] && d.session_id === params[1] && d.turn_id === params[2] && (d.dispatch_attempt ?? 0) === params[3])
+            .map(d => ({ delivery_id: d.delivery_id }));
+          return { rowCount: rows.length, rows };
+        }
+        if (/^SELECT\b.*\bFROM\s+turn_completion_events\b/i.test(norm)) {
           const row = tables.turn_completion_events.get(params[0]);
           return { rowCount: row ? 1 : 0, rows: row ? [row] : [] };
         }
-        if (trimmed.startsWith('SELECT status FROM turn_terminals')) {
+        if (/^SELECT\b.*\bFROM\s+turn_terminals\b/i.test(norm)) {
           const row = tables.turn_terminals.get(`${params[0]}|${params[1]}|${params[2]}|${params[3]}`);
           return { rowCount: row ? 1 : 0, rows: row ? [row] : [] };
         }
-        if (trimmed.startsWith('UPDATE deliveries SET status=')) {
+        if (/^UPDATE\s+deliveries\s+SET\b/i.test(norm)) {
           const d = tables.deliveries.get(params[4]);
           if (d) {
             d.status = params[0];
@@ -368,8 +366,18 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
     expect(pgEmpty.nativeTurnId).toBeUndefined();
 
     const supabaseSql = feedbackSupabaseSchemaSql('feedback_test', '54b7e556-dd56-4018-99f9-a6c84f3d5c47');
-    expect(supabaseSql).toContain('ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS native_turn_id TEXT;');
-    expect(supabaseSql.match(/'native_session_id','native_turn_id'/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(supabaseSql).toMatch(/ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS native_turn_id TEXT;/i);
+    const reconcileBlock = supabaseSql.slice(
+      supabaseSql.indexOf('CREATE OR REPLACE FUNCTION feedback_reconcile'),
+      supabaseSql.indexOf('CREATE OR REPLACE FUNCTION feedback_rpc'),
+    );
+    const recordDeliveryStart = supabaseSql.search(/WHEN\s+'createDelivery'\s*,\s*'recordTurnDelivery'/);
+    const recordDeliveryBlock = supabaseSql.slice(
+      recordDeliveryStart,
+      supabaseSql.indexOf("WHEN 'recordTurnTerminal'", recordDeliveryStart),
+    );
+    expect(reconcileBlock).toContain("'native_turn_id'");
+    expect(recordDeliveryBlock).toContain("'native_turn_id'");
     // Unique correlation index must stay untouched without native_turn_id.
     const indexLine = supabaseSql.split('\n').find(line => line.includes('CREATE UNIQUE INDEX IF NOT EXISTS deliveries_correlation_identity'));
     expect(indexLine).toBeDefined();
@@ -830,11 +838,9 @@ describe('wildcard subscriptions, event-only hooks, fail-closed auth, and dedup 
 
   it('deduplicates coexisting wildcard and specific subscriptions for the same hook with stable executionId and keeps auth consistent across enqueue/claim/runner', async () => {
     const dirA = tempDir('feedback-dedup-both-');
-    const dirB = tempDir('feedback-dedup-wild-only-');
+    const dirB = tempDir('feedback-dedup-specific-only-');
     const sourceA = await SkillFeedbackStore.open(dirA);
     const extensionsA = await FeedbackExtensionStore.open(dirA);
-    const sourceB = await SkillFeedbackStore.open(dirB);
-    const extensionsB = await FeedbackExtensionStore.open(dirB);
     try {
       const runner = tsEvalArgs(`let raw='';for await (const c of process.stdin) raw+=c;
         const ev=JSON.parse(raw);process.stdout.write(JSON.stringify({schemaVersion:1,executionId:ev.executionId,
@@ -853,22 +859,19 @@ describe('wildcard subscriptions, event-only hooks, fail-closed auth, and dedup 
       });
 
       const policy = normalizeFeedbackPolicy({ enabled: true });
-      for (const s of [sourceA, sourceB]) {
-        s.recordTurnDelivery({
-          botAppId: 'app_1', sessionId: 'sid_1', turnId: 'turn_1',
-          platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_1',
-          chatId: 'oc_1', topicRootId: 'om_root', content: 'answer',
-          cardMode: 'feedback', status: 'delivered', policy,
-        });
-        // Delivery without chatId must never match wildcard '*'.
-        s.recordTurnDelivery({
-          botAppId: 'app_1', sessionId: 'sid_2', turnId: 'turn_2',
-          platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_no_chat',
-          content: 'answer without chat', cardMode: 'feedback', status: 'delivered', policy,
-        });
-      }
-      // Use identical feedbackId via deterministic event creation: compare executionId stability on same eventId.
-      const fb = sourceA.recordFeedback({
+      sourceA.recordTurnDelivery({
+        botAppId: 'app_1', sessionId: 'sid_1', turnId: 'turn_1',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_1',
+        chatId: 'oc_1', topicRootId: 'om_root', content: 'answer',
+        cardMode: 'feedback', status: 'delivered', policy,
+      });
+      // Delivery without chatId must never match wildcard '*'.
+      sourceA.recordTurnDelivery({
+        botAppId: 'app_1', sessionId: 'sid_2', turnId: 'turn_2',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_no_chat',
+        content: 'answer without chat', cardMode: 'feedback', status: 'delivered', policy,
+      });
+      sourceA.recordFeedback({
         platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_1',
         operatorSubjectId: 'on_1', result: 'incorrect', semantic: 'negative', callbackKey: 'cb_1',
       });
@@ -975,12 +978,9 @@ describe('wildcard subscriptions, event-only hooks, fail-closed auth, and dedup 
         event: { ...obsEvent, scope: { chatId: '*' } },
         hostId: 'host-1', env: {},
       })).outcome).toBe('blocked');
-      void fb;
     } finally {
       extensionsA.close();
-      extensionsB.close();
       sourceA.close();
-      sourceB.close();
     }
   });
 });
