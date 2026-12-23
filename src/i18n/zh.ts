@@ -1299,7 +1299,6 @@ export const messages: Record<string, string> = {
   'cmd.antigravity_shared_adopt.already_attached': '本话题已共享接入一条 Antigravity 对话。请先 `/detach` 断开 BotMux 侧客户端，再选择另一条对话；请避免两端同时提交不同任务。',
   'cmd.antigravity_shared_adopt.already_bound_other_topic': '该 Antigravity 对话已绑定到另一个活跃的 BotMux 会话（{sessionId}）。请先在原话题 `/detach` 断开，再从这里接入，避免重复转发和并发写冲突。',
   'cmd.antigravity_shared_adopt.success': '🔗 已共享接入 Antigravity 对话：{title}。飞书与原生 CLI / WebUI / AgentView 共享同一条后端会话；BotMux 不会启动或停止本机共享 server。\n\n请避免从两端同时向同一对话提交不同任务；断开本话题接入请使用 `/detach`。',
-  'cmd.antigravity_shared_adopt.pending_mutation': '当前会话仍有未结算消息，不能切换 Antigravity 共享对话；请等待本轮完成或先关闭会话。',
   'cmd.antigravity_shared_adopt.start_pending': '⏳ Antigravity 共享接入已提交，正在等待 worker 启动准入；尚未确认附着成功。',
   'cmd.antigravity_shared_adopt.start_failed': '⚠️ Antigravity 共享接入未能启动，已恢复原会话。原因：{error}',
   'cmd.antigravity_shared_adopt.rollback_failed': '⚠️ Antigravity 接入启动失败，且无法确认已恢复原会话；请检查当前状态，必要时先 `/close` 后重试。原因：{error}',

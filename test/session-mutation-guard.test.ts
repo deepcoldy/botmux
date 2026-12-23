@@ -270,6 +270,7 @@ describe('sessionMutationBlockedMessage', () => {
     ['switch_native_thread', '不能切换原生 thread'],
     ['adopt_external', '不能切换到外部会话'],
     ['import_external', '不能导入外部会话'],
+    ['switch_antigravity_shared', '不能切换 Antigravity 共享对话'],
   ];
 
   it.each(nonRestartActions)(
@@ -351,6 +352,7 @@ describe('sessionMutationBlockedMessage', () => {
     ['switch_native_thread', '不能切换原生 thread'],
     ['adopt_external', '不能切换到外部会话'],
     ['import_external', '不能导入外部会话'],
+    ['switch_antigravity_shared', '不能切换 Antigravity 共享对话'],
   ] as const)(
     'names Antigravity shared-opening reconciliation for takeover actions (%s)',
     (action, expectedAction) => {
@@ -384,5 +386,51 @@ describe('sessionMutationBlockedMessage', () => {
     const msg = restartBlockedMessage(creating);
     expect(msg).toContain('排队中的待办消息');
     expect(msg).not.toContain('Antigravity 共享对话创建记录');
+  });
+
+  it('renders localized English owner-specific wording when locale is en', () => {
+    const action = 'switch_antigravity_shared' as const;
+    const creating = sessionMutationBlockedMessage(
+      session({ cliId: 'antigravity', antigravitySharedOpening: { phase: 'creating' } as never }),
+      action,
+      'en',
+    );
+    expect(creating).toContain('unreconciled Antigravity shared conversation creation record');
+    expect(creating).toContain('cannot switch to an Antigravity shared conversation yet');
+
+    const lane = sessionMutationBlockedMessage(
+      session({ principalLaneQueuedTurns: [{ turnId: 't1' }] as never }),
+      action,
+      'en',
+    );
+    expect(lane).toContain('queued messages');
+    expect(lane).toContain('cannot switch to an Antigravity shared conversation yet');
+
+    const repo = sessionMutationBlockedMessage(
+      session({ queued: true, pendingRepoSetup: { mode: 'picker', turnId: 't1', prompt: 'hi' } as never }),
+      action,
+      'en',
+    );
+    expect(repo).toContain('repository selection');
+    expect(repo).toContain('cannot switch to an Antigravity shared conversation yet');
+
+    const codexApp = sessionMutationBlockedMessage(
+      session({
+        cliId: 'codex-app',
+        codexAppDispatchLedger: [{ dispatchId: 'd1', turnId: 't1', state: 'accepted', content: 'hi' }],
+      }),
+      action,
+      'en',
+    );
+    expect(codexApp).toContain('Codex App');
+
+    const neutral = sessionMutationBlockedMessage(session(), action, 'en');
+    // Semantic assertions: the neutral default must name the unsettled turn,
+    // the action verb and the close/finish guidance without pinning a sentence.
+    expect(neutral).toContain('unsettled turn');
+    expect(neutral).toContain('cannot switch to an Antigravity shared conversation yet');
+    expect(neutral).toContain('Wait for the current turn to finish');
+    expect(neutral).toContain('close the session first');
+    expect(neutral).not.toMatch(/[一-鿿]/);
   });
 });
