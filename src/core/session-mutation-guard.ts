@@ -14,6 +14,7 @@ type ProtectedSessionMutationState = Pick<
   | 'queuedActivationTail'
   | 'principalLaneQueuedTurns'
   | 'pendingRepoSetup'
+  | 'antigravitySharedOpening'
 >;
 
 type ProtectedRuntimeMutationState = {
@@ -104,15 +105,50 @@ function restartBlockingReasons(
     && !(reason === 'repository_setup' && parkedPicker));
 }
 
-const RESTART_BLOCKED_TEXT: Record<ProtectedSessionMutationReason, string> = {
-  codex_app_dispatch: '当前 Codex App 仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。',
-  queued_todo: '当前会话仍有排队中的待办消息，暂不能重启；请等待其处理完成或关闭会话。',
-  activation_head: '当前会话仍有待启动的首条消息，暂不能重启；请等待其处理完成或关闭会话。',
-  activation_tail: '当前会话仍有待启动的排队消息，暂不能重启；请等待其处理完成或关闭会话。',
-  principal_lane_tail: '当前会话仍有排队中的消息，暂不能重启；请等待其处理完成或关闭会话。',
-  repository_setup: '当前会话正在等待仓库选择，暂不能重启；请先完成仓库选择或关闭会话。',
-  initial_start: '当前会话正在首次启动，暂不能重启；请等待启动完成或关闭会话。',
+export type SessionMutationBlockAction =
+  | 'restart'
+  | 'switch_working_dir'
+  | 'switch_repo'
+  | 'switch_native_thread'
+  | 'adopt_external'
+  | 'import_external';
+
+const ACTION_CLAUSES: Record<SessionMutationBlockAction, { verb: string; close: string }> = {
+  restart: { verb: '暂不能重启', close: '关闭会话' },
+  switch_working_dir: { verb: '暂不能切换工作目录', close: '关闭会话' },
+  switch_repo: { verb: '暂不能切换仓库', close: '关闭会话' },
+  switch_native_thread: { verb: '不能切换原生 thread', close: '先关闭会话' },
+  adopt_external: { verb: '不能切换到外部会话', close: '先关闭会话' },
+  import_external: { verb: '不能导入外部会话', close: '先关闭会话' },
 };
+
+function formatBlockedMessage(
+  reason: ProtectedSessionMutationReason | undefined,
+  session: ProtectedSessionMutationState,
+  action: SessionMutationBlockAction,
+): string {
+  const { verb, close } = ACTION_CLAUSES[action];
+  const neutral = `当前会话仍有未结算消息，${verb}；请等待本轮完成或${close}。`;
+  if (!reason) return neutral;
+  if (reason === 'codex_app_dispatch') {
+    if (session.cliId !== 'codex-app') return neutral;
+    return `当前 Codex App 仍有未结算消息，${verb}；请等待本轮完成或${close}。`;
+  }
+  switch (reason) {
+    case 'queued_todo':
+      return `当前会话仍有排队中的待办消息，${verb}；请等待其处理完成或${close}。`;
+    case 'activation_head':
+      return `当前会话仍有待启动的首条消息，${verb}；请等待其处理完成或${close}。`;
+    case 'activation_tail':
+      return `当前会话仍有待启动的排队消息，${verb}；请等待其处理完成或${close}。`;
+    case 'principal_lane_tail':
+      return `当前会话仍有排队中的消息，${verb}；请等待其处理完成或${close}。`;
+    case 'repository_setup':
+      return `当前会话正在等待仓库选择，${verb}；请先完成仓库选择或${close}。`;
+    case 'initial_start':
+      return `当前会话正在首次启动，${verb}；请等待启动完成或${close}。`;
+  }
+}
 
 /** Choose the owner whose wording tells the operator what to act on.
  *  - Promotion-to-ACK window: activation is pending and the retained repo setup
@@ -122,14 +158,15 @@ const RESTART_BLOCKED_TEXT: Record<ProtectedSessionMutationReason, string> = {
  *    one unstarted opening; name the actionable repo choice.
  *  - auto_worktree staging and the activation-in-flight/parked cases keep the
  *    canonical first reason (queued wording). Independent live owners stay specific. */
-function pickRestartBlockReason(
+function pickBlockReason(
   reasons: ProtectedSessionMutationReason[],
   session: ProtectedSessionMutationState,
 ): ProtectedSessionMutationReason | undefined {
   if (reasons.length === 0) return undefined;
-  // reasons is the replay-filtered blocking list. In the promoted pre-ACK state
-  // queued is false and the activation head/start reasons were filtered out, so
-  // repository_setup is reasons[0] even though the repo is already chosen.
+  // reasons may be replay-filtered (restart) or full protected reasons. In the
+  // promoted pre-ACK state queued is false and activation head/start reasons
+  // were filtered out for restart, leaving repository_setup at reasons[0] even
+  // though the repo is already chosen.
   if (session.queuedActivationPending === true && reasons[0] === 'repository_setup') {
     return 'activation_head';
   }
@@ -148,15 +185,29 @@ function pickRestartBlockReason(
   return reasons[0];
 }
 
+/** Refusal wording for the first reason that actually blocks a protected session mutation. */
+export function sessionMutationBlockedMessage(
+  value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
+  action: SessionMutationBlockAction,
+): string {
+  const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
+  if (
+    (action === 'switch_native_thread' || action === 'adopt_external' || action === 'import_external')
+    && session.antigravitySharedOpening?.phase === 'creating'
+  ) {
+    const { verb, close } = ACTION_CLAUSES[action];
+    return `当前会话仍有待对账的 Antigravity 共享对话创建记录，${verb}；请先完成对账或${close}。`;
+  }
+  const reasons = action === 'restart'
+    ? restartBlockingReasons(value)
+    : protectedSessionMutationReasons(value);
+  const reason = pickBlockReason(reasons, session);
+  return formatBlockedMessage(reason, session, action);
+}
+
 /** Restart refusal wording for the first reason that actually blocks restart. */
 export function restartBlockedMessage(
   value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
 ): string {
-  const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
-  const reason = pickRestartBlockReason(restartBlockingReasons(value), session);
-  if (!reason) return '当前会话仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。';
-  if (reason === 'codex_app_dispatch' && session.cliId !== 'codex-app') {
-    return '当前会话仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。';
-  }
-  return RESTART_BLOCKED_TEXT[reason];
+  return sessionMutationBlockedMessage(value, 'restart');
 }

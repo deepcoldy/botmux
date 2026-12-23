@@ -45626,6 +45626,12 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (traexAdmissionWriteCyclePending) {
+        // A terminal can publish ready after the busy entry check while this
+        // drain owns isFlushing. Leave that edge intact for the preferred-model
+        // retry in finally instead of consuming it for an unwritten follow-up.
+        if (!promptReadyAtFlushStart && isPromptReady && admissionHead.turnId
+          && admissionHead.turnId !== currentBotmuxTurnId
+          && traexAutoModelController?.awaitingPreferredModelReset()) break;
         traexAdmissionWriteCyclePending = false;
         beginCliWriteCycle();
       }

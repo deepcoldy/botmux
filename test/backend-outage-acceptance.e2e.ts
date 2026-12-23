@@ -240,7 +240,10 @@ describe.skipIf(!realTmux)('acceptance: a lost shared tmux server is one backend
     const busyCard = cardsOf(busy)[0]!;
     const busyFinal = String(vi.mocked(updateMessage).mock.calls
       .filter(c => c[1] === `om_msg_${posted.indexOf(busyCard) + 1}`).at(-1)?.[2]);
-    expect(busyFinal).toMatch(/已重新提交给|中断时这一轮还在执行|重启前的工作被中断/);
+    // The interrupted turn's card states its outcome. The recovery-queue
+    // wording is the honest "moved to the recovery queue, reconciliation
+    // still required" result of the restart-reconciliation change.
+    expect(busyFinal).toMatch(/已重新提交给|中断时这一轮还在执行|重启前的工作被中断|恢复队列|仍需核对是否可提交/);
 
     // What happened to the cut turn: handed to the recovered CLI again, or
     // (if not) at least spelled out on the card (asserted above).

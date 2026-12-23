@@ -14,7 +14,7 @@ const ps: { output: string; fail: boolean; afterRead?: () => void } = {
   fail: false,
 };
 const host = { timeZone: 'UTC0' as string | undefined };
-const kernel = { available: true };
+const kernel = { available: true, birthMicros: 123456n, zombie: false };
 
 vi.mock('node:child_process', () => {
   const actual = require('node:child_process') as typeof import('node:child_process');
@@ -63,11 +63,11 @@ function onDarwinWithKernelBirth(): void {
         pid,
         ppid: 1,
         uid: 501,
-        status: 2,
+        status: kernel.zombie ? 5 : 2,
         comm: 'probe',
         name: 'probe',
         startTvsec,
-        startTvusec: 123456n,
+        startTvusec: kernel.birthMicros,
       };
     },
   } as any);
@@ -83,6 +83,8 @@ afterEach(() => {
   ps.afterRead = undefined;
   host.timeZone = 'UTC0';
   kernel.available = true;
+  kernel.birthMicros = 123456n;
+  kernel.zombie = false;
 });
 
 describe('current-process start identity cache', () => {
@@ -106,14 +108,84 @@ describe('current-process start identity cache', () => {
     expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(2);
   });
 
-  it('still reads other processes fresh, since their pid may be reused', () => {
+  it('spawns ps once for another live process while the kernel birth stays the same', () => {
+    onDarwinWithKernelBirth();
+    const other = process.pid + 1;
+
+    for (let i = 0; i < 5; i++) expect(readProcessStartIdentity(other)).toBe(raw);
+
+    expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a reused pid of another process fresh, even within the same second', () => {
     onDarwinWithKernelBirth();
     const other = process.pid + 1;
 
     expect(readProcessStartIdentity(other)).toBe(raw);
+    kernel.birthMicros = 123457n;
     ps.output = 'Sat Nov 28 08:00:00 2026\n';
     expect(readProcessStartIdentity(other)).toBe('Sat Nov 28 08:00:00 2026');
 
+    expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not keep a value whose pid was recycled while ps ran', () => {
+    onDarwinWithKernelBirth();
+    const other = process.pid + 1;
+    ps.afterRead = () => { kernel.birthMicros = 999999n; };
+    expect(readProcessStartIdentity(other)).toBe(raw);
+    ps.afterRead = undefined;
+    kernel.birthMicros = 123456n;
+
+    ps.output = 'Sat Nov 28 08:00:00 2026\n';
+    expect(readProcessStartIdentity(other)).toBe('Sat Nov 28 08:00:00 2026');
+  });
+
+  it('does not keep a value rendered while the host zone was switched', () => {
+    onDarwinWithKernelBirth();
+    const other = process.pid + 1;
+    ps.output = `${rawLosAngeles}\n`;
+    ps.afterRead = () => { host.timeZone = 'America/Los_Angeles'; };
+    expect(readProcessStartIdentity(other)).toBe(rawLosAngeles);
+    ps.afterRead = undefined;
+    host.timeZone = 'UTC0';
+
+    ps.output = `${raw}\n`;
+    expect(readProcessStartIdentity(other)).toBe(raw);
+  });
+
+  it('does not cache another process rendering captured across an ABA timezone toggle', () => {
+    onDarwinWithKernelBirth();
+    const other = process.pid + 1;
+    ps.output = `${rawLosAngeles}\n`;
+    ps.afterRead = () => {
+      host.timeZone = 'America/Los_Angeles';
+      host.timeZone = 'UTC0';
+      ps.afterRead = undefined;
+    };
+    // The first result still comes verbatim from the original ps path.
+    expect(readProcessStartIdentity(other)).toBe(rawLosAngeles);
+
+    // The zone is stably UTC again; a cached LA rendering would be wrong. The
+    // mismatched rendering must not be pinned, so the next read uses ps once more.
+    ps.output = `${raw}\n`;
+    expect(readProcessStartIdentity(other)).toBe(raw);
+    expect(readProcessStartIdentity(other)).toBe(raw);
+    expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['the process became a zombie', () => { kernel.zombie = true; }],
+    ['libproc is unavailable', () => { kernel.available = false; }],
+    ['the host zone changed', () => { host.timeZone = 'America/Los_Angeles'; }],
+  ])('goes back to ps for another process when %s', (_name, change) => {
+    onDarwinWithKernelBirth();
+    const other = process.pid + 1;
+    expect(readProcessStartIdentity(other)).toBe(raw);
+
+    change();
+    ps.output = `${rawLosAngeles}\n`;
+    expect(readProcessStartIdentity(other)).toBe(rawLosAngeles);
     expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(2);
   });
 

@@ -5,7 +5,7 @@ import { TraexNativeContinuationTracker } from '../src/core/traex-native-continu
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
-import { TraexAutoModelController, traexAutoModelPreflightEnabled } from '../src/services/traex-auto-model.js';
+import { TraexAutoModelController, traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../src/services/traex-auto-model.js';
 import { traexCapacityQueueVisible, traexModelProgressVisible, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -611,6 +611,45 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.isPromptReady).toBe(false);
     expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
     expect(scope.pendingMessages).toHaveLength(1);
+  });
+
+  it('reselects the preferred model when the terminal publishes ready inside a busy flush', async () => {
+    vi.useFakeTimers();
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const config = { ...scope.traexAutoModelController.config, reselectPerTurn: true };
+    const controller = new TraexAutoModelController(config, {
+      model: 'backup', nativeSessionId: 'native', waitingOnFinalModel: true,
+      policyKey: traexAutoModelPolicyKey(config),
+    });
+    scope.traexAutoModelController = controller;
+    scope.lastInitConfig.cliSessionId = 'native';
+    scope.isPromptReady = false;
+    scope.activeTurnAuthority.reserve({ turnId: 'previous' });
+    scope.activeTurnAuthority.markStarted({ turnId: 'previous' });
+    scope.flushPending = h.flush;
+    scope.retryTraexAutoModelAdmission = loadWorkerFunction('retryTraexAutoModelAdmission', scope);
+    scope.schedulePostTerminalFenceRecheck = vi.fn();
+    scope.executeTraexAutoModelSwitch = vi.fn(action => controller.commitSwitch(action));
+    scope.cliAdapter.postTerminalPromptFence = true;
+    scope.postTerminalInputIsBlocked = vi.fn(async () => false)
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async () => {
+        // The inner bridge drain observes completion. Its ready edge cannot
+        // start a second flush, and the idle composer never redraws.
+        expect(scope.isFlushing).toBe(true);
+        scope.activeTurnAuthority.releaseExact({ turnId: 'previous' });
+        scope.isPromptReady = true;
+        scope.promptReadyEdges++;
+        await h.flush();
+        return false;
+      });
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(controller.currentModel()).toBe('core');
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages[0].turnId).toBe('next');
   });
 
   it('preserves an accepted-ready that arrives after capture invalidation and retries a serial head', async () => {

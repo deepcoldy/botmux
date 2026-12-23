@@ -25,6 +25,7 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Prefix group names created by `/g` | General → Group Creation | `groupNamePrefix` | None |
 | Prefix automatic session titles in Codex Desktop | [Config file only](#codex-app-title-prefix) | `codexAppTitlePrefix` | None |
 | Turn idle auto-compact on for every session by default, with fewer notices | [Config file only](#idle-auto-compact) | `idleAutoCompact` | Off, every notice posted |
+| Let allowlisted collaborating Bots read with the Owner's authorization | [Config file only](#owner-read-delegation) | `ownerReadDelegation` | Off |
 | Hide worktrees in the repo picker | General → Repo Picker | `repoPickerMode` | Repos + worktrees |
 | Put new worktrees on a larger disk | General → Worktrees | `worktreeRoot` | Next to the main repo |
 | Put session build/tool scratch on a larger disk | General → Session temporary directories | `sessionTmpRoot` | `~/.cache/botmux/session-tmp` |
@@ -280,6 +281,30 @@ When on:
 | Remote terminal access (`remoteAccess`) | General → Access | On by default once bound to the [central platform](/en/platform) (missing or `true` means on; only explicit `false` turns it off). When on, the Dashboard, session terminals, card terminal entries, and webhook URLs use platform links; off uses local or self-hosted reverse-proxy links. Has no effect when unbound |
 
 For the web terminal itself, see [Web Terminal](/en/web-terminal).
+
+## Read-only Owner authorization for collaborating Bots {#owner-read-delegation}
+
+**Off by default and configurable only in `config.json`.** When enabled, a Super-Agent turn started by the Router Owner and executed by an allowlisted Worker Bot may reuse an existing Bot's Owner user authorization on this machine to run read-only `lark-cli --as user` queries. Through this Owner delegation, writes and any non-read commands are refused. The Worker never receives the user token: the local daemon proxies the request and returns only the response. This path never requests new scopes; if the Owner's existing authorization is unavailable it returns an error.
+
+```json
+{
+  "ownerReadDelegation": {
+    "enabled": true,
+    "managedProfileAppId": "cli_existing Bot with Owner authorization",
+    "allowedWorkerAppIds": ["cli_allowlisted collaborating Bot"]
+  }
+}
+```
+
+| Field | Meaning | Default |
+|---|---|---|
+| `enabled` | Master switch; must be explicitly `true` | Off |
+| `managedProfileAppId` | Existing Bot App ID (`cli_...`) whose Owner user authorization is reused; must be configured on this machine and its Owner must match the requester | Not set; inactive |
+| `allowedWorkerAppIds` | Worker Bot App IDs (`cli_...`) allowed to use the delegation; other Bots never receive or use it | Empty; inactive |
+
+- **Authorization scope**: only turns started by the Router Owner are accepted, with the requester being the Router's Owner and the same person as the Worker's local Owner (checked by union_id). A signed delegation is bound to the exact ticket, turn, Worker app, chat and thread, valid for at most 24 hours; the Worker rechecks the policy, session, requester and delegation before each use. Every Super-Agent Worker turn, including a same-app local Worker, needs a delegation signed for its authenticated requester; a session or ticket Owner cannot substitute for that requester. A direct human Owner turn outside that Worker flow may use the same policy. Other speakers, non-Owners, bot-only callers, incomplete configuration or a Worker not on the allowlist are refused.
+- **Read-only boundary**: through this Owner delegation, only read-only `lark-cli --as user` commands are allowed (classified by the command's Risk line; raw `api` counts as read-only only for GET/HEAD), plus the explicitly listed read-only search/fetch POST endpoints. Writes, high-risk writes and other commands are refused, and the Owner token is never placed in the Worker environment or artifacts; existing non-delegated identity paths are unaffected. Native-lark Workers whose `triggerUserAuth.capabilities` explicitly omit `lark-user` do not support Owner delegation: when the policy targets such a Worker, it returns `owner_read_native_unsupported` instead of silently switching to the machine login. Successful delegations, proxy execution outcomes and refusals that reach Owner-read evaluation write audit log lines without the token; ordinary non-delegated identity fallback keeps its existing logs.
+- **Failure behavior**: missing configuration, signature or binding mismatch, an expired delegation, a non-Owner requester, a closed session or unavailable Owner authorization makes the delegation inactive and proxy reads return an explicit error; write requests are refused as read-only violations. Turning the switch off or removing a Worker from the allowlist immediately stops using the Owner identity for later requests. This path never widens permissions or requests new scopes; report the blocker when authorization is unavailable.
 
 ## How built-in skills reach the CLI
 
