@@ -53368,6 +53368,7 @@ async function spawnCliBody(
   let perBotSettingsFilePath: string | undefined;
   if (cliAdapter.claudeDataDir && cfg.env && process.env.SESSION_DATA_DIR) {
     const sanitized = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+    delete sanitized.TMATES_BOT_PROFILE;
     if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(sanitized);
     if (Object.keys(sanitized).length > 0) {
       perBotSettingsEnv = sanitized;
@@ -53389,6 +53390,9 @@ async function spawnCliBody(
         ...(credentialSourceFiles ? { exclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
       })
     : botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
+  // Strip the removed credential locator before ANY early adapter probe,
+  // settings generation or buildArgs copy can capture it.
+  delete perBotInjectEnv.TMATES_BOT_PROFILE;
   // `--server` discovers through the child's HOME. Pin it to the same durable
   // source the daemon used for List/Get; merely fixing worker-side path
   // resolution would still let the real agy process attach elsewhere.
@@ -53472,6 +53476,8 @@ async function spawnCliBody(
   // so its weaker/differently-configured fallback gate cannot reverse an
   // `unconfirmed` drop.
   let codexAppPinGateDrop: CodexAppPinGateDrop | undefined;
+  const codexLaunchBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  delete codexLaunchBaseEnv.TMATES_BOT_PROFILE;
   const launchReasoningEffort = isCodexFamilyCliId(cfg.cliId) && cfg.reasoningEffort && !remoteWsUrl
       && !cfg.adoptMode && !willReattachPersistent
       && !(codexAppResume && !codexAppResumePinsEffort)
@@ -53481,7 +53487,7 @@ async function spawnCliBody(
       // Same CODEX_HOME the child gets below (read-isolation home, then the
       // instance-pool binding): the catalogue depends on its config.toml.
       codexLaunchCatalogEnv({
-        base: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+        base: codexLaunchBaseEnv,
         botEnv: perBotInjectEnv,
         isolatedCodexHome: isolationBotHome && !claudeDataDir ? isolatedCodexHome : undefined,
         instanceBinding: cfg.cliInstanceBinding,
@@ -53694,6 +53700,7 @@ async function spawnCliBody(
       ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
       : cfg.envUnset;
   const buildArgsBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  delete buildArgsBaseEnv.TMATES_BOT_PROFILE;
   const launchAdditionalDirs = (() => {
     if (scratchRequested) return [];
     const legacyMapped = migrateLegacySandboxFields({

@@ -650,6 +650,42 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(row?.legacyTMatesRetirementNotice).toBeUndefined();
   });
 
+  it.each(['tmates', 'test-provider'])('does not use the legacy fast path when runtime=%s and durable provider differs', async runtimeProvider => {
+    const { ds } = createFixture(false);
+    const durableProvider = runtimeProvider === 'tmates' ? 'test-provider' : 'tmates';
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    durable.remoteBackendState = {
+      version: 1,
+      provider: durableProvider,
+      generation: 1,
+      remoteSessionId: 'runner-durable',
+      ...(durableProvider === 'tmates' ? { agentThreadId: '123456' } : {}),
+    };
+    sessionStore.updateSession(durable);
+    const runtimeAlias = structuredClone(durable);
+    runtimeAlias.remoteBackendState = {
+      version: 1,
+      provider: runtimeProvider,
+      generation: 2,
+      remoteSessionId: 'runner-runtime',
+      ...(runtimeProvider === 'tmates' ? { agentThreadId: '4242' } : {}),
+    };
+    runtimeAlias.cliLaunchSnapshot = { wrapperCli: null } as never;
+    ds.session = runtimeAlias;
+    const wake = vi.fn(async () => false);
+    __testOnly_setRemoteRunnerExplicitCloseWake(wake);
+
+    await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({
+      ok: false,
+      error: 'remote_runner_worker_missing',
+    });
+    expect(wake).toHaveBeenCalledOnce();
+    const row = sessionStore.getSession(ds.session.sessionId);
+    expect(row?.status).toBe('active');
+    expect(row?.legacyTMatesResidual).toBeUndefined();
+    expect(row?.legacyTMatesRetirementNotice).toBeUndefined();
+  });
+
   it('does not retire a migrated remote-runner session whose wrapper is not legacy tmates', async () => {
     const { ds } = createFixture(false);
     ds.session.wrapperCli = 'botmux';

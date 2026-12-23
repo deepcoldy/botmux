@@ -375,6 +375,7 @@ import {
 } from './shared-adopt.js';
 import { closeResidualClause } from './close-residual.js';
 import {
+  LEGACY_TMATES_PROVIDER,
   LEGACY_TMATES_RESIDUAL_REASON,
   legacyTMatesRemoteTaskIds,
   legacyTMatesResidualForRow,
@@ -15588,8 +15589,22 @@ async function prepareRemoteRunnerExplicitClose(
   // and leave the row stuck active. Retire the LOCAL row deterministically and
   // report a REMOTE residual (the task may still run) instead. Keyed on the
   // persisted session signature only, so migrated bots' new sessions never match.
-  const legacyTMates = sessionIsLegacyTMates(session)
-    || (ds?.session && stored && ds.session !== stored && sessionIsLegacyTMates(stored));
+  const runtimeProvider = ds?.session?.remoteBackendState?.provider;
+  const storedProvider = stored.remoteBackendState?.provider;
+  const providerConflict = ds?.session && stored && ds.session !== stored
+    && runtimeProvider !== storedProvider;
+  // A live/current provider always outranks either alias's historical wrapper.
+  // Conflicting providers must use the generic close path (and fail closed):
+  // an old TMates identity can never excuse skipping cancellation of a custom
+  // Remote Runner. Only missing provider metadata falls back to the wrapper.
+  const authoritativeProvider = ds?.session ? runtimeProvider : storedProvider;
+  const legacyTMates = !providerConflict && (
+    authoritativeProvider === LEGACY_TMATES_PROVIDER
+    || (authoritativeProvider === undefined && (
+      sessionIsLegacyTMates(session)
+      || (ds?.session && stored && ds.session !== stored && sessionIsLegacyTMates(stored))
+    ))
+  );
   if (legacyTMates) {
     const remoteTaskIds = legacyTMatesRemoteTaskIds(session);
     // A runtime alias can lag the durable row during rebuild/restore. Never

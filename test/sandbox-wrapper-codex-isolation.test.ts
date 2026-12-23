@@ -20,6 +20,8 @@ import * as readIso from '../src/adapters/cli/read-isolation.js';
 import * as childEnvMod from '../src/utils/child-env.js';
 import * as managedOrigin from '../src/core/managed-origin-capability.js';
 import { buildEffectiveChildEnv } from '../src/adapters/backend/mojo-types.js';
+import { botInjectedEnv } from '../src/core/env-policy.js';
+import { createClaudeCodeAdapter, claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import {
@@ -507,5 +509,56 @@ describe('retired TMates env stripping in real spawnCliBody', () => {
       // Unrelated env still flows through.
       expect(call.botEnv.SAFE_KEY).toBe('ok');
     }
+  });
+
+  it('keeps the legacy profile out of the generated Claude settings file', async () => {
+    const root = tmp();
+    const hostHome = join(root, 'host');
+    mkdirSync(hostHome, { recursive: true });
+    const h = buildSpawnScope({ root, hostHome });
+    h.scope.botInjectedEnv = botInjectedEnv;
+    const claudeDataDir = join(root, 'claude-home');
+    const actual = createClaudeCodeAdapter();
+    const buildArgsCalls: unknown[] = [];
+    h.scope.createCliAdapterSync = () => {
+      return {
+      ...actual,
+      buildArgs: (options: unknown) => {
+        buildArgsCalls.push(options);
+        return actual.buildArgs(options as never);
+      },
+      resolvedBin: '/usr/bin/true',
+      claudeDataDir,
+      supportsReadIsolation: true,
+      supportsProgramStatus: false,
+    }};
+    h.scope.nativeStatusRelayAvailable = () => false;
+    h.scope.claudeJsonlPathForSession = claudeJsonlPathForSession;
+    h.scope.sessionReadyHookCommand = () => '';
+    h.scope.userPromptHookCommand = () => '';
+    h.scope.claudeStopFailureHookCommand = () => '';
+    h.scope.claudeCompactionHookCommand = () => '';
+    h.scope.statuslineHookCommand = () => '';
+    h.scope.resolveShadowedStatusLine = () => ({ command: '' });
+
+    await h.spawnCliBody({
+      type: 'init',
+      sessionId: 'sess-tmates-claude-settings',
+      chatId: 'oc_1',
+      rootMessageId: 'om_1',
+      workingDir: h.work,
+      cliId: 'claude-code',
+      env: { TMATES_BOT_PROFILE: '/private/config/tmates.json', SAFE_KEY: 'ok' },
+      backendType: 'tmux',
+      sandbox: 'oncall',
+      prompt: 'hi',
+      larkAppId: 'cli_tmates_claude_settings',
+      larkAppSecret: 'sec',
+    }).catch(() => undefined);
+
+    const settingsPath = (buildArgsCalls[0] as { settingsFilePath: string }).settingsFilePath;
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(settings.env?.TMATES_BOT_PROFILE).toBeUndefined();
+    expect(settings.env?.SAFE_KEY).toBe('ok');
   });
 });

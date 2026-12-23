@@ -1174,7 +1174,7 @@ import {
   legacyTMatesStartupNoticeText,
   type LegacyTMatesRetirementStartupNotice,
 } from './core/legacy-tmates.js';
-import { deliverLegacyTMatesNoticeWithFallback } from './core/legacy-tmates-delivery.js';
+import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery } from './core/legacy-tmates-delivery.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -28392,11 +28392,11 @@ async function notifyPrincipalLaneRecoveryQuarantine(
 
 export const __testOnly_notifyPrincipalLaneDispatchUnknown = notifyPrincipalLaneDispatchUnknown;
 
-async function notifyLegacyTMatesRetirement(
+async function deliverLegacyTMatesRetirementOnce(
   larkAppId: string,
   notice: LegacyTMatesRetirementStartupNotice,
   reply: typeof sessionReply = sessionReply,
-): Promise<void> {
+): Promise<'delivered' | 'pending'> {
   try {
     const session = sessionStore.getOwnedSession(notice.sessionId);
     const anchor = (session ? storedSessionAnchorId(session) : undefined)
@@ -28422,6 +28422,7 @@ async function notifyLegacyTMatesRetirement(
     if (outcome === 'pending') {
       logger.warn(`[legacy-tmates] retirement notice remains undelivered session=${notice.sessionId.slice(0, 8)}`);
     }
+    return outcome;
   } catch (error) {
     // The local row is already closed atomically; a failed proactive ping must
     // not disturb startup. The permanent residual remains on the closed row.
@@ -28429,7 +28430,24 @@ async function notifyLegacyTMatesRetirement(
       `[legacy-tmates] retirement notice failed session=${notice.sessionId.slice(0, 8)}: `
       + `${error instanceof Error ? error.message : String(error)}`,
     );
+    return 'pending';
   }
+}
+
+registerLegacyTMatesOutboxDelivery(notice => deliverLegacyTMatesRetirementOnce(
+  notice.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '',
+  notice,
+));
+
+async function notifyLegacyTMatesRetirement(
+  larkAppId: string,
+  notice: LegacyTMatesRetirementStartupNotice,
+  reply: typeof sessionReply = sessionReply,
+): Promise<void> {
+  await requestLegacyTMatesRetirementDelivery({
+    ...notice,
+    larkAppId: notice.larkAppId ?? larkAppId,
+  });
 }
 
 async function notifyXpiSharedCwdDispatchUnknown(

@@ -540,6 +540,7 @@ describe('legacy TMates wrapper availability (PR #5995 retirement)', () => {
   it('preliminary probe also flags it unavailable', () => {
     const result = preliminaryCliAvailability(legacyInput);
     expect(result.available).toBe(false);
+    expect(result.status).toBe('unavailable');
   });
 
   it('does not flag a generic botmux wrapper as TMates', () => {

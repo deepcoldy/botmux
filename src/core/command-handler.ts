@@ -67,7 +67,7 @@ import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } fro
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
 import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualTaskIds } from './legacy-tmates.js';
-import { deliverLegacyTMatesNoticeWithFallback } from './legacy-tmates-delivery.js';
+import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from './legacy-tmates-delivery.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
 import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
@@ -4660,6 +4660,9 @@ export async function handleCommand(
                 ),
               });
               if (delivery === 'pending') logger.warn(`[${logTag}] legacy TMates close notice remains undelivered`);
+              // Reconcile on every outcome: delivery may be reported delivered
+              // while the durable ack write failed, or another surface already acked.
+              scheduleLegacyTMatesRetirementRetry(targetSessionId);
               break;
             }
             await sessionReply(
@@ -5823,6 +5826,9 @@ export async function handleCommand(
                       + `${error instanceof Error ? error.message : String(error)}`,
                     ),
                   });
+                  // Always reconcile against the durable marker, including an
+                  // ack write failure after a nominally delivered reply.
+                  scheduleLegacyTMatesRetirementRetry(ds!.session.sessionId);
                 } else {
                 await sessionReply(
                   rootId,

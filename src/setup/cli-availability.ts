@@ -35,6 +35,9 @@ export type CliAvailabilityProbe = CliAvailability & { status: CliAvailabilitySt
 /** A shell-free PATH miss is only preliminary, including Forge doctor. */
 export function preliminaryCliAvailability(input: CliAvailabilityInput): CliAvailabilityProbe {
   const result = checkCliAvailability(input, { shellFallback: false });
+  // A removed integration is a definitive configuration error, not an
+  // inconclusive executable probe. Preserve its migration diagnostic.
+  if (isLegacyTMatesWrapper(input.wrapperCli)) return { ...result, status: 'unavailable' };
   return { ...result, status: result.available && input.cliLaunchMode !== 'forge-traex' ? 'available' : 'unknown' };
 }
 

@@ -34,7 +34,7 @@ import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
 import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualTaskIds } from '../../core/legacy-tmates.js';
-import { deliverLegacyTMatesNoticeWithFallback } from '../../core/legacy-tmates-delivery.js';
+import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from '../../core/legacy-tmates-delivery.js';
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
@@ -1328,6 +1328,9 @@ export async function commitRepoSelection(
               + `${error instanceof Error ? error.message : String(error)}`,
             ),
           });
+          // Reconcile even after delivery: the ack write may have failed, or
+          // another surface may already have retired the pending notice.
+          scheduleLegacyTMatesRetirementRetry(ds.session.sessionId);
         } else {
           await sessionReply(
             rootId,
