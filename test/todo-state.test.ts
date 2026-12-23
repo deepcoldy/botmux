@@ -524,6 +524,44 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     append(1_000, taskUpdate('1', 'completed'));
     expect(texts(turn2)).toEqual(['A:completed']);
   });
+
+  it('treats a renamed re-completion as fresh even when the reopen was recorded under the old name', () => {
+    // A 完成 -> 快照以旧名 A 重开 -> 本轮 TaskUpdate 完成并把 subject 改成 B。
+    // 重开记录挂在旧名，归属判定必须同时查旧名，不能只查新名 B 而沿用旧完成时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, todos(['A', 'in_progress']));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'u-rename', name: 'TaskUpdate',
+        input: { taskId: '1', status: 'completed', subject: 'B' } }] },
+    });
+    expect(texts(turn2)).toEqual(['B:completed']);
+  });
+
+  it('invalidates an old Task completion via fold order when the reopen snapshot has no timestamp', () => {
+    // 无时间戳的重开快照仍在折叠顺序上晚于旧完成；之后本轮带时间戳的 completed 快照应取本轮时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(undefined, todos(['A', 'in_progress']));
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('does not borrow another task time when long subjects collide after truncation', () => {
+    // 两个不同 taskId 的超长 subject 前 119 字相同，截断后是同一个展示键；
+    // 本轮只有 B 完成，不能用 FIFO 取到旧任务 A 的完成时刻把 B 过滤。
+    const common = 'z'.repeat(119);
+    const sA = `${common}Aq`;
+    const sB = `${common}Bq`;
+    const displayKey = `${common}…`;
+    append(-9_000, taskCreate('cA', sA), createResult('cA', 1));
+    append(-8_000, taskCreate('cB', sB), createResult('cB', 2));
+    append(-7_000, taskUpdate('1', 'completed'));
+    append(1_000, taskUpdate('2', 'completed'));
+    append(1_100, todos([sB, 'completed']));
+    expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {

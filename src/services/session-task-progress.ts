@@ -253,8 +253,6 @@ interface SubagentRecord {
   codexSettlement?: { turnId?: string; atMs?: number };
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
-  /** 最近一次恢复（resume）条目的真实时间戳；无时间戳的恢复代际结算用它锚定，不回退到旧完成时刻。 */
-  resumeAtMs?: number;
   /** Lets an untimestamped resume still reject the previous generation's notice,
    *  and keeps a Claude child that settled in an earlier turn off later cards. */
   lastSettledAtMs?: number;
@@ -366,18 +364,10 @@ function settleClaudeTaskNotification(state: NativeSubagentFoldState, entry: any
     && notifiedAtMs < item.generationStartedAtMs) return;
   item.state = outcome;
   observations.set(notice.fingerprint, generation);
-  const settledAtMs = claudeSettlementAtMs(item, entry);
+  // 只认真实结算时间戳；没有时间戳时保持未知（undefined），由边界过滤 fail-open 保留，
+  // 不能把 resume 下界当成完成时刻，否则会把本轮内才到达的无时间戳完成误过滤。
+  const settledAtMs = eventTimeMs(entry);
   if (settledAtMs !== undefined) item.lastSettledAtMs = settledAtMs;
-}
-
-/** 终态结算时刻：优先用条目时间戳；恢复代际（generation>1）遇到无时间戳通知时，
- *  锚到本次 resume 的真实时刻（完成必在恢复之后），让下一轮边界能够过滤；
- *  初代仍无时间戳则返回 undefined，按既有 fail-open 保留。 */
-function claudeSettlementAtMs(item: SubagentRecord, entry: any): number | undefined {
-  const atMs = eventTimeMs(entry);
-  if (atMs !== undefined) return atMs;
-  if ((item.generation ?? 1) > 1) return item.resumeAtMs;
-  return undefined;
 }
 
 /** SendMessage can revive a stopped Agent under its durable agentId. Reopen the
@@ -390,13 +380,11 @@ function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
     if (!item) continue;
     item.state = 'running';
     item.generation = (item.generation ?? 1) + 1;
-    const resumeAtMs = eventTimeMs(entry);
-    item.generationStartedAtMs = resumeAtMs ?? item.lastSettledAtMs;
-    if (resumeAtMs !== undefined) item.resumeAtMs = resumeAtMs;
+    item.generationStartedAtMs = eventTimeMs(entry) ?? item.lastSettledAtMs;
     // 旧代际的完成时刻只属于上一轮：已移交 generationStartedAtMs 做代际/时间守卫，
     // 这里清空。否则恢复后收到一条没有时间戳的新完成通知时，settle 不会刷新该时刻，
     // 旧时刻会被本轮边界误判为「上一轮已结束」而把本轮新完成的子任务隐藏。
-    // 无时间戳的新结算会改用 resumeAtMs 锚定本代，供后续轮次过滤。
+    // 无时间戳的新结算保持未知并 fail-open 保留；不能用 resume 下界冒充完成时刻。
     item.lastSettledAtMs = undefined;
   }
 }
@@ -454,7 +442,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         if (!existing) continue;
         if (block.is_error === true) {
           existing.state = 'failed';
-          existing.lastSettledAtMs = claudeSettlementAtMs(existing, entry);
+          existing.lastSettledAtMs = eventTimeMs(entry);
           continue;
         }
         const agentId = ackAgentIds.get(id) ?? structuredAgentId;
@@ -466,7 +454,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           continue;
         }
         existing.state = 'done';
-        existing.lastSettledAtMs = claudeSettlementAtMs(existing, entry);
+        existing.lastSettledAtMs = eventTimeMs(entry);
       }
     }
     return;
