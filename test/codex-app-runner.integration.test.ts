@@ -2726,8 +2726,16 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
-  it.each(['steer-group-history-match', 'steer-admit-reject-buffered', 'operator-interrupt-steer', 'upgrade-final-started'])(
-    'binds an upgrade steer to the live turn after reauthentication (%s)', async behavior => {
+  it.each([
+    ['steer-group-history-match', true],
+    ['steer-group-history-match', 'receive-only'],
+    ['steer-group-history-match', false],
+    ['steer-admit-reject-buffered', true],
+    ['operator-interrupt-steer', true],
+    ['upgrade-final-started', true],
+    ['upgrade-final-started', 'receive-only'],
+  ] as const)(
+    'binds an upgrade steer to the live turn after reauthentication (%s, root policy %s)', async (behavior, rootPolicy) => {
       const dir = mkdtempSync(join(tmpdir(), 'botmux-upgrade-steer-'));
       const fakeCodex = join(dir, 'fake-codex');
       const logPath = join(dir, 'requests.jsonl');
@@ -2742,7 +2750,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       });
       const send = (id: string, token?: string) => {
         const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
-          token ? { upgradeSteerToken: token } : true);
+          token ? { upgradeSteerToken: token } : rootPolicy === 'receive-only' ? { receiveOnly: true } : rootPolicy);
         harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
       };
       try {
@@ -2752,7 +2760,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         await control.restartEndpoint();
         await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
         const state = control.states.at(-1)!;
-        if (behavior === 'upgrade-final-started') {
+        if (behavior === 'upgrade-final-started' || !rootPolicy) {
           expect(state.upgradeSteerV1).toBeUndefined();
           return;
         }

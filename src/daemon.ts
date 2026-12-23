@@ -38009,6 +38009,7 @@ async function handleThreadReplyAdmittedInner(
         if (!threadTrustedCaller) {
           throw new Error('grouped XPI input has no trusted caller');
         }
+        Object.assign(cliInput, steerPolicy);
         xpiAdmission = admitLiveXpiSharedCwdTurn({
           ds,
           turnId: parsed.messageId,
@@ -38461,6 +38462,13 @@ async function handleThreadReplyAdmittedInner(
         logger.warn(`[${tag(ds)}] Legacy queued dashboard task has no clean-input text; using the full legacy activation prompt`);
       }
     }
+    // R4-B1: freeze the admission-time steer authorization onto this opening
+    // payload — but ONLY for a genuine interactive current turn, never a
+    // queued-dashboard / durable-tail SYSTEM opening (those own the first
+    // turn and are forced-serial).
+    if (!ds.adoptedFrom && !queuedDashboardTurn && !queuedHasDurableTail) {
+      Object.assign(wrappedInput, steerPolicy);
+    }
     if (!queuedHasDurableTail && !ctx.completionProposalContinuation) {
       await noteTurnReceived(ds, parsed.messageId, parsed.content, reforkSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     }
@@ -38557,13 +38565,6 @@ async function handleThreadReplyAdmittedInner(
         if (reforkAccepted) reforkTurn?.markAccepted();
         reforkTurn?.markForkReturned(reforkAccepted);
       } else {
-        // R4-B1: freeze the admission-time steer authorization onto this opening
-        // payload — but ONLY for a genuine interactive current turn, never a
-        // queued-dashboard / durable-tail SYSTEM opening (those own the first
-        // turn and are forced-serial). Admission computed once (~18431); COPIED.
-        if (!queuedDashboardTurn && !queuedHasDurableTail) {
-          Object.assign(wrappedInput, steerPolicy);
-        }
         if (reforkTrustedCaller && !queuedHasDurableTail) {
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }

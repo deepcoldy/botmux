@@ -972,7 +972,7 @@ function upgradeSteerToken(turn: ActiveTurn | null): string | undefined {
       || !threadId || !turn?.serverStarted || !turn.canonicalNativeTurnId
       || turn.canonicalNativeTurnId !== nativeActiveTurnId || turn.accepted?.length !== 1
       || turn.finalAnswerStarted || turn.completionSeen || turn.reconciliation || turn.pendingCompletions.length > 0
-      || !owner?.replyTurnId?.startsWith('om_') || !canSteer(turn, owner.input)) return;
+      || !owner?.replyTurnId?.startsWith('om_') || !canSteer(turn, owner.input, 'upgrade-root')) return;
   return createHash('sha256').update(JSON.stringify([
     controlChallenge, threadId, turn.epoch, turn.canonicalNativeTurnId, owner.replyTurnId,
   ])).digest('hex');
@@ -2638,19 +2638,24 @@ function inGroupMode(turn: ActiveTurn): boolean {
  * follow-up head explicitly authorized by the daemon admission gate. A Goal
  * root additionally requires its own matching steer to have been accepted.
  */
-function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | undefined, privateTurn = false): boolean {
+function canSteerInputToNativeTurn(
+  head: QueuedInput,
+  nativeTurnId: string | undefined,
+  privateTurn = false,
+  authorized = head.codexAppSteerable === true,
+): boolean {
   // A signed card click starts its own task. It can receive follow-ups once
   // active, but must never be folded into an earlier task.
   if (head.replyTurnId?.startsWith('cct_')) return false;
   // Autonomous Goal turns have no private owner. A merged turn shares one answer.
   return !compactUncertain && !compactBlocksNativeTurn() && isDutyTurn(head.replyTurnId) === privateTurn
-    && head.codexAppSteerable === true
+    && authorized
     && codexAsyncSteerTargetMatches(head.replyTurnId, head.codexAppInput, nativeTurnId)
     && (!head.codexAppInput?.steerTargetTurnId
       || (!cleanInputUnsupported && supportsClientUserMessageId(detectedCodexVersion())));
 }
 
-function canSteer(turn: ActiveTurn, head: QueuedInput, operatorBatch = false): boolean {
+function canSteer(turn: ActiveTurn, head: QueuedInput, mode?: 'operator-batch' | 'upgrade-root'): boolean {
   return !generationFenced
     && !turn.completed
     && turn.phase !== 'fenced'
@@ -2662,8 +2667,9 @@ function canSteer(turn: ActiveTurn, head: QueuedInput, operatorBatch = false): b
     && turn.canonicalNativeTurnId !== undefined
     && turn.accepted !== undefined
     && turn.accepted.length > 0
-    && (operatorBatch || (codexAppRootCanReceiveSteer(turn.accepted[0].input)
-      && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId))))
+    && (mode === 'operator-batch' || (codexAppRootCanReceiveSteer(turn.accepted[0].input)
+      && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId),
+        mode === 'upgrade-root' || head.codexAppSteerable === true)))
     && (!head.codexAppInput?.steerTargetTurnId || !!turn.accepted[0].clientUserMessageId);
 }
 
@@ -2882,7 +2888,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (tailId !== undefined && !batch) return false;
   const head = batch?.at(-1) ?? queue[0];
   if (!head || (!batch && isHistoryInput(head.replyTurnId)) || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))
-    || !canSteer(turn, head, !!batch)) return false;
+    || !canSteer(turn, head, batch ? 'operator-batch' : undefined)) return false;
   if (head.upgradeSteerToken && (batch || !head.replyTurnId?.startsWith('om_')
       || head.upgradeSteerToken !== upgradeSteerToken(turn))) return false;
   steerAdmitting = true;
