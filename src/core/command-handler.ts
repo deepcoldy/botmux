@@ -10083,6 +10083,8 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
+  // The same Session object survives a Codex thread switch while pages are loading.
+  const expectedRouteRevision = query ? (sourceSession.projectRouteRevision ?? 0) : undefined;
   let threads: CodexAppThreadSummary[];
   try {
     threads = await listCodexAppThreads({
@@ -10105,6 +10107,10 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
+  if (expectedRouteRevision !== undefined && (sourceSession.projectRouteRevision ?? 0) !== expectedRouteRevision) {
+    await sessionReply(rootId, t('cmd.codex_app_adopt.expired', undefined, loc));
+    return;
+  }
   if (query) threads = matchNamedThreads(query, threads);
   if (threads.length === 0) {
     await sessionReply(rootId, t(query ? 'cmd.codex_app_adopt.no_match' : 'cmd.codex_app_adopt.no_threads', undefined, loc));
@@ -10129,7 +10135,7 @@ async function handleCodexAppAdoptCommand(
       return;
     }
     try {
-      await startCodexAppThreadSession(target, ds, deps, larkAppId);
+      await startCodexAppThreadSession(target, ds, deps, larkAppId, expectedRouteRevision);
     } catch (err) {
       // The capability rejection is a user-facing configuration outcome: reply
       // with localized, actionable copy instead of letting handleCommand's
@@ -10215,6 +10221,7 @@ export async function startCodexAppThreadSession(
   ds: DaemonSession,
   deps: CommandHandlerDeps,
   larkAppId?: string,
+  expectedRouteRevision?: number,
 ): Promise<void> {
   if (ds.session.cliInstanceBinding) throw new Error('A bound Codex instance session cannot adopt an external App thread; use a new session');
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -10244,6 +10251,10 @@ export async function startCodexAppThreadSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
+    // A newer adoption can commit between the lookup check and acquiring this gate.
+    if (expectedRouteRevision !== undefined && (current.session.projectRouteRevision ?? 0) !== expectedRouteRevision) {
+      return { status: 'stale' as const, anchor: sessionAnchorId(current) };
+    }
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
@@ -10336,6 +10347,10 @@ export async function startCodexAppThreadSession(
   });
   if (switched.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (switched.status === 'stale') {
+    await sessionReply(switched.anchor, t('cmd.codex_app_adopt.expired', undefined, loc));
     return;
   }
   if (switched.status === 'pending') {

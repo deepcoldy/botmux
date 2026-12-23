@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import type { Session } from '../types.js';
 import type { CodexAppThreadSummary } from './codex-app-threads.js';
 
 export interface NamedAdopt {
@@ -49,6 +50,7 @@ export function matchNamedThreads(query: NamedAdopt, threads: CodexAppThreadSumm
 
 interface Picker {
   id: string;
+  routeRevision: number;
   operator: string;
   query: NamedAdopt;
   titles: Map<string, string | undefined>;
@@ -56,19 +58,24 @@ interface Picker {
 
 // Store only the latest picker per session. Feishu receives an opaque key,
 // never the absolute project path. A stale card must not switch a newer session.
-const pickers = new WeakMap<object, Picker>();
+type PickerSession = Pick<Session, 'projectRouteRevision'>;
+const pickers = new WeakMap<PickerSession, Picker>();
 
 export function rememberNamedPicker(
-  session: object, operator: string, query: NamedAdopt, choices: CodexAppThreadSummary[],
+  session: PickerSession, operator: string, query: NamedAdopt, choices: CodexAppThreadSummary[],
 ): string {
   const id = randomUUID();
-  pickers.set(session, { id, operator, query, titles: new Map(choices.map(c => [c.threadId, c.name])) });
+  pickers.set(session, {
+    id, operator, query,
+    routeRevision: session.projectRouteRevision ?? 0,
+    titles: new Map(choices.map(c => [c.threadId, c.name])),
+  });
   return id;
 }
 
-export function takeNamedPicker(session: object, operator: string, id: string, threadId: string): Picker | undefined {
+export function takeNamedPicker(session: PickerSession, operator: string, id: string, threadId: string): Picker | undefined {
   const picker = pickers.get(session);
   if (!picker || picker.id !== id || picker.operator !== operator || !picker.titles.has(threadId)) return;
   pickers.delete(session);
-  return picker;
+  return picker.routeRevision === (session.projectRouteRevision ?? 0) ? picker : undefined;
 }

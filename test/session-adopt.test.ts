@@ -795,6 +795,38 @@ describe('Adopt card actions', () => {
   });
 
   describe('codex-app thread select', () => {
+    it.each(['before click', 'during lookup'])('rejects a named picker after a newer Codex App adoption (%s)', async timing => {
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex-app' },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const sessions = new Map([[sessionKey(ROOT_ID, APP_ID), ds]]);
+      const deps = makeDeps(sessions);
+      const query = { project: 'demo', cwd: '/demo/workspace', title: 'search' };
+      const old = { threadId: 'old-thread', name: 'Search results', cwd: query.cwd, preview: '' };
+      const pickerId = rememberNamedPicker(ds.session, 'ou_user', query, [old]);
+      const event = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: old.threadId }));
+      Object.assign(event.action.value, { picker_id: pickerId });
+
+      const { startCodexAppThreadSession } = await import('../src/core/command-handler.js');
+      const adoptNewer = () => startCodexAppThreadSession(
+        { ...old, threadId: 'newer-thread' }, ds, { ...deps, getActiveCount: () => 0 }, APP_ID,
+      );
+      if (timing === 'before click') await adoptNewer();
+      vi.mocked(listCodexAppThreads).mockImplementation(async () => {
+        if (timing === 'during lookup') await adoptNewer();
+        return [old];
+      });
+
+      await handleCardAction(event, deps, APP_ID);
+      await flush();
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+      if (timing === 'before click') expect(listCodexAppThreads).not.toHaveBeenCalled();
+    });
+
     it.each(['valid', 'moved', 'renamed', 'wrong operator'])('revalidates a named candidate (%s)', async state => {
       const endpoint = 'unix:///tmp/test-app-server.sock';
       vi.mocked(getBot).mockReturnValue({

@@ -7588,7 +7588,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
     }
     const target = threads.find(t => t.threadId === selected.threadId);
-    if (picker && (!target || target.cwd !== picker.query.cwd || target.name !== picker.titles.get(selected.threadId)
+    if (picker && (picker.routeRevision !== (sourceSession.projectRouteRevision ?? 0)
+      || !target || target.cwd !== picker.query.cwd || target.name !== picker.titles.get(selected.threadId)
       || ds.session.existingAppServerEndpoint || ds.adoptedFrom)) {
       return { toast: { type: 'warning', content: t('cmd.codex_app_adopt.expired', undefined, localeForBot(ds.larkAppId)) } };
     }
@@ -7600,7 +7601,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     const { startCodexAppThreadSession } = await import('../../core/command-handler.js');
     try {
-      await startCodexAppThreadSession(target, ds, { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan }, larkAppId);
+      await startCodexAppThreadSession(target, ds, {
+        activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan,
+      }, larkAppId, picker?.routeRevision);
     } catch (err) {
       // Surface the capability rejection as an error toast instead of letting
       // the card-action ack boundary log-and-empty-ack the click.
