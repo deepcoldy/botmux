@@ -418,6 +418,55 @@ export class TurnReplyCardStore {
     }, { maxWaitMs: 8_000 });
   }
 
+  /** Record that a bridge final card was deterministically rejected by Lark
+   *  (e.g. 230099) and handled outside the unified card (either delivered in
+   *  place as plain text when `delivered=true`, or settled via a permanent
+   *  rejection notice when `delivered=false`).
+   *
+   *  Clears the rejected `finalCard` and pending create/patch payload so a
+   *  subsequent `terminal` or `recover` update neither replays the rejected
+   *  card nor leaves an existing working card stuck forever. When no card was
+   *  created yet (`!record.messageId`), discards `pendingCreate` (safe because
+   *  Lark deterministically rejected it) and retires the unshown display so a
+   *  trailing terminal does not mint an empty card below the fallback message. */
+  async noteRejectedFinalDeliveredExternally(
+    key: TurnReplyCardKey,
+    chatId: string,
+    options: { delivered?: boolean } = {},
+  ): Promise<{ updated: boolean; hadMessageId: boolean; terminal: boolean }> {
+    if (!this.read(key)) return { updated: false, hadMessageId: false, terminal: false };
+    return withFileLock(this.path(key), async () => {
+      const record = this.read(key);
+      if (!record || record.chatId !== chatId || record.finalDelivered || record.withdrawn) {
+        return { updated: false, hadMessageId: !!record?.messageId, terminal: !!record && replyCardIsTerminal(record) };
+      }
+      if (record.finalSource && record.finalSource !== 'bridge') {
+        return { updated: false, hadMessageId: !!record.messageId, terminal: replyCardIsTerminal(record) };
+      }
+      delete record.finalCard;
+      delete record.finalText;
+      delete record.finalSource;
+      delete record.failureFinal;
+      delete record.feedback;
+      delete record.senderPluginId;
+      delete record.pendingPatch;
+      const delivered = options.delivered !== false;
+      if (delivered) record.externalFinal = true;
+      const hadMessageId = !!record.messageId;
+      if (!hadMessageId) {
+        delete record.pendingCreate;
+        delete record.publishPending;
+        delete record.forceRepublish;
+        record.displayRetired = true;
+      } else {
+        record.publishPending = true;
+      }
+      record.updatedAtMs = Date.now();
+      this.write(key, record);
+      return { updated: true, hadMessageId, terminal: replyCardIsTerminal(record) };
+    }, { maxWaitMs: 8_000 });
+  }
+
   async update(key: TurnReplyCardKey, inputEvent: TurnReplyCardEvent | (() => TurnReplyCardEvent), io: TurnReplyCardTransport): Promise<{
     messageId?: string; delivered: boolean; card?: string; record: TurnReplyCardRecord;
   }> {
@@ -834,6 +883,17 @@ export class TurnReplyCardStore {
       // start must not resurrect it, while an unknown POST still needs its
       // original UUID replayed and the resulting card patched to superseded.
       if (record.phase === 'superseded' && !record.messageId && !record.pendingCreate && !record.finalCard) {
+        return { delivered: false, record };
+      }
+      // If a turn's final was already delivered externally (for example, a
+      // rejected initial final card delivered in place as plain text) and no
+      // card was ever created, a trailing terminal must not mint an empty card
+      // below the delivered answer.
+      if (record.externalFinal && !record.messageId && !record.pendingCreate && !record.finalCard
+        && replyCardIsTerminal(record)
+        && !(record.asks ?? []).some(entry => !entry.result && !entry.ask.settled)) {
+        delete record.publishPending;
+        this.write(key, record);
         return { delivered: false, record };
       }
       const requireMessageId = event.kind === 'progress' && event.requireMessageId;
