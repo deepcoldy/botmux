@@ -1,7 +1,40 @@
 import { spawn } from 'node:child_process';
 import type { FeedbackHookRegistration } from './feedback-extension-types.js';
-import { normalizeFeedbackHook } from './feedback-hook-config.js';
+import { hookAllowsChat, normalizeFeedbackHook } from './feedback-hook-config.js';
 import type { FeedbackContext } from './feedback-context.js';
+
+export const HOOK_EVENT_MAX_BYTES = 65536;
+
+export interface HookEventExecution {
+  sessionId?: string;
+  turnId?: string;
+  nativeSessionId?: string;
+  nativeTurnId?: string;
+  topicRootId?: string;
+  cliId?: string;
+  cliVersion?: string;
+  model?: string;
+  reasoningEffort?: string;
+  skillName?: string;
+  skillVersion?: string;
+  workflowId?: string;
+  taskId?: string;
+  parentTaskId?: string;
+  status?: string;
+  durationMs?: number;
+  completedAt?: string;
+}
+
+export interface HookEventFeedback {
+  feedbackId?: string;
+  revision?: number;
+  buttonKey?: string;
+  semantic?: string;
+  supersedesFeedbackId?: string;
+  reasonKey?: string;
+  comment?: string;
+  commentTruncated?: true;
+}
 
 export interface HookEvent {
   schemaVersion: 1;
@@ -12,6 +45,8 @@ export interface HookEvent {
   bot: { appId: string };
   scope: { chatId: string; topicId?: unknown; sourceMessageId?: unknown; subjectId?: unknown };
   action: { id: string } | null;
+  feedback?: HookEventFeedback | null;
+  execution?: HookEventExecution;
   context?: FeedbackContext | null;
   [key: string]: unknown;
 }
@@ -29,16 +64,26 @@ export async function runFeedbackHook(input: {
   const hook = normalizeFeedbackHook(input.hook);
   const result = (outcome: HookResult['outcome'], publicMessage: string): HookResult =>
     ({ schemaVersion: 1, executionId: input.event.executionId, outcome, publicMessage, receiptRefs: [] });
+  const isFeedbackRevised = input.event.type === 'feedback.revised';
+  const validFeedbackRevisedShape = !isFeedbackRevised
+    || (input.event.action === null
+      && typeof input.event.feedback?.buttonKey === 'string'
+      && input.event.feedback.buttonKey.length > 0
+      && input.event.feedback.buttonKey !== '*');
+  const validActionAuthorization = input.event.action !== null
+    ? (!isFeedbackRevised && hook.allowedActionIds.includes(input.event.action.id))
+    : isFeedbackRevised;
   if (!hook.enabled || hook.hostId !== input.hostId || !hook.allowedBotAppIds.includes(input.event.bot.appId)
-    || !hook.allowedChatIds.includes(input.event.scope.chatId)
-    || (input.event.action !== null && !hook.allowedActionIds.includes(input.event.action.id))) {
+    || !hookAllowsChat(hook, input.event.scope.chatId)
+    || !validFeedbackRevisedShape
+    || !validActionAuthorization) {
     return result('blocked', 'Hook is disabled or outside its authorized scope');
   }
   if (Object.keys(input.env).some(name => !(name in hook.envRefs))) return result('blocked', 'Unexpected environment variable');
   if (Object.values(input.env).some(value => typeof value !== 'string' || value.includes('\0') || Buffer.byteLength(value) > 8192)
     || Buffer.byteLength(JSON.stringify(input.env)) > 32768) return result('failed_before_effect', 'Hook environment is invalid');
   const data = JSON.stringify(input.event);
-  if (Buffer.byteLength(data) > 65536) return result('blocked', 'Hook input is too large');
+  if (Buffer.byteLength(data) > HOOK_EVENT_MAX_BYTES) return result('blocked', 'Hook input is too large');
   return new Promise(resolve => {
     let started = false;
     let finished = false;

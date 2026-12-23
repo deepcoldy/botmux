@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -73,6 +74,7 @@ import { freezeCodexCleanupLaunch } from './core/codex-cleanup-launch.js';
 import { FROZEN_NETWORK_POLICY_HINT, hostDnsServers, mergeProtectedHttpEgressNetworkPolicy, networkPolicySupportError, protectedHttpEgressCliSupportError } from './core/sandbox-network-policy.js';
 import { networkProxyLaunchError } from './core/sandbox-network-proxy.js';
 import {
+  PROTECTED_MCP_SECRET_FD_ENV,
   protectedMcpContainmentActive,
   protectedMcpHomeDenyPaths,
   protectedMcpHomePaths,
@@ -485,9 +487,12 @@ import {
 } from './services/bridge-scheduled-anchors.js';
 import {
   ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+  antigravityScheduledFrontierFromState,
   antigravityScheduledRecoveryEntries,
+  antigravityStateFromScheduledFrontier,
   clearAntigravityScheduledRecovery,
   readAntigravityScheduledRecovery,
+  reapplyAntigravityScheduledFireRouting,
   writeAntigravityScheduledRecovery,
   type AntigravityScheduledFireEntry,
   type AntigravityScheduledFrontierEntry,
@@ -880,7 +885,7 @@ import {
   resolveInheritedSpawnGrid,
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
-import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
+import { bridgeSpecFor, cliKeepsExactResumeAcrossRestarts, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
@@ -5954,6 +5959,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
   turn: {
     turnId: string;
     userUuid?: string;
+    nativeTurnId?: string;
     dispatchAttempt?: number;
     isLocal?: boolean;
     isScheduled?: boolean;
@@ -5977,17 +5983,26 @@ function notifyNativeTranscriptConsumedLarkTurn(
         : {}),
     }
     : undefined;
+  const nativeTurnId = turn.nativeTurnId ?? turn.userUuid;
   if (absorbedHost) {
     acknowledgeNativeInputConsumed(
       turn.turnId,
       'claude_transcript_user_record',
       resolvedSessionId,
-      turn.userUuid,
+      nativeTurnId,
       turn.dispatchAttempt,
       absorbedHost,
     );
-  } else if (turn.userUuid) {
-    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid);
+  } else if (turn.dispatchAttempt !== undefined) {
+    acknowledgeNativeInputConsumed(
+      turn.turnId,
+      'claude_transcript_user_record',
+      resolvedSessionId,
+      nativeTurnId,
+      turn.dispatchAttempt,
+    );
+  } else if (nativeTurnId) {
+    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, nativeTurnId);
   } else {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
   }
@@ -17083,19 +17098,28 @@ interface AntigravityFooterTurnBaseline {
   preExistingDaemonCap: number;
   /** Standing `IsDaemon: true` task IDs already recorded when this turn started. */
   daemonIdsAtStart?: readonly string[];
-  /** Subset of `daemonIdsAtStart` launched via `schedule(IsDaemon: true)`
-   *  (seeded into send-mode disk replay so custom cron prompts never retire them). */
+  /** Subset of `daemonIdsAtStart` launched via `schedule(IsDaemon: true)` or
+   *  as a one-shot `schedule(DurationSeconds)` timer. */
   scheduleDaemonIdsAtStart?: readonly string[];
+  /** Subset of `scheduleDaemonIdsAtStart` that are one-shot timers (retire on
+   *  their first wakeup fire in send-mode disk replay). */
+  oneShotScheduleIdsAtStart?: readonly string[];
+  /** Optional `TimerCondition` preemption metadata for `oneShotScheduleIdsAtStart`. */
+  oneShotScheduleTimersAtStart?: readonly NonNullable<AntigravityTranscriptState['oneShotScheduleTimers']>[number][];
   /** Pending daemon kills carried from an earlier turn/interrupt in send mode. */
   pendingDaemonKillsAtStart?: readonly { taskId: string; stepIndex?: number }[];
   /** Surviving subset of `daemonIdsAtStart` proven by send-mode disk replay. */
   observedSurvivingStartDaemonIds?: readonly string[];
-  /** Standing `IsDaemon: true` task IDs proven launched during THIS turn
-   *  (from bridge `currentTurnDaemonTaskIds` once this turn started in the
-   *  bridge, or from send-mode direct disk replay). */
+  /** Standing `IsDaemon: true` / one-shot schedule task IDs proven launched during
+   *  THIS turn (from bridge `currentTurnDaemonTaskIds` once this turn started in
+   *  the bridge, or from send-mode direct disk replay). */
   observedTurnDaemonIds?: readonly string[];
   /** Schedule-daemon IDs observed by send-mode disk replay (carried to next turn). */
   observedScheduleDaemonIds?: readonly string[];
+  /** One-shot schedule timer IDs observed by send-mode disk replay (carried to next turn). */
+  observedOneShotScheduleIds?: readonly string[];
+  /** Optional `TimerCondition` metadata observed by send-mode disk replay. */
+  observedOneShotScheduleTimers?: readonly NonNullable<AntigravityTranscriptState['oneShotScheduleTimers']>[number][];
   /** Pending daemon kills observed by send-mode disk replay (carried to next turn). */
   observedPendingDaemonKills?: readonly { taskId: string; stepIndex?: number }[];
   /** Count of ordinary (non-daemon) command tasks currently tracked pending in
@@ -17115,10 +17139,16 @@ interface AntigravityFooterTurnBaseline {
   /** Last transcript-synced count of tracked ordinary command tasks, used to
    *  absorb transient teardown-lag (transcript settles before TUI repaints). */
   lastObservedTrackedCommands?: number;
+  /** Live one-shot timer IDs at the previous transcript-synced observation.
+   *  Their retirement needs the same footer-drain grace as ordinary commands:
+   *  otherwise a stale timer slot beside a standing cron latches a permanent
+   *  ordinary-task floor before the TUI performs its 2 -> 1 repaint. */
+  lastObservedOneShotScheduleIds?: readonly string[];
   /** Last raw footer task count paired with `lastObservedTrackedCommands`. */
   lastObservedRawForExcess?: number;
-  /** Tracked ordinary command completions still awaiting their matching TUI
-   *  footer decrement so teardown-lag does not falsely latch an excess floor. */
+  /** Tracked ordinary command completions and one-shot timer retirements still
+   *  awaiting their matching TUI footer decrement so teardown-lag does not
+   *  falsely latch an excess floor. */
   pendingTrackedFooterDrains?: number;
   /** Count of structurally-expected daemon launches from the latest unambiguous
    *  all-daemon planner batch whose RUNNING record has not been proven yet
@@ -17225,6 +17255,8 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const bridgeActiveDaemons = bridgeState?.activeDaemonTaskIds ?? [];
   const bridgeScheduleDaemons = bridgeState?.scheduleDaemonTaskIds ?? [];
+  const bridgeOneShotSchedules = bridgeState?.oneShotScheduleTaskIds ?? [];
+  const bridgeOneShotTimers = bridgeState?.oneShotScheduleTimers ?? [];
   const previousSurvivingStart = previous
     ? (previous.observedSurvivingStartDaemonIds !== undefined
       ? previous.observedSurvivingStartDaemonIds
@@ -17242,6 +17274,22 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       ? [...(previous.scheduleDaemonIdsAtStart ?? []), ...(previous.observedScheduleDaemonIds ?? [])]
       : []),
   ])].filter(id => carriedDaemons.includes(id));
+  const carriedOneShotSchedules = [...new Set([
+    ...bridgeOneShotSchedules,
+    ...(!bridgeActive && (!parsedRawCount || count > 0) && previous && previous.cliSpawnGeneration === cliSpawnGeneration
+      ? [...(previous.oneShotScheduleIdsAtStart ?? []), ...(previous.observedOneShotScheduleIds ?? [])]
+      : []),
+  ])].filter(id => carriedScheduleDaemons.includes(id));
+  const carriedOneShotTimers = (bridgeActive
+    ? bridgeOneShotTimers
+    : ((!parsedRawCount || count > 0) && previous && previous.cliSpawnGeneration === cliSpawnGeneration
+      ? (previous.observedOneShotScheduleTimers ?? previous.oneShotScheduleTimersAtStart ?? [])
+      : []))
+    .filter(timer => carriedOneShotSchedules.includes(timer.taskId))
+    .map(timer => ({
+      ...timer,
+      ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+    }));
   const carriedPendingKills = !bridgeActive
     && (!parsedRawCount || count > 0)
     && previous && previous.cliSpawnGeneration === cliSpawnGeneration
@@ -17249,6 +17297,16 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       .filter(entry => carriedDaemons.includes(entry.taskId))
       .map(entry => ({ ...entry }))
     : [];
+  const carryFooterObservation = previous?.cliSpawnGeneration === cliSpawnGeneration ? previous : undefined;
+  // Footer repaint lag is physical CLI-generation evidence, not turn-scoped
+  // ownership. Carry it when a human follow-up replaces the turn baseline before
+  // the matching raw decrement, or the retired timer becomes a permanent floor.
+  const lastObservedOneShotScheduleIds = carryFooterObservation
+    ? [...(carryFooterObservation.lastObservedOneShotScheduleIds
+      ?? carryFooterObservation.observedOneShotScheduleIds
+      ?? carryFooterObservation.oneShotScheduleIdsAtStart
+      ?? [])]
+    : [...carriedOneShotSchedules];
   const accountedAtStart = Math.min(count, carriedDaemons.length);
   if (parsedRawCount) {
     antigravityFooterBackgroundTasks = Math.max(0, count - accountedAtStart)
@@ -17269,6 +17327,15 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     sawIncrease: false,
     ...(carriedDaemons.length ? { daemonIdsAtStart: carriedDaemons } : {}),
     ...(carriedScheduleDaemons.length ? { scheduleDaemonIdsAtStart: carriedScheduleDaemons } : {}),
+    ...(carriedOneShotSchedules.length ? { oneShotScheduleIdsAtStart: carriedOneShotSchedules } : {}),
+    lastObservedOneShotScheduleIds,
+    ...(carryFooterObservation?.lastObservedTrackedCommands !== undefined
+      ? { lastObservedTrackedCommands: carryFooterObservation.lastObservedTrackedCommands } : {}),
+    ...(carryFooterObservation?.lastObservedRawForExcess !== undefined
+      ? { lastObservedRawForExcess: carryFooterObservation.lastObservedRawForExcess } : {}),
+    ...(carryFooterObservation?.pendingTrackedFooterDrains
+      ? { pendingTrackedFooterDrains: carryFooterObservation.pendingTrackedFooterDrains } : {}),
+    ...(carriedOneShotTimers.length ? { oneShotScheduleTimersAtStart: carriedOneShotTimers } : {}),
     ...(carriedPendingKills.length ? { pendingDaemonKillsAtStart: carriedPendingKills } : {}),
   };
 }
@@ -17397,12 +17464,14 @@ function accountedAntigravityFooterDaemons(
     if (baselineMatchesCurrent) {
       if (baseline.untrackedOrdinaryExcessFloor) baseline.untrackedOrdinaryExcessFloor = 0;
       if (baseline.pendingTrackedFooterDrains) baseline.pendingTrackedFooterDrains = 0;
+      baseline.lastObservedOneShotScheduleIds = [];
       baseline.lastObservedRawForExcess = 0;
     }
     return 0;
   }
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const currentBridgeDaemons = bridgeState?.activeDaemonTaskIds ?? [];
+  const currentOneShotSchedules = new Set(bridgeState?.oneShotScheduleTaskIds ?? []);
   // A kill awaiting confirmation may already have dropped the daemon's slot.
   const pendingDaemonKillIds = new Set((bridgeState?.pendingDaemonKills ?? []).map(entry => entry.taskId));
   const currentTurnBridgeDaemons = (bridgeState?.currentTurnDaemonTaskIds ?? [])
@@ -17418,16 +17487,70 @@ function accountedAntigravityFooterDaemons(
     // isReattach lasts for the worker's lifetime, so this branch also covers
     // every later turn written by this worker, not just the restored one.
     // Without a turn baseline a recovered daemon ID may be stale (a dev server
-    // that exited silently), so ordinary daemons get no credit here. A standing
-    // `schedule(IsDaemon: true)` cron cannot exit on its own: it retires only
-    // through a confirmed kill, which the transcript-reconciled state tracks.
-    // Crediting those keeps one scheduled cron from holding every turn of a
-    // reattached worker as working; any footer slot beyond them still holds.
+    // or a one-shot timer that exited silently while detached), so only
+    // standing `schedule(IsDaemon: true)` crons get unconditional reattach
+    // credit. Once this worker has a matching turn baseline, live one-shot
+    // `schedule(DurationSeconds)` timers are also credited (bounded by preCap /
+    // newDaemonCap) so a post-restart turn does not deadlock on a sleeping timer.
     const scheduleDaemons = new Set(bridgeState?.scheduleDaemonTaskIds ?? []);
+    const oneShotSchedules = new Set(bridgeState?.oneShotScheduleTaskIds ?? []);
     const liveCrons = new Set(currentBridgeDaemons.filter(id =>
-      scheduleDaemons.has(id) && !pendingDaemonKillIds.has(id)));
+      scheduleDaemons.has(id) && !oneShotSchedules.has(id) && !pendingDaemonKillIds.has(id)));
+    let liveOneShotCredit = 0;
+    if (baselineMatchesCurrent) {
+      const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
+      const preCap = baseline.preExistingDaemonCap ?? baseline.count;
+      if (bridgeActive) {
+        if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
+        const activeSet = new Set(currentBridgeDaemons);
+        const newTurnIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id =>
+          activeSet.has(id) && !pendingDaemonKillIds.has(id)));
+        // Only pre-existing standing crons occupy pre-turn baseline slots; a cron
+        // launched during THIS turn must not reduce the preCap budget for
+        // pre-existing one-shot timers.
+        const preExistingCrons = [...liveCrons].filter(id => !newTurnIds.has(id)).length;
+        const newCronsInTurn = liveCrons.size - preExistingCrons;
+        const preCapForOneShot = Math.max(0, preCap - preExistingCrons);
+        const newOneShotIds = new Set([...newTurnIds].filter(id => oneShotSchedules.has(id)));
+        const survivingNewRaw = newOneShotIds.size;
+        const survivingNew = baseline.newDaemonCap !== undefined
+          ? Math.min(Math.max(0, baseline.newDaemonCap - newCronsInTurn), survivingNewRaw)
+          : survivingNewRaw;
+        const preExistingOneShotCount = currentBridgeDaemons.filter(id =>
+          oneShotSchedules.has(id) && !newOneShotIds.has(id) && !pendingDaemonKillIds.has(id)).length;
+        liveOneShotCredit = Math.min(preCapForOneShot, preExistingOneShotCount) + survivingNew;
+      } else {
+        const startScheduleIds = new Set(baseline.scheduleDaemonIdsAtStart ?? []);
+        const startOneShots = new Set(baseline.oneShotScheduleIdsAtStart ?? []);
+        const observedScheduleIds = new Set(baseline.observedScheduleDaemonIds ?? []);
+        const observedOneShots = new Set(baseline.observedOneShotScheduleIds ?? []);
+        const survivingStart = baseline.observedSurvivingStartDaemonIds ?? baseline.daemonIdsAtStart ?? [];
+        const preExistingCrons = survivingStart.filter(id =>
+          startScheduleIds.has(id) && !startOneShots.has(id)).length;
+        const preCapForOneShot = Math.max(0, preCap - preExistingCrons);
+        const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
+          ? baseline.observedSurvivingStartDaemonIds.filter(id => startOneShots.has(id)).length
+          : startOneShots.size;
+        const newTurnIds = baseline.observedTurnDaemonIds ?? [];
+        const newCronsInTurn = newTurnIds.filter(id =>
+          observedScheduleIds.has(id) && !observedOneShots.has(id)).length;
+        const survivingNewRaw = newTurnIds.filter(id => observedOneShots.has(id)).length;
+        const survivingNew = baseline.newDaemonCap !== undefined
+          ? Math.min(Math.max(0, baseline.newDaemonCap - newCronsInTurn), survivingNewRaw)
+          : survivingNewRaw;
+        liveOneShotCredit = Math.min(preCapForOneShot, survivingPreExistingRaw) + survivingNew;
+      }
+    } else {
+      // On a reattached worker without a turn baseline, one-shot timers still
+      // have transcript-tracked retirement (single wakeup fire, confirmed kill,
+      // TimerCondition preemption, or global cancel), so live transcript-tracked
+      // one-shot timers remain credited across turns while standing dev servers
+      // stay uncredited.
+      liveOneShotCredit = currentBridgeDaemons.filter(id =>
+        oneShotSchedules.has(id) && !pendingDaemonKillIds.has(id)).length;
+    }
     const scheduledLive = scheduledOwnerLiveDaemonIds();
-    return Math.min(rawFooterTasks, Math.max(liveCrons.size, scheduledLive?.size ?? 0));
+    return Math.min(rawFooterTasks, Math.max(liveCrons.size + liveOneShotCredit, scheduledLive?.size ?? 0));
   }
   if (baselineMatchesCurrent) {
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
@@ -17440,9 +17563,11 @@ function accountedAntigravityFooterDaemons(
     // footer-only ordinary task; send mode gets this from the disk replay
     // baseline field, bridge mode from the drained driver state hints.
     let expectedDaemonLagSlots = 0;
+    let liveOneShotScheduleIds: readonly string[] = [];
     if (bridgeActive) {
       if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
       const activeSet = new Set(currentBridgeDaemons);
+      liveOneShotScheduleIds = currentBridgeDaemons.filter(id => currentOneShotSchedules.has(id));
       const newIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id =>
         activeSet.has(id) && !pendingDaemonKillIds.has(id)));
       const survivingNewRaw = newIds.size;
@@ -17471,15 +17596,16 @@ function accountedAntigravityFooterDaemons(
       }
     } else {
       const startIds = baseline.daemonIdsAtStart ?? [];
-      const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
-        ? baseline.observedSurvivingStartDaemonIds.length
-        : startIds.length;
-      const survivingPreExisting = Math.min(preCap, survivingPreExistingRaw);
+      const survivingStartIds = baseline.observedSurvivingStartDaemonIds ?? startIds;
+      const survivingPreExisting = Math.min(preCap, survivingStartIds.length);
       const survivingNewRaw = baseline.observedTurnDaemonIds?.length ?? 0;
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
+      const observedOneShotIds = new Set(baseline.observedOneShotScheduleIds ?? []);
+      liveOneShotScheduleIds = [...survivingStartIds, ...(baseline.observedTurnDaemonIds ?? [])]
+        .filter(id => observedOneShotIds.has(id));
       trackedCommands = baseline.observedTrackedPendingCommands ?? 0;
       expectedDaemonLagSlots = baseline.pendingExpectedDaemonSlots ?? 0;
     }
@@ -17487,12 +17613,16 @@ function accountedAntigravityFooterDaemons(
       const hasOpenBridgeOwner = bridgeActive
         && typeof codexBridgeQueue?.peek === 'function'
         && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
-      // Track completed ordinary command tasks whose TUI footer decrement has
-      // not painted yet so teardown-lag (transcript settles before footer) does
-      // not falsely latch an excess floor.
+      // Track completed ordinary commands and retired one-shot timers whose TUI
+      // footer decrement has not painted yet. Both can settle in the transcript
+      // one frame before the footer; neither may become a permanent excess floor.
       const prevTracked = baseline.lastObservedTrackedCommands ?? 0;
       const prevRaw = baseline.lastObservedRawForExcess ?? baseline.count;
-      const trackedDrop = Math.max(0, prevTracked - trackedCommands);
+      const liveOneShots = new Set(liveOneShotScheduleIds);
+      const retiredOneShotDrop = (baseline.lastObservedOneShotScheduleIds
+        ?? baseline.oneShotScheduleIdsAtStart
+        ?? []).filter(id => !liveOneShots.has(id)).length;
+      const trackedDrop = Math.max(0, prevTracked - trackedCommands) + retiredOneShotDrop;
       const rawDrop = Math.max(0, prevRaw - rawFooterTasks);
       const maxUnexplained = Math.max(0, rawFooterTasks - baseAccounted - trackedCommands);
       const nextPendingDrains = Math.min(
@@ -17501,6 +17631,7 @@ function accountedAntigravityFooterDaemons(
       );
       baseline.pendingTrackedFooterDrains = nextPendingDrains;
       baseline.lastObservedTrackedCommands = trackedCommands;
+      baseline.lastObservedOneShotScheduleIds = [...liveOneShotScheduleIds];
       baseline.lastObservedRawForExcess = rawFooterTasks;
       // Only slots exceeding accounted daemons + tracked pending commands +
       // pending tracked drains + unambiguously expected late daemon launches
@@ -20525,11 +20656,15 @@ function checkpointAntigravityScheduledRecovery(): void {
         };
       });
       writeAntigravityScheduledRecovery(path, { frontier, openFires });
+      // Current fires are covered by this write; older deferred IDs have already
+      // left the queue after a durable/silent final, so no entry may strand them.
+      codexBridgeQueue.commitScheduledTaskAnchorRetirements();
       return;
     }
 
     if (codexBridgeQueue.scheduledTaskIds().size === 0) {
       if (previous.frontier || previous.openFires.length) clearAntigravityScheduledRecovery(path);
+      codexBridgeQueue.commitScheduledTaskAnchorRetirements();
       return;
     }
     const state = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
@@ -20557,17 +20692,16 @@ function checkpointAntigravityScheduledRecovery(): void {
     scheduledRecoveryMissingFrontierLogged = false;
     const frontier: AntigravityScheduledFrontierEntry = {
       turnId: ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
-      scheduledFrontier: {
-        ...(state.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...new Set(state.activeDaemonTaskIds)] } : {}),
-        ...(state.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...new Set(state.scheduleDaemonTaskIds)] } : {}),
-        ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...new Set(state.ignoredDaemonTaskIds)] } : {}),
-      },
+      scheduledFrontier: antigravityScheduledFrontierFromState(state),
       markTimeMs: Date.now(),
       jsonlPath: codexBridgeRolloutPath,
       offsetAtMark: codexBridgeOffset,
       antigravityCursor: cursor,
     };
     writeAntigravityScheduledRecovery(path, { frontier, openFires: [] });
+    // A surviving cron keeps the sidecar alive, but it must not strand deferred
+    // deletions for timers whose finals already left the queue.
+    codexBridgeQueue.commitScheduledTaskAnchorRetirements();
   } catch (error) {
     log(`Antigravity scheduled recovery checkpoint failed: ${String(error)}`);
   }
@@ -20609,6 +20743,15 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
       ...current,
       activeDaemonTaskIds: [...(scanned.activeDaemonTaskIds ?? [])],
       scheduleDaemonTaskIds: [...(scanned.scheduleDaemonTaskIds ?? [])],
+      ...(scanned.oneShotScheduleTaskIds?.length
+        ? { oneShotScheduleTaskIds: [...scanned.oneShotScheduleTaskIds] } : {}),
+      ...(scanned.oneShotScheduleTimers?.length
+        ? {
+            oneShotScheduleTimers: scanned.oneShotScheduleTimers.map(timer => ({
+              ...timer,
+              ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+            })),
+          } : {}),
       ignoredDaemonTaskIds: [...(scanned.ignoredDaemonTaskIds ?? [])],
       ...(scanned.pendingDaemonKills?.length
         ? { pendingDaemonKills: scanned.pendingDaemonKills.map(entry => ({ ...entry })) } : {}),
@@ -25087,11 +25230,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         // (worker-pool clears ds.usageLimit there) by dropping the tracker's
         // re-emit latch so the next classify() does not re-pin the card.
         usageLimitTracker.noteTurnCompleted('answered');
+        const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
         send({
           type: 'final_output',
           content: fields.content,
           lastUuid,
           turnId: turn.turnId,
+          ...(claudeNativeTurnId ? { nativeTurnId: claudeNativeTurnId } : {}),
           ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
           kind: 'local-turn',
           userText: fields.userText,
@@ -25103,11 +25248,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       const headlessContent = formatHeadlessLocalTurnContent(postText);
       if (!headlessContent) continue;
       usageLimitTracker.noteTurnCompleted('answered');
+      const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
       send({
         type: 'final_output',
         content: headlessContent,
         lastUuid,
         turnId: turn.turnId,
+        ...(claudeNativeTurnId ? { nativeTurnId: claudeNativeTurnId } : {}),
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
         ...(needsInputFinal.needsInput && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
         kind: 'local-turn-headless',
@@ -25167,11 +25314,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (turn.isLocal && zeroPromptTerminalSync() && deferredTerminalTurnStarts.delete(turn)) {
       sendTerminalTurnStarted(turn);
     }
+    const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
     send({
       type: 'final_output',
       content: deliveredText,
       lastUuid,
       turnId: turn.turnId,
+      ...(claudeNativeTurnId ? { nativeTurnId: claudeNativeTurnId } : {}),
       // A built-in scheduled turn has no Lark turn of its own: anchor its reply
       // to the topic captured when its task was created (restored from the
       // durable anchor store after a re-attach). Thread scope ignores this and
@@ -26229,10 +26378,21 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
             if (anchorValid && probeBaseline.transcriptOffset !== undefined) {
               const startIds = probeBaseline.daemonIdsAtStart ?? [];
               const startScheduleIds = probeBaseline.scheduleDaemonIdsAtStart ?? [];
+              const startOneShotIds = probeBaseline.oneShotScheduleIdsAtStart ?? [];
+              const startOneShotTimers = probeBaseline.oneShotScheduleTimersAtStart ?? [];
               const startPendingKills = probeBaseline.pendingDaemonKillsAtStart ?? [];
               const initialReplayState: AntigravityTranscriptState = {
                 ...(startIds.length ? { ignoredDaemonTaskIds: [...startIds], activeDaemonTaskIds: [...startIds] } : {}),
                 ...(startScheduleIds.length ? { scheduleDaemonTaskIds: [...startScheduleIds] } : {}),
+                ...(startOneShotIds.length ? { oneShotScheduleTaskIds: [...startOneShotIds] } : {}),
+                ...(startOneShotTimers.length
+                  ? {
+                      oneShotScheduleTimers: startOneShotTimers.map(timer => ({
+                        ...timer,
+                        ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+                      })),
+                    }
+                  : {}),
                 ...(startPendingKills.length
                   ? { pendingDaemonKills: startPendingKills.map(entry => ({ ...entry })) }
                   : {}),
@@ -26250,6 +26410,15 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
                 }
                 probeBaseline.observedScheduleDaemonIds = replay.state.scheduleDaemonTaskIds?.length
                   ? [...replay.state.scheduleDaemonTaskIds]
+                  : undefined;
+                probeBaseline.observedOneShotScheduleIds = replay.state.oneShotScheduleTaskIds?.length
+                  ? [...replay.state.oneShotScheduleTaskIds]
+                  : undefined;
+                probeBaseline.observedOneShotScheduleTimers = replay.state.oneShotScheduleTimers?.length
+                  ? replay.state.oneShotScheduleTimers.map(timer => ({
+                    ...timer,
+                    ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+                  }))
                   : undefined;
                 probeBaseline.observedPendingDaemonKills = replay.state.pendingDaemonKills?.length
                   ? replay.state.pendingDaemonKills.map(entry => ({ ...entry }))
@@ -27569,12 +27738,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
-        ...(scheduledFrontierEntry?.scheduledFrontier?.activeDaemonTaskIds?.length
-          ? { activeDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.activeDaemonTaskIds] } : {}),
-        ...(scheduledFrontierEntry?.scheduledFrontier?.scheduleDaemonTaskIds?.length
-          ? { scheduleDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.scheduleDaemonTaskIds] } : {}),
-        ...(scheduledFrontierEntry?.scheduledFrontier?.ignoredDaemonTaskIds?.length
-          ? { ignoredDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.ignoredDaemonTaskIds] } : {}),
+        ...antigravityStateFromScheduledFrontier(scheduledFrontierEntry?.scheduledFrontier ?? {}),
       }
       : undefined;
     if (journalPath) structuredBridgeRecoveryAttempted = true;
@@ -27662,6 +27826,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
             live,
             recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids } : undefined,
           );
+          reapplyAntigravityScheduledFireRouting(codexBridgeQueue.peek(), scheduledRecoveryEntries);
           // agy's last reply is held as a provisional final in driver state
           // until a quiet tick confirms it. A turn that finished while no worker
           // was attached (a daemon restart) ends in exactly that state, and the
@@ -32273,6 +32438,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Harvested answer → drop the structured-limit re-emit latch (mirrors
       // the daemon's final_output self-heal; see emitReadyTurns).
       usageLimitTracker.noteTurnCompleted(turnOutcome);
+      const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
       send({
         type: 'final_output',
         ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
@@ -32280,6 +32446,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         ...replyRuntime,
         lastUuid: turn.turnId,
         turnId: turn.turnId,
+        ...(structuredNativeTurnId ? { nativeTurnId: structuredNativeTurnId } : {}),
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
         kind: 'local-turn',
         userText: fields.userText,
@@ -32289,6 +32456,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     usageLimitTracker.noteTurnCompleted(turnOutcome);
     const merged = mergedGatewayTurns.get(turn);
+    const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
     send({
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
@@ -32306,6 +32474,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,
+      ...(structuredNativeTurnId ? { nativeTurnId: structuredNativeTurnId } : {}),
       // Built-in scheduled turns (`scheduled-*`) route back to the originating
       // topic captured at task creation and omit `terminalLocal` (daemon treats
       // `scheduled-*` as non-zeroPromptReply and would drop `terminalLocal`).
@@ -38261,7 +38430,7 @@ function restoreCodexAppAttestedTurn(
       || entry.turnId !== reservations[0].turnId
       || entry.dispatchAttempt !== reservations[0].dispatchAttempt
       || entry.crossChatOrigin
-      || entry.codexAppSteerable !== true || entry.requesterIsBot !== false
+      || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
       || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId) return;
   const caller: TrustedCaller = {
     requestLarkAppId: lastInitConfig.larkAppId, requestUserOpenId: sender, senderType: 'user',
@@ -39462,6 +39631,7 @@ async function handleTrustedCodexAppMarker(
       : receivedAtMs;
     let turnId: string;
     let nativeTurnId: string | undefined;
+    let observedNativeTurnId: string | undefined;
     let replyTurnId: string | undefined;
     let dispatchAttempt: number | undefined;
     let linkRefMode: 'observe' | 'enabled' | undefined;
@@ -39490,6 +39660,7 @@ async function handleTrustedCodexAppMarker(
         dispatchId: codexAppDispatchId,
         handle: codexAppDispatchHandle,
       } = settlement);
+      observedNativeTurnId = nativeTurnId;
       // R4-B4 worker-side defense-in-depth: a superseded settlement is only valid
       // for a steerable exact head that STILL has a successor reservation
       // (remaining > 0). A single forged superseded on the only head would
@@ -39521,7 +39692,7 @@ async function handleTrustedCodexAppMarker(
             entry.dispatchId === prepared[index].dispatchId
             && entry.turnId === prepared[index].turnId
             && entry.dispatchAttempt === prepared[index].dispatchAttempt)
-          && prepared[0].codexAppSteerable === true;
+          && codexAppRootCanReceiveSteer(prepared[0]);
         if (!recoverable) {
           rejectCodexAppControlMarker('steer_superseded final has no proven completion boundary');
           return false;
@@ -39544,6 +39715,9 @@ async function handleTrustedCodexAppMarker(
         && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
         ? payload.dispatchAttempt
         : undefined;
+      const payloadNativeTurnId = typeof payload.nativeTurnId === 'string' && payload.nativeTurnId.trim()
+        ? payload.nativeTurnId.trim()
+        : undefined;
       if (!identity.ok) {
         let reconciledTurnId: string | undefined;
         if (isSteerableAcpRunner) {
@@ -39562,6 +39736,7 @@ async function handleTrustedCodexAppMarker(
             )) {
             reconciledTurnId = matchedQueued.turnId;
             nativeTurnId = markerTurnId;
+            observedNativeTurnId = payloadNativeTurnId;
             dispatchAttempt = matchedQueued.dispatchAttempt;
           } else if (currentBotmuxTurnId && Array.isArray(payload.steeredTurns)) {
             // Case 2: mid-turn `botmux send --response-kind final` already
@@ -39581,6 +39756,7 @@ async function handleTrustedCodexAppMarker(
             if (matchedSteeredCurrent && host?.turnId === markerTurnId && host.dispatchAttempt === markerDispatchAttempt) {
               reconciledTurnId = currentBotmuxTurnId;
               nativeTurnId = markerTurnId;
+              observedNativeTurnId = payloadNativeTurnId;
               dispatchAttempt = currentBotmuxDispatchAttempt;
               onlyloopsReconciledHostTurn = {
                 turnId: markerTurnId,
@@ -39604,6 +39780,7 @@ async function handleTrustedCodexAppMarker(
         turnId = reconciledTurnId;
       } else {
         ({ turnId, nativeTurnId } = identity);
+        observedNativeTurnId = identity.nativeTurnId;
         if (payload.dispatchAttempt !== undefined
             && payload.dispatchAttempt !== currentBotmuxDispatchAttempt) {
           log(
@@ -39802,6 +39979,7 @@ async function handleTrustedCodexAppMarker(
         content: (suppressDelivery || isSuperseded) ? '' : deliverableContent,
         lastUuid: turnId,
         turnId,
+        ...(observedNativeTurnId ? { nativeTurnId: observedNativeTurnId } : {}),
         ...(replyTurnId ? { replyTurnId } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -39871,6 +40049,7 @@ async function handleTrustedCodexAppMarker(
         content: deliverableContent,
         lastUuid: turnId,
         turnId,
+        ...(observedNativeTurnId ? { nativeTurnId: observedNativeTurnId } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
         ...(linkRefMode ? { linkRefMode } : {}),
@@ -39891,6 +40070,7 @@ async function handleTrustedCodexAppMarker(
           content: '',
           lastUuid: turnId,
           turnId,
+          ...(observedNativeTurnId ? { nativeTurnId: observedNativeTurnId } : {}),
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(linkRefMode ? { linkRefMode } : {}),
           suppressDelivery: true,
@@ -44536,7 +44716,7 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || codexAppTurnDispatchQueue.size() !== 1 || !reservation?.codexAppSteerable) return;
   if (entry.turnId !== cap.turnId || entry.turnId !== reservation.turnId || entry.dispatchId !== reservation.dispatchId
       || entry.dispatchAttempt !== undefined || reservation.dispatchAttempt !== undefined || entry.crossChatOrigin
-      || !entry.codexAppSteerable || entry.requesterIsBot !== false
+      || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
       || typeof entry.requesterOpenId !== 'string' || !entry.requesterOpenId.startsWith('ou_')
       || entry.requesterOpenId !== caller.requestUserOpenId) return;
   return cap.token;
@@ -46063,6 +46243,12 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (traexAdmissionWriteCyclePending) {
+        // A terminal can publish ready after the busy entry check while this
+        // drain owns isFlushing. Leave that edge intact for the preferred-model
+        // retry in finally instead of consuming it for an unwritten follow-up.
+        if (!promptReadyAtFlushStart && isPromptReady && admissionHead.turnId
+          && admissionHead.turnId !== currentBotmuxTurnId
+          && traexAutoModelController?.awaitingPreferredModelReset()) break;
         traexAdmissionWriteCyclePending = false;
         beginCliWriteCycle();
       }
@@ -46930,7 +47116,7 @@ async function flushPending(): Promise<void> {
             item.replyTurnId,
             // R4-B4: COPY the frozen steer authorization onto the reservation so a
             // superseded settlement can verify the exact head is a steerable turn.
-            item.codexAppSteerable ? true : undefined,
+            codexAppRootCanReceiveSteer(item) ? true : undefined,
             item.linkRefMode,
           )
         : undefined;
@@ -47213,7 +47399,7 @@ async function flushPending(): Promise<void> {
               {
                 turnId: item.turnId,
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
-                ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
+                ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
               },
             ), recordScheduledHold),
@@ -47402,7 +47588,7 @@ async function flushPending(): Promise<void> {
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
                   ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
-                ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
+                ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
                 ...(submitGuard ? { submitGuard } : {}),
               },
@@ -48618,6 +48804,7 @@ function sendToPty(
     linkRefMode?: 'observe' | 'enabled';
     codexAppDispatchId?: string;
     codexAppSteerable?: true;
+    codexAppReceiveSteer?: true;
     activeTurnSteer?: true;
     steerSenderOpenId?: string;
     queuedActivationToken?: string;
@@ -48668,7 +48855,7 @@ function sendToPty(
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
-    ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+    ...codexAppSteerFields(opts),
     ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
     ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.queuedActivationToken ? { queuedActivationToken: opts.queuedActivationToken } : {}),
@@ -52442,6 +52629,16 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = sandboxMode !== 'off';
+  if (cliAdapter.executesOutsideWorker) {
+    // Provisioning always supplies a policy with the internal FD redaction.
+    const mcp = cfg.protectedMcpPolicy;
+    const hasProtectedMcp = mcp && (mcp.capabilities.length > 0 || mcp.protectedHomePaths.length > 0
+      || mcp.redactEnv.some(key => key !== PROTECTED_MCP_SECRET_FD_ENV));
+    if (sandboxRequested || cfg.readIsolation || hasProtectedMcp || cfg.protectedHttpEgressPolicy
+      || cfg.bytedcliContainment || runtimePlugin || cfg.envPolicy?.mode === 'strict') {
+      throw new Error(`${cliAdapter.id} cannot enforce the worker's execution isolation in its external host`);
+    }
+  }
   if (runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)) {
     // Two execution layers around one CLI conflict (mounts, env, process
     // tree). Refuse rather than silently drop either isolation.
@@ -54013,10 +54210,11 @@ async function spawnCliBody(
   // Shared conversations live on the server. Local transcript probes and fresh fallback do not apply.
   const sharedClient = !!cfg.existingAppServerEndpoint || !!cfg.sharedServer;
   const tier2ForceFresh = effectiveResume && !sharedClient && consecutiveInWorkerRestarts >= 2
-    // A DSH SDK restart must retain its exact native conversation even after
-    // repeated failures (missing history, old SDK, lock contention). Demotion
-    // would discard the persisted id and silently replace the conversation.
-    && cliAdapter.id !== 'dsh'
+    // A DSH/DSH-Web restart must retain its exact native conversation even
+    // after repeated failures (missing history, old SDK, lock contention).
+    // Demotion would discard the persisted id and silently replace the
+    // conversation with a new default Host session.
+    && !cliKeepsExactResumeAcrossRestarts(cliAdapter.id)
     && codexAutoUpgrade?.stage !== 'restoring' && !opts.exactResumeSessionId;
   // Tier 0: see block comment above. The adapter itself drops --resume when
   // the id is missing (its buildArgs starts fresh); demoting HERE keeps
@@ -65559,7 +65757,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
+  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {
@@ -68111,7 +68309,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               // reservation is steerable=false while the daemon ledger head is
               // true, so a legitimate superseded settlement would be rejected and
               // the crash-replay chain wedges.
-              ...(entry.codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+              ...(codexAppRootCanReceiveSteer(entry) ? { codexAppSteerable: true as const } : {}),
             })),
         );
       }
@@ -68428,7 +68626,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             codexAppDispatchId: entry.dispatchId,
             // COPY the frozen steer authorization from the ledger entry; never
             // recompute it on recovery (codex decision A).
-            ...(entry.codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+            ...codexAppSteerFields(entry),
             queuedActivationToken: entry.queuedActivationToken
               ?? (recoveredAcceptedEntries.length === 1
                 ? msg.queuedActivationToken
@@ -68577,7 +68775,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             // fold follow-ups into THIS turn (the runner's canSteer requires the
             // group root — accepted[0] — to be steerable). Without this the first
             // turn of a codex-app session could never absorb a follow-up steer.
-            ...(msg.codexAppSteerable ? { codexAppSteerable: true } : {}),
+            ...codexAppSteerFields(msg),
             ...(initialNativeSessionTitle ? { nativeSessionTitle: initialNativeSessionTitle } : {}),
             enqueuedAt: typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0
               ? msg.enqueuedAt
@@ -69520,7 +69718,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             durablePrimaryInbox: msg.durablePrimaryInbox,
             linkRefMode: msg.linkRefMode,
             codexAppDispatchId: msg.codexAppDispatchId,
-            ...(msg.codexAppSteerable ? { codexAppSteerable: true } : {}),
+            ...codexAppSteerFields(msg),
             ...(msg.activeTurnSteer ? { activeTurnSteer: true } : {}),
             ...(msg.steerSenderOpenId ? { steerSenderOpenId: msg.steerSenderOpenId } : {}),
             ...(msg.atMostOnce ? { atMostOnce: true } : {}),

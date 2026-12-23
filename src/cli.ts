@@ -94,10 +94,13 @@ import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } fro
 import { resumeFailureMessage } from './cli/resume-error.js';
 import {
   advanceAncestorSessionTurn,
+  extractOpencodeSessionIdFromEnv,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
   findAuthenticatedAncestorSessionContext,
-  findLiveAntigravitySharedSessionMarkerContext,
+  findLiveSharedServerSessionMarkerContext,
   resolveSessionContext,
+  resolveAmbientSessionCliId,
+  resolveSharedServerActiveSessionId,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
 } from './core/session-marker.js';
@@ -14168,32 +14171,97 @@ async function cmdSend(
   )
     ? trustedRelayCandidate
     : undefined;
-  // Shared Antigravity Server tool subprocesses run under antigravity-cli-daemon
-  // outside BotMux's tmux pane ancestry. Only when no ancestor marker exists AND
-  // no sandbox/relay/read-isolation gate or parent-verified host relay applies,
-  // resolve the unique live thin-client marker for the conversation's sole
-  // active `agy-connect` session so `originTurnId` / `originDispatchAttempt`
-  // and the turn-send ledger stay authoritative (never exposing `capability`,
-  // bypassing isolation, or letting an unverified `BOTMUX_HOST_RELAY_AUTHORIZED`
-  // env var skip ledger enforcement).
+  // Shared Server tool subprocesses (Antigravity `agy-connect` and OpenCode 2
+  // `opencode serve --service`) run outside BotMux's tmux pane ancestry. Only
+  // when no ancestor marker exists AND no sandbox/relay/read-isolation gate or
+  // parent-verified host relay applies, resolve the unique live thin-client
+  // marker for the native session's sole active Botmux session so
+  // `originTurnId` / `originDispatchAttempt` and the turn-send ledger stay
+  // authoritative (never exposing `capability`, bypassing isolation, or letting
+  // an unverified `BOTMUX_HOST_RELAY_AUTHORIZED` env var skip ledger
+  // enforcement).
+  const sharedServerFallbackEligible = !relayDir && !isolatedSendRequired
+    && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx;
+  const sharedServerIdentity = sharedServerFallbackEligible
+    ? resolveSharedServerActiveSessionId(sendDataDir, process.env)
+    : undefined;
+  const opencodeNativeSessionId = extractOpencodeSessionIdFromEnv(process.env);
+  const ancestorOpencode2Session = opencodeNativeSessionId && ancestorCtx?.sessionId
+    ? sessionsForOrigin.get(ancestorCtx.sessionId)
+    : undefined;
+  const ancestorOpencode2Matches = ancestorOpencode2Session?.cliId === 'opencode2'
+    && ancestorOpencode2Session.cliSessionId === opencodeNativeSessionId;
+  const ambientIdentity = opencodeNativeSessionId && inheritedSessionId
+    && !sharedServerIdentity?.opencode2Matched
+    ? resolveAmbientSessionCliId(sendDataDir, inheritedSessionId)
+    : undefined;
+  const opencode2NativeDecisionRequired = !!opencodeNativeSessionId
+    && (sharedServerIdentity?.opencode2Detected === true
+      || sharedServerIdentity?.conflicted === true
+      || ancestorOpencode2Matches
+      || ambientIdentity?.conflicted
+      || ambientIdentity?.cliId === 'opencode2');
+  // If a binding changes between the early context lookup and this send-time
+  // lookup, never splice the two sessions together. A conflict has no ambient
+  // fallback; otherwise the latest unique hit (or the early matching hit) wins.
+  const nativeAuthoritativeSessionId = opencode2NativeDecisionRequired
+    && !sharedServerIdentity?.conflicted
+    && !ambientIdentity?.conflicted
+    ? sharedServerIdentity?.opencode2Matched
+      ? sharedServerIdentity.opencode2SessionId
+      : ancestorOpencode2Matches ? ancestorCtx?.sessionId : undefined
+    : undefined;
+  // A confirmed or ambiguous OpenCode 2 identity must never fall back to stale
+  // service-start BOTMUX_SESSION_ID for origin or destination. Other CLIs
+  // (including OpenCode v1 with no match or error) retain env fallback.
+  const fallbackEnvSessionId = opencode2NativeDecisionRequired
+    ? undefined
+    : process.env.BOTMUX_SESSION_ID;
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
-    if (relayDir || isolatedSendRequired || relayIsolationDetected || isolatedCapabilityCtx || trustedRelayCtx) {
-      return ancestor;
-    }
-    return findLiveAntigravitySharedSessionMarkerContext(
+    if (!sharedServerFallbackEligible) return ancestor;
+    return findLiveSharedServerSessionMarkerContext(
       sendDataDir,
       inheritedSessionId,
       process.env,
+      sharedServerIdentity,
     );
   };
-  if (!liveMarkerCtx && !relayDir && !isolatedSendRequired && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx) {
-    liveMarkerCtx = findLiveAntigravitySharedSessionMarkerContext(
+  if (!liveMarkerCtx && sharedServerFallbackEligible) {
+    liveMarkerCtx = findLiveSharedServerSessionMarkerContext(
       sendDataDir,
       inheritedSessionId,
       process.env,
+      sharedServerIdentity,
     );
+  }
+  const expectedOpencode2LiveSessionId = sharedServerIdentity
+    && !sharedServerIdentity.lookupFailed
+    && sharedServerIdentity.opencode2Matched
+    ? sharedServerIdentity.opencode2SessionId
+    : !sharedServerIdentity?.conflicted && !ambientIdentity?.conflicted && ancestorOpencode2Matches
+      ? ancestorCtx?.sessionId
+      : undefined;
+  const nativeLiveMarkerSessionId = expectedOpencode2LiveSessionId
+    && liveMarkerCtx?.sessionId === expectedOpencode2LiveSessionId
+    ? expectedOpencode2LiveSessionId
+    : undefined;
+  const inferredSessionId = opencode2NativeDecisionRequired
+    ? (nativeLiveMarkerSessionId ?? nativeAuthoritativeSessionId)
+    : ancestorCtx?.sessionId;
+  if (opencode2NativeDecisionRequired && expectedOpencode2LiveSessionId
+    && liveMarkerCtx?.sessionId && liveMarkerCtx.sessionId !== expectedOpencode2LiveSessionId) {
+    console.error('botmux send refused: OpenCode native session and live marker session disagree');
+    process.exit(2);
+  }
+  if (opencode2NativeDecisionRequired
+    && argValue(rest, '--response-kind') === 'final'
+    && (!nativeLiveMarkerSessionId || !liveMarkerCtx?.turnId)) {
+    // A final must bind the expected native session's fresh live turn. Merely
+    // finding another session's marker cannot authorize a turn-less send.
+    console.error('botmux send refused: OpenCode shared session has no unique live turn marker');
+    process.exit(2);
   }
   // Keep origin authority independent from the requested destination.  In
   // particular, `--session-id <other>` may select where an ordinary Lark turn
@@ -14212,7 +14280,7 @@ async function cmdSend(
     ?? isolatedManagedOriginCtx?.sessionId
     ?? (liveMarkerUnreadable
       ? undefined
-      : ancestorCtx?.sessionId ?? process.env.BOTMUX_SESSION_ID);
+      : inferredSessionId ?? fallbackEnvSessionId);
   const authoritativeOriginTurnCtx = trustedRelayCtx
     ? (trustedRelayCtx.turnId ? trustedRelayCtx : undefined)
     : (liveMarkerCtx?.turnId
@@ -14649,16 +14717,28 @@ async function cmdSend(
 
   const sessionIdSource = sessionIdArg
     ? 'arg'
-    : ancestorCtx?.sessionId
+    : inferredSessionId
       ? 'ancestor'
-      : process.env.BOTMUX_SESSION_ID
+      : fallbackEnvSessionId
         ? 'env'
         : 'none';
-  const sid = sessionIdArg ?? ancestorCtx?.sessionId ?? process.env.BOTMUX_SESSION_ID ?? null;
+  const sid = sessionIdArg ?? inferredSessionId ?? fallbackEnvSessionId ?? null;
   if (!sid) {
     console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
     process.exit(1);
   }
+  // The resident service may also have frozen the starting client's app id.
+  // Pin lookup to the resolved target row's owner instead of that stale hint;
+  // explicit cross-session --session-id keeps its own target's app as well.
+  const sessionLookupEnv = opencode2NativeDecisionRequired
+    ? (() => {
+        const env = { ...process.env };
+        const ownerAppId = sessionsForOrigin.get(sid)?.larkAppId;
+        if (ownerAppId) env.BOTMUX_LARK_APP_ID = ownerAppId;
+        else delete env.BOTMUX_LARK_APP_ID;
+        return env;
+      })()
+    : process.env;
 
   let currentTurnId = originTurnId;
   let s: SessionData | undefined;
@@ -14688,7 +14768,7 @@ async function cmdSend(
 
   if (!s) {
     const cliVersion = resolveCurrentVersion();
-    const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir(), cliVersion });
+    const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir(), cliVersion, env: sessionLookupEnv });
     if (resolved.ok) {
       s = resolved.session as unknown as SessionData;
     } else {
@@ -15453,7 +15533,7 @@ async function cmdSend(
       suppressHook: true,
       beforeWrite: async () => {
         await revalidateIsolatedOrigin();
-        const current = await resolveSessionById(sid, { dataDir: resolveDataDir() });
+        const current = await resolveSessionById(sid, { dataDir: resolveDataDir(), env: sessionLookupEnv });
         const marker = liveMarkerCtx && readSendLiveMarker();
         if (!hasDutyPublishPermission(originTurnId)
           || (liveMarkerCtx && (marker?.turnId !== originTurnId || marker?.dispatchAttempt !== originDispatchAttempt))
@@ -19142,6 +19222,13 @@ async function cmdSend(
       const carriesFeedbackControl = !!feedbackPolicy;
       const deliveryTurnId = currentTurnId ?? `send:${messageId}`;
       const correlationDiscriminator = currentTurnId ? messageId : undefined;
+      let directNativeTurnId: string | undefined;
+      if (currentTurnId && (originDispatchAttempt === undefined || originDispatchAttempt <= 1)) {
+        try {
+          const { readSessionTurnNativeAnchor } = await import('./services/session-turns.js');
+          directNativeTurnId = readSessionTurnNativeAnchor(resolveDataDir(), sid, currentTurnId)?.cliEntryId;
+        } catch { /* best-effort: missing or unreadable session-turns store must not fail delivery bookkeeping */ }
+      }
       let indexError: unknown;
       try {
         const { getSkillFeedbackStore } = await import('./services/skill-feedback-store.js');
@@ -19152,6 +19239,7 @@ async function cmdSend(
           turnId: deliveryTurnId,
           correlationDiscriminator,
           nativeSessionId: s.cliSessionId,
+          ...(directNativeTurnId ? { nativeTurnId: directNativeTurnId } : {}),
           platform: 'lark',
           platformAppId: appId,
           platformMessageId: messageId,

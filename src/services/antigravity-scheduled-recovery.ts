@@ -14,7 +14,10 @@ import {
   writeBridgeTurnJournal,
   type BridgeTurnJournalEntry,
 } from './bridge-turn-journal.js';
-import { isSameAntigravityConversation } from './antigravity-transcript.js';
+import {
+  isSameAntigravityConversation,
+  type AntigravityTranscriptState,
+} from './antigravity-transcript.js';
 
 export type AntigravityScheduledFrontierEntry = BridgeTurnJournalEntry & {
   scheduledFrontier: NonNullable<BridgeTurnJournalEntry['scheduledFrontier']>;
@@ -27,6 +30,84 @@ export type AntigravityScheduledFireEntry = BridgeTurnJournalEntry & {
 export interface AntigravityScheduledRecoverySnapshot {
   frontier?: AntigravityScheduledFrontierEntry;
   openFires: AntigravityScheduledFireEntry[];
+}
+
+type ScheduledFrontierState = NonNullable<BridgeTurnJournalEntry['scheduledFrontier']>;
+type RestoredScheduledDriverState = Pick<AntigravityTranscriptState,
+  'activeDaemonTaskIds' | 'scheduleDaemonTaskIds' | 'oneShotScheduleTaskIds'
+  | 'oneShotScheduleTimers' | 'ignoredDaemonTaskIds'>;
+
+/** Capture all durable daemon metadata at a quiet frontier. In particular,
+ *  `runningStep` and `TimerCondition` are replay semantics, not display data:
+ *  dropping them makes a restored timer survive a precondition that already
+ *  fired while the worker was detached. */
+export function antigravityScheduledFrontierFromState(
+  state: AntigravityTranscriptState,
+): ScheduledFrontierState {
+  const oneShotIds = new Set(state.oneShotScheduleTaskIds ?? []);
+  const oneShotScheduleTimers = (state.oneShotScheduleTimers ?? [])
+    .filter(timer => oneShotIds.has(timer.taskId))
+    .map(timer => ({
+      taskId: timer.taskId,
+      ...(timer.runningStep !== undefined ? { runningStep: timer.runningStep } : {}),
+      ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+    }));
+  return {
+    ...(state.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...new Set(state.activeDaemonTaskIds)] } : {}),
+    ...(state.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...new Set(state.scheduleDaemonTaskIds)] } : {}),
+    ...(oneShotIds.size ? { oneShotScheduleTaskIds: [...oneShotIds] } : {}),
+    ...(oneShotScheduleTimers.length ? { oneShotScheduleTimers } : {}),
+    ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...new Set(state.ignoredDaemonTaskIds)] } : {}),
+  };
+}
+
+/** Restore only the quiet frontier's daemon state; byte/cursor evidence is
+ *  assembled separately by the worker. Timer metadata is filtered to live
+ *  one-shot IDs so malformed or stale sidecar entries cannot retire cron work. */
+export function antigravityStateFromScheduledFrontier(
+  frontier: ScheduledFrontierState,
+): RestoredScheduledDriverState {
+  const oneShotIds = new Set(frontier.oneShotScheduleTaskIds ?? []);
+  const oneShotScheduleTimers = [...new Map((frontier.oneShotScheduleTimers ?? [])
+    .filter(timer => oneShotIds.has(timer.taskId))
+    .map(timer => [timer.taskId, {
+      taskId: timer.taskId,
+      ...(timer.runningStep !== undefined ? { runningStep: timer.runningStep } : {}),
+      ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+    }])).values()];
+  return {
+    ...(frontier.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...new Set(frontier.activeDaemonTaskIds)] } : {}),
+    ...(frontier.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...new Set(frontier.scheduleDaemonTaskIds)] } : {}),
+    ...(oneShotIds.size ? { oneShotScheduleTaskIds: [...oneShotIds] } : {}),
+    ...(oneShotScheduleTimers.length ? { oneShotScheduleTimers } : {}),
+    ...(frontier.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...new Set(frontier.ignoredDaemonTaskIds)] } : {}),
+  };
+}
+
+/** Reapply the exact create-time routing captured with an open fire after its
+ *  wake is replayed. A natural one-shot wake retires and deletes the task anchor
+ *  before its reply is durable, so restoring only the task→anchor sidecar loses
+ *  the very anchor that the open-fire entry preserved. */
+export function reapplyAntigravityScheduledFireRouting(
+  turns: readonly {
+    turnId: string;
+    isScheduled?: boolean;
+    replyAnchorTurnId?: string;
+    replyContextTurnId?: string;
+  }[],
+  entries: readonly BridgeTurnJournalEntry[],
+): void {
+  const scheduledTurns = new Map(turns.filter(turn => turn.isScheduled === true).map(turn => [turn.turnId, turn]));
+  for (const entry of entries) {
+    const fire = entry.scheduledFire;
+    if (!fire || entry.turnId !== `scheduled-${fire.fireId}`) continue;
+    const turn = scheduledTurns.get(entry.turnId);
+    if (!turn) continue;
+    if (fire.replyAnchorTurnId !== undefined) turn.replyAnchorTurnId = fire.replyAnchorTurnId;
+    else delete turn.replyAnchorTurnId;
+    if (fire.replyContextTurnId !== undefined) turn.replyContextTurnId = fire.replyContextTurnId;
+    else delete turn.replyContextTurnId;
+  }
 }
 
 export const ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID = 'scheduled-recovery-frontier';

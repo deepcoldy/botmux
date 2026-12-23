@@ -1888,6 +1888,19 @@ export function buildStreamingCard(
       { action: 'toggle_idle_compact', desired: idleCompact.enabled ? 'off' : 'on', ...actionBase },
     ));
   }
+  const followUpMode = effectiveCliId === 'codex-app' && !adoptMode && cardNonce
+    ? usage?.codexAppFollowUpMode : undefined;
+  if (followUpMode) {
+    const desired = followUpMode.mode === 'steer' ? 'queue' : 'steer';
+    morePanelButtons.push({
+      ...callbackButton(
+        t(followUpMode.groupLocked ? 'card.follow_up.group_locked' : `card.follow_up.switch_from_${followUpMode.mode}`, undefined, locale),
+        'default',
+        { action: 'set_codex_app_follow_up_mode', desired, revision: followUpMode.revision, ...actionBase },
+      ),
+      ...(followUpMode.groupLocked ? { disabled: true } : {}),
+    });
+  }
   // 缓存过期自动压缩（Kimi Code，core/kimi-cache-expiry.ts）：同样随 usage 快照到卡、
   // 跟随「压缩」的隐藏配置，按钮值带目标状态 desired。
   const kimiExpiryCompact = !adoptMode && !hidden.has('compact') ? usage?.kimiCacheExpiryAutoCompact : undefined;
@@ -1921,7 +1934,7 @@ export function buildStreamingCard(
       'terminal',
       'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
-      'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
+      'toggle_idle_compact', 'set_codex_app_follow_up_mode', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
     ];
     const rank = (button: any): number => {

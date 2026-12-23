@@ -44,10 +44,10 @@ export function isFileLockTimeoutError(error: unknown): boolean {
  * the safe receipt — we must not claim the write did not happen. Each code keeps
  * its own wording because the cause differs (lock wait vs state I/O failure).
  */
-const OUTCOME_UNKNOWN_MESSAGE_KEY: Record<string, string> = {
-  lock_timeout: 'cmd.oncall.lock_timeout',
-  state_write_failed: 'cmd.oncall.state_write_unknown',
-};
+const OUTCOME_UNKNOWN_MESSAGE_KEY = new Map<string, string>([
+  ['lock_timeout', 'cmd.oncall.lock_timeout'],
+  ['state_write_failed', 'cmd.oncall.state_write_unknown'],
+]);
 
 /**
  * Format coordinator failures for the chat /oncall commands.
@@ -62,7 +62,7 @@ export function oncallBotMemoryFailureReceipt(
   error: BotMemoryError,
   loc: Locale,
 ): string {
-  const unknownKey = OUTCOME_UNKNOWN_MESSAGE_KEY[error.code];
+  const unknownKey = OUTCOME_UNKNOWN_MESSAGE_KEY.get(error.code);
   if (unknownKey) {
     return t(unknownKey, undefined, loc);
   }

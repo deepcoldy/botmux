@@ -32,11 +32,12 @@ CREATE TABLE IF NOT EXISTS deliveries(
   delivery_id TEXT PRIMARY KEY,response_id TEXT NOT NULL REFERENCES responses,platform TEXT NOT NULL,
   platform_message_id TEXT NOT NULL,platform_app_id TEXT NOT NULL,level TEXT NOT NULL DEFAULT 'L1' CHECK(level IN ('L0','L1','L2')),
   policy_snapshot_json TEXT,base_card_json TEXT,requester_subject_id TEXT,context_json TEXT,created_at TEXT NOT NULL,
-  bot_app_id TEXT,session_id TEXT,turn_id TEXT,native_session_id TEXT,dispatch_attempt INTEGER,chat_id TEXT,
+  bot_app_id TEXT,session_id TEXT,turn_id TEXT,native_session_id TEXT,native_turn_id TEXT,dispatch_attempt INTEGER,chat_id TEXT,
   topic_root_id TEXT,scope TEXT,workflow_id TEXT,task_id TEXT,parent_task_id TEXT,cli_id TEXT,cli_version TEXT,
   model TEXT,reasoning_effort TEXT,skill_name TEXT,skill_version TEXT,card_mode TEXT,status TEXT,duration_ms BIGINT,
   usage_json TEXT,completed_at TEXT,webhook_destinations_json TEXT,correlation_discriminator TEXT NOT NULL DEFAULT '',
   UNIQUE(platform,platform_app_id,platform_message_id));
+ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS native_turn_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS deliveries_correlation_identity ON deliveries(bot_app_id,session_id,turn_id,COALESCE(native_session_id,''),COALESCE(dispatch_attempt,0),correlation_discriminator) WHERE bot_app_id IS NOT NULL AND session_id IS NOT NULL AND turn_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS deliveries_created ON deliveries(created_at,delivery_id);
 CREATE TABLE IF NOT EXISTS feedback_revisions(
@@ -238,7 +239,7 @@ BEGIN
   IF FOUND THEN RETURN previous::jsonb; END IF;
   SELECT * INTO content FROM responses WHERE response_id=delivery.response_id;
   payload:=jsonb_build_object('type','turn.completed','version',1,'eventId',feedback_stable_id('evt',jsonb_build_array(delivery_key,terminal.status)),'time',terminal.completed_at,'status',terminal.status,'deliveryId',delivery_key,'contentHash',content.content_hash);
-  FOREACH field IN ARRAY ARRAY['platform','platform_message_id','platform_app_id','bot_app_id','session_id','turn_id','native_session_id','chat_id','topic_root_id','cli_id','cli_version','model','reasoning_effort','skill_name','skill_version','workflow_id','task_id','parent_task_id'] LOOP
+  FOREACH field IN ARRAY ARRAY['platform','platform_message_id','platform_app_id','bot_app_id','session_id','turn_id','native_session_id','native_turn_id','chat_id','topic_root_id','cli_id','cli_version','model','reasoning_effort','skill_name','skill_version','workflow_id','task_id','parent_task_id'] LOOP
     IF NULLIF(to_jsonb(delivery)->>field,'') IS NOT NULL THEN payload:=payload||feedback_camel_row(jsonb_build_object(field,to_jsonb(delivery)->field)); END IF;
   END LOOP;
   IF content.content_ref<>'' THEN payload:=payload||jsonb_build_object('contentRef',content.content_ref); END IF;
@@ -415,9 +416,10 @@ BEGIN
       INSERT INTO responses(response_id,interaction_id,content_hash,content_ref,created_at) VALUES(response_key,interaction_key,content_hash_value,input->>'contentRef',created_time) ON CONFLICT DO NOTHING;
       row_data:=jsonb_build_object('delivery_id',delivery_key,'response_id',response_key,'platform',input->>'platform','platform_app_id',input->>'platformAppId','platform_message_id',input->>'platformMessageId','level','L1','created_at',created_time,
         'policy_snapshot_json',NULLIF(input->'policy','null'::jsonb)::text,'base_card_json',card::text,'requester_subject_id',input->>'requesterSubjectId','context_json',NULLIF(input->'context','null'::jsonb)::text,'usage_json',NULLIF(input->'usage','null'::jsonb)::text,'webhook_destinations_json',NULLIF(input->'webhookDestinations','null'::jsonb)::text,'correlation_discriminator',COALESCE(input->>'correlationDiscriminator',''));
-      FOREACH field IN ARRAY ARRAY['bot_app_id','session_id','turn_id','native_session_id','dispatch_attempt','chat_id','topic_root_id','scope','workflow_id','task_id','parent_task_id','cli_id','cli_version','model','reasoning_effort','skill_name','skill_version','card_mode','status','duration_ms','completed_at'] LOOP
+      FOREACH field IN ARRAY ARRAY['bot_app_id','session_id','turn_id','native_session_id','native_turn_id','dispatch_attempt','chat_id','topic_root_id','scope','workflow_id','task_id','parent_task_id','cli_id','cli_version','model','reasoning_effort','skill_name','skill_version','card_mode','status','duration_ms','completed_at'] LOOP
         row_data:=row_data||jsonb_build_object(field,input->(SELECT jsonb_object_keys(feedback_camel_row(jsonb_build_object(field,0)))));
       END LOOP;
+      row_data:=row_data||jsonb_build_object('native_turn_id',NULLIF(btrim(COALESCE(row_data->>'native_turn_id','')),''));
       PERFORM feedback_safe_integer(row_data->'duration_ms');
       INSERT INTO deliveries SELECT (jsonb_populate_record(NULL::deliveries,row_data)).* ON CONFLICT DO NOTHING;
       PERFORM feedback_reconcile(p_instance_id,delivery_key);

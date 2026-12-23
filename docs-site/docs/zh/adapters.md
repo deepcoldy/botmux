@@ -72,6 +72,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `seed` | Seed（Claude Code 分支） | `seed` | 本地进程 | ✅ |
 | `relay` | Relay（Seed 新版） | `relay` | 本地进程 | ✅ |
 | `dsh` | DeepSeek Harness（见 [下文](#deepseek-harnessdsh)） | `dsh` | 本地进程（SDK JSON-RPC） | ✅ |
+| `dsh-web` | DeepSeek Harness Web（见 [下文](#deepseek-harness-webdsh-web)） | DSH Web Host | 官方 API Gateway（共享会话） | ✅ |
 | `mir` | Mir CLI（本地 mircli，见 [下文](#mir-cli-与-mcp-bridge)） | `mircli` | 本地进程 | |
 | `mira` | Mira App | 无 | API / 远端 | |
 | `riff` | riff | 无 | 云 Agent（API） | |
@@ -433,6 +434,12 @@ TraeX 机器人可以把 `model` 设成 `auto`，再给一个有序的模型池�
 - 首次进程在提交第一条消息前退出时，重试可以用原先派生的 ID 启动会话。Botmux 需要本地标记证明从未尝试提交，并要求 SDK 明确返回该 ID 不存在。已有记录缺失、损坏或被占用，以及 SDK 不支持恢复时，启动会明确失败。旧版随机 ID 未保存的会话请保留原生记录并新建 Topic。
 - 想用全屏 TUI 而不是 runner：保持 `cliId: "dsh"`，设 `dshRuntime: "tui"`（Dashboard 里也能切）。这时启动的是 `dsh-tui` 命令，模型由 TUI 自己的配置和 `/model` 决定，TUI 自身状态在 `~/.dsh-tui`。
 - 模型调用 `ask_user_question` 时会弹飞书问答卡片。TUI 模式下优先用飞书作答，卡片表示不了的问题回退到原生 TUI。要关掉这个桥接，设 `BOTMUX_DSH_ASK_BRIDGE=0` 后重启会话。
+
+### DeepSeek Harness Web（dsh-web）
+
+给 Bot 选 **DeepSeek Harness Web**（`cliId: "dsh-web"`）后，BotMux 和浏览器都使用同一个 DSH Web Host。「接管终端」打开该会话的 DSH 原生页面，可以在 Web 里继续输入；飞书回复按 BotMux 提交的轮次归属投递。
+
+在 BotMux daemon 环境设置 `BOTMUX_DSH_WEB_URL` 与 `BOTMUX_DSH_WEB_TOKEN_FILE`。BotMux 通过 DSH 官方 Gateway 提交消息、订阅事件。安装[会话导航插件](https://github.com/deepcoldy/botmux/tree/master/examples/dsh-web)并登录 DSH Web 后，即可通过接管按钮打开原会话。模型、工具和凭据由 DSH Host 提供；Host 须能访问会话工作目录。BotMux worker 文件沙盒与读取隔离不适用于这一运行时。
 
 ### Mir CLI 与 MCP Bridge
 

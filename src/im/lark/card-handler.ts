@@ -175,6 +175,8 @@ import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markR
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { nativeSessionWebLink } from '../../core/native-session-web.js';
+import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
@@ -215,7 +217,7 @@ import {
   openLocalCliInIterm,
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from '../../core/session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
@@ -225,6 +227,7 @@ import { setSubstituteEnabledForChat } from '../../services/substitute-chat-togg
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
+import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -824,8 +827,10 @@ async function moveSessionForRecovery(
       candidate => candidate.session.sessionId === targetSessionId
         && candidate.session.status === 'active',
     );
-    if (!current || current !== ds) return 'gone' as const;
-    if (hasProtectedSessionMutationOwnership(current)) return 'pending' as const;
+    if (!current || current !== ds) return { status: 'gone' as const };
+    if (hasProtectedSessionMutationOwnership(current)) {
+      return { status: 'pending' as const, message: sessionMutationBlockedMessage(current, 'switch_repo') };
+    }
     const suspended = !current.adoptedFrom && suspendWorker(current, 'working_dir_changed');
     if (!suspended) killWorker(current);
     repinSessionWorkingDir(current, dirPath);
@@ -834,13 +839,13 @@ async function moveSessionForRecovery(
     markRepoCardConsumed(current, cardToWithdraw);
     current.repoCardMessageId = undefined;
     current.workingDirRecovery = undefined;
-    return 'moved' as const;
+    return { status: 'moved' as const };
   });
-  if (outcome === 'pending') {
-    await sessionReply(rootId, '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。');
+  if (outcome.status === 'pending') {
+    await sessionReply(rootId, outcome.message);
     return false;
   }
-  if (outcome === 'gone') return false;
+  if (outcome.status === 'gone') return false;
   deferRepoCardWithdraw(larkAppId, cardToWithdraw);
   return true;
 }
@@ -927,7 +932,7 @@ export async function commitRepoSelection(
     && hasProtectedSessionMutationOwnership(ds)) {
     await sessionReply(
       rootId,
-      '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。',
+      sessionMutationBlockedMessage(ds, 'switch_repo'),
     );
     return false;
   }
@@ -1227,7 +1232,11 @@ export async function commitRepoSelection(
           return { ok: false as const, error: 'session_replaced' as const };
         }
         if (hasProtectedSessionMutationOwnership(current)) {
-          return { ok: false as const, error: 'dispatch_pending' as const };
+          return {
+            ok: false as const,
+            error: 'dispatch_pending' as const,
+            message: sessionMutationBlockedMessage(current, 'switch_repo'),
+          };
         }
         const closedCard = await buildClosedSessionCardAsync(current, locTarget);
         // Preserve the old card in memory before durable close clears its old
@@ -1311,7 +1320,7 @@ export async function commitRepoSelection(
       if (switched.error === 'dispatch_pending') {
         await sessionReply(
           rootId,
-          '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
+          switched.message ?? sessionMutationBlockedMessage(ds, 'switch_repo'),
         );
       } else if (switched.error === 'close_residual') {
         const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
@@ -1783,6 +1792,12 @@ function menuNoticeCard(markdown: string): string {
   });
 }
 
+function privateTerminalCardUrl(ds: DaemonSession, native: ReturnType<typeof nativeSessionWebLink>): string | undefined {
+  if (native) return native.ok && sendableCardLink(native.url, ds.larkAppId) ? native.url : undefined;
+  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) return buildTerminalUrl(ds, { write: true });
+  return undefined;
+}
+
 /** Privately deliver a writable-terminal link card for the session.
  *  Returns true when the link card was handed off (caller may show a toast). */
 /** 'write-sent': private write-link card delivered (toast).
@@ -1796,7 +1811,8 @@ async function deliverMenuTerminalLink(
 ): Promise<'write-sent' | 'read-sent' | undefined> {
   const effectiveCliId = sessionCliId(ds);
   const loc = localeForBot(ds.larkAppId);
-  if (!sessionSupportsWebTerminal(ds)) {
+  const native = nativeSessionWebLink(ds);
+  if (!native && !sessionSupportsWebTerminal(ds)) {
     const card = menuNoticeCard(t('card.action.terminal_unsupported', undefined, loc));
     await deliverEphemeralOrReply(ds, operatorOpenId, card, 'interactive', () => sessionReply(rootId, card, 'interactive'));
     return undefined;
@@ -1809,7 +1825,7 @@ async function deliverMenuTerminalLink(
   // fallback, which clicks through get_write_link and its own canOperate gate.
   // Riff sessions are excluded: their AIO Sandbox URL is only produced on the
   // write path (their read URL falls back to the local log-view terminal).
-  if (platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
+  if (!native && platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
     const readUrl = readableTerminalUrlFor(ds);
     if (readUrl) {
       const cardJson = buildSessionCard(
@@ -1836,8 +1852,8 @@ async function deliverMenuTerminalLink(
       return 'read-sent';
     }
   }
-  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) {
-    const writeUrl = buildTerminalUrl(ds, { write: true });
+  const writeUrl = privateTerminalCardUrl(ds, native);
+  if (writeUrl) {
     const cardJson = buildSessionCard(
       ds.session.sessionId,
       sessionAnchorId(ds),
@@ -6144,7 +6160,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (actionType === 'get_write_link' && ds && operatorOpenId) {
       const effectiveCliId = sessionCliId(ds);
       const locDs = localeForBot(ds.larkAppId);
-      if (!sessionSupportsWebTerminal(ds)) {
+      const native = nativeSessionWebLink(ds);
+      if (!native && !sessionSupportsWebTerminal(ds)) {
         // Old cards can retain a get_write_link callback and stale port/token
         // fields after the session is restored onto ZMX. This is a permanent
         // backend capability boundary, not a transient startup delay.
@@ -6155,8 +6172,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await deliverEphemeralOrReply(ds, operatorOpenId, unsupportedCard, 'interactive', () => sessionReply(rootId, unsupportedCard, 'interactive'));
         return;
       }
-      if (sessionSupportsWebTerminal(ds) && (ds.riffAccessUrl || (ds.workerPort && ds.workerToken))) {
-        const writeUrl = buildTerminalUrl(ds, { write: true });
+      const writeUrl = privateTerminalCardUrl(ds, native);
+      if (writeUrl) {
         const cardJson = buildSessionCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
@@ -6496,6 +6513,30 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       logToggle({ next, path: 'callback', restored, unavailable });
       try { return JSON.parse(cardJson); } catch { /* fall through */ }
       return;
+    }
+
+    if (actionType === 'set_codex_app_follow_up_mode') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const desired = value?.desired;
+      const revision: unknown = value?.revision;
+      const state = ds ? codexAppFollowUpModeState(ds) : undefined;
+      if (!ds || !larkAppId || ds.larkAppId !== larkAppId || !operatorOpenId || !state
+        || ds.session.status !== 'active' || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || !cardMessageId?.startsWith('om_') || cardMessageId !== ds.streamCardId
+        || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (desired !== 'steer' && desired !== 'queue')
+        || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+        return { toast: { type: 'warning', content: t('card.follow_up.unavailable', undefined, loc) } };
+      }
+      if (state.groupLocked) return { toast: { type: 'warning', content: t('card.follow_up.group_locked', undefined, loc) } };
+      let result;
+      try { result = sessionStore.setCodexAppFollowUpMode(ds.session, desired, revision); }
+      catch {
+        return { toast: { type: 'warning', content: t('card.follow_up.save_failed', undefined, loc) } };
+      }
+      scheduleCardPatch(ds, buildStreamingCardJson(ds), undefined, { userInitiated: true });
+      if (result === 'stale') return { toast: { type: 'warning', content: t('card.follow_up.stale', undefined, loc) } };
+      return { toast: { type: 'success', content: t(`card.follow_up.saved_${desired}`, undefined, loc) } };
     }
 
     // Native header clicks are local to each viewer. Only this explicit

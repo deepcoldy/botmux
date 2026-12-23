@@ -2585,6 +2585,7 @@ function persistRowInner(session: Session, options: {
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
+    session = { ...session, codexAppFollowUpMode: durable.codexAppFollowUpMode };
     // Capacity has a transaction-owned journal. Ordinary whole-row metadata
     // writers cannot erase a wait/reservation or resurrect a released slot.
     if (!executionCapacityWrite) session = { ...session, executionCapacity: durable.executionCapacity };
@@ -3953,6 +3954,7 @@ export function updateSession(session: Session, options: {
   Object.assign(session, row);
   // Object.assign does not remove a key the durable row lacks.
   if (row.modelPin === undefined) delete session.modelPin;
+  if (row.codexAppFollowUpMode === undefined) delete session.codexAppFollowUpMode;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
   if (row.legacyTMatesResidual === undefined) delete session.legacyTMatesResidual;
@@ -3967,6 +3969,45 @@ export function updateSession(session: Session, options: {
   if (row.antigravitySharedOpening === undefined) delete session.antigravitySharedOpening;
   evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
+}
+
+/** Compare the rendered settings revision against the current owned row. */
+export function setCodexAppFollowUpMode(
+  session: Session,
+  mode: NonNullable<Session['codexAppFollowUpMode']>['mode'],
+  expectedRevision: number,
+): 'saved' | 'unchanged' | 'stale' {
+  loadForWrite();
+  const db = ownStore;
+  if (!db) throw new Error('Session store unavailable');
+  const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!hit) return 'stale';
+  const durable = parseSessionRow(hit.row);
+  if (durable.status !== 'active' || durable.chatId !== session.chatId
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)) return 'stale';
+
+  const current = durable.codexAppFollowUpMode;
+  const revision = current?.revision ?? 0;
+  const sameMode = (current?.mode ?? 'steer') === mode;
+  let next = current;
+  let result: 'saved' | 'unchanged' | 'stale' = 'stale';
+  if (expectedRevision === revision && !sameMode) {
+    next = { mode, revision: revision + 1 };
+    durable.codexAppFollowUpMode = next;
+    const write = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
+    if (Number(write.changes) !== 1) return 'stale';
+    result = 'saved';
+  } else if (sameMode && (expectedRevision === revision || expectedRevision === revision - 1)) {
+    // A retry of the last successful click can refresh a card after a failed PATCH.
+    result = 'unchanged';
+  }
+  const cached = sessions.get(session.sessionId);
+  for (const target of [session, cached]) {
+    if (!target) continue;
+    if (next) target.codexAppFollowUpMode = { ...next };
+    else delete target.codexAppFollowUpMode;
+  }
+  return result;
 }
 
 /** Record a private worker observation against the live durable routing row. */
@@ -7558,20 +7599,20 @@ export function findActiveChatScopeSessionsByChat(chatId: string): Session[] {
  * (e.g. `botmux skill` inside doubao's sbox shell) that never receive
  * BOTMUX_SESSION_ID but do carry the native conversation id.
  *
- * Fail-closed: the native id must match exactly ONE active row of the given
- * cliId. Zero matches (unknown id) or several (a native id misbound to two
- * botmux sessions) both return undefined, so the caller never acts on a
- * sibling session. Read errors propagate — the caller decides whether to fail
- * closed rather than have an unreadable peer store silently narrow the result.
+ * The plural form preserves zero / one / multiple matches so shared-service
+ * callers can distinguish an unknown id from an ambiguous binding. The singular
+ * wrapper below keeps the original contract: exactly ONE active row returns its
+ * session id; zero or several return undefined. Read errors propagate — callers
+ * decide whether to fail closed rather than silently narrowing the inventory.
  */
-export function findActiveSessionIdByCliSessionId(opts: {
+export function findActiveSessionIdsByCliSessionId(opts: {
   cliId: string;
   cliSessionId: string;
   dataDir?: string;
   requireSharedServerTransport?: string;
-}): string | undefined {
+}): string[] {
   const cliSessionId = opts.cliSessionId.trim();
-  if (!cliSessionId) return undefined;
+  if (!cliSessionId) return [];
   const caseInsensitive = opts.cliId === 'antigravity';
   const expectedCliSessionId = caseInsensitive ? cliSessionId.toLowerCase() : cliSessionId;
   const dataDir = opts.dataDir ?? config.session.dataDir;
@@ -7585,15 +7626,28 @@ export function findActiveSessionIdByCliSessionId(opts: {
       }
     }
   }
-  if (matches.length !== 1) return undefined;
+  // Preserve duplicate evidence, including duplicate rows for the same BotMux
+  // session id. Transport eligibility is applied only after uniqueness, exactly
+  // as in the legacy singular wrapper below.
+  if (matches.length !== 1) return matches.map(session => session.sessionId);
   const matched = matches[0]!;
   if (
     opts.requireSharedServerTransport !== undefined
     && matched.sharedServer?.transport !== opts.requireSharedServerTransport
   ) {
-    return undefined;
+    return [];
   }
-  return matched.sessionId;
+  return [matched.sessionId];
+}
+
+export function findActiveSessionIdByCliSessionId(opts: {
+  cliId: string;
+  cliSessionId: string;
+  dataDir?: string;
+  requireSharedServerTransport?: string;
+}): string | undefined {
+  const matches = findActiveSessionIdsByCliSessionId(opts);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**

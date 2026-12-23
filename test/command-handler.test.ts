@@ -866,7 +866,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startAntigravitySharedConversationSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { atomcodeResumeTargetExists } from '../src/services/atomcode-sessions.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
@@ -8261,7 +8261,10 @@ describe('handleCommand', () => {
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo 1'), deps, LARK_APP_ID);
 
-      expect(vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join()).toContain('未结算');
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said.join()).toContain('排队');
+      expect(said.join()).toContain('暂不能切换仓库');
+      expect(said.join()).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.pendingRepo).toBe(false);
     });
@@ -8343,13 +8346,205 @@ describe('handleCommand', () => {
 
       const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
       expect(said).toHaveLength(2);
-      // /cd 仍走切换工作目录的旧拦截文案；/restart 改为按实际阻塞属主（这里是
-      // queued_todo）给出区分文案，不再统一误称 Codex App 未结算。
-      expect(said[0]).toContain('未结算');
+      // /cd 与 /restart 均按实际阻塞属主（这里是 queued_todo）给出区分文案，
+      // 不再统一误称 Codex App 未结算。
+      expect(said[0]).toContain('排队');
+      expect(said[0]).toContain('暂不能切换工作目录');
+      expect(said[0]).not.toContain('Codex App');
       expect(said[1]).toContain('排队');
       expect(said[1]).not.toContain('Codex App');
       expect(requestSessionRestart).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it('uses owner-specific refusal wording for /cd and /repo instead of blaming Codex App', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: false,
+        worker: { killed: false } as any,
+        hasHistory: true,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          cliId: 'claude',
+          workingDir: '/tmp',
+          queued: true,
+          queuedPrompt: 'queued prompt',
+          pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'queued prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /home/testuser/project-a'), deps, LARK_APP_ID);
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo /tmp'), deps, LARK_APP_ID);
+
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(2);
+      expect(said[0]).toContain('仓库选择');
+      expect(said[0]).toContain('暂不能切换工作目录');
+      expect(said[0]).not.toContain('Codex App');
+      expect(said[1]).toContain('仓库选择');
+      expect(said[1]).toContain('暂不能切换仓库');
+      expect(said[1]).not.toContain('Codex App');
+      expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it('reports the post-gate blocking owner when /cd loses the race inside withBotTurnMutation', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        worker: null,
+        hasHistory: true,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({ cliId: 'claude' }),
+      });
+      const deps = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      let gateEntered!: () => void;
+      const entered = new Promise<void>(resolve => { gateEntered = resolve; });
+      const peer = withBotTurnMutation(LARK_APP_ID, async () => { gateEntered(); await gateHeld; });
+      await entered;
+
+      const cd = handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /home/testuser/project-a'), deps, LARK_APP_ID);
+      await vi.waitFor(() => expect(existsSync).toHaveBeenCalledWith('/home/testuser/project-a'));
+      ds.session.principalLaneQueuedTurns = [{ turnId: 'om_q1' } as any];
+      releaseGate();
+      await Promise.all([peer, cd]);
+
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('排队中的消息');
+      expect(said[0]).toContain('暂不能切换工作目录');
+      expect(said[0]).not.toContain('Codex App');
+    });
+
+    it('reports the post-gate blocking owner when /repo loses the race inside withBotTurnMutation', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: false,
+        worker: { killed: false } as any,
+        hasHistory: true,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({ cliId: 'claude', workingDir: '/tmp' }),
+      });
+      const deps = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      let gateEntered!: () => void;
+      const entered = new Promise<void>(resolve => { gateEntered = resolve; });
+      const peer = withBotTurnMutation(LARK_APP_ID, async () => {
+        gateEntered();
+        await gateHeld;
+        ds.session.principalLaneQueuedTurns = [{ turnId: 'om_q2' } as any];
+      });
+      await entered;
+
+      const repo = handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo /tmp'), deps, LARK_APP_ID);
+      await Promise.resolve();
+      releaseGate();
+      await Promise.all([peer, repo]);
+
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('排队中的消息');
+      expect(said[0]).toContain('暂不能切换仓库');
+      expect(said[0]).not.toContain('Codex App');
+      expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        label: 'switch_native_thread',
+        expectedAction: '不能切换原生 thread',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startCodexAppThreadSession({
+          threadId: 'codex-thread-id',
+          name: 'Imported Codex thread',
+          preview: 'preview',
+          cwd: '/local/codex-app',
+        }, ds, deps, LARK_APP_ID),
+      },
+      {
+        label: 'adopt_external',
+        expectedAction: '不能切换到外部会话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startAdoptSession({
+          source: 'tmux' as const,
+          tmuxTarget: '0:1.0',
+          cliPid: 4242,
+          sessionId: 'host-cli',
+          cliId: 'claude-code' as const,
+          cwd: '/local/adopt',
+          paneCols: 80,
+          paneRows: 24,
+        }, ds, deps, LARK_APP_ID),
+      },
+      {
+        label: 'import_external',
+        expectedAction: '不能导入外部会话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startResumeImportSession({
+          cliSessionId: 'resume-id-1',
+          cwd: '/local/import',
+          title: 'Imported session',
+          lastActivityAt: 1,
+        }, ds, deps, LARK_APP_ID),
+      },
+      {
+        label: 'switch_antigravity_shared',
+        expectedAction: '不能切换 Antigravity 共享对话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startAntigravitySharedConversationSession({
+          conversationId: 'de944915-f46a-444e-a8e1-70afdd4fb7c4',
+          title: 'Shared Antigravity conversation',
+        }, ds, deps, LARK_APP_ID, {
+          transport: 'agy-connect',
+          serverFile: '/tmp/agy-server.json',
+          home: '/tmp/agy-home',
+        }),
+      },
+    ])('uses owner-specific refusal wording on $label for non-Codex owners and Antigravity creating', async ({ expectedAction, invoke }) => {
+      const queuedDs = makeDaemonSession({
+        pendingRepo: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          cliId: 'claude',
+          workingDir: '/tmp',
+          principalLaneQueuedTurns: [{ turnId: 'om_lane_1' } as any],
+        }),
+      });
+      const queuedDeps = makeDeps(queuedDs);
+      await invoke(queuedDs, queuedDeps);
+
+      const queuedReplies = vi.mocked(queuedDeps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(queuedReplies).toHaveLength(1);
+      expect(queuedReplies[0]).toContain('排队中的消息');
+      expect(queuedReplies[0]).toContain(expectedAction);
+      expect(queuedReplies[0]).not.toContain('Codex App');
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(forkAdoptWorker).not.toHaveBeenCalled();
+      expect(queuedDs.workingDir).toBe('/tmp');
+
+      const creatingDs = makeDaemonSession({
+        pendingRepo: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          cliId: 'antigravity',
+          workingDir: '/tmp',
+          antigravitySharedOpening: { phase: 'creating' } as any,
+        }),
+      });
+      const creatingDeps = makeDeps(creatingDs);
+      await invoke(creatingDs, creatingDeps);
+
+      const creatingReplies = vi.mocked(creatingDeps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(creatingReplies).toHaveLength(1);
+      expect(creatingReplies[0]).toContain('Antigravity 共享对话创建记录');
+      expect(creatingReplies[0]).toContain(expectedAction);
+      expect(creatingReplies[0]).not.toContain('Codex App');
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(forkAdoptWorker).not.toHaveBeenCalled();
+      expect(creatingDs.workingDir).toBe('/tmp');
     });
 
     it('words a normal staged repo picker as a repo choice, not a queued todo', async () => {
