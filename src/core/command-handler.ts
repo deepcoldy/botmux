@@ -138,6 +138,7 @@ import { validateAdoptTarget, adoptTargetKey, adoptTargetLabel, type AdoptableSe
 import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
+import { parseNamedAdopt, matchNamedThreads, rememberNamedPicker } from '../services/codex-named-adopt.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import {
   AgyCliServerClient,
@@ -7851,7 +7852,11 @@ export async function handleCommand(
             await replyNoSession(replyHere, loc);
             break;
           }
-          await handleCodexAppAdoptCommand(adoptArgs, rootId, ds, deps, larkAppId);
+          if (/\s/u.test(adoptArgs) && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+            await sessionReply(rootId, t('card.grant.toast_no_repo_perm', undefined, loc));
+            break;
+          }
+          await handleCodexAppAdoptCommand(adoptArgs, rootId, ds, deps, message.senderId, larkAppId);
           break;
         }
 
@@ -10061,6 +10066,7 @@ async function handleCodexAppAdoptCommand(
   rootId: string,
   ds: DaemonSession,
   deps: CommandHandlerDeps,
+  senderId: string | undefined,
   larkAppId?: string,
 ): Promise<void> {
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -10070,12 +10076,19 @@ async function handleCodexAppAdoptCommand(
   const sourceSession = ds.session;
   const sourceActiveKey = activeSessionKey(ds);
 
+  const byName = /\s/u.test(args);
+  const query = byName ? parseNamedAdopt(args) : undefined;
+  if (byName && !query) {
+    await sessionReply(rootId, t('cmd.codex_app_adopt.invalid_project', undefined, loc));
+    return;
+  }
+
   let threads: CodexAppThreadSummary[];
   try {
     threads = await listCodexAppThreads({
       codexBin: botCfg.cliPathOverride,
       cwd: getSessionWorkingDir(ds),
-      limit: 50,
+      ...(query ? { projectCwd: query.cwd, limit: 100 } : { limit: 50 }),
     });
   } catch (err: any) {
     await sessionReply(rootId, t('cmd.codex_app_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
@@ -10092,13 +10105,25 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
+  if (query) threads = matchNamedThreads(query, threads);
   if (threads.length === 0) {
-    await sessionReply(rootId, t('cmd.codex_app_adopt.no_threads', undefined, loc));
+    await sessionReply(rootId, t(query ? 'cmd.codex_app_adopt.no_match' : 'cmd.codex_app_adopt.no_threads', undefined, loc));
     return;
   }
 
+  if (query && threads.length > 1) {
+    if (threads.length > 50) {
+      await sessionReply(rootId, t('cmd.codex_app_adopt.narrow_search', undefined, loc));
+      return;
+    }
+    if (!senderId) return;
+    const pickerId = rememberNamedPicker(sourceSession, senderId, query, threads);
+    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project });
+    await sessionReply(rootId, card, 'interactive');
+    return;
+  }
   if (args) {
-    const target = threads.find(t => t.threadId === args || t.threadId.startsWith(args));
+    const target = query ? threads[0] : threads.find(t => t.threadId === args || t.threadId.startsWith(args));
     if (!target) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: args }, loc));
       return;

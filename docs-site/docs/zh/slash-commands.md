@@ -282,6 +282,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 |------|------|
 | `/adopt` | 扫描本机 tmux、Zellij、Herdr 和 Orca，弹卡片选择已运行会话，也可以挑本 Bot 同类 CLI 的历史会话恢复；Orca 支持为实验性能力 |
 | `/adopt <target>` | 直接接入指定 tmux / Zellij / Herdr 会话（如 `/adopt 0:2.0`），或填 CLI 自己的会话 ID 恢复历史会话 |
+| `/adopt <项目名> <对话名>` | Codex App 或已有 App Server 可按配置的项目和标题接入对话。项目名含空格时加双引号。多个匹配时从卡片选择。[配置示例](/adopt) |
 | `/adopt orca:<terminal>` | 直接接入指定 Orca 会话（实验性） |
 | `/detach` | 断开本话题与 adopt 会话的桥接（原 CLI 不受影响，`/disconnect` 同义） |
 

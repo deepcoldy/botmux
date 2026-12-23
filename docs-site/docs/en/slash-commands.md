@@ -282,6 +282,7 @@ Notes:
 |------|------|
 | `/adopt` | Scan local tmux, Zellij, Herdr, and Orca sessions and open a picker, which also lists this bot's resumable history sessions of the same CLI; Orca support is experimental |
 | `/adopt <target>` | Directly adopt a specific tmux / Zellij / Herdr session (e.g. `/adopt 0:2.0`), or pass the CLI's own session ID to resume a history session |
+| `/adopt <project> <title>` | Select a conversation by project and title with Codex App or an existing App Server. Quote project names containing spaces. [Configuration](/adopt) |
 | `/adopt orca:<terminal>` | Directly adopt a specific Orca session (experimental) |
 | `/detach` | Disconnect this topic from the adopted session (the original CLI is untouched; `/disconnect` is an alias) |
 
