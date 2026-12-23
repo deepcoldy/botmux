@@ -48744,14 +48744,15 @@ function deliverFinalOutput(
         }
         return ids;
       };
-      const readUnifiedOverflowMessageId = (): string | undefined => {
+      const readUnifiedFallbackRecord = () => {
         try {
           return new TurnReplyCardStore(config.session.dataDir)
-            .read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt))?.overflowMessageId;
+            .read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
         } catch {
           return undefined;
         }
       };
+      const readUnifiedOverflowMessageId = (): string | undefined => readUnifiedFallbackRecord()?.overflowMessageId;
       // Recover an already-started plain-text fallback without retrying the
       // previously refused card first (prevents card+text duplication after a
       // lost acknowledgement or crash recovery).
