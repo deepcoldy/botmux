@@ -4008,6 +4008,59 @@ describe('Lark event dispatcher — durable primary processor', () => {
     runtime.close();
   });
 
+  it('leaves the final card to the durable outbox after the busy-close toast wait expires', async () => {
+    vi.useFakeTimers();
+    let runtime: ReturnType<typeof createLarkEventDispatcherRuntime> | undefined;
+    try {
+      setupBotState({ allowedUsers: [USER_OPEN_ID], cardActionAckTimeoutMs: 500 });
+      const handlers = makeHandlers();
+      const events: string[] = [];
+      const busyCloseToastPrimaryControl = vi.fn(async (_operationId: string, waitMs: number) => {
+        await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+        // The active-card PATCH can win after the bounded read expires but
+        // before the callback ACK; no pending replacement may follow it.
+        events.push('active-card-outbox-delivered');
+        return undefined;
+      });
+      const pendingPrimaryControlCard = vi.fn(async () => {
+        events.push('pending-callback-card-built');
+        return { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'pending' }] } };
+      });
+      runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl: vi.fn(async () => ({ kind: 'inserted' as const })),
+          authorizePrimaryControl: () => true,
+          pendingPrimaryControlCard,
+          busyCloseToastPrimaryControl,
+        },
+      );
+      runtime.connect();
+      const ack = capturedHandlers['card.action.trigger']({
+        event_id: 'evt_busy_timeout_outbox_owns_card',
+        action: { value: { action: 'close', session_id: 'session-primary', root_id: 'om_primary_root' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_primary_lifecycle' },
+      });
+      await vi.advanceTimersByTimeAsync(400);
+      const result = await ack;
+
+      expect(events).toEqual(['active-card-outbox-delivered']);
+      expect(result).toMatchObject({ toast: { type: 'info' } });
+      expect(result.card).toBeUndefined();
+      expect(pendingPrimaryControlCard).not.toHaveBeenCalled();
+      expect(handlers.handleCardAction).not.toHaveBeenCalled();
+    } finally {
+      runtime?.close();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([undefined, 'confirm_busy', 'busy_close_cancel'] as const)(
     'keeps an operator-only private close callback on the direct card handler (marker=%s)',
     async marker => {
@@ -4045,6 +4098,43 @@ describe('Lark event dispatcher — durable primary processor', () => {
       runtime.close();
     },
   );
+
+  it('routes an auxiliary public close through the direct handler in durable primary mode', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = makeHandlers();
+    const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const authorizePrimaryControl = vi.fn(() => true);
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      handlers,
+      'feishu',
+      undefined,
+      {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        enqueuePrimaryControl,
+        authorizePrimaryControl,
+      },
+    );
+    runtime.connect();
+    await capturedHandlers['card.action.trigger']({
+      event_id: 'evt_auxiliary_public_close',
+      action: { value: {
+        action: 'close',
+        session_id: 'session-primary',
+        root_id: 'om_primary_root',
+        auxiliary_card: '1',
+      } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_auxiliary_read_only' },
+    });
+
+    await vi.waitFor(() => expect(handlers.handleCardAction).toHaveBeenCalledOnce());
+    expect(handlers.handleCardAction.mock.calls[0][0].action.value.visibility).toBeUndefined();
+    expect(authorizePrimaryControl).not.toHaveBeenCalled();
+    expect(enqueuePrimaryControl).not.toHaveBeenCalled();
+    runtime.close();
+  });
 
   it('does not repaint a completed lifecycle card on duplicate durable delivery', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });

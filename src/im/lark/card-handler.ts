@@ -1823,7 +1823,8 @@ async function deliverMenuTerminalLink(
         sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
         ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
         sessionCloseBusyNow(ds),
-        'private',
+        undefined,
+        'direct-auxiliary',
       );
       // viewToken is read-only and already present on the in-chat streaming
       // card, so this card needs no private delivery; ephemeral just keeps it

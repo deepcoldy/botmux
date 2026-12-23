@@ -669,6 +669,9 @@ export function buildSessionCard(
   /** Pin operator-only delivery intent onto close callbacks. Public static
    *  fallback cards omit this and remain patchable in place. */
   visibility?: 'private',
+  /** A noncanonical auxiliary card uses the direct close handler. Routing is
+   *  independent of whether close feedback is public or private. */
+  closeRoute?: 'direct-auxiliary',
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const effectiveCliId = cliId ?? 'claude-code';
@@ -712,7 +715,9 @@ export function buildSessionCard(
     actions.push(callbackButton(
       t('card.btn.close_session', undefined, locale),
       'danger',
-      { action: 'close', ...actionBase, ...(closeBusy ? { confirm_busy: '1' } : {}) },
+      { action: 'close', ...actionBase,
+        ...(closeRoute === 'direct-auxiliary' ? { auxiliary_card: '1' } : {}),
+        ...(closeBusy ? { confirm_busy: '1' } : {}) },
       closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
     ));
   }

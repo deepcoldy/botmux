@@ -20,6 +20,7 @@ import {
 } from './durable-coordination.js';
 import {
   durableLarkOutboxMessage,
+  isDiscardedLarkOutboxReceipt,
   parseDurableLarkOutboxRecord,
   type DurableLarkOutboxFallbackTarget,
 } from './durable-lark-outbox.js';
@@ -474,10 +475,14 @@ export function createDurableLarkSessionControlRuntime(
       if (operation?.state === 'completed') {
         if (operationResult?.busyConfirmationRequired !== true
             || typeof operationResult.busyCloseToast !== 'string') return undefined;
-        // Do not claim the card was refreshed before its durable update exists.
+        // A terminal row is not proof of a visible PATCH: deterministic
+        // refusals settle as discarded, and abandoned rows have no Lark receipt.
         const cardOutbox = await boundedRead(() => options.store.readOutbox(cardOutboxMessageId));
         if (cardOutbox === readTimeout) return undefined;
-        if (cardOutbox) return operationResult.busyCloseToast;
+        const receipt = record(cardOutbox?.receipt);
+        if (cardOutbox?.state === 'delivered'
+            && receipt?.provider === 'lark'
+            && !isDiscardedLarkOutboxReceipt(receipt)) return operationResult.busyCloseToast;
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return undefined;

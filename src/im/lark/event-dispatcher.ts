@@ -11913,15 +11913,17 @@ export function createLarkEventDispatcherRuntime(
       logCardActionDiagnostics('dispatcher', data, normalized);
       data = normalized;
       const actionType = cardActionType(data);
-      // Private one-shot snapshots cannot join the public canonical-card
-      // durable lane. Their close clicks use the direct handler both for the
-      // live busy guard/toast and for the native-dialog-confirmed close.
-      const privateSnapshotClose = actionType === 'close'
-        && data?.action?.value?.visibility === 'private';
+      // Private one-shot snapshots and noncanonical auxiliary session cards
+      // cannot join the public canonical-card durable lane. Their close clicks
+      // use the direct handler for the live busy guard/toast and native-dialog-
+      // confirmed close. Auxiliary routing is independent of feedback privacy.
+      const directSessionCardClose = actionType === 'close'
+        && (data?.action?.value?.visibility === 'private'
+          || data?.action?.value?.auxiliary_card === '1');
       if (
         runtimeOptions.enqueuePrimary
         && actionType
-        && !privateSnapshotClose
+        && !directSessionCardClose
         && PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS.has(actionType)
         && (actionType !== 'toggle_display'
           || (data?.action?.value?.visibility !== 'private'
@@ -11968,9 +11970,11 @@ export function createLarkEventDispatcherRuntime(
                 },
               };
             }
-            if (actionType === 'close'
+            const busyCloseToast = actionType === 'close'
                 && !closeBusyAlreadyConfirmed(data?.action?.value)
-                && runtimeOptions.busyCloseToastPrimaryControl) {
+              ? runtimeOptions.busyCloseToastPrimaryControl
+              : undefined;
+            if (busyCloseToast) {
               try {
                 const waitMs = Math.max(
                   0,
@@ -11979,12 +11983,13 @@ export function createLarkEventDispatcherRuntime(
                     - CARD_ACTION_ACK_RESPONSE_HEADROOM_MS,
                 );
                 const content = waitMs > 0
-                  ? await runtimeOptions.busyCloseToastPrimaryControl(eventId, waitMs)
+                  ? await busyCloseToast(eventId, waitMs)
                   : undefined;
                 if (content) return { toast: { type: 'warning', content } };
               } catch (error) {
                 // The durable control remains authoritative. A presentation
-                // read failure falls back to the ordinary pending ACK.
+                // read failure falls back to the generic background ACK without
+                // a card replacement; the final outbox update still converges it.
                 logger.warn(
                   `[card-action] busy-close toast read failed: app=${larkAppId} `
                   + `error=${error instanceof Error ? error.message : String(error)}`,
@@ -11992,16 +11997,21 @@ export function createLarkEventDispatcherRuntime(
               }
             }
             let pendingCard: Record<string, unknown> | undefined;
-            try {
-              pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
-            } catch (error) {
-              // The durable event is already authoritative. A presentation
-              // failure must not turn a safely accepted lifecycle request into
-              // a false rejection; the final outbox update still converges it.
-              logger.warn(
-                `[card-action] durable primary pending card render failed: app=${larkAppId} `
-                + `action=${actionType} error=${error instanceof Error ? error.message : String(error)}`,
-              );
+            // Once the close waited for a final result, its durable outbox owns
+            // the card exclusively. A pending callback card returned afterwards
+            // can overwrite an active/closed PATCH that already won the race.
+            if (!busyCloseToast) {
+              try {
+                pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
+              } catch (error) {
+                // The durable event is already authoritative. A presentation
+                // failure must not turn a safely accepted lifecycle request into
+                // a false rejection; the final outbox update still converges it.
+                logger.warn(
+                  `[card-action] durable primary pending card render failed: app=${larkAppId} `
+                  + `action=${actionType} error=${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
             }
             return {
               toast: {

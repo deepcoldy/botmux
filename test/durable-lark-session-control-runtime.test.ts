@@ -734,19 +734,42 @@ describe('durable Lark session control runtime', () => {
     expect(await store.readOutbox(`control_notice_${firstDigest}`)).toBeUndefined();
 
     const readOutbox = store.readOutbox.bind(store);
-    const outboxSpy = vi.spyOn(store, 'readOutbox').mockImplementation(async id =>
-      id === `control_update_${firstDigest}` ? undefined : readOutbox(id));
+    const cardOutboxId = `control_update_${firstDigest}`;
+    const persistedCardOutbox = await readOutbox(cardOutboxId);
+    expect(persistedCardOutbox?.state).toBe('pending');
+    const outboxSpy = vi.spyOn(store, 'readOutbox');
     vi.useFakeTimers();
     try {
+      for (const candidate of [
+        { state: 'pending' },
+        { state: 'reserved' },
+        { state: 'attempting' },
+        { state: 'ambiguous' },
+        { state: 'delivered', receipt: { provider: 'lark', disposition: 'discarded', reason: 'message_update_expired' } },
+        { state: 'delivered', receipt: { kind: 'abandoned', reason: 'retry window exhausted' } },
+      ] as const) {
+        outboxSpy.mockImplementation(async id =>
+          id === cardOutboxId ? { ...persistedCardOutbox!, ...candidate } : readOutbox(id));
+        const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 50);
+        await vi.advanceTimersByTimeAsync(51);
+        await expect(waiting).resolves.toBeUndefined();
+      }
+      outboxSpy.mockImplementation(async id => id === cardOutboxId ? undefined : readOutbox(id));
       const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 50);
       await vi.advanceTimersByTimeAsync(51);
       await expect(waiting).resolves.toBeUndefined();
     } finally {
       vi.useRealTimers();
-      outboxSpy.mockRestore();
     }
+    outboxSpy.mockImplementation(async id =>
+      id === cardOutboxId ? {
+        ...persistedCardOutbox!,
+        state: 'delivered' as const,
+        receipt: { provider: 'lark', operation: 'update', targetId: 'om_card' },
+      } : readOutbox(id));
     await expect(runtime.busyCloseToastBeforeAck(first.control.operationId))
       .resolves.toContain(t('card.close_busy.refresh_toast', undefined, 'zh'));
+    outboxSpy.mockRestore();
 
     const stuckRead = vi.spyOn(store, 'readControlOperation')
       .mockImplementation(() => new Promise(() => {}));
