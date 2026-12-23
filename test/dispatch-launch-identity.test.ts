@@ -55,6 +55,10 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
       expect(() => resolveDispatchLaunchIdentity(
         botConfig({ cliId, backendType: 'tmux', cliPathOverride: '/bin/true' }), true,
       )).toThrow();
+    } else if (cliId === 'dsh-web') {
+      // The agent runs on the external DSH Web Host; there is no local CLI
+      // executable to attest in the verified host directory.
+      expect(resolve).toThrow(/no local executable/);
     } else {
       expect(resolve()).toMatchObject({ cliId, executable: rawCliExecutable(cliId), backendType: 'tmux' });
     }

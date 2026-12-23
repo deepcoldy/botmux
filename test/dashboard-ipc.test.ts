@@ -8446,6 +8446,37 @@ describe('GET /api/events', () => {
 });
 
 describe('GET /api/sessions/:sessionId/write-link', () => {
+  it('opens the authorized native session for a preferred link', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    vi.stubEnv('BOTMUX_DSH_WEB_URL', 'https://dsh.example/workbench');
+    const session = { sessionId: 's1', cliId: 'dsh-web', cliSessionId: 'session-native' };
+    const spy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({ session } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const pathname = '/api/sessions/s1/write-link';
+      const path = `${pathname}?target=preferred`;
+      expect((await requestJson(handle.port, path)).status).toBe(401);
+      const open = await requestJson(handle.port, path, { headers: trustedHostHeaders('GET', pathname, handle.port) });
+      expect(open.json).toEqual({ ok: true, url: 'https://dsh.example/workbench/botmux-session?botmuxSession=session-native' });
+      const nativeOnly = `${pathname}?target=native`;
+      const headers = trustedHostHeaders('GET', pathname, handle.port);
+      expect((await requestJson(handle.port, nativeOnly, { headers })).json).toEqual(open.json);
+
+      session.cliSessionId = '';
+      const early = await requestJson(handle.port, path, { headers: trustedHostHeaders('GET', pathname, handle.port) });
+      expect(early.status).toBe(409);
+      expect(early.json.error).toBe('native_session_not_ready');
+      session.cliId = 'codex';
+      spy.mockReturnValue({ session, workerPort: 3090, workerToken: 'test-pty-token' } as any);
+      const other = await requestJson(handle.port, nativeOnly, { headers: trustedHostHeaders('GET', pathname, handle.port) });
+      expect(other.status).toBe(409);
+      expect(other.json).toEqual({ ok: false, error: 'terminal_unsupported' });
+    } finally {
+      spy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('returns 401 without a valid loopback-HMAC signature', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });

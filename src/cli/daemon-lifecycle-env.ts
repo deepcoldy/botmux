@@ -37,6 +37,9 @@ export const DAEMON_ENV_KEYS = [
   // Platform-specific discovery belongs in the deployment layer.
   'BOTMUX_TERMINAL_ROUTE_HOST',
   'BOTMUX_TERMINAL_ROUTE_PORT',
+  'BOTMUX_DSH_WEB_URL',
+  'BOTMUX_DSH_WEB_API_URL',
+  'BOTMUX_DSH_WEB_TOKEN_FILE',
   'BOTMUX_DAEMON_IPC_BASE_PORT',
   // Optional loopback port range for hosted lark-cli's per-invocation proxy.
   // Non-secret and consumed in the session runner, so it must survive both the

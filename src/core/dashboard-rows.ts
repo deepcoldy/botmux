@@ -13,6 +13,7 @@ import { sessionWaiting, type SessionWaiting } from './session-waiting.js';
 import type { SessionLastTurn } from './session-task-status.js';
 import type { CodexAppDispatchLedgerEntry, ReplyTargetEntry, Session, StreamStatus } from '../types.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { hasNativeSessionWebLink } from './native-session-web.js';
 import { topicResumeBlockReason } from './topic-session-continuity.js';
 import { basename } from 'node:path';
 import { getTerminalAdvertisedPort } from './terminal-url.js';
@@ -168,6 +169,7 @@ export interface SessionRow extends SessionMessagePreview {
   locked?: boolean;
   ownerOpenId?: string;
   webPort: number | null;
+  nativeSessionWeb?: true;
   /** Owning daemon's advertised reverse-proxy port — WEB_EXTERNAL_PORT + botIndex
    *  when configured, else the bound proxy port (0/undefined if the proxy isn't
    *  up). When set, the terminal is reachable at {host}:{proxyPort}/s/{sessionId}.
@@ -742,6 +744,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // both fresh and restored sessions.
     ownerOpenId: ds.session.ownerOpenId,
     webPort: ds.workerPort ?? null,
+    ...(hasNativeSessionWebLink(ds) ? { nativeSessionWeb: true as const } : {}),
     proxyPort: getTerminalAdvertisedPort() || undefined,
     previewTarget: safeSessionPreviewTarget(ds.session.previewTarget),
     riffAccessUrl: ds.riffAccessUrl,

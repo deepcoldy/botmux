@@ -74,6 +74,7 @@ import { freezeCodexCleanupLaunch } from './core/codex-cleanup-launch.js';
 import { FROZEN_NETWORK_POLICY_HINT, hostDnsServers, mergeProtectedHttpEgressNetworkPolicy, networkPolicySupportError, protectedHttpEgressCliSupportError } from './core/sandbox-network-policy.js';
 import { networkProxyLaunchError } from './core/sandbox-network-proxy.js';
 import {
+  PROTECTED_MCP_SECRET_FD_ENV,
   protectedMcpContainmentActive,
   protectedMcpHomeDenyPaths,
   protectedMcpHomePaths,
@@ -879,7 +880,7 @@ import {
   resolveInheritedSpawnGrid,
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
-import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
+import { bridgeSpecFor, cliKeepsExactResumeAcrossRestarts, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
@@ -52146,6 +52147,16 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = sandboxMode !== 'off';
+  if (cliAdapter.executesOutsideWorker) {
+    // Provisioning always supplies a policy with the internal FD redaction.
+    const mcp = cfg.protectedMcpPolicy;
+    const hasProtectedMcp = mcp && (mcp.capabilities.length > 0 || mcp.protectedHomePaths.length > 0
+      || mcp.redactEnv.some(key => key !== PROTECTED_MCP_SECRET_FD_ENV));
+    if (sandboxRequested || cfg.readIsolation || hasProtectedMcp || cfg.protectedHttpEgressPolicy
+      || cfg.bytedcliContainment || runtimePlugin || cfg.envPolicy?.mode === 'strict') {
+      throw new Error(`${cliAdapter.id} cannot enforce the worker's execution isolation in its external host`);
+    }
+  }
   if (runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)) {
     // Two execution layers around one CLI conflict (mounts, env, process
     // tree). Refuse rather than silently drop either isolation.
@@ -53717,10 +53728,11 @@ async function spawnCliBody(
   // Shared conversations live on the server. Local transcript probes and fresh fallback do not apply.
   const sharedClient = !!cfg.existingAppServerEndpoint || !!cfg.sharedServer;
   const tier2ForceFresh = effectiveResume && !sharedClient && consecutiveInWorkerRestarts >= 2
-    // A DSH SDK restart must retain its exact native conversation even after
-    // repeated failures (missing history, old SDK, lock contention). Demotion
-    // would discard the persisted id and silently replace the conversation.
-    && cliAdapter.id !== 'dsh'
+    // A DSH/DSH-Web restart must retain its exact native conversation even
+    // after repeated failures (missing history, old SDK, lock contention).
+    // Demotion would discard the persisted id and silently replace the
+    // conversation with a new default Host session.
+    && !cliKeepsExactResumeAcrossRestarts(cliAdapter.id)
     && codexAutoUpgrade?.stage !== 'restoring' && !opts.exactResumeSessionId;
   // Tier 0: see block comment above. The adapter itself drops --resume when
   // the id is missing (its buildArgs starts fresh); demoting HERE keeps
@@ -65261,7 +65273,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
+  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {

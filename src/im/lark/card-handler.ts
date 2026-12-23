@@ -175,6 +175,8 @@ import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markR
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { nativeSessionWebLink } from '../../core/native-session-web.js';
+import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
@@ -1790,6 +1792,12 @@ function menuNoticeCard(markdown: string): string {
   });
 }
 
+function privateTerminalCardUrl(ds: DaemonSession, native: ReturnType<typeof nativeSessionWebLink>): string | undefined {
+  if (native) return native.ok && sendableCardLink(native.url, ds.larkAppId) ? native.url : undefined;
+  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) return buildTerminalUrl(ds, { write: true });
+  return undefined;
+}
+
 /** Privately deliver a writable-terminal link card for the session.
  *  Returns true when the link card was handed off (caller may show a toast). */
 /** 'write-sent': private write-link card delivered (toast).
@@ -1803,7 +1811,8 @@ async function deliverMenuTerminalLink(
 ): Promise<'write-sent' | 'read-sent' | undefined> {
   const effectiveCliId = sessionCliId(ds);
   const loc = localeForBot(ds.larkAppId);
-  if (!sessionSupportsWebTerminal(ds)) {
+  const native = nativeSessionWebLink(ds);
+  if (!native && !sessionSupportsWebTerminal(ds)) {
     const card = menuNoticeCard(t('card.action.terminal_unsupported', undefined, loc));
     await deliverEphemeralOrReply(ds, operatorOpenId, card, 'interactive', () => sessionReply(rootId, card, 'interactive'));
     return undefined;
@@ -1816,7 +1825,7 @@ async function deliverMenuTerminalLink(
   // fallback, which clicks through get_write_link and its own canOperate gate.
   // Riff sessions are excluded: their AIO Sandbox URL is only produced on the
   // write path (their read URL falls back to the local log-view terminal).
-  if (platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
+  if (!native && platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
     const readUrl = readableTerminalUrlFor(ds);
     if (readUrl) {
       const cardJson = buildSessionCard(
@@ -1843,8 +1852,8 @@ async function deliverMenuTerminalLink(
       return 'read-sent';
     }
   }
-  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) {
-    const writeUrl = buildTerminalUrl(ds, { write: true });
+  const writeUrl = privateTerminalCardUrl(ds, native);
+  if (writeUrl) {
     const cardJson = buildSessionCard(
       ds.session.sessionId,
       sessionAnchorId(ds),
@@ -6151,7 +6160,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (actionType === 'get_write_link' && ds && operatorOpenId) {
       const effectiveCliId = sessionCliId(ds);
       const locDs = localeForBot(ds.larkAppId);
-      if (!sessionSupportsWebTerminal(ds)) {
+      const native = nativeSessionWebLink(ds);
+      if (!native && !sessionSupportsWebTerminal(ds)) {
         // Old cards can retain a get_write_link callback and stale port/token
         // fields after the session is restored onto ZMX. This is a permanent
         // backend capability boundary, not a transient startup delay.
@@ -6162,8 +6172,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await deliverEphemeralOrReply(ds, operatorOpenId, unsupportedCard, 'interactive', () => sessionReply(rootId, unsupportedCard, 'interactive'));
         return;
       }
-      if (sessionSupportsWebTerminal(ds) && (ds.riffAccessUrl || (ds.workerPort && ds.workerToken))) {
-        const writeUrl = buildTerminalUrl(ds, { write: true });
+      const writeUrl = privateTerminalCardUrl(ds, native);
+      if (writeUrl) {
         const cardJson = buildSessionCard(
           ds.session.sessionId,
           sessionAnchorId(ds),

@@ -60,6 +60,7 @@ export interface WorkbenchSessionRow extends SessionDisplayFields {
   /** Direct native topic AppLink; absent on legacy sessions without `omt_`. */
   feishuThreadLink?: string;
   webPort?: number | null;
+  nativeSessionWeb?: true;
   proxyPort?: number;
   riffAccessUrl?: string;
   preview?: WorkbenchPreviewDescriptor | null;
