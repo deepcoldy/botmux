@@ -271,6 +271,12 @@ export interface CodexPendingTurn {
   sourceSessionId?: string;
   /** Native provider turn id learned from the transcript user event. */
   sourceTurnId?: string;
+  /** Opaque native turn identifier carried as additive observability metadata
+   *  without participating in steer/HOL-drop routing. */
+  nativeTurnId?: string;
+  /** True once a `cli_settled` boundary marker has already been observed for
+   *  this closed turn, preventing a later turn's marker from backfilling it. */
+  settledObserved?: boolean;
   sourceMessageId?: string;
   /** A fresh lifecycle observed while this HOL successor still owns the
    * input. It is only a candidate until a terminal or another user arrives;
@@ -2062,6 +2068,24 @@ export class CodexBridgeQueue {
       return;
     }
     if (ev.kind === 'cli_settled') {
+      // Backfill nativeTurnId from the turn-settled marker ONLY onto the single
+      // most recent active/closed turn, once per turn and within the same
+      // session, so a later turn's marker can never stamp an earlier closed turn.
+      for (let i = this.queue.length - 1; i >= 0; i--) {
+        const candidate = this.queue[i]!;
+        if (!candidate.started && candidate.finalText === undefined) continue;
+        if (candidate.finalText !== undefined && !candidate.settledObserved) {
+          candidate.settledObserved = true;
+          if (
+            ev.nativeTurnId
+            && !candidate.nativeTurnId
+            && (!candidate.sourceSessionId || !ev.sourceSessionId || candidate.sourceSessionId === ev.sourceSessionId)
+          ) {
+            candidate.nativeTurnId = ev.nativeTurnId;
+          }
+        }
+        break;
+      }
       // Queued input is taken up before the CLI settles. A head still held
       // here went back to the editor (abort) or was otherwise dropped, so its
       // normal lease runs again from now.
@@ -2137,6 +2161,9 @@ export class CodexBridgeQueue {
           }
           if (!provisional.sourceTurnId && ev.sourceTurnId) {
             provisional.sourceTurnId = ev.sourceTurnId;
+          }
+          if (!provisional.nativeTurnId && ev.nativeTurnId) {
+            provisional.nativeTurnId = ev.nativeTurnId;
           }
           // Corroboration is the turn's own user record: the same evidence a
           // direct start reports, so in-flight input is not re-delivered to a
@@ -2258,6 +2285,7 @@ export class CodexBridgeQueue {
         next!.taskStartedRollbackAtMs = undefined;
         next!.sourceSessionId = ev.sourceSessionId;
         next!.sourceTurnId = ev.sourceTurnId;
+        if (!next!.nativeTurnId && ev.nativeTurnId) next!.nativeTurnId = ev.nativeTurnId;
         next!.sourceMessageId = ev.sourceMessageId;
         this.rememberNativeUserMessage(ev);
         next!.transcriptStartTimeMs = ev.timestampMs;
@@ -2316,6 +2344,7 @@ export class CodexBridgeQueue {
           transcriptStartTimeMs: ev.timestampMs,
           sourceSessionId: ev.sourceSessionId,
           sourceTurnId: ev.sourceTurnId,
+          ...(ev.nativeTurnId ? { nativeTurnId: ev.nativeTurnId } : {}),
           sourceMessageId: ev.sourceMessageId,
         };
         const insertAt = this.queue.findIndex(t => !t.started);
@@ -2344,6 +2373,7 @@ export class CodexBridgeQueue {
       if (target) {
         if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
         if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
+        if (!target.nativeTurnId && ev.nativeTurnId) target.nativeTurnId = ev.nativeTurnId;
         target.finalText = ev.text;
         target.replyModel = ev.replyModel;
         target.replyReasoningEffort = ev.replyReasoningEffort;
@@ -2379,6 +2409,7 @@ export class CodexBridgeQueue {
       }
       if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
       if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
+      if (!target.nativeTurnId && ev.nativeTurnId) target.nativeTurnId = ev.nativeTurnId;
       // Interrupted Codex turns have no assistant_final. Close with empty text
       // so the worker skips final_output but still publishes the authoritative
       // exact-attempt turn_terminal required by reliable durable delivery.

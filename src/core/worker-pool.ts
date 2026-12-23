@@ -36046,6 +36046,9 @@ function setupWorkerHandlers(
             recordTurnAbsorption(ds, msg.turnId, msg.absorbedIntoTurnId, msg.absorbedIntoDispatchAttempt);
           }
         }
+        if (msg.nativeTurnId && msg.turnId) {
+          rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+        }
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
         if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
@@ -47541,6 +47544,41 @@ function settleDeferredBackgroundReactions(
  *
  * Best-effort: the answer is already delivered, so a persistence failure is
  * logged, never thrown. */
+function turnNativeTurnIdKey(turnId: string, dispatchAttempt?: number): string {
+  return dispatchAttempt !== undefined ? `${turnId}\0${dispatchAttempt}` : turnId;
+}
+
+function rememberTurnNativeTurnId(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt: number | undefined,
+  nativeTurnId: string,
+): void {
+  const trimmed = nativeTurnId.trim();
+  if (!trimmed) return;
+  const map = ds.turnNativeTurnIds ??= new Map<string, string>();
+  const key = turnNativeTurnIdKey(turnId, dispatchAttempt);
+  map.delete(key);
+  map.set(key, trimmed);
+  while (map.size > 128) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function lookupTurnNativeTurnId(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt?: number,
+): string | undefined {
+  const map = ds.turnNativeTurnIds;
+  if (!map) return undefined;
+  if (dispatchAttempt === undefined) return map.get(turnId);
+  return map.get(turnNativeTurnIdKey(turnId, dispatchAttempt))
+    ?? (dispatchAttempt <= 1 ? map.get(turnId) : undefined);
+}
+
 async function persistFinalOutputDelivery(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -47561,12 +47599,14 @@ async function persistFinalOutputDelivery(
     const { getSkillFeedbackStore } = await import('../services/skill-feedback-store.js');
     const feedbackStore = await getSkillFeedbackStore(config.session.dataDir);
     if (await feedbackStore.findDeliveryByPlatformMessage('lark', ds.larkAppId, messageId)) return;
+    const nativeTurnId = msg.nativeTurnId ?? lookupTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt);
     await feedbackStore.recordTurnDelivery({
       botAppId: ds.larkAppId,
       sessionId: ds.session.sessionId,
       turnId: msg.turnId,
       correlationDiscriminator,
       nativeSessionId: msg.sourceHermesSessionId ?? ds.session.cliSessionId,
+      ...(nativeTurnId ? { nativeTurnId } : {}),
       platform: 'lark',
       platformAppId: ds.larkAppId,
       platformMessageId: messageId,

@@ -5948,6 +5948,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
   turn: {
     turnId: string;
     userUuid?: string;
+    nativeTurnId?: string;
     dispatchAttempt?: number;
     isLocal?: boolean;
     isScheduled?: boolean;
@@ -5971,17 +5972,26 @@ function notifyNativeTranscriptConsumedLarkTurn(
         : {}),
     }
     : undefined;
+  const nativeTurnId = turn.nativeTurnId ?? turn.userUuid;
   if (absorbedHost) {
     acknowledgeNativeInputConsumed(
       turn.turnId,
       'claude_transcript_user_record',
       resolvedSessionId,
-      turn.userUuid,
+      nativeTurnId,
       turn.dispatchAttempt,
       absorbedHost,
     );
-  } else if (turn.userUuid) {
-    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, turn.userUuid);
+  } else if (turn.dispatchAttempt !== undefined) {
+    acknowledgeNativeInputConsumed(
+      turn.turnId,
+      'claude_transcript_user_record',
+      resolvedSessionId,
+      nativeTurnId,
+      turn.dispatchAttempt,
+    );
+  } else if (nativeTurnId) {
+    acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId, nativeTurnId);
   } else {
     acknowledgeNativeInputConsumed(turn.turnId, 'claude_transcript_user_record', resolvedSessionId);
   }
@@ -24675,11 +24685,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         // (worker-pool clears ds.usageLimit there) by dropping the tracker's
         // re-emit latch so the next classify() does not re-pin the card.
         usageLimitTracker.noteTurnCompleted('answered');
+        const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
         send({
           type: 'final_output',
           content: fields.content,
           lastUuid,
           turnId: turn.turnId,
+          ...(claudeNativeTurnId ? { nativeTurnId: claudeNativeTurnId } : {}),
           ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
           kind: 'local-turn',
           userText: fields.userText,
@@ -24691,11 +24703,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       const headlessContent = formatHeadlessLocalTurnContent(postText);
       if (!headlessContent) continue;
       usageLimitTracker.noteTurnCompleted('answered');
+      const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
       send({
         type: 'final_output',
         content: headlessContent,
         lastUuid,
         turnId: turn.turnId,
+        ...(claudeNativeTurnId ? { nativeTurnId: claudeNativeTurnId } : {}),
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
         ...(needsInputFinal.needsInput && turn.replyAnchorTurnId ? { replyTurnId: turn.replyAnchorTurnId } : {}),
         kind: 'local-turn-headless',
@@ -24755,11 +24769,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     if (turn.isLocal && zeroPromptTerminalSync() && deferredTerminalTurnStarts.delete(turn)) {
       sendTerminalTurnStarted(turn);
     }
+    const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
     send({
       type: 'final_output',
       content: deliveredText,
       lastUuid,
       turnId: turn.turnId,
+      ...(claudeNativeTurnId ? { nativeTurnId: claudeNativeTurnId } : {}),
       // A built-in scheduled turn has no Lark turn of its own: anchor its reply
       // to the topic captured when its task was created (restored from the
       // durable anchor store after a re-attach). Thread scope ignores this and
@@ -31844,6 +31860,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Harvested answer → drop the structured-limit re-emit latch (mirrors
       // the daemon's final_output self-heal; see emitReadyTurns).
       usageLimitTracker.noteTurnCompleted(turnOutcome);
+      const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
       send({
         type: 'final_output',
         ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
@@ -31851,6 +31868,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         ...replyRuntime,
         lastUuid: turn.turnId,
         turnId: turn.turnId,
+        ...(structuredNativeTurnId ? { nativeTurnId: structuredNativeTurnId } : {}),
         ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
         kind: 'local-turn',
         userText: fields.userText,
@@ -31860,6 +31878,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     usageLimitTracker.noteTurnCompleted(turnOutcome);
     const merged = mergedGatewayTurns.get(turn);
+    const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
     send({
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
@@ -31877,6 +31896,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       ...replyRuntime,
       lastUuid: turn.turnId,
       turnId: turn.turnId,
+      ...(structuredNativeTurnId ? { nativeTurnId: structuredNativeTurnId } : {}),
       // Built-in scheduled turns (`scheduled-*`) route back to the originating
       // topic captured at task creation and omit `terminalLocal` (daemon treats
       // `scheduled-*` as non-zeroPromptReply and would drop `terminalLocal`).
@@ -39373,6 +39393,7 @@ async function handleTrustedCodexAppMarker(
         content: (suppressDelivery || isSuperseded) ? '' : deliverableContent,
         lastUuid: turnId,
         turnId,
+        ...(nativeTurnId ? { nativeTurnId } : {}),
         ...(replyTurnId ? { replyTurnId } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -39442,6 +39463,7 @@ async function handleTrustedCodexAppMarker(
         content: deliverableContent,
         lastUuid: turnId,
         turnId,
+        ...(nativeTurnId ? { nativeTurnId } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
         ...(linkRefMode ? { linkRefMode } : {}),
@@ -39462,6 +39484,7 @@ async function handleTrustedCodexAppMarker(
           content: '',
           lastUuid: turnId,
           turnId,
+          ...(nativeTurnId ? { nativeTurnId } : {}),
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(linkRefMode ? { linkRefMode } : {}),
           suppressDelivery: true,

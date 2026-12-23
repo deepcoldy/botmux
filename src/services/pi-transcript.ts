@@ -108,6 +108,9 @@ export interface PiBridgeEvent {
    *  stay in the session JSONL / Web terminal. */
   terminalErrorSummary?: string;
   sourceSessionId?: string;
+  /** Opaque native turn identifier (opening user message entry id) carried for
+   *  observability correlation without altering bridge queue routing. */
+  nativeTurnId?: string;
 }
 
 /** Pi can finish an answer while still processing the rest of its queue.
@@ -902,7 +905,13 @@ interface PiPendingTurnState {
      *  branch of drainPiTranscript): the turn is still running, so neither the
      *  timeout nor a steered user record may report it. */
     retrying?: boolean;
+    /** Opening user message entry id captured for this turn, if present. */
+    nativeTurnId?: string;
   };
+  /** Opening user message entry id for the currently unsettled turn. Set on the
+   *  first user entry and preserved across mid-turn retries and steers until an
+   *  assistant_final or turn-boundary marker closes the turn. */
+  openingUserEntryId?: string;
   /** Sticky: set once ANY turn-boundary marker is seen on this transcript.
    *  Proves the boundary extension is live for this session, after which the
    *  marker — not a user record — owns the release decision. See the
@@ -943,12 +952,17 @@ function piRecordTimestampMs(obj: any): number {
 /** True when a session record is the turn-boundary marker appended by
  *  `pi-turn-boundary-extension`. Kept structural (not a cast) because the file
  *  is written by another process and may predate the extension. */
-function piTurnBoundaryStopReason(obj: any): { present: boolean; lastStopReason?: string } {
+function piTurnBoundaryStopReason(obj: any): { present: boolean; lastStopReason?: string; nativeTurnId?: string } {
   if (obj?.type !== 'custom' || obj.customType !== PI_TURN_BOUNDARY_CUSTOM_TYPE) {
     return { present: false };
   }
   const raw = obj.data?.lastStopReason;
-  return { present: true, lastStopReason: typeof raw === 'string' ? raw : undefined };
+  const rawNativeTurnId = obj.data?.nativeTurnId;
+  return {
+    present: true,
+    lastStopReason: typeof raw === 'string' ? raw : undefined,
+    nativeTurnId: typeof rawNativeTurnId === 'string' && rawNativeTurnId.trim() ? rawNativeTurnId.trim() : undefined,
+  };
 }
 
 /** Turn a held error into the turn's failure event and clear the hold. The one
@@ -958,16 +972,19 @@ function piTurnBoundaryStopReason(obj: any): { present: boolean; lastStopReason?
 function flushHeldPiError(
   state: PiPendingTurnState,
   sessionId: string | undefined,
+  boundaryNativeTurnId?: string,
 ): PiBridgeEvent[] {
   const held = state.error;
   if (!held) return [];
   state.error = undefined;
+  const nativeTurnId = held.nativeTurnId ?? boundaryNativeTurnId;
   return [{
     uuid: held.uuid,
     timestampMs: held.timestampMs,
     kind: 'assistant_final',
     text: held.text,
     sourceSessionId: sessionId,
+    ...(nativeTurnId ? { nativeTurnId } : {}),
     ...piTerminalOutcome('error', held.errorMessage),
   }];
 }
@@ -1048,11 +1065,13 @@ export function drainPiTranscript(
         kind: 'cli_settled',
         text: '',
         sourceSessionId: sessionId,
+        ...(boundary.nativeTurnId ? { nativeTurnId: boundary.nativeTurnId } : {}),
       });
       // One marker proves the extension is live here; from now on the marker
       // (or the backstop) resolves holds, never a bare user record. Set before
       // the branch below so the session_start announcement counts too.
       pending.markerSeen = true;
+      pending.openingUserEntryId = undefined;
       // A declaration marker (`lastStopReason: null`, written on session_start
       // — including EVERY resume, which re-fires session_start) carries no
       // verdict. It must NEVER be read as "this turn settled cleanly", or a
@@ -1060,7 +1079,7 @@ export function drainPiTranscript(
       // error. Only a marker that actually closes a turn resolves the hold.
       if (boundary.lastStopReason === undefined) continue;
       if (boundary.lastStopReason === PI_TURN_BOUNDARY_STOP_REASON_ERROR) {
-        events.push(...flushHeldPiError(pending, sessionId));
+        events.push(...flushHeldPiError(pending, sessionId, boundary.nativeTurnId));
       } else {
         pending.error = undefined;
       }
@@ -1128,13 +1147,24 @@ export function drainPiTranscript(
       // the marker: the retry re-enters the loop that takes in steering, so
       // this record is a steer. (A worker that re-attached mid-turn has not
       // seen this session's markers yet, so it relies on exactly this.)
-      if (!pending.markerSeen && !pending.error?.retrying) events.push(...flushHeldPiError(pending, sessionId));
+      if (!pending.markerSeen && !pending.error?.retrying) {
+        const flushed = flushHeldPiError(pending, sessionId);
+        if (flushed.length > 0) {
+          events.push(...flushed);
+          pending.openingUserEntryId = undefined;
+        }
+      }
+      const userEntryId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined;
+      if (!pending.openingUserEntryId && userEntryId) {
+        pending.openingUserEntryId = userEntryId;
+      }
       events.push({
         uuid: `${path}:${lineStart}`,
         timestampMs,
         kind: 'user',
         text: content,
         sourceSessionId: sessionId,
+        ...(pending.openingUserEntryId ? { nativeTurnId: pending.openingUserEntryId } : {}),
       });
       continue;
     }
@@ -1214,6 +1244,7 @@ export function drainPiTranscript(
       pending.error = {
         uuid: `${path}:${lineStart}`,
         ...(typeof obj.id === 'string' ? { entryId: obj.id } : {}),
+        ...(pending.openingUserEntryId ? { nativeTurnId: pending.openingUserEntryId } : {}),
         timestampMs,
         text: joinTextContent(obj.message.content),
         errorMessage,
@@ -1239,12 +1270,16 @@ export function drainPiTranscript(
 
     if (!isHardTerminal && !isTextTerminal) continue;
 
+    const nativeTurnId = pending.openingUserEntryId;
+    pending.openingUserEntryId = undefined;
+
     events.push({
       uuid: `${path}:${lineStart}`,
       timestampMs,
       kind: 'assistant_final',
       text: joinTextContent(obj.message.content),
       sourceSessionId: sessionId,
+      ...(nativeTurnId ? { nativeTurnId } : {}),
       ...piTerminalOutcome(stopReason as PiTerminalStopReason, errorMessage),
     });
   }
