@@ -897,6 +897,9 @@ export interface AntigravityEligibilityScreenFailure {
 
 const ANTIGRAVITY_ELIGIBILITY_HEADER_RE = /^⚠(?:️)?[ \t]+Eligibility Check[ \t]*$/;
 const ANTIGRAVITY_ELIGIBILITY_DETAIL_RE = /^[ \t]*⎿[ \t]+Eligibility check failed:[ \t]*(.*)$/i;
+// Only short notice blocks are supported. Longer wrapped details deliberately
+// fail closed: screen text no longer authorizes failure/recovery by itself, and
+// the native log remains the required authority for automatic recovery.
 const ANTIGRAVITY_ELIGIBILITY_SCAN_MAX_ROWS = 8;
 const ANTIGRAVITY_ELIGIBILITY_FOOTER_TAIL_MAX_ROWS = 4;
 

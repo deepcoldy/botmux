@@ -309,6 +309,7 @@ import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { loadFrozenCards, saveFrozenCards } from '../services/frozen-card-store.js';
 import {
+  buildFailedTurnRecord,
   failedTurnDirectFailureProofMatches,
   markRetryAttempt,
   refundRetryAttempt,
@@ -12482,7 +12483,7 @@ export function killWorker(
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
-  ds.antigravityEligibilityRecovery?.cancel();
+  ds.antigravityEligibilityRecovery?.cancel('teardown');
   ds.antigravityEligibilityRecovery = undefined;
   try {
     clearUsageLimitState(ds);
@@ -12606,7 +12607,7 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
-  ds.antigravityEligibilityRecovery?.cancel();
+  ds.antigravityEligibilityRecovery?.cancel('unavailable');
   ds.antigravityEligibilityRecovery = undefined;
   clearUsageLimitState(ds);
   ds.workerReady = false;
@@ -12668,7 +12669,7 @@ function clearTransferWorkerState(
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds, worker);
   ds.antigravityRotation = undefined;
-  ds.antigravityEligibilityRecovery?.cancel();
+  ds.antigravityEligibilityRecovery?.cancel('superseded');
   ds.antigravityEligibilityRecovery = undefined;
   clearUsageLimitState(ds);
   ds.workerReady = false;
@@ -13813,7 +13814,7 @@ export function requestSessionRestart(
   }
   if ((opts.topicEffort || opts.applyModelPinNow) && (isSessionRestartInFlight(ds) || !ds.worker || ds.worker.killed)) return undefined;
   if (observer.source !== 'eligibility_recovery') {
-    ds.antigravityEligibilityRecovery?.cancel();
+    ds.antigravityEligibilityRecovery?.cancel('superseded');
   }
   const start: { failure?: { error: unknown } } = {};
   const cwdMove = opts.updateWorkingDir ? { updateWorkingDir: opts.updateWorkingDir } : {};
@@ -22065,11 +22066,11 @@ export function sendWorkerSessionInput(
   }
   if ((message.type === 'term_action' && (message.key === 'ctrlc' || message.key === 'esc'))
     || message.type === 'raw_input' || message.type === 'inject_command') {
-    ds.antigravityEligibilityRecovery?.cancel();
+    ds.antigravityEligibilityRecovery?.cancel('superseded');
     cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous),
       deploymentContinuationAuthority(ds)?.turnId, true);
   } else if (message.type === 'message') {
-    ds.antigravityEligibilityRecovery?.cancel();
+    ds.antigravityEligibilityRecovery?.cancel('superseded');
     cancelDeploymentContinuation(ds.session, previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
   }
   const controller = controllerForSession(ds);
@@ -23534,8 +23535,13 @@ export function interruptExactWorkerTurn(
 ): Promise<ExactTurnInterruptResult> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve({ ok: false, reason: 'no_worker' });
-  if (!modelRemoval && ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(turnId)) {
-    return Promise.resolve({ ok: true, confirmation: 'interrupt_delivered' });
+  if (!modelRemoval && ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(turnId, 'superseded')) {
+    try {
+      worker.send({ type: 'antigravity_eligibility_recovery_cancel', turnId } satisfies DaemonToWorker);
+      return Promise.resolve({ ok: true, confirmation: 'interrupt_delivered' });
+    } catch {
+      return Promise.resolve({ ok: false, reason: 'delivery_failed' });
+    }
   }
   const controller = controllerForSession(ds);
   const currentRuntime = controller?.currentRuntime();
@@ -23709,9 +23715,14 @@ export function cancelQueuedWorkerTurn(
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve('no_worker');
   const markCancelled = pendingCancellation(ds, turnId);
-  if (ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(turnId)) {
+  if (ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(turnId, 'superseded')) {
     if (markCancelled?.()) publishWaitingStateChange(ds);
-    return Promise.resolve('queued_removed');
+    try {
+      worker.send({ type: 'antigravity_eligibility_recovery_cancel', turnId } satisfies DaemonToWorker);
+      return Promise.resolve('queued_removed');
+    } catch {
+      return Promise.resolve('delivery_failed');
+    }
   }
   const requestId = randomUUID();
   return new Promise(resolve => {
@@ -35710,6 +35721,9 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored native_input_consumed from stale worker generation`);
           break;
         }
+        if (msg.turnId) {
+          ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
+        }
         // Native proof upgrades the phase, but a submitted turn is still owned
         // work until its terminal: reclaim must wait for that boundary too.
         if (msg.absorbedIntoTurnId && msg.absorbedIntoTurnId !== msg.turnId) {
@@ -37529,6 +37543,16 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'antigravity_eligibility_recovery_cancel': {
+        if (!ownsLifecycleMutation() || ds.worker !== worker) break;
+        const recovery = ds.antigravityEligibilityRecovery;
+        recovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
+        if (msg.originTurnId && msg.originTurnId !== msg.turnId) {
+          recovery?.cancelIfMatchingTurn(msg.originTurnId, 'authoritative_evidence');
+        }
+        break;
+      }
+
       case 'antigravity_eligibility_recovery': {
         if (!ownsLifecycleMutation() || ds.worker !== worker) break;
         const effectiveCliId = sessionCliId(ds, getBot(ds.larkAppId).config);
@@ -37538,9 +37562,8 @@ function setupWorkerHandlers(
         const recovery = ds.antigravityEligibilityRecovery ??= new AntigravityEligibilityDaemonRecovery();
 
         const capturedTurnId = msg.turnId;
-        const canReplayCapturedTurn = Boolean(
-          msg.replayEligible
-          && capturedTurnId
+        const captureInputAvailable = Boolean(
+          capturedTurnId
           && ds.lastCliInputTurnId === capturedTurnId
           && ds.lastCliInput?.trim(),
         );
@@ -37553,7 +37576,14 @@ function setupWorkerHandlers(
         const capturedLocalImages = ds.session.lastCliInputTurnId === capturedTurnId && ds.session.lastLocalImages?.length
           ? [...ds.session.lastLocalImages]
           : undefined;
-        const capturedPayload = canReplayCapturedTurn
+        const capturedCaller = capturedTurnId
+          ? failedTurnCaller(ds, capturedTurnId, { includeRecordedCaller: true })
+            ?? (ds.activeInteractiveTurn?.turnId === capturedTurnId ? ds.activeInteractiveTurn.caller : undefined)
+          : undefined;
+        // Capture replay AND retry-compensation facts independently. noReplay and
+        // durable turns still need an exact failed-turn record if their promised
+        // restart is cancelled or fails.
+        const capturedPayload = captureInputAvailable
           ? {
               sourceTurnId: capturedTurnId,
               cliInput: ds.lastCliInput!,
@@ -37562,7 +37592,13 @@ function setupWorkerHandlers(
               ...(capturedTurnId && isSilentScheduledTurn(ds, capturedTurnId) ? { silent: true as const } : {}),
               ...(capturedAttachments?.length ? { attachments: capturedAttachments } : {}),
               ...(capturedLocalImages?.length ? { localImages: capturedLocalImages } : {}),
+              ...(capturedCaller ? { caller: { ...capturedCaller } } : {}),
             }
+          : undefined;
+        const canReplayCapturedTurn = Boolean(msg.replayEligible && capturedPayload);
+        const initialEligibilityFailure = capturedTurnId && failedTurnForAttachments?.turnId === capturedTurnId
+          && failedTurnForAttachments.errorCode === 'antigravity_eligibility_failed'
+          ? { turnId: capturedTurnId!, failedAt: failedTurnForAttachments.failedAt }
           : undefined;
 
         const isStaticRestartIneligible = (): boolean => (
@@ -37591,11 +37627,79 @@ function setupWorkerHandlers(
           || hasProtectedSessionMutationOwnership(ds)
         );
 
+        const hasOriginalTurnEvidence = (turnId?: string, originTurnId?: string): boolean => {
+          const ids = [...new Set([turnId, originTurnId].filter((id): id is string => Boolean(id)))];
+          for (const id of ids) {
+            if (ds.lastTurnTerminalTurnId === id) {
+              // Durable recovery deliberately publishes this failed terminal
+              // before requesting a heal-only restart. Any other terminal is
+              // authoritative late evidence and must cancel restart/replay.
+              const isRecoveryOwnedFailure = ds.lastTurnTerminalStatus === 'failed'
+                && initialEligibilityFailure?.turnId === id
+                && ds.session.lastFailedTurn?.turnId === id
+                && ds.session.lastFailedTurn.failedAt === initialEligibilityFailure.failedAt;
+              if (!isRecoveryOwnedFailure) return true;
+            }
+            try {
+              const record = new TurnSendLedger(config.session.dataDir).read({
+                larkAppId: ds.larkAppId,
+                sessionId: ds.session.sessionId,
+                turnId: id,
+              });
+              if (record?.final) return true;
+            } catch {
+              // An unreadable final ledger cannot authorize an automatic replay.
+              return true;
+            }
+          }
+          return false;
+        };
+
         const notifyFallbackFailure = (info: {
           readonly turnId?: string;
           readonly attempts: number;
           readonly reason: 'restart_ineligible' | 'exhausted' | 'superseded';
         }): void => {
+          const notifyTurnId = info.turnId ?? capturedTurnId;
+          const previousFailure = ds.session.lastFailedTurn;
+          // Compensation uses the captured input/caller, never whatever newer
+          // input happens to be current now. Do not overwrite another turn's
+          // failure, and do not replace an existing compensated record twice.
+          const mayWriteFailure = notifyTurnId
+            && capturedPayload
+            && ds.lastCliInputTurnId === notifyTurnId
+            && (!previousFailure || previousFailure.turnId === notifyTurnId);
+          const shouldReplaceRecoveryOwnedFailure = previousFailure?.turnId !== notifyTurnId
+            || previousFailure?.errorCode === 'antigravity_eligibility_failed';
+          if (mayWriteFailure && shouldReplaceRecoveryOwnedFailure) {
+            const record = buildFailedTurnRecord({
+              turnId: notifyTurnId,
+              status: 'failed',
+              errorCode: info.reason === 'superseded'
+                ? 'antigravity_eligibility_recovery_cancelled'
+                : 'antigravity_eligibility_recovery_failed',
+            }, {
+              userPrompt: capturedPayload.userPrompt,
+              cliInput: capturedPayload.cliInput,
+              isFollowUp: capturedPayload.isFollowUp,
+              attachments: capturedPayload.attachments ? [...capturedPayload.attachments] : undefined,
+              localImages: capturedPayload.localImages ? [...capturedPayload.localImages] : undefined,
+              trustedCaller: capturedPayload.caller,
+              originalTurnId: msg.originTurnId ?? capturedTurnId,
+              silent: capturedPayload.silent,
+            });
+            if (record) {
+              if (!record.silent && turnAnswersInChat(ds, notifyTurnId)) record.answersInChat = true;
+              ds.session.lastFailedTurn = record;
+              try {
+                sessionStore.updateSession(ds.session);
+              } catch (error) {
+                if (previousFailure) ds.session.lastFailedTurn = previousFailure;
+                else delete ds.session.lastFailedTurn;
+                logger.warn(`[${t}] Failed to persist Antigravity eligibility compensation: ${String(error)}`);
+              }
+            }
+          }
           const text = info.reason === 'superseded'
             ? tr('worker.antigravity_eligibility_superseded', { cliName: cliLabel }, loc)
             : info.reason === 'restart_ineligible'
@@ -37609,7 +37713,6 @@ function setupWorkerHandlers(
               : info.attempts <= 0
                 ? tr('worker.antigravity_eligibility_restart_unavailable', { cliName: cliLabel }, loc)
                 : tr('worker.antigravity_eligibility_exhausted', { cliName: cliLabel, attempts: info.attempts }, loc);
-          const notifyTurnId = info.turnId ?? capturedTurnId;
           void (async () => {
             if (notifyTurnId && ownsLifecycleMutation()) {
               try {
@@ -37656,13 +37759,14 @@ function setupWorkerHandlers(
             attempt: msg.attempt,
             maxAttempts: msg.maxAttempts,
             delayMs: msg.delayMs,
-            replayEligible: Boolean(capturedPayload),
+            replayEligible: canReplayCapturedTurn,
             replayPayload: capturedPayload,
             startedAtLastMessageAt: ds.lastMessageAt,
           },
           {
             isStillOwned: () => ownsLifecycleMutation() && ds.session.status === 'active' && ds.worker === worker,
             hasManualIntervention,
+            hasOriginalTurnEvidence,
             canStartRestart,
             requestRestart: onSettled => {
               const req = requestSessionRestart(ds, {
@@ -37674,9 +37778,9 @@ function setupWorkerHandlers(
             replayTurn: (payload, originTurnId) => {
               if (!ds.worker || ds.worker.killed || ds.worker !== worker) return { accepted: false };
               const retryTurnId = `agy-elig-${randomUUID()}`;
-              const caller = payload.sourceTurnId
+              const caller = payload.caller ?? (payload.sourceTurnId
                 ? failedTurnCaller(ds, payload.sourceTurnId, { includeRecordedCaller: true })
-                : undefined;
+                : undefined);
               const recoveredCaller: TrustedCaller | undefined = caller
                 ? { ...caller, source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' }
                 : undefined;
@@ -37759,6 +37863,14 @@ function setupWorkerHandlers(
               return { accepted: true };
             },
             notifyFallbackFailure,
+            onCancelled: info => {
+              if (info.reason === 'authoritative_evidence' || info.reason === 'teardown' || !capturedTurnId) return;
+              notifyFallbackFailure({
+                turnId: capturedTurnId,
+                attempts: 0,
+                reason: info.reason === 'superseded' ? 'superseded' : 'restart_ineligible',
+              });
+            },
           },
         );
         break;
@@ -38825,7 +38937,7 @@ function setupWorkerHandlers(
           callbacks?.onTerminalInputSubmitted?.(ds, msg.at);
         }
         if (ds.antigravityEligibilityRecovery?.isActive()) {
-          ds.antigravityEligibilityRecovery.cancel();
+          ds.antigravityEligibilityRecovery.cancel('superseded');
         }
         if (msg.submitted && ds.antigravityRotation) {
           if (ds.antigravityRotation.inFlightToken) {
@@ -42059,6 +42171,9 @@ function setupWorkerHandlers(
           );
           break;
         }
+        if (msg.errorCode !== 'antigravity_eligibility_failed' && ownsLifecycleMutation()) {
+          ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
+        }
         // Host-owned durable park evidence, never a worker-supplied JSON flag.
         // A stale generation cannot hide another executor's missing delivery.
         // The initial ordinary attempt can be encoded as zero. Internal
@@ -44776,6 +44891,9 @@ function setupWorkerHandlers(
       }
 
       case 'final_output': {
+        if (ds.worker === worker && ownsLifecycleMutation() && msg.sessionId === ds.session.sessionId) {
+          ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
+        }
         if (msg.turnId) callbacks?.onCodexCapacitySettle?.(ds, 'final_output', msg.turnId);
         if (!msg.handoff) {
           if ((effectiveCliId === 'codex' || effectiveCliId === 'antigravity') && msg.sessionId === ds.session.sessionId) terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
@@ -45429,7 +45547,7 @@ function setupWorkerHandlers(
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
         || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
         || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack'
-        || msg.type === 'antigravity_eligibility_recovery') && ds.worker === worker) {
+        || msg.type === 'antigravity_eligibility_recovery' || msg.type === 'antigravity_eligibility_recovery_cancel') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
           : msg.type === 'queued_activation_submitted'
@@ -46116,7 +46234,7 @@ function setupWorkerHandlers(
       if (!failedActiveRestart && ds.antigravityRotation?.inFlightToken) {
         ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
       }
-      ds.antigravityEligibilityRecovery?.cancel();
+      ds.antigravityEligibilityRecovery?.cancel('unavailable');
       ds.antigravityEligibilityRecovery = undefined;
       clearPendingSuspendClaim(ds, 'worker exited');
       // A held predecessor journal still owns the head. Keep successor tail

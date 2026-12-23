@@ -3201,6 +3201,9 @@ type DaemonToWorkerBase =
   /** Cancel an exact unsubmitted turn while init/backend startup is still
    *  pre-ready. Distinct from interrupt_turn: no active runtime is required. */
   | { type: 'cancel_queued_turn'; requestId: string; turnId: string }
+  /** Release a worker-local Antigravity eligibility restart hold after the
+   *  daemon cancelled the recovery. No CLI interrupt byte is sent. */
+  | { type: 'antigravity_eligibility_recovery_cancel'; turnId: string }
   | { type: 'refresh_screen' }
   // Claude-family SessionStart 信号：CLI hook 经 `botmux session-ready` 调到
   // daemon。requestId 让 daemon 等到 worker 已清掉启动选择器留下的旧 prompt
@@ -3484,6 +3487,12 @@ export type WorkerToDaemonBase =
       delayMs: number;
       category: import('./services/antigravity-eligibility-recovery.js').AntigravityEligibilityErrorCategory;
       replayEligible: boolean;
+    }
+  | {
+      type: 'antigravity_eligibility_recovery_cancel';
+      turnId: string;
+      originTurnId?: string;
+      evidence: 'start' | 'final' | 'terminal';
     }
   | ({ type: 'link_ref_register'; requestId: string } & import('./core/link-ref-ipc.js').McpLinkRefRegistrationRequest)
   | ({ type: 'link_ref_resolve'; requestId: string } & import('./core/link-ref-ipc.js').McpHostDeliveryLinkRefRequest)

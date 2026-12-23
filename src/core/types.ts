@@ -1395,6 +1395,7 @@ export interface DaemonSession {
     readonly silent?: true;
     readonly attachments?: NonNullable<import('../types.js').FailedTurnRecord['attachments']>;
     readonly localImages?: readonly string[];
+    readonly caller?: import('../types.js').TrustedCaller;
   }>;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;

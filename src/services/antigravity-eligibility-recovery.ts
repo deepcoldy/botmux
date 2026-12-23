@@ -13,6 +13,9 @@
  * without emitting another error line to `--log-file` and without writing a
  * `USER_INPUT` record to the transcript — until the single CLI process is
  * restarted (resuming the same conversation ID).
+ *  A visible banner alone never authorizes failure settlement or recovery: it
+ *  may belong to an earlier turn. Only a native refusal positively correlated
+ *  with the current input sequence can authorize automatic replay.
  *
  * This module provides:
  *   1. Strict fail-closed error classification separating recoverable transient
@@ -23,21 +26,17 @@
  *      correlation that guards against delayed prior-turn latency completions.
  *   3. A pure, clock-injectable worker controller (`AntigravityEligibilityRecoveryController`)
  *      with per-turn (origin-turn-keyed) and sliding-window restart budgets,
- *      in-flight write fencing, pre-write freshness proofs, and ownership checks.
+ *      in-flight write fencing, native-sequence freshness, and late-evidence cancellation.
  *   4. A pure, clock-injectable daemon orchestrator (`AntigravityEligibilityDaemonRecovery`)
  *      that schedules bounded backoff, invokes single-session restart via
  *      `RestartCoordinator`, and replays ordinary IM turns under a fresh
- *      `agy-elig-<uuid>` turn ID (native to SessionContract v2) unless manual
- *      intervention or teardown supersedes it.
+ *      `agy-elig-<uuid>` turn ID (native to SessionContract v2). Authoritative
+ *      start/final/terminal cancels replay; superseded/worker-loss exits compensate the original turn.
  */
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { antigravitySessionLogPath } from './antigravity-session-fork.js';
-import {
-  detectAntigravityEligibilityFailureScreen,
-} from '../adapters/cli/antigravity.js';
-import { stripAnsiScreenText } from '../utils/idle-detector.js';
 
 const NATIVE_LOG_CHUNK_BYTES = 256 * 1024;
 const NATIVE_LOG_FRONTIER_BYTES = 64 * 1024;
@@ -55,8 +54,6 @@ const CASCADE_LATENCY_TOKEN_RE = /SEND_USER_CASCADE_MESSAGE_LATENCY[:\s]+([0-9a-
 const GO_DURATION_PART_RE = /([0-9]+(?:\.[0-9]+)?)(ns|µs|us|ms|s|m|h)/g;
 const SENDING_CONVERSATION_ID_RE = /Sending user message to conversation\s+([0-9a-f-]{8,})/i;
 const MAX_MULTILINE_ERROR_DETAIL_CHARS = 2048;
-/** Small clock-jitter tolerance (ms) when comparing latency start against HandleUserInput timestamp. */
-const CASCADE_LATENCY_SKEW_MS = 500;
 /** Extra safety ceiling beyond `delayMs` for the worker's awaiting-daemon-restart hold. */
 const AWAITING_DAEMON_RESTART_HOLD_BUFFER_MS = 5_000;
 
@@ -153,6 +150,15 @@ export function classifyAntigravityEligibilityError(
     if (dewrapped && dewrapped !== normalized) {
       const dewrappedNonTransient = matchNonTransientEligibilityError(dewrapped);
       if (dewrappedNonTransient) return dewrappedNonTransient;
+      if (TRANSIENT_TRANSPORT_EOF_RE.test(dewrapped)) {
+        return { transient: true, category: 'transport_eof' };
+      }
+      if (TRANSIENT_NETWORK_TIMEOUT_RE.test(dewrapped)) {
+        return { transient: true, category: 'network_timeout' };
+      }
+      if (TRANSIENT_UPSTREAM_UNAVAILABLE_RE.test(dewrapped)) {
+        return { transient: true, category: 'upstream_unavailable' };
+      }
     }
   }
 
@@ -188,6 +194,10 @@ export interface AntigravityEligibilityLogState {
    *  cascade dispatch (`SEND_USER_CASCADE_MESSAGE_LATENCY ... status:OK` or
    *  `Sending user message to conversation`). */
   sentInputSequence: number;
+  /** Highest input already resolved by dispatch or an explicit refusal. A
+   *  delayed `Sending ...` line cannot claim the latest input while an earlier
+   *  input is still unresolved. */
+  resolvedInputSequence?: number;
   eligibilityFailure?: AntigravityEligibilityLogFailure;
   /** True only while the immediately preceding log line opened an Eligibility
    *  Check failure record that may have non-glog continuation lines. */
@@ -367,10 +377,11 @@ function parseNativeEligibilityFailure(
 
 function isNativeCascadeDispatchedLineForLatestInput(
   line: string,
-  latestInput: AntigravityEligibilityLogState['latestInput'],
+  state: Readonly<AntigravityEligibilityLogState>,
   nowMs: number,
   expectedConversationId?: string,
 ): boolean {
+  const latestInput = state.latestInput;
   const tsMatch = GLOG_TIMESTAMP_RE.exec(line);
   if (!tsMatch) return false;
   if (line.includes(CASCADE_DISPATCHED_SENDING_MARKER)) {
@@ -380,18 +391,28 @@ function isNativeCascadeDispatchedLineForLatestInput(
         return false;
       }
     }
+    // This record carries neither turn id nor RPC duration. It may be a delayed
+    // line from an earlier unresolved input, so sequence freshness is mandatory;
+    // when both timestamps exist, also refuse a record older than this input.
+    if (state.inputSequence > 1 && (state.resolvedInputSequence ?? 0) < state.inputSequence - 1) {
+      return false;
+    }
+    if (latestInput?.occurredAtMs !== undefined) {
+      const occurredAtMs = parseGlogTimestampMs(tsMatch, nowMs);
+      if (occurredAtMs === undefined || occurredAtMs < latestInput.occurredAtMs) return false;
+    }
     return true;
   }
   if (line.includes(CASCADE_DISPATCHED_LATENCY_MARKER) && line.includes(CASCADE_DISPATCHED_STATUS_OK)) {
-    // Guard against a delayed latency completion from an earlier turn landing
-    // right after a newer HandleUserInput: if `occurredAt - latency < latestInputAt`,
-    // that RPC started before this prompt was even entered.
+    // A latency completion belongs to this input only when its RPC did not start
+    // before this input. No time tolerance may grant a prior turn's RPC to the
+    // current input sequence.
     if (latestInput?.occurredAtMs !== undefined) {
       const occurredAtMs = parseGlogTimestampMs(tsMatch, nowMs);
       const latMatch = CASCADE_LATENCY_TOKEN_RE.exec(line);
       if (occurredAtMs !== undefined && latMatch) {
         const latencyMs = parseGoDurationMs(latMatch[1]!);
-        if (latencyMs !== undefined && occurredAtMs - latencyMs < latestInput.occurredAtMs - CASCADE_LATENCY_SKEW_MS) {
+        if (latencyMs !== undefined && occurredAtMs - latencyMs < latestInput.occurredAtMs) {
           return false;
         }
       }
@@ -450,9 +471,10 @@ export function ingestAntigravityEligibilityLogLine(
 
   if (
     state.inputSequence > 0
-    && isNativeCascadeDispatchedLineForLatestInput(line, state.latestInput, nowMs, expectedConversationId)
+    && isNativeCascadeDispatchedLineForLatestInput(line, state, nowMs, expectedConversationId)
   ) {
     state.sentInputSequence = state.inputSequence;
+    state.resolvedInputSequence = state.inputSequence;
     state.eligibilityFailure = undefined;
     return;
   }
@@ -460,6 +482,12 @@ export function ingestAntigravityEligibilityLogLine(
   if (state.inputSequence > 0 && state.sentInputSequence < state.inputSequence) {
     const failure = parseNativeEligibilityFailure(line, state.inputSequence, nowMs);
     if (failure) {
+      // If an earlier input is still unresolved, this refusal can belong to that
+      // input even when its timestamp is later than the current input. Without a
+      // native turn/request id there is no unique ownership: fail closed rather
+      // than assigning it to the current sequence and replaying the wrong turn.
+      if (state.inputSequence > 1 && (state.resolvedInputSequence ?? 0) < state.inputSequence - 1) return;
+      state.resolvedInputSequence = state.inputSequence;
       state.eligibilityFailure = failure;
       state.awaitingFailureContinuation = true;
     }
@@ -478,6 +506,11 @@ export function currentAntigravityNativeEligibilityFailure(
   if (eligibilityFailure.inputSequence !== latestInput.sequence) return undefined;
   if (latestInput.sequence <= minInputSequenceExclusive) return undefined;
   if (sentInputSequence >= latestInput.sequence) return undefined;
+  // glog appends can be observed after a newer HandleUserInput even when the
+  // refusal's own timestamp belongs to the previous input. Missing or older
+  // timestamps cannot establish current-turn ownership and must fail closed.
+  if (latestInput.occurredAtMs === undefined || eligibilityFailure.occurredAtMs === undefined) return undefined;
+  if (eligibilityFailure.occurredAtMs < latestInput.occurredAtMs) return undefined;
   if (
     currentInput !== undefined
     && normalizeLineEndings(latestInput.text) !== normalizeLineEndings(currentInput)
@@ -611,8 +644,6 @@ export interface AntigravityEligibilityArmedWrite<TItem = unknown> {
   readonly webSubmitGen: number;
   readonly rawGen: number;
   readonly interruptGen: number;
-  /** Normalized pre-write viewport (`stripAnsiScreenText` + LF), or `undefined` when unavailable. */
-  readonly preWritePlain?: string;
   /** Monotonic native log `inputSequence` sampled right before this write. */
   readonly preWriteInputSeq: number;
   readonly writeStartedAtMs: number;
@@ -640,7 +671,6 @@ export interface AntigravityEligibilityEvaluationInput {
   /** True when a same-turn `botmux send` marker already proved delivery. */
   readonly hasFinalSendEvidence: boolean;
   readonly logState?: Readonly<AntigravityEligibilityLogState>;
-  readonly liveViewport?: string;
   readonly nowMs?: number;
 }
 
@@ -648,7 +678,7 @@ export type AntigravityEligibilityDecision<TItem = unknown> =
   | { readonly action: 'none' }
   | {
       readonly action: 'request_recovery';
-      readonly source: 'native_log' | 'screen';
+      readonly source: 'native_log';
       readonly category: AntigravityEligibilityErrorCategory;
       readonly attempt: number;
       readonly maxAttempts: number;
@@ -664,7 +694,7 @@ export type AntigravityEligibilityDecision<TItem = unknown> =
     }
   | {
       readonly action: 'terminal_failure';
-      readonly source: 'native_log' | 'screen';
+      readonly source: 'native_log';
       readonly reason: 'non_transient' | 'budget_exhausted' | 'restart_ineligible' | 'activation_unsettled';
       readonly category: AntigravityEligibilityErrorCategory;
       readonly attemptsUsed: number;
@@ -687,7 +717,6 @@ export interface AntigravityEligibilityRecoveryOptions {
 }
 
 interface InternalArmedWrite<TItem> extends AntigravityEligibilityArmedWrite<TItem> {
-  historyConfirmed: boolean;
   turnStarted: boolean;
 }
 
@@ -760,19 +789,8 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
     this.awaitingDaemonRestartTurn = undefined;
     this.armedWrite = {
       ...write,
-      ...(write.preWritePlain !== undefined
-        ? { preWritePlain: normalizeLineEndings(stripAnsiScreenText(write.preWritePlain)) }
-        : {}),
-      historyConfirmed: false,
       turnStarted: false,
     };
-  }
-
-  noteHistoryConfirmed(cliSpawnGeneration: number, turnId?: string): void {
-    const armed = this.armedWrite;
-    if (!armed || armed.cliSpawnGeneration !== cliSpawnGeneration) return;
-    if (turnId !== undefined && armed.turnId !== undefined && armed.turnId !== turnId) return;
-    armed.historyConfirmed = true;
   }
 
   noteTurnStarted(turnId?: string): void {
@@ -896,33 +914,12 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
     const logFailure = logState
       ? currentAntigravityNativeEligibilityFailure(logState, armed.submittedContent, armed.preWriteInputSeq)
       : undefined;
-
-    let evidenceSource: 'native_log' | 'screen' | undefined;
-    let classification: AntigravityEligibilityClassification | undefined;
-
-    if (logFailure) {
-      evidenceSource = 'native_log';
-      classification = logFailure.classification;
-    } else if (obs.liveViewport) {
-      const screenFailure = detectAntigravityEligibilityFailureScreen(obs.liveViewport);
-      if (screenFailure) {
-        const currentPlain = normalizeLineEndings(stripAnsiScreenText(obs.liveViewport));
-        const screenChanged = armed.preWritePlain !== undefined && currentPlain !== armed.preWritePlain;
-        // Require positive freshness proof that THIS write triggered the banner
-        // rather than a stale pre-write screen: either native log proved `agy`
-        // consumed this exact input without dispatching cascade, OR the screen
-        // changed after a history-confirmed submit.
-        const freshProof = logInputMatched || (screenChanged && armed.historyConfirmed);
-        if (freshProof) {
-          evidenceSource = 'screen';
-          classification = classifyAntigravityEligibilityError(screenFailure.rawDetail ?? screenFailure.detail);
-        }
-      }
-    }
-
-    if (!evidenceSource || !classification) {
-      return { action: 'none' };
-    }
+    // A screen banner can be stale from an earlier turn, and input/history proof
+    // cannot establish that the banner belongs to this write. Automatic failure
+    // or recovery therefore requires the native refusal tied to this exact input
+    // sequence; screen-only evidence never settles or replays a user turn.
+    if (!logFailure) return { action: 'none' };
+    const classification = logFailure.classification;
 
     const turnKey = logicalTurnKey(armed);
     const originTurnId = armed.originTurnId ?? armed.turnId;
@@ -941,7 +938,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
       addBoundedSet(this.notifiedTurnKeys, turnKey);
       return {
         action: 'terminal_failure',
-        source: evidenceSource,
+        source: 'native_log',
         reason: 'non_transient',
         category: classification.category,
         attemptsUsed,
@@ -961,7 +958,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
       addBoundedSet(this.notifiedTurnKeys, turnKey);
       return {
         action: 'terminal_failure',
-        source: evidenceSource,
+        source: 'native_log',
         reason: 'restart_ineligible',
         category: classification.category,
         attemptsUsed,
@@ -981,7 +978,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
       addBoundedSet(this.notifiedTurnKeys, turnKey);
       return {
         action: 'terminal_failure',
-        source: evidenceSource,
+        source: 'native_log',
         reason: 'activation_unsettled',
         category: classification.category,
         attemptsUsed,
@@ -1004,7 +1001,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
       addBoundedSet(this.notifiedTurnKeys, turnKey);
       return {
         action: 'terminal_failure',
-        source: evidenceSource,
+        source: 'native_log',
         reason: 'budget_exhausted',
         category: classification.category,
         attemptsUsed,
@@ -1026,7 +1023,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
 
     return {
       action: 'request_recovery',
-      source: evidenceSource,
+      source: 'native_log',
       category: classification.category,
       attempt: nextAttempt,
       maxAttempts: this.maxRestartsPerTurn,
@@ -1062,9 +1059,19 @@ export interface AntigravityEligibilityDaemonRecoveryRequest<TPayload = unknown>
   readonly startedAtLastMessageAt: number;
 }
 
+export type AntigravityEligibilityRecoveryCancelReason =
+  | 'authoritative_evidence'
+  | 'superseded'
+  | 'unavailable'
+  | 'teardown';
+
 export interface AntigravityEligibilityDaemonRecoveryCallbacks<TPayload = unknown> {
   readonly isStillOwned: () => boolean;
   readonly hasManualIntervention: (startedAtLastMessageAt: number, capturedTurnId?: string) => boolean;
+  /** Current or logical-origin turn has native start, final or terminal evidence.
+   *  The recovery's own `antigravity_eligibility_failed` terminal is excluded by
+   *  the caller. Checked at admission, before restart, and again before replay. */
+  readonly hasOriginalTurnEvidence?: (turnId?: string, originTurnId?: string) => boolean;
   readonly canStartRestart: () => boolean;
   readonly requestRestart: (
     onSettled: (status: AntigravityEligibilityRestartSettlement) => void,
@@ -1074,6 +1081,13 @@ export interface AntigravityEligibilityDaemonRecoveryCallbacks<TPayload = unknow
     readonly turnId?: string;
     readonly attempts: number;
     readonly reason: 'restart_ineligible' | 'exhausted';
+  }) => void;
+  /** Exact terminal cancellation boundary. Evidence and normal session close do
+   *  not compensate; superseded/unavailable must settle the captured turn. */
+  readonly onCancelled?: (info: {
+    readonly reason: AntigravityEligibilityRecoveryCancelReason;
+    readonly turnId?: string;
+    readonly originTurnId?: string;
   }) => void;
 }
 
@@ -1092,6 +1106,7 @@ interface ActiveDaemonRecovery<TPayload, TTimer> {
   readonly startedAtLastMessageAt: number;
   timer?: TTimer;
   restartAttemptId?: string;
+  readonly onCancelled?: (reason: AntigravityEligibilityRecoveryCancelReason) => void;
   cancelled: boolean;
 }
 
@@ -1129,12 +1144,11 @@ export class AntigravityEligibilityDaemonRecovery<
     req: AntigravityEligibilityDaemonRecoveryRequest<TPayload>,
     cb: AntigravityEligibilityDaemonRecoveryCallbacks<TPayload>,
   ): boolean {
-    if (this.active && !this.active.cancelled) {
-      return false;
-    }
+    if (this.active && !this.active.cancelled) return false;
     if (!cb.isStillOwned()) return false;
+    if (req.turnId && cb.hasOriginalTurnEvidence?.(req.turnId, req.originTurnId ?? req.turnId)) return false;
     if (!cb.canStartRestart()) {
-      if (req.replayEligible) {
+      if (req.turnId) {
         cb.notifyFallbackFailure({
           turnId: req.turnId,
           attempts: Math.max(0, req.attempt - 1),
@@ -1153,26 +1167,40 @@ export class AntigravityEligibilityDaemonRecovery<
       replayEligible: req.replayEligible && req.replayPayload !== undefined && Boolean(req.originTurnId ?? req.turnId),
       replayPayload: req.replayPayload,
       startedAtLastMessageAt: req.startedAtLastMessageAt,
+      onCancelled: reason => cb.onCancelled?.({
+        reason,
+        turnId: req.turnId,
+        originTurnId: req.originTurnId ?? req.turnId,
+      }),
       cancelled: false,
     };
     this.active = state;
+    const hasEvidence = (): boolean => cb.hasOriginalTurnEvidence?.(state.turnId, state.originTurnId) === true;
 
     const delay = Math.max(0, req.delayMs);
     const timer = this.setTimeoutFn(() => {
       if (this.active !== state || state.cancelled) return;
       state.timer = undefined;
 
-      if (!cb.isStillOwned() || cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+      if (!cb.isStillOwned()) {
         this.clearIfCurrent(state);
+        return;
+      }
+      if (hasEvidence()) {
+        this.cancelState(state, 'authoritative_evidence');
+        return;
+      }
+      if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+        this.cancelState(state, 'superseded');
         return;
       }
       if (!cb.canStartRestart()) {
         this.clearIfCurrent(state);
-        if (state.replayEligible) {
+        if (state.turnId) {
           cb.notifyFallbackFailure({
             turnId: state.turnId,
             attempts: Math.max(0, state.attempt - 1),
-            reason: 'exhausted',
+            reason: 'restart_ineligible',
           });
         }
         return;
@@ -1181,14 +1209,21 @@ export class AntigravityEligibilityDaemonRecovery<
       const started = cb.requestRestart(status => {
         if (status === 'in_progress') return;
         if (this.active !== state) return;
-        const wasCancelled = state.cancelled;
-        this.active = undefined;
-        if (wasCancelled) return;
-        if (!cb.isStillOwned() || cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+        if (!cb.isStillOwned()) {
+          this.clearIfCurrent(state);
           return;
         }
+        if (hasEvidence()) {
+          this.cancelState(state, 'authoritative_evidence');
+          return;
+        }
+        if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+          this.cancelState(state, 'superseded');
+          return;
+        }
+        this.clearIfCurrent(state);
         if (status !== 'succeeded') {
-          if (state.replayEligible) {
+          if (state.turnId) {
             cb.notifyFallbackFailure({
               turnId: state.turnId,
               attempts: state.attempt,
@@ -1198,6 +1233,12 @@ export class AntigravityEligibilityDaemonRecovery<
           return;
         }
         if (state.replayEligible && state.replayPayload !== undefined && state.originTurnId) {
+          // The settlement callback already checked once; keep a distinct final
+          // fence at the actual replay call so no later evidence can cross it.
+          if (hasEvidence()) {
+            this.cancelState(state, 'authoritative_evidence');
+            return;
+          }
           const replayed = cb.replayTurn(state.replayPayload, state.originTurnId);
           if (!replayed.accepted) {
             cb.notifyFallbackFailure({
@@ -1210,8 +1251,9 @@ export class AntigravityEligibilityDaemonRecovery<
       });
 
       if (!started.started) {
+        const stillActive = this.active === state;
         this.clearIfCurrent(state);
-        if (state.replayEligible) {
+        if (stillActive && state.turnId) {
           cb.notifyFallbackFailure({
             turnId: state.turnId,
             attempts: Math.max(0, state.attempt - 1),
@@ -1231,26 +1273,39 @@ export class AntigravityEligibilityDaemonRecovery<
   }
 
   /** Cancel any pending backoff timer or suppress replay of an in-flight
-   *  recovery restart. Returns true if an active recovery was cancelled. */
-  cancel(): boolean {
+   *  recovery restart. The reason determines whether the caller compensates the
+   *  captured turn; authoritative evidence never becomes a failure notice. */
+  cancel(reason: AntigravityEligibilityRecoveryCancelReason = 'superseded'): boolean {
     const state = this.active;
-    if (!state || state.cancelled) return false;
-    state.cancelled = true;
-    if (state.timer !== undefined) {
-      this.clearTimeoutFn(state.timer);
-      state.timer = undefined;
-      this.active = undefined;
-    }
-    return true;
+    if (!state) return false;
+    return this.cancelState(state, reason);
   }
 
   /** Cancel only when the active recovery matches `turnId` (either its current
    *  turn ID or its logical origin turn ID). */
-  cancelIfMatchingTurn(turnId: string): boolean {
+  cancelIfMatchingTurn(
+    turnId: string,
+    reason: AntigravityEligibilityRecoveryCancelReason = 'superseded',
+  ): boolean {
     const state = this.active;
     if (!state || state.cancelled) return false;
     if (state.turnId !== turnId && state.originTurnId !== turnId) return false;
-    return this.cancel();
+    return this.cancelState(state, reason);
+  }
+
+  private cancelState(
+    state: ActiveDaemonRecovery<TPayload, TTimer>,
+    reason: AntigravityEligibilityRecoveryCancelReason,
+  ): boolean {
+    if (state.cancelled) return false;
+    state.cancelled = true;
+    if (state.timer !== undefined) {
+      this.clearTimeoutFn(state.timer);
+      state.timer = undefined;
+    }
+    if (this.active === state) this.active = undefined;
+    state.onCancelled?.(reason);
+    return true;
   }
 
   private clearIfCurrent(state: ActiveDaemonRecovery<TPayload, TTimer>): void {

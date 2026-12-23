@@ -26,7 +26,7 @@ import {
 } from '../src/services/antigravity-eligibility-recovery.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
-import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, pruneExpiredPreStartHeadsAndEmit } from '../src/services/codex-bridge-queue.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
@@ -228,6 +228,21 @@ describe('Antigravity Eligibility Check screen detector', () => {
     ].join('\n');
     expect(detectAntigravityEligibilityFailureScreen(staleScrollback)).toBeUndefined();
   });
+
+  it('deliberately fails closed for overlong wrapped details instead of crossing a notice boundary', () => {
+    const longNotice = [
+      '────────────────────────',
+      '⚠ Eligibility Check',
+      '  ⎿  Eligibility check failed: Post',
+      ...Array.from({ length: 10 }, (_, i) => `     wrapped-${i}-EOF`),
+      '────────────────────────',
+      '>',
+      '────────────────────────',
+      '? for shortcuts',
+      '',
+    ].join('\n');
+    expect(detectAntigravityEligibilityFailureScreen(longNotice)).toBeUndefined();
+  });
 });
 
 describe('Antigravity Eligibility Check error classifier', () => {
@@ -272,6 +287,12 @@ describe('Antigravity Eligibility Check error classifier', () => {
       transient: false,
       category: expectedCategory,
     });
+  });
+
+  it('classifies hard-wrapped transient tokens after dewrapping without weakening auth precedence', () => {
+    expect(classifyAntigravityEligibilityError('unexpected E\nOF')).toEqual({ transient: true, category: 'transport_eof' });
+    expect(classifyAntigravityEligibilityError('connection re\nset by peer')).toEqual({ transient: true, category: 'transport_eof' });
+    expect(classifyAntigravityEligibilityError('Unauthen\nticated: E\nOF')).toEqual({ transient: false, category: 'authentication' });
   });
 });
 
@@ -348,6 +369,36 @@ describe('Antigravity native eligibility log reader', () => {
     expect(currentAntigravityNativeEligibilityFailure(state, 'third prompt', 2)).toBeUndefined();
   });
 
+  it('does not let delayed prior-turn Sending or sub-second latency claim the current input', () => {
+    const now = new Date(2026, 3, 18, 11, 10, 5).getTime();
+    const cid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const sendingState: AntigravityEligibilityLogState = { inputSequence: 0, sentInputSequence: 0 };
+    ingestAntigravityEligibilityLogLine(sendingState, INPUT_LINE('previous', 'I0418 11:10:00.000000'), now, cid);
+    ingestAntigravityEligibilityLogLine(sendingState, INPUT_LINE('current', 'I0418 11:10:01.000000'), now, cid);
+    // The previous input is still unresolved: this later Sending line cannot
+    // prove that the current input was dispatched.
+    ingestAntigravityEligibilityLogLine(sendingState, SENDING_USER_LINE(cid, 'I0418 11:10:02.000000'), now, cid);
+    ingestAntigravityEligibilityLogLine(sendingState, NOT_SENDING_LINE('EOF', 'W0418 11:10:03.000000'), now, cid);
+    expect(sendingState.sentInputSequence).toBe(0);
+    expect(currentAntigravityNativeEligibilityFailure(sendingState, 'current', 1)).toBeUndefined();
+
+    const latencyState: AntigravityEligibilityLogState = { inputSequence: 0, sentInputSequence: 0 };
+    ingestAntigravityEligibilityLogLine(latencyState, INPUT_LINE('previous', 'I0418 11:10:00.000000'), now, cid);
+    // Resolve the previous RPC first so only the strict latency-time fence is
+    // under test, not the unresolved-predecessor refusal fence.
+    ingestAntigravityEligibilityLogLine(latencyState, CASCADE_OK_LINE('100ms', 'I0418 11:10:00.100000'), now, cid);
+    ingestAntigravityEligibilityLogLine(latencyState, INPUT_LINE('current', 'I0418 11:10:01.000000'), now, cid);
+    // This prior RPC began 300ms before the current input. A sub-second clock
+    // tolerance must not turn its delayed completion into current-turn evidence.
+    ingestAntigravityEligibilityLogLine(latencyState, CASCADE_OK_LINE('400ms', 'I0418 11:10:01.100000'), now, cid);
+    ingestAntigravityEligibilityLogLine(latencyState, NOT_SENDING_LINE('EOF', 'W0418 11:10:01.200000'), now, cid);
+    // The previous RPC's legitimate success remains sequence 1; the delayed
+    // completion must not advance that watermark to current sequence 2.
+    expect(latencyState.sentInputSequence).toBe(1);
+    expect(currentAntigravityNativeEligibilityFailure(latencyState, 'current', 1)?.classification)
+      .toEqual({ transient: true, category: 'transport_eof' });
+  });
+
   it('tracks incremental appends, 256 KiB UTF-8 chunk boundaries, truncation, and same-size rewrites', () => {
     const root = makeTempDir();
     const log = new AntigravityNativeEligibilityLog('sess-elig-rot', root);
@@ -404,6 +455,17 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
     ...overrides,
   });
 
+  const nativeFailure = (text: string, priorSequences = 0): AntigravityEligibilityLogState => {
+    const state: AntigravityEligibilityLogState = {
+      inputSequence: priorSequences,
+      sentInputSequence: priorSequences,
+      resolvedInputSequence: priorSequences,
+    };
+    ingestAntigravityEligibilityLogLine(state, INPUT_LINE(text));
+    ingestAntigravityEligibilityLogLine(state, NOT_SENDING_LINE('EOF'));
+    return state;
+  };
+
   it('fences in-flight writeInput submissions and enforces per-turn cap across daemon-minted retry turn IDs via originTurnId', () => {
     const clock = createFakeClock();
     const controller = new AntigravityEligibilityRecoveryController<{ id: string }>({
@@ -425,7 +487,6 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: CLEAN_READY_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
@@ -443,7 +504,7 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
     expect(controller.armedTurnIdentity()?.turnId).toBe('om_turn_1');
 
     // Once writeInput settles, attempt 1 triggers.
-    const d1 = controller.evaluate(baseObs({ logState: logState1, liveViewport: ELIGIBILITY_EOF_SCREEN }));
+    const d1 = controller.evaluate(baseObs({ logState: logState1 }));
     expect(d1).toMatchObject({
       action: 'request_recovery',
       source: 'native_log',
@@ -455,9 +516,9 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       originTurnId: 'om_turn_1',
     });
 
-    // Attempt 2 arrives under a fresh daemon-minted retry turnId (`agy-elig-1`) carrying the same originTurnId,
-    // simulating agy 1.6.2 sticky state (HandleUserInput only, no second Eligibility log line, screen banner present).
-    const logState2: AntigravityEligibilityLogState = { inputSequence: 1, sentInputSequence: 0 };
+    // Attempt 2 arrives under a fresh daemon-minted retry turnId (`agy-elig-1`) carrying the same originTurnId.
+    // A second positively correlated native refusal keeps the retry eligible; screen-only banners never do.
+    const logState2: AntigravityEligibilityLogState = { inputSequence: 1, sentInputSequence: 0, resolvedInputSequence: 1 };
     controller.armWrite({
       item: { id: 'msg-1-retry-1' },
       turnId: 'agy-elig-1',
@@ -467,7 +528,6 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: ELIGIBILITY_EOF_SCREEN,
       preWriteInputSeq: 1,
       writeStartedAtMs: clock.now(),
       noReplay: false,
@@ -475,15 +535,15 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       hasQueuedActivationToken: false,
     });
     ingestAntigravityEligibilityLogLine(logState2, INPUT_LINE('check status', 'I0418 11:10:10.000000'));
+    ingestAntigravityEligibilityLogLine(logState2, NOT_SENDING_LINE('EOF', 'W0418 11:10:10.120000'));
 
     const d2 = controller.evaluate(baseObs({
       cliSpawnGeneration: 2,
       logState: logState2,
-      liveViewport: ELIGIBILITY_EOF_SCREEN,
     }));
     expect(d2).toMatchObject({
       action: 'request_recovery',
-      source: 'screen',
+      source: 'native_log',
       category: 'transport_eof',
       attempt: 2,
       delayMs: 5_000,
@@ -502,17 +562,15 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: CLEAN_READY_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
       durable: false,
       hasQueuedActivationToken: false,
     });
-    controller.noteHistoryConfirmed(3, 'agy-elig-2');
     const d3 = controller.evaluate(baseObs({
       cliSpawnGeneration: 3,
-      liveViewport: ELIGIBILITY_EOF_SCREEN,
+      logState: nativeFailure('check status'),
     }));
     expect(d3).toMatchObject({
       action: 'terminal_failure',
@@ -520,6 +578,57 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       attemptsUsed: 2,
       alreadyNotified: false,
     });
+  });
+
+  it('rejects a delayed refusal whose own timestamp predates the current input', () => {
+    const clock = createFakeClock();
+    const state: AntigravityEligibilityLogState = { inputSequence: 0, sentInputSequence: 0 };
+    ingestAntigravityEligibilityLogLine(state, INPUT_LINE('previous', 'I0418 11:10:00.000000'), clock.now());
+    // Resolve the previous input so this case isolates the timestamp fence
+    // instead of being covered by the unresolved-predecessor fence below.
+    ingestAntigravityEligibilityLogLine(
+      state,
+      SENDING_USER_LINE('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'I0418 11:10:00.100000'),
+      clock.now(),
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    );
+    ingestAntigravityEligibilityLogLine(state, INPUT_LINE('current', 'I0418 11:10:01.000000'), clock.now());
+    expect(state.resolvedInputSequence).toBe(1);
+    // The write was observed after the current input, but the refusal timestamp
+    // proves that it belongs to the previous input.
+    ingestAntigravityEligibilityLogLine(state, NOT_SENDING_LINE('EOF', 'W0418 11:10:00.500000'), clock.now());
+    expect(state.eligibilityFailure?.inputSequence).toBe(2);
+    expect(currentAntigravityNativeEligibilityFailure(state, 'current', 1)).toBeUndefined();
+
+    const controller = new AntigravityEligibilityRecoveryController<{ id: string }>({ now: clock.now });
+    controller.armWrite({
+      item: { id: 'current' }, turnId: 'om_current', originTurnId: 'om_current',
+      submittedContent: 'current', cliSpawnGeneration: 1, webSubmitGen: 0, rawGen: 0,
+      interruptGen: 0, preWriteInputSeq: 1, writeStartedAtMs: clock.now(),
+      noReplay: false, durable: false, hasQueuedActivationToken: false,
+    });
+    expect(controller.evaluate(baseObs({ logState: state }))).toEqual({ action: 'none' });
+  });
+
+  it('fails closed on a later refusal while an earlier input remains unresolved', () => {
+    const clock = createFakeClock();
+    const state: AntigravityEligibilityLogState = { inputSequence: 0, sentInputSequence: 0 };
+    ingestAntigravityEligibilityLogLine(state, INPUT_LINE('previous', 'I0418 11:10:00.000000'), clock.now());
+    ingestAntigravityEligibilityLogLine(state, INPUT_LINE('current', 'I0418 11:10:01.000000'), clock.now());
+    expect(state.resolvedInputSequence ?? 0).toBe(0);
+    // The async refusal completes after the current input began, but the earlier
+    // unresolved input means it cannot be uniquely assigned to the current turn.
+    ingestAntigravityEligibilityLogLine(state, NOT_SENDING_LINE('EOF', 'W0418 11:10:02.000000'), clock.now());
+    expect(state.eligibilityFailure).toBeUndefined();
+
+    const controller = new AntigravityEligibilityRecoveryController<{ id: string }>({ now: clock.now });
+    controller.armWrite({
+      item: { id: 'current' }, turnId: 'om_current', originTurnId: 'om_current',
+      submittedContent: 'current', cliSpawnGeneration: 1, webSubmitGen: 0, rawGen: 0,
+      interruptGen: 0, preWriteInputSeq: 1, writeStartedAtMs: clock.now(),
+      noReplay: false, durable: false, hasQueuedActivationToken: false,
+    });
+    expect(controller.evaluate(baseObs({ logState: state }))).toEqual({ action: 'none' });
   });
 
   it('enforces the sliding-window restart cap and separates restart_ineligible from activation_unsettled', () => {
@@ -541,15 +650,13 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
         webSubmitGen: 0,
         rawGen: 0,
         interruptGen: 0,
-        preWritePlain: CLEAN_READY_SCREEN,
         preWriteInputSeq: 0,
         writeStartedAtMs: clock.now(),
         noReplay: false,
         durable: false,
         hasQueuedActivationToken: false,
       });
-      controller.noteHistoryConfirmed(i, `om_win_${i}`);
-      expect(controller.evaluate(baseObs({ cliSpawnGeneration: i, liveViewport: ELIGIBILITY_EOF_SCREEN })).action)
+      expect(controller.evaluate(baseObs({ cliSpawnGeneration: i, logState: nativeFailure(`msg ${i}`) })).action)
         .toBe('request_recovery');
     }
 
@@ -562,15 +669,13 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: CLEAN_READY_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
       durable: false,
       hasQueuedActivationToken: false,
     });
-    controller.noteHistoryConfirmed(3, 'om_win_3');
-    expect(controller.evaluate(baseObs({ cliSpawnGeneration: 3, liveViewport: ELIGIBILITY_EOF_SCREEN })))
+    expect(controller.evaluate(baseObs({ cliSpawnGeneration: 3, logState: nativeFailure('msg 3') })))
       .toMatchObject({ action: 'terminal_failure', reason: 'budget_exhausted' });
 
     // Window expires -> recovery permitted again.
@@ -583,15 +688,13 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: CLEAN_READY_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
       durable: false,
       hasQueuedActivationToken: false,
     });
-    controller.noteHistoryConfirmed(4, 'om_win_4');
-    expect(controller.evaluate(baseObs({ cliSpawnGeneration: 4, liveViewport: ELIGIBILITY_EOF_SCREEN })).action)
+    expect(controller.evaluate(baseObs({ cliSpawnGeneration: 4, logState: nativeFailure('msg 4') })).action)
       .toBe('request_recovery');
 
     // Local session with queued activation gets activation_unsettled (not adopt/shared restart_ineligible).
@@ -603,15 +706,13 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: CLEAN_READY_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
       durable: false,
       hasQueuedActivationToken: true,
     });
-    controller.noteHistoryConfirmed(5, 'om_act');
-    expect(controller.evaluate(baseObs({ cliSpawnGeneration: 5, liveViewport: ELIGIBILITY_EOF_SCREEN })))
+    expect(controller.evaluate(baseObs({ cliSpawnGeneration: 5, logState: nativeFailure('hello') })))
       .toMatchObject({ action: 'terminal_failure', reason: 'activation_unsettled' });
 
     // Adopt/shared session gets restart_ineligible.
@@ -623,26 +724,24 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: CLEAN_READY_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
       durable: false,
       hasQueuedActivationToken: false,
     });
-    controller.noteHistoryConfirmed(6, 'om_adopt');
     expect(controller.evaluate(baseObs({
       cliSpawnGeneration: 6,
       autoRestartEligible: false,
-      liveViewport: ELIGIBILITY_EOF_SCREEN,
+      logState: nativeFailure('hello'),
     }))).toMatchObject({ action: 'terminal_failure', reason: 'restart_ineligible' });
   });
 
-  it('refuses stale unchanged pre-write banners without log input match and fails closed on manual intervention or non-replayable flags', () => {
+  it('requires a current native refusal and fails closed on manual intervention or non-replayable flags', () => {
     const clock = createFakeClock();
     const controller = new AntigravityEligibilityRecoveryController<{ id: string }>({ now: clock.now });
 
-    // Stale unchanged pre-write banner without native log input match -> none.
+    // No positively correlated native refusal -> no recovery or failure settlement.
     controller.armWrite({
       item: { id: 'stale' },
       turnId: 'om_stale',
@@ -651,15 +750,20 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
       webSubmitGen: 0,
       rawGen: 0,
       interruptGen: 0,
-      preWritePlain: ELIGIBILITY_EOF_SCREEN,
       preWriteInputSeq: 0,
       writeStartedAtMs: clock.now(),
       noReplay: false,
       durable: false,
       hasQueuedActivationToken: false,
     });
-    controller.noteHistoryConfirmed(1, 'om_stale');
-    expect(controller.evaluate(baseObs({ liveViewport: ELIGIBILITY_EOF_SCREEN }))).toEqual({ action: 'none' });
+    const inputOnly: AntigravityEligibilityLogState = { inputSequence: 0, sentInputSequence: 0 };
+    ingestAntigravityEligibilityLogLine(inputOnly, INPUT_LINE('hello'));
+    // A visible old banner plus proof that this input was seen is still not a
+    // current refusal. Keep the legacy field at runtime to prove it is ignored.
+    expect(controller.evaluate({
+      ...baseObs({ logState: inputOnly }),
+      liveViewport: ELIGIBILITY_EOF_SCREEN,
+    } as unknown as Parameters<AntigravityEligibilityRecoveryController['evaluate']>[0])).toEqual({ action: 'none' });
 
     // Manual intervention / transcript start / final send fences clear armedWrite.
     for (const fence of [
@@ -677,15 +781,13 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
         webSubmitGen: 0,
         rawGen: 0,
         interruptGen: 0,
-        preWritePlain: CLEAN_READY_SCREEN,
         preWriteInputSeq: 0,
         writeStartedAtMs: clock.now(),
         noReplay: false,
         durable: false,
         hasQueuedActivationToken: false,
       });
-      controller.noteHistoryConfirmed(1, 'om_fenced');
-      expect(controller.evaluate(baseObs({ ...fence, liveViewport: ELIGIBILITY_EOF_SCREEN }))).toEqual({
+      expect(controller.evaluate(baseObs({ ...fence, logState: nativeFailure('hello') }))).toEqual({
         action: 'none',
       });
       expect(controller.armedTurnIdentity()).toBeUndefined();
@@ -702,14 +804,12 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
         webSubmitGen: 0,
         rawGen: 0,
         interruptGen: 0,
-        preWritePlain: CLEAN_READY_SCREEN,
         preWriteInputSeq: 0,
         writeStartedAtMs: clock.now(),
         hasQueuedActivationToken: false,
         ...flags,
       });
-      controller.noteHistoryConfirmed(1, flags.durable ? 'om_dur' : 'om_nr');
-      expect(controller.evaluate(baseObs({ liveViewport: ELIGIBILITY_EOF_SCREEN }))).toMatchObject({
+      expect(controller.evaluate(baseObs({ logState: nativeFailure('hello') }))).toMatchObject({
         action: 'request_recovery',
         replayEligible: false,
       });
@@ -826,6 +926,55 @@ describe('AntigravityEligibilityDaemonRecovery deterministic fake-clock orchestr
     clock.advanceBy(2_000);
     onRestartSettled?.('failed');
     expect(fallbacks).toEqual([{ turnId: 'om_t2', attempts: 1, reason: 'exhausted' }]);
+  });
+
+  it('cancels on authoritative evidence before restart and again before replay', () => {
+    const clock = createFakeClock();
+    const recovery = new AntigravityEligibilityDaemonRecovery<{ prompt: string }, number>({
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+    });
+    let evidence = false;
+    let settle: ((status: 'succeeded') => void) | undefined;
+    let restarts = 0;
+    let replays = 0;
+    const cancellations: string[] = [];
+    const fallbacks: unknown[] = [];
+    const request = {
+      turnId: 'om_evidence', originTurnId: 'om_evidence', attempt: 1, maxAttempts: 2,
+      delayMs: 1_000, replayEligible: true, replayPayload: { prompt: 'hello' }, startedAtLastMessageAt: 1000,
+    } as const;
+    const callbacks = {
+      isStillOwned: () => true,
+      hasManualIntervention: () => false,
+      hasOriginalTurnEvidence: () => evidence,
+      canStartRestart: () => true,
+      requestRestart: (onSettled: (status: 'succeeded') => void) => {
+        restarts++;
+        settle = onSettled;
+        return { started: true, attemptId: 'att-evidence' };
+      },
+      replayTurn: () => { replays++; return { accepted: true }; },
+      notifyFallbackFailure: (info: unknown) => fallbacks.push(info),
+      onCancelled: (info: { reason: string }) => cancellations.push(info.reason),
+    };
+
+    expect(recovery.schedule(request, callbacks)).toBe(true);
+    evidence = true;
+    clock.advanceBy(1_000);
+    expect(restarts).toBe(0);
+    expect(replays).toBe(0);
+    expect(cancellations).toEqual(['authoritative_evidence']);
+
+    evidence = false;
+    expect(recovery.schedule(request, callbacks)).toBe(true);
+    clock.advanceBy(1_000);
+    expect(restarts).toBe(1);
+    evidence = true;
+    settle?.('succeeded');
+    expect(replays).toBe(0);
+    expect(cancellations).toEqual(['authoritative_evidence', 'authoritative_evidence']);
+    expect(fallbacks).toEqual([]);
   });
 });
 
@@ -996,6 +1145,7 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
 
     scope.clearAntigravityEligibilityHoldFallbackTimer = loadWorkerFunction('clearAntigravityEligibilityHoldFallbackTimer', scope);
     scope.releaseAntigravityEligibilityRestartHold = loadWorkerFunction('releaseAntigravityEligibilityRestartHold', scope);
+    scope.cancelAntigravityEligibilityRecoveryForEvidence = loadWorkerFunction('cancelAntigravityEligibilityRecoveryForEvidence', scope);
     scope.isAntigravityTerminalEligibilitySession = loadWorkerFunction('isAntigravityTerminalEligibilitySession', scope);
     scope.isAntigravityEligibilityAutoRestartEligible = loadWorkerFunction('isAntigravityEligibilityAutoRestartEligible', scope);
     scope.readAntigravityNativeEligibilityLog = loadWorkerFunction('readAntigravityNativeEligibilityLog', scope);
@@ -1104,6 +1254,59 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
     // Only the outermost frame drains; the re-entrant frame short-circuits.
     expect(drainCalls).toBe(1);
     // Fence is released after the synchronous drain.
+    expect(h.scope.antigravityEligibilityRecoveryEvalDepth).toBe(0);
+  });
+
+  it('releases the awaiting restart hold and notifies daemon only for exact late evidence', () => {
+    const h = createWorkerHarness();
+    h.controller.markAwaitingDaemonRestart(2_000, { turnId: 'om_wait', originTurnId: 'om_wait' }, h.clock.now());
+    (h.scope.cancelAntigravityEligibilityRecoveryForEvidence as any)('om_other', 'start');
+    expect(h.controller.isAwaitingDaemonRestart(h.clock.now())).toBe(true);
+    expect(h.sentMessages).toEqual([]);
+
+    (h.scope.cancelAntigravityEligibilityRecoveryForEvidence as any)('om_wait', 'start');
+    expect(h.controller.isAwaitingDaemonRestart(h.clock.now())).toBe(false);
+    expect(h.sentMessages).toContainEqual({
+      type: 'antigravity_eligibility_recovery_cancel',
+      turnId: 'om_wait',
+      originTurnId: 'om_wait',
+      evidence: 'start',
+    });
+  });
+
+  it('keeps generic pre-start expiry behind the outer eligibility decision during a real nested prune', () => {
+    const h = createWorkerHarness({ screen: ELIGIBILITY_EOF_SCREEN });
+    const item = { content: 'ping', turnId: 'om_inner_prune', noReplay: false };
+    h.queue.mark('om_inner_prune', 'ping', h.clock.now());
+    (h.scope.armAntigravityEligibilityTurn as any)(item, 'ping', 'om_inner_prune', false);
+    h.writeLog([INPUT_LINE('ping'), NOT_SENDING_LINE('EOF')]);
+    h.clock.advanceBy(21_000);
+    Object.assign(h.scope, {
+      pruneExpiredPreStartHeadsAndEmit,
+      emitReadyCodexTurns: () => {},
+      rpcLifecycleFailClosedOwners: new Map(),
+      rpcTurnOwnerKey: (identity: unknown) => JSON.stringify(identity),
+      clearRpcLifecycleFailClosedOwner: () => false,
+      clearAwaitingRpcActivation: () => {},
+      deferredFreshRpcTurn: undefined,
+      codexRpcEngine: undefined,
+      openCodeOpeningPrompt: undefined,
+      uncollectedTurnsNeedingNotice: (turns: any[]) => turns,
+      structuredTurnsWithSubmitNotice: new Set(),
+      inputDeliveryEvidence: { writeStartedAtMs: () => undefined },
+      notifyUncollectedStructuredTurns: (turns: any[]) => {
+        for (const turn of turns) h.sentMessages.push({ type: 'user_notify', kind: 'generic_uncollected', turnId: turn.turnId });
+      },
+    });
+    h.scope.codexBridgeFallbackActive = () => true;
+    h.scope.codexBridgeDrainAndMaybeEmit = () => {
+      // Execute the real nested prune, not merely another maybeRecover call.
+      (h.scope.pruneExpiredStructuredHeadsAndEmit as any)('structured ingest');
+    };
+
+    expect((h.scope.pruneExpiredStructuredHeadsAndEmit as any)('structured bridge tick')).toBe(true);
+    expect(h.sentMessages.filter(m => m.reason === 'structured_pre_start_expired' || m.kind === 'generic_uncollected')).toEqual([]);
+    expect(h.sentMessages.filter(m => m.type === 'antigravity_eligibility_recovery')).toHaveLength(1);
     expect(h.scope.antigravityEligibilityRecoveryEvalDepth).toBe(0);
   });
 
@@ -1731,7 +1934,7 @@ describe('Daemon worker-pool Eligibility Check recovery + SessionContract v2 rep
     await expect(h2.cancelQueuedWorkerTurn(h2.ds, 'om_orig_1')).resolves.toBe('queued_removed');
     vi.advanceTimersByTime(5_000);
     await h2.flush();
-    expect(h2.sent).toHaveLength(0);
+    expect(h2.sent.map(m => m.type)).toEqual(['antigravity_eligibility_recovery_cancel']);
 
     // 3. interruptExactWorkerTurn cancels backoff and returns interrupt_delivered immediately.
     const h3 = await setupDaemonEligibilityScenario();
@@ -1751,7 +1954,7 @@ describe('Daemon worker-pool Eligibility Check recovery + SessionContract v2 rep
     });
     vi.advanceTimersByTime(5_000);
     await h3.flush();
-    expect(h3.sent).toHaveLength(0);
+    expect(h3.sent.map(m => m.type)).toEqual(['antigravity_eligibility_recovery_cancel']);
   });
 
   it('delivers the exhaustion fallback notice when the scheduled recovery restart fails', async () => {
@@ -1803,7 +2006,6 @@ describe('Daemon worker-pool Eligibility Check recovery + SessionContract v2 rep
     await h1.flush();
     expect(h1.sent).toHaveLength(0);
     expect(h1.replies.length).toBeGreaterThanOrEqual(1);
-    expect(JSON.stringify(h1.replies)).toContain('已收到新输入');
 
     // 2. Replay preserves ds.session.lastAttachments and ds.session.lastLocalImages even without lastFailedTurn.
     const h2 = await setupDaemonEligibilityScenario();
@@ -1849,7 +2051,10 @@ describe('Daemon worker-pool Eligibility Check recovery + SessionContract v2 rep
     await h3.flush();
     expect(h3.sent).toHaveLength(0);
     expect(h3.replies.length).toBeGreaterThanOrEqual(1);
-    expect(JSON.stringify(h3.replies)).toContain('未能启动自动重启');
-    expect(JSON.stringify(h3.replies)).not.toContain('自动重启会话 1 次');
+    expect(h3.ds.session.lastFailedTurn).toMatchObject({
+      turnId: 'om_orig_1',
+      status: 'failed',
+      errorCode: 'antigravity_eligibility_recovery_failed',
+    });
   });
 });
