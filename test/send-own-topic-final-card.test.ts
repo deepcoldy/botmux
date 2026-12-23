@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createCliCaptureRunner } from './helpers/cli-capture-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { sendReachesTurnConversation } from '../src/core/reply-target.js';
@@ -199,7 +199,7 @@ describe('group session: a turn asked inside a topic', () => {
         expect(String(result.stdout)).toContain('"success":true');
         expect(String(result.stderr)).not.toMatch(/Timeout|Abort|发送失败/);
         expect(askedAt).toBeGreaterThan(0);
-        await expect.poll(() => gaveUpAfterMs).toBeLessThan(2_500);
+        await vi.waitFor(() => expect(gaveUpAfterMs).toBeLessThan(2_500));
       });
     } finally {
       server.closeAllConnections();
