@@ -659,6 +659,71 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     append(1_000, todos(['A', 'completed']));
     expect(texts(turn2)).toEqual(['A:completed']);
   });
+
+  // CLI 发请求时会把历史消息原样再写一行：无时间戳、先后不定，不是新的工具调用。
+  const copy = (entry: { message: unknown }) => ({ type: 'api-request-blob', hash: 'h', sessionId: session.sessionId, message: entry.message });
+
+  it('request copy written before the original does not lose the completion time', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1));
+    for (const status of ['in_progress', 'completed']) {
+      append(undefined, copy(taskUpdate('1', status)));
+      append(-8_000, taskUpdate('1', status));
+    }
+    append(1_000, taskCreate('c2', 'new'), createResult('c2', 2));
+    expect(texts(turn2)).toEqual(['new:pending']);
+  });
+
+  it('request copy written after the original does not reopen a finished step', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'));
+    append(undefined, copy(taskUpdate('1', 'in_progress')));
+    expect(texts()).toEqual(['old:completed']);
+    append(undefined, copy(taskUpdate('1', 'completed')));
+    append(1_000, taskCreate('c2', 'new'), createResult('c2', 2));
+    expect(texts(turn2)).toEqual(['new:pending']);
+  });
+
+  it('request copy repeating only the completion keeps the original time', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'));
+    append(undefined, copy(taskUpdate('1', 'completed')));
+    append(1_000, taskCreate('c2', 'new'), createResult('c2', 2));
+    expect(texts(turn2)).toEqual(['new:pending']);
+  });
+
+  it('request copies do not carry steps finished for the last question into the next one', () => {
+    for (let i = 1; i <= 3; i++) append(-9_000, taskCreate(`c${i}`, `old${i}`), createResult(`c${i}`, i));
+    append(undefined, copy(taskUpdate('1', 'completed')));
+    append(-8_000, taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'), taskUpdate('2', 'completed'));
+    append(undefined, copy(taskUpdate('2', 'in_progress')), copy(taskUpdate('2', 'completed')));
+    append(-7_000, taskUpdate('3', 'completed'));
+    append(undefined, copy(taskUpdate('3', 'completed')));
+    for (let i = 4; i <= 7; i++) append(1_000, taskCreate(`c${i}`, `new${i}`), createResult(`c${i}`, i), taskUpdate(String(i), 'completed'));
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 4, done: 4 });
+    expect(texts(turn2)).toEqual([4, 5, 6, 7].map(i => `new${i}:completed`));
+  });
+
+  it('shows only the second job after the first one ticked 2 steps and waited for a reply', () => {
+    const first = [taskCreate('c1', 'A1'), createResult('c1', 1), taskCreate('c2', 'A2'), createResult('c2', 2),
+      taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'), taskUpdate('2', 'completed')];
+    append(-9_000, ...first);
+    expect(texts(turn2 - 9_500)).toEqual(['A1:completed', 'A2:completed']);
+    // 等人回复期间没有新行；第二件的第一次请求把整段历史又写了一遍，走增量续读。
+    append(undefined, ...first.map(copy));
+    expect(texts(turn2)).toBeUndefined();
+    append(1_000, taskCreate('c3', 'B1'), createResult('c3', 3), taskCreate('c4', 'B2'), createResult('c4', 4), taskUpdate('3', 'in_progress'));
+    expect(texts(turn2)).toEqual(['B1:in_progress', 'B2:pending']);
+  });
+
+  it('request copies neither bring back a deleted step nor roll a TodoWrite list back', () => {
+    const create = [taskCreate('c1', 'gone'), createResult('c1', 1)];
+    append(-9_000, ...create, taskCreate('c2', 'kept'), createResult('c2', 2), taskUpdate('1', 'deleted'));
+    append(undefined, ...create.map(copy));
+    expect(texts()).toEqual(['kept:pending']);
+    append(1_000, todos(['build', 'in_progress']), todos(['build', 'completed']));
+    append(undefined, copy(todos(['build', 'in_progress'])));
+    expect(texts(turn2)).toEqual(['build:completed']);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
