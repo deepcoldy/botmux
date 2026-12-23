@@ -12,6 +12,7 @@ export interface OutputDeliveryControl {
   publicationUuid?: string;
   rejectedReason?: string;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
+  readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
   owns(): boolean;
   effect<T>(key: string, dispatch: (hooks: OutputProviderEffectHooks) => Promise<T>): Promise<T>;
 }
@@ -47,6 +48,10 @@ export class OutputDeliveryCoordinator {
         freezeTransport: (key, proposed) => {
           if (!owns()) throw new Error('output_transport_authority_changed');
           return this.journal.freezeTransport(record.id, owner, key, proposed);
+        },
+        readTransport: key => {
+          if (!owns()) throw new Error('output_transport_authority_changed');
+          return this.journal.readTransport(record.id, key);
         },
         effect: (key, dispatch) => {
           if (!owns()) return Promise.reject(new Error('output_effect_authority_changed'));

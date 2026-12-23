@@ -3126,16 +3126,16 @@ describe('Bridge final_output delivery (P2 retry)', () => {
   });
 
   it.each([
-    { imageRejected: false, noticeFails: false },
-    { imageRejected: true, noticeFails: false },
-    { imageRejected: false, noticeFails: true },
-  ])('settles permanent card rejection without replay or blocking the next turn: %j', async ({ imageRejected, noticeFails }) => {
+    { imageRejected: false, fallbackTransientFail: false },
+    { imageRejected: true, fallbackTransientFail: false },
+    { imageRejected: false, fallbackTransientFail: true },
+  ])('falls back to in-place plain text on 230099 card rejection without replay or blocking the next turn: %j', async ({ imageRejected, fallbackTransientFail }) => {
     const rejection = imageRejected
       ? new Error('Failed to reply message: ErrCode: 200570; card contains invalid image keys (code: 230099)')
       : { response: { status: 400, data: { code: 230099, msg: 'Invalid card schema' } } };
     const sessionReply = vi.fn().mockRejectedValueOnce(rejection);
     if (imageRejected) sessionReply.mockRejectedValueOnce(rejection);
-    if (noticeFails) sessionReply.mockRejectedValueOnce(new Error('notice unavailable'));
+    if (fallbackTransientFail) sessionReply.mockRejectedValueOnce(new Error('transient network timeout'));
     sessionReply.mockResolvedValue('om_reply');
     const closeSession = vi.fn();
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession });
@@ -3160,15 +3160,21 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     worker.emit('message', final);
     await vi.advanceTimersByTimeAsync(30_000);
     await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger).toHaveLength(1));
-    const expectedCalls = imageRejected ? 3 : 2;
+    const expectedCalls = (imageRejected ? 3 : 2) + (fallbackTransientFail ? 1 : 0);
     expect(sessionReply).toHaveBeenCalledTimes(expectedCalls);
-    const notice = sessionReply.mock.calls.at(-1)!;
-    expect(notice[2]).toBe('text');
-    expect(notice[1]).toContain('230099');
-    expect(notice[1]).not.toContain('Answer A.');
-    expect(notice[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
-    expect(notice[5].uuid).toHaveLength(50);
-    expect(ds.agentAttention).toMatchObject({ kind: 'blocked', reason: 'card content 230099' });
+    const fallbackCall = sessionReply.mock.calls.at(-1)!;
+    expect(fallbackCall[2]).toBe('text');
+    expect(fallbackCall[1]).toContain('Answer A.');
+    expect(fallbackCall[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
+    expect(fallbackCall[5].uuid).toMatch(/^c[fm]_[0-9a-f]{46}$/);
+    expect(fallbackCall[5].uuid).not.toBe(sessionReply.mock.calls[0][5].uuid);
+    if (fallbackTransientFail) {
+      // Retry reuses the exact plain-text payload and UUID without re-trying the refused card.
+      const priorAttempt = sessionReply.mock.calls.at(-2)!;
+      expect(priorAttempt[2]).toBe('text');
+      expect(priorAttempt[5].uuid).toBe(fallbackCall[5].uuid);
+    }
+    expect(ds.agentAttention).not.toMatchObject({ kind: 'blocked' });
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'codex_app_dispatch_persisted', requestId: 'settle-a', ok: true,
     }));
@@ -3194,6 +3200,53 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger).toHaveLength(0));
     expect(sessionReply).toHaveBeenCalledTimes(expectedCalls + 1);
     expect(sessionReply.mock.calls.at(-1)?.[1]).toContain('Answer B.');
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { noticeFails: false },
+    { noticeFails: true },
+  ])('settles permanent card+fallback rejection without replay or blocking the next turn: %j', async ({ noticeFails }) => {
+    const rejection = { response: { status: 400, data: { code: 230099, msg: 'Invalid card schema' } } };
+    const sessionReply = vi.fn()
+      .mockRejectedValueOnce(rejection) // interactive card rejected
+      .mockRejectedValueOnce(rejection); // plain-text fallback also permanently rejected
+    if (noticeFails) sessionReply.mockRejectedValueOnce(new Error('notice unavailable'));
+    sessionReply.mockResolvedValue('om_reply');
+    const closeSession = vi.fn();
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.session.codexAppDispatchLedger = [
+      { dispatchId: 'dispatch-a', turnId: 'turn-a', state: 'prepared', content: 'A',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_topic_a' } },
+      { dispatchId: 'dispatch-b', turnId: 'turn-b', state: 'accepted', content: 'B' },
+    ];
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const final = {
+      type: 'final_output', sessionId: ds.session.sessionId,
+      content: 'Answer A.',
+      lastUuid: 'uuid-a', turnId: 'turn-a',
+      codexAppSettlement: {
+        requestId: 'settle-a', generation: 'generation-1', seq: 1, dispatchId: 'dispatch-a',
+      },
+    } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>;
+    worker.emit('message', final);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger).toHaveLength(1));
+    expect(sessionReply).toHaveBeenCalledTimes(3);
+    const notice = sessionReply.mock.calls.at(-1)!;
+    expect(notice[2]).toBe('text');
+    expect(notice[1]).toContain('230099');
+    expect(notice[1]).not.toContain('Answer A.');
+    expect(notice[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
+    expect(notice[5].uuid).toHaveLength(50);
+    expect(ds.agentAttention).toMatchObject({ kind: 'blocked', reason: 'card content 230099' });
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'codex_app_dispatch_persisted', requestId: 'settle-a', ok: true,
+    }));
     expect(closeSession).not.toHaveBeenCalled();
   });
 
@@ -4032,7 +4085,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(clearPendingDraft).toHaveBeenCalledOnce();
   });
 
-  it.each(['revoked_after_receipt', 'card_rejected', 'local_address_rejected'] as const)('settles the real handoff delivery pipeline for %s', async scenario => {
+  it.each(['revoked_after_receipt', 'card_rejected_fallback_delivered', 'card_rejected_unrecoverable', 'local_address_rejected'] as const)('settles the real handoff delivery pipeline for %s', async scenario => {
     const previousDir = config.session.dataDir;
     const directory = mkdtempSync(join(tmpdir(), 'handoff-real-pool-'));
     (config.session as any).dataDir = directory;
@@ -4045,10 +4098,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       store.accept(snapshot, { mode: 'thread', rootMessageId: 'om_original_target' }, 'ou_original_requester');
       let allowed = true;
       const sessionReply = vi.fn(async (_root: string, body: string, kind: string) => {
-        if (scenario === 'card_rejected' && kind === 'interactive') throw { response: { data: { code: 230099, msg: 'rejected card' } } };
+        if (scenario === 'card_rejected_fallback_delivered' && kind === 'interactive') {
+          throw { response: { data: { code: 230099, msg: 'rejected card' } } };
+        }
+        if (scenario === 'card_rejected_unrecoverable' && kind === 'interactive') {
+          throw { response: { data: { code: 230025, msg: 'content too long' } } };
+        }
         if (scenario === 'local_address_rejected' && kind === 'interactive') throw new LocalAddressOutboundError();
         if (scenario === 'revoked_after_receipt') allowed = false;
-        return kind === 'text' ? 'om_aux_notice' : 'om_known_final';
+        return kind === 'text' ? 'om_text_delivery' : 'om_known_final';
       });
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js');
@@ -4072,6 +4130,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       if (scenario === 'revoked_after_receipt') {
         expect(sessionReply).toHaveBeenCalledTimes(1);
         expect(store.read(snapshot.intentId)).toMatchObject({ state: 'delivered', messageId: 'om_known_final' });
+      } else if (scenario === 'card_rejected_fallback_delivered') {
+        expect(sessionReply).toHaveBeenCalledTimes(2);
+        expect(sessionReply.mock.calls[0][2]).toBe('interactive');
+        expect(sessionReply.mock.calls[1][2]).toBe('text');
+        expect(sessionReply.mock.calls[1][1]).not.toContain('/custom/project/');
+        expect(sessionReply.mock.calls[1][1]).toContain('final answer src/index.ts');
+        expect(store.read(snapshot.intentId)).toMatchObject({ state: 'delivered', messageId: 'om_text_delivery' });
+        expect(store.read(snapshot.intentId)?.transport?.msgType).toBe('text');
+        expect(ledger.read({ larkAppId: ds.larkAppId, sessionId: output.sessionId, turnId: output.turnId })?.final?.messageId).toBe('om_text_delivery');
       } else {
         expect(sessionReply).toHaveBeenCalledTimes(2);
         expect(sessionReply.mock.calls[0][2]).toBe('interactive');

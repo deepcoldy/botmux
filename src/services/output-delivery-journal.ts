@@ -252,6 +252,10 @@ export class OutputDeliveryJournal {
       return proposed;
     });
   }
+  readTransport(id: string, key: string): { content: string; msgType: string; providerUuid: string } | undefined {
+    const row = this.db.prepare('SELECT value FROM output_transports WHERE output_id=? AND transport_key=?').get(id, key) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) : undefined;
+  }
   /** The adapter supplies exact provider boundaries. Token acquisition does
    * not start an effect; only a definite rejection clears its attempt marker. */
   async effect<T>(id: string, owner: string, key: string,
