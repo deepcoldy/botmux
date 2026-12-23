@@ -1042,6 +1042,25 @@ describe('buildReforkCliInput', () => {
     expect(out.indexOf('<botmux_reminder>')).toBeLessThan(out.indexOf('<user_message>'));
   });
 
+  it('worker-null 冷恢复的 refork payload 按 live dshRuntime 而非陈旧 initConfig 构造', () => {
+    // Kimi P2 回归：official worker suspend/exit 后 ds.worker=null 但 initConfig
+    // 保留旧值；live 已切 tui。冷恢复先 buildReforkCliInput 再 forkWorker，
+    // 新 fork 按 live tui 起 dsh-tui，故 payload 必须按 tui 保留 send 提醒。
+    mockBotConfig.dshRuntime = 'tui';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      [SESSION_ID, { session: { sessionId: SESSION_ID }, worker: null, initConfig: { dshRuntime: 'official' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    try {
+      const ds = makeDs({ initConfig: { dshRuntime: 'official' } } as Partial<DaemonSession>);
+      const out = buildReforkCliInput(ds, '继续聊', { cliId: 'dsh' }).content;
+      expect(out).toContain('<botmux_reminder>');
+      expect(out).toContain('--response-kind final');
+    } finally {
+      vi.mocked(getActiveSessionsRegistry).mockReturnValue(undefined);
+      delete mockBotConfig.dshRuntime;
+    }
+  });
+
   it('embeds <session_id> for CLIs without injectsSessionContext (codex)', () => {
     const ds = makeDs();
     const out = buildReforkCliInput(ds, 'hello', { cliId: 'codex' }).content;
@@ -2506,7 +2525,7 @@ describe('dsh official runner reminder parity with codex-app', () => {
   it('活 worker 冻结 dshRuntime=tui 优先于 live official（运行中切换窗口仍保留提醒）', () => {
     mockBotConfig.dshRuntime = 'official';
     vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
-      ['active-key', { session: { sessionId: SID }, initConfig: { dshRuntime: 'tui' } }],
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { dshRuntime: 'tui' } }],
     ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
     const content = buildFollowUpContent('继续', SID, followOpts());
     expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
@@ -2516,10 +2535,47 @@ describe('dsh official runner reminder parity with codex-app', () => {
   it('活 worker 冻结 dshRuntime=official 优先于 live tui（运行中切换窗口仍豁免）', () => {
     mockBotConfig.dshRuntime = 'tui';
     vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
-      ['active-key', { session: { sessionId: SID }, initConfig: { dshRuntime: 'official' } }],
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { dshRuntime: 'official' } }],
     ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
     const content = buildFollowUpContent('继续', SID, followOpts());
     expect(content).not.toContain(standardReminder);
     expect(content).not.toContain('--response-kind final');
+  });
+
+  // suspend/kill/worker-exit nulls ds.worker but retains ds.initConfig. A
+  // worker-null entry is a cold-refork pending state whose NEXT spawn reads the
+  // live bot config, so the stale generation's runtime must NOT drive the
+  // envelope (otherwise the prompt contract splits from the new adapter).
+  it('worker=null 冷恢复忽略陈旧 initConfig=official，回退 live tui（按 tui 保留提醒与 send 尾注）', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, worker: null, initConfig: { dshRuntime: 'official' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const content = buildFollowUpContent('继续', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).toContain('--response-kind final');
+    expect(content).toContain(wbSendTail);
+    expect(content).not.toContain(wbTranscriptTail);
+  });
+
+  it('worker=null 冷恢复忽略陈旧 initConfig=tui，回退 live official（按 official 豁免提醒并换 transcript 尾注）', () => {
+    mockBotConfig.dshRuntime = 'official';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, worker: null, initConfig: { dshRuntime: 'tui' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const content = buildFollowUpContent('继续', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    expect(content).not.toContain(standardReminder);
+    expect(content).not.toContain('--response-kind final');
+    expect(content).toContain(wbTranscriptTail);
+    expect(content).not.toContain(wbSendTail);
+  });
+
+  it('worker 已 killed（退出未 detach）同样不采用陈旧冻结值', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, worker: { killed: true }, initConfig: { dshRuntime: 'official' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const content = buildFollowUpContent('继续', SID, followOpts());
+    expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
   });
 });

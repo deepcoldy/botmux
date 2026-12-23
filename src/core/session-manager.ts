@@ -1798,14 +1798,19 @@ function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; en
  *  resolved once at spawn (official JSON-RPC runner vs PTY dsh-tui) and cannot
  *  change in-process; a later live-config toggle must not make the follow-up
  *  envelope demand `botmux send` of a runner that auto-delivers (or vice versa).
- *  Mirrors frozenSessionEnv's registry read. Missing worker/legacy init →
- *  undefined so callers fall back to live bot config (worker-null / refork
- *  spawns a fresh worker from the current config). */
+ *  Mirrors frozenSessionEnv's registry read, but — unlike env — the frozen
+ *  runtime is only authoritative while the worker generation is still alive:
+ *  suspend/kill/exit null `ds.worker` yet leave `ds.initConfig` in place, so a
+ *  worker-null entry is a cold-refork pending state whose NEXT spawn reads the
+ *  live config. Trusting the stale init there would split the envelope's
+ *  delivery contract from the adapter the new fork starts. Missing/dead worker
+ *  or legacy init → undefined so callers fall back to live bot config. */
 function frozenSessionDshRuntime(sessionId: string): 'official' | 'tui' | undefined {
   try {
     const registry = getActiveSessionsRegistry();
     const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
-    const runtime = ds?.initConfig?.dshRuntime;
+    if (!ds?.worker || ds.worker.killed) return undefined;
+    const runtime = ds.initConfig?.dshRuntime;
     return runtime === 'official' || runtime === 'tui' ? runtime : undefined;
   } catch { return undefined; }
 }
