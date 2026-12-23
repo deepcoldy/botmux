@@ -127,6 +127,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 // ─── Imports ──────────────────────────────────────────────────────────────
 
 import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
+import { getActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { validateMentionDecision } from '../src/services/send-policy.js';
 import { config } from '../src/config.js';
 import { buildExternalEventApplicationContext, buildExternalEventCodexAppContexts, buildExternalEventDataContext, buildExternalEventVisibleText, buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
@@ -2371,5 +2372,154 @@ describe('lead-only manager whiteboard block', () => {
     mockGetSession.mockReturnValue(row);
     expect(opening('codex')).toBe(baseline.codexOpening);
     expect(followUp('codex')).toBe(baseline.codexFollowUp);
+  });
+});
+
+// ─── dsh 官方 runner 续轮提醒口径（与 codex-app 对齐）──────────────────────
+//
+// dsh 官方模式（dshRuntime !== 'tui'）由 src/dsh-runner.ts 自动捕获并回传
+// 最终回复，首轮 <botmux_identity> 明确禁止 botmux send；续轮不得再注入
+// 「结束前必须 botmux send --response-kind final」的矛盾提醒。dsh-tui 是普通
+// PTY send-mode 会话，行为必须保持不变。
+describe('dsh official runner reminder parity with codex-app', () => {
+  const SID = 'sid-dsh-reminder';
+  const standardReminder = t('ai.followup.reminder', undefined, 'zh');
+  const noTransportReminder = t('ai.followup.reminder_no_transport', undefined, 'zh');
+  const wbSendTail = t('ai.whiteboard.block_tail_send', undefined, 'zh');
+  const wbTranscriptTail = t('ai.whiteboard.block_tail_transcript', undefined, 'zh');
+
+  afterEach(() => {
+    delete mockBotConfig.dshRuntime;
+    mockBotConfig.replyDelivery = 'send';
+    mockGetSession.mockReset();
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(undefined);
+  });
+
+  const followOpts = (extra: Record<string, unknown> = {}) => ({
+    cliId: 'dsh', larkAppId: 'app_test', chatId: 'oc_1', locale: 'zh' as const, ...extra,
+  });
+
+  it('官方模式（runtime 缺省=official）续轮不含 botmux send --response-kind final 必填提醒', () => {
+    const content = buildFollowUpContent('继续处理', SID, followOpts());
+    expect(content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).not.toContain(standardReminder);
+    expect(content).not.toContain('--response-kind final');
+    // 提醒省略不影响用户正文与外壳。
+    expect(content).toContain('<user_message>');
+    expect(content).toContain('继续处理');
+
+    // 真实 daemon 走的 payload 入口同口径。
+    const payload = buildFollowUpCliInput('继续处理', SID, followOpts());
+    expect(payload.isFollowUp).toBe(true);
+    expect(payload.content).not.toContain('--response-kind final');
+    expect(payload.content).not.toContain(standardReminder);
+  });
+
+  it('显式 dshRuntime=official 与缺省口径一致', () => {
+    mockBotConfig.dshRuntime = 'official';
+    const content = buildFollowUpContent('继续处理', SID, followOpts());
+    expect(content).not.toContain(standardReminder);
+    expect(content).not.toContain('--response-kind final');
+  });
+
+  it('dshRuntime=tui 保留标准 botmux send 必填提醒（TUI 行为不变）', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    const content = buildFollowUpContent('继续处理', SID, followOpts());
+    expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).toContain('--response-kind final');
+  });
+
+  it.each(['codex', 'claude-code'] as const)('其他 CLI（%s）续轮提醒行为不变', (cliId) => {
+    const content = buildFollowUpContent('继续处理', SID, {
+      cliId, larkAppId: 'app_test', chatId: 'oc_1', locale: 'zh',
+    });
+    expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+  });
+
+  it('codex-app 对照：runner 自动交付仍省略标准提醒', () => {
+    const content = buildFollowUpContent('继续处理', SID, {
+      cliId: 'codex-app', larkAppId: 'app_test', chatId: 'oc_1', locale: 'zh',
+    });
+    expect(content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+  });
+
+  it('官方模式首轮与续轮白板尾注改用「写进最终回复即可」口径', () => {
+    const opening = buildNewTopicPrompt(
+      '开场', SID, 'dsh', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', whiteboardId: 'wb_dsh' },
+    );
+    const followUp = buildFollowUpContent('继续', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    for (const text of [opening, followUp]) {
+      expect(text).toContain(wbTranscriptTail);
+      expect(text).not.toContain(wbSendTail);
+    }
+  });
+
+  it('dsh-tui 首轮与续轮白板尾注保留「仍必须 botmux send」口径', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    const opening = buildNewTopicPrompt(
+      '开场', SID, 'dsh', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', whiteboardId: 'wb_dsh' },
+    );
+    const followUp = buildFollowUpContent('继续', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    for (const text of [opening, followUp]) {
+      expect(text).toContain(wbSendTail);
+      expect(text).not.toContain(wbTranscriptTail);
+    }
+  });
+
+  it('noTransport（apiOnly/HTTP 虚拟会话）保留 no_transport 专用提醒', () => {
+    const content = buildFollowUpContent('程序请求', SID, {
+      cliId: 'dsh', chatId: 'http_wait_test', locale: 'zh',
+    });
+    expect(content).toContain(noTransportReminder);
+    expect(content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).not.toContain('--response-kind final');
+  });
+
+  it('值班轮次（trg_duty_）保留 no_transport 专用提醒', () => {
+    const content = buildFollowUpContent('值班指令', SID, followOpts({ turnId: 'trg_duty_20260101' }));
+    expect(content).toContain(noTransportReminder);
+    expect(content).not.toContain(standardReminder);
+  });
+
+  it('omitReminder（静默定时/群秘书轮）仍然完全不注入提醒', () => {
+    const content = buildFollowUpContent('静默轮', SID, followOpts({ omitReminder: true }));
+    expect(content).not.toContain('<botmux_reminder>');
+  });
+
+  it('roleCliId 取自 session cliLaunchSnapshot 时（opts 未带 cliId）同样按官方豁免', () => {
+    mockGetSession.mockReturnValue({ cliLaunchSnapshot: { cliId: 'dsh' } });
+    const content = buildFollowUpContent('继续', SID, { larkAppId: 'app_test', chatId: 'oc_1', locale: 'zh' });
+    expect(content).not.toContain(standardReminder);
+    expect(content).not.toContain('--response-kind final');
+    // 白板门禁与提醒门禁同口径：快照是 dsh 官方时也用 transcript 尾注。
+    const withWb = buildFollowUpContent('继续', SID, {
+      larkAppId: 'app_test', chatId: 'oc_1', locale: 'zh', whiteboardId: 'wb_dsh',
+    });
+    expect(withWb).toContain(wbTranscriptTail);
+    expect(withWb).not.toContain(wbSendTail);
+  });
+
+  it('活 worker 冻结 dshRuntime=tui 优先于 live official（运行中切换窗口仍保留提醒）', () => {
+    mockBotConfig.dshRuntime = 'official';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, initConfig: { dshRuntime: 'tui' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const content = buildFollowUpContent('继续', SID, followOpts());
+    expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).toContain('--response-kind final');
+  });
+
+  it('活 worker 冻结 dshRuntime=official 优先于 live tui（运行中切换窗口仍豁免）', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, initConfig: { dshRuntime: 'official' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const content = buildFollowUpContent('继续', SID, followOpts());
+    expect(content).not.toContain(standardReminder);
+    expect(content).not.toContain('--response-kind final');
   });
 });

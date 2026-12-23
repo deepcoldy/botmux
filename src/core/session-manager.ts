@@ -51,7 +51,7 @@ import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
-import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexPromptHookConfigEnabled, codexInvisiblePromptHookVersionSupported } from '../adapters/cli/codex.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
@@ -1351,7 +1351,7 @@ export function ensureSessionWhiteboard(ds: DaemonSession): void {
   }
 }
 
-function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boolean; replyDelivery?: ReplyDelivery; locale?: Locale; sessionId?: string; cliId?: string; larkAppId?: string; enabledOverride?: boolean; metaOverride?: { id: string; archived?: boolean } }): string {
+function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boolean; replyDelivery?: ReplyDelivery; locale?: Locale; sessionId?: string; cliId?: string; larkAppId?: string; dshRuntime?: 'official' | 'tui'; enabledOverride?: boolean; metaOverride?: { id: string; archived?: boolean } }): string {
   if (!(opts?.enabledOverride ?? whiteboardEnabled()) || !opts?.whiteboardId) return '';
   const meta = opts.metaOverride ?? getWhiteboard(opts.whiteboardId);
   if (!meta || meta.archived) return '';
@@ -1369,9 +1369,14 @@ function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boo
   // 矛盾指令的出口——send 在这类会话里被硬拦，而 <botmux_http_response_mode> 又明说
   // 不要 send。白板块在首轮与续轮都无条件注入，所以这里必须同样 gate；隐私/本地文件
   // 两条与传输无关，保留。transcript 换成「写进最终回复即可」；noTransport 优先。
+  // codex-app 与 dsh 官方 runner 的最终回复都由 runner 自动回传（后者首轮 preamble
+  // 明确禁止 botmux send），同样用 transcript 尾注；dsh-tui 是普通 PTY 会话，保留
+  // send 尾注。
+  const runnerAutoReplyTail = isCodexAppCliId(opts.cliId)
+    || isDshOfficialRunnerCliId(opts.cliId, opts.dshRuntime);
   const tailKey = opts.noTransport
     ? 'ai.whiteboard.block_tail_no_transport'
-    : opts.replyDelivery === 'transcript' || isCodexAppCliId(opts.cliId)
+    : opts.replyDelivery === 'transcript' || runnerAutoReplyTail
       ? 'ai.whiteboard.block_tail_transcript'
       : 'ai.whiteboard.block_tail_send';
   return [
@@ -1789,6 +1794,22 @@ function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; en
   } catch { return undefined; }
 }
 
+/** dsh runtime variant the LIVE worker actually spawned with. The adapter is
+ *  resolved once at spawn (official JSON-RPC runner vs PTY dsh-tui) and cannot
+ *  change in-process; a later live-config toggle must not make the follow-up
+ *  envelope demand `botmux send` of a runner that auto-delivers (or vice versa).
+ *  Mirrors frozenSessionEnv's registry read. Missing worker/legacy init →
+ *  undefined so callers fall back to live bot config (worker-null / refork
+ *  spawns a fresh worker from the current config). */
+function frozenSessionDshRuntime(sessionId: string): 'official' | 'tui' | undefined {
+  try {
+    const registry = getActiveSessionsRegistry();
+    const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
+    const runtime = ds?.initConfig?.dshRuntime;
+    return runtime === 'official' || runtime === 'tui' ? runtime : undefined;
+  } catch { return undefined; }
+}
+
 function frozenSessionSubstituteTranscriptDelivery(sessionId: string): boolean {
   try { return sessionStore.getSession(sessionId)?.substituteTranscriptDelivery === true; } catch { return false; }
 }
@@ -2067,9 +2088,15 @@ export function buildNewTopicBlocks(
       text: stewardBlock ? `${stewardBlock}\n\n${zeroInput}` : zeroInput,
     }];
   }
-  const effectiveCliId = cliId === 'dsh' && opts?.larkAppId
-    ? (() => { try { return resolveEffectiveCliId(cliId, getBot(opts.larkAppId!).config.dshRuntime); } catch { return cliId; } })()
-    : cliId;
+  // dshRuntime 取 live bot 配置（Session 行不冻结该字段，与下方既有解析口径一致）；
+  // 缺配置/异常按产品缺省 official 处理，resolveEffectiveCliId 的 fallback 同样是 dsh。
+  const dshRuntime: 'official' | 'tui' | undefined = cliId === 'dsh'
+    ? (() => {
+        if (!opts?.larkAppId) return undefined;
+        try { return getBot(opts.larkAppId).config.dshRuntime; } catch { return undefined; }
+      })()
+    : undefined;
+  const effectiveCliId = resolveEffectiveCliId(cliId, dshRuntime);
   const adapter = createCliAdapterSync(effectiveCliId, cliPathOverride);
   // No-transport and zero-injection gate the optional response-style contract
   // in every envelope shape below (service-user, block, codex-app sidecar).
@@ -2248,6 +2275,7 @@ export function buildNewTopicBlocks(
     sessionId,
     cliId,
     larkAppId: opts?.larkAppId,
+    dshRuntime,
     enabledOverride: opts?.preview?.whiteboard,
     metaOverride: opts?.preview && opts.whiteboardId ? { id: opts.whiteboardId } : undefined,
   });
@@ -2804,6 +2832,16 @@ export function buildFollowUpBlocks(
       ? opts.preview.replyDelivery === 'transcript'
       : replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript'));
   const roleCliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
+  // dshRuntime 只存在于 live bot 配置（Session 行与 launch snapshot 均不冻结），
+  // 但活 worker 的适配器在 spawn 时已按当时 runtime 定死；续轮投递契约必须与实际
+  // 在跑的变体一致，故优先取活 worker initConfig 的冻结值，取不到（worker-null /
+  // 旧 worker / 测试）再回退 live 配置——与本函数下方 effectiveCliId 的既有解析
+  // 口径同源。缺配置/异常按产品缺省 official。
+  const liveDshRuntime: 'official' | 'tui' | undefined = opts?.larkAppId
+    && (roleCliId === 'dsh' || opts?.cliId === 'dsh')
+    ? (() => { try { return getBot(opts.larkAppId!).config.dshRuntime; } catch { return undefined; } })()
+    : undefined;
+  const dshRuntime: 'official' | 'tui' | undefined = frozenSessionDshRuntime(sessionId) ?? liveDshRuntime;
   const traexRpcContext = opts?.traexRpcContext ?? (roleCliId === 'traex' && !opts?.isAdoptMode
     ? traexRpcContextForInput(sessionId, session) : undefined);
   const bare = transcript && opts?.solo === true && !traexRpcContext;
@@ -2825,8 +2863,11 @@ export function buildFollowUpBlocks(
     replyDelivery: transcript ? 'transcript' : 'send',
     locale: opts?.locale,
     sessionId,
-    cliId: opts?.cliId,
+    // 与下方提醒门禁同一个 roleCliId（snapshot 优先），避免漏传 opts.cliId 时
+    // 「提醒已豁免、白板尾注仍要求 send」的半豁免。
+    cliId: roleCliId,
     larkAppId: opts?.larkAppId,
+    dshRuntime,
     enabledOverride: opts?.preview?.whiteboard,
     metaOverride: opts?.preview && opts.whiteboardId ? { id: opts.whiteboardId } : undefined,
   });
@@ -2834,8 +2875,8 @@ export function buildFollowUpBlocks(
     enabled: opts.preview.summaryMemory,
     path: opts.preview.summaryMemoryPath,
   } : undefined);
-  const effectiveCliId = opts?.cliId === 'dsh' && opts?.larkAppId
-    ? (() => { try { return resolveEffectiveCliId(opts.cliId!, getBot(opts.larkAppId!).config.dshRuntime); } catch { return opts.cliId!; } })()
+  const effectiveCliId = opts?.cliId === 'dsh'
+    ? resolveEffectiveCliId(opts.cliId!, dshRuntime)
     : opts?.cliId;
   const injectsSessionContext = effectiveCliId
     ? createCliAdapterSync(effectiveCliId, opts?.cliPathOverride).injectsSessionContext === true
@@ -2880,10 +2921,15 @@ export function buildFollowUpBlocks(
   if (summaryMemoryBlock) blocks.push({ key: 'summaryMemory', text: summaryMemoryBlock });
   if (responseStyleBlock && !bare) blocks.push({ key: 'responseStyle', text: responseStyleBlock });
   if (formattingBlock && !bare) blocks.push({ key: 'formatting', text: formattingBlock });
-  // Codex App 的最终答复由 runner 自动交付。只省略普通发信提醒，保留消息位置、
-  // 发送者以及程序调用和值班轮次各自的回复约定。
+  // Codex App / dsh 官方 runner 的最终答复由 runner 自动交付。只省略普通发信提醒，
+  // 保留消息位置、发送者以及程序调用和值班轮次各自的回复约定。dsh-tui 仍是普通
+  // PTY send-mode 会话（isDshOfficialRunnerCliId 对 'dsh-tui' / runtime='tui'
+  // 均返回 false），提醒照旧；noTransport（apiOnly/HTTP 虚拟会话）与值班轮次由
+  // 下方两个 && 挡回各自的专用提醒。
   const codexAppChat = isCodexAppCliId(roleCliId) && !noTransport && !isDutyTurn(opts?.turnId);
-  if (opts?.cliId !== 'mira' && !transcript && !codexAppChat && !opts?.omitReminder) {
+  const dshOfficialChat = isDshOfficialRunnerCliId(roleCliId, dshRuntime)
+    && !noTransport && !isDutyTurn(opts?.turnId);
+  if (opts?.cliId !== 'mira' && !transcript && !codexAppChat && !dshOfficialChat && !opts?.omitReminder) {
     // Send-mode CLIs — including Hermes, which no longer gets reverse
     // send-first guidance (#653) and now shares this standard path — get the
     // anti-resend variant only when the experimental dashboard toggle is on
