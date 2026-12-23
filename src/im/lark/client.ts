@@ -3503,6 +3503,30 @@ export async function resolveTargetAppOpenId(
   }
 }
 
+/** Resolve union_id to a configured application's open_id without requiring
+ *  that bot to be registered in this daemon. Uses a detached client built
+ *  from the configured app credentials / hosted transport. */
+export async function resolveTargetAppOpenIdWithConfig(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
+  unionId: string,
+): Promise<TargetAppOpenIdResolution> {
+  try {
+    const c = createDetachedLarkClient(cfg);
+    const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(unionId)}`, {
+      user_id_type: 'union_id',
+    });
+    const openId = res?.data?.user?.open_id;
+    if (res?.code === 0 && typeof openId === 'string' && openId.startsWith('ou_')) {
+      return { status: 'resolved', openId };
+    }
+    const definitive = res?.code === 0 || !!classifyContactErrorCode(res?.code);
+    return { status: definitive ? 'definitive' : 'transient' };
+  } catch (err) {
+    const code = getLarkErrorCode(err);
+    return { status: classifyContactErrorCode(code) ? 'definitive' : 'transient' };
+  }
+}
+
 function isPermanentContactErrorCode(code: number | undefined): boolean {
   return (
     code === LARK_CODE_CONTACT_INVALID_PARAM ||

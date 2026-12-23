@@ -42,6 +42,7 @@ import {
   signalRecordedSessionWorker,
   type SessionWorkerProcessRuntime,
 } from '../src/core/session-worker-identity.js';
+import { preparedOwner } from '../src/core/codex-app-reboot-recovery.js';
 import { sweepStaleSessionWorkerPids } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
 
@@ -155,11 +156,24 @@ describe.runIf(process.platform !== 'win32')('stale worker pid sweep against rea
   const stillRunningAfter = async (exited: Promise<unknown>, ms = 400) =>
     (await Promise.race([exited.then(() => 'exited'), new Promise(resolve => setTimeout(() => resolve('running'), ms))])) === 'running';
 
-  function persist(row: { pid: number; pidProcStart?: string }) {
+  function persist(row: { pid: number; pidProcStart?: string } & Record<string, unknown>) {
     const session = { sessionId: SID, status: 'active', larkAppId: 'stale-pid-identity-test', ...row } as any;
     sessionStore.updateSession(session);
     return session;
   }
+
+  it('preserves prepared ownership across a crash after clearing stale PIDs', () => {
+    const row = persist({ pid: 4242, pidProcStart: 'boot:100',
+      cliId: 'codex-app', workerGeneration: 2, cliSessionId: 'native',
+      codexAppDispatchLedger: [{ state: 'prepared', dispatchId: 'a', turnId: 'om_x' }],
+    });
+    const owner = preparedOwner(row);
+    sessionStore.clearSessionPidsIfUnchanged([{ sessionId: SID, pid: row.pid, procStart: row.pidProcStart }]);
+    const restored = sessionStore.getSessionFresh(SID)!;
+    expect(restored.pid).toBeUndefined();
+    expect(preparedOwner(restored)).toEqual(owner);
+    expect(preparedOwner({ ...restored, workerGeneration: 3 })?.pid).toBeUndefined();
+  });
 
   it('does not signal a pid that was reused by another process', async () => {
     const proc = await spawnIdle('worker.js');

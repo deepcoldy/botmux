@@ -32,6 +32,9 @@ export interface CliStartupBlocker {
 interface StartupBlockerRule {
   rule: string;
   kind: CliStartupBlockerKind;
+  /** Rules with identical wording must be disambiguated by the actual CLI.
+   *  When present, a missing or different cliId skips the rule. */
+  cliIds?: readonly string[];
   /** Every pattern must match somewhere on the screen. */
   all: readonly RegExp[];
   /** Pattern whose line is followed by the folder path, when shown. */
@@ -74,17 +77,21 @@ const RULES: readonly StartupBlockerRule[] = [
     folderAfter: /Do you trust the contents of this directory\?/,
   },
   {
-    // Claude Code 2.1.x / Seed / Genius (wording in the 2.1.310 binary). The
-    // worker's TRUST_DIALOG_PATTERN normally accepts it within a second; this
-    // only reports one that is still up at the first-prompt timeout.
+    // Claude Code and its Claude-family forks (Seed / Genius / Relay, all built
+    // via createClaudeFamilyAdapter). Newer builds use "Trust this folder?"
+    // (including the session-only $HOME form) instead of "Quick safety check".
+    // Antigravity shares the newer wording, so rule order is not an identity
+    // signal: cliIds (and a missing-id refusal) keeps both attributions exact.
     rule: 'claude-folder-trust',
     kind: 'folder_trust',
-    all: [/Quick safety check: Is this a project you created or one you trust\?/, dialogLine('Yes, I trust this folder')],
+    cliIds: ['claude-code', 'seed', 'genius', 'relay'],
+    all: [/(?:Quick safety check: Is this a project you created or one you trust\?|Trust this folder\?)/, dialogLine('Yes, I trust this folder')],
   },
   {
     // Antigravity agy 1.4.6 (binary strings).
     rule: 'antigravity-folder-trust',
     kind: 'folder_trust',
+    cliIds: ['antigravity'],
     all: [/Trust this folder\?/, dialogLine('Yes, I trust this folder')],
   },
   {
@@ -232,13 +239,14 @@ function folderAfter(screen: string, anchor: RegExp): string | undefined {
   return undefined;
 }
 
-export function detectCliStartupBlocker(rawScreen: string): CliStartupBlocker | null {
+export function detectCliStartupBlocker(rawScreen: string, cliId?: string): CliStartupBlocker | null {
   // The default tmux backend captures with `capture-pane -e`: every line can
   // open with SGR colour codes, which would break the line-start anchors and
   // can split a phrase. Rules see the rendered text only.
   const screen = stripAnsiScreenText(rawScreen ?? '');
   if (!screen) return null;
   for (const rule of RULES) {
+    if (rule.cliIds && (!cliId || !rule.cliIds.includes(cliId))) continue;
     if (!rule.all.every(pattern => pattern.test(screen))) continue;
     const folder = rule.folderAfter ? folderAfter(screen, rule.folderAfter) : undefined;
     return { kind: rule.kind, rule: rule.rule, ...(folder ? { folder } : {}) };

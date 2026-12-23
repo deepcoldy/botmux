@@ -1,3 +1,4 @@
+import type { AuthorizationCompletion } from '../../core/platform-authorization-continuation.js';
 import { t, type Locale } from '../../i18n/index.js';
 import type { TriggerUserAuthTool } from '../../services/trigger-user-auth.js';
 
@@ -8,7 +9,7 @@ export interface PlatformAuthorizationCardInput {
   authorizeUrl?: string;
   schedule?: boolean;
   autoContinue?: boolean;
-  done?: boolean;
+  completion?: AuthorizationCompletion;
 }
 
 function serviceName(tool: TriggerUserAuthTool, locale?: Locale): string {
@@ -19,19 +20,21 @@ function serviceName(tool: TriggerUserAuthTool, locale?: Locale): string {
  * request route; no grant, token, machine secret or session credential is shown. */
 export function buildPlatformAuthorizationCard(input: PlatformAuthorizationCardInput, locale?: Locale): string {
   const services = input.services.map(tool => serviceName(tool, locale)).join(locale === 'en' ? ' / ' : '、');
-  const title = input.done
+  const title = input.completion
     ? t('card.platform_authorization.done_title', undefined, locale)
     : t('card.platform_authorization.title', undefined, locale);
-  const body = input.done
-    ? t(input.schedule ? 'card.platform_authorization.done_schedule' : input.autoContinue
-      ? 'card.platform_authorization.done_body' : 'card.platform_authorization.done_manual', undefined, locale)
+  const completionKey = input.completion === 'submitted' ? 'card.platform_authorization.done_body'
+    : input.completion === 'unconfirmed' ? 'card.platform_authorization.done_unconfirmed'
+    : input.schedule ? 'card.platform_authorization.done_schedule' : 'card.platform_authorization.done_manual';
+  const body = input.completion
+    ? t(completionKey, undefined, locale)
     : t(input.schedule ? 'card.platform_authorization.schedule_body' : 'card.platform_authorization.body', {
       services, bot: input.botName, machine: input.machineName,
     }, locale);
   const elements: Array<Record<string, unknown>> = [
     { tag: 'div', text: { tag: 'plain_text', content: body } },
   ];
-  if (!input.done) {
+  if (!input.completion) {
     elements.push({
       tag: 'action',
       actions: [{
@@ -50,7 +53,7 @@ export function buildPlatformAuthorizationCard(input: PlatformAuthorizationCardI
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: {
-      template: input.done ? 'green' : 'blue',
+      template: input.completion ? 'green' : 'blue',
       title: { tag: 'plain_text', content: title },
     },
     elements,

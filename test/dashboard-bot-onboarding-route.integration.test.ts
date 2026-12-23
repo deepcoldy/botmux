@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -462,6 +462,106 @@ describe('Dashboard bot onboarding HTTP route', () => {
       expect(parsed.cancelActive).toMatchObject({ status: 200, body: { ok: true, job: { id: 'active-job', error: 'cancelled' } } });
       expect(parsed.cancelDone).toMatchObject({ status: 409, body: { ok: false, error: 'already_completed' } });
       expect(parsed.cancelMissing).toMatchObject({ status: 404, body: { ok: false, error: 'unknown_onboarding_job' } });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps comma-separated card scan roots list-aware and only auto-creates the blank fixed workspace', () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-onboarding-dirs-'));
+    const botmuxDir = join(home, '.botmux');
+    const dataDir = join(botmuxDir, 'data');
+    const botsPath = join(botmuxDir, 'bots.json');
+    const dirA = join(home, 'root-a');
+    const dirB = join(home, 'root-b');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    writeFileSync(botsPath, '[]');
+    writeFileSync(join(botmuxDir, '.data-dir'), dataDir, { mode: 0o600 });
+    const missingDir = join(home, 'does-not-exist');
+
+    try {
+      const child = spawnSyncTsEvalWithRepoImports(`
+        import { readFileSync } from 'node:fs';
+        import { homedir } from 'node:os';
+        import { join } from 'node:path';
+        import { loopbackFetch } from './src/core/loopback-fetch.js';
+        import { loadOrCreatePersistedToken } from './src/dashboard/auth.js';
+        import { BotOnboardingManager } from './src/dashboard/bot-onboarding.js';
+
+        const startedInputs = [];
+        BotOnboardingManager.prototype.start = function (input) {
+          startedInputs.push({ workingDir: input.workingDir, dirMode: input.dirMode });
+          return { id: 'dir-job', done: Promise.resolve() };
+        };
+        BotOnboardingManager.prototype.get = () => ({ id: 'dir-job', status: 'starting' });
+
+        const botmuxDir = join(homedir(), '.botmux');
+        const token = loadOrCreatePersistedToken(join(botmuxDir, '.dashboard-token'));
+        await import('./src/index-dashboard.js');
+
+        let port;
+        const deadline = Date.now() + 10_000;
+        while (!port && Date.now() < deadline) {
+          try { port = Number(readFileSync(join(botmuxDir, '.dashboard-port'), 'utf8')); }
+          catch { await new Promise(resolve => setTimeout(resolve, 20)); }
+        }
+        if (!port) throw new Error('dashboard did not publish its port');
+        const origin = 'http://127.0.0.1:' + port;
+        const post = body => loopbackFetch(origin + '/api/bot-onboarding/start', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: 'botmux_dashboard_token=' + token, origin },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(3_000),
+        }).then(async r => ({ status: r.status, body: await r.json() }));
+
+        const multiRoot = await post({ cliId: 'mira', dirMode: 'card', workingDir: ${JSON.stringify(dirA)} + ',' + ${JSON.stringify(dirB)} });
+        const badRoot = await post({ cliId: 'mira', dirMode: 'card', workingDir: ${JSON.stringify(dirA)} + ',' + ${JSON.stringify(missingDir)} });
+        const blankFixed = await post({ cliId: 'mira', dirMode: 'fixed' });
+        const explicitMissingFixed = await post({ cliId: 'mira', dirMode: 'fixed', workingDir: ${JSON.stringify(missingDir)} });
+
+        console.log('DIR_RESULTS=' + JSON.stringify({
+          startedInputs,
+          multiRootStatus: multiRoot.status,
+          badRootStatus: badRoot.status,
+          badRootError: badRoot.body?.error,
+          blankFixedStatus: blankFixed.status,
+          explicitMissingFixedStatus: explicitMissingFixed.status,
+          explicitMissingFixedError: explicitMissingFixed.body?.error,
+        }));
+        process.exit(0);
+      `, {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        timeout: 25_000,
+        killSignal: 'SIGKILL',
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          SESSION_DATA_DIR: dataDir,
+          BOTS_CONFIG: botsPath,
+          BOTMUX_DASHBOARD_PORT: String(randomInt(20_000, 40_000)),
+          BOTMUX_DASHBOARD_HOST: '127.0.0.1',
+          BOTMUX_DASHBOARD_PUBLIC_READONLY: 'false',
+        },
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.status, String(child.stderr)).toBe(0);
+      const line = String(child.stdout).split('\n').find(l => l.startsWith('DIR_RESULTS='));
+      expect(line, String(child.stdout) + String(child.stderr)).toBeDefined();
+      const parsed = JSON.parse(line!.slice('DIR_RESULTS='.length));
+      expect(parsed.multiRootStatus).toBe(202);
+      expect(parsed.startedInputs[0]).toEqual({ workingDir: `${dirA},${dirB}`, dirMode: 'card' });
+      expect(parsed.badRootStatus).toBe(400);
+      expect(parsed.badRootError).toBe('invalid_working_dir');
+      expect(parsed.blankFixedStatus).toBe(202);
+      // badRoot was rejected before start, so the blank-fixed request is the 2nd start call.
+      expect(parsed.startedInputs[1]).toEqual({ workingDir: '~/botmux-workspace', dirMode: 'fixed' });
+      expect(existsSync(join(home, 'botmux-workspace'))).toBe(true);
+      expect(parsed.explicitMissingFixedStatus).toBe(400);
+      expect(parsed.explicitMissingFixedError).toBe('invalid_working_dir');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

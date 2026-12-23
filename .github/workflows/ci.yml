@@ -464,7 +464,9 @@ jobs:
         run: node scripts/run-vitest-targeted.mjs --files-from "$RUNNER_TEMP/vitest-target-files.txt"
       # No rerun on failure: a flake must surface to be fixed rather than be
       # retried away (#2464). Runs ONLY test/vitest-only-allowlist.json via
-      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining 2,950+ files).
+      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining unit files).
+      # Once that allowlist reaches [], full mode still keeps both required
+      # matrix shards green instead of failing with "No test files found".
       - name: Unit tests (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
         env:
@@ -480,17 +482,19 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
             worker_flag="--maxWorkers=6"
           fi
-          bun run test -- --shard=${{ matrix.shard }}/2 $worker_flag
+          bun run test -- --shard=${{ matrix.shard }}/2 --passWithNoTests $worker_flag
 
   # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
   # must not be required — they change if the shard count changes. This
   # job is AND-of-shards (`if: always()` + fail on any non-success).
   # Ruleset "Require CI green on master" must list context `test`.
+  # Keep this ~5s shell-only aggregator on `ubuntu-latest` so it never queues
+  # behind heavy shards in the `botmux-ci` self-hosted pool or consumes a slot.
   test-ok:
     name: test
     needs: test
     if: always()
-    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     outputs:
       result: ${{ steps.status.outputs.result }}
     steps:
@@ -555,9 +559,9 @@ jobs:
   # 97–99% when the old 15-minute job cap killed it; 25 minutes keeps a real hang
   # bounded while absorbing that observed ~1.8x runner variance.
   # test/bun-shard-timings.json keeps heaviest files first on separate shards.
-  # Dual-pool runner routing (shared by `build`, `test`, `test-ok`,
-  # `bun-test-shards`, and `bun-test`; packaging jobs `bun-binary*` stay on
-  # GitHub-hosted runners):
+  # Dual-pool runner routing (shared by heavy Linux jobs `build`, `test`, and
+  # `bun-test-shards`; lightweight aggregators `test-ok`/`bun-test` and
+  # packaging jobs `bun-binary*` stay on GitHub-hosted runners):
   # Route eligible Linux jobs to the self-hosted `botmux-ci` pool ONLY when the
   # repo kill-switch `vars.SELF_HOSTED_TEST_RUNNERS == 'true'` AND the trigger
   # is strictly trusted:
@@ -763,10 +767,14 @@ jobs:
   # On docs-only PRs, shards intentionally skip the Bun suite and upload no
   # timings artifacts; after confirming every shard succeeded, this aggregator
   # evaluates the same deterministic docs-only gate and skips artifact merge.
+  # Keep this lightweight aggregator on `ubuntu-latest` (zero install/build/
+  # test execution; exits in ~5s on shard failure and ~20s on timing merge) so
+  # PR completion and `Report Commit Statuses` do not queue 20+ min behind heavy
+  # shards in the saturated `botmux-ci` pool.
   bun-test:
     needs: bun-test-shards
     if: always()
-    runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       result: ${{ steps.status.outputs.result }}

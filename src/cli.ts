@@ -89,7 +89,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
-import { validateWorkingDir } from './core/working-dir.js';
+import { validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { resumeFailureMessage } from './cli/resume-error.js';
 import {
@@ -125,7 +125,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
+import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, sendReachesTurnConversation, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -294,7 +294,7 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
@@ -1498,6 +1498,8 @@ export interface CredentialSourceOptions {
   /** Explicit UI seams; production always observes the real terminal. */
   terminalContext?: { stdinIsTTY: boolean | undefined; stdoutIsTTY: boolean | undefined };
   chooseSource?: (items: readonly { label: string; separator?: boolean }[]) => Promise<number | null>;
+  /** Only first-run/add-bot flows opt into the isolated fixed-directory default. */
+  newBotWorkspaceDefault?: boolean;
 }
 
 export async function obtainCredentials(
@@ -1862,14 +1864,21 @@ async function promptBotConfig(
     const raw = await ask(rl, t('setup.dir.scan_prompt'));
     workingDir = raw.trim() || '~';
   } else {
-    // 存在性校验循环——运行时 daemon 对无效 defaultWorkingDir 只会静默回退
-    // 弹卡，setup 阶段必须挡住。留空默认 ~（一定存在，回车即通过）。
+    // 首次安装/新建 Bot 的固定目录留空时使用独立 workspace（仅此默认值自动
+    // 创建）；重配保留旧默认 ~。显式目录仍须已存在，扫描根语义不变。
     for (;;) {
-      const dir = (await ask(rl, t('setup.dir.default_prompt'))).trim() || '~';
-      if (ensureBotDefaultWorkingDirExists({ defaultWorkingDir: dir })) {
+      const input = await ask(rl, t(options.newBotWorkspaceDefault
+        ? 'setup.dir.default_prompt_workspace'
+        : 'setup.dir.default_prompt'));
+      const { workingDir: dir, validation } = validateNewBotWorkingDir(
+        input,
+        options.newBotWorkspaceDefault ? 'fixed' : undefined,
+      );
+      if (validation.ok) {
         defaultWorkingDir = dir;
         break;
       }
+      console.log(`\n❌ ${validation.error}`);
     }
   }
 
@@ -2549,6 +2558,14 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, err instanceof Error ? err.message : String(err));
       return;
     }
+    const newBotDir = validateNewBotWorkingDir(
+      cmd.flags.defaultWorkingDir?.trim(),
+      cmd.flags.workingDir?.trim() ? undefined : 'fixed',
+    );
+    if (!newBotDir.validation.ok) {
+      failSetupScripted(cmd.json, `目录不存在或不是目录: ${newBotDir.validation.path}。请先创建，未写入配置。`);
+      return;
+    }
     const draft = buildLocalBotRecord({
       displayName: cmd.flags.name,
       name: cmd.flags.name,
@@ -2557,7 +2574,7 @@ export async function cmdSetupScripted(
       cliLaunchMode: cliChoice.cliLaunchMode,
       cliPathOverride: cmd.flags.cliPath?.trim(),
       workingDir: cmd.flags.workingDir?.trim(),
-      defaultWorkingDir: cmd.flags.defaultWorkingDir?.trim() || (cmd.flags.workingDir?.trim() ? undefined : '~'),
+      defaultWorkingDir: cmd.flags.workingDir?.trim() ? cmd.flags.defaultWorkingDir?.trim() : newBotDir.workingDir,
       model: cmd.flags.model,
       backendType: cmd.flags.backend?.trim(),
       lang: cmd.flags.lang?.trim(),
@@ -3541,7 +3558,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
       }
 
       console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot') });
+      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot'), newBotWorkspaceDefault: true });
       rl.close();
       if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
       if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3607,7 +3624,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     }
     console.log(`\n当前机器人: ${existingBot.larkAppId} (${existingBot.cliId ?? 'claude-code'})`);
     console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot') });
+    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot'), newBotWorkspaceDefault: true });
     rl.close();
     if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
     if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3632,7 +3649,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
   } else {
     // --- Fresh install ---
-    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run') });
+    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run'), newBotWorkspaceDefault: true });
     if (isDingtalkSetupHandoff(written)) await handOffToDingtalk();
     else if (isWecomSetupHandoff(written)) await handOffToWecom(written);
   }
@@ -7934,25 +7951,45 @@ async function cmdMaintenance(args: string[]): Promise<void> {
  *  handler 与活跃记录比对。两条路都不读 bots.json。 */
 /** A final that left as its own message in this turn's conversation (for
  * notifications, a quote, attachments…) closes the turn there, so a completed
- * native-CoT reply card needs no answerless summary. Finals sent elsewhere (top
- * level, another topic or chat) do not, and keep that summary. Persistence only:
- * failure restores the summary card and never affects the delivered final. */
+ * native-CoT reply card needs no answerless summary. Finals sent elsewhere
+ * (another topic or chat, or the top level for a turn asked in a topic) do not,
+ * and keep that summary. Only the durable mark is written here. Returns true when
+ * the card had already settled and still needs `requestReplyCardCorrection`.
+ * Best effort: failure keeps the old card and never affects the delivered final. */
 async function noteTurnFinalOutsideReplyCard(
   key: { larkAppId: string; sessionId: string; turnId: string; dispatchAttempt?: number },
-  chatId: string, offThread: boolean,
-): Promise<void> {
-  if (offThread) return;
+  chatId: string, reachesTurn: boolean,
+): Promise<boolean> {
+  if (!reachesTurn) return false;
   try {
-    await new TurnReplyCardStore(resolveDataDir()).noteExternalFinal(key, chatId);
+    const store = new TurnReplyCardStore(resolveDataDir());
+    if (!await store.noteExternalFinal(key, chatId)) return false;
+    const record = store.read(key);
+    return !!record?.messageId && !!record.publishPending && replyCardIsTerminal(record);
   } catch (error) {
     console.error(`botmux send: 未能标记本轮答复卡（最终答复已送达）：${error instanceof Error ? error.message : String(error)}`);
+    return false;
   }
+}
+
+/** Ask the daemon to repaint a card that settled before its answer. The very last
+ * step of a send, after its records, attachments and printed result, and capped: a
+ * stuck or failing daemon only leaves the old card up for a while. */
+async function requestReplyCardCorrection(
+  key: { larkAppId: string; sessionId: string; turnId: string; dispatchAttempt?: number },
+): Promise<void> {
+  try {
+    const port = findDaemon(key.larkAppId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+    if (!port) return;
+    await postSessionCliIpc(port, key.sessionId, 'reply-card-answered',
+      { expectedTurnId: key.turnId, dispatchAttempt: key.dispatchAttempt }, AbortSignal.timeout(1_000));
+  } catch { /* the durable mark lets the daemon's next startup sweep correct the card */ }
 }
 
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -14740,6 +14777,10 @@ async function cmdSend(
     turnId: preCatchupTurnId,
     ...(preCatchupDispatchAttempt !== undefined ? { dispatchAttempt: preCatchupDispatchAttempt } : {}),
   } : undefined;
+  /** The caller chose the destination itself, even if it names this very topic. Markers
+   * record the choice as `detoured_send`, which keeps this send from settling queued
+   * follow-ups; whether it answered here is `reachesTurnConversation`. */
+  const routeOverridden = !!sendTopLevel || !!overrideChatId || !!sendInto || (originSessionId ?? sid) !== sid;
   const recordCatchupFinalMarker = (
     key: TurnSendLedgerKey,
     final: NonNullable<TurnSendLedgerRecord['final']>,
@@ -14759,7 +14800,6 @@ async function cmdSend(
       replyTargetQuoteOnly: s.replyTargets?.[replyTurnId]?.quoteOnly,
       currentTurnId: markerTurnId,
     });
-    const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
     const catchupContent = stripTrailingOaiMemoryCitation(sendPlan.contentFile
       ? readFileSync(sendPlan.contentFile, 'utf-8')
       : (sendPlan.stdinContent ?? normalizePositionalSendContent(sendPlan.invocation.positionals.join(' '))));
@@ -14784,7 +14824,7 @@ async function cmdSend(
       // recovery path, but never relabel the old delivery as auxiliary/progress.
       recoverBridgeReplyMarker({
         ...identity,
-        deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
+        deliveryKind: routeOverridden ? 'detoured_send' : 'current_session_send',
         content: catchupContent,
         dispatchAttempt: key.dispatchAttempt,
         targetChatId,
@@ -16390,15 +16430,48 @@ async function cmdSend(
   let replayTurnKey: TurnSendLedgerKey | undefined = turnSendKey;
   let replayMarkerTurnId = originTurnId ?? currentTurnId;
   let replayDispatchAttempt = originDispatchAttempt;
+  /** Resolve routing from the turn whose card is being settled, not whichever
+   * successor became current while this command caught up. A missing target is
+   * unknown, not proof that the question was asked at the group's top level. */
+  const exactTurnRouting = (turnId: string | undefined) => {
+    const context = turnId ? s.turnReplyContexts?.[turnId] : undefined;
+    const frozen = parseReplyMessageTarget(context?.target)
+      ?? (turnId === currentTurnId ? frozenTurnDispatch?.replyTarget : undefined);
+    return { context, frozen, replyTarget: pickTurnReplyTarget(s, turnId) };
+  };
+  /** Card receipt only. Settling absorbed follow-ups still refuses every explicit route. */
+  const reachesTurnConversation = (
+    sent: ReturnType<typeof resolveSendTarget>, cardTurnId = currentTurnId,
+  ): boolean => {
+    // Another session posting here (for example a child) does not answer for this turn.
+    if (originSessionId && originSessionId !== sid) return false;
+    if (!routeOverridden) return true;
+    if (!cardTurnId) return false;
+    const { context, frozen, replyTarget } = exactTurnRouting(cardTurnId);
+    // A dedicated thread's immutable session root survives per-turn pruning;
+    // only a shared-chat rootless entry needs additional per-turn evidence.
+    const own = frozen ?? ((s.scope !== 'chat' || replyTarget?.rootMessageId) ? resolveSendTarget({
+      topLevel: false, chatScope: s.scope === 'chat', chatId: s.chatId, rootMessageId: s.rootMessageId,
+      replyTargetRootId: replyTarget?.rootMessageId, replyTargetTurnId: replyTarget?.turnId,
+      replyTargetQuoteOnly: replyTarget?.quoteOnly, currentTurnId: cardTurnId,
+    }) : undefined);
+    // A plain target is ambiguous for legacy/native-topic rows. Only an exact
+    // frozen context written with inThread=false proves a top-level conversation.
+    if (!own || (own.mode === 'plain' && context?.inThread !== false)) return false;
+    return (!overrideChatId || overrideChatId === s.chatId)
+      && sendReachesTurnConversation({ own, sent, chatId: s.chatId, turnId: cardTurnId });
+  };
   const resolveReplayPrimaryTarget = () => {
+    const replayTurnId = replayMarkerTurnId ?? currentTurnId;
+    const { frozen, replyTarget } = exactTurnRouting(replayTurnId);
     const replayChatId = overrideChatId ?? s.chatId;
-    return !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
-      ? frozenTurnReplyTarget
+    return !sendInto && !sendTopLevel && !overrideChatId && frozen
+      ? frozen
       : resolveSendTarget({
           into: sendInto, topLevel: sendTopLevel, chatScope: s.scope === 'chat', chatId: replayChatId,
-          rootMessageId: s.rootMessageId, replyTargetRootId: turnReplyTarget?.rootMessageId,
-          replyTargetTurnId: turnReplyTarget?.turnId, replyTargetQuoteOnly: turnReplyTarget?.quoteOnly,
-          currentTurnId: replayMarkerTurnId,
+          rootMessageId: s.rootMessageId, replyTargetRootId: replyTarget?.rootMessageId,
+          replyTargetTurnId: replyTarget?.turnId, replyTargetQuoteOnly: replyTarget?.quoteOnly,
+          currentTurnId: replayTurnId,
         });
   };
   const recordReplayPrimaryBridgeMarker = (final: LedgerFinalRecord) => {
@@ -16419,7 +16492,6 @@ async function cmdSend(
       });
       return;
     }
-    const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
     const pureFile = fileOnlyPrimaryRequested && !replayText.trim()
       && images.length === 0 && mentionArgs.length === 0;
     const pureVideo = customCard ? false : shouldSendAsPureVideo({
@@ -16431,7 +16503,7 @@ async function cmdSend(
     recoverBridgeReplyMarker({
       dataDir: resolveDataDir(), sessionId: markerSessionId,
       sentAtMs: final.sentAtMs ?? final.deliveredAtMs, messageId: final.messageId,
-      deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
+      deliveryKind: routeOverridden ? 'detoured_send' : 'current_session_send',
       content: replayText, responseKind: effectiveResponseKind, turnId: markerTurnId,
       terminalCarrier: nonPatchable ? 'non_patchable' : 'standard_reply_card',
       dispatchAttempt: replayDispatchAttempt,
@@ -16605,9 +16677,11 @@ async function cmdSend(
     }
     // A retry after a lost reply-card mark completes it; a final already on
     // the card is left alone by the store.
+    const replayCardKey = { larkAppId: appId, sessionId: sid, turnId: replayMarkerTurnId ?? '', dispatchAttempt: replayDispatchAttempt };
+    let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
-      await noteTurnFinalOutsideReplyCard({ larkAppId: appId, sessionId: sid, turnId: replayMarkerTurnId, dispatchAttempt: replayDispatchAttempt },
-        overrideChatId ?? s.chatId, sendTopLevel || !!sendInto || !!overrideChatId);
+      cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
+        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
     }
     await removeScheduleSelfAfterFinal();
     ensureLedgerFinalTransition({
@@ -16634,6 +16708,7 @@ async function cmdSend(
       replayed: true,
       ...(scheduleSelfCleanup ? { scheduleSelfCleanup } : {}),
     }));
+    if (cardNeedsCorrection) await requestReplyCardCorrection(replayCardKey);
     return;
   }
   // Register bots so the downstream Lark client works. registerBot is
@@ -16781,10 +16856,8 @@ async function cmdSend(
         sourceRootMessageId: (originSession ?? s).rootMessageId,
       });
       const voiceMarkerMetadata = (): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
-        const markerSessionId = originSessionId ?? sid;
-        const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
         return {
-          deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
+          deliveryKind: routeOverridden ? 'detoured_send' : 'current_session_send',
           content,
           responseKind: effectiveResponseKind,
           terminalCarrier: 'non_patchable',
@@ -17713,14 +17786,12 @@ async function cmdSend(
     terminalCarrier?: TurnTerminalCarrierKind,
     unifiedReply = unifiedReplyUsed,
   ): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
-    const markerSessionId = originSessionId ?? sid;
-    const detoured = !!sendTopLevel || !!overrideChatId || !!sendInto || markerSessionId !== sid;
     // 举手的消息报的是本轮的阻碍；之后另发的 auxiliary 才是解除阻碍的结果。
-    const taskDelivery = detoured ? undefined
+    const taskDelivery = routeOverridden ? undefined
       : attention.requested ? 'blocked' as const
         : effectiveResponseKind === 'auxiliary' ? 'result' as const : undefined;
     return {
-      deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
+      deliveryKind: routeOverridden ? 'detoured_send' : 'current_session_send',
       ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
@@ -19018,9 +19089,11 @@ async function cmdSend(
       // Reusing a receipt is not a new send. Preserve the original marker's
       // time, including when another input arrived while we waited on the lock.
       // The first sender may have lost the reply-card mark; it is idempotent.
+      const replayCardKey = { larkAppId: appId, sessionId: sid, turnId: replayMarkerTurnId ?? '', dispatchAttempt: replayDispatchAttempt };
+      let cardNeedsCorrection = false;
       if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
-        await noteTurnFinalOutsideReplyCard({ larkAppId: appId, sessionId: sid, turnId: replayMarkerTurnId, dispatchAttempt: replayDispatchAttempt },
-          targetChatId, sendTopLevel || !!sendInto || !!overrideChatId);
+        cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
+          targetChatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
       }
       await removeScheduleSelfAfterFinal();
       ensureLedgerFinalTransition({
@@ -19039,12 +19112,15 @@ async function cmdSend(
         replayed: true,
         ...(scheduleSelfCleanup ? { scheduleSelfCleanup } : {}),
       }));
+      if (cardNeedsCorrection) await requestReplyCardCorrection(replayCardKey);
       return;
     }
 
+    const turnCardKey = { larkAppId: appId, sessionId: sid, turnId: currentTurnId ?? '', dispatchAttempt: originDispatchAttempt };
+    let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && messageId && currentTurnId && !unifiedReplyUsed) {
-      await noteTurnFinalOutsideReplyCard({ larkAppId: appId, sessionId: sid, turnId: currentTurnId, dispatchAttempt: originDispatchAttempt },
-        targetChatId, sendTopLevel || !!sendInto || !!overrideChatId);
+      cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(turnCardKey,
+        targetChatId, reachesTurnConversation(sendTarget));
     }
 
     if (oncallGroupCard && messageId) {
@@ -19462,6 +19538,7 @@ async function cmdSend(
         ? { failedVideoAttachments: failedVideoAttachments.map(f => f.path) }
         : {}),
     }));
+    if (cardNeedsCorrection) await requestReplyCardCorrection(turnCardKey);
   } catch (err: any) {
     if (err instanceof TopicSendError) throw err;
     try { if (effectiveResponseKind === 'final') scheduledSendAttempt?.fail(err); } catch { /* best-effort */ }

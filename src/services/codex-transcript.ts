@@ -363,6 +363,10 @@ export interface CodexBridgeEvent {
   /** Rollout file that owns {@link rolloutOffset}. Byte offsets from different
    *  generations have different origins and must never be ordered directly. */
   rolloutPath?: string;
+  /** Committed commit-group start that makes this user admission a safe live
+   * attach floor. NCA v2 sets it only while projecting a committed group, so a
+   * rebuilt log can be attached here without replaying pre-admission history. */
+  transcriptFloorOffset?: number;
   /** Physical tool-progress position for drivers without native timestamps.
    * Compared only with the same file's submit cursor; never final evidence. */
   progressCursor?: { jsonlPath: string; offset: number };
@@ -459,6 +463,10 @@ export interface CodexBridgeEvent {
    *  default. */
   terminalStatus?: 'completed' | 'failed' | 'ambiguous';
   terminalErrorCode?: string;
+  /** Explicit provider retryability for a failed terminal (e.g. Antigravity
+   *  native executor error). Undefined preserves the historical single-source
+   *  semantics for CLIs without a retryability classifier. */
+  terminalRetryable?: boolean;
   /** Safe, bounded user-facing detail extracted from a structured failure.
    *  Raw provider payloads stay in the rollout/Web terminal. */
   terminalErrorSummary?: string;

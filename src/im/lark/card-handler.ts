@@ -215,12 +215,12 @@ import {
   openLocalCliInIterm,
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from '../../core/session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
-import { busyCloseCancelRequested, closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
-import { buildBusyCloseConfirmCard } from './close-busy-confirm.js';
+import { closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
+import { busyCloseRefreshToast } from './close-busy-confirm.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
@@ -516,7 +516,9 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     lastCliInputTurnId: ds.session.lastCliInputTurnId,
     lastCodexAppInput: ds.session.lastCodexAppInput,
   };
-  const { lastScreenStatus, streamCardPending, streamCardPendingTurnId } = ds;
+  const {
+    lastScreenStatus, streamCardPending, streamCardPendingTurnId, streamCardPendingConfigSuppressed,
+  } = ds;
   const savedTurnSlot = snapshotTurnStreamingCardPostSlot(ds);
   const expectedClickGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
   return () => {
@@ -528,6 +530,7 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     if (ds.streamCardPending && (ds.streamCardTurnGeneration ?? 0) === expectedClickGeneration) {
       ds.streamCardPending = streamCardPending;
       ds.streamCardPendingTurnId = streamCardPendingTurnId;
+      ds.streamCardPendingConfigSuppressed = streamCardPendingConfigSuppressed;
       invalidateTurnStreamingCardPostSlot(ds);
       if (streamCardPending) {
         restoreTurnStreamingCardPostSlotIfUnchanged(ds, savedTurnSlot);
@@ -821,8 +824,10 @@ async function moveSessionForRecovery(
       candidate => candidate.session.sessionId === targetSessionId
         && candidate.session.status === 'active',
     );
-    if (!current || current !== ds) return 'gone' as const;
-    if (hasProtectedSessionMutationOwnership(current)) return 'pending' as const;
+    if (!current || current !== ds) return { status: 'gone' as const };
+    if (hasProtectedSessionMutationOwnership(current)) {
+      return { status: 'pending' as const, message: sessionMutationBlockedMessage(current, 'switch_repo') };
+    }
     const suspended = !current.adoptedFrom && suspendWorker(current, 'working_dir_changed');
     if (!suspended) killWorker(current);
     repinSessionWorkingDir(current, dirPath);
@@ -831,13 +836,13 @@ async function moveSessionForRecovery(
     markRepoCardConsumed(current, cardToWithdraw);
     current.repoCardMessageId = undefined;
     current.workingDirRecovery = undefined;
-    return 'moved' as const;
+    return { status: 'moved' as const };
   });
-  if (outcome === 'pending') {
-    await sessionReply(rootId, '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。');
+  if (outcome.status === 'pending') {
+    await sessionReply(rootId, outcome.message);
     return false;
   }
-  if (outcome === 'gone') return false;
+  if (outcome.status === 'gone') return false;
   deferRepoCardWithdraw(larkAppId, cardToWithdraw);
   return true;
 }
@@ -924,7 +929,7 @@ export async function commitRepoSelection(
     && hasProtectedSessionMutationOwnership(ds)) {
     await sessionReply(
       rootId,
-      '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。',
+      sessionMutationBlockedMessage(ds, 'switch_repo'),
     );
     return false;
   }
@@ -1224,7 +1229,11 @@ export async function commitRepoSelection(
           return { ok: false as const, error: 'session_replaced' as const };
         }
         if (hasProtectedSessionMutationOwnership(current)) {
-          return { ok: false as const, error: 'dispatch_pending' as const };
+          return {
+            ok: false as const,
+            error: 'dispatch_pending' as const,
+            message: sessionMutationBlockedMessage(current, 'switch_repo'),
+          };
         }
         const closedCard = await buildClosedSessionCardAsync(current, locTarget);
         // Preserve the old card in memory before durable close clears its old
@@ -1308,7 +1317,7 @@ export async function commitRepoSelection(
       if (switched.error === 'dispatch_pending') {
         await sessionReply(
           rootId,
-          '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
+          switched.message ?? sessionMutationBlockedMessage(ds, 'switch_repo'),
         );
       } else if (switched.error === 'close_residual') {
         const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
@@ -1822,6 +1831,9 @@ async function deliverMenuTerminalLink(
         sessionRuntimeDisplayName(ds),
         sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
         ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
+        sessionCloseBusyNow(ds),
+        undefined,
+        'direct-auxiliary',
       );
       // viewToken is read-only and already present on the in-chat streaming
       // card, so this card needs no private delivery; ephemeral just keeps it
@@ -1845,6 +1857,8 @@ async function deliverMenuTerminalLink(
       sessionRuntimeDisplayName(ds),
       sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
       ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
+      sessionCloseBusyNow(ds),
+      'private',
     );
     void deliverWriteLinkCard(ds, operatorOpenId, cardJson);
     return 'write-sent';
@@ -5056,23 +5070,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // 会话」却静默无反应会让人以为按钮坏了，给一条失败 toast（成功路径不弹，已关卡即反馈）。
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
-      if (busyCloseCancelRequested(value)) {
-        // Private ephemeral cards cannot be PATCHed; withdraw the confirmation.
-        // A visible fallback reply may have the same private visibility marker,
-        // so fall back to the ordinary message delete when ephemeral delete is
-        // unavailable. Public/inline confirmations restore the live card instead.
-        if (value.visibility === 'private') {
-          if (cardMessageId) {
-            const deleted = await deleteEphemeralCard(ds.larkAppId, cardMessageId, { acceptWithdrawn: true })
-              .catch(() => false);
-            if (!deleted) await deleteMessage(ds.larkAppId, cardMessageId).catch(() => false);
-          }
-          return {};
-        }
+      // Compatibility only for confirmation cards already sent by an older
+      // daemon. New cards never emit this marker; cancel must never become a
+      // close merely because the session has since gone idle.
+      if (value?.busy_close_cancel === '1') {
+        if (value.visibility === 'private') return {};
         return {
           card: {
             type: 'raw' as const,
-            data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)),
+            data: JSON.parse(buildStreamingCardJson(
+              ds,
+              ds.session.suspendedColdResume ? 'idle' : undefined,
+              sessionCloseBusyNow(ds),
+            )),
           },
         };
       }
@@ -5197,33 +5207,33 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (closed.status === 'busy_confirmation_required') {
         const { current, busy } = closed;
         const loc = localeForBot(current.larkAppId);
-        const binding = {
-          sessionId: current.session.sessionId,
-          rootId: sessionAnchorId(current),
-          larkAppId: current.larkAppId,
-          chatId: current.chatId,
-          cliId: sessionCliId(current),
-        };
-        // A principal-lane callback is authenticated by the clicked message's
-        // trusted provenance. Keep the two-step card on that same message; a
-        // separate ephemeral message would fail the existing authority fence.
-        if (current.session.principalLane) {
-          return {
-            card: {
-              type: 'raw' as const,
-              data: JSON.parse(buildBusyCloseConfirmCard(binding, busy, loc)),
-            },
-          };
-        }
-        const cardJson = buildBusyCloseConfirmCard({ ...binding, visibility: 'private' }, busy, loc);
-        await deliverEphemeralOrReply(
-          current,
-          operatorOpenId,
-          cardJson,
-          'interactive',
-          () => sessionReply(binding.rootId, cardJson, 'interactive'),
+        const privateSnapshot = value?.visibility === 'private';
+        const patchable = !privateSnapshot && (
+          !!current.session.principalLane
+          || (!!cardMessageId && cardMessageId === current.streamCardId)
         );
-        return {};
+        const feedback = privateSnapshot ? 'private' : patchable ? 'public' : 'unpatchable';
+        return {
+          toast: {
+            type: 'warning' as const,
+            content: busyCloseRefreshToast(busy, loc, feedback),
+          },
+          // Private one-shot snapshots cannot be PATCHed. Historical unmarked
+          // off-current cards are also handled conservatively because their
+          // delivery channel is unknowable from the old callback value.
+          ...(patchable
+            ? {
+                card: {
+                  type: 'raw' as const,
+                  data: JSON.parse(buildStreamingCardJson(
+                    current,
+                    current.session.suspendedColdResume ? 'idle' : undefined,
+                    busy,
+                  )),
+                },
+              }
+            : {}),
+        };
       }
       if (closed.status === 'teardown_failed') {
         return {
@@ -6166,6 +6176,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           sessionRuntimeDisplayName(ds),
           sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
           ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
+          sessionCloseBusyNow(ds),
+          'private',
         );
         // 普通群发「仅自己可见」私密卡，话题群 / 单聊自动回退私聊 DM（两条通道都私密，
         // 不泄露写入 token）。fire-and-forget，保持卡片回调快速返回。
