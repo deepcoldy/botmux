@@ -305,6 +305,28 @@ describe('parseDebugModelCapabilitiesJson display_name (Codex / Codex App)', () 
     expect(raw).not.toContain('\u0007');
     expect(parseDebugModelCapabilitiesJson(input)[0]?.displayName).toBe('BadName');
   });
+
+  it('覆盖 8-bit C1 ANSI（U+009B CSI / U+009D OSC + U+009C ST）与 Unicode 格式字符', () => {
+    // R2 复审探针：C1 CSI  introducer 不能只删字节，否则留下 `31m` 中间字符。
+    expect(sanitizeCatalogDisplayName('\u009b31mGPT-6\u009b0m')).toBe('GPT-6');
+    expect(sanitizeCatalogDisplayName('GPT-6\u009d0;title\u009c')).toBe('GPT-6');
+    expect(sanitizeCatalogDisplayName('\u009d0;title\u009cGPT-6')).toBe('GPT-6');
+    // 零宽空格 / bidi 控制等 Cf 字符不得留下视觉空白标签。
+    expect(sanitizeCatalogDisplayName('GPT\u200b-6')).toBe('GPT-6');
+    expect(sanitizeCatalogDisplayName('\u202eFlux\u202c Pro')).toBe('Flux Pro');
+    expect(sanitizeCatalogDisplayName('\u200b\u200b')).toBe('');
+    expect(sanitizeCatalogDisplayName('\u200b \t')).toBe('');
+
+    const input = REAL_SHAPE([
+      { ...modelEntry('c1'), display_name: '\u009b31mGPT-6\u009b0m' },
+      { ...modelEntry('zw'), display_name: '\u200b' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'c1', displayName: 'GPT-6', serviceTiers: [] },
+      // 纯零宽名清洗后为空 → 不产生 displayName，回退 slug。
+      { slug: 'zw', serviceTiers: [] },
+    ]);
+  });
 });
 
 describe('detectModelsViaExec timeout', () => {

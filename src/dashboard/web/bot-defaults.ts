@@ -18,6 +18,7 @@ import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-po
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
+import { disambiguateModelLabels } from '../../utils/model-labels.js';
 import {
   allowedQoderPermissionModes,
   type QoderPermissionMode,
@@ -1258,15 +1259,8 @@ export function catalogModelLabels(
   const resolveName = (slug: string) => names.get(slug)
     || (staticLabels && Object.prototype.hasOwnProperty.call(staticLabels, slug) ? staticLabels[slug] : undefined)
     || slug;
-  const counts = new Map<string, number>();
-  for (const slug of models) {
-    const name = resolveName(slug);
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  return Object.fromEntries(models.map(slug => {
-    const name = resolveName(slug);
-    return [slug, counts.get(name)! > 1 ? `${name} (${slug})` : name];
-  }));
+  // 多轮消歧：重名追加 (slug)，并保证生成的后缀不会与某个原始名再次相撞。
+  return disambiguateModelLabels(models, resolveName);
 }
 
 /**

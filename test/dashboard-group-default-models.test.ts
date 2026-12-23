@@ -186,3 +186,25 @@ it('Codex display_name 透传到群默认模型下拉，但选中与保存值仍
   expect(renderer.root.findByType(ModelPickerField).props.value).toBe(fluxSlug);
   await act(async () => renderer.unmount());
 });
+
+it('继承 Agent 模型芯片也用 display_name，缺标签时回退原始 slug', async () => {
+  const fluxSlug = 'flux-7f7bb751-19f8-46ff-914d-7c393e2e19bb';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.includes('/models?')) {
+      return new Response(JSON.stringify({
+        models: [fluxSlug], source: 'live',
+        modelCapabilities: [{ slug: fluxSlug, displayName: 'Flux 创意增强 Pro', serviceTiers: [] }],
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ options: [{ id: 'codex', label: 'Codex', modelChoices: [] }] }), { status: 200 });
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(GroupDefaultModelsRow, { ...props, botModel: fluxSlug }));
+    await Promise.resolve();
+  });
+  const picker = renderer.root.findByType(ModelPickerField);
+  expect(picker.props.defaultLabel).toBe('继承 Agent 模型（Flux 创意增强 Pro）');
+  expect(picker.props.defaultLabel).not.toContain(fluxSlug);
+  await act(async () => renderer.unmount());
+});

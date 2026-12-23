@@ -17,6 +17,11 @@ import {
 } from '../src/dashboard/web/bot-defaults.js';
 import { filterDropdownOptions } from '../src/dashboard/web/dropdown-shared.js';
 import { ModelPickerField } from '../src/dashboard/web/field-controls.js';
+import {
+  buildDefaultModelPickerCard,
+  buildSessionModelPickerCard,
+  disambiguateCardModelLabels,
+} from '../src/im/lark/session-model-picker.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -225,5 +230,81 @@ describe('ModelPickerField Codex display contract', () => {
     } finally {
       act(() => renderer.unmount());
     }
+  });
+});
+
+describe('模型标签多轮消歧：生成的 (slug) 后缀不得与原始名二次相撞', () => {
+  // 评审 R2 探针：两个同名模型 + 第三个自定义名恰好等于其中一个生成后缀。
+  const COLLISION_ROWS = [
+    { slug: 'flux-a', display_name: 'Flux Pro', visibility: 'list' },
+    { slug: 'flux-b', display_name: 'Flux Pro', visibility: 'list' },
+    { slug: 'flux-c', display_name: 'Flux Pro (flux-a)', visibility: 'list' },
+  ];
+  const models = COLLISION_ROWS.map(r => r.slug);
+  const labels = Object.fromEntries(
+    parseCodexCatalog(COLLISION_ROWS).map(c => [c.slug, c.displayName as string]),
+  );
+
+  function selectOptions(cardJson: any): Array<{ value: string; text: string }> {
+    const out: Array<{ value: string; text: string }> = [];
+    const walk = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.tag === 'select_static' && Array.isArray(node.options)) {
+        for (const option of node.options) out.push({ value: option.value, text: option.text?.content });
+      }
+      for (const key of Object.keys(node)) walk(node[key]);
+    };
+    walk(cardJson);
+    return out.filter(o => o.value.startsWith('flux-'));
+  }
+
+  it('纯函数：三个 slug 的最终文案两两不同，先到者保留首轮后缀', () => {
+    expect(disambiguateCardModelLabels(models, labels)).toEqual({
+      'flux-a': 'Flux Pro (flux-a)',
+      'flux-b': 'Flux Pro (flux-b)',
+      'flux-c': 'Flux Pro (flux-a) (flux-c)',
+    });
+  });
+
+  it('Dashboard catalogModelLabels 同样保证唯一', () => {
+    const caps = parseCodexCatalog(COLLISION_ROWS);
+    const result = catalogModelLabels(models, caps, 'codex');
+    const texts = models.map(slug => result[slug]);
+    expect(new Set(texts).size).toBe(3);
+    expect(result['flux-c']).toBe('Flux Pro (flux-a) (flux-c)');
+  });
+
+  it('默认模型卡真实建卡：不出现两个 value 共用同一可见文案，value 仍是 slug', () => {
+    const card = JSON.parse(buildDefaultModelPickerCard(
+      'cli_a96331feca385cdd', models, undefined, 'zh', 'codex',
+      { cliId: 'codex' }, undefined, false, undefined, false, labels,
+    ));
+    const options = selectOptions(card);
+    expect(options.map(o => o.value)).toEqual(models);
+    expect(new Set(options.map(o => o.text)).size).toBe(3);
+    expect(options).toContainEqual({ value: 'flux-a', text: 'Flux Pro (flux-a)' });
+    expect(options).toContainEqual({ value: 'flux-c', text: 'Flux Pro (flux-a) (flux-c)' });
+  });
+
+  it('会话模型卡真实建卡：同样唯一且提交值为原始 slug', () => {
+    // 当前选中 flux-b（不属于相撞的 a/c），避免「当前」后缀意外掩盖 a/c 文案碰撞。
+    const ds = {
+      larkAppId: 'cli_a96331feca385cdd',
+      chatId: 'oc_review',
+      activeModel: 'flux-b',
+      session: { sessionId: 'sess-review', chatId: 'oc_review', cliId: 'codex', model: 'flux-b' },
+    } as any;
+    const card = JSON.parse(buildSessionModelPickerCard(
+      ds, 'om_root', models, 'flux-b', 'zh', 'reply_model_pick',
+      undefined, undefined, labels,
+    ));
+    const options = selectOptions(card);
+    expect(options.map(o => o.value)).toEqual(models);
+    expect(new Set(options.map(o => o.text)).size).toBe(3);
+    const select = card.elements
+      .flatMap((el: any) => el.actions ?? [])
+      .find((action: any) => action.tag === 'select_static');
+    // 占位符是当前选中项的消歧标签（选项文案另带「当前」后缀，故不做相等比对）。
+    expect(select.placeholder?.content).toBe('Flux Pro (flux-b)');
   });
 });

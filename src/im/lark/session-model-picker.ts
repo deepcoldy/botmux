@@ -22,6 +22,7 @@ import { isRemoteBackendId } from '../../core/remote-cli-ids.js';
 import { runtimePathOverride } from '../../adapters/cli/runtime.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions, normalizeCustomModels } from '../../core/model-value-pattern.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
+import { disambiguateModelLabels } from '../../utils/model-labels.js';
 
 export interface ModelPickerLoad {
   /** Missing entries and an unavailable query both mean unknown, never idle. */
@@ -242,17 +243,8 @@ export function disambiguateCardModelLabels(
   if (!labels) return undefined;
   const effectiveName = (slug: string): string =>
     Object.prototype.hasOwnProperty.call(labels, slug) ? labels[slug]! : slug;
-  const counts = new Map<string, number>();
-  for (const slug of models) {
-    const name = effectiveName(slug);
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  const out: Record<string, string> = {};
-  for (const slug of models) {
-    const name = effectiveName(slug);
-    out[slug] = counts.get(name)! > 1 ? `${name} (${slug})` : name;
-  }
-  return out;
+  // 多轮消歧保证不同 slug 的可见文案永不相撞（含原始名恰好等于生成后缀的情况）。
+  return disambiguateModelLabels(models, effectiveName);
 }
 
 function resolveModelChoiceLabels(

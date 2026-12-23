@@ -88,8 +88,15 @@ export function sanitizeCatalogDisplayName(value: unknown): string {
   return value
     // Strip complete OSC and CSI escape sequences before deleting the raw
     // control bytes, otherwise their printable intermediates (`[31m`) remain.
+    // Cover both the 7-bit ESC forms and the 8-bit C1 introducers (U+009D OSC /
+    // U+009C ST, U+009B CSI) some CLI encodings emit.
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\u009d[^\u0007\u009c]*(?:\u0007|\u009c)?/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u009b[0-?]*[ -/]*[@-~]/g, '')
+    // Zero-width / bidi / soft-hyphen format characters (General Category Cf)
+    // are invisible and must not produce a visually blank label.
+    .replace(/\p{Cf}/gu, '')
     // Control / line-break whitespace becomes a normal space so adjacent words
     // are not concatenated when the bytes are removed.
     .replace(/[\t\n\v\f\r\u0085\u2028\u2029]/g, ' ')
