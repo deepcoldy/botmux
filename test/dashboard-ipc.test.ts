@@ -16662,6 +16662,23 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
       expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
+      expect((await save({ replyFooterTokens: 'true' })).status).toBe(400);
+      expect((await save({ replyFooterTemplate: 123 })).status).toBe(400);
+      expect((await save({ replyFooterTemplate: 'x'.repeat(300) })).status).toBe(400);
+      const tokensAndTemplate = await save({ replyFooterTokens: true, replyFooterTemplate: '{model} · {cost} · {tokensRaw}' });
+      expect(tokensAndTemplate.status).toBe(200);
+      expect(await tokensAndTemplate.json()).toMatchObject({
+        ok: true,
+        replyFooterTokens: true,
+        replyFooterTemplate: '{model} · {cost} · {tokensRaw}',
+      });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({
+        replyFooterTokens: true,
+        replyFooterTemplate: '{model} · {cost} · {tokensRaw}',
+      });
+      expect((await save({ replyFooterTokens: false, replyFooterTemplate: null })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterTokens');
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterTemplate');
     } finally {
       if (handle) await handle.close();
       handle = null;

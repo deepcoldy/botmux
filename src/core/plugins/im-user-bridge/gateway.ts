@@ -1324,6 +1324,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         };
       }
       const result = parseImUserBridgeInboundPollResponse(parsedJson, platform, secrets);
+      if (result.droppedCount) {
+        log.warn(`[im-user-bridge] inbound plugin=${pluginId} platform=${platform} droppedCount=${result.droppedCount} acceptedCount=${result.messages.length}`);
+      }
       return { ok: true, status: 200, pluginId, result };
     } catch (error) {
       const code = (controller.signal.aborted || opts.signal?.aborted)

@@ -55,7 +55,7 @@ export function captureInboundText(data: any, runtime: InputCaptureRuntime,
   }) : message.chat_id);
   if (!anchor) return false;
   const input = { messageId: parsed.messageId, chatId: message.chat_id, senderOpenId: parsed.senderId,
-    memberUnionId: parsed.senderUnionId, text, ...(attachments.length ? { attachments } : {}), botSender: false };
+    memberUnionId: parsed.senderUnionId, sentAt: Number(message.create_time), text, ...(attachments.length ? { attachments } : {}), botSender: false };
   if (runtime.capture({ ...input, ...(message.thread_id ? { threadId: message.thread_id } : {}), anchor })) return true;
   // Lark's quote bubble sets root_id without thread_id. Routing treats such a message as top-level
   // (decideRouting), so when no binding claims the quoted message itself, a chat-anchored binding
