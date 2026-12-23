@@ -666,7 +666,7 @@ describe.runIf(isBunRuntime() && hasTmux)('host-terminal tmux attach', () => {
   }
 
   /** 在真实 tmux 命令前精确注入一次故障；不依赖生产代码是否提供测试专用钩子。 */
-  function installTmuxFault(mode: 'hold' | 'hold-resize' | 'fail' | 'fail-resize') {
+  function installTmuxFault(mode: 'hold' | 'hold-resize' | 'fail' | 'fail-resize' | 'override-resize') {
     const dir = mkdtempSync(join(tmpdir(), `botmux-host-terminal-${mode}-`));
     const gate = join(dir, 'gate');
     const started = join(dir, 'started');
@@ -696,6 +696,12 @@ if [ "\${BOTMUX_TEST_TMUX_WRAPPER_ACTIVE:-}" = '${wrapper}' ]; then
 fi
 BOTMUX_TEST_TMUX_WRAPPER_ACTIVE='${wrapper}'
 export BOTMUX_TEST_TMUX_WRAPPER_ACTIVE
+${mode === 'override-resize' ? `case " $* " in
+  *' resize-window '*' -x 60 -y 15 ')
+    ${JSON.stringify(realTmux)} "$@" || exit $?
+    exec ${JSON.stringify(realTmux)} -L '${socket}' resize-window -t '=bmx-12345678:' -x 100 -y 40
+    ;;
+esac` : ''}
 exec ${JSON.stringify(realTmux)} "$@"
 `);
     chmodSync(wrapper, 0o755);
@@ -974,6 +980,42 @@ exec ${JSON.stringify(realTmux)} "$@"
       expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{pane_width}x#{pane_height}').trim()).toBe('60x15');
     } finally {
       requestFailed = true;
+      harness?.mgr.shutdown();
+      harness = null;
+      fault.cleanup();
+    }
+  });
+
+  it('follows an external size override without repeatedly resizing the pane', async () => {
+    const fault = installTmuxFault('override-resize');
+    let polls = 0;
+    try {
+      tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+      tmux('set-option', '-t', 'bmx-12345678', 'status', 'on');
+      harness = await startHarness({
+        tmuxArgs: ['-L', socket], fixedSizePollMs: 100,
+        readManagedSize: async () => {
+          polls++;
+          return { ok: true, stdout: tmux('display-message', '-p', '-t', '=bmx-12345678:',
+            '#{window_id} #{window_width} #{window_height} #{status}') };
+        },
+      });
+      const created = await request(harness.base, 'POST', '/api/host-terminal', {
+        target: { kind: 'tmux', session: 'bmx-12345678' },
+      });
+      const c = client(wsUrl(harness, created.json.terminal.id));
+      await c.opened();
+      c.control({ t: 'resize', cols: 60, rows: 16 });
+      await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 100 && m.rows === 41),
+        'external size override');
+      const settledAt = polls;
+      await waitUntil(() => polls >= settledAt + 3, 'several subsequent polls');
+      expect(fault.commands().split('\n').filter(command => command.endsWith(' -x 60 -y 15'))).toHaveLength(1);
+
+      c.control({ t: 'resize', cols: 80, rows: 24 });
+      await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 80 && m.rows === 24),
+        'new viewport fits normally');
+    } finally {
       harness?.mgr.shutdown();
       harness = null;
       fault.cleanup();

@@ -1353,6 +1353,96 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
   });
 
+  const carrierFallbackCard = (lastParagraph: string) => ({
+    elements: [
+      [{ tag: 'text', text: '第一段正文' }],
+      // Only the 12-char purpose carrier signs the paragraph; the ordinary
+      // four-character footer marker is absent, so the single-text footer
+      // allowlist is the only thing deciding footer vs body.
+      [{ tag: 'text', text: `${lastParagraph}${'\u2063'.repeat(12)}` }],
+    ],
+  });
+
+  it.each([
+    ['hourglass seconds', '⏳ 6s'],
+    ['hourglass sub-second', '⏳ <1s'],
+    ['hourglass combined units', '⏳ 1h2m3s'],
+    ['hourglass hours+seconds', '⏳ 1h5s'],
+    ['hourglass minutes+seconds', '⏳ 1m30s'],
+    ['hourglass with execution timer', '⏳ 6s · ⏱ 1m'],
+    ['hourglass timer with sid', '⏳ 6s · ⏱ 1m · sid: 1a2b3c4d'],
+    ['execution timer', '⏱ 1m'],
+    ['execution timer combined', '⏱ 8m36s'],
+    ['sid 7 hanzi units', '⏱ 6s · sid: 请保留这一整段'],
+    ['sid 8 hanzi units', '⏱ 6s · sid: 请保留这一整段正'],
+    ['sid 8 ascii units', '⏱ 6s · sid: 12345678'],
+    ['sid emoji boundary 8 utf16 units', '⏱ 6s · sid: 😀abcdef'],
+    ['legacy localized wait', '等待 6s'],
+  ])('strips a valid compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
+    const card = carrierFallbackCard(footerText);
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文');
+  });
+
+  it.each([
+    ['hourglass status word', '⏳ Queued'],
+    ['bold hourglass status', '⏳ **Queued**'],
+    ['localized status prose', '⏳ 等待执行'],
+    ['english status sentence', '⏳ Waiting for a response'],
+    ['ordinary hourglass prose', '⏳ please keep this prose'],
+    ['duration-like prefix plus prose', '⏳ 6s please keep this prose'],
+    ['stopwatch status word', '⏱ Queued'],
+    ['stopwatch ordinary prose', '⏱ please keep this prose'],
+    // sid 形状但超过生产端 8 UTF-16 单元上限，是正文而非合法短 ID（复审 R4）。
+    ['overlong unicode sid prose', '⏱ 6s · sid: 请保留这一整段正文'],
+    ['overlong ascii sid', '⏱ 6s · sid: 123456789'],
+    ['emoji pushes sid over 8 units', '⏱ 6s · sid: 😀abcdefg'],
+    ['sid-only overlong unicode with punctuation', 'sid: 请保留这一整段正文（9 个汉字）'],
+  ])('keeps a symbol-led body paragraph in the carrier fallback: %s', (_label, bodyText) => {
+    const card = carrierFallbackCard(bodyText);
+    expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${bodyText}`);
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toContain(bodyText);
+  });
+
+  // 用真实 card builder 产出完整页脚，再模拟「目的载体是唯一签名证据」的 Format A
+  // 单文本平铺，防止手写尾段枚举与生产组合漂移（复审 R2）。
+  it.each([
+    ['execution timer + recipient', { executionDurationMs: 60_000 }],
+    ['wait + execution timer + recipient', { waitingDurationMs: 6_000, executionDurationMs: 60_000 }],
+    ['timer + dot/colon sid + recipient', { executionDurationMs: 6_000, shortSessionId: 'abc.def-' }],
+    ['timer + unicode sid + recipient', { executionDurationMs: 6_000, shortSessionId: '接口改造-res' }],
+    ['timer + emoji sid + recipient', { executionDurationMs: 6_000, shortSessionId: '😀abcdef' }],
+    // 会话名内部允许含 "·" / " · "（#5844 用例 接口改造·v2），定界符扫描必须整体消费。
+    ['timer + middot session name + recipient', { executionDurationMs: 6_000, shortSessionId: 'a1b2c3d4', sessionName: '接口改造·v2' }],
+    ['timer + spaced-middot session name + recipient', { executionDurationMs: 6_000, shortSessionId: 'a1b2c3d4', sessionName: '名称 · 带空格' }],
+  ])('builder-generated carrier fallback strips the full compact tail: %s', (_label, timing) => {
+    const raw = buildCanonicalFinalReplyCard({
+      markdown: '正文内容',
+      brand: '',
+      recipientOpenId: 'ou_test',
+      executionDurationMs: timing.executionDurationMs,
+      waitingDurationMs: timing.waitingDurationMs,
+      presentation: {
+        footerPreferences: { replyFooterCompact: true, replyFooterSession: true },
+        shortSessionId: timing.shortSessionId,
+        sessionName: timing.sessionName,
+      },
+    }) as string;
+    const marked = JSON.parse(markGroupContextCardPurpose(raw, 'message') as string);
+    const footer = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    // 只移除一次独立的四段签名标记，完整保留尾部目的载体，再平铺成单文本段。
+    const flattened = footer.content
+      .replace(REPLY_CARD_FOOTER_MARKER, '')
+      .replace(/<\/?font[^>]*>/g, '');
+    const formatA = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [{ tag: 'text', text: flattened }],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(formatA))).toBe('正文内容');
+  });
+
   it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {
     const card = {
       elements: [

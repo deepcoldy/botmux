@@ -13,6 +13,7 @@
 import {
   SUPERAGENT_LIMITS,
   isExternalAllChatsGroup,
+  isFinalOnlyOrigin,
   isGlobalRouterSurface,
   isTicketBoundToWorker,
   isTicketReusableStatus,
@@ -243,13 +244,16 @@ export function renderSuperAgentRouterContextBlock(input: {
 }): string {
   const { activeTickets, recentDoneTickets = [], config, currentChatId, homeChatId } = input;
   const unified = config.routerSessionMode !== 'per_chat';
+  const finalOnly = isFinalOnlyOrigin(config, currentChatId);
   const lines: string[] = [
     '<botmux_superagent_router>',
     '你是当前用户的全局 Super-Agent 路由中枢（Control Plane）。职责是理解意图、维护全局任务脉络、将具体执行路由到隔离的子订阅 Agent Thread，而不是在当前全局会话里亲自执行长耗时代码修改或阻塞任务。',
     ...(unified
       ? [
           `当前运行在**全局唯一 Router 会话**模式（主会话：${homeChatId ?? currentChatId}）：来自私聊、白名单群及任意外部群（Owner 发起）的消息都会汇聚到本会话统一保持连贯记忆。收到标注了「来源会话：oc_xxx」的跨群汇聚消息时：`,
-          '- 路由或新建子工单请附带 `--origin-chat <来源会话>`（如省略则默认按最近一条来源会话原路回发），让回执卡和后续子 Worker `relay` 都精准回到用户说话的原群；',
+          finalOnly
+            ? '- 路由或新建子工单请附带 `--origin-chat <来源会话>`；当前入口只向私聊发送经你整理的关键状态、可用结果和必要决定/授权，宿主不会在私聊发送路由回执卡或原始 Worker 回传，内部完成事件会注入本会话等待你汇总。'
+            : '- 路由或新建子工单请附带 `--origin-chat <来源会话>`（如省略则默认按最近一条来源会话原路回发），让回执卡和后续子 Worker `relay` 都精准回到用户说话的原群；',
           '- 仅做轻量简短问答而无需建单时，请通过 `botmux send --chat-id <来源会话> --response-kind final --no-mention ...` 原路回复到来源群，避免发错会话。',
         ]
       : []),
@@ -257,11 +261,15 @@ export function renderSuperAgentRouterContextBlock(input: {
     '路由原则：',
     '1. **优先原线程续接已有工单（含近期 `done` 工单）**：每个子 Thread 上下文完全独立。若用户是对已有工单（包括刚 `done` 的工单）做后续追问、拍板方案、要求修复/测试/发布，**严禁 `--new` 新开空白线程**，必须执行 `botmux superagent route --ticket <T-N> --message "<补全上下文后的清晰指令>"` 直投原 Thread（`done` 工单会自动重开并完整保留前情）；仅明确为全新独立事项、或原工单已手工 `closed` 时才用 `--new`。',
     '2. **中途桥接已有干活会话（发现 + 认领）**：若用户提到「找之前做 XX 需求的机器人/群来排查」或你在工单表里没找到对应任务，但怀疑本机其他群/Bot 已有正在处理该需求的普通会话，先执行 `botmux superagent sessions --query "<关键词>"` 查找本机所有在线 Bot 的活跃会话；找到后执行 `botmux superagent route --adopt-session <sessionId> --worker-app <cli_...> --title "<短标题>" --brief "<当前排查背景与诉求>"` 直接中途桥接进那个老会话，无需新开空白线程、完整保留原上下文。',
-    '3. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群（避免群列表膨胀）；宿主会自动登记订阅并在当前入口回贴带锚点的任务回执。',
+    finalOnly
+      ? '3. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群；当前入口只发整理后的关键状态和结果，宿主不会在私聊发路由回执卡或原始回传。'
+      : '3. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群（避免群列表膨胀）；宿主会自动登记订阅并在当前入口回贴带锚点的任务回执。',
     '   - **按语义决定是否新建专属跟进群**：绝大多数日常任务走上述默认兜底话题群即可；仅当用户语义明确表达要单独建群/拉群跟进（例如「开个群跟进」「拉个新群处理」「建个新群专门聊这个」），或任务明确需要独立群空间协同跟进时，加上 `--new-group`（可附 `--group-name "<群名>"`、`--group-mode group|topic`）：`botmux superagent route --new --new-group --title "<短标题>" --brief "<自包含任务简报>"`。若建群失败宿主会自动回退到兜底话题群并在返回中附带 warning，届时如实告知用户即可。',
     '4. 上下文补全与润色（关键）：用户口语常省略主语或指代前情（如「改一下那个报错」「按上面说的发版」）。转交给子 Agent 前，必须先结合当前全局/群聊前情（必要时用 `botmux history` / `botmux quoted` 补读）把指代消解清楚，将「明确对象 + 背景约束 + 目标验收 + 用户原话」一并写入 `--brief` / `--message`，让下游子 Agent 无需盲猜即可开工；不要只机械转发半句无头无尾的代词。',
     '5. 极轻量的元问题（查当前有哪些任务、简单问答）可直接回复；不要把多任务混在当前全局会话里写代码。',
-    '6. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
+    finalOnly
+      ? '6. **当前入口只发整理后的关键状态和结果**：路由/派发后不要发送路由回执卡、直通回执或 Worker 原始回传；任务名称、执行人、开始、完成、受阻和剩余任务等关键状态要及时整理后告知用户；收到内部完成事件后汇总成可用结果，或必须由用户决策/授权/真实阻碍的一次说明。'
+      : '6. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
     '7. 查看更多命令与工单详情：`botmux superagent sessions` / `botmux superagent list` / `botmux superagent show <T-N>` / `botmux superagent close <T-N>` / `botmux superagent guide`。',
   ];
 
@@ -273,6 +281,14 @@ export function renderSuperAgentRouterContextBlock(input: {
   }
   if (config.routerPrompt) {
     lines.push('', '用户附加路由规则：', config.routerPrompt);
+  }
+  if (finalOnly) {
+    lines.push(
+      '',
+      '【当前入口：关键状态通知与整理后的结果】',
+      '- 不发送路由回执卡、直通回执或 Worker 原始回传卡片/正文；任务名称、执行人、开始、完成、受阻和剩余任务等关键状态，整理后在当前私聊及时告知。',
+      '- Worker 完成事件会以内部事件注入本会话；汇总后用 final 交付整理后的可用结果，或用户必须决策/授权/真实阻碍的一次说明；重复无变化进度保持静默。',
+    );
   }
 
   lines.push('');
@@ -416,6 +432,59 @@ export function formatExternalInboundRouterPrompt(input: {
   ].join('\n');
 }
 
+/** 构造 Worker 完成结果在「只交付最终结果」入口下的结构化内部事件提示。 */
+export function formatInternalCompletionRouterPrompt(input: {
+  ticket: SuperAgentTicket;
+  content: string;
+  status?: string;
+  autoRelay?: boolean;
+  stale?: boolean;
+  workerAppId?: string;
+  workerChatId?: string;
+  workerThreadRoot?: string;
+  workerTurnId?: string;
+  originChatId: string;
+  correction?: boolean;
+}): string {
+  const deliveryMode = input.autoRelay === true ? 'host_auto' : 'worker_explicit';
+  const staleLabel = input.stale === true ? 'true（较早回合）' : 'false';
+  const statusLabel = input.status ?? '(未指定)';
+  const lines = [
+    `[Super-Agent 内部完成事件 | 工单 ${input.ticket.ticketId} | relay=${statusLabel}]`,
+    `originChatId: ${input.originChatId}`,
+    `ticketId: ${input.ticket.ticketId}`,
+    `ticketTitle: ${escapeInline(input.ticket.title)}`,
+    `ticketStatus: ${input.ticket.status}`,
+    `workerAppId: ${input.workerAppId ?? input.ticket.workerAppId ?? 'self'}`,
+    `workerChatId: ${input.workerChatId ?? input.ticket.workerChatId ?? '-'}`,
+    `workerThreadRoot: ${input.workerThreadRoot ?? input.ticket.workerThreadRoot ?? '-'}`,
+    `workerTurnId: ${input.workerTurnId ?? '-'}`,
+    `deliveryMode: ${deliveryMode}`,
+    `staleTurn: ${staleLabel}`,
+    '',
+    '正文（内部材料，包含完整结论/链接，请勿压缩丢失）：',
+    input.content,
+    '',
+    '处理要求：',
+    '- 这是内部完成事件，不是用户消息；禁止把本段正文或回传卡片直接转发/relay 到来源私聊。',
+    `- 交付对象是来源会话 ${input.originChatId}：若当前会话不是它，用 \`botmux send --chat-id ${input.originChatId} --response-kind final --no-mention ...\` 交付；否则用正常 final 发送。`,
+    '- 何时交付：显式 completed/blocked/failed 必须整理后交付；宿主自动同步（含 in_progress 标记）是 Worker 本轮最终答复，通常应汇总为关键状态或可用结果交付；纯中间进展或重复无变化进度保持静默并最终只输出 `BOTMUX_NOTHING_TO_SEND`。',
+    '- staleTurn=true 只作较早回合留痕，不得当作当前最终结论；若已有更新结论或无需补充，保持静默（输出 `BOTMUX_NOTHING_TO_SEND`）。',
+    ...(input.correction === true
+      ? ['- 本条是对同一完成事件的更正：此前若已收到该工单同一回传的旧提示，旧提示均已过时，不得再按旧提示把结果当作当前结论交付；只按本条 staleTurn=true 规则留痕或静默。']
+      : []),
+    '- 只发送整理后的关键状态、可用结果或用户必须决策/授权/真实阻碍的一次说明；不要发送路由回执卡、原始回传内容或重复无变化进度。',
+  ];
+  return lines.join('\n');
+}
+
+/** finalOnly 入口内部完成事件最终同步失败时，经独立 Owner 故障通道发送的简短说明。 */
+export function formatInternalCompletionFailureNotice(stale: boolean): string {
+  return stale
+    ? '⚠️ 有一条较早回合的回传多次同步失败，结果已留存，需人工处理；它不会替代当前结论。'
+    : '⚠️ 有一条子任务结果多次同步失败，结果已留存，需人工处理。';
+}
+
 /** 构造 Worker Handback 退回给全局 Router 的提示正文。 */
 export function formatHandbackRouterPrompt(input: {
   ticket: SuperAgentTicket;
@@ -556,20 +625,33 @@ export function buildSuperAgentRelayMirrorCard(input: {
   ticket: SuperAgentTicket;
   status?: string;
   content: string;
-  globalMessageId: string;
+  globalMessageId?: string;
   stale?: boolean;
+  /** 来源会话启用只交付最终结果：结果只内部同步给 Router，不在来源会话展示卡片。 */
+  internal?: boolean;
+  /** 工单已人工关闭后收到的迟到回传：仅在子话题留痕，不注入 Router、不向来源会话发卡。 */
+  lateAfterClose?: boolean;
 }): string {
-  const { ticket, status, content: rawContent, globalMessageId, stale = false } = input;
+  const { ticket, status, content: rawContent, globalMessageId, stale = false, internal = false, lateAfterClose = false } = input;
   const content = normalizeCardMarkdown(rawContent);
-  const isDone = !stale && (status === 'completed' || ticket.status === 'done');
-  const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
-  const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
-  const badge = stale ? '↩ 较早回合回传' : isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
+  const isDone = !stale && !lateAfterClose && (status === 'completed' || ticket.status === 'done');
+  const isWarn = !stale && !lateAfterClose && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
+  const template = lateAfterClose ? 'grey' : isDone ? 'green' : isWarn ? 'orange' : 'blue';
+  const badge = lateAfterClose
+    ? '⏹ 关闭后迟到回传'
+    : stale ? '↩ 较早回合回传' : isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新';
   return JSON.stringify({
     schema: '2.0',
     config: {},
     header: {
-      title: { tag: 'plain_text', content: `📤 已回传主入口 · ${badge} · ${ticket.ticketId}` },
+      title: {
+        tag: 'plain_text',
+        content: lateAfterClose
+          ? `📝 迟到回传已留痕 · ${badge} · ${ticket.ticketId}`
+          : internal
+            ? `📥 已内部同步给 Router · ${badge} · ${ticket.ticketId}`
+            : `📤 已回传主入口 · ${badge} · ${ticket.ticketId}`,
+      },
       template,
     },
     body: {
@@ -579,7 +661,11 @@ export function buildSuperAgentRelayMirrorCard(input: {
         { tag: 'hr' },
         {
           tag: 'markdown',
-          content: `<font color='grey'>已送达主入口 ${ticket.originChatId}（消息 ${globalMessageId}）；用户在主入口引用该卡片即可零延迟直通回本子话题</font>`,
+          content: lateAfterClose
+            ? `<font color='grey'>工单已人工关闭，结果仅保留历史记录；未注入 Router 完成事件，也未向来源会话 ${ticket.originChatId} 发卡</font>`
+            : internal
+              ? `<font color='grey'>已内部同步给全局 Router 汇总（来源会话 ${ticket.originChatId} 启用只交付最终结果，未展示回传卡片）；等待 Root 汇总后交付最终结果</font>`
+              : `<font color='grey'>已送达主入口 ${ticket.originChatId}（消息 ${globalMessageId ?? '-'}）；用户在主入口引用该卡片即可零延迟直通回本子话题</font>`,
         },
       ],
     },

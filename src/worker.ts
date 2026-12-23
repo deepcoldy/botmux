@@ -215,7 +215,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, findCarveDenyConflicts, baselineDeniedHostPaths, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths, resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -273,7 +273,7 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
-import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
+import { BackgroundTaskPinSnapshot, BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
@@ -794,6 +794,7 @@ import {
   isSameAntigravityConversation,
   mapAntigravityCompactOffsetToFull,
   hasAntigravityPendingTasks,
+  hasUnresolvedAntigravitySharedPredecessor,
   hasAntigravityTranscriptPendingTasks,
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
@@ -869,7 +870,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion } from './adapters/cli/pi.js';
+import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -1054,6 +1055,7 @@ import {
 import {
   prepareMacScratchSandboxDetailed,
   attachMacScratchSession,
+  scratchCarveDenyConflictEnforced,
 } from './adapters/backend/scratch-sandbox-darwin.js';
 import { scratchFailureNotice } from './adapters/backend/scratch-capability.js';
 import { enumerateScratchSecretPaths } from './adapters/backend/scratch-credentials.js';
@@ -1151,7 +1153,6 @@ import {
 } from './utils/runner-program-status-recovery.js';
 import {
   inspectPostTerminalComposer,
-  isTypeAheadBlockedByBypass,
   resolvePtyInputPolicy,
 } from './utils/pty-input-policy.js';
 import {
@@ -1233,7 +1234,7 @@ import {
   shouldAllowTypeAheadOnReattach,
   shouldPrepareInitialPromptArg,
 } from './services/queued-activation-reconcile.js';
-import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure, diagnoseSubmitFailure, programStatusRulesOutPtyActivity, shouldWaitThroughBusyTurn, SUBMIT_POST_SESSION_START_GRACE_MS as DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS, type SubmitFailureDiagnosisReason } from './services/submit-failure-diagnosis.js';
+import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure, diagnoseSubmitFailure, programStatusRulesOutPtyActivity, shouldWaitForCliQueue, shouldWaitThroughBusyTurn, SUBMIT_POST_SESSION_START_GRACE_MS as DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS, type SubmitFailureDiagnosisReason } from './services/submit-failure-diagnosis.js';
 import {
   runAdoptQueuedWriteSequence,
   runAdoptRawInputSequence,
@@ -10108,7 +10109,8 @@ function notifySessionRenameBlockedRecoveryCancelled(): void {
  * vetoes it. Unknown/unjudged evidence may recover after a receipt or the cap;
  * an ordinary busy `occupied` surface still waits for a real terminal. */
 function restoreSessionRenameReadiness(surface: SessionRenameSurface | undefined, opts: { preserveReattachGate?: boolean } = {}): void {
-  if (idleDetector?.programStatusHeldBusy?.() || programStatusBlockedHoldsTypeAhead()) {
+  if (idleDetector?.programStatusHeldBusy?.() || programStatusBlockedHoldsTypeAhead()
+    || (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy())) {
     return;
   }
   if (surface === 'occupied' || surface === 'blocked' || surface === 'unsubmitted') return;
@@ -11071,6 +11073,7 @@ function setCaptureIdentity(
     currentPromotedFromTurnId = currentBotmuxTurnId;
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
+    currentPromotedFromReplayEligible = false;
   }
   if (changed && hasMinimaxFinalControl(lastInitConfig?.cliId, cliAdapter)) {
     minimaxFinalReceiver.reset({
@@ -11113,6 +11116,9 @@ function setCaptureIdentity(
 let currentVcMeetingImTurnOrigin: VcMeetingImTurnOrigin | undefined;
 let currentTurnSteerPromoted = false;
 let currentPromotedAbsorbedTurn = false;
+/** Ordinary unconsumed promotions may replay the previous host after a lost
+ * sender result. Consumed-but-not-absorbed successors must not inherit it. */
+let currentPromotedFromReplayEligible = false;
 let currentPromotedFromTurnId: string | undefined;
 let currentPromotedFromDispatchAttempt: number | undefined;
 const onlyloopsRunnerState: {
@@ -13628,10 +13634,13 @@ function writeCliPidMarker(): void {
               }
             }
             if (parsed && parsed.turnId === currentBotmuxTurnId
-              && parsed.promotedAbsorbedTurn === true
               && typeof parsed.promotedFromTurnId === 'string'
               && isValidMarkerIdentityTurnId(parsed.promotedFromTurnId)) {
-              currentPromotedAbsorbedTurn = true;
+              // Replay lineage is independent from the absorbed flag: ordinary
+              // unconsumed promotion needs it too, and a worker rewrite must not
+              // erase it before the sender's lost-result retry arrives.
+              currentPromotedFromReplayEligible = true;
+              currentPromotedAbsorbedTurn = parsed.promotedAbsorbedTurn === true;
               currentPromotedFromTurnId = parsed.promotedFromTurnId;
               currentPromotedFromDispatchAttempt = typeof parsed.promotedFromDispatchAttempt === 'number'
                 ? parsed.promotedFromDispatchAttempt
@@ -13709,8 +13718,8 @@ function writeCliPidMarker(): void {
           ...(currentHostSettled.length > 0 ? { settledAbsorbedTurns: currentHostSettled } : {}),
           ...(procStart ? { procStart } : {}),
           ...(currentTurnSteerPromoted ? { steerPromotedTurn: true } : {}),
-          ...(currentTurnSteerPromoted && currentPromotedAbsorbedTurn && currentPromotedFromTurnId ? {
-            promotedAbsorbedTurn: true as const,
+          ...(currentTurnSteerPromoted && currentPromotedFromReplayEligible && currentPromotedFromTurnId ? {
+            ...(currentPromotedAbsorbedTurn ? { promotedAbsorbedTurn: true as const } : {}),
             promotedFromTurnId: currentPromotedFromTurnId,
             ...(currentPromotedFromDispatchAttempt !== undefined
               ? { promotedFromDispatchAttempt: currentPromotedFromDispatchAttempt } : {}),
@@ -14008,6 +14017,7 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
   currentPromotedAbsorbedTurn = next.inputConsumed === true
     && next.absorbedIntoTurnId === prevTurnId
     && next.absorbedIntoDispatchAttempt === prevDispatchAttempt;
+  currentPromotedFromReplayEligible = currentPromotedAbsorbedTurn || next.inputConsumed !== true;
   rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
   markActiveTurnStarted(next);
   writeCliPidMarker();
@@ -14042,6 +14052,7 @@ function promoteOnlyLoopsQueuedTurn(
   currentVcMeetingImTurnOrigin = next.vcMeetingImTurnOrigin;
   currentTurnSteerPromoted = true;
   currentPromotedAbsorbedTurn = false;
+  currentPromotedFromReplayEligible = next.inputConsumed !== true;
   rememberQueuedTurnAdvanceForPendingReady(prevTurnId);
   markActiveTurnStarted(next);
   writeCliPidMarker();
@@ -29487,6 +29498,10 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
           && activeTurnAuthority.snapshot()?.turnId !== undefined
           && activeTurnAuthority.snapshot()?.turnId !== ownerTurnId)))
       || false;
+    const interruptedSharedPredecessorRedrive = typeof antigravitySharedPredecessorRedriveIsCurrent === 'function'
+      && antigravitySharedPredecessorRedriveIsCurrent()
+      && (typeof antigravitySharedPredecessorUnresolved !== 'function'
+        || !antigravitySharedPredecessorUnresolved());
     if (shouldReleaseHeldWorkingAfterAntigravityInterrupted({
       ownerSettled: owner.finalText !== undefined,
       heldWorking: idleDetector?.programStatusHeldWorking() === true,
@@ -29494,8 +29509,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       hasUnresolvedBridgeTurn,
       hasPendingLocalPassthrough,
       hasSuccessorIdentity,
+      sharedPredecessorRedrive: interruptedSharedPredecessorRedrive,
     })) {
-      idleDetector?.fireIdle();
+      if (interruptedSharedPredecessorRedrive
+        && typeof releaseAntigravitySharedPredecessorRedrive === 'function') {
+        releaseAntigravitySharedPredecessorRedrive(idleDetector);
+      } else {
+        idleDetector?.fireIdle();
+      }
     }
     return;
   }
@@ -29729,13 +29750,27 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   // the held candidate as `assistant_final` AND left neither pending background
   // tasks nor an active started turn (a concurrent tool call or follow-up
   // USER_INPUT can clear `provisionalFinal` without ending the live turn).
+  // A queued head parked on a transcript predecessor whose early OSC idle was
+  // consumed by the blocked cycle is re-driven here: the candidate final just
+  // cleared the predecessor, so the heldWorking requirement does not apply.
+  const sharedPredecessorRedrive = typeof antigravitySharedPredecessorRedriveIsCurrent === 'function'
+    && antigravitySharedPredecessorRedriveIsCurrent()
+    && (typeof antigravitySharedPredecessorUnresolved !== 'function'
+      || !antigravitySharedPredecessorUnresolved());
   if (shouldFireIdleAfterAntigravityQuietFlush({
     flushedCandidateFinal,
     heldWorking: idleDetector?.programStatusHeldWorking() === true,
     hasPendingTasks: hasAntigravityPendingTasks(antigravityBridgeState()),
     hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
+    sharedPredecessorRedrive,
   })) {
-    idleDetector?.fireIdle();
+    if (sharedPredecessorRedrive
+      && typeof releaseAntigravitySharedPredecessorRedrive === 'function') {
+      // Unified release: clear the episode marker, fire idle, and kick flush.
+      releaseAntigravitySharedPredecessorRedrive(idleDetector);
+    } else {
+      idleDetector?.fireIdle();
+    }
   }
   // A surviving pane can already be idle when a replacement worker attaches.
   // The viewport just confirmed completion, even without a new ready edge.
@@ -34791,7 +34826,16 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
     inflightInputs.retireTurn(turnId);
   }
   send({ type: 'queued_turn_cancel_result', requestId, turnId, status });
-  if (removed > 0 && isPromptReady) void flushPending();
+  if (removed > 0) {
+    // A shared-predecessor park is episode-scoped: canceling the parked head
+    // must transfer the wait to the new head (or release immediately if the
+    // predecessor already settled in the race window). Otherwise the marker
+    // stays pinned to the cancelled item and the successor loses its edge.
+    if (typeof refreshAntigravitySharedPredecessorParkAfterHeadChange === 'function') {
+      refreshAntigravitySharedPredecessorParkAfterHeadChange();
+    }
+    if (isPromptReady) void flushPending();
+  }
 }
 
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
@@ -40017,7 +40061,24 @@ function onPtyData(data: string, isLiveStream = true): void {
           scheduleStaleProgramStatusCheck();
         }
       }
-      if (statusEvent.state === 'working') noteAntigravityWorkingOwner();
+      if (statusEvent.state === 'working') {
+        noteAntigravityWorkingOwner();
+        // Shared Antigravity Server (`agy-connect`) can start a turn externally
+        // (WebUI/SSH) while BotMux is still marked idle (`isPromptReady`).
+        // Revoke prompt readiness immediately so incoming Lark messages queue
+        // behind the external turn instead of writing into PTY and tripping
+        // `antigravity_shared_turn_overlap`; the matching `program-status = idle`
+        // edge re-drives `flushPending()`.
+        if (
+          statusEvent.id === undefined
+          && isPromptReady
+          && lastInitConfig?.cliId === 'antigravity'
+          && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+          && idleDetector?.programStatusHeldWorking() === true
+        ) {
+          revokePromptReadiness();
+        }
+      }
       if (statusEvent.state === 'working' || statusEvent.state === 'blocked') {
         holdStructuredStartLeasesWhileProgramStatusBusy();
       }
@@ -42803,6 +42864,19 @@ function scheduleSubmitFailureNotify(
       log(`Deferred recheck: composer holds the input but the configured submit key could not be sent — leaving it for the normal verdict. preview="${preview}"`);
     }
 
+    // Claude 把回合中途送入的消息记成不带正文的 enqueue，正文要等本轮结束才落盘
+    // （实测 5–10 分钟）。放在草稿补按之后：输入框里看得见的草稿优先按未提交处理。
+    // 这只推迟结论，不算确认；上限与 bridge 对排队消息的保留时长一致。
+    if (settlement.maybeQueued && shouldWaitForCliQueue({
+      diagnosisReason: submitDiagnosis.reason,
+      waitedMs: Date.now() - activityBaselineMs,
+      maxWaitMs: CLI_QUEUE_HOLD_MAX_MS,
+    })) {
+      log(`Deferred recheck: an input without recorded text is still in the ${cliName()} queue — waiting for it to leave. preview="${preview}"`);
+      armDeferredRecheck();
+      return;
+    }
+
     const busyNow = nativeWorking || (() => {
       if (!cliAdapter?.busyPattern || !submitDiagnosisScreen) return false;
       try {
@@ -42883,6 +42957,8 @@ function scheduleSubmitFailureNotify(
           log(`Deferred recheck: first input appeared before replay — confirming without rewriting. preview="${preview}"`);
           armDeferredRecheck();
           return;
+        } else if (typeof receiptBeforeReplay === 'object' && receiptBeforeReplay.maybeQueued) {
+          log(`Deferred recheck: first input may still be queued — warning without rewriting it. preview="${preview}"`);
         } else if (lateStartupReplayEligible() && !probeStartupBlocker('Late SessionStart first-input replay')) {
           const replayState = {
             generation: cliGenerationAtSchedule,
@@ -43685,12 +43761,134 @@ async function admitTraexAutoModelPendingInput(item: PendingCliInput): Promise<b
   }
 }
 
+/** True when Antigravity shared Server (`agy-connect`) authoritatively reports
+ *  an active turn (working/blocked) or tracked background work. Used to veto
+ *  async admission continuations and pre-write commits if an external WebUI/SSH
+ *  turn starts while a queued BotMux write is awaiting admission. */
+function antigravitySharedServerBusy(): boolean {
+  if ((cliAdapter?.id !== 'antigravity' && lastInitConfig?.cliId !== 'antigravity')
+    || lastInitConfig?.sharedServer?.transport !== 'agy-connect') {
+    return false;
+  }
+  if (idleDetector?.programStatusActive?.() && idleDetector?.programStatusHeldBusy?.()) {
+    return true;
+  }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  if (typeof hasAntigravityPendingTasks === 'function' && driverState && hasAntigravityPendingTasks(driverState)) {
+    return true;
+  }
+  // An earlier shared turn can still be open in the transcript even when OSC
+  // already published an early idle (trailing final not yet drained). Writing
+  // now makes the drainer classify both turns as antigravity_shared_turn_overlap.
+  // Wait for the transcript terminal/quiet drain to clear the predecessor and
+  // redrive; the sticky attribution-blocked boundary also vetoes until recovery.
+  if (typeof hasUnresolvedAntigravitySharedPredecessor === 'function'
+    && hasUnresolvedAntigravitySharedPredecessor(driverState)) {
+    return true;
+  }
+  if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+    return true;
+  }
+  return false;
+}
+
+/** Whether the transcript still holds an unresolved shared-Server predecessor
+ *  (the specific busy source whose release arrives via transcript settlement
+ *  rather than a future OSC edge). */
+function antigravitySharedPredecessorUnresolved(): boolean {
+  if ((cliAdapter?.id !== 'antigravity' && lastInitConfig?.cliId !== 'antigravity')
+    || lastInitConfig?.sharedServer?.transport !== 'agy-connect') {
+    return false;
+  }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  return typeof hasUnresolvedAntigravitySharedPredecessor === 'function'
+    && hasUnresolvedAntigravitySharedPredecessor(driverState);
+}
+
+/** A queued head parked behind an unresolved shared predecessor whose early
+ *  OSC idle was already consumed by the blocked write cycle. The quiet-final
+ *  release uses this to re-drive the full ready/flush chain once the transcript
+ *  clears, instead of waiting for an OSC idle that will not arrive. */
+let antigravitySharedPredecessorRedrive: {
+  generation: number;
+  backend: unknown;
+  turnId?: string;
+  dispatchAttempt?: number;
+} | null = null;
+
+function armAntigravitySharedPredecessorRedrive(item?: PendingCliInput): void {
+  if (!antigravitySharedPredecessorUnresolved()) return;
+  antigravitySharedPredecessorRedrive = {
+    generation: cliSpawnGeneration,
+    backend,
+    turnId: item?.turnId,
+    dispatchAttempt: item?.dispatchAttempt,
+  };
+}
+
+function clearAntigravitySharedPredecessorRedrive(): void {
+  antigravitySharedPredecessorRedrive = null;
+}
+
+/** Whether the armed wait still belongs to the current worker generation and
+ *  backend. The marker is an *episode* wait for the shared predecessor, not a
+ *  pin to one queue item: cancelling/coalescing/expiring the parked head moves
+ *  the wait to the new head (see transfer...), and the actual write safety is
+ *  owned by the live queue (a cancelled item is removed and never resurrected
+ *  by the flush kick). A restart/backend replacement invalidates it. */
+function antigravitySharedPredecessorRedriveIsCurrent(): boolean {
+  const marker = antigravitySharedPredecessorRedrive;
+  if (!marker) return false;
+  return marker.generation === cliSpawnGeneration && marker.backend === backend;
+}
+
+/** Move the episode ownership hint to the current queue head after a
+ *  cancel/coalesce/expiry replaced the parked item (or clear it when empty). */
+function transferAntigravitySharedPredecessorRedrive(): void {
+  const marker = antigravitySharedPredecessorRedrive;
+  if (!marker || !antigravitySharedPredecessorRedriveIsCurrent()) return;
+  const head = pendingMessages[0];
+  marker.turnId = head?.turnId;
+  marker.dispatchAttempt = head?.dispatchAttempt;
+}
+
+/** Terminal-independent release: consume the marker, let the detector publish
+ *  a fresh idle edge (full ready/flush chain), and schedule one serialized
+ *  flush kick for the branch where fireIdle is a no-op because the detector
+ *  still reports idle. Every flush re-checks the busy/ownership gates. */
+function releaseAntigravitySharedPredecessorRedrive(idleDetectorInstance?: IdleDetector | null): void {
+  if (!antigravitySharedPredecessorRedrive) return;
+  clearAntigravitySharedPredecessorRedrive();
+  idleDetectorInstance?.fireIdle();
+  queueMicrotask(() => { void flushPending(); });
+}
+
+/** Re-evaluate the park after a queue-head mutation (cancel/coalesce/expiry).
+ *  Transfers the hint to the new head; if the predecessor already settled in
+ *  the race window, release immediately instead of waiting for another tick. */
+function refreshAntigravitySharedPredecessorParkAfterHeadChange(): void {
+  if (!antigravitySharedPredecessorRedrive) return;
+  if (!antigravitySharedPredecessorRedriveIsCurrent()) {
+    clearAntigravitySharedPredecessorRedrive();
+    return;
+  }
+  transferAntigravitySharedPredecessorRedrive();
+  if (!antigravitySharedPredecessorUnresolved()
+    && !hasAntigravityPendingTasks(antigravityBridgeState())
+    && !(idleDetector?.programStatusHeldBusy?.())) {
+    releaseAntigravitySharedPredecessorRedrive(idleDetector);
+  }
+}
+
 function runtimePtyInputPolicy(): ReturnType<typeof resolvePtyInputPolicy> {
   const policy = resolvePtyInputPolicy(
-    cliAdapter ?? {},
+    cliAdapter ?? { id: lastInitConfig?.cliId },
     backendScreenEvidenceIsAuthoritativeForMutation(),
     codexAppRuntimeTypeAheadReady(),
-    isTypeAheadBlockedByBypass(cliAdapter ?? { id: lastInitConfig?.cliId }, lastInitConfig?.disableCliBypass),
+    {
+      disableCliBypass: lastInitConfig?.disableCliBypass,
+      sharedServerTransport: lastInitConfig?.sharedServer?.transport,
+    },
   );
   return traexAutoModelInputHold()
     ? { ...policy, supportsTypeAhead: false, allowBackToBackWrites: false }
@@ -44851,6 +45049,12 @@ async function flushPending(): Promise<void> {
         beginCliWriteCycle();
       }
       if (webTerminalInputWireDirty()) break;
+      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+        if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+          armAntigravitySharedPredecessorRedrive(pendingMessages[0]);
+        }
+        break;
+      }
       // The auto-model admission above awaits: a lifecycle path may have retired
       // or shifted the head during it, before the next pendingMessages[0] dereference.
       if (pendingMessages.length === 0) break;
@@ -44961,6 +45165,12 @@ async function flushPending(): Promise<void> {
         break;
       }
       if (webTerminalInputWireDirty()) break;
+      if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+        if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+          armAntigravitySharedPredecessorRedrive(pendingMessages[0]);
+        }
+        break;
+      }
       // Settling the opening composer and question/model checks can await.
       // Retain the exact queue head if this busy-reattach lease changed; no
       // dequeue, rename Enter, or new prompt-ready state has occurred.
@@ -44989,6 +45199,15 @@ async function flushPending(): Promise<void> {
         if (backend !== gateBackend || cliSpawnGeneration !== gateGeneration || cliRestartInProgress
           || promptReadinessRevision !== gateRevision || webTerminalInputGeneration !== gateWebGeneration
           || webTerminalInputWireDirty()) { keepPromptReadyAfterHold(); break; }
+        if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+          // Retain the scheduled item without restoring readiness. A program-status
+          // busy source re-drives on its matching idle edge; a transcript
+          // predecessor source is re-driven by the quiet-final settlement marker.
+          if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+            armAntigravitySharedPredecessorRedrive(scheduledHead);
+          }
+          break;
+        }
         if (pendingMessages[0] !== scheduledHead) { keepPromptReadyAfterHold(); continue; }
         if (decision === 'reject') {
           cancelScheduledAdmissionRetry(scheduledHead);
@@ -45213,7 +45432,9 @@ async function flushPending(): Promise<void> {
       let lateScheduledHold: 'reject' | 'retain' | undefined;
       const recordScheduledHold = (decision: 'reject' | 'retain') => { lateScheduledHold = decision; };
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
-        && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
+        && cliInterruptGeneration === writeInterruptGeneration
+        && !webTerminalInputWireDirty()
+        && !(typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy());
       let normalWritePrepared = false;
       // Opaque identity allocated by each established type-ahead preparation.
       // It separates physical writes of the same turnId across retries and
@@ -45227,6 +45448,7 @@ async function flushPending(): Promise<void> {
       // admission returned allow, before the adapter or any preparation ran.
       let retiredAfterAdmission = false;
       let retiredBeforeSubmit = false;
+      let antigravitySharedBusyBeforeSubmit = false;
       let webWireWriteRefused = false;
       let waitForOnlyLoopsReady = false;
       let reattachSteerWriteRefused = false;
@@ -46126,6 +46348,13 @@ async function flushPending(): Promise<void> {
                     settleScheduledCliInputHold(item, held, recordScheduledHold);
                     return false;
                   }
+                  if (typeof antigravitySharedServerBusy === 'function' && antigravitySharedServerBusy()) {
+                    antigravitySharedBusyBeforeSubmit = true;
+                    if (typeof armAntigravitySharedPredecessorRedrive === 'function') {
+                      armAntigravitySharedPredecessorRedrive(item);
+                    }
+                    return false;
+                  }
                   // The precheck may also have waited through a prompt-ready
                   // edge. Re-open the write cycle immediately before actual paste
                   // so composerOwned/readiness cannot describe that stale window.
@@ -46172,6 +46401,67 @@ async function flushPending(): Promise<void> {
           itemsDroppedInThisFlush++;
           keepPromptReadyAfterHold();
           continue;
+        }
+        if (antigravitySharedBusyBeforeSubmit && !normalWritePrepared && writeContinuationIsCurrent()) {
+          // An external WebUI/SSH turn became active during the adapter's
+          // pre-write await before beforeSubmit(). No payload bytes or turn
+          // state were committed; never resurrect a queue-owned item that a
+          // lifecycle path retired during the await, and otherwise keep it
+          // parked without restoring readiness until `program-status = idle`.
+          if (deferredQueueOwned && !pendingMessages.includes(item)) {
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            continue;
+          }
+          if (!deferredQueueOwned && !pendingMessages.includes(item)) pendingMessages.unshift(item);
+          log('Retained untouched Antigravity shared-server input after external turn became active before submit');
+          break;
+        }
+        if (
+          lastInitConfig?.cliId === 'antigravity'
+          && lastInitConfig?.sharedServer?.transport === 'agy-connect'
+          && result?.submitted === false
+          && result.submissionDisposition === 'untouched'
+          && result.failureReason === 'antigravity_shared_server_paste_unverified'
+          && !normalWritePrepared
+          && writeContinuationIsCurrent()
+        ) {
+          // A lifecycle path (cancel, STOP, coalesce, durable expiry) may have
+          // retired and settled this exact queue-owned item while the adapter
+          // awaited live-binary proof before beforeSubmit(). Never resurrect
+          // it, never double-settle it, and never trigger a restart for it.
+          if (deferredQueueOwned && !pendingMessages.includes(item)) {
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            continue;
+          }
+          // Shared-server mode refuses legacy multi-line PTY writes when
+          // bracketed paste cannot be verified (e.g. reattach with missing
+          // version record and failed live-binary proof). Replace an
+          // unverified reattached pane with a fresh thin `--server` client
+          // while preserving the untouched queue item; on a fresh spawn
+          // without a verified version, fail closed without looping restarts.
+          if (
+            lastSpawnPersistentReattach
+            && !cliRestartInProgress
+            && !lastInitConfig.adoptMode
+            && !lastInitConfig.executionCapacityObservation
+            && !!lastInitConfig.cliSessionId
+            && !isRemoteBackendType(effectiveBackendType)
+            && typeof restartCliProcess === 'function'
+          ) {
+            if (!deferredQueueOwned && !pendingMessages.includes(item)) pendingMessages.unshift(item);
+            log('Antigravity shared-server reattach could not verify bracketed paste; respawning fresh thin client with pending input preserved');
+            void restartCliProcess(
+              'Antigravity shared-server reattach could not verify bracketed paste',
+              { immediate: true, preservePending: true, restartSharedClient: true },
+            );
+            break;
+          }
+          // Fresh spawn (or non-restartable context): clear `untouched` so the
+          // standard pre-write refusal path below splices `item` once and runs
+          // explicit failure settlement instead of looping restarts.
+          result = { submitted: false, failureReason: result.failureReason };
         }
         if (recoveryFailureReason) {
           result = { ...result, submitted: false };
@@ -46769,6 +47059,20 @@ async function flushPending(): Promise<void> {
           }
           log(`Retained queue-owned untouched ${cliName()} input without failure settlement`);
           break;
+        }
+        if (deferredQueueOwned && !normalWritePrepared && result.submissionDisposition !== 'untouched') {
+          // A pre-write hard refusal (e.g. invalid paste control char or active
+          // partial-fragment fence) returned before beforeSubmit without marking
+          // the item retained. If a lifecycle path retired this exact item
+          // during the adapter await, do not double-settle it; otherwise remove
+          // it from the queue so it is not retried on every later flush.
+          const failedQueueIndex = pendingMessages.indexOf(item);
+          if (failedQueueIndex < 0) {
+            itemsDroppedInThisFlush++;
+            keepPromptReadyAfterHold();
+            continue;
+          }
+          pendingMessages.splice(failedQueueIndex, 1);
         }
         codexAppPromptReplay.cancelSubmission(
           codexAppTurnLiveness,
@@ -48189,7 +48493,13 @@ function wireIdleDetectorBusyTransition(detector: IdleDetector, label: string): 
 }
 
 function setupAdoptIdleDetection(cfg: Extract<DaemonToWorker, { type: 'init' }>, label: string): void {
-  idleDetector = new IdleDetector(adoptIdleAdapter(cfg));
+  const antigravitySharedExternalTurns = cfg.cliId === 'antigravity'
+    && cfg.sharedServer?.transport === 'agy-connect';
+  idleDetector = new IdleDetector(
+    adoptIdleAdapter(cfg),
+    undefined,
+    antigravitySharedExternalTurns ? { programStatusExternalTurnsAfterFirstReady: true } : undefined,
+  );
   wireIdleDetectorBusyTransition(idleDetector, `${label} adopt mode`);
   idleDetector.onIdle(bindSessionObservation(async (evidenceSource) => {
     const readinessRevision = promptReadinessRevision;
@@ -53645,6 +53955,36 @@ async function spawnCliBody(
     log(`Ignoring CLI_EXTRA_ARGS for fixed-contract adapter ${cliAdapter.id}`);
   }
   if (cliExtraArgs.length) args.push(...cliExtraArgs);
+  // Derive the Pi/OMP extension grant from the FINAL argv only AFTER
+  // CLI_EXTRA_ARGS are appended. The helper extracts every --extension,
+  // fail-closes on genuine user-supplied distinct extras, and classifies only
+  // trust-verified materialized dirs. The daemon-owned per-session long
+  // initial-prompt extension is allowed via its session-owned roots (authorized
+  // through sessionOwnedReadonlyRoots below). The verified array feeds fs-policy
+  // verified roots and the Darwin RO carve.
+  const piExtensionFlavor: 'pi' | 'omp' = cfg.cliId === 'oh-my-pi' ? 'omp' : 'pi';
+  // Carve/deny conflict deferred from buildFsPolicy during a predicted reattach;
+  // the authoritative validateFreshLaunch hook throws it if the backend goes fresh.
+  let piDeferredCarveConflictError: Error | undefined;
+  const piExtensionVerifiedRoots: string[] =
+    cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
+      ? resolveVerifiedPiExtensionRoots(args, {
+          daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
+          // Early root derivation is prediction-based and must not block
+          // recovery wiring; the authoritative fresh-spawn gate re-validates
+          // strictly via validateFreshLaunch (see backend.spawn below).
+          strict: !willReattachPersistent,
+          flavor: piExtensionFlavor,
+        })
+      : [];
+  // Darwin scratch builds its profile WITHOUT the fs-policy rule set, so the
+  // session-owned initial-prompt extension root needs the same RO-only final
+  // carve the verified turn-boundary root gets (it sits under the sealed
+  // ~/.botmux authority root). fs-policy mode already grants it via
+  // sessionOwnedReadonlyRoots; the union is only consumed by the scratch call.
+  const piDarwinExtensionCarveRoots: string[] = cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
+    ? [...new Set([...piExtensionVerifiedRoots, ...piInitialPromptReadonlyRoots])]
+    : [];
   if (dshProcessAttestation?.retryTimer) clearTimeout(dshProcessAttestation.retryTimer);
   dshProcessAttestation = cfg.cliId === 'dsh' && cfg.dshRuntime !== 'tui'
     ? { generation: cliSpawnGeneration, executable: cliAdapter.resolvedBin, args: [...args] }
@@ -55438,6 +55778,12 @@ async function spawnCliBody(
         // through keepExisting/realpath, which would reopen the replacement race.
         ...(pinnedReadOnlyDirectory ? [pinnedReadOnlyDirectory.path] : []),
       ],
+      // Trust-verified adapter code roots: precise per-spawn, exempt from
+      // no-transport dropAuthority; also fed to the Darwin final carve below.
+      verifiedReadonlyRoots: piExtensionVerifiedRoots,
+      // Predicted reattach: don't let a historical carve/deny conflict abort
+      // recovery wiring; record it for the authoritative fresh-spawn hook.
+      deferVerifiedCarveConflict: willReattachPersistent,
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
       // User-configured Compiled Wiki roots NEVER enter here — they pass through
@@ -55483,6 +55829,16 @@ async function spawnCliBody(
         throw err;
       }
     })();
+    // Predicted reattach: a recorded carve/deny conflict is deferred to the
+    // authoritative fresh-spawn hook. Pure attach never calls the hook.
+    if (policy.verifiedCarveConflicts?.length) {
+      const first = policy.verifiedCarveConflicts[0]!;
+      piDeferredCarveConflictError = new Error(
+        `[file-sandbox] Pi extension root ${first.carve} overlaps an effective deny ${first.deny}; `
+        + 'denies take precedence over the extension carve.',
+      );
+      log(`[file-sandbox] deferred verified-carve conflict for predicted reattach ${cfg.sessionId}: ${first.carve} vs ${first.deny}`);
+    }
     // A no-transport turn drops caller allow paths (extraWrite / readonlyRoots /
     // user RW+RO) that fell inside a Feishu-authority root. Log the suppression so
     // it's diagnosable rather than a silent hole (codex).
@@ -55819,6 +56175,39 @@ async function spawnCliBody(
         .filter((p): p is string => typeof p === 'string' && !!p)
         .map(p => scratchCanonical(p.replace(/^~(?=\/|$)/, scratchHome))),
     ])];
+    // Canonicalize carve roots to the same real-path namespace scratchDeny uses
+    // (realpath; roots exist by now) so a symlinked data root cannot make the
+    // coverage check miss. The Darwin profile carve below consumes this list.
+    const piScratchCarveRoots = [...new Set(piDarwinExtensionCarveRoots.map(p => scratchCanonical(p)))];
+    // The Darwin scratch profile emits the Pi extension RO carve AFTER the
+    // stage-5 denies (last-match-wins). Compute any bidirectional overlap here;
+    // the FAIL-CLOSED throw is enforced ONLY when a fresh macOS Seatbelt profile
+    // is actually compiled (see the darwin fresh branch +
+    // scratchCarveDenyConflictEnforced). Linux bwrap resolves deny precedence
+    // via mounts/masks and a persistent reattach builds no profile, so neither
+    // may throw this. The broad ~/.botmux authority seal is NOT in scratchDeny
+    // (it is the profile's stage-2 authorityRootDenies the carve pierces).
+    const piScratchCarveConflicts = findCarveDenyConflicts(
+      piScratchCarveRoots,
+      [
+        ...scratchDeny,
+        // Baseline credential boundaries (~/.ssh, ~/.aws, keychains…) must
+        // also win over a carve that a custom data/home root places inside them.
+        ...baselineDeniedHostPaths(process.platform === 'darwin' ? 'darwin' : 'linux', scratchHome),
+      ],
+    );
+    const scratchCarveConflictError = piScratchCarveConflicts.length > 0
+      ? (() => {
+        const first = piScratchCarveConflicts[0]!;
+        return new Error(
+          `[scratch-sandbox] refusing to start ${cfg.cliId} session ${cfg.sessionId}: `
+          + `botmux-managed Pi extension root ${first.carve} overlaps a scratch deny ${first.deny} `
+          + '(ancestor ceiling or a deny nested inside the extension root); '
+          + 'explicit/protected/mandatory denies take precedence over the extension carve. '
+          + 'Remove the overlapping entry from scratchDenyPaths/sandboxPaths.deny or move the extension root.',
+        );
+      })()
+      : undefined;
     const scratchBytedcliDenyPaths = hostBytedcliCredentialPaths(scratchHome, scratchBytedcliMask).map(scratchCanonical);
     const scratchNativeCandidates = scratchBytedcliNativePaths.map(scratchCanonical);
     const scratchBytedcliNativeCarves = hostBytedcliNativeCarvesForDenyPaths(
@@ -55905,6 +56294,12 @@ async function spawnCliBody(
       // the new CLI is about to run in.
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       if (sandboxCleanup) { try { sandboxCleanup(); } catch { /* */ } sandboxCleanup = null; }
+      // Only a fresh Darwin Seatbelt profile uses the last-match carve ordering,
+      // so only here enforce the bidirectional carve/deny conflict. Linux (bwrap
+      // mounts/masks) and reattach (no new profile) never reach this branch.
+      if (scratchCarveDenyConflictEnforced(process.platform, willReattachPersistent) && scratchCarveConflictError) {
+        throw scratchCarveConflictError;
+      }
       const prepared = prepareMacScratchSandboxDetailed({
         sessionId: cfg.sessionId,
         dataDir: scratchDataDir,
@@ -55915,6 +56310,12 @@ async function spawnCliBody(
         denyPaths: scratchDeny,
         subpathDenyPaths: scratchBytedcliDenyPaths,
         subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
+        // RO-only final carve for the argv-derived, trust-verified extension dir
+        // and the daemon-owned session initial-prompt extension root. Deliberately
+        // NOT added to subpathNativeReadOnlyPaths: that channel also emits a
+        // cloned-home WRITABLE mirror, which could persist a rewrite of the host
+        // extension. This list emits only `allow file-read` + `deny write`.
+        finalReadOnlyCarvePaths: piScratchCarveRoots,
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
       });
@@ -57131,6 +57532,26 @@ async function spawnCliBody(
           reasoningEffort: launchReasoningEffort,
           retryPaneAgentStart: opts.retryPaneAgentStart,
           resumeCliSessionId: resolveHerdrResumeCliSessionId(effectiveResume, cfg.forkSession, nativeResumeTarget),
+          // Authoritative fresh-spawn gate: the early extension pass is
+          // prediction-based (lenient for a predicted reattach). A backend may
+          // authoritatively downgrade that prediction to a real fresh spawn
+          // (e.g. Zellij probe finds the session missing); re-run STRICT
+          // validation on the final CLI argv at the actual fresh branch so an
+          // unvetted --extension can never ride a new process. Attach never
+          // invokes this (it ignores bin/args).
+          ...(cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi' ? {
+            validateFreshLaunch: () => {
+              // A policy carve/deny conflict deferred for a predicted reattach
+              // must still abort if the backend authoritatively goes fresh.
+              if (piDeferredCarveConflictError) throw piDeferredCarveConflictError;
+              resolveVerifiedPiExtensionRoots(args, {
+                daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
+                strict: true,
+                requireBoundary: true,
+                flavor: piExtensionFlavor,
+              });
+            },
+          } : {}),
         });
         // Re-bind the inherited grid to the replacement instance so identity
         // checks (read-only pin fallback, follower broadcast) resolve against
@@ -58774,10 +59195,16 @@ async function spawnCliBody(
   // quiescence, repeatedly triggering markPromptReady() and duplicate cards.
   // (For mojo it is also actively harmful — see MojoBackend.settleTurn.)
   if (!isRemoteBackendType(effectiveBackendType)) {
-    idleDetector = new IdleDetector(cliAdapter, () => {
-      if (backend !== observedBackend || !backendScreenEvidenceIsAuthoritativeForMutation()) return '';
-      return stripAnsiScreenText(captureBackendScreen(observedBackend));
-    });
+    const antigravitySharedExternalTurns = cfg.cliId === 'antigravity'
+      && cfg.sharedServer?.transport === 'agy-connect';
+    idleDetector = new IdleDetector(
+      cliAdapter,
+      () => {
+        if (backend !== observedBackend || !backendScreenEvidenceIsAuthoritativeForMutation()) return '';
+        return stripAnsiScreenText(captureBackendScreen(observedBackend));
+      },
+      antigravitySharedExternalTurns ? { programStatusExternalTurnsAfterFirstReady: true } : undefined,
+    );
     webTerminalInputGenerationAtSpawn = webTerminalInputGeneration;
     // A new CLI process starts with no closed turn of its own.
     claudeTranscriptTurnEnd.reset();

@@ -18,6 +18,7 @@ import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PR
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
  *
@@ -93,6 +94,7 @@ import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
   findAuthenticatedAncestorSessionContext,
+  findLiveAntigravitySharedSessionMarkerContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
@@ -480,7 +482,7 @@ import {
 } from './core/cross-principal-choice.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { type Brand, chatAppLink, larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
-import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
+import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, updateGlobalConfigBlock, globalConfigPath, type WorkerConfig } from './global-config.js';
 import { evaluateWorkerAdmission, formatMemoryBytes, readHostMemoryPressure } from './core/worker-budget.js';
 import { sessionScopeCapabilities } from './core/session-scope.js';
 import {
@@ -8099,6 +8101,23 @@ async function readDeferredTopicBindingForSend(
   return post ? peekRemoteDeferredTopicBinding(session, post) : undefined;
 }
 
+function resolveSessionLarkAppIdFallback(
+  sessionId: string | undefined,
+  explicitAppId?: string,
+): string | undefined {
+  const explicit = explicitAppId?.trim();
+  if (explicit) return explicit;
+  if (sessionId) {
+    try {
+      const sessionAppId = loadSessions().get(sessionId)?.larkAppId?.trim();
+      if (sessionAppId) return sessionAppId;
+    } catch {
+      // Isolated or unreadable store — fall back to ambient env.
+    }
+  }
+  return process.env.BOTMUX_LARK_APP_ID?.trim() || undefined;
+}
+
 export async function resolveLinkRefsThroughSessionHost(
   input: import('./services/link-ref-resolver.js').OutboundLinkRefPayload,
   options: {
@@ -8122,7 +8141,7 @@ export async function resolveLinkRefsThroughSessionHost(
   const sessionId = options.sessionId ?? context?.sessionId;
   if (!sessionId) throw new Error('link_ref_identity_mismatch');
   const discovered = (() => {
-    try { return findDaemon(options.appId ?? process.env.BOTMUX_LARK_APP_ID)?.ipcPort; }
+    try { return findDaemon(resolveSessionLarkAppIdFallback(sessionId, options.appId))?.ipcPort; }
     catch { return undefined; }
   })();
   const ipcPort = resolveDaemonIpcPort(
@@ -8261,7 +8280,7 @@ async function cmdContinuation(argv: string[]): Promise<void> {
     return;
   }
   let discoveredPort: number | undefined;
-  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
   const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!ipcPort) {
     console.error('✗ 无法定位当前会话的 daemon');
@@ -8311,7 +8330,7 @@ async function cmdSelfContinue(argv: string[]): Promise<void> {
     return;
   }
   let discoveredPort: number | undefined;
-  try { discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort; } catch { /* isolated */ }
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
   const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
   if (!ipcPort) {
     console.error('✗ 无法定位当前会话的 daemon');
@@ -8368,7 +8387,7 @@ async function cmdPreview(rest: string[]): Promise<void> {
 
   let discoveredPort: number | undefined;
   try {
-    discoveredPort = findDaemon(process.env.BOTMUX_LARK_APP_ID)?.ipcPort;
+    discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort;
   } catch {
     // Sandboxed/read-isolated sessions cannot enumerate daemon descriptors.
   }
@@ -14043,6 +14062,33 @@ async function cmdSend(
   )
     ? trustedRelayCandidate
     : undefined;
+  // Shared Antigravity Server tool subprocesses run under antigravity-cli-daemon
+  // outside BotMux's tmux pane ancestry. Only when no ancestor marker exists AND
+  // no sandbox/relay/read-isolation gate or parent-verified host relay applies,
+  // resolve the unique live thin-client marker for the conversation's sole
+  // active `agy-connect` session so `originTurnId` / `originDispatchAttempt`
+  // and the turn-send ledger stay authoritative (never exposing `capability`,
+  // bypassing isolation, or letting an unverified `BOTMUX_HOST_RELAY_AUTHORIZED`
+  // env var skip ledger enforcement).
+  const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
+    const ancestor = findLiveAncestorSessionContext(sendDataDir);
+    if (ancestor) return ancestor;
+    if (relayDir || isolatedSendRequired || relayIsolationDetected || isolatedCapabilityCtx || trustedRelayCtx) {
+      return ancestor;
+    }
+    return findLiveAntigravitySharedSessionMarkerContext(
+      sendDataDir,
+      inheritedSessionId,
+      process.env,
+    );
+  };
+  if (!liveMarkerCtx && !relayDir && !isolatedSendRequired && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx) {
+    liveMarkerCtx = findLiveAntigravitySharedSessionMarkerContext(
+      sendDataDir,
+      inheritedSessionId,
+      process.env,
+    );
+  }
   // Keep origin authority independent from the requested destination.  In
   // particular, `--session-id <other>` may select where an ordinary Lark turn
   // is sent, but it must never replace the session whose durable delivery sink
@@ -14605,6 +14651,10 @@ async function cmdSend(
   const turnSendLedger = new TurnSendLedger(resolveDataDir());
   const preCatchupTurnId = originTurnId ?? currentTurnId;
   const preCatchupDispatchAttempt = originDispatchAttempt;
+  // Catch-up reassigns liveMarkerCtx as it promotes queued turns. Preserve the
+  // original snapshot so an exact replay can reconstruct the host's complete
+  // destination/quote identity rather than borrowing the successor's target.
+  const preCatchupMarkerCtx = liveMarkerCtx;
   const preCatchupKey = preCatchupTurnId ? {
     larkAppId: originSession?.larkAppId ?? s.larkAppId!,
     sessionId: originSessionId ?? sid,
@@ -14720,14 +14770,14 @@ async function cmdSend(
         },
       );
       if (advResult.advanced && advResult.turnId) {
-        liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+        liveMarkerCtx = readSendLiveMarker();
         originTurnId = advResult.turnId;
         currentTurnId = advResult.turnId;
         originDispatchAttempt = liveMarkerCtx?.dispatchAttempt;
         continue;
       }
       if (advResult.settledAbsorbedTurnIds && advResult.settledAbsorbedTurnIds.length > 0) {
-        liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+        liveMarkerCtx = readSendLiveMarker();
         break;
       }
     }
@@ -14735,6 +14785,17 @@ async function cmdSend(
   }
   const catchupAdvanced = preCatchupTurnId !== (originTurnId ?? currentTurnId)
     || preCatchupDispatchAttempt !== originDispatchAttempt;
+  // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
+  const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
+    dataDir: resolveDataDir(),
+    routerAppId: s.larkAppId,
+    turnId: currentTurnId ?? originTurnId,
+    targetChatId: overrideChatId ?? s.chatId,
+  });
+  if (finalOnlyGuardReason) {
+    console.error(`botmux send: 已抑制过期或已关闭 Super-Agent 完成事件的最终发送（${finalOnlyGuardReason}）`);
+    process.exit(0);
+  }
   // Snapshot mid-turn absorbed queued turns BEFORE any provider I/O so a
   // follow-up arriving/absorbed while Lark HTTP is in flight can never be
   // silently settled by a final formulated before it existed.
@@ -15274,7 +15335,7 @@ async function cmdSend(
       beforeWrite: async () => {
         await revalidateIsolatedOrigin();
         const current = await resolveSessionById(sid, { dataDir: resolveDataDir() });
-        const marker = liveMarkerCtx && findLiveAncestorSessionContext(sendDataDir);
+        const marker = liveMarkerCtx && readSendLiveMarker();
         if (!hasDutyPublishPermission(originTurnId)
           || (liveMarkerCtx && (marker?.turnId !== originTurnId || marker?.dispatchAttempt !== originDispatchAttempt))
           || !current.ok || current.session.status !== 'active'
@@ -16169,7 +16230,44 @@ async function cmdSend(
           };
         })();
   };
-  const turnRequestIdentityForReplayHost = (hostTurnId: string, legacy = false): string => {
+  const turnRequestIdentityForReplayHost = (
+    hostTurnId: string,
+    legacy = false,
+    rewriteDestination = true,
+  ): string => {
+    const hostReplyMessageId = selectReplyMessageId(
+      s,
+      hostTurnId,
+      !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined
+        && !dutyTurn && !vcMeetingManagedSendOrigin && originSessionId === sid
+        ? preCatchupMarkerCtx
+        : undefined,
+      explicitReplyTo,
+    );
+    const hostTurnReplyTarget = pickTurnReplyTarget(s, hostReplyMessageId);
+    const hostReplyContextForQuote = s.turnReplyContexts?.[hostReplyMessageId ?? ''];
+    const hostSelectedReplyContext = hostReplyMessageId !== hostTurnId || explicitReplyTo
+      ? hostReplyContextForQuote
+      : undefined;
+    const hostFrozenTurnReplyTarget = parseReplyMessageTarget(hostSelectedReplyContext?.target)
+      ?? frozenTurnDispatch?.replyTarget
+      ?? (hostReplyMessageId === hostTurnId && originSessionId === sid
+        ? parseReplyMessageTarget(s.turnReplyContexts?.[hostTurnId]?.target)
+        : undefined);
+    const hostIsCrossChatOriginTurn = !!crossChatOriginForSend({
+      replyContext: hostReplyContextForQuote,
+      replyTarget: s.replyTargets?.[hostReplyMessageId ?? ''],
+      frozenTurnDispatch,
+    });
+    const hostTurnBoundQuoteTarget = hostIsCrossChatOriginTurn
+      ? ((!overrideChatId || overrideChatId === s.chatId) ? s.quoteTargetId : undefined)
+      : (hostTurnReplyTarget?.rootMessageId
+        ?? hostReplyContextForQuote?.quoteTargetId
+        ?? (hostTurnReplyTarget?.turnId?.startsWith('om_') ? hostTurnReplyTarget.turnId : undefined)
+        ?? (hostReplyMessageId?.startsWith('om_') ? hostReplyMessageId : undefined));
+    const hostQuoteTargetId = explicitQuote
+      ?? (hostSelectedReplyContext ? hostTurnBoundQuoteTarget : frozenTurnDispatch?.quoteTargetId)
+      ?? hostTurnBoundQuoteTarget;
     const crossOrigin = crossChatOriginForSend({
       replyContext: s.turnReplyContexts?.[hostTurnId],
       replyTarget: s.replyTargets?.[hostTurnId],
@@ -16188,8 +16286,25 @@ async function cmdSend(
     // Legacy host replays must derive from the v1 (pre-plugin-dimension)
     // serialization so upgrade-era catch-up/promoted finals match the bridge.
     const identity = JSON.parse(legacy ? legacyTurnRequestIdentity : turnRequestIdentity) as any;
+    const destination = identity.destination && typeof identity.destination === 'object'
+      ? identity.destination as Record<string, unknown>
+      : undefined;
     return canonicalJson({
       ...identity,
+      ...(rewriteDestination && destination?.mode === 'lark-im' ? {
+        destination: {
+          ...destination,
+          quoteTargetId: hostQuoteTargetId,
+          frozenReplyTarget: hostFrozenTurnReplyTarget,
+          turnReplyTarget: hostTurnReplyTarget
+            ? {
+                rootMessageId: hostTurnReplyTarget.rootMessageId,
+                turnId: hostTurnReplyTarget.turnId,
+                quoteOnly: hostTurnReplyTarget.quoteOnly,
+              }
+            : undefined,
+        },
+      } : {}),
       addressing: { ...identity.addressing, replyTargetSenderOpenId: sender },
     });
   };
@@ -16291,15 +16406,25 @@ async function cmdSend(
   };
 
   let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean } | undefined;
+  // Set once the provider has produced a primary message ID. Post-delivery
+  // journal/index failures must never be reported as an ordinary send failure.
+  let deliveredPrimaryMessageId: string | undefined;
   try {
     // Catch-up may have moved the active turn before request identity was
     // computed. Try the original host first so an exact replay can never turn
     // into "new turn B's final delivered to old host A".
     if (catchupAdvanced && preCatchupKey && effectiveResponseKind === 'final') {
       try {
+        // An absorbed successor has already consumed new input and may legitimately
+        // send its own identical final. Full-destination host replay requires a
+        // lineage-backed ordinary promotion whose successor has not consumed input.
+        const rewriteHostDestination = !!liveMarkerCtx?.promotedFromTurnId
+          && !liveMarkerCtx.promotedAbsorbedTurn;
         const originalReplay = await turnSendLedger.replayOrThrow(
-          preCatchupKey, effectiveResponseKind, turnRequestIdentityForReplayHost(preCatchupTurnId!),
-          turnRequestIdentityForReplayHost(preCatchupTurnId!, true),
+          preCatchupKey,
+          effectiveResponseKind,
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, false, rewriteHostDestination),
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, true, rewriteHostDestination),
         );
         if (originalReplay) {
           existingTurnPrimary = originalReplay;
@@ -16317,8 +16442,12 @@ async function cmdSend(
         // A different reply target or ordinary new B reply remains legitimate.
       }
     }
+    // Ordinary queue promotion and absorbed-turn promotion both retain the
+    // immediate previous host. Try that ledger before treating this invocation
+    // as the successor's new final; a lost result after promotion must not
+    // publish the same answer again into the successor topic.
     if (!existingTurnPrimary && !catchupAdvanced && effectiveResponseKind === 'final'
-      && liveMarkerCtx?.promotedAbsorbedTurn && liveMarkerCtx.promotedFromTurnId) {
+      && liveMarkerCtx?.promotedFromTurnId) {
       const previousTurnId = liveMarkerCtx.promotedFromTurnId;
       const previousKey: TurnSendLedgerKey = {
         larkAppId: originSession?.larkAppId ?? s.larkAppId!,
@@ -16328,9 +16457,12 @@ async function cmdSend(
           ? { dispatchAttempt: liveMarkerCtx.promotedFromDispatchAttempt } : {}),
       };
       try {
+        const rewritePreviousDestination = !liveMarkerCtx.promotedAbsorbedTurn;
         const previousReplay = await turnSendLedger.replayOrThrow(
-          previousKey, effectiveResponseKind, turnRequestIdentityForReplayHost(previousTurnId),
-          turnRequestIdentityForReplayHost(previousTurnId, true),
+          previousKey,
+          effectiveResponseKind,
+          turnRequestIdentityForReplayHost(previousTurnId, false, rewritePreviousDestination),
+          turnRequestIdentityForReplayHost(previousTurnId, true, rewritePreviousDestination),
         );
         if (previousReplay) {
           existingTurnPrimary = previousReplay;
@@ -18754,6 +18886,7 @@ async function cmdSend(
         );
       }
 
+    deliveredPrimaryMessageId = messageId;
     if (completionProposalRecord && completionProposalStore) {
       try {
         completionProposalRecord = completionProposalStore.bindMessage(
@@ -18992,7 +19125,7 @@ async function cmdSend(
       // only for a snapshotted absorbed turn carrying fresh promotion proof.
       let freshMarker: ReturnType<typeof findLiveAncestorSessionContext> | undefined;
       if (!advResult.advanced && advResult.turnId && preSendAbsorbedTurnIds.has(advResult.turnId)) {
-        try { freshMarker = findLiveAncestorSessionContext(sendDataDir); } catch { /* guidance is best-effort */ }
+        try { freshMarker = readSendLiveMarker(); } catch { /* guidance is best-effort */ }
       }
       advancedNextTurnId = resolvePromotedAbsorbedTurnForCompletion(
         advResult, preSendAbsorbedTurnIds, freshMarker,
@@ -19251,7 +19384,13 @@ async function cmdSend(
   } catch (err: any) {
     if (err instanceof TopicSendError) throw err;
     try { if (effectiveResponseKind === 'final') scheduledSendAttempt?.fail(err); } catch { /* best-effort */ }
-    console.error(`发送失败: ${describeSendFailure(err)}`);
+    if (deliveredPrimaryMessageId && effectiveResponseKind === 'final') {
+      console.error(`botmux send: 最终答复已投递 ${deliveredPrimaryMessageId}，但投递后恢复未完成（${describeSendFailure(err)}）；请原样重试以补做恢复，不会重复发送 final`);
+    } else if (deliveredPrimaryMessageId) {
+      console.error(`botmux send: 消息已投递 ${deliveredPrimaryMessageId}，但投递后处理失败（${describeSendFailure(err)}）；请勿盲目重发`);
+    } else {
+      console.error(`发送失败: ${describeSendFailure(err)}`);
+    }
     process.exit(1);
   }
 }
@@ -22500,8 +22639,10 @@ botmux create-group — 用一组机器人新建飞书群
   botmux create-group owner-notice [status|on|off]
 
   新群建好后，创建群的 bot 默认会 @ 群主发「群已创建，后续进展将在本群同步。」。
-  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群等）都不再发这条，
-  群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
+  私聊「每条消息建专属群」(p2pMode=group) 的建群开场消息默认也会 @ 发起人。
+  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群、私聊建专属群等）
+  都不再发 @ 提醒；专属群开场消息仍会发送（去掉 @ 标签的纯文本），并继续作为群内回复锚点，
+  不会把首轮回复锚回私聊。群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
   （on 会删掉这个键，回到默认）；下一次建群即生效，不用重启 daemon。不带参数 = status。
   文件沙盒内 status/on/off 均拒绝执行：那里的配置视图不代表宿主，写入也不持久。
   请在宿主终端执行，或使用 Dashboard「设置 → 群聊创建」。
@@ -26121,7 +26262,7 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
  */
 async function cmdVoiceSetup(args: string[]): Promise<void> {
   const sub = (args[0] ?? '').toLowerCase();
-  const { readGlobalConfig, mergeGlobalConfig } = await import('./global-config.js');
+  const { readGlobalConfig, updateGlobalConfigBlock } = await import('./global-config.js');
   const {
     DEFAULT_SAMI_SPEAKER,
     DEFAULT_OPENAI_SPEAKER,
@@ -26173,8 +26314,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       return;
     }
     if (asrSub === 'disable' || asrSub === 'off') {
-      const curVoice = readGlobalConfig().voice ?? {};
-      mergeGlobalConfig({ voice: { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any;
+      });
       console.log('✅ 已关闭语音识别（ASR）。重启 daemon 生效。');
       return;
     }
@@ -26190,7 +26335,6 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       const model = (await ask(rl, 'model（如 whisper-1）: ')).trim();
       if (!baseUrl || !model) { console.error('❌ baseUrl 和 model 必填，未写入。'); return; }
       const language = (await ask(rl, '语言提示（可选，如 zh，留空跳过）: ')).trim();
-      const curVoice = readGlobalConfig().voice ?? {};
       const asr: Record<string, any> = {
         enabled: true,
         baseUrl,
@@ -26198,7 +26342,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
         ...(apiKey ? { apiKey } : {}),
         ...(language ? { language } : {}),
       };
-      mergeGlobalConfig({ voice: { ...curVoice, asr } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr } as any;
+      });
       console.log('\n✅ 已写入 voice.asr 配置。`botmux restart` 后，发给机器人的语音消息会自动转写。');
       console.log('   查看：`botmux voice asr status`  关闭：`botmux voice asr disable`');
     } finally {
@@ -26271,8 +26420,15 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       voice.rate = value;
     } else if (rate && !Number.isNaN(Number(rate))) voice.rate = Number(rate);
 
-    const asr = readGlobalConfig().voice?.asr;
-    mergeGlobalConfig({ voice: { ...voice, ...(asr ? { asr } : {}) } });
+    updateGlobalConfigBlock('voice', (current) => {
+      const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+        ? current as Record<string, any>
+        : {};
+      // Carry the existing ASR block over; the interactive TTS setup replaces
+      // the rest of the voice block with the answers collected above.
+      const asr = curVoice.asr;
+      return { ...voice, ...(asr ? { asr } : {}) } as any;
+    });
     console.log('\n✅ 已写入 voice 配置。`botmux restart` 后，配了语音的机器人回复卡片底部会出现「🔊 语音总结」按钮。');
     console.log('   查看：`botmux voice status`  关闭：`botmux voice disable`');
 
@@ -26358,9 +26514,12 @@ function removePluginId(list: unknown, pluginId: string): string[] {
 }
 
 function updateGlobalPluginBinding(pluginId: string, enable: boolean): void {
-  const current = readGlobalConfig().plugins ?? [];
-  const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-  mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+  // Read the latest plugin id list inside the global config lock so a
+  // concurrent `botmux plugin enable/disable` cannot overwrite another id (#5997).
+  updateGlobalConfigBlock('plugins', (current) => {
+    const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+    return next.length > 0 ? next : null;
+  });
 }
 
 function failPluginDependency(error: unknown): never {

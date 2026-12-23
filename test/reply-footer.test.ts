@@ -450,7 +450,24 @@ describe('compact reply layout', () => {
     expect(line).toContain('⏱ 8m36s · <at id=ou_test></at>');
     expect(line).not.toContain('5s');
     expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content)
-      .toContain('5s · ⏱ 1m');
+      .toContain('⏳ 5s · ⏱ 1m');
+    expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001 })!.content).not.toContain('Waiting');
+    // 标准页脚照旧用文字。
+    expect(buildReplyCardFooter({ ...opts, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content).not.toContain('⏳');
+  });
+  it('abbreviates long effort levels only in the compact footer', () => {
+    const compactPrefs = normalizeReplyFooter({ replyFooterCompact: true });
+    const effortOf = (reasoningEffort: string, footerPreferences = compactPrefs, extra: object = {}) =>
+      buildReplyCardFooter({ usage: { ...facts, reasoningEffort, reasoningEffortSource: undefined, ...extra }, presentation: { footerPreferences } })!.content;
+    expect(effortOf('medium')).toMatch(/Max · med(?![a-z])/);
+    expect(effortOf('medium')).not.toContain('medium');
+    expect(effortOf('minimal')).toMatch(/· min(?![a-z])/);
+    for (const kept of ['low', 'high', 'xhigh', 'max']) expect(effortOf(kept)).toContain(`Max · ${kept}`);
+    expect(effortOf('medium', {})).toContain('Max · medium');
+    // 映射过显示名的模型走「名字 (档位)」，缩写同样首字母大写。
+    const mapped = { modelDisplayName: 'Demo Model', modelDisplayNameModel: facts.model };
+    expect(effortOf('medium', compactPrefs, mapped)).toContain('(Med)');
+    expect(effortOf('medium', {}, mapped)).toContain('(Medium)');
   });
   it('omits only normal completion and allows an authorization wait to be resolved', () => {
     const card = buildCanonicalFinalReplyCard({ ...compact, markdown: 'Answer' });

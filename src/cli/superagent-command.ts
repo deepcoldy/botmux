@@ -389,6 +389,15 @@ export function formatSuperAgentResult(action: SuperAgentCliAction, data: Record
 
     case 'relay': {
       const ticket = data.ticket as SuperAgentTicket | undefined;
+      if (data.lateAfterClose === true) {
+        return `✓ 工单 ${ticket?.ticketId ?? '-'} 已人工关闭，迟到回传仅保留历史记录（未注入 Router 完成事件，未发送卡片）`;
+      }
+      if (data.internalSyncPending === true) {
+        return `✓ 已保留 ${ticket?.ticketId ?? '-'} 的内部完成事件，等待同步给全局 Router（来源会话只交付最终结果，未展示回传卡片）`;
+      }
+      if (data.internalCompletion === true) {
+        return `✓ 已内部同步 ${ticket?.ticketId ?? '-'} 给全局 Router ${String(data.globalChatId ?? '-')}（来源会话只交付最终结果，未展示回传卡片，等待 Root 汇总）`;
+      }
       return `✓ 已回传 ${ticket?.ticketId ?? '-'} 到全局入口 ${String(data.globalChatId ?? '-')}（消息 ${String(data.globalMessageId ?? '-')}${data.anchorSubscribed ? '，已登记引用直通锚点' : ''}）`;
     }
 
