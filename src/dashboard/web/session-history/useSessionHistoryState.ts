@@ -7,6 +7,7 @@ import {
 } from 'react';
 import { daemonVersionDiffersFromDisk, stripBotmuxVersionPrefix } from '../../../utils/daemon-version-display.js';
 import { sessionSupports } from '../providers/registry.js';
+import { dashboardLoginHref } from '../auth-login.js';
 import { t } from '../ui.js';
 import {
   appendOptimisticHistoryMessage,
@@ -586,6 +587,17 @@ export function useSessionHistoryState() {
       try {
         const { response, body } = await sessionHistoryRequests.initial(sessionId);
         if (requestGenRef.current !== seq) return;
+        if (response.status === 401 || response.status === 403) {
+          const accessError: HistoryState['accessError'] = response.status === 403 || response.headers.get('x-botmux-auth-scope') === 'workbench'
+            ? { kind: 'forbidden' }
+            : {
+                kind: 'sign-in',
+                loginUrl: dashboardLoginHref(response.headers.get('x-botmux-login-url') ?? undefined,
+                  `#/sessions?history=${encodeURIComponent(sessionId)}`),
+              };
+          setHistoryState({ sessionId, openGeneration, loading: false, messages: [], accessError });
+          return;
+        }
         if (!response.ok || body?.ok === false) {
           const errCode = String(body?.error ?? response.status);
           let staleHint: HistoryState['staleHint'];
@@ -791,7 +803,10 @@ export function useSessionHistoryState() {
   }, [revalidate]);
 
   useEffect(() => {
-    if (!historyState || historyState.loading || historyState.error) return;
+    // Denied states carry an accessError that stateForCache drops, so caching the
+    // raw state would make a close→reopen hit an empty cached page and lose the
+    // sign-in/forbidden guidance. Keep them out of the LRU.
+    if (!historyState || historyState.loading || historyState.error || historyState.accessError) return;
     sessionHistoryLruCache.put(historyState.sessionId, historyState, loadedOlderRef.current);
   }, [historyState]);
 
