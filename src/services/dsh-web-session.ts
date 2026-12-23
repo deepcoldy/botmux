@@ -102,6 +102,11 @@ export class DshWebSession {
     const requestId = `botmux:${input.requestId}`;
     let outcome: string | undefined;
     let cursor = Math.min(this.indexedThrough + 1, this.receipts.get(requestId) ?? Infinity) - 1;
+    // Monotonic high-water of journal sequences already seen as NEW progress in
+    // this prompt. Unlike `cursor` it is never rewound by the receipt recheck or
+    // a cold-tail reset, so replaying the same receipt cannot refresh the
+    // reconnect streak.
+    let progressHighWater = cursor;
     let publishedThrough = -1;
     const observer = () => observeDshWebTurn(requestId, event => {
       if (event.seq <= publishedThrough) return;
@@ -116,22 +121,26 @@ export class DshWebSession {
       turn.apply(event);
       if (turn.firstStepSeq !== undefined) this.options.canCreate = false;
       cursor = event.seq;
-      if (event.seq > attemptBaseline) attemptAdvanced = true;
+      if (event.seq > progressHighWater) {
+        progressHighWater = event.seq;
+        attemptAdvanced = true;
+      }
     };
     let removalCut: number | undefined;
     let activate = false;
-    // Counts consecutive attempts that recovered NO new journal progress. A
-    // successful reconnect that replays newer events resets it, so a long turn
-    // with intermittent recoverable stalls is not killed by a fixed whole-turn
-    // attempt budget. Connect/open/ACK alone never reset it; the outer `signal`
-    // (the runner's turn timeout when configured) remains the whole-turn bound,
-    // and the per-frame idle watchdog bounds a fully silent attempt.
+    // Consecutive attempts that delivered no sequence newer than the monotonic
+    // high-water. A productive recovery resets it, so a long turn with
+    // intermittent recoverable stalls is not killed by a fixed whole-turn
+    // attempt budget. Connect/open/ACK never reset it; the outer `signal` (the
+    // runner's turn timeout when configured) is the whole-turn bound, and the
+    // per-frame idle watchdog bounds a fully silent attempt.
     let consecutiveFailures = 0;
-    let attemptBaseline = cursor;
     let attemptAdvanced = false;
     for (;;) {
-      attemptBaseline = cursor;
       attemptAdvanced = false;
+      // 'activate' = deliberate interrupted-claim re-subscribe; 'stall' = a
+      // gateway failure that needs the receipt recheck + backoff.
+      let retry: 'activate' | 'stall' | undefined;
       try {
         const gateway = await this.connect(signal);
         await this.ensureSession(gateway, signal);
@@ -188,9 +197,10 @@ export class DshWebSession {
           if (outcome !== undefined) return outcome;
           if (turn.interruptedClaim && !activate) {
             activate = true;
-            continue;
+            retry = 'activate';
+          } else {
+            throw new Error('DSH session follow has no outcome');
           }
-          throw new Error('DSH session follow has no outcome');
         } finally {
           attempt.abort();
           await observe?.catch(() => undefined);
@@ -200,24 +210,29 @@ export class DshWebSession {
         signal.throwIfAborted();
         if (!(error instanceof DshGatewayUnavailable)) throw error;
         this.close();
-        // Productive recovery (new contiguous journal progress) restarts the
-        // no-progress streak; a connect/open/idle failure with no new event does not.
-        if (attemptAdvanced) consecutiveFailures = 0;
-        else consecutiveFailures += 1;
+        retry = 'stall';
+      }
+      // Single accounting point for BOTH the interrupted-claim re-subscribe and
+      // a gateway stall. Only a sequence newer than the monotonic high-water
+      // resets the streak; a replayed receipt after a cursor rewind does not.
+      if (attemptAdvanced) consecutiveFailures = 0;
+      else {
+        consecutiveFailures += 1;
         if (consecutiveFailures >= MAX_CONSECUTIVE_RECONNECT_FAILURES) {
           throw new Error('DSH API Gateway reconnect timed out');
         }
-        const receiptSeq = this.receipts.get(requestId);
-        if (receiptSeq !== undefined && turn.firstStepSeq === undefined) {
-          // A restart can replace an unflushed inbox entry with a repaired
-          // turn closer at the same seq. Recheck the receipt before step entry.
-          cursor = this.indexedThrough = receiptSeq - 1;
-          for (const [id, seq] of this.receipts) if (seq > cursor) this.receipts.delete(id);
-          outcome = undefined;
-          turn = observer();
-        }
-        await delay(Math.min(250 * 2 ** consecutiveFailures, 2_000), undefined, { signal });
       }
+      if (retry === 'activate') continue;
+      const receiptSeq = this.receipts.get(requestId);
+      if (receiptSeq !== undefined && turn.firstStepSeq === undefined) {
+        // A restart can replace an unflushed inbox entry with a repaired
+        // turn closer at the same seq. Recheck the receipt before step entry.
+        cursor = this.indexedThrough = receiptSeq - 1;
+        for (const [id, seq] of this.receipts) if (seq > cursor) this.receipts.delete(id);
+        outcome = undefined;
+        turn = observer();
+      }
+      await delay(Math.min(250 * 2 ** consecutiveFailures, 2_000), undefined, { signal });
     }
   }
 
