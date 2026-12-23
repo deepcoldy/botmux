@@ -241,12 +241,15 @@ export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'star
 
 /** Editing a card notifies nobody. With `replyCardFinalAsNewMessage` an answer
  * therefore skips a card that is already on screen; a card not sent yet is itself
- * a new message, and one that already holds the answer keeps it. */
+ * a new message, and one that already holds the answer keeps it. Feishu refuses an
+ * answer `card` above its size limit, so that one takes the card's attachment route,
+ * and the attachment is a new message too. */
 export function replyCardAnswerGoesApart(
-  config: { replyCardFinalAsNewMessage?: boolean }, record: TurnReplyCardRecord | undefined,
+  config: { replyCardFinalAsNewMessage?: boolean }, record: TurnReplyCardRecord | undefined, card?: string,
 ): boolean {
   return config.replyCardFinalAsNewMessage === true && !!record && !record.withdrawn
-    && (!!record.messageId || !!record.pendingCreate) && !record.finalCard;
+    && (!!record.messageId || !!record.pendingCreate) && !record.finalCard
+    && (card === undefined || turnReplyCardRequestBytes(card, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES);
 }
 
 export interface TurnReplyCardTransport {
@@ -981,7 +984,8 @@ export class TurnReplyCardStore {
           if (!hasOncallControl) return { delivered: false, record };
         }
       }
-      const completeRecordNeedsFile = replyCardIsTerminal(record) && !record.disconnected && !record.finalCard
+      // An answer sent apart is complete there, whatever the size of the progress kept here.
+      const completeRecordNeedsFile = replyCardIsTerminal(record) && !record.disconnected && !record.finalCard && !record.answerApart
         && Buffer.byteLength(record.progress.join('\n\n'), 'utf8') > 6000;
       if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES || completeRecordNeedsFile) {
         if (!io.sendOverflow) throw new Error('Reply exceeds card size limit');

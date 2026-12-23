@@ -562,7 +562,9 @@ describe('real CLI send into a running reply card', () => {
     { option: false, shown: true, apart: false },
     // Nothing on screen yet: the answer card itself is the new message.
     { option: true, shown: false, apart: false },
-  ])('sends the final apart only when asked to and a card is already on screen ($option/$shown)', async ({ option, shown, apart }) => {
+    // Too big for one card: the attachment route of the card itself.
+    { option: true, shown: true, apart: false, answer: '长'.repeat(20_000) },
+  ])('sends the final apart only when asked to and a card is already on screen ($option/$shown)', async ({ option, shown, apart, answer = 'The answer' }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-final-apart-'));
     const dataDir = join(root, 'data');
     try {
@@ -593,11 +595,13 @@ describe('real CLI send into a running reply card', () => {
         expect(progress.status, String(progress.stderr)).toBe(0);
         expect(store.read(key)!.lastCard).toContain('Still working');
       }
-      const result = await send('final', 'The answer');
+      const result = await send('final', answer);
       expect(result.status, String(result.stderr)).toBe(0);
       const sent = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
-      expect(sent).toHaveLength(1);
-      expect(sent[0].includes('"method":"PATCH"')).toBe(shown && !apart);
+      const attached = answer !== 'The answer';
+      expect(sent).toHaveLength(attached ? 2 : 1);
+      if (attached) expect(sent[0]).toContain('"msg_type":"file"');
+      expect(sent.at(-1)!.includes('"method":"PATCH"')).toBe(shown && !apart);
       const record = store.read(key)!;
       if (apart) {
         expect(sent[0]).toContain('The answer');
@@ -605,7 +609,7 @@ describe('real CLI send into a running reply card', () => {
         expect(record.finalCard).toBeUndefined();
         expect(record.lastCard).not.toContain('The answer');
       } else {
-        expect(record).toMatchObject({ finalDelivered: true, finalText: 'The answer' });
+        expect(record).toMatchObject({ finalDelivered: true, finalText: answer });
         expect(record.externalFinal).toBeUndefined();
       }
     } finally { rmSync(root, { recursive: true, force: true }); }

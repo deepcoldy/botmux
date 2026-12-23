@@ -19057,7 +19057,9 @@ async function cmdSend(
         && !containsLarkAtTag(customCardPayload)
         && (effectiveResponseKind === 'final' || (imageKeys.length === 0 && files.length === 0 && videoAttachments.length === 0));
       const turnRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
-      const replyRecord = effectiveResponseKind === 'final' && replyCardAnswerGoesApart(getBot(appId).config, turnRecord)
+      const standaloneCard = responseKind === undefined ? replyCardJson
+        : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
+      const replyRecord = effectiveResponseKind === 'final' && replyCardAnswerGoesApart(getBot(appId).config, turnRecord, standaloneCard)
         ? undefined : turnRecord;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
@@ -19220,8 +19222,6 @@ async function cmdSend(
           } catch { /* absence fails closed at click */ }
         }
       } else {
-        const standaloneCard = responseKind === undefined ? replyCardJson
-          : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
         messageId = await dispatchPrimary(
           standaloneCard,
           'interactive',

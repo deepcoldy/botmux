@@ -49715,7 +49715,7 @@ function deliverFinalOutput(
           if (answerApart && priorMessageId) {
             answerApart = false;
             answeredMessageId = priorMessageId;
-          }
+          } else answerApart = replyCardAnswerGoesApart({ replyCardFinalAsNewMessage }, record, cardJson);
         } catch (error) {
           // The answer may be out already; if not, the card update below reports this itself.
           logger.warn(`[${t}] reply-card record: ${error instanceof Error ? error.message : String(error)}`);

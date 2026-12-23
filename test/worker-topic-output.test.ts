@@ -1021,6 +1021,49 @@ describe('worker final-output topic transport', () => {
       expect(store().read(key())?.externalFinal).toBeUndefined();
     });
 
+    it('sends an answer too big for one card as the attachment it would be without the option', async () => {
+      await showCard(true);
+      mocks.upload.mockReset().mockResolvedValue({ file_key: 'file_answer' });
+      const long = '长'.repeat(20_000);
+      const send = () => new Promise<any>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: long, lastUuid: 'output-long',
+      }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target));
+      expect(await send()).toEqual({ owned: true, messageId: 'om_card' });
+      expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['file']);
+      expect(mocks.upload).toHaveBeenCalledOnce();
+      await update({ kind: 'terminal', phase: 'completed' });
+      expect(store().read(key())).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: long, overflowMessageId: 'om_sent' });
+      expect(store().read(key())?.externalFinal).toBeUndefined();
+      expect(patched().at(-1)).toContain('附件');
+      ds.lastBridgeEmittedUuid = undefined;
+      await send();
+      expect(mocks.reply).toHaveBeenCalledOnce();
+    });
+
+    it('does not attach an answer the model already sent, however long', async () => {
+      await showCard(true);
+      mocks.upload.mockReset();
+      await store().noteExternalFinal(key(), ds.chatId, true);
+      await new Promise<void>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: '长'.repeat(20_000), lastUuid: 'output-long',
+      }, 'fixture', 0, () => resolve(), () => true, target));
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(mocks.upload).not.toHaveBeenCalled();
+    });
+
+    it('does not present long progress as the answer when that went out apart', async () => {
+      await showCard(true);
+      mocks.upload.mockReset();
+      for (let i = 0; i < 5; i++) await update({ kind: 'progress', text: `${i}${'步'.repeat(600)}` });
+      await final(target);
+      await update({ kind: 'terminal', phase: 'completed' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      expect(mocks.upload).not.toHaveBeenCalled();
+      expect(store().read(key())).toMatchObject({ phase: 'completed', answerApart: true });
+      expect(store().read(key())?.overflowMessageId).toBeUndefined();
+      expect(store().read(key())!.lastCard).not.toContain('附件');
+    });
+
     it('keeps editing the card when the option is off', async () => {
       await showCard(false);
       expect(await final(target)).toMatchObject({ owned: true, messageId: 'om_card' });
