@@ -8000,6 +8000,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
     __testOnly_setupWorkerHandlers(secondDs, secondDs.worker!);
     (secondDs.worker as any).emit('message', { ...output, persistAckRequestId: 'main-ack-2', pendingFinalRedelivery: true });
+    await vi.waitFor(() => expect(run2Kinds).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(20_000);
     await vi.waitFor(() => expect(secondDs.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'final_output_persisted', requestId: 'main-ack-2', ok: false,
     })), { timeout: 30_000 });
@@ -8037,6 +8039,49 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(secondReply).not.toHaveBeenCalled();
     expect(firstReply).toHaveBeenCalledTimes(1);
     expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('settled');
+  });
+
+  it('serializes a legacy automatic final with a later explicit send', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    getBot('app_test').config.replyCardMode = 'legacy';
+    const turnId = 'om_legacy_explicit_race';
+    let automaticStarted = false;
+    let releaseAutomatic: ((messageId: string) => void) | undefined;
+    const sessionReply = vi.fn(async () => {
+      automaticStarted = true;
+      return new Promise<string>(resolve => { releaseAutomatic = messageId => resolve(messageId); });
+    });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    (ds.worker as any).emit('message', {
+      ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Legacy automatic answer',
+    });
+    await vi.waitFor(() => expect(automaticStarted).toBe(true));
+
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    try {
+      let explicitDispatched = false;
+      const explicit = ledger.execute(
+        { larkAppId: 'app_test', sessionId: ds.session.sessionId, turnId },
+        'final', 'Legacy explicit answer',
+        async () => { explicitDispatched = true; return 'om_forbidden_legacy_explicit'; },
+        { fenced: true, providerUuid: 'brc_legacy_explicit_race', reuseExistingFinal: true },
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(explicitDispatched).toBe(false);
+
+      let explicitResult: Awaited<typeof explicit> | undefined;
+      void explicit.then(result => { explicitResult = result; });
+      releaseAutomatic?.('om_legacy_automatic_final');
+      await vi.waitFor(() => expect(explicitResult).toBeDefined());
+      expect(explicitResult).toMatchObject({ messageId: 'om_legacy_automatic_final', replayed: true });
+      expect(explicitDispatched).toBe(false);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseAutomatic?.('om_legacy_automatic_cleanup');
+      ledger.close();
+    }
   });
 
   it('serializes an in-flight main IPC text fallback with an explicit ledger retry', async () => {
@@ -8622,12 +8667,13 @@ describe('Worker turn_terminal routing', () => {
     expect(sessionReply.mock.calls[0][1]).toBe('trigger warning still shows');
 
     // … and an unrelated turn on the same session keeps its final_output loud.
-    (ds.worker as any).emit('message', {
+    // Durable IPC admission is completion-based, not a fixed wall-clock bound.
+    const otherTurn = {
       type: 'final_output', sessionId: ds.session.sessionId,
       content: 'human turn answer', lastUuid: 'human-uuid', turnId: 'other-turn',
-    } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>);
-    await new Promise(r => setTimeout(r, 10));
-    expect(sessionReply).toHaveBeenCalledTimes(2);
+    } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>;
+    (ds.worker as any).emit('message', otherTurn);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
     expect(sessionReply.mock.calls[1][1]).toContain('human turn answer');
     expect(sessionReply.mock.calls[1][4]).toBe('other-turn');
   });

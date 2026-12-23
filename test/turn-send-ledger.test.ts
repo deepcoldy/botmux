@@ -177,6 +177,20 @@ describe('TurnSendLedger', () => {
     }
   });
 
+  it('enters an uncontended final dispatch before yielding for lock I/O', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    const ledger = new TurnSendLedger(dataDir);
+    try {
+      const dispatch = vi.fn(async () => 'om_uncontended');
+      const pending = ledger.execute(key, 'final', 'answer', dispatch, { fenced: true, providerUuid: 'bf_uncontended' });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      await expect(pending).resolves.toEqual({ messageId: 'om_uncontended', replayed: false });
+    } finally {
+      ledger.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('serializes concurrent final sends so only one provider call wins', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
     try {

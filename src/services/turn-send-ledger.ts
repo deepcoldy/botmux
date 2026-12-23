@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
+import { FileLockTimeoutError, acquireFileLockSync, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 import { buildBridgeSendMarkerContent } from './bridge-fallback-gate.js';
@@ -249,6 +249,21 @@ export class TurnSendLedger {
   async withReceiptLock<T>(key: TurnSendLedgerKey, write: () => Promise<T>): Promise<T> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), write, { maxWaitMs: 60_000 });
+  }
+
+  /** Enter an uncontended publication without an async fsp.open round-trip.
+   * The lease remains held across provider dispatch exactly as withFileLock;
+   * contention falls back to the existing asynchronous stale-break/wait path. */
+  private async withExecutionLock<T>(key: TurnSendLedgerKey, write: () => Promise<T>): Promise<T> {
+    let lease: ReturnType<typeof acquireFileLockSync> | undefined;
+    try {
+      lease = acquireFileLockSync(this.recordPath(key), { maxWaitMs: 0 });
+    } catch (error) {
+      if (!(error instanceof FileLockTimeoutError)) throw error;
+    }
+    if (!lease) return withFileLock(this.recordPath(key), write, { maxWaitMs: 60_000 });
+    try { return await write(); }
+    finally { lease.release(); }
   }
 
   private scheduleResultEventReservationPath(key: TurnSendLedgerKey): string {
@@ -864,7 +879,7 @@ export class TurnSendLedger {
       throw new Error('Invalid scheduled-result publication event time');
     }
     this.ensureSessionDirectory(key);
-    return withFileLock(this.recordPath(key), async () => {
+    return this.withExecutionLock(key, async () => {
       const record = this.read(key) ?? { ...key, version: 1 as const };
       if (kind === 'final' && (record.final || record.publication)
         && record.dispatchAttempt !== key.dispatchAttempt && this.requiresOriginalImReply(key)) {
@@ -1081,7 +1096,7 @@ export class TurnSendLedger {
           : {}),
         ...(legacyGrounding ? { matchedLegacy: true as const } : {}),
       };
-    }, { maxWaitMs: 60_000 });
+    });
   }
 
   private assertPublicationRetry(publication: NonNullable<TurnSendLedgerRecord['publication']>): void {
