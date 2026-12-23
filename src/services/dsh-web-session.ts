@@ -24,6 +24,7 @@ export class DshWebSession {
 
   constructor(private readonly options: {
     base: URL; tokenFile: string; sessionId: string; cwd: string; model?: string; canCreate: boolean;
+    followIdleMs?: number;
   }) {}
 
   private async connect(signal?: AbortSignal): Promise<DshWebGateway> {
@@ -122,7 +123,7 @@ export class DshWebSession {
         if (activate) await this.verifySettings(gateway, signal);
         const attempt = new AbortController();
         const attemptSignal = AbortSignal.any([signal, attempt.signal]);
-        const feed = gateway.follow(sessionId, attemptSignal, activate);
+        const feed = gateway.follow(sessionId, attemptSignal, activate, this.options.followIdleMs);
         let observe: Promise<void> | undefined;
         try {
           const opening = (await feed.next()).value;

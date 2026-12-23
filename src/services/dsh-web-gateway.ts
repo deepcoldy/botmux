@@ -5,6 +5,14 @@ import WebSocket from 'ws';
 
 const RPC_TIMEOUT_MS = 10_000;
 const RECEIVED_FRAME_LIMIT = 64 * 1024 * 1024;
+/**
+ * No journal frame for this long means the observation stream is silently
+ * stalled (Host freeze or a half-open proxy that never closes the socket).
+ * Long model/tool steps still emit step/tool/assistant events well inside this
+ * window; a timeout reconnects and replays history, which is safe because the
+ * prompt request id is idempotent and an executed step fails closed.
+ */
+const FOLLOW_IDLE_MS = 300_000;
 
 export function dshWebUrl(value: string | undefined, name: string): URL {
   let url: URL;
@@ -141,7 +149,7 @@ export class DshWebGateway {
     return body.result.value;
   }
 
-  async *follow(sessionId: string, signal: AbortSignal, activate = false): AsyncGenerator<FollowFrame> {
+  async *follow(sessionId: string, signal: AbortSignal, activate = false, idleMs: number = FOLLOW_IDLE_MS): AsyncGenerator<FollowFrame> {
     const streamId = randomUUID();
     const socket = this.socket;
     const frames: Array<{ type: string; value?: FollowFrame; error?: unknown; bytes: number }> = [];
@@ -149,12 +157,21 @@ export class DshWebGateway {
     let wake: (() => void) | undefined;
     let failure: unknown;
     let ended = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
     const disconnected = () => { failure = new DshGatewayUnavailable('DSH API Gateway WebSocket closed'); wake?.(); };
     const aborted = () => { failure = signal.reason; wake?.(); };
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        failure = new DshGatewayUnavailable('DSH API Gateway follow stream idle');
+        wake?.();
+      }, idleMs);
+    };
     const receive = (raw: WebSocket.RawData) => {
       try {
         const frame = JSON.parse(raw.toString());
         if (frame.streamId !== streamId) return;
+        armIdle();
         const bytes = Array.isArray(raw) ? raw.reduce((sum, item) => sum + item.length, 0) : raw.byteLength;
         bufferedBytes += bytes;
         if (bufferedBytes > RECEIVED_FRAME_LIMIT || frames.length >= 2048) {
@@ -172,6 +189,7 @@ export class DshWebGateway {
     signal.addEventListener('abort', aborted, { once: true });
     const send = (frame: object) => socket.send(JSON.stringify({ ...frame, streamId }));
     const opening = setTimeout(() => { failure = new DshGatewayUnavailable('DSH API Gateway follow did not open'); wake?.(); }, RPC_TIMEOUT_MS);
+    armIdle();
     try {
       send({ type: 'open', endpoint: 'session/follow', payload: { args: {
         request: { address: { kind: 'session', sessionId }, maxMessages: 32, ...(activate ? { activate } : {}) },
@@ -198,6 +216,7 @@ export class DshWebGateway {
       }
     } finally {
       clearTimeout(opening);
+      clearTimeout(idleTimer);
       signal.removeEventListener('abort', aborted);
       socket.off('message', receive).off('close', disconnected).off('error', disconnected);
       if (!ended && this.connected) send({ type: 'cancel' });

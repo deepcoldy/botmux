@@ -20,6 +20,9 @@ export function createDshWebAdapter(): CliAdapter {
   return {
     ...dshRunnerFields,
     id: 'dsh-web',
+    // The DSH Web Host owns the model catalog; BotMux only pins/verifies an
+    // explicit model, so the curated list stays empty to match CLI_MODEL_CHOICES.
+    modelChoices: [],
     resolvedBin: process.execPath,
     executesOutsideWorker: true,
     buildArgs({ sessionId, resume, resumeSessionId, workingDir, botName, botOpenId, larkAppId, locale, model, turnTimeoutMs }) {
