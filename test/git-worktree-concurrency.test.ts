@@ -151,6 +151,17 @@ function useGitShim(env: Record<string, string>): void {
   writeFileSync(join(dir, 'git'), [
     '#!/bin/sh',
     'if [ "$1" = fetch ]; then',
+    // A released cap add falls through to the REAL worktree add below, which
+    // has its own brief null-HEAD prologue. Before the next real fetch, wait
+    // for every released add to finish so that second prologue is not mistaken
+    // for another observation of the four injected registrations.
+    '  if [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then',
+    '    for cap_go in "$WT_TEST_HOLD_CAP_HEADS_DIR"/*.go; do',
+    '      [ -e "$cap_go" ] || continue',
+    '      cap_done="${cap_go%.go}.done"',
+    '      i=0; while [ ! -e "$cap_done" ] && [ "$i" -lt 60000 ]; do i=$((i+1)); sleep 0.01; done',
+    '    done',
+    '  fi',
     '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
     '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
     '    touch "$WT_TEST_FETCH_HOLD_READY"',
@@ -163,8 +174,9 @@ function useGitShim(env: Record<string, string>): void {
     // status and stderr. The half-initialized HEAD test releases the add only
     // after a real fetch has observed it and failed.
     // Record each real bad-worktree-HEAD error and preserve the fetch's stderr
-    // for production parsing. This lets a test release four distinct held adds
-    // in whatever order Git enumerates their per-worktree refs.
+    // for production parsing. In the four-head case, release that exact add in
+    // the shim itself: runner scheduling must not hold a transient Git state
+    // open past production's 5s monotonic recovery deadline.
     '  if [ -n "$WT_TEST_FETCH_BAD_HEAD_LOG" ]; then',
     '    stderr="$WT_TEST_FETCH_BAD_HEAD_LOG.$$.stderr"',
     `    "${real}" "$@" 2> "$stderr"`,
@@ -175,6 +187,7 @@ function useGitShim(env: Record<string, string>): void {
     '        "fatal: bad object worktrees/"*"/HEAD")',
     '          ref=${line#fatal: bad object worktrees/}',
     '          printf "%s\\n" "${ref%/HEAD}" >> "$WT_TEST_FETCH_BAD_HEAD_LOG"',
+    '          if [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then touch "$WT_TEST_HOLD_CAP_HEADS_DIR/${ref%/HEAD}.go"; fi',
     '          ;;',
     '      esac',
     '    done < "$stderr"',
@@ -295,6 +308,10 @@ function useGitShim(env: Record<string, string>): void {
     '      rm -f "$cap_meta/HEAD" "$cap_meta/gitdir" "$cap_meta/commondir"',
     '      rmdir "$cap_meta" 2>/dev/null || true',
     '      rm -rf "$add_target"',
+    `      "${real}" "$@"`,
+    '      status=$?',
+    '      touch "$WT_TEST_HOLD_CAP_HEADS_DIR/$cap_id.done"',
+    '      exit "$status"',
     '      ;;',
     '  esac',
     'fi',
@@ -569,17 +586,14 @@ describe('createRepoWorktree concurrency', () => {
 
       creation = createRepoWorktree(repo, { slug: 'four-head-recovery', strictFetch: true });
       void creation.catch(() => {});
-      // Release exactly the ref Git reported after each failed fetch. The old
-      // three-retry cap observes the fourth distinct ref but never retries it.
-      for (let count = 1; count <= ids.length; count++) {
-        await waitForReadiness(`four-head: ${count} bad-head fetch failure(s) observed`, () =>
-          failedIds().length >= count, readinessDeadline);
-        const id = failedIds()[count - 1]!;
-        expect(ids).toContain(id);
-        writeFileSync(join(holdDir, `${id}.go`), 'release');
-      }
+      // The fetch shim releases exactly the ref Git just reported, in whatever
+      // order Git enumerates the four registrations. Do not round-trip each
+      // release through this test process: under a loaded Bun shard that made
+      // the injected null HEADs outlive the production deadline (5.2–5.4s CI
+      // failures), testing runner latency rather than bounded Git recovery.
       const created = await creation;
       expect(git(created.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+      for (const id of failedIds()) expect(ids).toContain(id);
       expect(new Set(failedIds())).toEqual(new Set(ids));
       expect(failedIds()).toHaveLength(4);
       expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toHaveLength(5);
