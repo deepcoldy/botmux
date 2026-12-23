@@ -91,6 +91,7 @@ import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
 import { validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
+import { resumeFailureMessage } from './cli/resume-error.js';
 import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
@@ -9776,30 +9777,7 @@ async function cmdResume(): Promise<void> {
     return;
   }
   const errCode = body?.error ?? `HTTP ${res.status}`;
-  if (errCode === 'anchor_occupied') {
-    const occ = body?.activeSessionId ? ` (占用者: ${body.activeSessionId.substring(0, 12)})` : '';
-    console.error(`❌ 当前话题已有新的活跃会话${occ}，无法 resume 旧会话。`);
-  } else if (errCode === 'not_closed') {
-    console.error('❌ 会话当前不是 closed 状态，无需 resume。');
-  } else if (errCode === 'not_found') {
-    console.error('❌ daemon 中找不到该会话（可能已被清理）。');
-  } else if (errCode === 'adopt_unsupported') {
-    console.error('❌ adopt 接管会话不支持 resume。');
-  } else if (errCode === 'deferred_unmaterialized') {
-    console.error('❌ 该静默定时轮次未创建话题，隐藏会话只保留审计记录，不能 resume。');
-  } else if (errCode === 'resume_cancelled') {
-    console.error('❌ 恢复过程中会话被关闭，本次 resume 已取消。');
-  } else if (errCode === 'workspace_retired') {
-    console.error('❌ 该会话的工作区已回收，无法恢复。请在有效工作区创建新会话。');
-  } else if (errCode === 'codex_unarchive_failed') {
-    console.error('❌ Codex 解除归档失败，会话保持 closed；请稍后重试恢复。');
-  } else if (errCode === 'resume_start_failed') {
-    console.error('❌ 远程后端恢复进程未能启动，会话已恢复为 closed；请稍后重试。');
-  } else if (errCode === 'resume_reconciliation_required') {
-    console.error('❌ 远程恢复启动失败，且无法证明已回到 closed；会话保持保护状态，请先重试关闭或检查远端状态。');
-  } else {
-    console.error(`❌ 恢复失败: ${errCode}`);
-  }
+  console.error(resumeFailureMessage(errCode, body));
   process.exit(1);
 }
 
@@ -25869,10 +25847,19 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
+
+// Compatibility shim for bots.json rows / cached wrappers that still invoke the
+// removed TMates runner. Fail loudly and non-zero with a migration instruction
+// instead of falling through to the generic help (which exited 0 and made the
+// remote-runner handshake report an opaque protocol error). This contains no
+// TMates protocol code.
 if (command === 'tmates-runner') {
-  logger.setSilent(true);
-  await (await import('./tmates-runner.js')).runTMates();
-  process.exit(0);
+  console.error(
+    'TMates Managed Agent 集成已在当前 botmux 版本移除，`botmux tmates-runner` 不再可用。\n'
+    + '请在 Bot 设置中把该 Bot 的 CLI 切换为其他适配器，并删除 wrapperCli 中的 `botmux tmates-runner` 与 TMATES_BOT_PROFILE 配置。\n'
+    + '若旧的 TMates 远端任务仍在运行，请前往 TMates 平台手动停止。',
+  );
+  process.exit(2);
 }
 
 let sendPreflight: SendPreflight | undefined;

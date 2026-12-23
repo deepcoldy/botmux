@@ -2967,8 +2967,6 @@
     "test/thread-position-cache.test.ts": 1.871,
     "test/thread-position-dispatcher.test.ts": 0.892,
     "test/timezone.test.ts": 0.132,
-    "test/tmates-final-handoff.test.ts": 0.253,
-    "test/tmates.test.ts": 0.559,
     "test/tmux-anti-fork-twoservers.integration.test.ts": 1.193,
     "test/tmux-anti-fork.test.ts": 0.003,
     "test/tmux-backend-env.test.ts": 0.501,

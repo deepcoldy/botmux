@@ -1,4 +1,3 @@
-import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from './adapters/tmates/selection.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -1171,6 +1170,13 @@ import {
   type XpiSharedCwdDispatchUnknownStartupNotice,
   type XpiSharedCwdStartupNotice,
 } from './core/xpi-shared-cwd-admission.js';
+import {
+  isLegacyTMatesWrapper,
+  legacyTMatesResidualClause,
+  legacyTMatesStartupNoticeText,
+  type LegacyTMatesRetirementStartupNotice,
+} from './core/legacy-tmates.js';
+import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery, scheduleLegacyTMatesRetirementRetry } from './core/legacy-tmates-delivery.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -1915,11 +1921,11 @@ function scheduleRestoredStreamingCardStatusAlignment(larkAppId: string, restore
 
 async function restoreSessionsAndScheduleStartupRecovery(opts: {
   larkAppId: string;
-  restoreSessions: () => Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined>;
+  restoreSessions: () => Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice | LegacyTMatesRetirementStartupNotice> | undefined>;
   markSessionsRestored: () => void;
   driveRestoredXpiGroup: (groupId: string) => void;
   driveRestoredPrincipalLane: (ds: DaemonSession) => void;
-}): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice>> {
+}): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice | LegacyTMatesRetirementStartupNotice>> {
   const restoredQuarantineNotices = await opts.restoreSessions();
   for (const ds of activeSessions.values()) {
     if (ds.larkAppId === opts.larkAppId) {
@@ -28388,6 +28394,64 @@ async function notifyPrincipalLaneRecoveryQuarantine(
 
 export const __testOnly_notifyPrincipalLaneDispatchUnknown = notifyPrincipalLaneDispatchUnknown;
 
+async function deliverLegacyTMatesRetirementOnce(
+  larkAppId: string,
+  notice: LegacyTMatesRetirementStartupNotice,
+  reply: typeof sessionReply = sessionReply,
+): Promise<'delivered' | 'pending'> {
+  try {
+    const session = sessionStore.getOwnedSession(notice.sessionId);
+    const anchor = (session ? storedSessionAnchorId(session) : undefined)
+      || notice.rootMessageId || notice.chatId || session?.chatId || '';
+    const appId = notice.larkAppId ?? larkAppId;
+    const content = legacyTMatesStartupNoticeText(notice.remoteTaskIds);
+    const ownerOpenId = session?.ownerOpenId ?? notice.ownerOpenId
+      ?? getOwnerOpenId(appId) ?? getConfiguredOwnerOpenId(appId);
+    const outcome = await deliverLegacyTMatesNoticeWithFallback({
+      primary: () => anchor ? reply(anchor, content, 'text', appId) : Promise.resolve(''),
+      // Private-intake/no-transport sessions must never clear on an empty reply.
+      // A direct message to the SAME app's authenticated owner is the permitted
+      // fallback; no open_id is copied across applications.
+      fallback: () => ownerOpenId ? sendUserMessage(appId, ownerOpenId, content, 'text') : Promise.resolve(''),
+      acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(notice.sessionId, {
+        remoteTaskIds: notice.remoteTaskIds ?? [],
+      }),
+      onError: error => logger.warn(
+        `[legacy-tmates] retirement delivery/ack issue session=${notice.sessionId.slice(0, 8)}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      ),
+    });
+    if (outcome === 'pending') {
+      logger.warn(`[legacy-tmates] retirement notice remains undelivered session=${notice.sessionId.slice(0, 8)}`);
+    }
+    return outcome;
+  } catch (error) {
+    // The local row is already closed atomically; a failed proactive ping must
+    // not disturb startup. The permanent residual remains on the closed row.
+    logger.warn(
+      `[legacy-tmates] retirement notice failed session=${notice.sessionId.slice(0, 8)}: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    );
+    return 'pending';
+  }
+}
+
+registerLegacyTMatesOutboxDelivery(notice => deliverLegacyTMatesRetirementOnce(
+  notice.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '',
+  notice,
+));
+
+async function notifyLegacyTMatesRetirement(
+  larkAppId: string,
+  notice: LegacyTMatesRetirementStartupNotice,
+  reply: typeof sessionReply = sessionReply,
+): Promise<void> {
+  await requestLegacyTMatesRetirementDelivery({
+    ...notice,
+    larkAppId: notice.larkAppId ?? larkAppId,
+  });
+}
+
 async function notifyXpiSharedCwdDispatchUnknown(
   larkAppId: string,
   notice: XpiSharedCwdDispatchUnknownStartupNotice,
@@ -33124,9 +33188,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
-  const tmatesOpening = isTMatesSelection(botCfg.cliId, botCfg.wrapperCli);
-  // A listener observed the sender. That person did not request a TMates run.
-  if (tmatesOpening && messageListener) return;
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
@@ -33276,7 +33337,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
   const lookupPolicy = groupContextReadPolicy(chatId);
-  const codexAppQuoteContext = lookupPolicy === 'strict' || tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
+  const codexAppQuoteContext = lookupPolicy === 'strict' || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
@@ -33293,7 +33354,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
   // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
   // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (lookupPolicy === 'normal' && !tmatesOpening && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
+  const topicThreadContext = (lookupPolicy === 'normal' && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
     ? buildTopicThreadContext(localeForBot(larkAppId))
     : '';
   // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
@@ -35853,14 +35914,6 @@ async function handleThreadReplyAdmittedInner(
   const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
   const foreignBotName = isForeignBot ? lookupForeignBotName(senderOpenIdForPrefix!, larkAppId, senderUnionIdForPrefix) : undefined;
   const inputSession = activeSessions.get(runtimeSessionKey);
-  const usesTMates = (session?: Pick<Session, 'cliLaunchSnapshot' | 'cliId' | 'agentFrozen' | 'wrapperCli'>) => {
-    const live = getBot(larkAppId).config;
-    return isTMatesSelection(session?.cliLaunchSnapshot?.cliId ?? session?.cliId ?? live.cliId,
-      sessionWrapperCli(session, live.wrapperCli));
-  };
-  // Reject before charging quota or remembering a listener execution. A closed
-  // topic can still resume with its own frozen selection below.
-  if (ctx.messageListener && (inputSession || scope === 'chat') && usesTMates(inputSession?.session)) return;
   const zeroInjection = zeroPromptInjectionForBot(larkAppId, undefined,
     inputSession ? sessionPromptInjection(inputSession) : undefined);
   const botSenderPrefix = isForeignBot && !zeroInjection
@@ -36749,12 +36802,7 @@ async function handleThreadReplyAdmittedInner(
   }
 
   const ds = dsPre;
-  // Continuity can change the target. Only now can a fresh opening consume
-  // the entry selection. Neither quoted nor report hints work on TMates.
-  const tmatesReply = !!(ctx.messageListener || quoteHint || reportHint)
-    && usesTMates(ds?.session ?? { cliLaunchSnapshot: getOpeningSnapshot() });
-  if (tmatesReply && ctx.messageListener) return;
-  const baseQuoteAndBotContext = tmatesReply ? botSenderPrefix : quoteHint + botSenderPrefix + reportHint;
+  const baseQuoteAndBotContext = quoteHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
   const promptContent = workflowPrompt !== undefined
@@ -40644,13 +40692,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   if (botIndex !== undefined) {
     cfg = reloadExactDaemonBotConfig(idx, selectedAppId, loadBotConfigAtIndex);
   }
-  const launchRunner = remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner);
   if (REMOTE_SHUTDOWN_MODE === 'handoff') {
     if (durableCoordinationRuntime?.mode !== 'primary') {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires durable coordination primary mode');
     }
     const usesRemoteRunner = cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner';
-    if (usesRemoteRunner && !launchRunner?.requiredCapabilities?.includes('turn_recovery')) {
+    // A legacy TMates bot relied on the removed provider's synthesized
+    // turn_recovery capability. It must reach restore and be locally retired
+    // instead of hard-failing startup before the migration path can run.
+    const isLegacyTMatesBot = isLegacyTMatesWrapper(cfg.wrapperCli);
+    if (usesRemoteRunner && !isLegacyTMatesBot
+        && !cfg.remoteRunner?.requiredCapabilities?.includes('turn_recovery')) {
       throw new Error('BOTMUX_REMOTE_SHUTDOWN_MODE=handoff requires remoteRunner turn_recovery');
     }
   }
@@ -44167,6 +44219,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               action,
               localeForBot(cfg.larkAppId),
             ),
+            reconcileLegacyTMatesRetirement: sessionId => {
+              try {
+                scheduleLegacyTMatesRetirementRetry(sessionId);
+              } catch (error) {
+                // The durable marker remains authoritative; startup restore will
+                // retry even if arming the runtime pump fails here.
+                logger.warn(
+                  `[legacy-tmates] could not arm runtime retirement delivery session=${sessionId.slice(0, 8)}: `
+                  + `${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            },
             closeResidualText: residual => {
               const loc = localeForBot(cfg.larkAppId);
               return tr(
@@ -44201,6 +44265,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                       }, loc)
                     : '',
                 }, loc);
+              }
+              if (error === 'legacy_tmates_retirement') {
+                return `⚠️ ${legacyTMatesResidualClause()}`;
               }
               const key = error === 'workspace_retired'
                 ? 'card.action.resume_workspace_retired'
@@ -44447,7 +44514,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           durablePrimaryEventRuntimes.push(eventRuntime);
           durablePrimaryRuntimeByApp.set(cfg.larkAppId, primaryRuntime);
           if ((cfg.backendType === 'remote-runner' || cfg.cliId === 'remote-runner')
-              && remoteRunnerForLaunch(cfg.cliId, cfg.wrapperCli, cfg.remoteRunner)?.requiredCapabilities?.includes('orphan_reconciliation')) {
+              && cfg.remoteRunner?.requiredCapabilities?.includes('orphan_reconciliation')) {
             const recentActivityMs = durableRemoteOrphanRecentActivityMs();
             const reconciler = startDurableRemoteOrphanReconciler({
               store: durableCoordinationRuntime.store,
@@ -44867,7 +44934,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // while the daemon is still assembling its inbound/outbound channel state.
   queueMicrotask(() => {
     for (const notice of startupXpiQuarantineNotices) {
-      if ('kind' in notice && notice.kind === 'principal_lane_dispatch_unknown') {
+      if ('kind' in notice && notice.kind === 'legacy_tmates_retirement') {
+        void notifyLegacyTMatesRetirement(cfg.larkAppId, notice);
+      } else if ('kind' in notice && notice.kind === 'principal_lane_dispatch_unknown') {
         void notifyPrincipalLaneDispatchUnknown(cfg.larkAppId, notice);
       } else if ('kind' in notice && notice.kind === 'principal_lane_recovery_quarantine') {
         void notifyPrincipalLaneRecoveryQuarantine(cfg.larkAppId, notice);

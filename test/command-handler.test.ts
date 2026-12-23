@@ -11,6 +11,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import * as primaryContracts from '../src/core/session-contract-primary.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 
 const sessionTagCommandMocks = vi.hoisted(() => ({
   snapshot: vi.fn(),
@@ -251,6 +252,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  clearLegacyTMatesRetirementNotice: vi.fn(),
   createSessionWithOwnedMutation: vi.fn(),
   createSession: vi.fn((_chatId: string, _rootId: string, title: string, chatType: string, scope?: 'thread' | 'chat') => ({
     sessionId: 'new-session-123',
@@ -3421,6 +3423,20 @@ describe('handleCommand', () => {
     } else {
       expect(deps.sessionReply).not.toHaveBeenCalled();
     }
+  });
+
+  it('/resume maps the legacy TMates refusal to the shared migration diagnostic', async () => {
+    const closed = makeSession({ status: 'closed', cliId: 'remote-runner' });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: false, error: 'legacy_tmates_retirement' });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    expect(deps.sessionReply).toHaveBeenCalledWith(
+      ROOT_ID, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID, 'msg_001',
+    );
   });
 
   it('uses the resume-specific scratch notice with the local-resume workaround for another anchor', async () => {
@@ -6763,6 +6779,45 @@ describe('handleCommand', () => {
       const reply = vi.mocked(deps.sessionReply).mock.calls[0]?.[1] as string;
       expect(reply).toContain('mojo-parked-9');
       expect(reply).toContain('未被取消');
+    });
+
+    it('delivers a legacy close warning through owner DM when the topic reply is suppressed', async () => {
+      const ds = makeDaemonSession();
+      ds.session.ownerOpenId = 'ou_session_owner';
+      const deps = makeDeps(ds);
+      deps.sessionReply.mockResolvedValueOnce('');
+      vi.mocked(closeSession).mockResolvedValueOnce({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+        alreadyClosed: false,
+        known: true,
+      } as never);
+
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+
+      expect(sendUserMessage).toHaveBeenCalledWith(LARK_APP_ID, 'ou_session_owner', expect.any(String), 'text');
+      expect(sessionStore.clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith('sess-001', { remoteTaskIds: ['123456'] });
+    });
+
+    it('does not turn a legacy close acknowledgement write failure into a command failure', async () => {
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+      deps.sessionReply.mockResolvedValueOnce('om_warning');
+      vi.mocked(closeSession).mockResolvedValueOnce({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+        alreadyClosed: false,
+        known: true,
+      } as never);
+      vi.mocked(sessionStore.clearLegacyTMatesRetirementNotice).mockImplementationOnce(() => {
+        throw new Error('store busy');
+      });
+
+      await expect(handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID)).resolves.toBeUndefined();
+      expect(sessionStore.clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith('sess-001', { remoteTaskIds: ['123456'] });
+      expect(sendUserMessage).not.toHaveBeenCalled();
     });
 
     it('a LOCAL-subtree residual on /close points at the host process, not a phantom remote (round-11 P1-2)', async () => {

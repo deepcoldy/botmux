@@ -27,6 +27,7 @@ import {
 } from '../src/dashboard/web/sessions.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { previewMarkdownHtml } from '../src/dashboard/web/preview-markdown.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 
 const kanbanCallbacks: SessionsKanbanCallbacks = {
   canRestartSession: row => row.status !== 'closed',
@@ -74,6 +75,11 @@ describe('dashboard session resume errors', () => {
     expect(resumeErrorMessage('workspace_retired', translate)).toBe(message);
     expect(resumeErrorMessage('daemon_unavailable', translate)).toBe(`${failure}: daemon_unavailable`);
     expect(resumeErrorMessage(503, translate)).toBe(`${failure}: 503`);
+  });
+
+  it('maps legacy TMates retirement to the shared diagnostic instead of the raw error code', () => {
+    expect(resumeErrorMessage('legacy_tmates_retirement')).toBe(legacyTMatesResidualClause());
+    expect(resumeErrorMessage('legacy_tmates_retirement')).not.toContain('legacy_tmates_retirement');
   });
 });
 
