@@ -68,9 +68,12 @@ function makeWorld(cliId: 'opencode' | 'opencode2' = 'opencode2') {
     sessionId: 'sid_current', turnId: 'om_current_live_turn', procStart,
   });
 
-  const run = (extraEnv: Record<string, string> = {}) => {
+  const run = (
+    extraEnv: Record<string, string> = {},
+    responseKind: 'final' | 'progress' = 'final',
+  ) => {
     const result = spawnSyncTsScript(SEND_CAPTURE, [
-      'send', '--no-mention', '--response-kind', 'final', 'current-session-answer',
+      'send', '--no-mention', '--response-kind', responseKind, 'current-session-answer',
     ], {
       cwd: join(__dirname, '..'),
       encoding: 'utf8',
@@ -195,6 +198,14 @@ describe('OpenCode 2 shared-service send authority', () => {
     expect(sent.requests).toEqual([]);
     expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
     expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_current.jsonl'))).toBe(false);
+
+    const progress = world.run({
+      BOTMUX_SESSION_ID: 'sid_ambient',
+      BOTMUX_LARK_APP_ID: 'cli_ambient',
+      BOTMUX_TURN_ID: 'om_ambient_live_turn',
+    }, 'progress');
+    expect(progress.result.status, String(progress.result.stderr)).toBe(2);
+    expect(progress.requests).toEqual([]);
   }, 60_000);
 
   it('rejects final without a unique live turn and performs no provider write or final ledger write', () => {
