@@ -22,6 +22,8 @@ import {
   buildSessionModelPickerCard,
   disambiguateCardModelLabels,
 } from '../src/im/lark/session-model-picker.js';
+import { disambiguateModelLabels } from '../src/utils/model-labels.js';
+import { t } from '../src/i18n/index.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -306,5 +308,52 @@ describe('模型标签多轮消歧：生成的 (slug) 后缀不得与原始名�
       .find((action: any) => action.tag === 'select_static');
     // 占位符是当前选中项的消歧标签（选项文案另带「当前」后缀，故不做相等比对）。
     expect(select.placeholder?.content).toBe('Flux Pro (flux-b)');
+  });
+
+  it('会话卡：「当前」标记装饰后仍撞名时，对最终文案再消歧', () => {
+    // flux-a 是当前模型，基础名 Flux Pro 加 (current) 后缀；flux-b 的原始名恰好
+    // 就是 "Flux Pro (current)"，装饰后两者本会相同。
+    const decoLabels = { 'flux-a': 'Flux Pro', 'flux-b': 'Flux Pro (current)' };
+    const ds = {
+      larkAppId: 'cli_review', chatId: 'oc_review', activeModel: 'flux-a',
+      session: { sessionId: 'sess-review2', chatId: 'oc_review', cliId: 'codex', model: 'flux-a' },
+    } as any;
+    const card = JSON.parse(buildSessionModelPickerCard(
+      ds, 'om_root', ['flux-a', 'flux-b'], 'flux-a', 'en', 'reply_model_pick',
+      undefined, undefined, decoLabels,
+    ));
+    const options = selectOptions(card);
+    expect(options.map(o => o.value)).toEqual(['flux-a', 'flux-b']);
+    expect(new Set(options.map(o => o.text)).size).toBe(2);
+    expect(options[0]?.text).toBe('Flux Pro (current)');
+    expect(options[1]?.text).toBe('Flux Pro (current) (flux-b)');
+  });
+
+  it('默认卡：CLI 默认哨兵与真实模型同名时，真实模型追加 slug，哨兵保持干净', () => {
+    const defaultText = t('card.models.cli_default', undefined, 'en');
+    const card = JSON.parse(buildDefaultModelPickerCard(
+      'cli_review', ['cli-default'], undefined, 'en', 'codex',
+      { cliId: 'codex' }, undefined, false, undefined, false,
+      { 'cli-default': defaultText },
+    ));
+    const select = card.elements
+      .flatMap((el: any) => el.actions ?? [])
+      .find((action: any) => action.tag === 'select_static');
+    const texts = select.options.map((o: any) => o.text.content);
+    expect(new Set(texts).size).toBe(texts.length);
+    const sentinel = select.options.find((o: any) => o.value === '__unset__');
+    const real = select.options.find((o: any) => o.value === 'cli-default');
+    expect(sentinel.text.content).toBe(defaultText); // 首位哨兵保持原文案
+    expect(real.text.content).toBe(`${defaultText} (cli-default)`);
+  });
+
+  it('消歧标签表为 null 原型，__proto__/constructor 等键成为自有键且不污染 Object.prototype', () => {
+    const result = disambiguateModelLabels(['__proto__', 'constructor', 'toString'], slug => slug);
+    expect(Object.getPrototypeOf(result)).toBeNull();
+    expect(Object.hasOwn(result, '__proto__')).toBe(true);
+    expect(Object.hasOwn(result, 'constructor')).toBe(true);
+    expect((result as Record<string, string>)['__proto__']).toBe('__proto__');
+    expect((result as Record<string, string>)['constructor']).toBe('constructor');
+    expect((Object.prototype as Record<string, unknown>).__reviewPolluted).toBeUndefined();
   });
 });

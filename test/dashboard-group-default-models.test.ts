@@ -208,3 +208,24 @@ it('继承 Agent 模型芯片也用 display_name，缺标签时回退原始 slug
   expect(picker.props.defaultLabel).not.toContain(fluxSlug);
   await act(async () => renderer.unmount());
 });
+
+it('继承模型为 constructor/toString 等原型键且目录缺标签时，回退字面 slug 而非原型成员', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.includes('/models?')) {
+      return new Response(JSON.stringify({
+        models: ['gpt-live'], source: 'live',
+        modelCapabilities: [{ slug: 'gpt-live', displayName: 'GPT Live', serviceTiers: [] }],
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ options: [{ id: 'codex', label: 'Codex', modelChoices: [] }] }), { status: 200 });
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(GroupDefaultModelsRow, { ...props, botModel: 'constructor' }));
+    await Promise.resolve();
+  });
+  const label = renderer.root.findByType(ModelPickerField).props.defaultLabel as string;
+  expect(label).toBe('继承 Agent 模型（constructor）');
+  expect(label).not.toContain('function Object');
+  await act(async () => renderer.unmount());
+});

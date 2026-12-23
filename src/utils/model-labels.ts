@@ -6,6 +6,9 @@
  * display_name, or a raw name that already looks like a generated
  * `Name (slug)` suffix). The result must therefore give every distinct slug a
  * distinct visible string.
+ *
+ * The returned map has a null prototype so slug-like keys (`__proto__`,
+ * `constructor`, `toString`) can never resolve to inherited members.
  */
 export function disambiguateModelLabels(
   models: readonly string[],
@@ -17,10 +20,10 @@ export function disambiguateModelLabels(
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
 
+  const labels: Record<string, string> = Object.create(null) as Record<string, string>;
   // First round: a base name shared by more than one slug gets the slug suffix
   // on every member (the established symmetric convention, e.g. two "GPT-5"
   // rows render "GPT-5 (a)" / "GPT-5 (b)").
-  const labels: Record<string, string> = {};
   for (const slug of models) {
     const name = baseName(slug);
     labels[slug] = (counts.get(name) ?? 0) > 1 ? `${name} (${slug})` : name;
@@ -30,7 +33,7 @@ export function disambiguateModelLabels(
   // coincide with another slug's label when a raw display name already equals
   // a generated `Name (slug)` string (e.g. a custom model literally named
   // "Flux Pro (flux-a)"). Earlier slugs keep their label; later claimants get
-  // their own slug appended, with a numeric guard for nested name collisions.
+  // their own slug appended, with a numeric guard for nested collisions.
   const used = new Set<string>();
   for (const slug of models) {
     let label = labels[slug]!;
@@ -48,4 +51,38 @@ export function disambiguateModelLabels(
     used.add(label);
   }
   return labels;
+}
+
+export interface UniqueOptionText {
+  value: string;
+  text: string;
+}
+
+/**
+ * Guarantee the FINAL rendered option texts are unique. Decoration added after
+ * label disambiguation (the "（当前）" marker, load suffix, or the CLI-default
+ * sentinel) can otherwise make two distinct values render identically.
+ *
+ * Order is stable: the first option carrying a text keeps it (so the leading
+ * default sentinel stays clean); every later duplicate gets its value appended
+ * as a differentiator, iterating until free. Only `text` changes; `value`
+ * (the action/persistence key) is untouched.
+ */
+export function uniquifyOptionTexts<T extends UniqueOptionText>(options: readonly T[]): T[] {
+  const used = new Set<string>();
+  return options.map((option) => {
+    let text = option.text;
+    if (used.has(text)) {
+      const base = text;
+      let candidate = `${base} (${option.value})`;
+      let attempt = 2;
+      while (used.has(candidate)) {
+        candidate = `${base} (${option.value} ${attempt})`;
+        attempt += 1;
+      }
+      text = candidate;
+    }
+    used.add(text);
+    return { ...option, text };
+  });
 }

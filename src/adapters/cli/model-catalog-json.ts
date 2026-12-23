@@ -90,8 +90,11 @@ export function sanitizeCatalogDisplayName(value: unknown): string {
     // control bytes, otherwise their printable intermediates (`[31m`) remain.
     // Cover both the 7-bit ESC forms and the 8-bit C1 introducers (U+009D OSC /
     // U+009C ST, U+009B CSI) some CLI encodings emit.
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
-    .replace(/\u009d[^\u0007\u009c]*(?:\u0007|\u009c)?/g, '')
+    // OSC terminators may be BEL, 7-bit ST (ESC \) or C1 ST (U+009C) and can
+    // be mixed with either introducer; content stops at the first terminator
+    // byte so text after the sequence is not swallowed.
+    .replace(/\x1b\][^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)?/g, '')
+    .replace(/\u009d[^\x07\u009c\x1b]*(?:\x07|\u009c|\x1b\\)?/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\u009b[0-?]*[ -/]*[@-~]/g, '')
     // Zero-width / bidi / soft-hyphen format characters (General Category Cf)
@@ -104,7 +107,10 @@ export function sanitizeCatalogDisplayName(value: unknown): string {
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     // Fold runs of whitespace (including NBSP) and trim the ends.
     .replace(/\s+/g, ' ')
-    .trim();
+    .trim()
+    // Canonicalize Unicode so NFD/NFC spellings of the same visible name
+    // (e.g. `e` + combining acute vs `é`) disambiguate as one label.
+    .normalize('NFC');
 }
 
 /**

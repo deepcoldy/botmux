@@ -316,6 +316,11 @@ describe('parseDebugModelCapabilitiesJson display_name (Codex / Codex App)', () 
     expect(sanitizeCatalogDisplayName('\u202eFlux\u202c Pro')).toBe('Flux Pro');
     expect(sanitizeCatalogDisplayName('\u200b\u200b')).toBe('');
     expect(sanitizeCatalogDisplayName('\u200b \t')).toBe('');
+    // NFC 等价字形归一：NFD 的 e+组合重音与 NFC 的 é 得到相同码点序列。
+    expect(sanitizeCatalogDisplayName('e\u0301')).toBe('\u00e9');
+    // 混合 OSC 引入/终止形式（7-bit 引入 + C1 ST，或 C1 OSC + 7-bit ST）。
+    expect(sanitizeCatalogDisplayName('A\x1b]0;title\x9cB')).toBe('AB');
+    expect(sanitizeCatalogDisplayName('A\x9d0;title\x1b\\B')).toBe('AB');
 
     const input = REAL_SHAPE([
       { ...modelEntry('c1'), display_name: '\u009b31mGPT-6\u009b0m' },

@@ -115,9 +115,10 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
   const id = `group-${props.appId}`;
   const modelLabels = catalogModelLabels(options, modelCapabilities, props.cliId);
   // 「继承 Agent 模型」芯片里的 Agent 当前模型也优先用人类可读名，缺目录标签时回退 slug。
+  // 标签表是 null 原型且这里显式 hasOwn，避免 botModel 为 constructor/toString 时读到原型成员。
   const inheritedModelLabel = props.botModel
-    ? (modelLabels[props.botModel]
-      ?? modelCapabilities.find(item => item.slug === props.botModel)?.displayName
+    ? (Object.hasOwn(modelLabels, props.botModel) ? modelLabels[props.botModel]
+      : modelCapabilities.find(item => item.slug === props.botModel)?.displayName
       ?? props.botModel)
     : '';
   return <form onSubmit={save} className="group-default-models-row">
