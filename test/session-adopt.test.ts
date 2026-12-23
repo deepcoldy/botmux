@@ -109,6 +109,22 @@ vi.mock('../src/adapters/cli/registry.js', async (importOriginal) => {
   };
 });
 
+// Live-picker expiry cases need an empty discovery result; all other tests keep
+// the real discovery implementation through this static, controllable mock.
+const liveDiscovery = vi.hoisted(() => ({ empty: false }));
+vi.mock('../src/core/session-discovery.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/session-discovery.js')>();
+  return {
+    ...actual,
+    discoverAdoptableSessions: vi.fn((...args: Parameters<typeof actual.discoverAdoptableSessions>) =>
+      liveDiscovery.empty ? [] : actual.discoverAdoptableSessions(...args)),
+    discoverAdoptableSessionByTarget: vi.fn((...args: Parameters<typeof actual.discoverAdoptableSessionByTarget>) =>
+      liveDiscovery.empty ? undefined : actual.discoverAdoptableSessionByTarget(...args)),
+    excludeOwnedHerdrAdoptTargets: vi.fn((...args: Parameters<typeof actual.excludeOwnedHerdrAdoptTargets>) =>
+      liveDiscovery.empty ? args[0] : actual.excludeOwnedHerdrAdoptTargets(...args)),
+  };
+});
+
 vi.mock('../src/services/codex-app-threads.js', () => ({
   listCodexAppThreads: vi.fn(async () => []),
 }));
@@ -290,6 +306,7 @@ function flush(): Promise<void> {
 
 describe('Adopt card actions', () => {
   beforeEach(() => {
+    liveDiscovery.empty = false;
     vi.clearAllMocks();
     vi.mocked(getBot).mockReturnValue({
       config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
@@ -301,6 +318,9 @@ describe('Adopt card actions', () => {
     vi.mocked(getMessageDetail).mockResolvedValue({
       items: [{ chat_id: 'oc_chat', thread_id: 'omt_adopt_picker' }],
     });
+  });
+  afterEach(() => {
+    liveDiscovery.empty = false;
   });
 
   // ── Disconnect ──────────────────────────────────────────────────────────
@@ -465,15 +485,8 @@ describe('Adopt card actions', () => {
 
   describe('adopt_confirm (live)', () => {
     it('should show error when target CLI has exited', async () => {
-      // Mock discoverAdoptableSessions to return empty (target gone)
-      vi.doMock('../src/core/session-discovery.js', () => ({
-        discoverAdoptableSessions: vi.fn(() => []),
-        // 单 pane 快路径同样解析不到（pane 已经没了），card-handler 会回落全量扫描。
-        discoverAdoptableSessionByTarget: vi.fn(() => undefined),
-        excludeOwnedHerdrAdoptTargets: vi.fn((sessions: unknown[]) => sessions),
-        adoptTargetKey: vi.fn((s: any) => `tmux:${s.tmuxTarget}:${s.cliPid}`),
-        adoptTargetLabel: vi.fn(() => ''),
-      }));
+      // Force empty discovery to model a target that has exited.
+      liveDiscovery.empty = true;
 
       const ds = makeDaemonSession();
       const sessions = new Map<string, DaemonSession>();
@@ -495,18 +508,10 @@ describe('Adopt card actions', () => {
         { replyTarget: { mode: 'thread', rootMessageId: 'om_card_msg' } },
       );
       expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
-
-      vi.doUnmock('../src/core/session-discovery.js');
     });
 
     it('falls back to the legacy route when the picker placement probe fails', async () => {
-      vi.doMock('../src/core/session-discovery.js', () => ({
-        discoverAdoptableSessions: vi.fn(() => []),
-        discoverAdoptableSessionByTarget: vi.fn(() => undefined),
-        excludeOwnedHerdrAdoptTargets: vi.fn((sessions: unknown[]) => sessions),
-        adoptTargetKey: vi.fn((s: any) => `tmux:${s.tmuxTarget}:${s.cliPid}`),
-        adoptTargetLabel: vi.fn(() => ''),
-      }));
+      liveDiscovery.empty = true;
       vi.mocked(getMessageDetail).mockRejectedValueOnce(new Error('placement unavailable'));
       const sessions = new Map<string, DaemonSession>();
       sessions.set(sessionKey(ROOT_ID, APP_ID), makeDaemonSession());
@@ -518,18 +523,10 @@ describe('Adopt card actions', () => {
       expect(deps.sessionReply).toHaveBeenCalled();
       expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[5]).toBeUndefined();
       expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
-
-      vi.doUnmock('../src/core/session-discovery.js');
     });
 
     it('freezes a top-level picker confirmation to its trusted chat', async () => {
-      vi.doMock('../src/core/session-discovery.js', () => ({
-        discoverAdoptableSessions: vi.fn(() => []),
-        discoverAdoptableSessionByTarget: vi.fn(() => undefined),
-        excludeOwnedHerdrAdoptTargets: vi.fn((sessions: unknown[]) => sessions),
-        adoptTargetKey: vi.fn((s: any) => `tmux:${s.tmuxTarget}:${s.cliPid}`),
-        adoptTargetLabel: vi.fn(() => ''),
-      }));
+      liveDiscovery.empty = true;
       vi.mocked(getMessageDetail).mockResolvedValueOnce({ items: [{ chat_id: 'oc_chat' }] });
       const sessions = new Map<string, DaemonSession>();
       sessions.set(sessionKey(ROOT_ID, APP_ID), makeDaemonSession());
@@ -541,8 +538,6 @@ describe('Adopt card actions', () => {
       expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[5]).toEqual({
         replyTarget: { mode: 'plain', chatId: 'oc_chat' },
       });
-
-      vi.doUnmock('../src/core/session-discovery.js');
     });
 
     it('should return early when entry_key or rootId is missing', async () => {

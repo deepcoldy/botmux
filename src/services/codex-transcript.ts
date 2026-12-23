@@ -463,6 +463,10 @@ export interface CodexBridgeEvent {
    *  default. */
   terminalStatus?: 'completed' | 'failed' | 'ambiguous';
   terminalErrorCode?: string;
+  /** Explicit provider retryability for a failed terminal (e.g. Antigravity
+   *  native executor error). Undefined preserves the historical single-source
+   *  semantics for CLIs without a retryability classifier. */
+  terminalRetryable?: boolean;
   /** Safe, bounded user-facing detail extracted from a structured failure.
    *  Raw provider payloads stay in the rollout/Web terminal. */
   terminalErrorSummary?: string;

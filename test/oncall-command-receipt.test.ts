@@ -233,4 +233,14 @@ describe('isFileLockTimeoutError / oncallChatFailureReceipt', () => {
       t('cmd.oncall.unbind_failed', { reason: 'compile_aborted' }, 'zh'),
     );
   });
+
+  it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])(
+    'prototype-key code %s falls through to the generic failure receipt',
+    (code) => {
+      const err = new BotMemoryError(409, code);
+      expect(oncallChatFailureReceipt('bind', err, 'zh')).toBe(
+        t('cmd.oncall.bind_failed', { reason: code }, 'zh'),
+      );
+    },
+  );
 });

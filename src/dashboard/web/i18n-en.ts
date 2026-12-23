@@ -7928,7 +7928,7 @@ export const en: Record<keyof typeof zh, string> = {
   'promptCache.clearBot': 'Clear bot override',
   'promptCache.clearGlobal': 'Clear global setting',
   'settings.sectionProviderRecovery': 'Auto-continue after provider failures',
-  'settings.providerRecoveryNote': 'Claude Code bots only. When the model service fails transiently (5xx, dropped connection, no upstream account available…), whether Botmux has the CLI resume from where it stopped. Off by default: a failure then gets the failure card in the original topic (with a Retry button), showing the provider\'s recovery time when it gave one. A bot\'s own setting under Bot settings → Sessions takes precedence.',
+  'settings.providerRecoveryNote': 'For Claude Code and Antigravity bots. When the model service fails transiently (5xx, dropped connection, no upstream account available…), whether Botmux has the CLI resume from where it stopped. Off by default: a failure then gets the failure card in the original topic (with a Retry button), showing the provider\'s recovery time when it gave one. A bot\'s own setting under Bot settings → Sessions takes precedence.',
   'botDefaults.sectionProviderRecovery': 'Auto-continue after provider failures',
   'botDefaults.providerRecoveryNote': 'Overrides for this bot only: blank fields inherit Settings → Auto-continue after provider failures. Applies immediately: later failures follow the new setting; switching it off drops a pending continuation, which settles with a notice at its scheduled time.',
   'providerRecovery.enabled': 'Auto-continue',
