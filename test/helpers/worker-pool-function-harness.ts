@@ -19,6 +19,7 @@ import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
@@ -210,6 +211,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
+  if (key === 'codexAppSteerFields') return codexAppSteerFields;
   // The absorbed_reply success path retires a card commentary note once the
   // same text is delivered standalone. Source-sliced delivery harnesses use
   // minimal ds fixtures without commentary state; no-op the helper here (the

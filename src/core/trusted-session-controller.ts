@@ -1,3 +1,4 @@
+import { computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import type { TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';
@@ -32,9 +33,17 @@ export function codexAppFollowUpModeState(ds: DaemonSession, effectiveCliId?: st
   return { mode: groupLocked || preference?.mode === 'queue' ? 'queue' : 'steer', revision: preference?.revision ?? 0, groupLocked };
 }
 
-export function queuesOrdinaryCodexAppFollowUp(ds: DaemonSession | undefined): boolean {
-  return ds?.session.codexAppFollowUpMode?.mode === 'queue'
-    && codexAppFollowUpModeState(ds)?.mode === 'queue';
+/** Preserve the root's ability to receive steer independently of this input's
+ * default delivery. Group policy still overrides even explicit steer. */
+export function resolveThreadReplyCodexAppSteerPolicy(
+  ds: DaemonSession | undefined,
+  caller: TrustedCaller | undefined,
+  facts: Parameters<typeof computeCodexAppSteerable>[0],
+): ReturnType<typeof codexAppSteerFields> {
+  if ((ds && isSerialGroupInput(ds, caller)) || !computeCodexAppSteerable(facts)) return {};
+  if (facts.isForeignBot && facts.explicitBotSteer) return { codexAppSteerable: true };
+  return ds && codexAppFollowUpModeState(ds)?.mode === 'queue'
+    ? { codexAppReceiveSteer: true } : { codexAppSteerable: true };
 }
 
 /** Bot→bot input goes to the Queue: an inbound IM message from a foreign bot

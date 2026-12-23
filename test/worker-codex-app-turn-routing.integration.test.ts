@@ -314,6 +314,11 @@ function waitFor(
     }, timeoutMs);
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup();
+      // A fail-closed worker can emit its expected error and exit between polls.
+      if (predicate()) {
+        resolvePromise();
+        return;
+      }
       rejectPromise(new Error(`worker exited early (${code ?? signal})\n${logs.join('')}`));
     };
     const cleanup = () => {
@@ -1405,7 +1410,11 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally { await stopChild(child); }
   }, CASE_TIMEOUT_MS);
 
-  it.each(['steer', 'steer-429'])('settles only the last member of an ordered steer group with the real outcome (%s)', async behavior => {
+  it.each([
+    { behavior: 'steer', receiveOnly: false },
+    { behavior: 'steer-429', receiveOnly: false },
+    { behavior: 'steer', receiveOnly: true },
+  ])('settles only the last member of an ordered steer group ($behavior, receive-only root $receiveOnly)', async ({ behavior, receiveOnly }) => {
     // Blocking 1 end-to-end through the worker: two follow-ups steer into an open
     // turn/start (the `steer` fixture holds the turn open until the 2nd steer,
     // then completes). The worker must expand the one native completion into
@@ -1493,7 +1502,7 @@ describe('Codex App worker queued-turn attribution', () => {
       larkAppSecret: 'secret',
       turnId: 'om_sup_1',
       codexAppDispatchId: 'dispatch-sup-1',
-      codexAppSteerable: true,
+      ...(receiveOnly ? { codexAppReceiveSteer: true as const } : { codexAppSteerable: true as const }),
     };
 
     try {

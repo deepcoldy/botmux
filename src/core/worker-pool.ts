@@ -1,3 +1,4 @@
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -25228,6 +25229,7 @@ function acceptCodexAppDispatch(
     crossChatOrigin?: CodexAppDispatchLedgerEntry['crossChatOrigin'];
     queuedActivationToken?: string;
     codexAppSteerable?: true;
+    codexAppReceiveSteer?: true;
     linkRefMode?: 'observe' | 'enabled';
   },
   turnId: string | undefined,
@@ -25263,7 +25265,7 @@ function acceptCodexAppDispatch(
         : {}),
       ...(payload.crossChatOrigin ? { crossChatOrigin: payload.crossChatOrigin } : {}),
       deliverySink: codexAppDeliverySinkForTurn(ds, turnId, dispatchAttempt),
-      ...(payload.codexAppSteerable ? { codexAppSteerable: true } : {}),
+      ...codexAppSteerFields(payload),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(payload.linkRefMode ? { linkRefMode: payload.linkRefMode } : {}),
       content: payload.content,
@@ -26933,6 +26935,7 @@ function sendWorkerInputUnmetered(
      * Persisted on the accepted ledger entry and forwarded to the worker so the
      * serial runner may steer this turn into an active one. */
     codexAppSteerable?: true;
+    codexAppReceiveSteer?: true;
     /** Explicit Remote Runner in-turn steer authorization. */
     activeTurnSteer?: true;
     /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
@@ -27074,7 +27077,7 @@ function sendWorkerInputUnmetered(
           // R4-B1: freeze the admission-time steer authorization into the queued
           // tail's frozen payload so promote/repark/restore COPY it verbatim
           // (admission computed once; never re-inferred downstream).
-          ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+          ...codexAppSteerFields(opts),
           ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
           ...(trustedController ? { trustedController } : {}),
         },
@@ -27148,7 +27151,7 @@ function sendWorkerInputUnmetered(
         ? { replyTargetSenderIsBot: replyContext.replyTargetSenderIsBot }
         : {}),
       ...(replyContext.crossChatOrigin ? { crossChatOrigin: replyContext.crossChatOrigin } : {}),
-      ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+      ...codexAppSteerFields(opts),
       ...(admittedLinkRefs.mode === 'disabled'
         ? {}
         : { linkRefMode: admittedLinkRefs.mode }),
@@ -27228,7 +27231,7 @@ function sendWorkerInputUnmetered(
     ...(opts.dispatchAttempt !== undefined ? { dispatchAttempt: opts.dispatchAttempt } : {}),
     ...(opts.durablePrimaryInbox ? { durablePrimaryInbox: true } : {}),
     ...(codexAppDispatchId ? { codexAppDispatchId } : {}),
-    ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+    ...codexAppSteerFields(opts),
     ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
     ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.atMostOnce ? { atMostOnce: true } : {}),
@@ -27853,7 +27856,7 @@ export function promoteQueuedActivationTail(
     // R5-B1-2: preserve the frozen steer authorization onto the promoted
     // queuedActivationInput so the ensuing fork/accept-ledger COPY (below) sees
     // it. Only `=== true`; a missing/false tail head stays forced-serial.
-    ...(deliveryInput.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
+    ...codexAppSteerFields(deliveryInput),
     ...(deliveryInput.trustedCaller ? { trustedCaller: deliveryInput.trustedCaller } : {}),
     ...(deliveryInput.trustedController ? { trustedController: deliveryInput.trustedController } : {}),
   };
@@ -27918,7 +27921,7 @@ export function promoteQueuedActivationTail(
         // R4-B1: COPY the frozen steer authorization from the promoted tail
         // entry's payload onto the accept-ledger (admission computed once; never
         // re-inferred at promote time).
-        ...(exactInput.codexAppSteerable ? { codexAppSteerable: true } : {}),
+        ...codexAppSteerFields(exactInput),
         ...(admittedLinkRefs.mode !== 'disabled'
           ? { linkRefMode: admittedLinkRefs.mode }
           : {}),
@@ -28003,7 +28006,7 @@ export function promoteQueuedActivationTail(
       // last hop. Without it a promoted N+1 reaches a live worker with the daemon
       // ledger head steerable=true but the worker reservation false, so a
       // legitimate superseded settlement would be wrongly rejected.
-      ...(exactInput.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
+      ...codexAppSteerFields(exactInput),
       ...(exactInput.trustedCaller ? { trustedCaller: exactInput.trustedCaller } : {}),
       ...(exactInput.trustedController ? { trustedController: exactInput.trustedController } : {}),
       // Take the caller from the FROZEN promote record, not a live replyTargets
@@ -28203,7 +28206,7 @@ export function admitQueuedActivationTail(
       // R5-B1-2: preserve the frozen steer authorization across the tail rebuild
       // (only `=== true`, never truthy). Dropping it here silently un-authorized
       // every queued/opening turn — the strip point that defeated the R4 fix.
-      ...(frozenInput.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
+      ...codexAppSteerFields(frozenInput),
       ...(frozenInput.trustedCaller ? { trustedCaller: frozenInput.trustedCaller } : {}),
       ...(frozenInput.trustedController ? { trustedController: frozenInput.trustedController } : {}),
     },
@@ -29010,7 +29013,7 @@ function queueBehindPendingProtectedHttpEgressFork(
           ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
           ...(payload.localImages?.length ? { localImages: [...payload.localImages] } : {}),
           ...(payload.linkRefs ? { linkRefs: payload.linkRefs } : {}),
-          ...(payload.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
+          ...codexAppSteerFields(payload),
           ...(trustedCaller ? { trustedCaller } : {}),
           ...(trustedController ? { trustedController } : {}),
         },
@@ -30013,9 +30016,7 @@ function forkWorkerPrepared(
           : {}),
         ...(gatedDurablePrimaryInbox ? { durablePrimaryInbox: true as const } : {}),
         ...(gatedQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
-        ...(gatedPrompt.codexAppSteerable === true
-          ? { codexAppSteerable: true as const }
-          : {}),
+        ...codexAppSteerFields(gatedPrompt),
       });
     }
     logger.warn(
@@ -30060,7 +30061,7 @@ function forkWorkerPrepared(
         // authorization from OPTS, not the payload. A steerable opening/refork
         // rerouted through the transfer gate must carry the flag here too, or it
         // silently downgrades true → false like the direct-route branch did.
-        ...(gatedPrompt.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
+        ...codexAppSteerFields(gatedPrompt),
         // At-most-once (codex #818 P1-5): a keyed follow-up fork rerouted through
         // the transfer gate to sendWorkerInput must preserve atMostOnce, else the
         // replacement CLI's input is replayable and a crash after the daemon
@@ -30151,9 +30152,8 @@ function forkWorkerPrepared(
   // R4-B1: the frozen steer authorization rides on the CliTurnPayload (computed
   // once by the daemon at admission, COPIED here). A bare-string promptInput or a
   // system/recovery opening carries no flag ⇒ forced serial. Never re-inferred.
-  const initCodexAppSteerable = typeof promptInput === 'object'
-    && promptInput !== null
-    && promptInput.codexAppSteerable === true;
+  const initSteerPolicy = typeof promptInput === 'object' && promptInput !== null
+    ? codexAppSteerFields(promptInput) : {};
   let resume = false;
   let remoteResumeMode: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile' | undefined = opts.remoteResumeMode;
   let initTurnId: string | undefined;
@@ -30256,7 +30256,7 @@ function forkWorkerPrepared(
           ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
           // R5-B1-2: preserve the frozen steer authorization on the double-fork
           // staged tail entry (only `=== true`).
-          ...(initCodexAppSteerable ? { codexAppSteerable: true as const } : {}),
+          ...initSteerPolicy,
           ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
           ...(initTrustedController ? { trustedController: initTrustedController } : {}),
         },
@@ -30294,7 +30294,7 @@ function forkWorkerPrepared(
       // activation gate — e.g. only an unsettled ledger) must pass it through
       // opts too. The gate branch above already admits with the flag; this
       // sibling branch would otherwise silently downgrade true → false.
-      ...(initCodexAppSteerable ? { codexAppSteerable: true as const } : {}),
+      ...initSteerPolicy,
       ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
     });
     logger[routed ? 'info' : 'warn'](
@@ -30521,7 +30521,7 @@ function forkWorkerPrepared(
               ...(initDispatchAttempt !== undefined ? { dispatchAttempt: initDispatchAttempt } : {}),
               ...(initDurablePrimaryInbox ? { durablePrimaryInbox: true as const } : {}),
               ...(initQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
-              ...(initCodexAppSteerable ? { codexAppSteerable: true as const } : {}),
+              ...initSteerPolicy,
               ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
               ...(initAtMostOnce ? { atMostOnce: true as const } : {}),
             });
@@ -31574,7 +31574,7 @@ function forkWorkerPrepared(
       ...(promptPayload.linkRefs ? { linkRefs: promptPayload.linkRefs } : {}),
       // R4-B1: preserve the frozen steer authorization when re-parking N+1 behind
       // a recovery fork (COPY, never re-infer).
-      ...(initCodexAppSteerable ? { codexAppSteerable: true } : {}),
+      ...initSteerPolicy,
       ...(admittedOpeningLinkRefs.mode === 'disabled'
         ? {}
         : { linkRefMode: admittedOpeningLinkRefs.mode }),
@@ -31616,7 +31616,7 @@ function forkWorkerPrepared(
           // R4-B1: COPY the frozen steer authorization onto the fork's
           // accept-ledger entry so a recovered/opening first turn is steerable
           // exactly as the daemon admitted it (admission computed once; COPIED).
-          ...(initCodexAppSteerable ? { codexAppSteerable: true } : {}),
+          ...initSteerPolicy,
           ...(admittedOpeningLinkRefs.mode === 'disabled'
             ? {}
             : { linkRefMode: admittedOpeningLinkRefs.mode }),
@@ -32184,7 +32184,7 @@ function forkWorkerPrepared(
     // R4-B1: COPY the frozen steer authorization onto the first-turn init so the
     // worker can fold follow-ups into this opening turn (canSteer requires the
     // group root to be steerable). System/recovery openings carry no flag.
-    ...(initCodexAppSteerable ? { codexAppSteerable: true as const } : {}),
+    ...initSteerPolicy,
     ...(codexAppRecoveredDispatches.length > 0
       ? { codexAppRecoveredDispatches }
       : {}),
@@ -34681,7 +34681,7 @@ function setupWorkerHandlers(
             // doc_comment / suppressed / VC / legacy-undefined sinks remain
             // rejected exactly as before.
             const supersededSink = entry.deliverySink;
-            const supersededHeadOk = entry.codexAppSteerable === true
+            const supersededHeadOk = codexAppRootCanReceiveSteer(entry)
               && (supersededSink === 'lark'
                 || supersededSink === 'http_async'
                 || supersededSink === 'http_wait')
@@ -34692,7 +34692,7 @@ function setupWorkerHandlers(
               logger.warn(
                 `[${t}] Rejected steer_superseded for non-steerable/special/last head `
                 + `(turn ${msg.turnId.substring(0, 8)}, sink=${entry.deliverySink ?? 'legacy'}, `
-                + `steerable=${entry.codexAppSteerable === true}, successors=${preview.ledger.length})`,
+                + `steerable=${codexAppRootCanReceiveSteer(entry)}, successors=${preview.ledger.length})`,
               );
               acknowledge(false, 'superseded_head_not_authorized_sink_with_successor');
               return undefined;

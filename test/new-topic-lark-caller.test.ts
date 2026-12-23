@@ -98,7 +98,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     parsed:{messageId:turnId, senderType:'user', mentions:[], content:options.replaceOpening ? '' : 'new ticket'},
     codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
     substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
-    autoCreateSender:{openId:'ou_real_sender',type:'user'},codexAppSteerable:false,
+    autoCreateSender:{openId:'ou_real_sender',type:'user'},steerPolicy:{},
     autoCreateAcceptedInput:undefined,
     // The sliced newDs literal reads the hoisted `autoCreateTitle` local (shared
     // with createSession / currentTurnTitle / startAutoWorktreePending). The eval

@@ -22,7 +22,6 @@
  */
 export function computeCodexAppSteerable(facts: {
   humanSender: boolean;
-  queueHumanFollowUp?: boolean;
   adopted: boolean;
   isForeignBot: boolean;
   isBotSenderType: boolean;
@@ -43,8 +42,7 @@ export function computeCodexAppSteerable(facts: {
 }): boolean {
   const plainHuman = facts.humanSender
     && !facts.isForeignBot
-    && !facts.isBotSenderType
-    && !facts.queueHumanFollowUp;
+    && !facts.isBotSenderType;
   const foreignBotSteer = facts.isForeignBot
     && (facts.explicitBotSteer === true || facts.allowForeignBotSteer === true);
 
@@ -56,4 +54,15 @@ export function computeCodexAppSteerable(facts: {
     && !facts.vcMeetingReceiver
     && !facts.vcMeetingImTurnOrigin
     && !facts.crossChatFollowUp;
+}
+
+/** The old flag grants joining and receiving. A queued input acquires only the
+ * right to receive after becoming a root. Older workers safely see no grant. */
+export function codexAppSteerFields(input: { codexAppSteerable?: true; codexAppReceiveSteer?: true }) {
+  return input.codexAppReceiveSteer === true ? { codexAppReceiveSteer: true as const }
+    : input.codexAppSteerable === true ? { codexAppSteerable: true as const } : {};
+}
+
+export function codexAppRootCanReceiveSteer(input?: { codexAppSteerable?: true; codexAppReceiveSteer?: true }): boolean {
+  return input?.codexAppSteerable === true || input?.codexAppReceiveSteer === true;
 }

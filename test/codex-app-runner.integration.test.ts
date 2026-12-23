@@ -2510,12 +2510,13 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
   });
 
   it.each([
-    ['om_sr_root', 'om_sr_follow'],
+    ['om_sr_root', 'om_sr_follow', true],
+    ['om_sr_root', 'om_sr_follow', 'receive-only'],
     ['cct_next_step', 'om_sr_follow'],
     ['om_sr_root', 'cct_next_step'],
     ['codex-async-answer-legacy', 'om_sr_follow'],
     ['om_sr_root', 'trg_duty_original'],
-  ])('routes follow-ups during turn/start: %s → %s', async (rootTurnId, followId) => {
+  ] as const)('routes follow-ups during turn/start: %s → %s (root policy %s)', async (rootTurnId, followId, rootPolicy?: true | 'receive-only') => {
     // B1: the app-server may publish an exact-client `turn/started` before it
     // replies to `turn/start`. That exact match proves the canonical native id,
     // so a follow-up must be able to steer into the SAME turn during the pending
@@ -2541,7 +2542,8 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         replyTurnId,
         replyTurnId === rootTurnId && rootTurnId.startsWith('codex-async-answer-')
           ? codexAsyncAnswerSteerable({ answerer: 'ou_owner', originalAnswerer: 'ou_owner',
-            human: true, managedLark: true, cleanInputAccepted: true }) : true,
+            human: true, managedLark: true, cleanInputAccepted: true })
+          : replyTurnId === rootTurnId && rootPolicy === 'receive-only' ? { receiveOnly: true } : true,
       );
       harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
     };
@@ -2589,7 +2591,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
-  it('queues an ordinary follow-up without steer authorization behind a steerable native turn', async () => {
+  it.each([false, 'receive-only'] as const)('queues a %s follow-up behind a steerable native turn', async queuePolicy => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-follow-up-queue-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -2604,8 +2606,9 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     });
     const rootId = 'om_follow_up_root';
     const queuedId = 'om_follow_up_queued';
-    const send = (id: string, steerable: boolean) => harness.child.stdin.write(
-      `${CONTROL_PREFIX}${encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id, steerable)}\r`,
+    const send = (id: string, steerable: boolean | 'receive-only') => harness.child.stdin.write(
+      `${CONTROL_PREFIX}${encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
+        steerable === 'receive-only' ? { receiveOnly: true } : steerable)}\r`,
     );
     const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === rootId);
     const turnRequests = () => readRequests(logPath).filter(r => r.method === 'turn/start' || r.method === 'turn/steer');
@@ -2615,7 +2618,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       send(rootId, true);
       await waitFor(harness, () => targets().length > 0);
       const previousTargets = targets().length;
-      send(queuedId, false);
+      send(queuedId, queuePolicy);
       // The runner republishes the target after consuming the follow-up.
       await waitFor(harness, () => targets().length > previousTargets);
       expect(control.finals).toEqual([]);
