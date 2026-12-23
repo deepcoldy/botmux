@@ -234,6 +234,7 @@ export interface HistoryState {
   /** Daemon-only or otherwise cursor-less pages need one silent live revalidation. */
   needsRevalidate?: boolean;
   error?: string;
+  accessError?: { kind: 'sign-in'; loginUrl?: string } | { kind: 'forbidden' };
   staleHint?: { running: string; disk: string };
 }
 

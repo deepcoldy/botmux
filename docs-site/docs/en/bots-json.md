@@ -633,7 +633,7 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterSession` | off | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
-| `replyFooterCompact` | off | Compact footer: shorter branding and durations, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
+| `replyFooterCompact` | off | Compact footer: shorter branding, durations and reasoning effort (medium → med, minimal → min), waits use the ⏳ symbol, the session name or short session ID (with `replyFooterSession` on) comes first, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |
 
 - Turning the master switch off doesn't clear the individual settings; turning it back on restores them. If every part is off or empty, the footer and divider are left out entirely.

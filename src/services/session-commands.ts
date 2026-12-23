@@ -49,6 +49,12 @@ type DaemonCloseOptions = {
    * re-close of the already-closed row still reports `closed_with_residual`.
    */
   parkLocalResidual?: Session['mojoLocalResidual'];
+  /**
+   * Atomically park the legacy TMates retirement outbox as PART of the close,
+   * so "closed + pending user notice" survive a crash and are retried until the
+   * IM delivery is confirmed.
+   */
+  parkLegacyTMatesRetirement?: { remoteTaskIds?: readonly string[] };
   /** Riff cancellation completed before this transition; drop its retry handle. */
   clearRiffParentTaskId?: boolean;
   /**
@@ -251,6 +257,44 @@ function applyClose(row: Session, command: SessionCloseCommand, now: Date): Sess
   if (command.parkLocalResidual && row.mojoLocalResidual !== command.parkLocalResidual) {
     row.mojoLocalResidual = command.parkLocalResidual;
     changed = true;
+  }
+  // Atomic legacy TMates retirement: park the permanent remote residual and
+  // the pending notification together. Notification acknowledgement later
+  // clears only the latter. Existing ids/timestamps are merged idempotently.
+  if (command.parkLegacyTMatesRetirement) {
+    const remoteTaskIds = (command.parkLegacyTMatesRetirement.remoteTaskIds ?? [])
+      .map(id => id.trim()).filter((id, index, ids) => !!id && ids.indexOf(id) === index);
+    const existingResidual = row.legacyTMatesResidual;
+    const existingNotice = row.legacyTMatesRetirementNotice;
+    const residualTaskIds = [
+      ...(existingResidual?.remoteTaskIds ?? []),
+      ...(existingNotice?.remoteTaskIds ?? []),
+      ...(existingNotice?.remoteTaskId ? [existingNotice.remoteTaskId] : []),
+    ].filter((id, index, ids) => ids.indexOf(id) === index);
+    for (const id of remoteTaskIds) if (!residualTaskIds.includes(id)) residualTaskIds.push(id);
+    const nextResidual = {
+      ...(residualTaskIds.length ? { remoteTaskIds: residualTaskIds } : {}),
+      retiredAt: existingResidual?.retiredAt ?? existingNotice?.retiredAt ?? now.toISOString(),
+    };
+    if (JSON.stringify(existingResidual) !== JSON.stringify(nextResidual)) {
+      row.legacyTMatesResidual = nextResidual;
+      changed = true;
+    }
+
+    const noticeTaskIds = [
+      ...(existingNotice?.remoteTaskIds ?? []),
+      ...(existingNotice?.remoteTaskId ? [existingNotice.remoteTaskId] : []),
+    ].filter((id, index, ids) => ids.indexOf(id) === index);
+    for (const id of remoteTaskIds) if (!noticeTaskIds.includes(id)) noticeTaskIds.push(id);
+    const nextNotice = {
+      ...(noticeTaskIds.length ? { remoteTaskIds: noticeTaskIds } : {}),
+      noticePending: true as const,
+      retiredAt: existingNotice?.retiredAt ?? nextResidual.retiredAt,
+    };
+    if (JSON.stringify(existingNotice) !== JSON.stringify(nextNotice)) {
+      row.legacyTMatesRetirementNotice = nextNotice;
+      changed = true;
+    }
   }
   if (command.parkMojoLineage) {
     // Keep both ids when a different one was already parked: each is the only

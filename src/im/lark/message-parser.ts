@@ -18,6 +18,7 @@ import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
+import { isLabeledReplyFooterRecipients, isUnsignedReplyFooterLine, startsWithReplyFooterSessionName } from '../../services/reply-card-render.js';
 
 // Event data structure from WSClient im.message.receive_v1
 // sender is at data top-level, NOT inside data.message
@@ -1716,16 +1717,22 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
   // Pure carrier-only fallback footer (<font color='grey'>\u2063×12..14</font>).
   if (nodes.length === 0) return true;
 
+  // Session / timing / recipient footers, judged by the producer's own segment
+  // rules. Mentions may arrive as tags inside one text node or as at nodes.
+  const line = nodes.map(node => node.tag === 'at' ? ' <at id=_></at>' : typeof node.text === 'string' ? node.text : '').join('');
+  if (nodes[0].tag === 'text' && startsWithReplyFooterSessionName(line)) return true;
+  if (nodes.every(node => node.tag === 'text' || node.tag === 'at') && isUnsignedReplyFooterLine(line)) return true;
+
   // Single-text shapes (including B→A simplified Markdown flattening).
   if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
     const text = nodes[0].text.trim();
     if (/^(?:(?:✨\s*)?Powered by\s+)?\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)(?:\s*·\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\))?$/i.test(text)) {
       return true;
     }
-    if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
+    if (isLabeledReplyFooterRecipients(text)) {
       return true;
     }
-    if (/^(?:sid:\s*[A-Za-z0-9_-]+|⏱\s*\S.+|(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
+    if (/^(?:(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {
       return true;
     }
     return false;

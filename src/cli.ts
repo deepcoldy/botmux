@@ -18,6 +18,7 @@ import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PR
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
  *
@@ -78,7 +79,8 @@ import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptio
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -89,6 +91,7 @@ import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
 import { validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
+import { resumeFailureMessage } from './cli/resume-error.js';
 import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
@@ -291,9 +294,10 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
+import { groupContextReadState } from './services/group-context-settings-store.js';
+import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -481,7 +485,7 @@ import {
 } from './core/cross-principal-choice.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { type Brand, chatAppLink, larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
-import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
+import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, updateGlobalConfigBlock, globalConfigPath, type WorkerConfig } from './global-config.js';
 import { evaluateWorkerAdmission, formatMemoryBytes, readHostMemoryPressure } from './core/worker-budget.js';
 import { sessionScopeCapabilities } from './core/session-scope.js';
 import {
@@ -9773,30 +9777,7 @@ async function cmdResume(): Promise<void> {
     return;
   }
   const errCode = body?.error ?? `HTTP ${res.status}`;
-  if (errCode === 'anchor_occupied') {
-    const occ = body?.activeSessionId ? ` (占用者: ${body.activeSessionId.substring(0, 12)})` : '';
-    console.error(`❌ 当前话题已有新的活跃会话${occ}，无法 resume 旧会话。`);
-  } else if (errCode === 'not_closed') {
-    console.error('❌ 会话当前不是 closed 状态，无需 resume。');
-  } else if (errCode === 'not_found') {
-    console.error('❌ daemon 中找不到该会话（可能已被清理）。');
-  } else if (errCode === 'adopt_unsupported') {
-    console.error('❌ adopt 接管会话不支持 resume。');
-  } else if (errCode === 'deferred_unmaterialized') {
-    console.error('❌ 该静默定时轮次未创建话题，隐藏会话只保留审计记录，不能 resume。');
-  } else if (errCode === 'resume_cancelled') {
-    console.error('❌ 恢复过程中会话被关闭，本次 resume 已取消。');
-  } else if (errCode === 'workspace_retired') {
-    console.error('❌ 该会话的工作区已回收，无法恢复。请在有效工作区创建新会话。');
-  } else if (errCode === 'codex_unarchive_failed') {
-    console.error('❌ Codex 解除归档失败，会话保持 closed；请稍后重试恢复。');
-  } else if (errCode === 'resume_start_failed') {
-    console.error('❌ 远程后端恢复进程未能启动，会话已恢复为 closed；请稍后重试。');
-  } else if (errCode === 'resume_reconciliation_required') {
-    console.error('❌ 远程恢复启动失败，且无法证明已回到 closed；会话保持保护状态，请先重试关闭或检查远端状态。');
-  } else {
-    console.error(`❌ 恢复失败: ${errCode}`);
-  }
+  console.error(resumeFailureMessage(errCode, body));
   process.exit(1);
 }
 
@@ -12304,6 +12285,26 @@ async function readCurrentDashboardHistory(session: SessionData): Promise<Dashbo
   }
 }
 
+async function authorizeContextLookup(sid: string, chatId: string) {
+  const dataDir = resolveDataDir();
+  const origin = findAncestorSessionId();
+  const source = origin && origin !== sid ? await requireSessionById(origin) : undefined;
+  // The policy is group-wide, so a `--session-id` override to another session in
+  // the SAME chat carries no cross-group escalation. The guard keeps the target
+  // chat's first read as the revocation baseline and only adds a baseline for a
+  // genuinely cross-chat source (see context-lookup-guard).
+  const guard = createContextLookupGuard({
+    chatId,
+    sourceChatId: source?.chatId,
+    readState: id => groupContextReadState(id, dataDir),
+  });
+  if (guard.denied) {
+    console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
+    process.exit(1);
+  }
+  return guard;
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -12344,10 +12345,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
-  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
-    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
-    process.exit(1);
-  }
+  const lookup = await authorizeContextLookup(sid, s.chatId);
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12410,7 +12408,8 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12420,7 +12419,14 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the tail can squeeze all Dashboard items out, leaving Feishu only.
       const dashboardInWindow = Boolean(window?.dashboard.length);
       const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
-        expandMergeForward, resolveMergedCard: resolveMergedCardContent,
+        expandMergeForward: async (botId, messageId, parsed, numberer) => {
+          const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
+          if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
+          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          lookup.checkCurrent();
+          return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
+        },
+        resolveMergedCard: resolveMergedCardContent,
       });
       const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
@@ -12475,6 +12481,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
               : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
+      lookup.checkCurrent();
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
         sessionId: sid,
         appId,
@@ -12511,8 +12518,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
           });
           mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
         }
+        lookup.checkCurrent();
         console.log(JSON.stringify(mixedOutput, null, 2));
       } else {
+        lookup.checkCurrent();
         console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
       }
     });
@@ -12541,13 +12550,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
-  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
-    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
-    process.exit(1);
-  }
+  const lookup = await authorizeContextLookup(sid, quotedSession.chatId);
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
-  const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
+  const chatLocked = lookup.policy === 'on-demand' || remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
 
   const { getMessageDetail } = await import('./im/lark/client.js');
   const { expandMergeForward } = await import('./im/lark/merge-forward.js');
@@ -12560,15 +12566,20 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       downloadResources: async (resAppId, resMessageId, resources) => {
         const { downloadResources } = await import('./core/session-manager.js');
+        lookup.checkCurrent();
         // 个人助理模式：附件落在 owner 自己的桶
         return downloadResources(resAppId, resMessageId, resources, undefined, (quotedSession as any).assistantOwnerOpenId, 'shared');
       },
-      decorate: message => decorateSessionCliLinkRefResult({
-        sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
-      }),
-      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
+      decorate: message => {
+        lookup.checkCurrent();
+        return decorateSessionCliLinkRefResult({
+          sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
+        });
+      },
+      isChatBlocked: lookup.isChatBlocked,
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
+    lookup.checkCurrent();
     if (readOptions.batch) {
       console.log(JSON.stringify({ sessionId: sid, ...result, requestedCount: readOptions.messageIds.length,
         total: result.messages.length, incomplete: result.errors.length > 0 }, null, 2));
@@ -14784,6 +14795,17 @@ async function cmdSend(
   }
   const catchupAdvanced = preCatchupTurnId !== (originTurnId ?? currentTurnId)
     || preCatchupDispatchAttempt !== originDispatchAttempt;
+  // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
+  const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
+    dataDir: resolveDataDir(),
+    routerAppId: s.larkAppId,
+    turnId: currentTurnId ?? originTurnId,
+    targetChatId: overrideChatId ?? s.chatId,
+  });
+  if (finalOnlyGuardReason) {
+    console.error(`botmux send: 已抑制过期或已关闭 Super-Agent 完成事件的最终发送（${finalOnlyGuardReason}）`);
+    process.exit(0);
+  }
   // Snapshot mid-turn absorbed queued turns BEFORE any provider I/O so a
   // follow-up arriving/absorbed while Lark HTTP is in flight can never be
   // silently settled by a final formulated before it existed.
@@ -18772,6 +18794,7 @@ async function cmdSend(
                 sessionId: sid,
                 cliId,
                 planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -22627,8 +22650,10 @@ botmux create-group — 用一组机器人新建飞书群
   botmux create-group owner-notice [status|on|off]
 
   新群建好后，创建群的 bot 默认会 @ 群主发「群已创建，后续进展将在本群同步。」。
-  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群等）都不再发这条，
-  群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
+  私聊「每条消息建专属群」(p2pMode=group) 的建群开场消息默认也会 @ 发起人。
+  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群、私聊建专属群等）
+  都不再发 @ 提醒；专属群开场消息仍会发送（去掉 @ 标签的纯文本），并继续作为群内回复锚点，
+  不会把首轮回复锚回私聊。群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
   （on 会删掉这个键，回到默认）；下一次建群即生效，不用重启 daemon。不带参数 = status。
   文件沙盒内 status/on/off 均拒绝执行：那里的配置视图不代表宿主，写入也不持久。
   请在宿主终端执行，或使用 Dashboard「设置 → 群聊创建」。
@@ -25822,10 +25847,19 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
+
+// Compatibility shim for bots.json rows / cached wrappers that still invoke the
+// removed TMates runner. Fail loudly and non-zero with a migration instruction
+// instead of falling through to the generic help (which exited 0 and made the
+// remote-runner handshake report an opaque protocol error). This contains no
+// TMates protocol code.
 if (command === 'tmates-runner') {
-  logger.setSilent(true);
-  await (await import('./tmates-runner.js')).runTMates();
-  process.exit(0);
+  console.error(
+    'TMates Managed Agent 集成已在当前 botmux 版本移除，`botmux tmates-runner` 不再可用。\n'
+    + '请在 Bot 设置中把该 Bot 的 CLI 切换为其他适配器，并删除 wrapperCli 中的 `botmux tmates-runner` 与 TMATES_BOT_PROFILE 配置。\n'
+    + '若旧的 TMates 远端任务仍在运行，请前往 TMates 平台手动停止。',
+  );
+  process.exit(2);
 }
 
 let sendPreflight: SendPreflight | undefined;
@@ -26248,7 +26282,7 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
  */
 async function cmdVoiceSetup(args: string[]): Promise<void> {
   const sub = (args[0] ?? '').toLowerCase();
-  const { readGlobalConfig, mergeGlobalConfig } = await import('./global-config.js');
+  const { readGlobalConfig, updateGlobalConfigBlock } = await import('./global-config.js');
   const {
     DEFAULT_SAMI_SPEAKER,
     DEFAULT_OPENAI_SPEAKER,
@@ -26300,8 +26334,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       return;
     }
     if (asrSub === 'disable' || asrSub === 'off') {
-      const curVoice = readGlobalConfig().voice ?? {};
-      mergeGlobalConfig({ voice: { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any;
+      });
       console.log('✅ 已关闭语音识别（ASR）。重启 daemon 生效。');
       return;
     }
@@ -26317,7 +26355,6 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       const model = (await ask(rl, 'model（如 whisper-1）: ')).trim();
       if (!baseUrl || !model) { console.error('❌ baseUrl 和 model 必填，未写入。'); return; }
       const language = (await ask(rl, '语言提示（可选，如 zh，留空跳过）: ')).trim();
-      const curVoice = readGlobalConfig().voice ?? {};
       const asr: Record<string, any> = {
         enabled: true,
         baseUrl,
@@ -26325,7 +26362,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
         ...(apiKey ? { apiKey } : {}),
         ...(language ? { language } : {}),
       };
-      mergeGlobalConfig({ voice: { ...curVoice, asr } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr } as any;
+      });
       console.log('\n✅ 已写入 voice.asr 配置。`botmux restart` 后，发给机器人的语音消息会自动转写。');
       console.log('   查看：`botmux voice asr status`  关闭：`botmux voice asr disable`');
     } finally {
@@ -26398,8 +26440,15 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       voice.rate = value;
     } else if (rate && !Number.isNaN(Number(rate))) voice.rate = Number(rate);
 
-    const asr = readGlobalConfig().voice?.asr;
-    mergeGlobalConfig({ voice: { ...voice, ...(asr ? { asr } : {}) } });
+    updateGlobalConfigBlock('voice', (current) => {
+      const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+        ? current as Record<string, any>
+        : {};
+      // Carry the existing ASR block over; the interactive TTS setup replaces
+      // the rest of the voice block with the answers collected above.
+      const asr = curVoice.asr;
+      return { ...voice, ...(asr ? { asr } : {}) } as any;
+    });
     console.log('\n✅ 已写入 voice 配置。`botmux restart` 后，配了语音的机器人回复卡片底部会出现「🔊 语音总结」按钮。');
     console.log('   查看：`botmux voice status`  关闭：`botmux voice disable`');
 
@@ -26485,9 +26534,12 @@ function removePluginId(list: unknown, pluginId: string): string[] {
 }
 
 function updateGlobalPluginBinding(pluginId: string, enable: boolean): void {
-  const current = readGlobalConfig().plugins ?? [];
-  const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-  mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+  // Read the latest plugin id list inside the global config lock so a
+  // concurrent `botmux plugin enable/disable` cannot overwrite another id (#5997).
+  updateGlobalConfigBlock('plugins', (current) => {
+    const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+    return next.length > 0 ? next : null;
+  });
 }
 
 function failPluginDependency(error: unknown): never {

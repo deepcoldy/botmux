@@ -22,6 +22,22 @@ export const PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES = 38 * 1024 * 10
 export const PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES = 64 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_INBOUND_RESPONSE_MAX_BYTES = 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
+// Inbound chat commonly carries logs and source excerpts that exceed the
+// composer limit. The parser keeps the full text for dedup/signature/command
+// classification (the whole response stays byte-capped); this is the code-point
+// cap applied only to the model-facing prompt, truncating without splitting a
+// surrogate pair.
+export const PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH = 64_000;
+
+/** Cap model-bound text by Unicode code points; never split a surrogate pair. */
+export function truncateInboundTextForModel(
+  text: string,
+  maxCodePoints: number = PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+): string {
+  const codePoints = Array.from(text);
+  return codePoints.length > maxCodePoints ? codePoints.slice(0, maxCodePoints).join('') : text;
+}
+
 export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
@@ -563,6 +579,8 @@ export interface ImUserBridgeInboundPollResponse {
   cursor: string;
   self: ImUserBridgeInboundIdentity;
   messages: ImUserBridgeInboundMessage[];
+  /** Malformed entries isolated from this batch; never includes message content. */
+  droppedCount?: number;
 }
 
 export interface ImUserBridgeReactRequest {
@@ -972,8 +990,13 @@ export function parseImUserBridgeInboundMessage(
       || (record.chatType === 'p2p' ? record.chatMode !== 'direct' : record.chatMode === 'direct')) invalid();
   if (typeof record.isExternal !== 'boolean' || typeof record.hasAttachments !== 'boolean') invalid();
   if (typeof record.createdAtMs !== 'number' || !Number.isSafeInteger(record.createdAtMs) || record.createdAtMs <= 0) invalid();
-  if (typeof record.text !== 'string' || record.text.length > PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH
-      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(record.text)) invalid();
+  const rawText = record.text;
+  if (typeof rawText !== 'string'
+      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(rawText)) invalid();
+  // Keep the full text here: dedup fingerprints, owner-signature detection and
+  // pause/resume command classification must see the complete original. The
+  // model-facing prompt is capped separately by truncateInboundTextForModel().
+  const text = rawText as string;
   const rawSender = record.sender;
   if (!isPlainObject(rawSender) || typeof rawSender.isSelf !== 'boolean') invalid();
   const senderRecord = rawSender as Record<string, unknown>;
@@ -1014,7 +1037,7 @@ export function parseImUserBridgeInboundMessage(
     ...(threadId ? { threadId } : {}),
     sender: { ...senderIdentity!, senderType: senderType!, isSelf: senderRecord.isSelf as boolean },
     mentions,
-    text: record.text as string,
+    text,
     hasAttachments: record.hasAttachments as boolean,
     createdAtMs: record.createdAtMs as number,
   };
@@ -1061,12 +1084,24 @@ export function parseImUserBridgeInboundPollResponse(
       || raw.messages.length > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES) {
     throw new Error('invalid_plugin_im_user_bridge_inbound_response');
   }
+  const messages: ImUserBridgeInboundMessage[] = [];
+  let droppedCount = 0;
+  for (const message of raw.messages) {
+    try {
+      messages.push(parseImUserBridgeInboundMessage(message, secretsToRedact));
+    } catch {
+      // A malformed entry must not hold the batch cursor at the same poison
+      // message forever. Diagnostics stay numeric: never log untrusted content.
+      droppedCount += 1;
+    }
+  }
   return {
     ok: true,
     platform: expectedPlatform,
     cursor,
     self,
-    messages: raw.messages.map(message => parseImUserBridgeInboundMessage(message, secretsToRedact)),
+    messages,
+    ...(droppedCount > 0 ? { droppedCount } : {}),
   };
 }
 

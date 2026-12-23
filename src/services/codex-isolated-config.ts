@@ -316,7 +316,7 @@ export function hasReadableHostCodexAgents(path: string): boolean {
  *
  *   - codex only; custom local launchers (e.g. `codex-w`) are allowed under
  *     `sandbox: oncall` (where the OS sandbox denies host `~/.codex` fail-closed),
- *     while managed gateways (`aiden`/`ttadk`/`cjadk`/`tmates`) and unsandboxed
+ *     while managed gateways (`aiden`/`ttadk`/`cjadk`) and unsandboxed
  *     wrappers stay non-redirected;
  *   - codex is a LOCAL CLI. `resolvePairedSpawnBackendType` (run before every
  *     spawn, worker-pool.ts) maps a local CLI whose configured backend is a

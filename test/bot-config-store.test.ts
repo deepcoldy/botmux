@@ -438,6 +438,19 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.assistantGroupChat).not.toBe(true);
   });
 
+  it('sessionHistoryLinkInCard: the /botconfig catalog accepts the card workbench switch', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('sessionHistoryLinkInCard');
+    expect(spec).toMatchObject({ key: 'sessionHistoryLinkInCard', kind: 'boolean', effect: 'immediate' });
+    expect(spec?.clearable).toBe(false);
+    expect((await store.applyConfigField('app_default', spec!, true)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.sessionHistoryLinkInCard).toBe(true);
+    expect(readConfig().sessionHistoryLinkInCard).toBe(true);
+    expect((await store.applyConfigField('app_default', spec!, false)).ok).toBe(true);
+    expect(registry.getBot('app_default').config.sessionHistoryLinkInCard).toBeUndefined();
+    expect(readConfig().sessionHistoryLinkInCard).toBeUndefined();
+  });
+
   it('publishes recap revocation to live config before a queued card settlement', async () => {
     const { registry, store, awaySummaryFocusRevocation } = await loaded({ replyCardRecap: true });
     const { noteRecapCard, noteRecapTurnStarted } = await import('../src/core/turn-recap-state.js');
