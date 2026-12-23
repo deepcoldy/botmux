@@ -558,7 +558,10 @@ export class TurnSendLedger {
   }
 
   /** Resolve hashed filenames back to operator-facing session/turn identities. */
-  inspect(filter: { larkAppId?: string; sessionId?: string; turnId?: string } = {}): TurnSendLedgerInspection[] {
+  inspect(
+    filter: { larkAppId?: string; sessionId?: string; turnId?: string } = {},
+    options: { tolerateMissing?: boolean } = {},
+  ): TurnSendLedgerInspection[] {
     if (!existsSync(this.directory)) return [];
     const directoryStat = lstatSync(this.directory);
     if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) {
@@ -566,7 +569,10 @@ export class TurnSendLedger {
     }
     const records: TurnSendLedgerInspection[] = [];
     for (const path of this.recordPaths()) {
-      const record = this.readPath(path);
+      // A sweep running inside prune must not abort the whole round when a
+      // record is migrated or deleted after this enumeration snapshot.
+      const record = options.tolerateMissing ? this.readPathIfPresent(path) : this.readPath(path);
+      if (!record) continue;
       if (filter.larkAppId && record.larkAppId !== filter.larkAppId) continue;
       if (filter.sessionId && record.sessionId !== filter.sessionId) continue;
       if (filter.turnId && record.turnId !== filter.turnId) continue;
@@ -681,7 +687,8 @@ export class TurnSendLedger {
           // still visible (including a busy record retained by the first pass).
           // The target lock also prevents an older in-flight publication from
           // recovering into that empty window before this tombstone is removed.
-          const hasOlderCompleted = this.inspect({ larkAppId: record.larkAppId, sessionId: record.sessionId })
+          const hasOlderCompleted = this.inspect({ larkAppId: record.larkAppId, sessionId: record.sessionId },
+            { tolerateMissing: true })
             .some(candidate => candidate.state === 'completed'
               && candidate.turnId.startsWith(`${targetPrefix}:`)
               && candidate.deliveredAtMs <= rejected.rejectedAtMs);

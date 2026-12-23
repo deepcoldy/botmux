@@ -530,6 +530,31 @@ describe('TurnSendLedger', () => {
     }
   });
 
+  it('prune tolerates a vanished path in the rejection older-completed scan', async () => {
+    // The rejection-tombstone branch re-enumerates records via inspect() to
+    // check for an older completed body. A path that disappears in that
+    // snapshot window must not abort the whole prune round.
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    try {
+      const ledger = new TurnSendLedger(dataDir);
+      const rejectedKey = { ...key, turnId: 'schedule-result:rejected' };
+      const eventAtMs = Date.now();
+      await expect(ledger.execute(rejectedKey, 'final', 'rejected', async () => {
+        throw new Error('definite rejection');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: eventAtMs + 1 }))
+        .rejects.toThrow('definite rejection');
+      const rejectedPath = ledger.recordPath(rejectedKey);
+      const ghost = join(dirname(rejectedPath), 'ghost.json');
+      vi.spyOn(ledger as any, 'recordPaths').mockReturnValue([ghost, rejectedPath]);
+
+      const future = eventAtMs + 31 * 24 * 60 * 60_000;
+      await expect(ledger.pruneCompleted(future)).resolves.toEqual({ removed: 1, retained: 0 });
+      expect(existsSync(rejectedPath)).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('prunes expired scheduled rejection tombstones with their older completed receipts', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
     try {
