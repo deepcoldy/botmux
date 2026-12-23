@@ -707,7 +707,7 @@ import {
 } from './services/schedule-until-done.js';
 import { scanMultipleProjects } from './services/project-scanner.js';
 import { buildQuotaExhaustedCard, buildRepoSelectCard, buildStreamingCard, getCliDisplayName } from './im/lark/card-builder.js';
-import { publishTopicStartCard } from './im/lark/topic-start-card.js';
+import { publishTopicStartCard, topicStartCanChooseModel } from './im/lark/topic-start-card.js';
 import { codexServiceTierBadge } from './services/codex-service-tier.js';
 import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.js';
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
@@ -30926,6 +30926,11 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
   return cardMessageId;
 }
 
+function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  return ds.session.pendingRepoSetup?.requiresConfirmation === true
+    && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
+}
+
 function coldStartPassthroughCommands(larkAppId: string, cliId?: string): ReadonlySet<string> {
   const disabled = resolveBotDisabledPassthroughCommands(larkAppId);
   return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId, cliId).filter(c => !disabled.has(c)));
@@ -31718,9 +31723,9 @@ async function startInitialPassthroughSession(args: {
   const scanDirs = getProjectScanDirs(ds).filter(d => existsSync(d));
   const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, repoPickerScanOptions()) : [];
   let repoCardDegraded = false;
-  if (projects.length > 0) {
+  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
-    lastRepoScan.set(chatId, projects);
+    if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
     onDurablyAdmitted?.();
@@ -33637,15 +33642,18 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       prefetchedRepoProjects = scanDirs.length > 0
         ? scanMultipleProjects(scanDirs, 3, repoPickerScanOptions())
         : [];
-      if (prefetchedRepoProjects.length === 0 && !topicHeaderIdleStart) {
-        await sessionReply(
-          anchor,
-          tr('daemon.force_topic_ready', undefined, localeForBot(larkAppId)),
-          'text',
-          larkAppId,
-        );
-        return;
-      }
+    }
+  }
+
+  const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
+  if (bareTopicWithoutRepositories && forceTopic) {
+    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
+      cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
+    }
+    if (!canConfirm || !topicStartCanChooseModel({ larkAppId, session: { cliLaunchSnapshot } })) {
+      await sessionReply(anchor, tr('daemon.force_topic_ready', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      return;
     }
   }
 
@@ -33682,11 +33690,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     );
     return;
   }
-  // Bare `/t` headers skipped eager resolution above; reaching here means this
-  // path creates the Session (repo picker with projects, or a header carrying
-  // session state), so resolve the entry Agent exactly once now. The ready-only
-  // bare-`/t` returns (pinned cwd / no project) already exited without parsing it.
-  if (forceTopic && cliLaunchSnapshot === undefined && selfBotForHeader.config.feishuMentionAgent) {
+  // Resolve the entry Agent for bare `/t` reaching session creation. The empty
+  // repository case already resolved it to check model selection support.
+  if (!bareTopicWithoutRepositories && forceTopic && cliLaunchSnapshot === undefined && selfBotForHeader.config.feishuMentionAgent) {
     cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
   }
   const rootIdForStore = scope === 'thread' ? anchor : replyAnchorId;
@@ -33998,9 +34004,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
   }
   let repoCardPublished = false;
-  if (projects.length > 0) {
+  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
-    lastRepoScan.set(chatId, projects);
+    if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
     markIngressAdmitted(ctx);
@@ -37972,9 +37978,9 @@ async function handleThreadReplyAdmittedInner(
       projects = scanMultipleProjects(scanDirs2, 3, repoPickerScanOptions());
     }
     let repoCardPublished = false;
-    if (projects.length > 0) {
+    if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs)) {
       newDs.initialStartPending = false; // pendingRepo/card now owns buffering
-      lastRepoScan.set(autoCreateChatId, projects);
+      if (projects.length > 0) lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
       markIngressAdmitted(ctx);
       if (newDs.session.pendingRepoSetup?.requiresConfirmation) {

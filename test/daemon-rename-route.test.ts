@@ -101,6 +101,7 @@ const mocks = vi.hoisted(() => {
     discoverRolloutSessions: vi.fn(() => [] as any[]),
     discoverAntigravitySessions: vi.fn(() => [] as any[]),
     scanMultipleProjects: vi.fn(() => [] as any[]),
+    topicStartModelAvailable: true,
     getAvailableBots: vi.fn(async () => [] as any[]),
     downloadResources: vi.fn(async () => ({ attachments: [], needLogin: false })),
     runAutoWorktreeCommit: vi.fn(async (deps: any) => {
@@ -221,6 +222,15 @@ vi.mock('../src/services/default-worktree.js', async importOriginal => ({
 vi.mock('../src/im/lark/card-handler.js', async () => {
   const actual = await vi.importActual<any>('../src/im/lark/card-handler.js');
   return { ...actual, runAutoWorktreeCommit: mocks.runAutoWorktreeCommit };
+});
+
+vi.mock('../src/im/lark/topic-start-card.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/im/lark/topic-start-card.js')>();
+  return {
+    ...actual,
+    topicStartCanChooseModel: (...args: Parameters<typeof actual.topicStartCanChooseModel>) =>
+      mocks.topicStartModelAvailable && actual.topicStartCanChooseModel(...args),
+  };
 });
 
 vi.mock('../src/im/lark/identity-cache.js', async () => {
@@ -1098,7 +1108,7 @@ describe('/rename production routing — must not pre-create a session (review P
     mocks.getChatMode.mockResolvedValue('group');
     mocks.getChatNameAndMode.mockResolvedValue({ name: null, mode: 'group' });
     mocks.sessions.clear();
-    mocks.forkWorker.mockImplementation((ds: any, _input?: any, _resume?: any, opts?: any) => {
+    mocks.forkWorker.mockReset().mockImplementation((ds: any, _input?: any, _resume?: any, opts?: any) => {
       ds.worker = { killed: false, send: vi.fn() };
       opts?.onAdmission?.('accepted');
       return true;
@@ -1119,6 +1129,7 @@ describe('/rename production routing — must not pre-create a session (review P
       return { ok: true as const, outcome: 'closed' as const, alreadyClosed: true, known: false };
     });
     mocks.scanMultipleProjects.mockReturnValue([]);
+    mocks.topicStartModelAvailable = true;
     mocks.discoverAdoptableSessions.mockReturnValue([]);
     mocks.discoverAdoptableZellijSessions.mockReturnValue([]);
     mocks.discoverClaudeFamilySessions.mockReturnValue([]);
@@ -2434,11 +2445,11 @@ describe('/rename production routing — must not pre-create a session (review P
     });
   });
 
-  it('no pinned cwd + no projects + bare `/t` waits without creating an empty Session', async () => {
+  it('bare `/t` waits without creating a session when neither repositories nor model selection are available', async () => {
     const bot = registerBot({
       larkAppId: APP,
       larkAppSecret: 's',
-      cliId: 'codex',
+      cliId: 'dsh-tui',
       allowedUsers: [OWNER],
       workingDirs: ['/tmp'],
       disableStreamingCard: true,
@@ -2884,6 +2895,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('card-off no-project fallback + `/t /goal ...` seeds the thread before the initial raw fork', async () => {
+    mocks.topicStartModelAvailable = false;
     const bot = registerBot({
       larkAppId: APP,
       larkAppSecret: 's',
@@ -3430,6 +3442,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('new topic: passes the accepted Lark message id into the first worker', async () => {
+    getBot(APP).config.defaultWorkingDir = '/tmp';
     process.env.BOTMUX_WORKFLOW_ENABLED = 'true';
     try {
       await handleNewTopic(
@@ -3809,6 +3822,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('keeps the no-project text fallback gated until its queued activation ACK', async () => {
+    mocks.topicStartModelAvailable = false;
     const anchor = 'om_no_project_text_cutpoint';
     const openingToken = 'token-no-project-text';
     const send = vi.fn();
@@ -3871,6 +3885,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('keeps the no-project raw fallback gated through raw text-to-Enter ACK', async () => {
+    mocks.topicStartModelAvailable = false;
     const anchor = 'om_no_project_raw_cutpoint';
     const openingToken = 'token-no-project-raw';
     const rawOpening = '/goal OPENING_RAW_N';
@@ -3937,6 +3952,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('wakes a startup-circuited raw activation on new input without releasing its ACK gate', async () => {
+    mocks.topicStartModelAvailable = false;
     const anchor = 'om_raw_circuit_recovery';
     const raw = '/goal OPENING_RAW_N';
     const token = 'raw-circuit-token';

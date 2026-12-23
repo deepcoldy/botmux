@@ -21,13 +21,17 @@ import { sanitizeCardModelLabel, sessionModelPickerData, truncateUtf8Bytes } fro
 export const TOPIC_START_ACTION = 'topic_start_submit';
 export const TOPIC_START_DEFAULT = '__default__';
 
-export function topicStartModelTarget(ds: DaemonSession) {
+type TopicStartModelSession = Pick<DaemonSession, 'larkAppId' | 'initConfig'> & {
+  session: Pick<DaemonSession['session'], 'cliId' | 'cliLaunchSnapshot' | 'backendType' | 'dispatchLaunchSpec'>;
+};
+
+export function topicStartModelTarget(ds: TopicStartModelSession) {
   const bot = getBot(ds.larkAppId).config;
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.cliId;
   return { cliId, backendType: plannedOpeningBackendType(ds, cliId, bot) };
 }
 
-export function topicStartCanChooseModel(ds: DaemonSession): boolean {
+export function topicStartCanChooseModel(ds: TopicStartModelSession): boolean {
   const bot = getBot(ds.larkAppId).config;
   const target = topicStartModelTarget(ds);
   return !ds.session.dispatchLaunchSpec && modelPinMatchesCli({ ...ds.session, cliId: target.cliId }, bot)
@@ -56,10 +60,11 @@ export function buildTopicStartCard(options: {
     .filter(p => Buffer.byteLength(p.path) <= 512)
     .slice(0, limit)
     .map(p => ({ text: plainText(truncateUtf8Bytes(`${p.name} (${p.branch})`, 100)), value: p.path }));
-  const directories = [
-    ...(defaultDir ? [{ text: plainText(t('card.topic_start.default_dir', { path: truncateUtf8Bytes(defaultDir, 100) }, loc)), value: TOPIC_START_DEFAULT }] : []),
-    ...repoOptions(projects, defaultDir ? 49 : 50),
-  ];
+  const defaultDirectory = defaultDir
+    ? { text: plainText(t('card.topic_start.default_dir', { path: truncateUtf8Bytes(defaultDir, 100) }, loc)), value: TOPIC_START_DEFAULT }
+    : undefined;
+  const repositoryOptions = repoOptions(projects, defaultDirectory ? 49 : 50);
+  const directories = defaultDirectory ? [defaultDirectory, ...repositoryOptions] : repositoryOptions;
   const worktrees = repoOptions(projects.filter(p => p.type === 'repo'), 50);
   const models = limitModelOptions(options.models ?? [], options.pinnedModel, true);
   const modelLabel = topicStartInheritedModelLabel(options.pinnedModel, loc);
@@ -80,8 +85,9 @@ export function buildTopicStartCard(options: {
   });
   const manualPath = selectedPath && !directories.some(option => option.value === selectedPath) ? selectedPath : undefined;
   const elements = [
-    ...(directories.length ? [select('topic_start_repo', t('card.topic_start.choose_repo', undefined, loc), directories,
-      selectedPath && !manualPath ? selectedPath : defaultDir ? TOPIC_START_DEFAULT : undefined)] : []),
+    ...(repositoryOptions.length ? [select('topic_start_repo', t('card.topic_start.choose_repo', undefined, loc), directories,
+      selectedPath && !manualPath ? selectedPath : defaultDirectory?.value)]
+      : defaultDirectory ? [{ tag: 'div', text: defaultDirectory.text }] : []),
     {
       tag: 'input', name: 'topic_start_path', width: 'fill',
       placeholder: plainText(t('card.topic_start.manual_path', undefined, loc)),

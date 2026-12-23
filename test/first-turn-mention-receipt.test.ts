@@ -224,6 +224,8 @@ function wireFirstFork(): { ds: DaemonSession; turnId: string } {
 }
 
 async function startFirstTurn(data: any, ctx: any): Promise<{ ds: DaemonSession; turnId: string }> {
+  // These cases exercise the immediate opening, which uses a fixed workspace.
+  getBot(APP).config.defaultWorkingDir = '/tmp';
   await handleNewTopic(data, ctx);
   return wireFirstFork();
 }
