@@ -191,8 +191,10 @@ async function writeNcaInput(pty: PtyHandle, content: string): ReturnType<CliAda
     const matches = findOwnedNcaTranscripts(pid).flatMap(({ id, path }) => {
       const before = statSync(path, { throwIfNoEntry: false });
       const drained = drainNcaTranscript(path, offsets.get(path) ?? 0);
-      const admission = drained.events.find(event =>
-        event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText);
+      // A rebuild may re-stamp copied rows to rebuild time. File order, not the
+      // first timestamp-eligible row, identifies this submit's latest admission.
+      const admission = drained.events.filter(event =>
+        event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText).at(-1);
       if (!admission) return [];
       // A v2 admission carries its committed group's first byte. Unlike a
       // pre-write stat, this remains valid when the rebuilt file appeared (or
