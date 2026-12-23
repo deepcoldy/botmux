@@ -60,6 +60,7 @@ export const SEND_FLAG_SPECS: readonly SendFlagSpec[] = [
   { names: ['--reply-to'], kind: 'value' },
   { names: ['--as'], kind: 'value' },
   { names: ['--plugin-card-action'], kind: 'value' },
+  { names: ['--footer-extra'], kind: 'value' },
   { names: ['--completion-proposal-file'], kind: 'value' },
   { names: ['--session-id'], kind: 'value' },
 ];

@@ -207,13 +207,48 @@ describe('reply footer preference persistence', () => {
     expect(render()).not.toContain(consoleUrl);
   });
 
+  it('persists replyFooterTokens and replyFooterTemplate sparsely across Dashboard, /botconfig, registry reloads and env', async () => {
+    writeConfig({ brandLabel: 'MY BOT' });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(store.getBotCardPrefs('app_default').replyFooterTokens).toBe(false);
+    expect(store.getBotCardPrefs('app_default').replyFooterTemplate).toBeUndefined();
+
+    const tpl = '{model} · {cost} · {tokensRaw} (缓存 {cacheHitPct}) · {waiting} · {duration} · {extra}';
+    await store.updateBotCardPrefs('app_default', {
+      replyFooterTokens: true,
+      replyFooterTemplate: tpl,
+    });
+    expect(readConfig().replyFooterTokens).toBe(true);
+    expect(readConfig().replyFooterTemplate).toBe(tpl);
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.resolveReplyFooterPreferences('app_default')).toEqual({
+      replyFooterTokens: true,
+      replyFooterTemplate: tpl,
+    });
+
+    const tplSpec = botConfigStore.findConfigField('replyFooterTemplate')!;
+    expect(tplSpec.kind).toBe('string');
+    expect(botConfigStore.coerceConfigValue(tplSpec, 'x'.repeat(300))).toEqual({ ok: false, reason: 'invalid_reply_footer_template' });
+    expect(botConfigStore.coerceConfigValue(tplSpec, '{model} | {cost}')).toEqual({
+      ok: true,
+      value: '{model} | {cost}',
+    });
+    await botConfigStore.applyConfigField('app_default', tplSpec, null);
+    expect(readConfig()).not.toHaveProperty('replyFooterTemplate');
+    expect(registry.resolveReplyFooterPreferences('app_default').replyFooterTemplate).toBeUndefined();
+
+    await store.updateBotCardPrefs('app_default', { replyFooterTokens: false });
+    expect(readConfig()).not.toHaveProperty('replyFooterTokens');
+  });
+
   it('uses own-bot env only when config is unavailable and ignores other bot identities', async () => {
     const { registry } = await freshModules();
     process.env.BOTMUX_LARK_APP_ID = 'own-app';
     writeFileSync(configPath, '{invalid');
-    process.env.BOTMUX_REPLY_FOOTER = JSON.stringify({ replyFooterSession: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, unexpected: false });
+    process.env.BOTMUX_REPLY_FOOTER = JSON.stringify({ replyFooterSession: true, replyFooterTokens: true, replyFooterTemplate: '{model} · {cost}', replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, unexpected: false });
     try {
-      expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({ replyFooterSession: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false });
+      expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({ replyFooterSession: true, replyFooterTokens: true, replyFooterTemplate: '{model} · {cost}', replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false });
       expect(registry.resolveReplyFooterPreferences('other-app')).toEqual({});
       process.env.BOTMUX_REPLY_FOOTER = '{invalid';
       expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({});

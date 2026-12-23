@@ -115,6 +115,7 @@ import {
 } from '../core/card-action-ack.js';
 import { MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS } from './settled-reply-card-process.js';
 import { normalizeClaudeAdvisorButtonModel, parseHiddenStreamingCardButtonsInput, parseStreamingCardCommandButtonsConfig } from '../im/lark/streaming-card-buttons.js';
+import { normalizeReplyFooterTemplate, REPLY_FOOTER_TEMPLATE_MAX_CHARS } from './reply-footer.js';
 import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import {
@@ -201,6 +202,8 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyFooterModel', configKey: 'replyFooterModel', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚模型信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
+  { key: 'replyFooterTokens', configKey: 'replyFooterTokens', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话累计 token 消耗与缓存命中率 on|off（默认 off）；与 usageDisplay 独立，不泄露上下文占用或账号额度' },
+  { key: 'replyFooterTemplate', configKey: 'replyFooterTemplate', kind: 'string', effect: 'immediate', clearable: true, maxLen: REPLY_FOOTER_TEMPLATE_MAX_CHARS, hint: '自定义回复页脚模板（≤256 字符），支持占位符 {model} {cost} {tokens} {tokensRaw} {inputTokens} {outputTokens} {cacheHit} {cacheHitPct} {context} {quota} {credits} {extension} {waiting} {duration} {timing} {usage} {session} {brand} {console} {extra}；空值段与空括号自动折叠，收件人固定在末尾；unset 恢复默认' },
   { key: 'replyFooterRecipients', configKey: 'replyFooterRecipients', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚收件人及其 @ 通知 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话名，没有会话名时显示会话 ID 前 8 位 on|off（默认 off）' },
   { key: 'replyFooterVoice', configKey: 'replyFooterVoice', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚语音总结按钮 on|off（默认 on）；总开关关闭时保留各信息块配置' },
@@ -1767,7 +1770,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_reply_footer_template' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1854,6 +1857,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   if (spec.configKey === 'claudeAdvisorButtonModel') {
     const model = normalizeClaudeAdvisorButtonModel(s);
     return model ? { ok: true, value: model } : { ok: false, reason: 'invalid_claude_advisor_button_model' };
+  }
+  if (spec.configKey === 'replyFooterTemplate') {
+    const template = normalizeReplyFooterTemplate(s);
+    return template ? { ok: true, value: template } : { ok: false, reason: 'invalid_reply_footer_template' };
   }
   if (spec.configKey === 'env') {
     // JSON object, `{"env":{...}}` settings snippet, or dotenv/shell lines (see

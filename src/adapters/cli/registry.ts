@@ -452,6 +452,27 @@ export function resolveEffectiveCliId(
   return (cliId === 'dsh' && dshRuntime === 'tui' ? 'dsh-tui' : cliId) as CliId;
 }
 
+/**
+ * Whether the session runs the headless dsh **official** JSON-RPC runner
+ * (`src/dsh-runner.ts`). That runner auto-captures the turn's final text and
+ * delivers it to the chat itself (its first-turn `<botmux_identity>` forbids
+ * `botmux send`), so prompt envelopes must not demand the explicit
+ * `botmux send --response-kind final` reminder — the same runner-auto-delivery
+ * caliber as codex-app.
+ *
+ * The PTY-driven `dsh-tui` variant (`dshRuntime: 'tui'`, effective id
+ * `dsh-tui`) is an ordinary send-mode PTY CLI and must keep the standard
+ * reminder. An undefined/unknown runtime is the official default
+ * (`normalizeDshRuntime` collapses bad values to undefined). Passing the
+ * already-resolved `dsh-tui` id also returns false.
+ */
+export function isDshOfficialRunnerCliId(
+  cliId: string | null | undefined,
+  dshRuntime?: 'official' | 'tui',
+): boolean {
+  return cliId === 'dsh' && dshRuntime !== 'tui';
+}
+
 /** Synchronous version for use in worker process. */
 export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): CliAdapter {
   switch (id.toLowerCase() as CliId) {

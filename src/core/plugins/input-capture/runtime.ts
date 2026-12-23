@@ -53,6 +53,15 @@ function terminalCaptureRejection(
 ): InputCaptureTerminalRejection {
   return new InputCaptureTerminalRejection(code);
 }
+
+/**
+ * 飞书 `create_time`（飞书时钟）与 `binding.createdAt`（本机时钟）允许的偏差上界。
+ * 两端不是同一时钟：NTP 正常同步的主机偏差远小于此，容器 / 虚机或探测到的秒级偏移
+ * 也落在其中。留 5s 裕量，避免「提问登记后立刻回答」被一秒级时钟差误判成登记前旧话；
+ * 补收要拦的旧话通常来自数分钟的停机窗口，远超该裕量。超出裕量仍按旧话拒绝。
+ */
+export const INPUT_CAPTURE_CLOCK_SKEW_MS = 5_000;
+
 const valid = (s: unknown, max = 200): s is string => typeof s === 'string'
   && !!s.trim() && s.length <= max && !/[\u0000-\u001f\u007f]/.test(s);
 const validThread = (s: unknown): s is string => typeof s === 'string' && /^omt_[A-Za-z0-9_-]{1,196}$/.test(s);
@@ -206,7 +215,9 @@ export function createInputCaptureRuntime(options: InputCaptureOptions) {
       return bindings[0]?.anchor;
     },
     capture(event: { messageId: string; chatId: string; anchor: string; senderOpenId: string; threadId?: string;
-      memberUnionId?: string; text: string; attachments?: CaptureAttachment[]; botSender: boolean }): boolean {
+      memberUnionId?: string; text: string; attachments?: CaptureAttachment[]; botSender: boolean;
+      /** 消息的发送时间（毫秒）。补收和重推会把旧消息送到登记之后。 */
+      sentAt?: number }): boolean {
       if (event.botSender || !valid(event.messageId) || !valid(event.senderOpenId)
         || event.threadId !== undefined && (!validThread(event.threadId) || !event.anchor.startsWith('om_'))
         || typeof event.text !== 'string' || !event.text.trim() && !event.attachments?.length) return false;
@@ -228,6 +239,12 @@ export function createInputCaptureRuntime(options: InputCaptureOptions) {
       const binding = state.bindings.find(b => b.active && b.chatId === event.chatId
         && b.anchor === event.anchor && b.ownerOpenId === event.senderOpenId);
       if (!binding) return false;
+      // 提问登记之前说的话不是它的回答，按普通消息处理。两端时钟可能有秒级偏差，
+      // 加有界裕量，避免登记后即刻回答被误杀；NaN（缺时间戳）方向为不拦截。
+      const registeredAt = Date.parse(binding.createdAt);
+      if (event.sentAt !== undefined && Number.isFinite(event.sentAt)
+        && Number.isFinite(registeredAt)
+        && event.sentAt + INPUT_CAPTURE_CLOCK_SKEW_MS < registeredAt) return false;
       if (event.attachments?.length && !binding.captureAttachments) return false;
       const attachments = parseCaptureAttachments(event.attachments);
       // Once a binding owns a route, invalidated authority must not turn it into
