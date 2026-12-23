@@ -221,7 +221,7 @@ import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, 
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
-import { t, localeForBot, type Locale } from '../i18n/index.js';
+import { t, localeForBot, promptOverride, type Locale } from '../i18n/index.js';
 import { agentManagedNoteSuffix } from '../services/agent-managed-config-note.js';
 import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
@@ -10801,7 +10801,10 @@ export async function startAntigravitySharedConversationSession(
     return;
   }
   if (switched.status === 'pending') {
-    await sessionReply(switched.anchor, switched.message);
+    // Owner-specific guard wording is the default; an explicit customization of
+    // the legacy keyed refusal still wins, matching the old t() priority.
+    const legacyOverride = promptOverride('cmd.antigravity_shared_adopt.pending_mutation', loc);
+    await sessionReply(switched.anchor, legacyOverride ?? switched.message);
     return;
   }
   if (switched.status === 'source_changed') {

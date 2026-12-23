@@ -63,6 +63,7 @@ vi.mock('../src/i18n/index.js', () => {
     localeForBot: () => locale,
     setBotLookup: () => {},
     setPromptOverrideResolver: () => {},
+    promptOverride: () => undefined,
     runWithPromptPreview: <T,>(_context: unknown, fn: () => T) => fn(),
     // Reply assertions use semantic keys, not user-visible wording.
     t: (key: string, params?: Record<string, string | number>) => JSON.stringify({ key, params: params ?? {} }),

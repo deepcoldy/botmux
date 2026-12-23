@@ -425,8 +425,12 @@ describe('sessionMutationBlockedMessage', () => {
     expect(codexApp).toContain('Codex App');
 
     const neutral = sessionMutationBlockedMessage(session(), action, 'en');
-    expect(neutral).toBe(
-      'This session still has an unsettled turn, so it cannot switch to an Antigravity shared conversation yet. Wait for the current turn to finish or close the session first.',
-    );
+    // Semantic assertions: the neutral default must name the unsettled turn,
+    // the action verb and the close/finish guidance without pinning a sentence.
+    expect(neutral).toContain('unsettled turn');
+    expect(neutral).toContain('cannot switch to an Antigravity shared conversation yet');
+    expect(neutral).toContain('Wait for the current turn to finish');
+    expect(neutral).toContain('close the session first');
+    expect(neutral).not.toMatch(/[一-鿿]/);
   });
 });
