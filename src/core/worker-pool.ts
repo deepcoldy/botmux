@@ -46347,7 +46347,7 @@ async function deliverFinalOutputWithOutputControl(
   ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>, t: string,
   control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
 ): Promise<OutputReceipt | undefined> {
-  const dispatch = async (reusedPublication = false): Promise<OutputReceipt | undefined> => {
+  const dispatch = async (): Promise<OutputReceipt | undefined> => {
     const finish = beginFinalOutputDelivery(ds, msg.turnId);
     let frozenInitiator: ZeroPromptFinalInitiator | undefined;
     if (control.record.sink.kind === 'im' && sessionPromptInjection(ds) === 'none') {
@@ -46365,7 +46365,7 @@ async function deliverFinalOutputWithOutputControl(
         if (withdrawn) { reject(withdrawn); return; }
         resolve(ok ? { status: control.rejectedReason ? 'suppressed' : messageId || control.record.sink.kind === 'doc' ? 'delivered' : control.record.sink.kind === 'http' ? 'captured' : 'suppressed', ...(messageId ? { messageId } : {}), ...(control.rejectedReason ? { owner: `rejected:${control.rejectedReason}` } : {}) } : undefined);
       }, control.owns, target, undefined, frozenInitiator,
-        reusedPublication ? { omitImages: false, hadUncertainCardAttempt: true } : undefined,
+        control.reusedPublication ? { omitImages: false, hadUncertainCardAttempt: true } : undefined,
         undefined, control); }
       catch (error) { finish(); reject(error); }
     });
@@ -46377,7 +46377,8 @@ async function deliverFinalOutputWithOutputControl(
   const publication = await ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
     'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
-      receipt = await dispatch(execContext?.reusedPublication === true);
+      control.reusedPublication = execContext?.reusedPublication === true;
+      receipt = await dispatch();
       if (!receipt?.messageId) throw new Error('output_publication_unconfirmed');
       return receipt.messageId;
     }, { fenced: true, providerUuid: msg.codexAppSettlement ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50) : bridgeFinalOutputUuid(ds, msg), reuseExistingFinal: true,

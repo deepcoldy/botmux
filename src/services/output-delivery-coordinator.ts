@@ -10,6 +10,7 @@ export class OutputDeliveryTerminalError extends Error {
 export interface OutputDeliveryControl {
   record: OutputDeliveryRecord;
   publicationUuid?: string;
+  reusedPublication?: boolean;
   rejectedReason?: string;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
   readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
