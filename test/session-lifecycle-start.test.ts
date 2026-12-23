@@ -176,10 +176,14 @@ vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', re
   loadKnownBotOpenIdsForApp: vi.fn(() => new Set<string>()),
 }));
 
+const sessionDataDirOverride = vi.hoisted(() => ({ value: undefined as string | undefined }));
 vi.mock('../src/config.js', () => ({
   config: {
     web: { externalHost: 'localhost' },
-    session: { dataDir: '/tmp/test-sessions' },
+    session: {
+      get dataDir() { return sessionDataDirOverride.value ?? SESSION_DATA_DIR; },
+      set dataDir(value: string) { sessionDataDirOverride.value = value; },
+    },
     daemon: { backendType: 'tmux', cliId: 'codex' },
   },
 }));
@@ -394,7 +398,11 @@ if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
 // back to $HOME), and a fixed path like `/repo` exists on some hosts but not on
 // CI, which is how a missing-directory failure once hid behind a green local run.
 const REPO = mkdtempSync(join(tmpdir(), 'botmux-lifecycle-repo-'));
-afterAll(() => { rmSync(REPO, { recursive: true, force: true }); });
+const SESSION_DATA_DIR = mkdtempSync(join(tmpdir(), 'botmux-lifecycle-data-'));
+afterAll(() => {
+  rmSync(REPO, { recursive: true, force: true });
+  rmSync(SESSION_DATA_DIR, { recursive: true, force: true });
+});
 
 function makeFakeWorker() {
   const worker = new EventEmitter() as any;
@@ -1267,6 +1275,9 @@ beforeEach(() => {
   vi.mocked(sessionStore.updateSessionPid).mockImplementation(() => undefined);
   tmuxProbeMock.mockReturnValue('exists');
   __testOnly_resetOrdinaryImDeliveries();
+  config.session.dataDir = SESSION_DATA_DIR;
+  rmSync(config.session.dataDir, { recursive: true, force: true });
+  mkdirSync(config.session.dataDir, { recursive: true, mode: 0o700 });
   __testOnly_resetBytedcliWorkerRetirement();
   vi.mocked(getBot).mockImplementation(() => defaultBot());
   __testOnly_resetSessionLifecycleHooks();
@@ -6323,7 +6334,10 @@ describe('TraeX task continuation', () => {
     setActiveSessionsRegistry(new Map([['om_root::app_test', ds]]));
 
     expect(ensureReadonlyTaskContinuationAttached(ds)).toBe(true);
-    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let pump = 0; pump < 3 && sessionReply.mock.calls.length < 3; pump++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+    }
     expect(sessionReply).toHaveBeenCalledTimes(3);
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
       status: 'failed',
@@ -6334,9 +6348,10 @@ describe('TraeX task continuation', () => {
     expect(firstUuid).toMatch(/^bf_/);
     expect(sessionReply.mock.calls.every(call => call[5]?.uuid === firstUuid)).toBe(true);
 
+    await vi.waitFor(() => expect(ds.session.readonlyTaskContinuation?.pendingWarning?.nextAttemptAt).toBeDefined());
+    const retryAt = ds.session.readonlyTaskContinuation?.pendingWarning?.nextAttemptAt;
     reject = false;
-    await vi.advanceTimersByTimeAsync(60_000);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(Math.max(0, retryAt! - Date.now()) + 1);
 
     await vi.waitFor(() => expect(ds.session.readonlyTaskContinuation).toMatchObject({
       warningDispatched: true,
@@ -11237,7 +11252,7 @@ describe('managed turn authority worker generations', () => {
     const channelId = 'd1'.repeat(32);
     const capability = 'a1'.repeat(32);
     const claimDir = managedOriginCapabilityDirectory(
-      '/tmp/test-sessions',
+      config.session.dataDir,
       ds.session.sessionId,
       channelId,
     );
@@ -11255,7 +11270,7 @@ describe('managed turn authority worker generations', () => {
       });
 
       expect(readManagedOriginCapability(
-        '/tmp/test-sessions',
+        config.session.dataDir,
         ds.session.sessionId,
         undefined,
         channelId,
@@ -14456,7 +14471,7 @@ describe('Codex capacity recovery', () => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ codexCapacityRecovery: false }));
     worker.emit('message', { type: 'final_output', turnId: 'om_capacity', lastUuid: 'before-opt-off-timer', content: 'capacity diagnostic', turnFailed: true, turnFailureCode: 'codex_capacity_exceeded' });
     await vi.advanceTimersByTimeAsync(0);
-    expect(sessionReply).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
     await vi.advanceTimersByTimeAsync(60_000);
     expect(continuations(worker)).toHaveLength(0);
@@ -14606,9 +14621,10 @@ describe('Codex capacity recovery', () => {
     expect(sendWorkerSessionInput(ds, { type: 'term_action', key })).toBe(true);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
     worker.emit('message', { type: 'final_output', turnId: 'om_capacity', lastUuid: 'late-after-stop', content: 'late capacity diagnostic', turnFailed: true, turnFailureCode: 'codex_capacity_exceeded' });
+    await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(continuations(worker)).toHaveLength(0);
-    expect(sessionReply).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
   });
 
   it('a timer persistence failure stops recovery without crashing or executing input', async () => {
@@ -15039,7 +15055,7 @@ describe('Codex transient (gateway 5xx / connection) recovery', () => {
     const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
     diagnostic(worker, 'om_gateway', 'codex_upstream_error');
     await vi.advanceTimersByTimeAsync(0);
-    expect(sessionReply).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
     bot.config.codexTransientRecovery = true;
     terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
     await vi.advanceTimersByTimeAsync(600_000);
@@ -16728,8 +16744,8 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     adoptedWorker.emit('message', {
       type: 'final_output',
       sessionId: adoptedDs.session.sessionId,
-      turnId: 'om_agy_orig',
-      lastUuid: 'om_agy_orig',
+      turnId: 'om_agy_adopted',
+      lastUuid: 'om_agy_adopted',
       content: '模型服务连接失败',
       turnFailed: true,
       turnFailureCode: 'provider_server_error',
@@ -16737,7 +16753,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     adoptedWorker.emit('message', {
       type: 'turn_terminal',
       sessionId: adoptedDs.session.sessionId,
-      turnId: 'om_agy_orig',
+      turnId: 'om_agy_adopted',
       status: 'failed',
       errorCode: 'provider_server_error',
       retryable: true,
@@ -16745,7 +16761,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     await vi.advanceTimersByTimeAsync(0);
     expect(cardsOf(adoptedReply, 'turn-failed')).toHaveLength(0);
     expect(cardsOf(adoptedReply, 'recovery-failed')).toHaveLength(0);
-    expect(adoptedReply).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(adoptedReply).toHaveBeenCalledTimes(1));
   });
 
   it('raises recovery_superseded_by_schedule when a scheduled task preempts an Antigravity backoff wait', async () => {

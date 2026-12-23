@@ -46832,9 +46832,10 @@ async function deliverDirectFinalOutputWithJournal(
   sink: Extract<OutputSink, { kind: 'im' }>,
   isStillOwned: () => boolean,
 ): Promise<{ owned: boolean; messageId?: string }> {
+  const normalized = msg.sessionId ? msg : { ...msg, sessionId: ds.session.sessionId };
+  const finishDirectDrain = beginFinalOutputDelivery(ds, normalized.turnId);
   let outcome: { owned: boolean; messageId?: string } = { owned: false };
   try {
-    const normalized = msg.sessionId ? msg : { ...msg, sessionId: ds.session.sessionId };
     const resetGeneration = directFinalOutputResetGeneration;
     const record = journal.accept(outputSnapshot(ds.larkAppId, normalized), sink);
     const coordinator = new OutputDeliveryCoordinator(journal);
@@ -46843,7 +46844,7 @@ async function deliverDirectFinalOutputWithJournal(
       process: (stored, control) => deliverFinalOutputWithOutputControl(
         ds, normalized, t, control,
         stored.sink.kind === 'im' ? stored.sink.context.target : sink.context.target,
-        { reconcileKnownFinal: true, allowSuppressedWithoutMessageId: true },
+        { reconcileKnownFinal: true, allowSuppressedWithoutMessageId: true, drainOwnedByCaller: true },
       ),
       settled: settled => { outcome = { owned: true, ...(settled.receipt?.messageId ? { messageId: settled.receipt.messageId } : {}) }; },
       rejected: () => { outcome = { owned: false }; },
@@ -46854,6 +46855,8 @@ async function deliverDirectFinalOutputWithJournal(
     });
   } catch (error) {
     logger.warn(`[${t}] Direct final journal admission/delivery failed: ${String(error)}`);
+  } finally {
+    finishDirectDrain();
   }
   return outcome;
 }
@@ -46894,7 +46897,7 @@ const DIRECT_FINAL_SUPPRESSED = 'output_delivery_suppressed';
 async function deliverFinalOutputWithOutputControl(
   ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>, t: string,
   control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
-  options?: { reconcileKnownFinal?: boolean; allowSuppressedWithoutMessageId?: boolean },
+  options?: { reconcileKnownFinal?: boolean; allowSuppressedWithoutMessageId?: boolean; drainOwnedByCaller?: boolean },
 ): Promise<OutputReceipt | undefined> {
   // finalOnly 过期/关闭/被取代的 Router 完成事件必须在进入 TurnSendLedger 之前
   // 以「正式 suppressed 终态」收口：若走到 ledger 回调里再 onComplete(true) 且无
@@ -46913,7 +46916,9 @@ async function deliverFinalOutputWithOutputControl(
     return { status: 'suppressed', owner: `superagent_final_only:${finalOnlyGuardReason}` };
   }
   const dispatch = async (recoveredFinalPublication = false, knownFinalMessageId?: string): Promise<OutputReceipt | undefined> => {
-    const finish = beginFinalOutputDelivery(ds, msg.turnId);
+    // The direct journal helper owns one outer drain across admission, ledger
+    // replay and dispatch. Other coordinator callers retain the local fence.
+    const finish = options?.drainOwnedByCaller ? () => {} : beginFinalOutputDelivery(ds, msg.turnId);
     let frozenInitiator: ZeroPromptFinalInitiator | undefined;
     if (control.record.sink.kind === 'im' && sessionPromptInjection(ds) === 'none') {
       const context = control.record.sink.context;
