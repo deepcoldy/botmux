@@ -16141,6 +16141,13 @@ const antigravityEligibilityRecovery = new AntigravityEligibilityRecoveryControl
 let antigravityEligibilityInterruptGen = 0;
 let antigravityEligibilityWebInputGen = 0;
 let antigravityEligibilityHoldFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+/** Synchronous re-entrancy depth for `maybeRecoverAntigravityEligibilityFailure`.
+ *  The pre-start-expiry trigger runs inside `pruneExpiredStructuredHeadsAndEmit`,
+ *  which itself runs inside `codexBridgeIngest`; the recovery drain re-enters
+ *  `codexBridgeIngest`. Without this fence the chain
+ *  ingest → prune → maybeRecover → drain → ingest … overflows the stack on a
+ *  normal Antigravity bridge turn even when no eligibility error exists. */
+let antigravityEligibilityRecoveryEvalDepth = 0;
 let activeTransientRateLimit: { scope: string; state: CliUsageLimitState } | undefined;
 let lastUsageLimitCaptureTurn: { turnId: string; dispatchAttempt?: number } | undefined;
 let bytedcliColdSandboxGeneration: number | undefined;
@@ -16314,6 +16321,12 @@ function antigravityEligibilityTerminalNotice(
 function maybeRecoverAntigravityEligibilityFailure(
   trigger: 'prompt_ready' | 'pre_start_expiry',
 ): 'none' | 'recovering' | 'terminal' {
+  // Re-entrant call from the recovery-triggered drain: the drain re-enters
+  // codexBridgeIngest → pruneExpiredStructuredHeadsAndEmit → this function.
+  // Evaluate only the outermost frame, otherwise the chain recurses until the
+  // stack overflows (normal Antigravity bridge turns have no eligibility error
+  // but still arm a write and hit the drain).
+  if (antigravityEligibilityRecoveryEvalDepth > 0) return 'none';
   if (!isAntigravityTerminalEligibilitySession()) return 'none';
   if (antigravityEligibilityRecovery.isAwaitingDaemonRestart()) return 'none';
   const armedId = antigravityEligibilityRecovery.armedTurnIdentity();
@@ -16327,7 +16340,15 @@ function maybeRecoverAntigravityEligibilityFailure(
 
   if (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive()
     && typeof codexBridgeDrainAndMaybeEmit === 'function') {
-    try { codexBridgeDrainAndMaybeEmit({ signalIdle: false }); } catch { /* best-effort */ }
+    // Hold the re-entrancy fence across the drain: the drain can synchronously
+    // re-enter codexBridgeIngest → pruneExpired… → maybeRecover…, whose top
+    // guard then short-circuits. Reset in finally so a throw never wedges it.
+    antigravityEligibilityRecoveryEvalDepth += 1;
+    try {
+      codexBridgeDrainAndMaybeEmit({ signalIdle: false });
+    } catch { /* best-effort */ } finally {
+      antigravityEligibilityRecoveryEvalDepth -= 1;
+    }
   }
 
   const targetTurnId = armedId.turnId ?? armedId.bridgeTurnId;

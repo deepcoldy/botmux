@@ -937,6 +937,7 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
       antigravityEligibilityInterruptGen: 0,
       antigravityEligibilityWebInputGen: 0,
       antigravityEligibilityHoldFallbackTimer: undefined,
+      antigravityEligibilityRecoveryEvalDepth: 0,
       cliSpawnGeneration: 1,
       webTerminalSubmitGeneration: 0,
       rawInputWriteGeneration: 0,
@@ -1077,6 +1078,33 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
       type: 'terminal_input',
       submitted: false,
     }));
+  });
+
+  it('does not recurse when the recovery drain re-enters ingest→prune→recovery', () => {
+    // Regression for the stack overflow found in the real worker chain:
+    // codexBridgeIngest → pruneExpiredStructuredHeadsAndEmit →
+    // maybeRecoverAntigravityEligibilityFailure → codexBridgeDrainAndMaybeEmit →
+    // codexBridgeIngest … . The drain here simulates that synchronous re-entry.
+    const h = createWorkerHarness();
+    const item = { content: 'ping', turnId: 'om_im_reentry', noReplay: false };
+    h.queue.mark('om_im_reentry', 'ping', h.clock.now());
+    (h.scope.armAntigravityEligibilityTurn as any)(item, 'ping', 'om_im_reentry', false);
+
+    h.scope.codexBridgeFallbackActive = () => true;
+    let drainCalls = 0;
+    h.scope.codexBridgeDrainAndMaybeEmit = () => {
+      drainCalls += 1;
+      // Simulate drain → ingest → prune → maybeRecover on the same stack.
+      const nested = (h.scope.maybeRecoverAntigravityEligibilityFailure as any)('pre_start_expiry');
+      expect(nested).toBe('none');
+    };
+
+    const outcome = (h.scope.maybeRecoverAntigravityEligibilityFailure as any)('pre_start_expiry');
+    expect(outcome).toBe('none');
+    // Only the outermost frame drains; the re-entrant frame short-circuits.
+    expect(drainCalls).toBe(1);
+    // Fence is released after the synchronous drain.
+    expect(h.scope.antigravityEligibilityRecoveryEvalDepth).toBe(0);
   });
 
   it('redrives rejected structured prompt_ready when pre_start_expiry handles a terminal Eligibility Check failure', () => {
