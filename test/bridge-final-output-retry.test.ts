@@ -4377,8 +4377,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       ...finalOutputMsg(),
       sessionId: ds.session.sessionId,
     });
-    await vi.advanceTimersByTimeAsync(10);
-
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
     expect(ds.usageLimit).toBeUndefined();
     expect(ds.lastScreenStatus).not.toBe('limited');
     expect(sessionReply).toHaveBeenCalled();
@@ -4489,7 +4488,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       sourceHermesSessionId: 'hermes-A',
     });
 
-    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(ds.lastBridgeEmittedUuid).toBe(SCOPED_DEDUPE_KEY));
 
     expect(ds.hermesBridgeSourceSessionIds).toEqual(new Set(['hermes-A']));
     expect(sessionReply).toHaveBeenCalledTimes(1);
@@ -4691,9 +4690,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       sessionId: ds.session.sessionId,
     });
 
-    await vi.advanceTimersByTimeAsync(10);
-
-    expect(sessionReply).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
     expect(ds.lastBridgeEmittedUuid).toBe(SCOPED_DEDUPE_KEY);
   });
 

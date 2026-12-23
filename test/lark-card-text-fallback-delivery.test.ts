@@ -150,6 +150,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 
 import {
   initWorkerPool,
+  __testOnly_resetOrdinaryImDeliveries,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
   __testOnly_deliverFinalOutputWithOutputControl as deliverFinalOutputWithOutputControl,
   __testOnly_deliverDirectFinalOutputWithJournal as deliverDirectFinalOutputWithJournal,
@@ -291,6 +292,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
   });
 
   afterEach(async () => {
+    __testOnly_resetOrdinaryImDeliveries();
     vi.useRealTimers();
     __testOnly_resetLarkGate();
     await __testOnly_closeSkillFeedbackStores();
