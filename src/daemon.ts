@@ -9125,13 +9125,23 @@ async function submitQueuedMessage(
   // and carried across runner recovery; user-written text cannot enable it.
   // throwOnSendError lets a transport exception (which may have reached the
   // worker) surface as an unknown outcome instead of a provable rejection: the
-  // command handler then keeps the durable reservation for recovery.
-  if (!sendWorkerInput(ds, input, message.messageId, {
-    notifyRejection: false,
-    throwOnSendError: true,
-    ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
-    trustedCaller,
-  })) { rollbackReplyContext(); return false; }
+  // command handler then keeps the durable reservation for recovery. The send
+  // layer has already rolled back its accepted dispatch ledger; roll back the
+  // outer reply/quote metadata too so a thrown handoff leaves no half state,
+  // then rethrow so quota settlement still treats the outcome as unknown.
+  let sent: boolean;
+  try {
+    sent = sendWorkerInput(ds, input, message.messageId, {
+      notifyRejection: false,
+      throwOnSendError: true,
+      ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
+      trustedCaller,
+    });
+  } catch (error) {
+    rollbackReplyContext();
+    throw error;
+  }
+  if (!sent) { rollbackReplyContext(); return false; }
   ds.session.lastCallerOpenId = message.senderId;
   beginNewTurn(ds, text, message.messageId);
   rememberLastCliInput(ds, text, input, message.messageId);

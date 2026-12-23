@@ -167,11 +167,17 @@ describe('/queue final authorization and uncertain-send outcome', () => {
     },
   );
 
-  it('propagates an uncertain transport failure with throwOnSendError instead of returning false', async () => {
+  it('propagates an uncertain transport failure with throwOnSendError and rolls back reply metadata', async () => {
     const f = outcomeFixture({ sendBehavior: 'uncertain-after-observe' });
+    // Seed the quote slot so rollback has a previous value to restore.
+    f.ds.session.quoteTargetId = 'om_previous_quote';
     await expect(f.submit()).rejects.toThrow(/transport uncertain/);
     expect(f.sendWorkerInput).toHaveBeenCalledTimes(1);
     expect(f.sendWorkerInput.mock.calls[0][3]).toMatchObject({ throwOnSendError: true });
+    // The throw must not leave the quote/reply half-state behind.
+    expect(f.ds.session.quoteTargetId).toBe('om_previous_quote');
+    expect(f.ds.session.replyTargets?.om_queued).toBeUndefined();
+    expect(f.ds.session.turnReplyContexts?.om_queued).toBeUndefined();
   });
 
   it('still returns false for a provable pre-IPC rejection so the quota is released', async () => {
