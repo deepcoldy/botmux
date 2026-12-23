@@ -43,7 +43,7 @@ async function fixture(width = 1440, empty = false, capability: boolean | undefi
     if(path==='/api/bots')body={bots:[]};
     else if(path==='/api/wecom/connections')body={connections:state.connections};
     else if(path.startsWith('/api/wecom/connections/'))body=path.endsWith('/config')?{editable:true,revision:'r1',displayName:state.connections.find(item=>item.id===path.split('/')[4])?.label,cli:'codex',backend:'pty',model:'',workingDirectory:'/workspace/demo',requiresRestart:true}:{scope:'bot',rows:[],reserved:{keys:[],prefixes:[]},conflicts:[],sessions:[],redactedHostKeys:[],inherit:{mode:'inherit'},canReveal:false};
-    else if(path==='/api/cli-options'){if(state.optionsDelay)await state.optionsDelay;body={canCreateWecomBot:state.canCreateWecomBot,options:[{id:'codex',label:'Codex',available:true,modelChoices:['gpt-6.1']},{id:'tmates',label:'TMates Managed Agent',available:true}],webSession:{status:'scan_required'}};}
+    else if(path==='/api/cli-options'){if(state.optionsDelay)await state.optionsDelay;body={canCreateWecomBot:state.canCreateWecomBot,options:[{id:'codex',label:'Codex',available:true,modelChoices:['gpt-6.1']}],webSession:{status:'scan_required'}};}
     else if(path==='/api/bot-onboarding/wecom-jobs')body={jobs:state.restored};
     else if(path.includes('/api/cli-options/'))body={available:true,status:'available',models:[]};
     else if(path==='/api/bot-onboarding/start')body={job:state.job};
@@ -76,22 +76,6 @@ async function start(page:Page) {await page.getByRole('button',{name:'生成企�
 async function screenshot(page:Page, name:string) {if(!process.env.BOTMUX_ONBOARDING_SCREENSHOTS)return;mkdirSync('docs/screenshots',{recursive:true});await page.screenshot({path:`docs/screenshots/wecom-onboarding-${name}.png`});}
 
 describe('Unified bot creation in the real browser DOM', () => {
-  it('does not carry a Lark-only TMates selection into WeCom', async () => {
-    const { page } = await fixture();
-    try {
-      const select = page.locator('#ob-cli');
-      await select.click();
-      await page.getByText('TMates Managed Agent', { exact: true }).click();
-      expect(await select.textContent()).toContain('TMates');
-      await chooseWecom(page);
-      await select.click();
-      const options = page.locator('.sect-sort-pop:visible [role="option"]');
-      await options.filter({ hasText: 'Codex' }).first().waitFor();
-      expect(await options.filter({ hasText: 'TMates' }).count()).toBe(0);
-      expect(await select.textContent()).toContain('Codex');
-    } finally { await page.close(); }
-  });
-
   for(const width of [1440,375]) it(`opens from a WeCom-only entry and completes QR pairing at ${width}px`, async () => {
     const {page,errors,calls,state}=await fixture(width);
     try {

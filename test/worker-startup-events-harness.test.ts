@@ -477,6 +477,9 @@ describe('worker adopt target validation on spawnCliBody', () => {
       credentialIsolationRequired: () => false,
       inflightInputs: { takeCarryOver: () => [] },
       validateCliLaunchModeConfig: reachedManaged,
+      // The extracted spawn path routes launch env through botInjectedEnv after
+      // the env-scrub refactor; these validation tests only need a pass-through.
+      botInjectedEnv: (env?: Record<string, string>) => ({ ...(env ?? {}) }),
     };
     return { body: loadWorkerFunction<(cfg: unknown) => Promise<void>>('spawnCliBody', scope), reachedManaged };
   }

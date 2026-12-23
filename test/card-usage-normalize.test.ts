@@ -3,7 +3,7 @@
  * 重点是 statusline 配额段 `quota` 的逐字段放行 / 丢弃。
  */
 import { describe, expect, it } from 'vitest';
-import { normalizeCardUsageQuota, normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
+import { daemonUsageHasExtensionField, normalizeCardUsageQuota, normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 
 describe('normalizeCardUsageSnapshot — quota 白名单', () => {
   it('合法字段原样放行', () => {
@@ -143,5 +143,36 @@ describe('normalizeCardUsageSnapshot — credits 字段', () => {
         tokens: null,
       });
     }
+  });
+});
+
+describe('daemonUsageHasExtensionField — daemon extension authority', () => {
+  it('recognizes a present extensionSegments key including an explicit empty array', () => {
+    expect(daemonUsageHasExtensionField({ extensionSegments: ['daemon-extension'] })).toBe(true);
+    expect(daemonUsageHasExtensionField({ extensionSegments: [] })).toBe(true);
+    expect(daemonUsageHasExtensionField({ extensionSegments: null })).toBe(true);
+  });
+
+  it('returns false for a legacy payload that omits the field or is not an object', () => {
+    expect(daemonUsageHasExtensionField({ context: null, tokens: null })).toBe(false);
+    expect(daemonUsageHasExtensionField(undefined)).toBe(false);
+    expect(daemonUsageHasExtensionField(null)).toBe(false);
+    expect(daemonUsageHasExtensionField([])).toBe(false);
+    expect(daemonUsageHasExtensionField('nope')).toBe(false);
+  });
+
+  it('lets a warm local producer cache not override daemon segments (IPC authority rule)', () => {
+    // The CLI IPC branch enriches locally only when the raw daemon payload lacks
+    // the key. When the daemon sent segments, normalization keeps them and the
+    // CLI must skip mergeSendBotExtension so a warm CLI cache cannot replace them.
+    const raw = { extensionSegments: ['daemon-extension'] };
+    const normalized = normalizeCardUsageSnapshot(raw)!;
+    expect(daemonUsageHasExtensionField(raw)).toBe(true);
+    expect(normalized.extensionSegments).toEqual(['daemon-extension']);
+    // Explicit empty array is authoritative too; normalization drops it, but
+    // the presence predicate still blocks local enrichment.
+    const emptyRaw = { extensionSegments: [] };
+    expect(daemonUsageHasExtensionField(emptyRaw)).toBe(true);
+    expect(normalizeCardUsageSnapshot(emptyRaw)?.extensionSegments).toBeUndefined();
   });
 });

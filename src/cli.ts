@@ -79,7 +79,8 @@ import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptio
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -88,8 +89,9 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
-import { validateWorkingDir } from './core/working-dir.js';
+import { validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
+import { resumeFailureMessage } from './cli/resume-error.js';
 import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
@@ -292,9 +294,10 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
+import { groupContextReadState } from './services/group-context-settings-store.js';
+import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -1495,6 +1498,8 @@ export interface CredentialSourceOptions {
   /** Explicit UI seams; production always observes the real terminal. */
   terminalContext?: { stdinIsTTY: boolean | undefined; stdoutIsTTY: boolean | undefined };
   chooseSource?: (items: readonly { label: string; separator?: boolean }[]) => Promise<number | null>;
+  /** Only first-run/add-bot flows opt into the isolated fixed-directory default. */
+  newBotWorkspaceDefault?: boolean;
 }
 
 export async function obtainCredentials(
@@ -1859,14 +1864,21 @@ async function promptBotConfig(
     const raw = await ask(rl, t('setup.dir.scan_prompt'));
     workingDir = raw.trim() || '~';
   } else {
-    // 存在性校验循环——运行时 daemon 对无效 defaultWorkingDir 只会静默回退
-    // 弹卡，setup 阶段必须挡住。留空默认 ~（一定存在，回车即通过）。
+    // 首次安装/新建 Bot 的固定目录留空时使用独立 workspace（仅此默认值自动
+    // 创建）；重配保留旧默认 ~。显式目录仍须已存在，扫描根语义不变。
     for (;;) {
-      const dir = (await ask(rl, t('setup.dir.default_prompt'))).trim() || '~';
-      if (ensureBotDefaultWorkingDirExists({ defaultWorkingDir: dir })) {
+      const input = await ask(rl, t(options.newBotWorkspaceDefault
+        ? 'setup.dir.default_prompt_workspace'
+        : 'setup.dir.default_prompt'));
+      const { workingDir: dir, validation } = validateNewBotWorkingDir(
+        input,
+        options.newBotWorkspaceDefault ? 'fixed' : undefined,
+      );
+      if (validation.ok) {
         defaultWorkingDir = dir;
         break;
       }
+      console.log(`\n❌ ${validation.error}`);
     }
   }
 
@@ -2546,6 +2558,14 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, err instanceof Error ? err.message : String(err));
       return;
     }
+    const newBotDir = validateNewBotWorkingDir(
+      cmd.flags.defaultWorkingDir?.trim(),
+      cmd.flags.workingDir?.trim() ? undefined : 'fixed',
+    );
+    if (!newBotDir.validation.ok) {
+      failSetupScripted(cmd.json, `目录不存在或不是目录: ${newBotDir.validation.path}。请先创建，未写入配置。`);
+      return;
+    }
     const draft = buildLocalBotRecord({
       displayName: cmd.flags.name,
       name: cmd.flags.name,
@@ -2554,7 +2574,7 @@ export async function cmdSetupScripted(
       cliLaunchMode: cliChoice.cliLaunchMode,
       cliPathOverride: cmd.flags.cliPath?.trim(),
       workingDir: cmd.flags.workingDir?.trim(),
-      defaultWorkingDir: cmd.flags.defaultWorkingDir?.trim() || (cmd.flags.workingDir?.trim() ? undefined : '~'),
+      defaultWorkingDir: cmd.flags.workingDir?.trim() ? cmd.flags.defaultWorkingDir?.trim() : newBotDir.workingDir,
       model: cmd.flags.model,
       backendType: cmd.flags.backend?.trim(),
       lang: cmd.flags.lang?.trim(),
@@ -3538,7 +3558,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
       }
 
       console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot') });
+      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot'), newBotWorkspaceDefault: true });
       rl.close();
       if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
       if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3604,7 +3624,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     }
     console.log(`\n当前机器人: ${existingBot.larkAppId} (${existingBot.cliId ?? 'claude-code'})`);
     console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot') });
+    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot'), newBotWorkspaceDefault: true });
     rl.close();
     if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
     if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3629,7 +3649,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
   } else {
     // --- Fresh install ---
-    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run') });
+    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run'), newBotWorkspaceDefault: true });
     if (isDingtalkSetupHandoff(written)) await handOffToDingtalk();
     else if (isWecomSetupHandoff(written)) await handOffToWecom(written);
   }
@@ -8977,6 +8997,26 @@ function findDaemon(larkAppId?: string): DaemonDescriptorLite | null {
 /** Prefer the resident daemon's incremental transcript cache. Older/offline
  * daemons and isolated environments fall back to the local reader; either path
  * degrades to explicit unavailable facts without blocking the reply. */
+/** Merge bot-level cardFooterExtension segments into a send usage snapshot.
+ *  Shared by the legacy `/usage` IPC branch and the offline transcript fallback
+ *  so an old daemon response without extensionSegments is still enriched.
+ *  Cache-only/non-blocking and best-effort; a cold producer leaves the snapshot
+ *  untouched (so a current daemon's already-present segments are preserved). */
+function mergeSendBotExtension(snapshot: CardUsageSnapshot, larkAppId: string | undefined): CardUsageSnapshot {
+  try {
+    if (!larkAppId) return snapshot;
+    const bot = getBot(larkAppId);
+    if (!bot) return snapshot;
+    return mergeCardFooterExtensionSegments(
+      snapshot,
+      { larkAppId, cliId: bot.config.cliId, botName: bot.config.name },
+      bot.config.cardFooterExtension,
+    ) as CardUsageSnapshot;
+  } catch {
+    return snapshot;
+  }
+}
+
 async function readCardUsageSnapshotForSend(
   session: SessionData,
   larkAppId: string,
@@ -8986,6 +9026,17 @@ async function readCardUsageSnapshotForSend(
     ...(session.model?.trim() ? { model: session.model.trim() } : {}),
     ...(session.reasoningEffort?.trim() ? { reasoningEffort: session.reasoningEffort.trim() } : {}),
   };
+  // Resolve footer policy once; both the legacy `/usage` IPC branch and the
+  // offline fallback must apply the same leakage projection / extras gating.
+  const footerPolicy = larkAppId
+    ? resolveReplyFooterPolicy(resolveReplyFooterPreferences(larkAppId))
+    : resolveReplyFooterPolicy();
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer'
+    || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
+  const showFooterTokens = footerPolicy.tokens;
+  const showFooterExtras = footerPolicy.usage && footerPolicy.templateReqs.needsExtras;
+  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+
   let daemonPort: number | undefined;
   try {
     daemonPort =
@@ -9004,7 +9055,25 @@ async function readCardUsageSnapshotForSend(
       if (response.ok) {
         const body = await response.json() as { usage?: unknown };
         const normalized = normalizeCardUsageSnapshot(body.usage);
-        if (normalized) return { ...configuredRuntime, ...normalized };
+        if (normalized) {
+          // A current daemon already projected + merged extensions. Its
+          // extensionSegments are authoritative: if the raw payload carried the
+          // field (even an empty array), do NOT let a warm CLI-side producer
+          // cache overwrite them. Only a missing field means a legacy daemon,
+          // which we enrich locally. Then re-project through the same gate as
+          // the offline fallback so a legacy `/usage` response cannot leak
+          // context/quota or drop `{extension}`. Runtime identity is preserved.
+          const daemonProvidedExtension = daemonUsageHasExtensionField(body.usage);
+          const withExtension = daemonProvidedExtension
+            ? normalized
+            : mergeSendBotExtension(normalized, larkAppId || session.larkAppId);
+          return projectSendUsageSnapshot(withExtension, configuredRuntime, {
+            fullUsage: showFooterUsage,
+            includeTokens: showFooterTokens && Boolean(withExtension.tokens),
+            includeCost: costDisplay !== 'off' && Boolean(withExtension.cost),
+            includeExtras: showFooterExtras,
+          });
+        }
       }
     } catch {
       // No host secret, old daemon, timeout, or transient IPC failure: use the
@@ -9015,11 +9084,11 @@ async function readCardUsageSnapshotForSend(
   // Old/offline daemon fallback. Sandboxed panes receive these per-bot values
   // explicitly from the worker because bots.json is intentionally unreadable.
   // This send path renders into the reply-card FOOTER, so usage metrics only
-  // surface under `usageDisplay: 'footer'`; when `costDisplay` is enabled,
-  // session cost still surfaces on the footer without leaking context/quota.
-  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer';
-  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
-  if (!showFooterUsage && costDisplay === 'off') {
+  // surface under `usageDisplay: 'footer'`; when `costDisplay`,
+  // `replyFooterTokens`, or `replyFooterTemplate` requests specific metrics,
+  // session cost and/or cumulative tokens still surface without leaking hidden
+  // context/quota.
+  if (!showFooterUsage && costDisplay === 'off' && !showFooterTokens && !showFooterExtras) {
     return configuredRuntime;
   }
 
@@ -9082,13 +9151,21 @@ async function readCardUsageSnapshotForSend(
       pricing: botPricing,
       preferTranscriptCost: true,
     });
+    // Mirror the daemon snapshot reader: merge bot-level cardFooterExtension
+    // segments so the offline/old-daemon fallback can render `{extension}` (and
+    // the default extension row). Cache-only/non-blocking; best-effort.
+    const mergedWithExtension = mergeSendBotExtension(merged, resolvedLarkAppId ?? larkAppId);
     if (!showFooterUsage) {
       return {
         ...configuredRuntime,
-        ...(merged.cost ? { cost: merged.cost } : {}),
+        ...selectFooterUsageFields(mergedWithExtension, {
+          includeTokens: showFooterTokens && Boolean(mergedWithExtension.tokens),
+          includeCost: costDisplay !== 'off' && Boolean(mergedWithExtension.cost),
+          includeExtras: showFooterExtras,
+        }),
       };
     }
-    return { ...configuredRuntime, ...merged };
+    return { ...configuredRuntime, ...mergedWithExtension };
   } catch {
     return configuredRuntime;
   }
@@ -9774,30 +9851,7 @@ async function cmdResume(): Promise<void> {
     return;
   }
   const errCode = body?.error ?? `HTTP ${res.status}`;
-  if (errCode === 'anchor_occupied') {
-    const occ = body?.activeSessionId ? ` (占用者: ${body.activeSessionId.substring(0, 12)})` : '';
-    console.error(`❌ 当前话题已有新的活跃会话${occ}，无法 resume 旧会话。`);
-  } else if (errCode === 'not_closed') {
-    console.error('❌ 会话当前不是 closed 状态，无需 resume。');
-  } else if (errCode === 'not_found') {
-    console.error('❌ daemon 中找不到该会话（可能已被清理）。');
-  } else if (errCode === 'adopt_unsupported') {
-    console.error('❌ adopt 接管会话不支持 resume。');
-  } else if (errCode === 'deferred_unmaterialized') {
-    console.error('❌ 该静默定时轮次未创建话题，隐藏会话只保留审计记录，不能 resume。');
-  } else if (errCode === 'resume_cancelled') {
-    console.error('❌ 恢复过程中会话被关闭，本次 resume 已取消。');
-  } else if (errCode === 'workspace_retired') {
-    console.error('❌ 该会话的工作区已回收，无法恢复。请在有效工作区创建新会话。');
-  } else if (errCode === 'codex_unarchive_failed') {
-    console.error('❌ Codex 解除归档失败，会话保持 closed；请稍后重试恢复。');
-  } else if (errCode === 'resume_start_failed') {
-    console.error('❌ 远程后端恢复进程未能启动，会话已恢复为 closed；请稍后重试。');
-  } else if (errCode === 'resume_reconciliation_required') {
-    console.error('❌ 远程恢复启动失败，且无法证明已回到 closed；会话保持保护状态，请先重试关闭或检查远端状态。');
-  } else {
-    console.error(`❌ 恢复失败: ${errCode}`);
-  }
+  console.error(resumeFailureMessage(errCode, body));
   process.exit(1);
 }
 
@@ -9940,6 +9994,7 @@ const SEND_HELP_BODY = [
   '       --layout result|progress|risk|blocked|handoff',
   '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
   '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
+  '       --footer-extra <文本>           可选；向本条回复页脚追加单行自定义信息（模板中对应 {extra}，≤128 字）',
   '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
   '       --completion-proposal-file <path>  仅限标准 final；附一个 requester-only 的二选一可选后续动作',
   '       --expected-link <url>           要求最终渲染正文原样包含该 URL（可重复）；缺失时在任何外部副作用前拒发',
@@ -12305,6 +12360,26 @@ async function readCurrentDashboardHistory(session: SessionData): Promise<Dashbo
   }
 }
 
+async function authorizeContextLookup(sid: string, chatId: string) {
+  const dataDir = resolveDataDir();
+  const origin = findAncestorSessionId();
+  const source = origin && origin !== sid ? await requireSessionById(origin) : undefined;
+  // The policy is group-wide, so a `--session-id` override to another session in
+  // the SAME chat carries no cross-group escalation. The guard keeps the target
+  // chat's first read as the revocation baseline and only adds a baseline for a
+  // genuinely cross-chat source (see context-lookup-guard).
+  const guard = createContextLookupGuard({
+    chatId,
+    sourceChatId: source?.chatId,
+    readState: id => groupContextReadState(id, dataDir),
+  });
+  if (guard.denied) {
+    console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
+    process.exit(1);
+  }
+  return guard;
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -12345,10 +12420,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
-  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
-    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
-    process.exit(1);
-  }
+  const lookup = await authorizeContextLookup(sid, s.chatId);
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12411,7 +12483,8 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12421,7 +12494,14 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the tail can squeeze all Dashboard items out, leaving Feishu only.
       const dashboardInWindow = Boolean(window?.dashboard.length);
       const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
-        expandMergeForward, resolveMergedCard: resolveMergedCardContent,
+        expandMergeForward: async (botId, messageId, parsed, numberer) => {
+          const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
+          if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
+          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          lookup.checkCurrent();
+          return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
+        },
+        resolveMergedCard: resolveMergedCardContent,
       });
       const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
@@ -12476,6 +12556,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
               : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
+      lookup.checkCurrent();
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
         sessionId: sid,
         appId,
@@ -12512,8 +12593,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
           });
           mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
         }
+        lookup.checkCurrent();
         console.log(JSON.stringify(mixedOutput, null, 2));
       } else {
+        lookup.checkCurrent();
         console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
       }
     });
@@ -12542,13 +12625,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
-  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
-    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
-    process.exit(1);
-  }
+  const lookup = await authorizeContextLookup(sid, quotedSession.chatId);
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
-  const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
+  const chatLocked = lookup.policy === 'on-demand' || remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
 
   const { getMessageDetail } = await import('./im/lark/client.js');
   const { expandMergeForward } = await import('./im/lark/merge-forward.js');
@@ -12561,15 +12641,20 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       downloadResources: async (resAppId, resMessageId, resources) => {
         const { downloadResources } = await import('./core/session-manager.js');
+        lookup.checkCurrent();
         // 个人助理模式：附件落在 owner 自己的桶
         return downloadResources(resAppId, resMessageId, resources, undefined, (quotedSession as any).assistantOwnerOpenId, 'shared');
       },
-      decorate: message => decorateSessionCliLinkRefResult({
-        sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
-      }),
-      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
+      decorate: message => {
+        lookup.checkCurrent();
+        return decorateSessionCliLinkRefResult({
+          sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
+        });
+      },
+      isChatBlocked: lookup.isChatBlocked,
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
+    lookup.checkCurrent();
     if (readOptions.batch) {
       console.log(JSON.stringify({ sessionId: sid, ...result, requestedCount: readOptions.messageIds.length,
         total: result.messages.length, incomplete: result.errors.length > 0 }, null, 2));
@@ -12767,7 +12852,7 @@ import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFoote
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
-import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
+import { normalizeReplyFooterExtra, parseReplyFooterEnv, projectSendUsageSnapshot, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy, selectFooterUsageFields } from './services/reply-footer.js';
 import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
@@ -12775,8 +12860,9 @@ import { loadCompanionSecret } from './dashboard/companion-api.js';
 import { applyCompanionStartupOptions } from './cli/companion-startup-options.js';
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
-import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
+import { daemonUsageHasExtensionField, normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
+import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
 import { sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
@@ -13014,7 +13100,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -14256,6 +14342,16 @@ async function cmdSend(
   }
   if (flagPresentButValueMissing(rest, '--plugin-card-action')) {
     console.error('botmux send: --plugin-card-action 需要 plugin id');
+    process.exit(2);
+  }
+  if (flagPresentButValueMissing(rest, '--footer-extra')) {
+    console.error('botmux send: --footer-extra 需要文本参数');
+    process.exit(2);
+  }
+  const footerExtraRaw = argValue(rest, '--footer-extra');
+  const footerExtra = footerExtraRaw !== undefined ? normalizeReplyFooterExtra(footerExtraRaw) : undefined;
+  if (footerExtraRaw !== undefined && !footerExtra) {
+    console.error(`botmux send: --footer-extra 无效或超出长度上限（≤${REPLY_FOOTER_EXTRA_MAX_CHARS} 字符）`);
     process.exit(2);
   }
   if (flagPresentButValueMissing(rest, '--completion-proposal-file', true)) {
@@ -18341,8 +18437,9 @@ async function cmdSend(
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
       const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-      return replyRenderSnapshot = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+      const trimmed = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
+      return replyRenderSnapshot = footerExtra ? { ...trimmed, footerExtra } : trimmed;
     };
     // Keep an exact requester's notification visible when recipient footers are hidden.
     const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0
@@ -18784,6 +18881,7 @@ async function cmdSend(
                 sessionId: sid,
                 cliId,
                 planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -25836,10 +25934,19 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
+
+// Compatibility shim for bots.json rows / cached wrappers that still invoke the
+// removed TMates runner. Fail loudly and non-zero with a migration instruction
+// instead of falling through to the generic help (which exited 0 and made the
+// remote-runner handshake report an opaque protocol error). This contains no
+// TMates protocol code.
 if (command === 'tmates-runner') {
-  logger.setSilent(true);
-  await (await import('./tmates-runner.js')).runTMates();
-  process.exit(0);
+  console.error(
+    'TMates Managed Agent 集成已在当前 botmux 版本移除，`botmux tmates-runner` 不再可用。\n'
+    + '请在 Bot 设置中把该 Bot 的 CLI 切换为其他适配器，并删除 wrapperCli 中的 `botmux tmates-runner` 与 TMATES_BOT_PROFILE 配置。\n'
+    + '若旧的 TMates 远端任务仍在运行，请前往 TMates 平台手动停止。',
+  );
+  process.exit(2);
 }
 
 let sendPreflight: SendPreflight | undefined;

@@ -278,12 +278,14 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterConsole` | 平台控制台链接；仅宿主机开启远程访问并绑定中心平台、且显示品牌签名时出现，关闭后只隐藏该链接 | 开 |
 | `replyFooterModel` | 模型名、思考强度、后端规格 | 开 |
 | `replyFooterUsage` | 用量信息 | 开 |
+| `replyFooterTokens` | 会话累计 Token 消耗与缓存命中率（独立于 `usageDisplay`，不显示上下文占用） | 关 |
+| `replyFooterTemplate` | 自定义页脚模板（支持 `{model}` / `{cost}` / `{tokensRaw}` / `{cacheHitPct}` / `{waiting}` / `{duration}` / `{extra}` 等占位符；配合 `botmux send --footer-extra` 可传入单条回复自定义信息；收件人固定在末尾） | 关 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
 | `replyFooterSession` | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 | 关 |
 | `replyFooterVoice` | 语音总结按钮 | 开 |
 | `showReplyTiming` | 等待与执行耗时 | 关 |
 
-开启 `replyFooterSession` 后，会话名显示在收件人之前。会话名取手动改名（`/rename`、`botmux session rename`、Dashboard），其次是 CLI 为当前原生会话生成的标题；只有首条消息生成的默认标题不算会话名。名字超过 40 个字会截断，Markdown 符号换成全角字符原样显示；本会话有名字时只显示名字，没有名字才显示短 ID，名字和短 ID 相同时只显示一次，没有可用短 ID 时整段省略（精简页脚也一样）。回复发到本会话所在的群和话题以外时把会话名换回短 ID：`botmux send` 用了 `--top-level`、`--into`、`--quote`、`--reply-to`，或 `--chat-id` 指向别的群/话题；定时任务把结果发到指定的群或人；群角色设为私聊回复提问人。没有可用短 ID 时整段省略。注意：oncall 转交、协作建群等功能会把原卡片整段搬到别的群，搬过去的卡片保留原页脚，包括会话名。旁问、进度和折叠回复也遵循页脚设置。报告直投原话题时显示原话题的会话 ID（报告卡不带会话名）；公开发布和中继失败后回发的报告显示发卡会话的 ID。
+开启 `replyFooterSession` 后，会话名显示在收件人之前；精简页脚（`replyFooterCompact`）里排在最前。会话名取手动改名（`/rename`、`botmux session rename`、Dashboard），其次是 CLI 为当前原生会话生成的标题；只有首条消息生成的默认标题不算会话名。名字超过 40 个字会截断，Markdown 符号换成全角字符原样显示；本会话有名字时只显示名字，没有名字才显示短 ID，名字和短 ID 相同时只显示一次，没有可用短 ID 时整段省略（精简页脚也一样）。回复发到本会话所在的群和话题以外时把会话名换回短 ID：`botmux send` 用了 `--top-level`、`--into`、`--quote`、`--reply-to`，或 `--chat-id` 指向别的群/话题；定时任务把结果发到指定的群或人；群角色设为私聊回复提问人。没有可用短 ID 时整段省略。注意：oncall 转交、协作建群等功能会把原卡片整段搬到别的群，搬过去的卡片保留原页脚，包括会话名。旁问、进度和折叠回复也遵循页脚设置。报告直投原话题时显示原话题的会话 ID（报告卡不带会话名）；公开发布和中继失败后回发的报告显示发卡会话的 ID。
 
 监听预检没有会话，不显示页脚。非最终回复的自定义卡只按需补充收件人提醒。动态单卡（`replyCardMode: "unified"`）在失败或空回复时，如果没有生成最终回复卡，也不会显示该页脚。
 

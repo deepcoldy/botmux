@@ -41,7 +41,7 @@ import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, repl
 import { supportsTaskSummary } from '../services/task-progress-activity.js';
 import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
-  normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
+  normalizeReplyCardMode, replyCardIsTerminal, replyCardTurnStartedAtMs, supportsUnifiedReplyCardCli, TurnReplyCardStore,
   type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey, type TurnReplyCardRecord,
 } from '../services/turn-reply-card.js';
 import type { OutputSink } from '../services/output-delivery-journal.js';
@@ -480,6 +480,7 @@ export async function updateTurnReplyCard(
         fresh: event.kind === 'final' || event.kind === 'terminal',
         turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
         planSinceMs,
+        turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
       const locale = localeForBot(ds.larkAppId);
       const raw = buildTurnReplyCard(record, {
@@ -1030,6 +1031,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
         cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,
+        turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
       return prepareLocalAddressContent(buildTurnReplyCard(state, {
         ...replyCardPresentation(botCfg, record.chatId),

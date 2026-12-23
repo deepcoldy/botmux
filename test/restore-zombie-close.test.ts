@@ -2450,87 +2450,133 @@ describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
   });
 });
 
-describe('restoreActiveSessions — TMates interrupted close recovery', () => {
-  function seedTmatesClose(step: 'checking' | 'stop' | 'exit') {
-    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close
-    // the row before the TMates close-fence recovery under test.
-    bot.cliId = 'remote-runner';
-    bot.wrapperCli = 'botmux tmates-runner';
-    const s = sessionStore.createSession('oc_tmates_chat', `om_tmates_${step}`, 'TMates', 'group');
-    s.larkAppId = 'app_test';
-    s.workingDir = '/tmp/proj';
-    s.scope = 'thread';
+describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => {
+  function seedLegacyTMates(root: string, mode: 'provider' | 'wrapper' = 'provider') {
+    const s = makeActivePersistentSession(root);
+    s.backendType = 'remote-runner';
     s.cliId = 'remote-runner';
     s.wrapperCli = 'botmux tmates-runner';
-    s.backendType = 'remote-runner';
-    sessionStore.updateSession(s);
-    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
-      row.remoteBackendState = {
-        version: 1,
-        provider: 'tmates',
-        generation: 3,
-        remoteSessionId: 'rs-1',
-        agentThreadId: '123',
-        providerState: { binding: 'bind', closingStep: step, pending: { turnId: 'om_one' } },
+    if (mode === 'provider') {
+      // remoteSessionId is the runner UUID; agentThreadId is the real run id.
+      s.remoteBackendState = {
+        version: 1, provider: 'tmates', generation: 2,
+        remoteSessionId: 'runner-uuid', agentThreadId: '123456',
       };
-    });
+    } else {
+      s.remoteBackendState = undefined;
+      s.cliLaunchSnapshot = { wrapperCli: 'botmux tmates-runner' } as never;
+    }
+    sessionStore.updateSession(s);
     sessionStore.init('app_test');
-    return sessionStore.getSessionFresh(s.sessionId)!;
+    return s;
   }
 
-  it.each(['checking', 'stop', 'exit'] as const)('completes the durable %s close before reattach', async step => {
-    const s = seedTmatesClose(step);
+  // Simulate the production close: close the row AND atomically park the durable
+  // retirement outbox marker (the real worker-pool close passes this option).
+  function mockRetireClose(remoteTaskId?: string) {
+    vi.mocked(closeSession).mockImplementationOnce(async (sid: string) => {
+      sessionStore.closeSession(sid, remoteTaskId
+        ? { parkLegacyTMatesRetirement: { remoteTaskIds: [remoteTaskId] } }
+        : { parkLegacyTMatesRetirement: {} });
+      return {
+        ok: true, outcome: 'closed_with_residual', alreadyClosed: false, known: true,
+        residual: { reason: 'legacy_tmates_integration_removed', ...(remoteTaskId ? { taskId: remoteTaskId } : {}) },
+      } as never;
+    });
+  }
+
+  it('retires a provider=tmates row, closes it, skips registration and returns a durable notice', async () => {
+    const s = seedLegacyTMates('om_tmates_provider');
     const map = new Map<string, DaemonSession>();
     wp.registry = map;
-    await restoreActiveSessions(map);
-    expect(vi.mocked(closeSession)).toHaveBeenCalledWith(s.sessionId);
-    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
-    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(false);
-    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
+    mockRetireClose('123456');
+
+    const notices = await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledWith(s.sessionId);
+    expect(map.size).toBe(0);
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+    expect(sessionStore.getSession(s.sessionId)?.legacyTMatesRetirementNotice).toMatchObject({
+      noticePending: true, remoteTaskIds: ['123456'],
+    });
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, chatId: 'oc_chat1', remoteTaskIds: ['123456'] });
   });
 
-  it('keeps the owner reachable for an explicit close retry when recovery fails', async () => {
-    const s = seedTmatesClose('stop');
-    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_not_ready' } as any);
+  it('retires a wrapper-only legacy row and reports no remote id', async () => {
+    const s = seedLegacyTMates('om_tmates_wrapper', 'wrapper');
     const map = new Map<string, DaemonSession>();
     wp.registry = map;
-    await restoreActiveSessions(map);
-    const row = sessionStore.getSessionFresh(s.sessionId)!;
-    expect(row.status).toBe('active');
-    expect((row.remoteBackendState as any).providerState.closingStep).toBe('stop');
-    expect(row.restoreQuarantinedAt).toBeTruthy();
-    // The runtime owner stays registered so a later explicit closeSession() can
-    // resolve it and wake a close-control worker (not remote_runner_worker_missing).
-    const registered = [...map.values()].find(ds => ds.session.sessionId === s.sessionId);
-    expect(registered).toBeTruthy();
-    expect(vi.mocked(forkWorker).mock.calls.some(([ds]) => ds.session.sessionId === s.sessionId)).toBe(false);
-    // A second, explicit close uses the faithful mock close and converges.
-    const retry = await closeSession(s.sessionId);
-    expect(retry.ok).toBe(true);
-    expect(vi.mocked(closeSession)).toHaveBeenCalledTimes(2);
-    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('closed');
+    mockRetireClose();
+
+    const notices = await restoreActiveSessions(map);
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId });
+    expect((legacy[0] as { remoteTaskIds?: string[] }).remoteTaskIds).toBeUndefined();
   });
 
-  it('does not run TMates close recovery for a tmates row without a close fence', async () => {
-    // Match the bot selection so the ordinary CLI-mismatch cleanup does not close it.
+  it('still retires when a live runtime registered the row first (winner race)', async () => {
+    const s = seedLegacyTMates('om_tmates_race');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    // A live runtime owner already occupies the anchor; the old ordering would
+    // `continue` before the legacy block and skip retirement.
+    map.set('live', { session: { sessionId: s.sessionId }, larkAppId: 'app_test' } as unknown as DaemonSession);
+    mockRetireClose('123456');
+
+    await restoreActiveSessions(map);
+
+    expect(closeSession).toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+  });
+
+  it('re-delivers a pending marker left by a prior crash/IM failure on a closed row', async () => {
+    const s = seedLegacyTMates('om_tmates_leftover');
+    // Close + park the outbox exactly like the atomic retirement transaction.
+    sessionStore.closeSession(s.sessionId, { parkLegacyTMatesRetirement: { remoteTaskIds: ['4242'] } });
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('closed');
+
+    const notices = await restoreActiveSessions(new Map());
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]).toMatchObject({ sessionId: s.sessionId, remoteTaskIds: ['4242'] });
+    // No new close attempt for an already-closed row.
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('does not retire a non-TMates provider merely because its row retains the old wrapper', async () => {
+    const s = seedLegacyTMates('om_custom_provider_stale_wrapper');
+    // Keep the ordinary CLI/wrapper mismatch gates neutral: this test isolates
+    // legacy identification, not the independent "config changed" close policy.
     bot.cliId = 'remote-runner';
     bot.wrapperCli = 'botmux tmates-runner';
-    const s = sessionStore.createSession('oc_rr_chat', 'om_rr_plain', 'RR', 'group');
-    s.larkAppId = 'app_test';
-    s.scope = 'thread';
-    s.cliId = 'remote-runner';
-    s.wrapperCli = 'botmux tmates-runner';
-    s.backendType = 'remote-runner';
+    s.remoteBackendState!.provider = 'test-provider';
+    // No cliLaunchSnapshot: the durable provider alone must suppress the wrapper fallback.
+    delete s.cliLaunchSnapshot;
     sessionStore.updateSession(s);
-    mutatePersistedSessionRow(tempDir, 'app_test', s.sessionId, row => {
-      row.remoteBackendState = { version: 1, provider: 'tmates', generation: 1, providerState: { binding: 'b' } };
-    });
     sessionStore.init('app_test');
     const map = new Map<string, DaemonSession>();
     wp.registry = map;
-    await restoreActiveSessions(map);
-    expect(vi.mocked(closeSession)).not.toHaveBeenCalledWith(s.sessionId);
-    expect(sessionStore.getSessionFresh(s.sessionId)?.status).toBe('active');
-    expect([...map.values()].some(ds => ds.session.sessionId === s.sessionId)).toBe(true);
+
+    const notices = await restoreActiveSessions(map);
+
+    expect(closeSession).not.toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
+    expect((notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement')).toEqual([]);
+  });
+
+  it('quarantines instead of notifying when the retirement close is refused', async () => {
+    const s = seedLegacyTMates('om_tmates_refused');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+    vi.mocked(closeSession).mockResolvedValueOnce({ ok: false, error: 'remote_runner_worker_missing' } as never);
+
+    const notices = await restoreActiveSessions(map);
+    const legacy = (notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement');
+    expect(legacy).toHaveLength(0);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
   });
 });

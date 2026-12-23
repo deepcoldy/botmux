@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
-import { isTMatesSelection } from './adapters/tmates/selection.js';
-import { resolveRunnerPath } from './adapters/cli/runner-path.js';
-import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -274,7 +270,8 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
-import { updateClaudeStateFile } from './core/claude-folder-trust.js';
+import { hasExplicitClaudeFolderTrustDenial, updateClaudeStateFile } from './core/claude-folder-trust.js';
+import { inspectClaudeFolderTrustDialog } from './core/claude-trust-dialog.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
   antigravityRestartTurnOpen,
@@ -296,7 +293,6 @@ import {
 } from './services/restart-interruption.js';
 import { revalidateRestoredTaskContinuation } from './core/task-continuation-caller.js';
 import { appendUnsentInputs, removeTakenUnsentInputs, isPlainCliInput, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
-import { reuseTMatesFinal, tmatesFinalAttempt } from './services/tmates-final-handoff.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
 import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
@@ -447,7 +443,8 @@ import {
 import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
-import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
+import { botInjectedEnv, buildSessionChildEnv, inheritBotEnv } from './core/env-policy.js';
+import { LEGACY_TMATES_PROFILE_ENV_KEY } from './core/per-bot-env.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
 import { prepareBytedcliTracePath } from './services/oncall-trace-bytedcli.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
@@ -6906,7 +6903,7 @@ function probeStartupBlocker(source: string): CliStartupBlocker | null {
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return null;
   let screen = '';
   try { screen = captureBackendScreen(be); } catch { return null; }
-  const blocker = detectCliStartupBlocker(screen);
+  const blocker = detectCliStartupBlocker(screen, lastInitConfig?.cliId);
   const current = startupBlocker?.generation === cliSpawnGeneration ? startupBlocker : null;
   if (!blocker) {
     if (current) current.visible = false;
@@ -9371,7 +9368,7 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   }
   // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。宽度用于区分窄屏
   // 占位符被右边界截断与宽屏真人输入了一个未闭合引号。
-  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport, renderCols))) {
+  if (preferBackend && viewport && (detectCliStartupBlocker(viewport, lastInitConfig?.cliId) || openCode2ComposerHasDraft(viewport, renderCols))) {
     return { viewport, promptVisible: false, blocked: true };
   }
   return { viewport, promptVisible: visible(viewport) };
@@ -9418,7 +9415,7 @@ function armFirstWriteLivenessRecheck(): void {
       return;
     }
     const screen = firstWriteScreen();
-    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport))) {
+    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport, lastInitConfig?.cliId))) {
       promptSeenAtMs = 0;
       if (pastHardCap && screen.blocked) notifyFirstWriteHeldPastHardCap();
       schedule(FIRST_WRITE_HELD_POLL_MS);
@@ -9490,7 +9487,7 @@ function argvFirstTurnTypeAheadBooted(supportsTypeAhead: boolean): boolean {
     hasReadyPattern: !!cliAdapter.readyPattern,
     hasStartupPendingPattern: !!cliAdapter.startupPendingPattern,
     composerVisible: promptVisible,
-    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport)),
+    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport, lastInitConfig?.cliId)),
     firstWriteConfirmed: firstWriteLivenessConfirmed,
   });
 }
@@ -20492,7 +20489,6 @@ function deliverRemoteTurnFinal(
   linkRefMode?: 'observe' | 'enabled',
   onPersisted?: (ok: boolean) => void,
   pendingFinalRedelivery = false,
-  tmatesReplay?: { dispatchAttempt?: number },
 ): void {
   if (!text.trim()) {
     onPersisted?.(true);
@@ -20514,7 +20510,7 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
-  const dispatchAttempt = tmatesReplay ? tmatesReplay.dispatchAttempt : mark?.dispatchAttempt
+  const dispatchAttempt = mark?.dispatchAttempt
     ?? (turnId === currentBotmuxTurnId ? currentBotmuxDispatchAttempt : undefined);
   // adoptMode is structurally impossible for mojo (no pane to adopt); passing
   // the real flag keeps this call identical in shape to the other gate callers.
@@ -20557,12 +20553,6 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
-  if (tmatesReplay && onPersisted && universalOutputHandoff && lastInitConfig?.larkAppId
-      && process.env.SESSION_DATA_DIR && reuseTMatesFinal(
-        process.env.SESSION_DATA_DIR, lastInitConfig.larkAppId,
-        { type: 'final_output', sessionId, turnId, lastUuid: turnId, content: postContent, dispatchAttempt },
-        universalOutputHandoff, onPersisted,
-      )) return;
   const persistAckRequestId = onPersisted ? `final-persist:${randomUUID()}` : undefined;
   if (persistAckRequestId && onPersisted) awaitFinalPersisted(persistAckRequestId, onPersisted);
   send({
@@ -36274,6 +36264,25 @@ function maybeRestoreCodexTuiAsyncQuestion(): void {
 //               intact in a single PTY chunk.
 const TRUST_DIALOG_PATTERN = /Yes, I trust this folder|Yes, continue|Trust and continue/;
 let trustHandled = false;
+// Claude Code needs an authoritative-screen check before every key. A pending
+// latch covers both the initial check and the post-Down recheck; unlike
+// trustHandled it is released after a failed check so a later frame can retry.
+let claudeTrustConfirmPending = false;
+// Set once our Down was delivered for the reversed No-first dialog. A later
+// Yes capture is then the expected result of our own key, so it is verified with
+// post-Down semantics even if the first 150ms repaint missed. Cleared on Enter
+// success, generation teardown, or a screen that no longer matches the dialog.
+let claudeTrustAwaitYes = false;
+// Effective state path for this spawn (including per-bot CLAUDE_CONFIG_DIR
+// redirection), used to honour an existing explicit folder-trust denial.
+let activeClaudeStateJsonPath: string | undefined;
+const CLAUDE_HOME_TRUST_RECHECK_MS = 150;
+// Bounded re-capture budget for one arm. A local TUI repaint is normally a few
+// tens of ms; the first evaluation is at 400ms (key-handler readiness), and
+// these 150ms ticks cover slow repaints, partial frames and one-off capture
+// failures (~3s). Every tick re-validates generation/authority/folder/denial, so
+// a wrong screen never authorises a key. A later qualifying frame can re-arm.
+const CLAUDE_TRUST_MAX_TICKS = 20;
 // Codex ≥0.177 "Folder access / Open restricted" gate for an explicitly
 // untrusted cwd/git-root (the trust override is deliberately withheld). Its
 // default Enter opens restricted WITHOUT granting trust; handled once per gen.
@@ -36989,7 +36998,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
   // its Hooks review menu.
   // A workflow reports an interactive trust dialog to its owner as blocked.
   // A scheduled Enter could accept it before the pool receives that notice.
-  if (lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
+  if (lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
 
   // Checked before the trust latch: the migration picker follows the trust
   // dialog on a first launch. Observation only — the chunk is not consumed.
@@ -37052,6 +37061,131 @@ function handleVisibleStartupInteraction(data: string): boolean {
         // tmux session exited etc.: a stray Enter is meaningless; ignore.
       }
     }, 400);
+    return true;
+  }
+  // Claude Code 2.1.357's new "Trust this folder?" dialog deliberately selects
+  // "No, exit" first for every folder (HOME, empty dir and git repo alike).
+  // A PTY chunk only arms this path: every key is authorised by a fresh,
+  // authoritative viewport inspection. The reversed form gets Down, then a
+  // second capture must prove that Yes is really selected before Enter is sent.
+  if (lastInitConfig?.cliId === 'claude-code' && stripped.includes('Yes, I trust this folder')) {
+    if (claudeTrustConfirmPending) return false;
+    const cfgAtSchedule = lastInitConfig;
+    const backendAtSchedule = backend;
+    const generationAtSchedule = cliSpawnGeneration;
+    const stateJsonPath = activeClaudeStateJsonPath ?? cliAdapter?.claudeStateJsonPath;
+    const canonicalPath = (path: string): string => {
+      try { return realpathSync(path); } catch { return path; }
+    };
+    const dialogContext = {
+      workingDir: canonicalPath(cfgAtSchedule.workingDir),
+      homeDir: canonicalPath(homedir()),
+    };
+    if (!backendAtSchedule || hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath)) return false;
+    claudeTrustConfirmPending = true;
+    log('Claude folder-trust dialog detected; verifying the selected row before any key');
+    const current = () => backend === backendAtSchedule && cliSpawnGeneration === generationAtSchedule;
+    const explicitlyDenied = () => hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath);
+    // 'retry' = a transient capture failure worth re-capturing; 'stop' = a stable
+    // ownership/authority gate that will not recover within this generation.
+    type ClaudeInspectResult = ReturnType<typeof inspectClaudeFolderTrustDialog> | 'retry' | 'stop';
+    const inspectCurrentDialog = (phase: 'initial' | 'postDown'): ClaudeInspectResult => {
+      if (!current() || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint
+        || lastInitConfig?.sharedServer || isWorkflowWorker() || explicitlyDenied()) return 'stop';
+      // Historical ZMX scrollback and remote snapshots cannot authorise input.
+      if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return 'stop';
+      if (!backendScreenEvidenceIsAuthoritativeForMutation()) return 'stop';
+      let rawScreen: string;
+      try {
+        rawScreen = captureBackendScreen(backendAtSchedule);
+      } catch {
+        // A one-off capture-pane failure must not permanently drop a static dialog.
+        return 'retry';
+      }
+      // A blank / ANSI-only (e.g. clear-screen) capture is a transient redraw
+      // gap, not evidence the dialog is gone: retry and preserve the Down phase.
+      if (!rawScreen || !stripAnsiScreenText(rawScreen).trim()) return 'retry';
+      return inspectClaudeFolderTrustDialog(rawScreen, { ...dialogContext, phase });
+    };
+    const sendKey = (key: 'Down' | 'Enter'): boolean => {
+      if (!current()) return false;
+      try {
+        invalidatePromptReadinessEvidence();
+        if ('sendSpecialKeys' in backendAtSchedule) {
+          return (backendAtSchedule as any).sendSpecialKeys(key) !== false;
+        }
+        // write() may report backpressure/failure via false; propagate it so a
+        // failed delivery is not treated as handled.
+        return backendAtSchedule.write(key === 'Down' ? '\x1b[B' : '\r') !== false;
+      } catch {
+        return false;
+      }
+    };
+    // Latch trustHandled ONLY after Enter is confirmed delivered. On failure the
+    // arm is released while awaiting-Yes is retained, so a later trust frame
+    // re-verifies and retries instead of being blocked by a permanent latch.
+    const deliverEnter = (): boolean => {
+      const ok = sendKey('Enter');
+      if (ok) {
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        trustHandled = true;
+      } else {
+        claudeTrustConfirmPending = false;
+      }
+      return ok;
+    };
+    // Bounded re-capture loop. Every tick re-runs generation/authority/folder/
+    // denial checks. `wait`/`retry` keep the Down phase; `absent`/`hold` reset
+    // it because the screen is definitively not the actionable dialog.
+    const trustTick = (attempt: number): void => {
+      if (!current()) return;
+      const phase = claudeTrustAwaitYes ? 'postDown' : 'initial';
+      const result = inspectCurrentDialog(phase);
+      const keepWaiting = () => {
+        if (attempt + 1 < CLAUDE_TRUST_MAX_TICKS) {
+          setTimeout(() => trustTick(attempt + 1), CLAUDE_HOME_TRUST_RECHECK_MS);
+        } else {
+          // Budget exhausted: release the arm but KEEP await-Yes so a later
+          // qualifying frame re-arms into post-Down semantics.
+          claudeTrustConfirmPending = false;
+          log('Claude trust dialog not actionable within the recheck window; waiting for a later frame');
+        }
+      };
+      if (result === 'retry') {
+        keepWaiting();
+        return;
+      }
+      if (result === 'stop') {
+        // Stable ownership/authority gate: release the arm; a later frame can re-arm.
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        return;
+      }
+      if (result.kind === 'wait') {
+        keepWaiting();
+        return;
+      }
+      if (result.kind === 'hold' || result.kind === 'absent') {
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        return;
+      }
+      if (result.kind === 'action') {
+        if (result.action === 'enter') {
+          deliverEnter();
+          return;
+        }
+        if (!sendKey('Down')) {
+          claudeTrustConfirmPending = false;
+          claudeTrustAwaitYes = false;
+          return;
+        }
+        claudeTrustAwaitYes = true;
+        setTimeout(() => trustTick(0), CLAUDE_HOME_TRUST_RECHECK_MS);
+      }
+    };
+    setTimeout(() => trustTick(0), 400);
     return true;
   }
   if (!TRUST_DIALOG_PATTERN.test(stripped)) return false;
@@ -50059,7 +50193,11 @@ async function spawnCliBody(
     || (cfg.backendType !== 'tmux' && cfg.backendType !== 'hc'))) {
     throw new Error('Runtime plugin requires a fresh local tmux or hc launch');
   }
-  const harnessEnv = launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env;
+  const harnessEnv = botInjectedEnv(
+    launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env,
+    cfg.envPolicy,
+    cfg.protectedMcpPolicy,
+  );
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -51157,6 +51295,9 @@ async function spawnCliBody(
       ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       ...riffCfg.env,
     };
+    // Raw backend env merges last and therefore needs the same removed-profile
+    // fence as the already-normalized inherited/per-bot layers.
+    delete mergedEnv[LEGACY_TMATES_PROFILE_ENV_KEY];
     if (silentListener) {
       mergedEnv.BOTMUX_SESSION_ID = cfg.sessionId;
       mergedEnv.BOTMUX_CHAT_ID = cfg.chatId;
@@ -51264,7 +51405,7 @@ async function spawnCliBody(
           ? `${publicBase.replace(/\/$/, '')}/s/${sessionId}${RIFF_HOST_TOOLS_ROUTE}`
           : `http://${host.includes(':') ? `[${host}]` : host}:${address.port}${RIFF_HOST_TOOLS_ROUTE}`);
         if (!isValidRiffHostToolsUrl(url)) throw new Error('riff_host_endpoint_invalid');
-        const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
+        const env: NodeJS.ProcessEnv = { ...inheritBotEnv(process.env, cfg.envPolicy), BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
         if (cfg.larkHosted) env.BOTMUX_LARK_HOSTED = '1';
@@ -53381,6 +53522,7 @@ async function spawnCliBody(
   let perBotSettingsFilePath: string | undefined;
   if (cliAdapter.claudeDataDir && cfg.env && process.env.SESSION_DATA_DIR) {
     const sanitized = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+    delete sanitized.TMATES_BOT_PROFILE;
     if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(sanitized);
     if (Object.keys(sanitized).length > 0) {
       perBotSettingsEnv = sanitized;
@@ -53395,6 +53537,9 @@ async function spawnCliBody(
 
     }
   }
+  activeClaudeStateJsonPath = cliAdapter.claudeDataDir
+    ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
+    : undefined;
   const perBotInjectEnv = cfg.substituteReadOnly
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
@@ -53402,6 +53547,9 @@ async function spawnCliBody(
         ...(credentialSourceFiles ? { exclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
       })
     : botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
+  // Strip the removed credential locator before ANY early adapter probe,
+  // settings generation or buildArgs copy can capture it.
+  delete perBotInjectEnv.TMATES_BOT_PROFILE;
   // `--server` discovers through the child's HOME. Pin it to the same durable
   // source the daemon used for List/Get; merely fixing worker-side path
   // resolution would still let the real agy process attach elsewhere.
@@ -53485,6 +53633,8 @@ async function spawnCliBody(
   // so its weaker/differently-configured fallback gate cannot reverse an
   // `unconfirmed` drop.
   let codexAppPinGateDrop: CodexAppPinGateDrop | undefined;
+  const codexLaunchBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  delete codexLaunchBaseEnv.TMATES_BOT_PROFILE;
   const launchReasoningEffort = isCodexFamilyCliId(cfg.cliId) && cfg.reasoningEffort && !remoteWsUrl
       && !cfg.adoptMode && !willReattachPersistent
       && !(codexAppResume && !codexAppResumePinsEffort)
@@ -53494,7 +53644,7 @@ async function spawnCliBody(
       // Same CODEX_HOME the child gets below (read-isolation home, then the
       // instance-pool binding): the catalogue depends on its config.toml.
       codexLaunchCatalogEnv({
-        base: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+        base: codexLaunchBaseEnv,
         botEnv: perBotInjectEnv,
         isolatedCodexHome: isolationBotHome && !claudeDataDir ? isolatedCodexHome : undefined,
         instanceBinding: cfg.cliInstanceBinding,
@@ -53707,6 +53857,7 @@ async function spawnCliBody(
       ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
       : cfg.envUnset;
   const buildArgsBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  delete buildArgsBaseEnv.TMATES_BOT_PROFILE;
   const launchAdditionalDirs = (() => {
     if (scratchRequested) return [];
     const legacyMapped = migrateLegacySandboxFields({
@@ -54072,12 +54223,14 @@ async function spawnCliBody(
   // Older callers interpret this retired flag as a required socket contract.
   // Never let a stale daemon environment poison an unprotected CLI launch.
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
+  // TMates Managed Agent was removed. Its profile path points at a private file
+  // holding a JWT; strip it from BOTH the inherited daemon env and the per-bot
+  // env for every launch, including bots that migrated to another adapter, so
+  // the legacy credential path cannot leak into a different CLI's child.
+  delete childEnv.TMATES_BOT_PROFILE;
+  delete perBotInjectEnv.TMATES_BOT_PROFILE;
   applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
-  if (!isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
-    delete childEnv.TMATES_BOT_PROFILE;
-    delete perBotInjectEnv.TMATES_BOT_PROFILE;
-  }
   const runtimeBinding = workerSessionEventScope?.contextBinding();
   if (runtimeBinding) childEnv.BOTMUX_RUNTIME_BINDING_ID = runtimeBinding.bindingId;
   else delete childEnv.BOTMUX_RUNTIME_BINDING_ID;
@@ -54804,15 +54957,6 @@ async function spawnCliBody(
         ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
         : undefined,
     });
-    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
-      // Only the matching, bundled runner should ever receive a TMates profile.
-      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
-      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
-      spawnBin = launch.command;
-      spawnArgs = launch.args;
-      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
-      return { applied: true };
-    }
     let aidenCodexShimDir: string | undefined;
     // Session identity has NO channel other than the shim: when trigger-user
     // auth / Lark tool binding injects the non-prefixed identity keys
@@ -59487,24 +59631,16 @@ async function spawnCliBody(
       );
     }
   }, args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
-  backend.onPendingFinal?.(bindSessionRuntimeCallback(async (final) => {
+  backend.onPendingFinal?.(bindSessionRuntimeCallback((final) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) return;
     log(`Re-delivering unconfirmed remote final for turn ${final.turnId.substring(0, 12)}`);
     try {
-      const replay = isTMatesSelection(cfg.cliId, cfg.wrapperCli)
-        ? { dispatchAttempt: tmatesFinalAttempt(cfg.remoteBackendState, final.turnId) } : undefined;
-      if (replay) {
-        const mode = await restoreLinkRefModeThroughHost({ turnId: final.turnId, ...replay });
-        if (fatalWorkerErrorPending || backend !== observedBackend) return;
-        rememberTurnLinkRefMode(final.turnId, replay.dispatchAttempt, mode);
-      }
       deliverRemoteTurnFinal(
         final.content,
         final.turnId,
         undefined,
         acknowledgeRemoteFinalWhenPersisted(observedBackend, final.turnId, true),
         true,
-        replay,
       );
     } catch (err) {
       log(`Remote final re-delivery failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -60790,6 +60926,9 @@ function killCli(opts: {
   herdrWebCursor = null;
   altBufferActive = false;
   trustHandled = false;
+  claudeTrustConfirmPending = false;
+  claudeTrustAwaitYes = false;
+  activeClaudeStateJsonPath = undefined;
   restrictedFolderGateHandled = false;
   restrictedGateConfirmPending = false;
   codexUpdateDialogGuard.reset();

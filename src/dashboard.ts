@@ -161,6 +161,7 @@ import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
+import { sessionHistoryRedirect } from './core/session-history-route.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { handleSuperAgentApi } from './dashboard/superagent-api.js';
 import { SUPERAGENT_EXTERNAL_INBOUND_ROUTE } from './core/superagent/service.js';
@@ -284,6 +285,7 @@ import {
 } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
+import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
@@ -5655,8 +5657,15 @@ const server = createServer(async (req, res) => {
         h5: dashboardH5AuthConfig,
       })
       : null;
-    if (boardEntry) {
-      res.writeHead(302, { location: boardEntry, 'cache-control': 'no-store' });
+    const historyEntry = (req.method === 'GET' || req.method === 'HEAD') && decision.kind !== 'allow+set-cookie'
+      ? sessionHistoryRedirect(url.pathname)
+      : undefined;
+    const historyLogin = historyEntry && (!requestIdentity || requestIdentity.anonymous)
+      ? buildPlatformDashboardLoginUrl(url.pathname)
+      : undefined;
+    const dashboardEntry = boardEntry ?? historyLogin ?? historyEntry;
+    if (dashboardEntry) {
+      res.writeHead(302, { location: dashboardEntry, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -8078,15 +8087,6 @@ const server = createServer(async (req, res) => {
           message: `所选 Agent 当前无法启动：${availability.reason ?? '本地启动依赖不可用'}。请先在 dashboard 所在机器安装后重试。`,
         });
       }
-      // 工作目录: 留空 → '~'; 在 daemon 主机上校验目录确实存在 (对齐 setup 的
-      // ensureBotWorkingDirsExist). 失败 fail-fast, 让用户在扫码前就改对.
-      const workingDir = typeof parsed.workingDir === 'string' && parsed.workingDir.trim()
-        ? parsed.workingDir.trim()
-        : '~';
-      const bad = invalidWorkingDirs({ workingDir });
-      if (bad.length > 0) {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${bad.join(', ')}` });
-      }
       // 目录模式: 'fixed' → defaultWorkingDir（直接启动）；'card' → workingDir（弹卡）。
       // 缺省不传按 'card' 处理，兼容不带该字段的旧客户端。
       const dirModeRaw = typeof parsed.dirMode === 'string' ? parsed.dirMode.trim() : '';
@@ -8094,6 +8094,26 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_dir_mode', message: 'dirMode 必须是 fixed 或 card' });
       }
       const dirMode = dirModeRaw === 'fixed' ? 'fixed' as const : dirModeRaw === 'card' ? 'card' as const : undefined;
+      const rawWorkingDir = typeof parsed.workingDir === 'string' ? parsed.workingDir : undefined;
+      const isCloneRequest = typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim().length > 0;
+      // Only a NEW fixed bot with a BLANK directory opts into the isolated
+      // workspace that this one path may create. Every other case keeps the
+      // historical list-aware validation: card scan roots may be a
+      // comma-separated list, and clones ultimately adopt the source dir.
+      let workingDir: string;
+      if (!isCloneRequest && dirMode === 'fixed' && !rawWorkingDir?.trim()) {
+        const directory = validateNewBotWorkingDir(undefined, 'fixed');
+        if (!directory.validation.ok) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${directory.validation.path}` });
+        }
+        workingDir = directory.workingDir;
+      } else {
+        workingDir = rawWorkingDir?.trim() || '~';
+        const badWorkingDirs = invalidWorkingDirs({ workingDir });
+        if (badWorkingDirs.length > 0) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${badWorkingDirs.join(', ')}` });
+        }
+      }
       const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
       const appName = typeof parsed.appName === 'string' && parsed.appName.trim() ? parsed.appName.trim() : undefined;
       if (appName && Array.from(appName).length > 64) {

@@ -897,6 +897,28 @@ export interface Session {
   principalLaneQueuedTurns?: PrincipalLaneQueuedTurn[];
   /** Pending notices are deliberately separate from the runnable FIFO. */
   principalLaneDispatchUnknownNotices?: PrincipalLaneDispatchUnknownNotice[];
+  /**
+   * Permanent fact that this legacy TMates session was closed locally while its
+   * remote run(s) could not be cancelled by this version. Unlike the pending
+   * notification below, this residual is NEVER cleared by message delivery.
+   */
+  legacyTMatesResidual?: {
+    remoteTaskIds?: string[];
+    retiredAt: string;
+  };
+  /**
+   * Durable outbox for a locally-retired legacy TMates session. Written in the
+   * SAME close transaction as status='closed'; the boot/startup notice is
+   * retried until a non-empty IM message id is returned, then ONLY this field
+   * is removed. `legacyTMatesResidual` remains available for idempotent closes.
+   */
+  legacyTMatesRetirementNotice?: {
+    remoteTaskIds?: string[];
+    /** R2 single-id shape, read only for migration to remoteTaskIds + residual. */
+    remoteTaskId?: string;
+    noticePending: true;
+    retiredAt: string;
+  };
   /** Legacy source could not prove its original human identity. This disables
    * only principal-lane routing; the original single-principal session remains
    * usable. */
@@ -2807,6 +2829,8 @@ export type CodexAppDeliverySink =
  * prepared recovery fails closed and requires exact generation fencing.
  */
 export interface CodexAppDispatchLedgerEntry {
+  /** Last worker swept while this dispatch was prepared. Never a signal target. */
+  sweptWorker?: { pid: number; pidProcStart: string; generation: number; thread: string };
   dispatchId: string;
   turnId: string;
   /** Links a queued activation journal to the exact accepted FIFO item. */
@@ -2868,6 +2892,14 @@ export interface CliTurnPayload {
    *  once-per-process declarations without changing the live slim payload.
    *  Workers never consume this marker as instruction or authority. */
   isFollowUp?: true;
+  /** Daemon-owned dsh delivery provenance for exact cross-runtime replay.
+   * Stores the rendered source blocks so later customization edits cannot make
+   * the persisted contract unrecognizable. Never consumed by the worker. */
+  dshFollowUpDelivery?: {
+    runtime: 'official' | 'tui';
+    reminder: string;
+    whiteboardTail?: string;
+  };
   /** Read-only observation from prompt assembly. Only a real start can advance it. */
   compactRole?: Readonly<NonNullable<Session['compactRoleReceipt']>>;
   /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under

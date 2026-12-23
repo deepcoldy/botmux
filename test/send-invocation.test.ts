@@ -62,6 +62,15 @@ describe('parseSendInvocation', () => {
     expect(invocation.arityErrors[0]).toContain('--mention 缺少值');
   });
 
+  it('parses --footer-extra as a value flag without polluting positionals', () => {
+    const cardInvoke = parseSendInvocation(['--card-file', 'card.json', '--response-kind', 'final', '--footer-extra', '版本 18cfb7187b0c']);
+    expect(cardInvoke.flags['--footer-extra']).toEqual(['版本 18cfb7187b0c']);
+    expect(cardInvoke.positionals).toEqual([]);
+    const eqInvoke = parseSendInvocation(['--footer-extra=rule:vfaas', 'hello']);
+    expect(eqInvoke.flags['--footer-extra']).toEqual(['rule:vfaas']);
+    expect(eqInvoke.positionals).toEqual(['hello']);
+  });
+
   it('rejects unknown flags, missing values, and --version deterministically', () => {
     expect(parseSendInvocation(['--version']).arityErrors[0]).toContain('未知参数 --version');
     expect(parseSendInvocation(['--files']).arityErrors[0]).toContain('--files 缺少值');

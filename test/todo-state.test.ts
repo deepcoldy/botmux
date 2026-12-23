@@ -172,13 +172,25 @@ describe('parseOpenTodos (Claude Task* incremental replay)', () => {
       .toMatchObject({ total: 1, done: 0, remaining: 1, hasInProgress: false });
   });
 
-  it('TodoWrite snapshot wins over Task* replay when both are present', () => {
+  it('uses whichever of TodoWrite and Task* was written last', () => {
     const entries = [
       taskCreate('c1', 'A'), createResult('c1', 1),
       claudeTodo(['completed', 'completed']),
     ];
     expect(parseOpenTodos(entries, 'claude'))
       .toMatchObject({ total: 2, done: 2, remaining: 0, hasInProgress: false });
+    entries.push(taskCreate('c2', 'B') as any);
+    // An unacknowledged create is not on the list yet.
+    expect(parseOpenTodos(entries, 'claude')).toMatchObject({ total: 2, done: 2 });
+    entries.push(createResult('c2', 2) as any);
+    expect(parseOpenTodos(entries, 'claude')?.items.map(i => i.text)).toEqual(['A', 'B']);
+    entries.push(claudeTodo(['pending']), taskUpdate('1', 'completed'));
+    expect(parseOpenTodos(entries, 'claude')).toMatchObject({ total: 2, done: 1 });
+    entries.push(taskUpdate('1', 'deleted'), taskUpdate('2', 'deleted'));
+    // The newer source stays authoritative when emptied; the old plan does not return.
+    expect(parseOpenTodos(entries, 'claude')).toBeNull();
+    entries.push(claudeTodo(['pending']));
+    expect(parseOpenTodos(entries, 'claude')).toMatchObject({ total: 1, done: 0 });
   });
 
   it('returns null when no Task* and no TodoWrite events exist', () => {
@@ -351,6 +363,369 @@ describe('readSessionOpenTodos (落盘 codex rollout：增量续读 / fail-close
 // TODO 增量缓存若像纯 append-only 一样把 offset 提交到 footer 之后，
 // 重写后旧 offset 会落在新 TodoWrite 行中间，该行被当坏行跳过，
 // 卡片永久停在旧快照。cursorFooter 选项把提交前沿钳到 trailing footer 起点。
+describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () => {
+  let root: string;
+  const previous = process.env.HOME;
+  const turn2 = Date.parse('2026-08-10T10:00:00Z');
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'todo-claude-turn-'));
+    process.env.HOME = root;
+    __resetTodoStateCacheForTest();
+    __resetTranscriptResolverCacheForTest();
+    mkdirSync(join(root, '.claude', 'projects', '-repo'), { recursive: true });
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const session = { cliId: 'claude-code' as const, sessionId: '01234567-89ab-4def-8123-456789abcdef', cwd: '/repo' };
+  const file = () => join(root, '.claude', 'projects', '-repo', `${session.sessionId}.jsonl`);
+  const append = (offsetMs: number | undefined, ...entries: object[]) => appendFileSync(file(), entries.map(entry =>
+    `${JSON.stringify({ ...entry, ...(offsetMs === undefined ? {} : { timestamp: new Date(turn2 + offsetMs).toISOString() }) })}\n`).join(''));
+  const texts = (since?: number) => readSessionOpenTodos(session, since)?.items.map(i => `${i.text}:${i.status}`);
+  const todos = (...items: Array<[string, string]>) => ({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 't', name: 'TodoWrite', input: { todos: items.map(([content, status]) => ({ content, status })) } }] },
+  });
+
+  it('counts only this turn: 4 finished before + 1 of 3 now reads 1/3, not 5/7', () => {
+    for (let i = 1; i <= 7; i++) append(i <= 4 ? -9_000 : 1_000, taskCreate(`c${i}`, `S${i}`), createResult(`c${i}`, i));
+    for (let i = 1; i <= 4; i++) append(-1, taskUpdate(String(i), 'completed'));
+    append(0, taskUpdate('5', 'completed'));
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 7, done: 5 });
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 3, done: 1, remaining: 2 });
+    // Same cached file, no new bytes: each caller still gets its own view.
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 7, done: 5 });
+    // A repeated or metadata-only update does not move an old completion into this turn.
+    append(2_000, taskUpdate('1', 'completed'));
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 3, done: 1 });
+    // Reopened and finished again in this turn, so it counts again.
+    append(3_000, taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'));
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 4, done: 2 });
+  });
+
+  it('keeps unfinished and untimestamped steps, and returns null when nothing is left', () => {
+    append(-9_000, taskCreate('c1', 'done early'), createResult('c1', 1), taskCreate('c2', 'left over'), createResult('c2', 2));
+    append(-1, taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'));
+    expect(texts(turn2)).toEqual(['left over:in_progress']);
+    append(undefined, taskCreate('c3', 'no clock'), createResult('c3', 3), taskUpdate('3', 'completed'));
+    expect(texts(turn2)).toEqual(['left over:in_progress', 'no clock:completed']);
+    append(-1, taskUpdate('2', 'completed'), taskUpdate('3', 'deleted'));
+    expect(readSessionOpenTodos(session, turn2)).toBeNull();
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 2, done: 2 });
+  });
+
+  it('tracks completion across full TodoWrite rewrites, including repeated names', () => {
+    append(-9_000, todos(['build', 'completed'], ['test', 'pending'], ['test', 'pending']));
+    append(-1, todos(['build', 'completed'], ['test', 'completed'], ['test', 'pending']));
+    append(1_000, todos(['build', 'completed'], ['test', 'completed'], ['test', 'completed'], ['ship', 'in_progress']));
+    expect(texts(turn2)).toEqual(['test:completed', 'ship:in_progress']);
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 2, done: 1, hasInProgress: true });
+    expect(readSessionOpenTodos(session)).toMatchObject({ total: 4, done: 3 });
+  });
+
+  const interrupted = { type: 'user', interruptedMessageId: 'msg_1',
+    message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } };
+
+  it('leaves the unfinished steps of a stopped turn out of later turns, but not out of its own', () => {
+    append(-9_000, taskCreate('c1', 'S1'), createResult('c1', 1), taskCreate('c2', 'S2'), createResult('c2', 2), taskCreate('c3', 'S3'), createResult('c3', 3));
+    append(-8_000, taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'));
+    append(-5_000, interrupted);
+    expect(texts(turn2 - 9_500)).toEqual(['S1:completed', 'S2:in_progress', 'S3:pending']);
+    expect(texts(turn2)).toBeUndefined();
+    append(1_000, taskCreate('c4', 'N1'), createResult('c4', 4));
+    expect(texts(turn2)).toEqual(['N1:pending']);
+    expect(texts()).toHaveLength(4);
+    // Deleting a leftover is housekeeping; working on one picks the stopped plan up again.
+    append(2_000, taskUpdate('3', 'deleted'));
+    expect(texts(turn2)).toEqual(['N1:pending']);
+    append(3_000, taskUpdate('2', 'in_progress'));
+    expect(texts(turn2)).toEqual(['S2:in_progress', 'N1:pending']);
+  });
+
+  it('brings back every step of the stopped plan once one of them is worked on', () => {
+    append(-9_000, taskCreate('c1', 'S1'), createResult('c1', 1), taskCreate('c2', 'S2'), createResult('c2', 2));
+    append(-5_000, interrupted);
+    append(1_000, taskUpdate('1', 'in_progress'));
+    expect(texts(turn2)).toEqual(['S1:in_progress', 'S2:pending']);
+  });
+
+  it('treats a stopped TodoWrite plan the same until it is written again', () => {
+    append(-9_000, todos(['build', 'completed'], ['test', 'in_progress']));
+    append(-5_000, interrupted);
+    expect(texts(turn2 - 9_500)).toEqual(['build:completed', 'test:in_progress']);
+    expect(texts(turn2)).toBeUndefined();
+    append(1_000, todos(['build', 'completed'], ['test', 'in_progress']));
+    expect(texts(turn2)).toEqual(['test:in_progress']);
+  });
+
+  it('drops a deleted leftover step from both views', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1), taskCreate('c2', 'kept'), createResult('c2', 2));
+    append(1_000, taskUpdate('1', 'deleted'));
+    expect(texts()).toEqual(['kept:pending']);
+    expect(texts(turn2)).toEqual(['kept:pending']);
+  });
+
+  it('keeps a TaskUpdate completion from the prior turn when a later TodoWrite rewrites it completed', () => {
+    // A 先由 Task* 在本轮边界之前完成，之后 TodoWrite 整表重写又把 A 写成 completed；
+    // 完成时刻必须从 Task* 状态补回，不能被记成后一份快照的时间而算进本轮。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, todos(['A', 'pending']));
+    append(-7_000, taskUpdate('1', 'completed'));
+    append(1_000, todos(['A', 'completed'], ['B', 'pending']));
+    expect(texts(turn2)).toEqual(['B:pending']);
+    // 不带边界的整会话视图仍保留 A 的完成。
+    expect(texts()).toEqual(['A:completed', 'B:pending']);
+  });
+
+  it('ignores TaskUpdate for unknown ids so they cannot switch source away from a valid TodoWrite', () => {
+    append(-9_000, todos(['A', 'in_progress']));
+    append(-8_000, taskUpdate('999', 'deleted'));
+    expect(texts(turn2)).toEqual(['A:in_progress']);
+    append(-7_000, taskUpdate('998', 'in_progress'));
+    // 未知 ID 的更新不得新建空文本项，也不得让 Task* 来源以空清单覆盖有效快照。
+    expect(texts()).toEqual(['A:in_progress']);
+    expect(texts(turn2)).toEqual(['A:in_progress']);
+  });
+
+  it('does not reuse an old Task completion after a later TodoWrite reopens the same step', () => {
+    // A 先由 TaskUpdate 完成（-8s），随后 TodoWrite 在边界前把它重开为 in_progress（-7s），
+    // 本轮边界后的快照再次把它写成 completed（+1s）。这次完成属于本轮，不能沿用旧 Task 时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, todos(['A', 'in_progress']));
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('matches Task subject to cleaned TodoWrite text when falling back to Task completion time', () => {
+    // Task* 保存原始 subject（多空格），快照文本经 trim/折叠空白；跨来源回退必须用同一清洗键。
+    append(-9_000, taskCreate('c1', '  build   project  '), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, todos(['  build   project  ', 'completed'], ['B', 'pending']));
+    expect(texts(turn2)).toEqual(['B:pending']);
+  });
+
+  it('matches Task subject to truncated TodoWrite text for names over 120 chars', () => {
+    const long = 'x'.repeat(130);
+    append(-9_000, taskCreate('c1', long), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, todos([long, 'completed'], ['B', 'pending']));
+    expect(texts(turn2)).toEqual(['B:pending']);
+  });
+
+  it('uses the new Task completion time when a snapshot reopened the step before re-completion', () => {
+    // Task 完成(-8s) -> TodoWrite 重开 in_progress(-7s) -> 本轮内 TaskUpdate 再完成(+1s，最后事件，
+    // Task* 来源胜出)。此时不得沿用 -8s 的旧完成时刻把它过滤掉。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, todos(['A', 'in_progress']));
+    append(1_000, taskUpdate('1', 'completed'));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('treats a renamed re-completion as fresh even when the reopen was recorded under the old name', () => {
+    // A 完成 -> 快照以旧名 A 重开 -> 本轮 TaskUpdate 完成并把 subject 改成 B。
+    // 重开记录挂在旧名，归属判定必须同时查旧名，不能只查新名 B 而沿用旧完成时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, todos(['A', 'in_progress']));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'u-rename', name: 'TaskUpdate',
+        input: { taskId: '1', status: 'completed', subject: 'B' } }] },
+    });
+    expect(texts(turn2)).toEqual(['B:completed']);
+  });
+
+  it('invalidates an old Task completion via fold order when the reopen snapshot has no timestamp', () => {
+    // 无时间戳的重开快照仍在折叠顺序上晚于旧完成；之后本轮带时间戳的 completed 快照应取本轮时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(undefined, todos(['A', 'in_progress']));
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('does not borrow another task time when long subjects collide after truncation', () => {
+    // 两个不同 taskId 的超长 subject 前 119 字相同，截断后是同一个展示键；
+    // 本轮只有 B 完成，不能用 FIFO 取到旧任务 A 的完成时刻把 B 过滤。
+    const common = 'z'.repeat(119);
+    const sA = `${common}Aq`;
+    const sB = `${common}Bq`;
+    const displayKey = `${common}…`;
+    append(-9_000, taskCreate('cA', sA), createResult('cA', 1));
+    append(-8_000, taskCreate('cB', sB), createResult('cB', 2));
+    append(-7_000, taskUpdate('1', 'completed'));
+    append(1_000, taskUpdate('2', 'completed'));
+    append(1_100, todos([sB, 'completed']));
+    expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
+  });
+
+  it('honors block order inside one entry when a TaskUpdate completes before a TodoWrite reopens', () => {
+    // 同一 assistant entry 内块序 [TaskUpdate(A completed), TodoWrite(A in_progress)]：
+    // 后一块是重开，应作废旧完成；本轮之后再 completed 的快照保留 A。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'u-mix', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } },
+        { type: 'tool_use', id: 'tw-mix', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }] } },
+      ] },
+    });
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('does not borrow the only old Task time when a new snapshot item truncates to the same key', () => {
+    // 只有旧任务 A（超长）完成；本轮快照新增的是另一个全文不同、截断键相同的 B。
+    // 快照侧保留全文身份后不应把 A 的时刻借给 B。
+    const common = 'q'.repeat(119);
+    const sA = `${common}Aa`;
+    const sB = `${common}Bb`;
+    const displayKey = `${common}…`;
+    append(-9_000, taskCreate('cA', sA), createResult('cA', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, todos([sB, 'completed']));
+    expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
+  });
+
+  it('uses block order for source LWW when one entry has TodoWrite then TaskUpdate', () => {
+    // 同一 entry [TodoWrite(A in_progress) block0, TaskUpdate(A completed) block1]：
+    // 最后块是完成，块级顺序决胜应让 Task* 来源胜出。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'tw0', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }] } },
+        { type: 'tool_use', id: 'tu1', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } },
+      ] },
+    });
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('inherits completion across rewrites by full text, not truncated display key', () => {
+    // 上一轮长文本 A completed，本轮写入截断后同键但全文不同的 B completed：
+    // earlier 链按全文继承，不能把 A 的旧时刻给 B。
+    const common = 'z'.repeat(119);
+    const sA = `${common}Aa`;
+    const sB = `${common}Bb`;
+    const displayKey = `${common}…`;
+    append(-9_000, todos([sA, 'completed']));
+    append(1_000, todos([sB, 'completed']));
+    expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
+  });
+
+  it('folds multiple TodoWrite blocks within one entry in block order', () => {
+    // 同一 entry [TodoWrite(A in_progress), TodoWrite(A completed)]：
+    // 前一块的重开必须生效，后一块完成取本条时间，不能只折最后一块而借旧 Task 时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'tw-a', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }] } },
+        { type: 'tool_use', id: 'tw-b', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'completed' }] } },
+      ] },
+    });
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('folds one entry strictly in block order so a later reopen cannot refresh an earlier TaskUpdate', () => {
+    // 同 entry 三块：[TaskUpdate A completed(重复), TodoWrite(A in_progress,B pending), TaskUpdate B in_progress]。
+    // 单遍顺序折叠下，block0 看不到 block1 的未来重开，A 沿用旧完成时刻被过滤，最终仅 B 进行中。
+    append(-9_000, taskCreate('cA', 'A'), createResult('cA', 1));
+    append(-8_000, taskCreate('cB', 'B'), createResult('cB', 2));
+    append(-7_000, taskUpdate('1', 'completed'));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'b0', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } },
+        { type: 'tool_use', id: 'b1', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }, { content: 'B', status: 'pending' }] } },
+        { type: 'tool_use', id: 'b2', name: 'TaskUpdate', input: { taskId: '2', status: 'in_progress' } },
+      ] },
+    });
+    expect(texts(turn2)).toEqual(['B:in_progress']);
+  });
+
+  it('breaks the earlier snapshot completion chain when a Task reopens between rewrites', () => {
+    // TodoWrite 已完成 A -> TaskUpdate 把 A 重开为 in_progress -> 本轮 TodoWrite 再次 completed。
+    // 重开发生在上一快照之后，earlier 链不得继承重开前的旧完成时刻。
+    append(-10_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-9_000, todos(['A', 'completed']));
+    append(-7_000, taskUpdate('1', 'in_progress'));
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  // CLI 发请求时会把历史消息原样再写一行：无时间戳、先后不定，不是新的工具调用。
+  const copy = (entry: { message: unknown }) => ({ type: 'api-request-blob', hash: 'h', sessionId: session.sessionId, message: entry.message });
+
+  it('request copy written before the original does not lose the completion time', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1));
+    for (const status of ['in_progress', 'completed']) {
+      append(undefined, copy(taskUpdate('1', status)));
+      append(-8_000, taskUpdate('1', status));
+    }
+    append(1_000, taskCreate('c2', 'new'), createResult('c2', 2));
+    expect(texts(turn2)).toEqual(['new:pending']);
+  });
+
+  it('request copy written after the original does not reopen a finished step', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'));
+    append(undefined, copy(taskUpdate('1', 'in_progress')));
+    expect(texts()).toEqual(['old:completed']);
+    append(undefined, copy(taskUpdate('1', 'completed')));
+    append(1_000, taskCreate('c2', 'new'), createResult('c2', 2));
+    expect(texts(turn2)).toEqual(['new:pending']);
+  });
+
+  it('request copy repeating only the completion keeps the original time', () => {
+    append(-9_000, taskCreate('c1', 'old'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'));
+    append(undefined, copy(taskUpdate('1', 'completed')));
+    append(1_000, taskCreate('c2', 'new'), createResult('c2', 2));
+    expect(texts(turn2)).toEqual(['new:pending']);
+  });
+
+  it('request copies do not carry steps finished for the last question into the next one', () => {
+    for (let i = 1; i <= 3; i++) append(-9_000, taskCreate(`c${i}`, `old${i}`), createResult(`c${i}`, i));
+    append(undefined, copy(taskUpdate('1', 'completed')));
+    append(-8_000, taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'), taskUpdate('2', 'completed'));
+    append(undefined, copy(taskUpdate('2', 'in_progress')), copy(taskUpdate('2', 'completed')));
+    append(-7_000, taskUpdate('3', 'completed'));
+    append(undefined, copy(taskUpdate('3', 'completed')));
+    for (let i = 4; i <= 7; i++) append(1_000, taskCreate(`c${i}`, `new${i}`), createResult(`c${i}`, i), taskUpdate(String(i), 'completed'));
+    expect(readSessionOpenTodos(session, turn2)).toMatchObject({ total: 4, done: 4 });
+    expect(texts(turn2)).toEqual([4, 5, 6, 7].map(i => `new${i}:completed`));
+  });
+
+  it('shows only the second job after the first one ticked 2 steps and waited for a reply', () => {
+    const first = [taskCreate('c1', 'A1'), createResult('c1', 1), taskCreate('c2', 'A2'), createResult('c2', 2),
+      taskUpdate('1', 'in_progress'), taskUpdate('1', 'completed'), taskUpdate('2', 'in_progress'), taskUpdate('2', 'completed')];
+    append(-9_000, ...first);
+    expect(texts(turn2 - 9_500)).toEqual(['A1:completed', 'A2:completed']);
+    // 等人回复期间没有新行；第二件的第一次请求把整段历史又写了一遍，走增量续读。
+    append(undefined, ...first.map(copy));
+    expect(texts(turn2)).toBeUndefined();
+    append(1_000, taskCreate('c3', 'B1'), createResult('c3', 3), taskCreate('c4', 'B2'), createResult('c4', 4), taskUpdate('3', 'in_progress'));
+    expect(texts(turn2)).toEqual(['B1:in_progress', 'B2:pending']);
+  });
+
+  it('request copies neither bring back a deleted step nor roll a TodoWrite list back', () => {
+    const create = [taskCreate('c1', 'gone'), createResult('c1', 1)];
+    append(-9_000, ...create, taskCreate('c2', 'kept'), createResult('c2', 2), taskUpdate('1', 'deleted'));
+    append(undefined, ...create.map(copy));
+    expect(texts()).toEqual(['kept:pending']);
+    append(1_000, todos(['build', 'in_progress']), todos(['build', 'completed']));
+    append(undefined, copy(todos(['build', 'in_progress'])));
+    expect(texts(turn2)).toEqual(['build:completed']);
+  });
+});
+
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
   let dir: string;
 

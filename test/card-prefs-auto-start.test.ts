@@ -9,6 +9,14 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// Preload the transform graph outside any test body's 30s budget. freshModules
+// still resets and re-evaluates these modules for per-test isolation; only the
+// one-time cold transformation happens here, during file setup.
+import '../src/bot-registry.js';
+import '../src/services/bot-config-store.js';
+import '../src/services/card-prefs-store.js';
+import '../src/services/pin-streaming-card-change.js';
+import '../src/services/away-summary-focus-revocation.js';
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
   class FakeClient {

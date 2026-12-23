@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -557,6 +557,43 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 
+  it('sends a Claude answer card with only the steps of its own turn', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', taskProgressInCard: true,
+      }]));
+      const cliSessionId = '01234567-89ab-4def-8123-456789abcdef';
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', cliSessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: '/repo',
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      const projects = join(root, '.claude', 'projects', '-repo');
+      mkdirSync(projects, { recursive: true });
+      const admitted = store.read(key)!.createdAtMs;
+      const plan = (at: number, count: number, done: number) => JSON.stringify({
+        type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{ type: 'tool_use', id: 't', name: 'TodoWrite',
+          input: { todos: Array.from({ length: count }, (_, i) => ({ content: `step${i}`, status: i < done ? 'completed' : 'pending' })) } }] },
+      });
+      writeFileSync(join(projects, `${cliSessionId}.jsonl`), `${plan(admitted - 60_000, 4, 4)}\n${plan(admitted + 1, 7, 5)}\n`);
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const card = store.read(key)!.lastCard!;
+      expect(card).toContain('1/3');
+      expect(card).not.toContain('step0');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 75_000);
+
   it('applies modelDisplayNames and the short session ID on the no-daemon send fallback footer', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-footer-display-name-'));
     const dataDir = join(root, 'data');
@@ -645,10 +682,10 @@ describe('real CLI send into a running reply card', () => {
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
           replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
-      await setGroupContextSettings('oc_test', { enabled: true, mode: 'history' as const }, dataDir);
+      await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
         epoch: groupContextEpoch(key.sessionId, 'native_reply', cliId, key.turnId) };
-      writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
+      writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: '', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
       bindGroupContextDelivery(binding, dataDir);
       const store = new TurnReplyCardStore(dataDir);
       // Bun 1.5 clears mock histories as sibling concurrent tests start. Keep
@@ -681,16 +718,7 @@ describe('real CLI send into a running reply card', () => {
       }
       expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, binding.epoch, dataDir)).toEqual([]);
       expect(confirmGroupContextDelivery(binding, dataDir)).toBe(true);
-      if (responseKind !== 'progress') {
-        const journal = openDatabaseSyncOrThrow(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`));
-        try {
-          const published = journal.prepare('SELECT seq FROM messages WHERE message_id = ? ORDER BY revision DESC LIMIT 1')
-            .get(merged ? 'om_original_card' : 'om_separate_message') as { seq: number };
-          expect(published).toBeDefined();
-          expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, binding.epoch, dataDir)).toEqual([published.seq]);
-          expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, 'another-native', dataDir)).toEqual([]);
-        } finally { journal.close(); }
-      } else expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, binding.epoch, dataDir)).toEqual([]);
+      expect(existsSync(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`))).toBe(false);
       if (!merged && responseKind !== null) {
         expect(projectGroupContextCard(requests[0].body.content)?.kind).toBe(responseKind === 'progress' ? 'runtime' : 'conversation');
         const purposeMarker = '\u2063'.repeat(responseKind === 'progress' ? 12 : 13);
@@ -720,13 +748,7 @@ describe('real CLI send into a running reply card', () => {
           expect(sendCalls).toBe(1);
           return;
         }
-        const journal = openDatabaseSyncOrThrow(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`));
-        try {
-          const published = journal.prepare('SELECT text, card_content_version FROM messages WHERE message_id = ? ORDER BY revision DESC LIMIT 1').get('om_original_card') as { text: string; card_content_version: number };
-          expect(published).toMatchObject({ card_content_version: 1 });
-          expect(published.text).toContain('Hello! 这是完整答复。');
-          expect(published.text).not.toMatch(/README\.md|处理中|执行过程/);
-        } finally { journal.close(); }
+        expect(projectGroupContextCard(requests[0].body.content)?.kind).toBe('conversation');
         await store.update(key, { kind: 'terminal', phase: 'completed', durationMs: 1200 }, io);
         expect(sendCalls).toBe(1);
         expect(store.read(key)).toMatchObject({ messageId: 'om_original_card', finalDelivered: true, phase: 'completed' });

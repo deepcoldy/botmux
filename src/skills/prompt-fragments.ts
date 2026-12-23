@@ -460,6 +460,11 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
     channel: 'native-gateway',
   },
   {
+    key: 'ai.followup.reminder_runner_auto', block: 'followup', stage: 'followup', kind: 'editable',
+    label: 'Per-Turn 系统提醒（runner 自动回传版）',
+    gateLabel: 'dsh 官方 JSON-RPC runner 等最终回复由运行器自动捕获回传的会话：保留无关消息静默哨兵，去掉 botmux send 必填',
+  },
+  {
     key: 'xpi.replay.prompt', block: 'xpi_replay', stage: 'followup', kind: 'placeholder',
     placeholders: ['ownerTask', 'suggestion'],
     label: 'XPI 建议采纳后重跑原任务的提示',
