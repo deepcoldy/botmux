@@ -503,4 +503,52 @@ describe('Codex App daemon restore', () => {
       expect(recover()).toBeUndefined();
     } });
   });
+
+  // Every scope/trust exclusion is a fail-closed gate: mutating one fact away
+  // from the exact single human Lark turn must never claim a continuation.
+  it.each([
+    ['more than one ledger entry', (row: any) => row.codexAppDispatchLedger.push({ ...row.codexAppDispatchLedger[0], dispatchId: 'd2', state: 'accepted' })],
+    ['an explicit dispatch attempt', (row: any) => { row.codexAppDispatchLedger[0].dispatchAttempt = 2; }],
+    ['a queued activation token', (row: any) => { row.codexAppDispatchLedger[0].queuedActivationToken = 'tok'; }],
+    ['a cross-chat origin', (row: any) => { row.codexAppDispatchLedger[0].crossChatOrigin = { chatId: 'oc_other' }; }],
+    ['a VC meeting origin', (row: any) => { row.codexAppDispatchLedger[0].vcMeetingImTurnOrigin = { meetingId: 'm' }; }],
+    ['a non-Lark delivery sink', (row: any) => { row.codexAppDispatchLedger[0].deliverySink = 'http_wait'; }],
+    ['a bot requester', (row: any) => { row.codexAppDispatchLedger[0].requesterIsBot = true; }],
+    ['a steer target', (row: any) => { row.codexAppDispatchLedger[0].codexAppInput.steerTargetTurnId = 'om_other'; }],
+    ['a mismatched reply turn', (row: any) => { row.codexAppDispatchLedger[0].replyTurnId = 'om_other'; }],
+    ['no reply target', (row: any) => { delete row.codexAppDispatchLedger[0].replyTarget; }],
+    ['a queued todo row', (row: any) => { row.queued = true; }],
+    ['a pending activation', (row: any) => { row.queuedActivationPending = true; }],
+    ['a queued activation tail', (row: any) => { row.queuedActivationTail = [{ id: 'q' }]; }],
+    ['a readonly continuation', (row: any) => { row.readonlyTaskContinuation = { turnId: TURN }; }],
+    ['a deferred schedule run', (row: any) => { row.deferredScheduleRun = true; }],
+    ['a VC meeting receiver', (row: any) => { row.vcMeetingReceiver = true; }],
+    ['an external topicless trigger', (row: any) => { row.externalTriggerTopicless = true; }],
+    ['a workspace retirement', (row: any) => { row.workspaceRetirement = { operationId: 'op' }; }],
+    ['a principal lane', (row: any) => { row.principalLane = true; }],
+    ['a suspended cold resume', (row: any) => { row.suspendedColdResume = true; }],
+    ['an adopted session', (row: any) => { row.adoptedFrom = {}; }],
+    ['a non tmux/hc backend', (row: any) => { row.backendType = 'zmx'; }],
+    ['a cancelled recovery logical turn', (row: any) => { row.ordinaryTurnRecovery.cancelledByTurnId = true; }],
+    ['queued logical turns', (row: any) => { row.ordinaryTurnRecovery.queuedLogicalTurnIds = ['om_q']; }],
+    ['a silent logical turn', (row: any) => { row.ordinaryTurnRecovery.silentLogicalTurnIds = [TURN]; }],
+    ['a different logical turn id', (row: any) => { row.ordinaryTurnRecovery.logicalTurnId = 'om_other'; }],
+    ['a non-running recovery', (row: any) => { row.ordinaryTurnRecovery.status = 'backoff'; }],
+    ['an already-started continuation', (row: any) => { row.ordinaryTurnRecovery.continuationsStarted = 1; }],
+    ['a different last input turn', (row: any) => { row.lastCliInputTurnId = 'om_other'; }],
+    ['an already-recorded last turn', (row: any) => { row.lastTurn = { turnId: TURN }; }],
+    ['a missing reply target map', (row: any) => { delete row.replyTargets[TURN]; }],
+    ['a missing reply context map', (row: any) => { delete row.turnReplyContexts[TURN]; }],
+    ['a caller open id mismatch', (row: any) => { row.ordinaryTurnRecovery.retryInputs[TURN].trustedCaller.requestUserOpenId = 'ou_other'; }],
+    ['a ledger requester mismatch', (row: any) => { row.codexAppDispatchLedger[0].requesterOpenId = 'ou_other'; }],
+    ['a bot caller', (row: any) => { row.ordinaryTurnRecovery.retryInputs[TURN].trustedCaller.senderType = 'bot'; }],
+    ['a caller with a source', (row: any) => { row.ordinaryTurnRecovery.retryInputs[TURN].trustedCaller.source = 'schedule'; }],
+    ['a context sender mismatch', (row: any) => { row.turnReplyContexts[TURN].replyTargetSenderOpenId = 'ou_other'; }],
+  ])('refuses the scope/trust gate: %s', (_name, mutate) => {
+    turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      const fixture = preparedFixture(f);
+      mutate(fixture.row);
+      expect(fixture.recover()).toBeUndefined();
+    } });
+  });
 });
