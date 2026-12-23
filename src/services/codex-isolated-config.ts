@@ -16,6 +16,7 @@ import { parse, stringify } from 'smol-toml';
 import { botHomePath, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
 import { botConfigSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 import { provisionCodexAuth, secureCodexHome, type CodexAuthSyncMode } from './codex-auth-sync.js';
 
 export const CODEX_CONFIG_FILE = 'config.toml';
@@ -23,6 +24,15 @@ export const CODEX_AGENTS_FILE = 'AGENTS.md';
 export const CODEX_AGENTS_OVERRIDE_FILE = 'AGENTS.override.md';
 /** Hidden atomic marker recording an in-progress first-provisioning instruction group. */
 export const CODEX_AGENTS_SEED_MARKER_FILE = '.agents-seed-pending.json';
+/**
+ * Cross-process serialization target for first-provisioning. `acquireFileLockSync`
+ * appends `.lock`, so the on-disk lock is `.agents-seed.lock`. Concurrent workers
+ * for one bot share BOT_HOME and can cold-start together (daemon restart restores
+ * several sessions at once); without serialization two callers can both drive the
+ * marker state machine and one can clear the marker while the other is still
+ * publishing the higher-precedence override, losing it permanently.
+ */
+const CODEX_SEED_LOCK_TARGET = '.agents-seed';
 
 type SeedFileMarkerState =
   | { state: 'none' }
@@ -253,14 +263,16 @@ export function isolatedCodexAgentsPath(sessionDataDir: string, appId: string, f
  * entry, so a bot provisioned before AGENTS.md seeding existed keeps exactly
  * what it had; the Dashboard re-sync is the explicit way to pull it later.
  */
-export function seedIsolatedCodexHome(opts: {
+export interface SeedIsolatedCodexHomeOptions {
   botHome: string;
   mode?: CodexAuthSyncMode;
   log(message: string): void;
   hostHome?: string;
   /** Strip host personal MCP/plugin/hook/project/skill sections (oncall sandbox). */
   stripHostExtensions?: boolean;
-}): string {
+}
+
+export function seedIsolatedCodexHome(opts: SeedIsolatedCodexHomeOptions): string {
   const firstProvision = !existsSync(join(opts.botHome, 'codex'));
   const codexHome = provisionCodexAuth({
     botHome: opts.botHome,
@@ -268,6 +280,24 @@ export function seedIsolatedCodexHome(opts: {
     log: opts.log,
     ...(opts.hostHome ? { globalCodexHome: join(opts.hostHome, '.codex') } : {}),
   });
+  // Serialize concurrent cold starts of the SAME bot home. The marker CAS only
+  // fences JavaScript-level interleaving; across worker processes the
+  // preRename→rename window and shared attempt id let a losing caller clear the
+  // journal while the winner is still publishing. The lock makes the whole
+  // inspect→seed→journal section one critical section; a crashed holder's stale
+  // lock is reclaimed by withFileLockSync.
+  return withFileLockSync(
+    join(codexHome, CODEX_SEED_LOCK_TARGET),
+    () => seedIsolatedCodexHomeLocked(opts, codexHome, firstProvision),
+    { maxWaitMs: 30_000 },
+  );
+}
+
+function seedIsolatedCodexHomeLocked(
+  opts: SeedIsolatedCodexHomeOptions,
+  codexHome: string,
+  firstProvision: boolean,
+): string {
   const markerPath = join(codexHome, CODEX_AGENTS_SEED_MARKER_FILE);
   const hostBasePath = hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_FILE);
   const hostOverridePath = hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_OVERRIDE_FILE);

@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import * as atomicWrite from '../src/utils/atomic-write.js';
 const boundary = { beforeWrite: undefined as undefined | ((path: string) => void) };
 import { CODEX_AGENTS_SEED_MARKER_FILE, resyncIsolatedCodexConfig, seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -679,3 +680,96 @@ it('refuses to overwrite a settled marker even from a stale attempt with the sam
   expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
   expect(JSON.parse(readFileSync(markerPath, 'utf8')).settled).toBe(true);
 });
+
+it('does not let a stale attempt overwrite a marker owned by a different attempt id', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-foreign-attempt-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+  const foreignAttempt = 'foreign-attempt-0123456789abcdef';
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let interleaved = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!interleaved && basename(args[0]).startsWith('.AGENTS.md.')) {
+      interleaved = true;
+      // A concurrent caller owns a fresh, non-settled marker with another id.
+      writeFileSync(markerPath, `${JSON.stringify({
+        version: 1,
+        attemptId: foreignAttempt,
+        base: { state: 'none' },
+        override: { state: 'none' },
+      })}\n`);
+    }
+    return realWrite(...args);
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(interleaved).toBe(true);
+  // The stale attempt must not publish or hijack the foreign journal.
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(JSON.parse(readFileSync(markerPath, 'utf8')).attemptId).toBe(foreignAttempt);
+});
+
+/**
+ * Cross-process cold-start overlap: several workers for ONE bot can be spawned
+ * together (daemon restart restores multiple sessions of the same bot). Each
+ * drives the marker state machine in its own process; an in-process mock cannot
+ * cover the preRename→rename window or the shared attempt id. Without
+ * serialization a loser can classify the winner's linked AGENTS.md as a
+ * barrier and clear the journal while the winner is still publishing the
+ * override, leaving the override permanently absent with no marker to recover.
+ */
+it('concurrent cold starts across processes converge with both instruction files and no marker', async () => {
+  const childSource = `
+import { seedIsolatedCodexHome } from './src/services/codex-isolated-config.js';
+seedIsolatedCodexHome({
+  botHome: process.env.SEED_RACE_ROOT + '/bot',
+  hostHome: process.env.SEED_RACE_ROOT + '/host',
+  mode: 'isolated',
+  log() {},
+});
+`;
+  const rounds = 8;
+  const workers = 10;
+  // Larger snapshots widen the publish window so the overlap is real rather
+  // than a lucky no-collision burst.
+  const padding = 'z'.repeat(120_000);
+  for (let round = 0; round < rounds; round++) {
+    const root = mkdtempSync(join(tmpdir(), `codex-mp-race-${round}-`));
+    roots.push(root);
+    const host = join(root, 'host', '.codex');
+    mkdirSync(host, { recursive: true });
+    writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+    writeFileSync(join(host, 'AGENTS.md'), `base-${round}\n${padding}\n`);
+    writeFileSync(join(host, 'AGENTS.override.md'), `override-${round}\n${padding}\n`);
+
+    const children = Array.from({ length: workers }, () =>
+      spawnTsEvalWithRepoImports(childSource, {
+        cwd: process.cwd(),
+        env: { ...process.env, SEED_RACE_ROOT: root },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }));
+    const exits = await Promise.all(children.map(child => new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      let stderr = '';
+      child.stderr?.on('data', d => { stderr += d.toString(); });
+      child.on('exit', code => resolve({ code, stderr }));
+    })));
+    const failed = exits.filter(e => e.code !== 0);
+    expect(failed, `round ${round} child failures: ${failed.map(f => f.stderr).join(' | ')}`).toHaveLength(0);
+
+    const codex = join(root, 'bot', 'codex');
+    expect(existsSync(join(codex, 'AGENTS.md')), `round ${round} base missing`).toBe(true);
+    expect(existsSync(join(codex, 'AGENTS.override.md')), `round ${round} override missing`).toBe(true);
+    expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE)), `round ${round} marker left behind`).toBe(false);
+    expect(readdirSync(codex).filter(n => n.endsWith('.seed') || n.endsWith('.tmp')), `round ${round} temp residue`).toEqual([]);
+  }
+}, 120_000);
