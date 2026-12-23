@@ -1132,6 +1132,21 @@ describe('buildSessionCard', () => {
     expect(card.config.wide_screen_mode).toBe(true);
   });
 
+  it('adds native busy confirmation to the close button while idle close stays one-click', () => {
+    const idleClose = findActions(parse(buildSessionCard(SID, ROOT, URL, TITLE)))
+      .find((action: any) => action.value?.action === 'close');
+    expect(idleClose.value.confirm_busy).toBeUndefined();
+    expect(idleClose.confirm).toBeUndefined();
+
+    const busy = { mainTurn: true, queuedInput: true, backgroundTasks: 2 };
+    const busyClose = findActions(parse(buildSessionCard(
+      SID, ROOT, URL, TITLE, 'claude-code', false, false, 'zh', false,
+      undefined, undefined, undefined, busy,
+    ))).find((action: any) => action.value?.action === 'close');
+    expect(busyClose.value.confirm_busy).toBe('1');
+    expect(busyClose.confirm).toBeDefined();
+  });
+
   it('should set blue header template with escaped title', () => {
     const card = parse(buildSessionCard(SID, ROOT, URL, TITLE));
     expect(card.header.template).toBe('blue');
@@ -1512,11 +1527,13 @@ describe('buildStreamingCard', () => {
       label?: unknown,
       locale?: 'zh' | 'en',
       adoptMode = false,
+      foldedLayout = true,
     ) => {
       const card = parse(buildStreamingCard(
         SID, ROOT, URL, TITLE, '', status, 'claude-code', 'hidden',
         undefined, undefined, adoptMode, false, locale, undefined, undefined, false,
         undefined, undefined, undefined, label as any,
+        undefined, undefined, false, undefined, false, undefined, foldedLayout,
       ));
       return allButtons(card).find((button: any) => ['close', 'disconnect'].includes(button.value?.action));
     };
@@ -1537,6 +1554,12 @@ describe('buildStreamingCard', () => {
         expect(close.confirm.text.content).toContain('确认关闭');
       },
     );
+
+    it.each([true, false])('keeps native busy confirmation when foldedLayout=%s', foldedLayout => {
+      const close = closeFor('working', undefined, 'zh', false, foldedLayout);
+      expect(close.value.confirm_busy).toBe('1');
+      expect(close.confirm).toBeDefined();
+    });
 
     it('protects idle cards with live background tasks and includes their count', () => {
       const close = closeFor('idle', { backgroundTasks: 2 });
@@ -3164,7 +3187,7 @@ describe('buildRelayPickerCard', () => {
 
 describe('buildPrivateSnapshotCard', () => {
   const build = (over: Partial<{
-    imageKey?: string; screen: string; status: any; usageLimit: any;
+    imageKey?: string; screen: string; status: any; usageLimit: any; closeBusy: any;
   }> = {}) => parse(buildPrivateSnapshotCard(
     'https://t.example/ro',
     'my session',
@@ -3176,6 +3199,8 @@ describe('buildPrivateSnapshotCard', () => {
     'om_anchor',
     'zh',
     over.usageLimit,
+    undefined,
+    over.closeBusy,
   ));
 
   function allButtons(card: any): any[] {
@@ -3316,6 +3341,20 @@ describe('buildPrivateSnapshotCard', () => {
     const btns = allButtons(card);
     const closeBtn = btns.find((b: any) => b.value?.action === 'close');
     expect(closeBtn.value.visibility).toBe('private');
+  });
+
+  it('uses native confirmation for a busy private snapshot and leaves idle close one-click', () => {
+    const idleClose = allButtons(build({ status: 'idle' }))
+      .find((button: any) => button.value?.action === 'close');
+    expect(idleClose.value.confirm_busy).toBeUndefined();
+    expect(idleClose.confirm).toBeUndefined();
+
+    const close = allButtons(build({
+      status: 'idle',
+      closeBusy: { mainTurn: false, queuedInput: true, backgroundTasks: 2 },
+    })).find((button: any) => button.value?.action === 'close');
+    expect(close.value).toMatchObject({ confirm_busy: '1', visibility: 'private' });
+    expect(close.confirm).toBeDefined();
   });
 
   it('never embeds a writable terminal link', () => {

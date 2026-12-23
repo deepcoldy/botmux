@@ -37,7 +37,7 @@ import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.j
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
-import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
+import { buildTurnReplyCard, keepPublishedTaskProgress, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import { supportsTaskSummary } from '../services/task-progress-activity.js';
 import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
@@ -269,6 +269,9 @@ export async function updateTurnReplyCard(
     dispatchAttempt?: number; owns?: () => boolean; forceVisible?: boolean;
     /** Immutable visible destination for this turn; final_output supplies its frozen target. */
     deliveredTarget?: SessionReplyTarget;
+    /** The card settled before this repaint: the session's usage, and its checklist once
+     * another turn is current, may be a later turn's, so the card keeps its own. */
+    settledEarlier?: boolean;
     onPublication?: (publication: {
       output: TurnResult['output'];
       receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'>;
@@ -356,7 +359,7 @@ export async function updateTurnReplyCard(
   const showLiveUsage = normalizeUsageDisplay(cfg) === 'streaming';
   const costDisplay = normalizeCostDisplay(cfg);
   let usage: import('../im/lark/md-card.js').CardUsageSnapshot | undefined;
-  if (showLiveUsage || costDisplay !== 'off') {
+  if (!options.settledEarlier && (showLiveUsage || costDisplay !== 'off')) {
     try {
       const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
       if (backendType === 'remote-runner') {
@@ -433,7 +436,7 @@ export async function updateTurnReplyCard(
   const transport = {
     // The unified reply card is its own snapshot exit: bind the bot's display
     // map here too, otherwise working/progress cards keep the raw runtime ID.
-    usage: withModelDisplayName(
+    usage: options.settledEarlier ? undefined : withModelDisplayName(
       withCardRuntimeIdentity(ds, usage ?? { context: null, tokens: null }, ds.session.cliId ?? cfg.cliId),
       cfg.modelDisplayNames,
     ),
@@ -471,7 +474,13 @@ export async function updateTurnReplyCard(
       const planSinceMs = codexPlanStart(ds, cli, key);
       const execution = typeof planSinceMs === 'number' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
         ? ds.replyExecutionStarts?.get(JSON.stringify([turnId, key.dispatchAttempt ?? null])) : undefined;
-      const taskProgress = readRenderableSessionTaskProgress({
+      // A retry can reuse the same turn id. Only the exact live attempt may read
+      // the session-wide checklist; an older card keeps its own published/latest
+      // pending checklist instead of borrowing the retry's.
+      const sameLiveAttempt = ds.currentTurnId === turnId
+        && key.dispatchAttempt === replyCardDispatchAttempt(ds, turnId);
+      const keepProgress = options.settledEarlier && !sameLiveAttempt;
+      const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
         cliId: cli,
@@ -483,7 +492,7 @@ export async function updateTurnReplyCard(
         turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
       const locale = localeForBot(ds.larkAppId);
-      const raw = buildTurnReplyCard(record, {
+      const built = buildTurnReplyCard(record, {
         ...presentation, locale, workingDir: ds.workingDir,
         executionLine: cli === 'codex-app' && record.phase === 'working' && !record.finalCard
           ? codexAppExecutionLine(ds, locale, record) : undefined,
@@ -496,6 +505,9 @@ export async function updateTurnReplyCard(
           && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),
       });
+      const raw = keepProgress
+        ? keepPublishedTaskProgress(built, record.taskProgressSourceCard ?? record.lastCard)
+        : built;
       // A failed final can be published before its ordered terminal has recorded
       // lastFailedTurn. Later terminal refreshes re-read that exact session/turn
       // record here, without persisting a second copy in the card store.
@@ -865,6 +877,20 @@ export async function settleTurnReplyCardTerminal(
   }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
 }
 
+/** `botmux send` marked an answer on a card that had already settled. That process
+ * cannot repaint, and the startup sweep may be days away. The durable mark is the
+ * only evidence: without it, or with nothing left to publish, the card stays as is. */
+export async function repaintAnsweredReplyCard(
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number }, owns: () => boolean,
+): Promise<void> {
+  const record = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+  if (!record?.messageId || record.withdrawn || !record.externalFinal || !record.publishPending
+    || !replyCardIsTerminal(record)) return;
+  await updateTurnReplyCard(ds, msg.turnId, { kind: 'recover', finalDelivery: 'external' },
+    async () => { throw new Error('Only an existing reply card may be corrected'); },
+    { dispatchAttempt: msg.dispatchAttempt, owns, settledEarlier: true });
+}
+
 /** UI retirement never asserts native task failure or changes task settlement. */
 export async function retireReplyCardDisplay(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; message?: string; silent?: boolean; preserveCot?: boolean;
@@ -1025,7 +1051,15 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
     render: state => {
       const botCfg = getBot(record.larkAppId).config;
       const sess = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
-      const taskProgress = readRenderableSessionTaskProgress({
+      // A terminal card may read the session-wide checklist only for the latest
+      // turn AND the same known attempt. Ordinary legacy rows have neither side's
+      // attempt; an attempt-bearing card with no matching latest evidence fails
+      // closed to its own published/latest pending checklist after a restart.
+      const latestAttempt = sess?.readonlyTaskContinuation?.currentTurnId === record.turnId
+        ? sess.readonlyTaskContinuation.currentDispatchAttempt : undefined;
+      const keepProgress = replyCardIsTerminal(record)
+        && (sess?.lastCliInputTurnId !== record.turnId || record.dispatchAttempt !== latestAttempt);
+      const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: record.larkAppId,
         sessionId: record.sessionId,
         cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
@@ -1033,11 +1067,14 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
         cwd: sess?.workingDir,
         turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
-      return prepareLocalAddressContent(buildTurnReplyCard(state, {
+      const built = buildTurnReplyCard(state, {
         ...replyCardPresentation(botCfg, record.chatId),
         locale: localeForBot(record.larkAppId), canStop: false,
         ...(taskProgress ? { taskProgress } : {}),
-      }), 'interactive', localContext);
+      });
+      return prepareLocalAddressContent(keepProgress
+        ? keepPublishedTaskProgress(built, state.taskProgressSourceCard ?? state.lastCard)
+        : built, 'interactive', localContext);
     },
   }));
 }

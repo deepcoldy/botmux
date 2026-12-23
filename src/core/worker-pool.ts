@@ -127,6 +127,8 @@ import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './sessi
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
+import { sessionCloseBusyState, type SessionCloseBusyState } from './session-close-busy.js';
+import { hasQueuedCardCommand } from './card-command-queue-state.js';
 export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
@@ -157,6 +159,7 @@ import {
   type StreamingCardPostErrorDisposition,
   type StreamingCardPostSlot,
 } from './streaming-card-post-slot.js';
+import { streamingCardConfigSuppressed } from './streaming-card-config.js';
 import {
   activateFoldedStartingCardHealth,
   activateStartingCardHealth,
@@ -3454,16 +3457,15 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
-    const cfg = getBot(ds.larkAppId).config;
-    return cfg.disableStreamingCard === true
-      || (!!ds.chatId && !!cfg.noCardChats?.includes(ds.chatId))
+    return streamingCardConfigSuppressed(ds)
       // Per-turn substitute gate — see streamingCardDisabledFor in turn-reaction-receipt.ts.
       // Callers with a turnId (screen updates) get an exact per-turn answer.
       || isSubstituteTurn(ds, turnId);
   } catch { return false; }
 }
 
-function streamingStatusCardSuppressed(ds: DaemonSession, turnId?: string): boolean {
+/** This turn posts no live card at all, so nothing will ever clear its pending mark. */
+export function streamingStatusCardSuppressed(ds: DaemonSession, turnId?: string): boolean {
   return isGroupJoinStatusTurn(ds, turnId) || streamingCardDisabled(ds, turnId);
 }
 
@@ -11603,6 +11605,17 @@ export function resolvePrivateCardAudience(ds: DaemonSession): string[] {
  * Returns per-recipient counts so the caller can report progress without leaking
  * the audience list into the chat.
  */
+/** Static/private cards use the same complete busy evidence as the close guard. */
+function sessionCardCloseBusy(ds: DaemonSession) {
+  return sessionCloseBusyState(ds, {
+    pendingOrdinaryInput: hasPendingOrdinaryImInput(ds),
+    unsettledAcceptedInput: hasUnsettledAcceptedInput(ds),
+    rawInputUnsettled: !rawInputSettled(ds),
+    postTerminalLiveWork: sessionHasLiveWorkAfterTerminal(ds),
+    queuedCardCommand: hasQueuedCardCommand(ds),
+  });
+}
+
 export async function postPrivateSnapshotCard(
   ds: DaemonSession,
   audience: string[],
@@ -11617,7 +11630,7 @@ export async function postPrivateSnapshotCard(
   const cardJson = buildPrivateSnapshotCard(
     readUrl, title, status, effectiveCliId, ds.currentImageKey, ds.lastScreenContent ?? '',
     ds.session.sessionId, sessionAnchorId(ds), localeForBot(ds.larkAppId), cardUsageLimit(ds),
-    sessionRuntimeDisplayName(ds, botCfg),
+    sessionRuntimeDisplayName(ds, botCfg), sessionCardCloseBusy(ds),
   );
 
   let sent = 0;
@@ -11719,6 +11732,8 @@ export function buildWritableTerminalCard(ds: DaemonSession): string | null {
       sessionRuntimeDisplayName(ds, botCfg),
       sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
       sessionModelPinView(ds),
+      sessionCardCloseBusy(ds),
+      'private',
     );
   }
   const port = ds.workerPort ?? ds.session.webPort;
@@ -11738,6 +11753,8 @@ export function buildWritableTerminalCard(ds: DaemonSession): string | null {
     sessionRuntimeDisplayName(ds, botCfg),
     sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
     sessionModelPinView(ds),
+    sessionCardCloseBusy(ds),
+    'private',
   );
 }
 
@@ -11829,6 +11846,8 @@ function buildSubstituteControlCard(ds: DaemonSession): string | null {
     sessionRuntimeDisplayName(ds, botCfg),
     sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
     sessionModelPinView(ds),
+    sessionCardCloseBusy(ds),
+    'private',
   );
 }
 
@@ -19582,7 +19601,11 @@ export function substituteCardControlFor(ds: DaemonSession): SubstituteCardContr
  *  screen-update flow — notably the Lark 恢复会话 button — can restore the SAME
  *  card the session had while running, instead of a stripped-down variant.
  *  `status` defaults to the session's last known screen status. */
-export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus): string {
+export function buildStreamingCardJson(
+  ds: DaemonSession,
+  status?: StreamStatus,
+  closeBusy?: SessionCloseBusyState,
+): string {
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   return buildStreamingCard(
@@ -19616,6 +19639,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
     ds.cliStartupFailureReason,
     ds.session.streamMoreActionsPinned === true,
     getBot(ds.larkAppId).config,
+    closeBusy,
   );
 }
 
@@ -37252,6 +37276,7 @@ function setupWorkerHandlers(
               sessionRuntimeDisplayName(ds, botCfg),
               sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
               sessionModelPinView(ds),
+              sessionCardCloseBusy(ds),
             );
             staticHash = hashStreamingCardBody(cardJson);
             const staleOnDedup = hasDivergentUnknownOutcomeBody(fallback, staticHash);
@@ -37281,6 +37306,7 @@ function setupWorkerHandlers(
                 sessionRuntimeDisplayName(ds, botCfg),
                 sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
                 sessionModelPinView(ds),
+                sessionCardCloseBusy(ds),
               ) : cardJson;
               try {
                 const delivered = await new Promise<boolean>(resolve => {

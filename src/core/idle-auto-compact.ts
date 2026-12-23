@@ -33,6 +33,9 @@
  *    idle again after it;
  *  - background tasks do not hold the compact back (see
  *    {@link idleAutoCompactBlockers}); every other fire-time exclusion does;
+ *  - a session waiting for a person (an unanswered ask card, an authorization)
+ *    is not compacted however long that takes, and its idle time starts over
+ *    once the wait is gone;
  *  - the daemon's 60s idle sweep calls {@link runIdleAutoCompactSweep}, and
  *    logs why a stretch is still waiting once per reason per stretch;
  *  - the compact itself goes through the same passthrough path as the card
@@ -110,6 +113,11 @@ export interface IdleAutoCompactSetting {
    *  far and why the last one was refused. The next sweep inside the window
    *  tries again, up to IDLE_AUTO_COMPACT_MAX_ATTEMPTS. */
   retry?: { stretch: number; attempts: number; reason: IdleAutoCompactRefusalReason };
+  /** The session was waiting for a person at the last sweep, and when such a
+   *  wait was last seen over: idle time counts from there. Persisted so a wait
+   *  that ends while the daemon is down still counts. */
+  waitingOnPerson?: true;
+  waitEndedAt?: number;
 }
 
 export interface IdleAutoCompactArm {
@@ -264,10 +272,17 @@ export function applyIdleAutoCompactSetting(
   if (prev?.handledIdleSince !== undefined) next.handledIdleSince = prev.handledIdleSince;
   // Tries already spent on this stretch stay spent across a toggle.
   if (prev?.retry) next.retry = prev.retry;
+  // A wait on a person belongs to the conversation, not to the enable switch.
+  // Preserve it across off → on so re-enabling after the wait cannot compact an
+  // already-due old stretch before a full post-wait idle interval has passed.
+  if (prev?.waitingOnPerson) next.waitingOnPerson = true;
+  if (prev?.waitEndedAt !== undefined) next.waitEndedAt = prev.waitEndedAt;
+  // The enable switch controls NEW idle compacts, not ownership of one the
+  // worker already accepted. Keep its claim until terminal/idle/stale settlement.
+  if (prev?.inFlight) next.inFlight = prev.inFlight;
   if (change.enabled && prev?.enabled) {
     // Re-affirming "on" (stale card, minutes change) keeps the live bookkeeping.
     if (prev.idleSince !== undefined) next.idleSince = prev.idleSince;
-    if (prev.inFlight) next.inFlight = prev.inFlight;
     if (prev.armed) next.armed = prev.armed;
   }
   session.idleAutoCompact = next;
@@ -416,11 +431,25 @@ export function noteIdleAutoCompactTranscriptClock(
   ds.lastActivityRequestAt = later(ds.lastActivityRequestAt, report.lastActivityRequestAt);
 }
 
-/** When the session was last in use: activity reported after the stretch
- *  began, else the stretch start. */
+/** When the session was last in use: activity reported, or a wait on a person
+ *  that ended, after the stretch began, else the stretch start. */
 function idleFrom(ds: IdleAutoCompactSessionState, stretch: number, now: number): number {
-  const seen = ds.lastActivityRequestAt;
-  return seen !== undefined && seen > stretch && seen <= now ? seen : stretch;
+  let from = stretch;
+  for (const seen of [ds.lastActivityRequestAt, ds.session.idleAutoCompact?.waitEndedAt]) {
+    if (seen !== undefined && seen > from && seen <= now) from = seen;
+  }
+  return from;
+}
+
+/** Someone's reply is due, and it belongs to the conversation as it stands. */
+const WAITS_ON_PERSON: ReadonlySet<AutoCompactBlocker> = new Set<AutoCompactBlocker>(['pending_ask', 'awaiting_authorization']);
+
+/** Follow a wait on a person across sweeps. Returns true when the caller saves the row. */
+function trackWaitOnPerson(setting: IdleAutoCompactSetting, waiting: boolean, now: number): boolean {
+  if (waiting === (setting.waitingOnPerson === true)) return false;
+  if (waiting) setting.waitingOnPerson = true;
+  else { delete setting.waitingOnPerson; setting.waitEndedAt = now; }
+  return true;
 }
 
 /** The latest moment the cache is known to have been read. A real older report
@@ -435,6 +464,16 @@ function lastCacheReadAt(ds: IdleAutoCompactSessionState, stretch: number, now: 
 function liveInFlight(setting: IdleAutoCompactSetting, now: number): IdleAutoCompactSetting['inFlight'] {
   const f = setting.inFlight;
   return f && now - f.since < IDLE_AUTO_COMPACT_IN_FLIGHT_STALE_MS ? f : undefined;
+}
+
+/** The other automatic-compact path must yield only to a live idle claim.
+ *  Presence alone is insufficient: stale claims are reclaimed by the quiet sweep. */
+export function idleAutoCompactInFlight(
+  ds: Pick<DaemonSession, 'session'>,
+  now = Date.now(),
+): boolean {
+  const setting = ds.session.idleAutoCompact;
+  return setting !== undefined && liveInFlight(setting, now) !== undefined;
 }
 
 type IdleAutoCompactFlight = NonNullable<IdleAutoCompactSetting['inFlight']>;
@@ -592,7 +631,20 @@ export function noteIdleAutoCompactScreenStatus(
     // Never went busy: it sent nothing.
     ds.idleAutoCompactArm = undefined;
   }
-  if (!enabled) return false;
+  if (!enabled) {
+    // Off stops future maintenance, not the already accepted native turn. Its
+    // busy/terminal/idle evidence must still retire the claim and release the
+    // threshold gate. Do not otherwise update disabled stretch bookkeeping.
+    if (!setting) return false;
+    const finished = liveInFlight(setting, now);
+    if (finished && hasBusyBeforeSettled(ds, finished) && !hasCompleted(ds, finished)) {
+      finished.idleBeforeSettled = idle;
+      return true;
+    }
+    if (finished) return settleCompletedIdleCompact(ds, setting, finished, finished.idleBeforeSettled ?? idle);
+    if (setting.inFlight) { delete setting.inFlight; return true; }
+    return false;
+  }
   syncArm();
   // A local command's own repaint is over; later busy edges are activity again.
   ds.idleAutoCompactLocalTurn = undefined;
@@ -704,6 +756,17 @@ export function noteIdleAutoCompactTurnStarted(
   // turn runs on in the same busy period.
   ds.idleAutoCompactArm = { at: now, busy: BUSY_SCREEN_STATUSES.has(ds.lastScreenStatus ?? '') };
   return endedInFlight || invalidation.changed;
+}
+
+/** A turn was handed to the worker but the screen still shows the idle state
+ *  from before it: a compact now would land on top of that turn. Ends at the
+ *  turn's busy edge, or with the grace period when it never runs. */
+export function idleAutoCompactTurnStarting(
+  ds: Pick<DaemonSession, 'idleAutoCompactArm'>,
+  now = Date.now(),
+): boolean {
+  const arm = ds.idleAutoCompactArm;
+  return arm !== undefined && !arm.busy && now - arm.at <= IDLE_AUTO_COMPACT_ARM_BUSY_GRACE_MS;
 }
 
 /** A direct Web-terminal submit is positive user-attribution, not a repaint to
@@ -1149,17 +1212,33 @@ export function runIdleAutoCompactSweep(
     // Always read through ds.session: the store's updateSession re-assigns the
     // row's fields onto the session object, replacing this nested object.
     const current = (): IdleAutoCompactSetting | undefined => ds.session.idleAutoCompact;
-    if (!current()?.enabled) {
-      // Turned off: a reason seen before is new again once it is back on.
+    const setting = current();
+    if (!setting?.enabled && !setting?.inFlight && !ds.idleAutoCompactPendingNotice) {
+      // Turned off: a reason seen before is new again once it is back on. An
+      // accepted flight or outcome is still settled below while disabled.
       idleAutoCompactDebugKey.delete(ds);
       continue;
     }
     const id = ds.session.sessionId.slice(0, 8);
     try {
+      // Expire a quiet stale claim even without another screen edge. Roll back
+      // the deletion if its durable write fails so the next sweep retries.
+      const stale = current()?.inFlight;
+      if (stale && liveInFlight(current()!, now) === undefined) {
+        delete current()!.inFlight;
+        try { deps.persist(ds); }
+        catch (error) {
+          const rollback = current();
+          if (rollback && !rollback.inFlight) rollback.inFlight = stale;
+          throw error;
+        }
+        if (ds.idleAutoCompactDispatchedTurnId === stale.turnId) ds.idleAutoCompactDispatchedTurnId = undefined;
+        deps.log(`[idle-compact] ${id} expired the stale unsettled /compact claim ${stale.turnId}`);
+      }
       // An unsettled claim is a hard stop regardless of handled/stretch. If a
       // completed/idle save rolled back, reconcile from the rollback-proof
       // witnesses first and never flush a success notice before that save works.
-      const unsettled = current()!.inFlight;
+      const unsettled = current()?.inFlight;
       if (unsettled) {
         const idle = unsettled.idleBeforeSettled
           ?? (ds.lastScreenStatus === 'idle' ? ds.idleSinceAt : undefined);
@@ -1195,6 +1274,10 @@ export function runIdleAutoCompactSweep(
         deps.notify(ds, notice);
         deps.log(`[idle-compact] ${id} outcome: ${describeOutcome(notice)}`);
       }
+      if (!current()?.enabled) {
+        idleAutoCompactDebugKey.delete(ds);
+        continue;
+      }
       const abandoned = idleAutoCompactAbandonedRetry.get(ds);
       if (abandoned) {
         idleAutoCompactAbandonedRetry.delete(ds);
@@ -1212,9 +1295,30 @@ export function runIdleAutoCompactSweep(
         current()!.idleSince = live;
         deps.persist(ds);
       }
+      // Read on every sweep, not only when due: the end of a wait must be seen.
+      const blockers = deps.blockers(ds);
+      const previousWaitingOnPerson = current()!.waitingOnPerson === true;
+      const previousWaitEndedAt = current()!.waitEndedAt;
+      if (trackWaitOnPerson(current()!, blockers.some(blocker => WAITS_ON_PERSON.has(blocker)), now)) {
+        try { deps.persist(ds); }
+        catch (error) {
+          // Some store failures (notably loadForWrite) do not restore the live
+          // row. Roll back this transition ourselves so the next sweep retries
+          // the write instead of treating the unsaved in-memory state as saved.
+          const setting = current();
+          if (setting) {
+            if (previousWaitingOnPerson) setting.waitingOnPerson = true;
+            else delete setting.waitingOnPerson;
+            if (previousWaitEndedAt !== undefined) setting.waitEndedAt = previousWaitEndedAt;
+            else delete setting.waitEndedAt;
+          }
+          throw error;
+        }
+        if (!current()!.waitingOnPerson) deps.log(`[idle-compact] ${id} no longer waiting on a person; the idle time starts over`);
+      }
       const decision = decideIdleAutoCompact(ds, current()!, {
         now,
-        blockers: () => deps.blockers(ds),
+        blockers: () => blockers,
         contextTokens: () => deps.contextTokens(ds),
         minContextTokens: minTokens,
       });
