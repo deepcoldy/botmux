@@ -9,6 +9,10 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import {
+  parseImUserBridgeInboundMessage,
+  PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+} from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
@@ -866,5 +870,88 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     await new Promise(resolve => setTimeout(resolve, 10));
     await poller.stop();
     expect(gateway.probeStatus).not.toHaveBeenCalled();
+  });
+});
+
+describe('PR #6013 long inbound text keeps full text for safety classification', () => {
+  const CAP = PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH;
+  const SIG = '本条消息由AI回答';
+
+  function ownerDirectPatch(patch: Record<string, unknown> = {}) {
+    return {
+      eventId: 'owner-long',
+      chatType: 'p2p' as const,
+      chatMode: 'direct' as const,
+      mentions: [],
+      sender: { userId: 'owner-user', openId: 'ou_owner', senderType: 'user' as const, isSelf: true },
+      ...patch,
+    };
+  }
+
+  it('cross-channel fallback dedup still collapses a >cap bridge copy against full WS text', () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const full = 'D'.repeat(CAP + 5_000) + 'tail-marker';
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: full })));
+    const bridge = ledger.claimWithLease({
+      larkAppId: 'cli_target', source: 'user-bridge', chatId: 'oc_group', senderId: 'ou_owner',
+      text: parsed.text, createdAtMs: NOW, eventId: 'bridge-event', messageIds: ['om_bridge_only'],
+    }, NOW);
+    bridge.complete();
+    const ws = ledger.claimWithLease({
+      larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'ou_owner',
+      text: full, createdAtMs: NOW, messageIds: ['om_ws_only'],
+    }, NOW);
+    expect(bridge.claimed).toBe(true);
+    expect(ws.claimed).toBe(false);
+  });
+
+  it('keeps a trailing owner signature on a long echo so it is suppressed', () => {
+    const full = 'B'.repeat(CAP + 2_000) + `\n${SIG}`;
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: full })));
+    expect(Array.from(parsed.text)).toHaveLength(Array.from(full).length);
+    const result = admit(parsed, { ownerSendSignature: SIG });
+    expect(result).toMatchObject({ ok: false, reason: 'signed_owner_message' });
+  });
+
+  it('does not mistake a signature at the truncation boundary for an echo when real text follows', () => {
+    const marker = `\n${SIG}`;
+    const prefix = 'P'.repeat(CAP - Array.from(marker).length);
+    const full = prefix + marker + '\nreal request after the boundary';
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: full })));
+    expect(Array.from(parsed.text)).toHaveLength(Array.from(full).length);
+    const result = admit(parsed, { ownerSendSignature: SIG });
+    expect(result.ok === false && result.reason).not.toBe('signed_owner_message');
+  });
+
+  it('does not turn padded overflow into the exact pause command', () => {
+    const setPaused = vi.fn();
+    const forged = '/hold' + ' '.repeat(CAP + 100) + 'continue';
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: forged })));
+    const result = admit(parsed, { pauseCommand: '/hold' }, { setPaused });
+    expect(result.ok).toBe(false);
+    expect(result.reason).not.toBe('paused');
+    expect(setPaused).not.toHaveBeenCalled();
+  });
+
+  it('caps only the model-facing prompt while admission uses the full text', async () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const captured: any[] = [];
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (_data, ctx) => {
+        captured.push(ctx);
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: { dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const longText = '@本人 /botmux ' + 'L'.repeat(CAP + 500);
+    await deliver(message({ eventId: 'prompt-cap', text: longText }), {
+      pluginId: 'bridge', self: { userId: 'owner-user' },
+    });
+    expect(captured).toHaveLength(1);
+    const prompt = captured[0]!.substituteTrigger.promptText as string;
+    expect(Array.from(prompt)).toHaveLength(CAP);
+    expect(prompt).toMatch(/^L+$/u);
   });
 });

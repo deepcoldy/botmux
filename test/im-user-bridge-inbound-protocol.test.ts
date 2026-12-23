@@ -14,6 +14,7 @@ import {
   parsePluginImUserBridgeContribution,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+  truncateInboundTextForModel,
   type ImUserBridgeInboundMessage,
   type ImUserBridgeInboundPollRequest,
 } from '../src/core/plugins/im-user-bridge/protocol.js';
@@ -130,18 +131,28 @@ describe('generic imUserBridge inbound protocol', () => {
     expect(result.messages.map(message => message.eventId)).toEqual(['valid-tail']);
   });
 
-  it('accepts long inbound logs and truncates overflow without splitting a surrogate pair', () => {
+  it('keeps long inbound text intact for classification and caps only model input', () => {
     const longMessage = parseImUserBridgeInboundMessage({
       ...inboundMessage, eventId: 'long-log', text: 'x'.repeat(18_391),
     });
     expect(longMessage.text).toHaveLength(18_391);
 
     const prefix = 'a'.repeat(PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH - 1);
-    const truncated = parseImUserBridgeInboundMessage({
-      ...inboundMessage, eventId: 'unicode-overflow', text: `${prefix}😀discarded`,
+    const overflow = `${prefix}😀discarded-tail`;
+    const parsedOverflow = parseImUserBridgeInboundMessage({
+      ...inboundMessage, eventId: 'unicode-overflow', text: overflow,
     });
-    expect(truncated.text).toBe(`${prefix}😀`);
-    expect(Array.from(truncated.text)).toHaveLength(PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH);
+    // The parser must preserve the full original: dedup fingerprints, owner
+    // signatures and pause/resume classification all depend on the tail.
+    expect(parsedOverflow.text).toBe(overflow);
+    expect(Array.from(parsedOverflow.text)).toHaveLength(
+      Array.from(overflow).length,
+    );
+
+    // Only the model-facing prompt is capped, by code point, pair-safe.
+    const modelText = truncateInboundTextForModel(parsedOverflow.text);
+    expect(modelText).toBe(`${prefix}😀`);
+    expect(Array.from(modelText)).toHaveLength(PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH);
 
     expect(parseImUserBridgeInboundMessage({
       ...inboundMessage, eventId: 'allowed-whitespace', text: 'line 1\nline 2\tend\r',

@@ -23,9 +23,21 @@ export const PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES = 64 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_INBOUND_RESPONSE_MAX_BYTES = 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
 // Inbound chat commonly carries logs and source excerpts that exceed the
-// composer limit. The whole response remains byte-capped; per-message overflow
-// is truncated by Unicode code point rather than rejecting the entire batch.
+// composer limit. The parser keeps the full text for dedup/signature/command
+// classification (the whole response stays byte-capped); this is the code-point
+// cap applied only to the model-facing prompt, truncating without splitting a
+// surrogate pair.
 export const PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH = 64_000;
+
+/** Cap model-bound text by Unicode code points; never split a surrogate pair. */
+export function truncateInboundTextForModel(
+  text: string,
+  maxCodePoints: number = PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+): string {
+  const codePoints = Array.from(text);
+  return codePoints.length > maxCodePoints ? codePoints.slice(0, maxCodePoints).join('') : text;
+}
+
 export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
@@ -981,10 +993,10 @@ export function parseImUserBridgeInboundMessage(
   const rawText = record.text;
   if (typeof rawText !== 'string'
       || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(rawText)) invalid();
-  const validatedText = rawText as string;
-  const text = validatedText.length > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH
-    ? Array.from(validatedText).slice(0, PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH).join('')
-    : validatedText;
+  // Keep the full text here: dedup fingerprints, owner-signature detection and
+  // pause/resume command classification must see the complete original. The
+  // model-facing prompt is capped separately by truncateInboundTextForModel().
+  const text = rawText as string;
   const rawSender = record.sender;
   if (!isPlainObject(rawSender) || typeof rawSender.isSelf !== 'boolean') invalid();
   const senderRecord = rawSender as Record<string, unknown>;

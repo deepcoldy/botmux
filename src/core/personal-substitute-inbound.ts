@@ -22,10 +22,12 @@ import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
-import type {
-  ImUserBridgeInboundIdentity,
-  ImUserBridgeInboundMessage,
-  ImUserBridgeInboundPollResponse,
+import {
+  PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+  truncateInboundTextForModel,
+  type ImUserBridgeInboundIdentity,
+  type ImUserBridgeInboundMessage,
+  type ImUserBridgeInboundPollResponse,
 } from './plugins/im-user-bridge/protocol.js';
 import type { RoutingContext } from '../im/lark/event-dispatcher.js';
 
@@ -440,7 +442,13 @@ export function createPersonalSubstituteInboundDelivery(
           ...(target.unionId ? { unionId: target.unionId } : {}),
         },
         disclosure: mode.disclosure ?? 'prefix',
-        promptText: admission.promptText,
+        // Classification/dedup/signature above used the full original text;
+        // cap only the model-facing prompt here so overflow cannot forge a
+        // control command or erase a trailing signature during admission.
+        promptText: truncateInboundTextForModel(
+          admission.promptText,
+          PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+        ),
         ...(admission.customPrompt ? { customPrompt: admission.customPrompt } : {}),
         personalSubstitute: true,
         personalEvidence: {
