@@ -482,7 +482,7 @@ import {
 } from './core/cross-principal-choice.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { type Brand, chatAppLink, larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
-import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
+import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, updateGlobalConfigBlock, globalConfigPath, type WorkerConfig } from './global-config.js';
 import { evaluateWorkerAdmission, formatMemoryBytes, readHostMemoryPressure } from './core/worker-budget.js';
 import { sessionScopeCapabilities } from './core/session-scope.js';
 import {
@@ -22639,8 +22639,10 @@ botmux create-group — 用一组机器人新建飞书群
   botmux create-group owner-notice [status|on|off]
 
   新群建好后，创建群的 bot 默认会 @ 群主发「群已创建，后续进展将在本群同步。」。
-  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群等）都不再发这条，
-  群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
+  私聊「每条消息建专属群」(p2pMode=group) 的建群开场消息默认也会 @ 发起人。
+  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群、私聊建专属群等）
+  都不再发 @ 提醒；专属群开场消息仍会发送（去掉 @ 标签的纯文本），并继续作为群内回复锚点，
+  不会把首轮回复锚回私聊。群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
   （on 会删掉这个键，回到默认）；下一次建群即生效，不用重启 daemon。不带参数 = status。
   文件沙盒内 status/on/off 均拒绝执行：那里的配置视图不代表宿主，写入也不持久。
   请在宿主终端执行，或使用 Dashboard「设置 → 群聊创建」。
@@ -26260,7 +26262,7 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
  */
 async function cmdVoiceSetup(args: string[]): Promise<void> {
   const sub = (args[0] ?? '').toLowerCase();
-  const { readGlobalConfig, mergeGlobalConfig } = await import('./global-config.js');
+  const { readGlobalConfig, updateGlobalConfigBlock } = await import('./global-config.js');
   const {
     DEFAULT_SAMI_SPEAKER,
     DEFAULT_OPENAI_SPEAKER,
@@ -26312,8 +26314,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       return;
     }
     if (asrSub === 'disable' || asrSub === 'off') {
-      const curVoice = readGlobalConfig().voice ?? {};
-      mergeGlobalConfig({ voice: { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any;
+      });
       console.log('✅ 已关闭语音识别（ASR）。重启 daemon 生效。');
       return;
     }
@@ -26329,7 +26335,6 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       const model = (await ask(rl, 'model（如 whisper-1）: ')).trim();
       if (!baseUrl || !model) { console.error('❌ baseUrl 和 model 必填，未写入。'); return; }
       const language = (await ask(rl, '语言提示（可选，如 zh，留空跳过）: ')).trim();
-      const curVoice = readGlobalConfig().voice ?? {};
       const asr: Record<string, any> = {
         enabled: true,
         baseUrl,
@@ -26337,7 +26342,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
         ...(apiKey ? { apiKey } : {}),
         ...(language ? { language } : {}),
       };
-      mergeGlobalConfig({ voice: { ...curVoice, asr } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr } as any;
+      });
       console.log('\n✅ 已写入 voice.asr 配置。`botmux restart` 后，发给机器人的语音消息会自动转写。');
       console.log('   查看：`botmux voice asr status`  关闭：`botmux voice asr disable`');
     } finally {
@@ -26410,8 +26420,15 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       voice.rate = value;
     } else if (rate && !Number.isNaN(Number(rate))) voice.rate = Number(rate);
 
-    const asr = readGlobalConfig().voice?.asr;
-    mergeGlobalConfig({ voice: { ...voice, ...(asr ? { asr } : {}) } });
+    updateGlobalConfigBlock('voice', (current) => {
+      const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+        ? current as Record<string, any>
+        : {};
+      // Carry the existing ASR block over; the interactive TTS setup replaces
+      // the rest of the voice block with the answers collected above.
+      const asr = curVoice.asr;
+      return { ...voice, ...(asr ? { asr } : {}) } as any;
+    });
     console.log('\n✅ 已写入 voice 配置。`botmux restart` 后，配了语音的机器人回复卡片底部会出现「🔊 语音总结」按钮。');
     console.log('   查看：`botmux voice status`  关闭：`botmux voice disable`');
 
@@ -26497,9 +26514,12 @@ function removePluginId(list: unknown, pluginId: string): string[] {
 }
 
 function updateGlobalPluginBinding(pluginId: string, enable: boolean): void {
-  const current = readGlobalConfig().plugins ?? [];
-  const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-  mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+  // Read the latest plugin id list inside the global config lock so a
+  // concurrent `botmux plugin enable/disable` cannot overwrite another id (#5997).
+  updateGlobalConfigBlock('plugins', (current) => {
+    const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+    return next.length > 0 ? next : null;
+  });
 }
 
 function failPluginDependency(error: unknown): never {

@@ -3456,8 +3456,13 @@ export const messages: Record<string, string> = {
   // ─── Session-group mode (p2pMode=group) ───────────────────────────────────
   'sg.placeholder_untitled': 'New conversation',
   'sg.intro': 'started this conversation from DM:',
+  // groupOwnerNotice=false drops the <at> subject; the impersonal passive form
+  // stays grammatical without it (the default-on path keeps the original string
+  // verbatim, prefixed by the @-mention).
+  'sg.intro_no_mention': 'This conversation was started from a DM:',
   'sg.intro_no_text': '(non-text message)',
   'sg.intro_forwarded': 'started this conversation from DM — the original message is forwarded above ⬆️',
+  'sg.intro_forwarded_no_mention': 'This conversation was started from a DM — the original message is forwarded above ⬆️',
   'sg.receipt': '✅ Created a dedicated group for this conversation — continue there: {link}',
   'sg.birth_failed': '⚠️ Group creation failed ({error}); falling back to a DM topic for this conversation.',
   'sg.collab_failed': '⚠️ Collaboration group failed to start ({reason}); this conversation did not begin.',
