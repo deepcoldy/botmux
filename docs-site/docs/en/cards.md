@@ -278,6 +278,8 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterConsole` | Platform console link; appears only when remote access is on, the host is bound to the central platform, and the brand signature is shown. Turning it off hides just this link | On |
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
+| `replyFooterTokens` | Session-cumulative token usage and cache hit rate (independent of `usageDisplay`, without showing context occupancy) | Off |
+| `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
 | `replyFooterSession` | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID | Off |
 | `replyFooterVoice` | Voice summary button | On |

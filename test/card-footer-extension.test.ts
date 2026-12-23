@@ -14,6 +14,7 @@ import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   __testOnly_cardFooterExtensionCache,
   getCardFooterExtensionSegments,
+  mergeCardFooterExtensionSegments,
   normalizeCardFooterExtension,
   parseCardFooterExtensionOutput,
   runCardFooterExtensionCommand,
@@ -72,6 +73,18 @@ describe('getCardFooterExtensionSegments', () => {
     expect(getCardFooterExtensionSegments(ctx, { command: 'q' }, { runner, now: 1_000 })).toBeUndefined();
     await cache.pending(ctx.larkAppId);
     expect(getCardFooterExtensionSegments(ctx, { command: 'q' }, { runner, now: 2_000 })).toEqual(['quota 5%']);
+  });
+
+  it('mergeCardFooterExtensionSegments attaches producer segments and preserves the snapshot', async () => {
+    const runner: CardFooterExtensionRunner = async () => 'team-pro';
+    const base = { context: null, tokens: null, credits: 1.5 };
+    // Cold cache: unchanged (producer refreshes in the background).
+    expect(mergeCardFooterExtensionSegments(base, ctx, { command: 'q' }, { runner, now: 1_000 })).toBe(base);
+    await cache.pending(ctx.larkAppId);
+    const merged = mergeCardFooterExtensionSegments(base, ctx, { command: 'q' }, { runner, now: 2_000 });
+    expect(merged).toEqual({ context: null, tokens: null, credits: 1.5, extensionSegments: ['team-pro'] });
+    // No config / producer failure leaves the snapshot untouched.
+    expect(mergeCardFooterExtensionSegments(base, ctx, undefined)).toBe(base);
   });
 
   it('passes bot identity to the command and refreshes only after refreshSeconds', async () => {
