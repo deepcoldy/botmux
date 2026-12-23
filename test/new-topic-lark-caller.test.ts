@@ -172,7 +172,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
           openingPostMention,
           ds, promptContent:'replacement task', parsed:{messageId:'replacement-turn',content:'replacement task',mentions:[]},
           codexAppApplicationContext:undefined, codexAppMessageContext:undefined, attachments:[],
-          followUpSender:{openId:senderId,type:'user'}, codexAppSteerable:true, threadTrustedCaller:replacementCaller,
+          followUpSender:{openId:senderId,type:'user'}, steerPolicy:{codexAppSteerable:true}, threadTrustedCaller:replacementCaller,
           // Ordinary replacement has no continuation; use the same caller
           // selected by the enclosing handler, including explicit absence.
           turnTrustedCaller:replacementCaller,

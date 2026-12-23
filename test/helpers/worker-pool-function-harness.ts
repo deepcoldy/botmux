@@ -42,6 +42,10 @@ import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js'
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
+import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
+import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
+import { ordinaryTurnRecoveryArmed } from '../../src/services/ordinary-turn-recovery.js';
+import { sessionCardSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
@@ -213,6 +217,13 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
   if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
   if (key === 'codexAppSteerFields') return codexAppSteerFields;
+  if (key === 'isProviderRecoveryCli') return isProviderRecoveryCli;
+  // R7 #5/#4: eligibility's capability guard and the running-owner attach
+  // preserve branch erase module imports/bindings under source slicing; wire the
+  // real pure capability predicate and registry armed check.
+  if (key === 'hasStructuredBridgeTurnTerminal') return hasStructuredBridgeTurnTerminal;
+  if (key === 'ordinaryTurnRecoveryArmed') return ordinaryTurnRecoveryArmed;
+  if (key === 'sessionCardSandboxMode') return sessionCardSandboxMode;
   // The absorbed_reply success path retires a card commentary note once the
   // same text is delivered standalone. Source-sliced delivery harnesses use
   // minimal ds fixtures without commentary state; no-op the helper here (the
@@ -346,7 +357,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'clearQoderLiveMetadata',
     // PR #5766: admission watermark is recorded at the physical send boundary;
     // sliced send closures reference these locals, so resolve the real slices.
-    'deliveryAttemptCliSupported', 'noteDispatchedDeliveryAttempt', 'sessionCliId'].includes(key)) {
+    'deliveryAttemptCliSupported', 'noteDispatchedDeliveryAttempt', 'sessionCliId',
+    'antigravityStructuredTerminalAvailable'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];

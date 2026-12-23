@@ -303,7 +303,7 @@ const skipped = all.filter(f => deferred.has(f));
 // exactly equal the checked-in Vitest-only allowlist. Enforcing this inside the
 // Bun runner — for self-check, full shards and targeted runs alike — means the
 // invariant cannot be bypassed when the guard suite file is deleted OR itself
-// becomes deferred (e.g. a future edit adds a `vi.hoisted` call to the guard,
+// becomes deferred (e.g. a future edit adds a `vi.doMock` call to the guard,
 // so Bun skips it and the allowlist-only Vitest leg never selects it).
 // Synthetic runner fixtures (integration tests) ship no allowlist JSON; the
 // standalone scripts/check-vitest-partition.mjs CI step owns the real repo.
@@ -333,7 +333,7 @@ if (existsSync(allowlistPath)) {
     for (const file of partitionDiff.duplicateAllowlist) {
       console.error(`  duplicate allowlist entry: ${file}`);
     }
-    console.error('Migrate the test into the allowlist flow (test/vitest-only-allowlist.json) or fix the test/selector; do not bypass this gate.');
+    console.error('Make the test Bun-runnable or fix a stale selector; the completed Vitest-only allowlist is capped at zero. Do not bypass this gate.');
     exitCleanly(1);
   }
 }

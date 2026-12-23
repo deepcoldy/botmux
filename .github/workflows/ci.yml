@@ -464,7 +464,9 @@ jobs:
         run: node scripts/run-vitest-targeted.mjs --files-from "$RUNNER_TEMP/vitest-target-files.txt"
       # No rerun on failure: a flake must surface to be fixed rather than be
       # retried away (#2464). Runs ONLY test/vitest-only-allowlist.json via
-      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining 2,950+ files).
+      # BOTMUX_VITEST_ALLOWLIST_ONLY=1 (Bun covers the remaining unit files).
+      # Once that allowlist reaches [], full mode still keeps both required
+      # matrix shards green instead of failing with "No test files found".
       - name: Unit tests (shard ${{ matrix.shard }}/2)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
         env:
@@ -480,7 +482,7 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
             worker_flag="--maxWorkers=6"
           fi
-          bun run test -- --shard=${{ matrix.shard }}/2 $worker_flag
+          bun run test -- --shard=${{ matrix.shard }}/2 --passWithNoTests $worker_flag
 
   # One stable check name for the ruleset. Matrix names (`test (1/3)` …)
   # must not be required — they change if the shard count changes. This

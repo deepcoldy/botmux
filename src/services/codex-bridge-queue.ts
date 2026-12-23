@@ -246,6 +246,7 @@ export interface CodexPendingTurn {
    *  assistant-final => completed behaviour. */
   terminalStatus?: 'completed' | 'failed' | 'ambiguous';
   terminalErrorCode?: string;
+  terminalRetryable?: boolean;
   terminalErrorSummary?: string;
   /** Set when this turn was synthesised from a user_message that didn't
    *  match any pending Lark fingerprint. Adopt-only. The worker emit path
@@ -2348,6 +2349,7 @@ export class CodexBridgeQueue {
         target.replyReasoningEffort = ev.replyReasoningEffort;
         target.terminalStatus = ev.terminalStatus;
         target.terminalErrorCode = ev.terminalErrorCode;
+        target.terminalRetryable = ev.terminalRetryable;
         target.terminalErrorSummary = ev.terminalErrorSummary;
         this.rememberClosedNativeTurn(target);
         this.lastClosedAssistantFinalTimeMs = ev.timestampMs;
@@ -2385,6 +2387,8 @@ export class CodexBridgeQueue {
       target.finalText = '';
       target.terminalStatus = ev.terminalStatus ?? 'ambiguous';
       target.terminalErrorCode = ev.terminalErrorCode ?? 'structured_turn_aborted';
+      target.terminalRetryable = ev.terminalRetryable;
+      target.terminalErrorSummary = ev.terminalErrorSummary;
       this.recordAntigravityFoldedAbort(ev, target);
       this.rememberClosedNativeTurn(target);
       if (this.collecting === target) this.collecting = null;

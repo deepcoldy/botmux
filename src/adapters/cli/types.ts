@@ -78,6 +78,15 @@ export interface PtyHandle {
 export type SubmitRecheckResult = boolean | {
   submitted: boolean;
   cliSessionId?: string;
+  /** Byte offset in the matched transcript path immediately BEFORE this
+   *  submit's bytes were appended. Adapters whose log can contain rebuilt
+   *  history (e.g. NCA v1→v2 migration) use this as a deterministic attach
+   *  floor so a path switch never replays pre-live turns into the queue. */
+  transcriptFloorOffset?: number;
+  /** Transcript path and opened-file identity that produced the floor. Pending
+   * attachment must not apply the number to a different path or generation. */
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   /** Positive native ownership of the matched record (see the Codex adapter).
    *  Absent means "submitted, but not proven to be THIS pane's conversation". */
   ownershipProven?: boolean;
@@ -786,6 +795,12 @@ export interface CliAdapter {
   ): Promise<void | {
     submitted: boolean;
     cliSessionId?: string;
+    /** Byte offset in the matched transcript immediately before this submit's
+     *  bytes; lets a rebuilt-log path switch skip pre-live history. See
+     *  SubmitRecheckResult.transcriptFloorOffset. */
+    transcriptFloorOffset?: number;
+    transcriptFloorPath?: string;
+    transcriptFloorFileIdentity?: string;
     /** Positive native ownership of the submit evidence; see SubmitRecheckResult. */
     ownershipProven?: boolean;
     /** Not-yet-owned session id candidate; see SubmitRecheckResult. */
@@ -1749,6 +1764,10 @@ export interface StructuredBridgeSpec {
    *  - absent: the driver is stateless.
    */
   readonly stateCommit?: 'drain' | 'ingest';
+  /** A fresh attach of this path contains rebuilt history and therefore needs
+   *  a positive, admission-proven byte floor. Workers must leave it pending
+   *  rather than defaulting to zero when no such proof is available. */
+  readonly requiresPositiveFreshAttachFloor?: (path: string) => boolean;
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;

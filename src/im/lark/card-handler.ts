@@ -215,7 +215,7 @@ import {
   openLocalCliInIterm,
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from '../../core/session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
@@ -517,7 +517,9 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     lastCliInputTurnId: ds.session.lastCliInputTurnId,
     lastCodexAppInput: ds.session.lastCodexAppInput,
   };
-  const { lastScreenStatus, streamCardPending, streamCardPendingTurnId } = ds;
+  const {
+    lastScreenStatus, streamCardPending, streamCardPendingTurnId, streamCardPendingConfigSuppressed,
+  } = ds;
   const savedTurnSlot = snapshotTurnStreamingCardPostSlot(ds);
   const expectedClickGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
   return () => {
@@ -529,6 +531,7 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     if (ds.streamCardPending && (ds.streamCardTurnGeneration ?? 0) === expectedClickGeneration) {
       ds.streamCardPending = streamCardPending;
       ds.streamCardPendingTurnId = streamCardPendingTurnId;
+      ds.streamCardPendingConfigSuppressed = streamCardPendingConfigSuppressed;
       invalidateTurnStreamingCardPostSlot(ds);
       if (streamCardPending) {
         restoreTurnStreamingCardPostSlotIfUnchanged(ds, savedTurnSlot);
@@ -822,8 +825,10 @@ async function moveSessionForRecovery(
       candidate => candidate.session.sessionId === targetSessionId
         && candidate.session.status === 'active',
     );
-    if (!current || current !== ds) return 'gone' as const;
-    if (hasProtectedSessionMutationOwnership(current)) return 'pending' as const;
+    if (!current || current !== ds) return { status: 'gone' as const };
+    if (hasProtectedSessionMutationOwnership(current)) {
+      return { status: 'pending' as const, message: sessionMutationBlockedMessage(current, 'switch_repo') };
+    }
     const suspended = !current.adoptedFrom && suspendWorker(current, 'working_dir_changed');
     if (!suspended) killWorker(current);
     repinSessionWorkingDir(current, dirPath);
@@ -832,13 +837,13 @@ async function moveSessionForRecovery(
     markRepoCardConsumed(current, cardToWithdraw);
     current.repoCardMessageId = undefined;
     current.workingDirRecovery = undefined;
-    return 'moved' as const;
+    return { status: 'moved' as const };
   });
-  if (outcome === 'pending') {
-    await sessionReply(rootId, '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。');
+  if (outcome.status === 'pending') {
+    await sessionReply(rootId, outcome.message);
     return false;
   }
-  if (outcome === 'gone') return false;
+  if (outcome.status === 'gone') return false;
   deferRepoCardWithdraw(larkAppId, cardToWithdraw);
   return true;
 }
@@ -925,7 +930,7 @@ export async function commitRepoSelection(
     && hasProtectedSessionMutationOwnership(ds)) {
     await sessionReply(
       rootId,
-      '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。',
+      sessionMutationBlockedMessage(ds, 'switch_repo'),
     );
     return false;
   }
@@ -1225,7 +1230,11 @@ export async function commitRepoSelection(
           return { ok: false as const, error: 'session_replaced' as const };
         }
         if (hasProtectedSessionMutationOwnership(current)) {
-          return { ok: false as const, error: 'dispatch_pending' as const };
+          return {
+            ok: false as const,
+            error: 'dispatch_pending' as const,
+            message: sessionMutationBlockedMessage(current, 'switch_repo'),
+          };
         }
         const closedCard = await buildClosedSessionCardAsync(current, locTarget);
         // Preserve the old card in memory before durable close clears its old
@@ -1309,7 +1318,7 @@ export async function commitRepoSelection(
       if (switched.error === 'dispatch_pending') {
         await sessionReply(
           rootId,
-          '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
+          switched.message ?? sessionMutationBlockedMessage(ds, 'switch_repo'),
         );
       } else if (switched.error === 'close_residual') {
         const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
