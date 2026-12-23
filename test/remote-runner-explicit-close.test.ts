@@ -315,7 +315,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       __testOnly_setupWorkerHandlers(target, child, undefined, 1);
       child.send(init);
       await vi.waitFor(() => {
-        const active = controller.store.read(controller.ref)?.activeRuntime;
+        // Runtime binding can precede ready. Match the real wake's online
+        // check for this worker before returning control to closeSession.
+        const state = controller.store.read(controller.ref);
+        expect(state, logs.join('\n')).toMatchObject({ worker: bootstrap.worker, workerOnline: true });
+        const active = state?.activeRuntime;
         expect(active, logs.join('\n')).toBeDefined();
         expect(active).not.toEqual(oldRuntime);
         replacementRuntime = active;
