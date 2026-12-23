@@ -1494,6 +1494,8 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
     ['selected effort', { usedTokens: 100 }, { reasoningEffortSource: 'selected' as const }],
     ['last-run effort on a display name', { usedTokens: 100 }, { reasoningEffort: 'xhigh', reasoningEffortSource: 'last-execution' as const,
       modelDisplayName: 'Demo Model 4', modelDisplayNameModel: 'demo-model' }],
+    // strongRuntimeLabel 会把 [1m] 转义后的右括号移到加粗闭框之外（**name\[1m**\] med），兜底识别仍要认得出。
+    ['bracket suffix model', { usedTokens: 100, windowTokens: 1_000_000 }, { model: 'claude-fable-5-1[1m]', reasoningEffort: 'xhigh' }],
   ])('strips a compact footer whose usage follows the leading short ID: %s', (_label, context, extra = {}) => {
     for (const locale of ['zh', 'en'] as const) for (const recipientOpenId of [undefined, 'ou_test']) {
       const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
