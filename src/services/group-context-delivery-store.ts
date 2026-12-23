@@ -806,8 +806,13 @@ export function confirmGroupContextNativeInput(
     return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return false;
-      decodeRow(row);
+      const prepared = decodeRow(row);
       if (!bindingMatches(row, input)) return false;
+      // The native-input receipt must not bypass the silent-empty invariant: a
+      // contradictory verifiedEmpty snapshot fails closed before any ledger
+      // write (no native_consumed_at, no source coverage, no cursor advance).
+      const claimsVerifiedEmpty = isVerifiedEmptyMarker(prepared.progress);
+      if (claimsVerifiedEmpty && !isSilentVerifiedEmpty(prepared)) return false;
       if (row.native_consumed_at === null) {
         const result = db.prepare(`UPDATE prepared_contexts SET native_consumed_at = ?, native_consumed_proof = ?
           WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?

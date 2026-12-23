@@ -8,7 +8,7 @@ import { observePublishedGroupMessage, prepareGroupContextForTurn } from '../src
 import { commitGroupContextDispatchIntoPayload, groupContextEpoch, groupContextForPrompt } from '../src/services/group-context-prompt.js';
 import { confirmNativeGroupContextInput, confirmNativeGroupContextTurn } from '../src/services/group-context-native.js';
 import { readGroupProgress, saveGroupCount, confirmGroupProgress } from '../src/services/group-context-progress.js';
-import { bindGroupContextWorkerGeneration, resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
+import { bindGroupContextWorkerGeneration, readGroupContextDeliveryReceipt, resetTransientGroupContextForTest, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
 import { t } from '../src/i18n/index.js';
@@ -169,6 +169,21 @@ describe('progress-only group context', () => {
         progress: { scope: key.scope, generation: 'G', advance: true, verifiedEmpty: marker } };
       expect(() => writePreparedGroupContext(bad as never, dir)).toThrow(/verifiedEmpty/);
     });
+
+  it('rejects native-input receipts for contradictory verifiedEmpty snapshots without ledger writes', async () => {
+    await establish();
+    const turnId = 'om_n9';
+    const binding = { ...room, sessionId: 'session', turnId, workerGeneration: 1,
+      nativeSessionId: 'native', cliId: 'codex', epoch: groupContextEpoch('session', 'native', 'codex', turnId) };
+    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [1], throughSeq: 1, incomplete: false,
+      progress: { scope: key.scope, generation: readGroupProgress(dataDir, key)!.generation, advance: true,
+        verifiedEmpty: true, base: { id: 'om_0', time: start }, time: start + 9 } });
+    groupContextForPrompt(binding);
+    expect(confirmNativeGroupContextInput(binding, { kind: 'codex_rpc_turn_start' })).toBe(false);
+    const receipt = readGroupContextDeliveryReceipt(room.appId, room.chatId, turnId, dataDir, binding.epoch);
+    expect(receipt?.nativeConsumedAt).toBeUndefined();
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+  });
 
   it('requires an actual worker reservation before accepting a silent terminal receipt', async () => {
     await establish();
