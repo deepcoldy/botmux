@@ -562,6 +562,35 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     append(1_100, todos([sB, 'completed']));
     expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
   });
+
+  it('honors block order inside one entry when a TaskUpdate completes before a TodoWrite reopens', () => {
+    // 同一 assistant entry 内块序 [TaskUpdate(A completed), TodoWrite(A in_progress)]：
+    // 后一块是重开，应作废旧完成；本轮之后再 completed 的快照保留 A。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'u-mix', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } },
+        { type: 'tool_use', id: 'tw-mix', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }] } },
+      ] },
+    });
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('does not borrow the only old Task time when a new snapshot item truncates to the same key', () => {
+    // 只有旧任务 A（超长）完成；本轮快照新增的是另一个全文不同、截断键相同的 B。
+    // 快照侧保留全文身份后不应把 A 的时刻借给 B。
+    const common = 'q'.repeat(119);
+    const sA = `${common}Aa`;
+    const sB = `${common}Bb`;
+    const displayKey = `${common}…`;
+    append(-9_000, taskCreate('cA', sA), createResult('cA', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, todos([sB, 'completed']));
+    expect(texts(turn2)).toEqual([`${displayKey}:completed`]);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
