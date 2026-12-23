@@ -908,6 +908,10 @@ interface PiPendingTurnState {
     /** Opening user message entry id captured for this turn, if present. */
     nativeTurnId?: string;
   };
+  /** True once a user message has opened the currently unsettled turn, even if
+   *  that opening user record lacked an `id`. Prevents a subsequent mid-turn
+   *  steer record's `id` from being mistaken for the turn's opening id. */
+  turnOpen?: boolean;
   /** Opening user message entry id for the currently unsettled turn. Set on the
    *  first user entry and preserved across mid-turn retries and steers until an
    *  assistant_final or turn-boundary marker closes the turn. */
@@ -976,6 +980,7 @@ function flushHeldPiError(
   const held = state.error;
   if (!held) return [];
   state.error = undefined;
+  state.turnOpen = false;
   state.openingUserEntryId = undefined;
   return [{
     uuid: held.uuid,
@@ -1069,6 +1074,7 @@ export function drainPiTranscript(
       // (or the backstop) resolves holds, never a bare user record. Set before
       // the branch below so the session_start announcement counts too.
       pending.markerSeen = true;
+      pending.turnOpen = false;
       pending.openingUserEntryId = undefined;
       // A declaration marker (`lastStopReason: null`, written on session_start
       // — including EVERY resume, which re-fires session_start) carries no
@@ -1149,11 +1155,11 @@ export function drainPiTranscript(
         const flushed = flushHeldPiError(pending, sessionId);
         if (flushed.length > 0) {
           events.push(...flushed);
-          pending.openingUserEntryId = undefined;
         }
       }
       const userEntryId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined;
-      if (!pending.openingUserEntryId && userEntryId) {
+      if (!pending.turnOpen) {
+        pending.turnOpen = true;
         pending.openingUserEntryId = userEntryId;
       }
       events.push({
@@ -1269,6 +1275,7 @@ export function drainPiTranscript(
     if (!isHardTerminal && !isTextTerminal) continue;
 
     const nativeTurnId = pending.openingUserEntryId;
+    pending.turnOpen = false;
     pending.openingUserEntryId = undefined;
 
     events.push({

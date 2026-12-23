@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
+import { FEEDBACK_SQLITE_SCHEMA_VERSION } from './feedback-tables.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 import { normalizeFeedbackPolicy, type FeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination, type FrozenWebhookDestination } from './feedback-outbox.js';
@@ -214,7 +215,7 @@ function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Re
   return card as Record<string, unknown>;
 }
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = FEEDBACK_SQLITE_SCHEMA_VERSION;
 
 /** v9: additive nullable native CLI turn identifier on deliveries. Does not
  *  participate in delivery_id hashing or deliveries_correlation_identity. */

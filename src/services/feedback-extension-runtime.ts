@@ -55,7 +55,7 @@ function fitStringToByteBudget(text: string, maxBytes: number, measure: (candida
   return text.slice(0, lo);
 }
 
-function boundFeedbackRevisedHookEvent(hookEvent: HookEvent, maxBytes = HOOK_EVENT_MAX_BYTES): HookEvent {
+function boundFeedbackRevisedHookEvent(hookEvent: HookEvent, maxBytes = HOOK_EVENT_MAX_BYTES): HookEvent | undefined {
   if (Buffer.byteLength(JSON.stringify(hookEvent)) <= maxBytes) return hookEvent;
   const bounded: HookEvent = {
     ...hookEvent,
@@ -125,45 +125,9 @@ function boundFeedbackRevisedHookEvent(hookEvent: HookEvent, maxBytes = HOOK_EVE
       }
     }
   }
-  // Defense-in-depth for legacy/oversized feedback keys (e.g. reasonKey or
-  // buttonKey stored before policy key-length bounds existed): shrink or drop
-  // optional feedback fields first, then bound buttonKey while preserving a
-  // non-empty, non-wildcard prefix so the event never exceeds maxBytes.
-  if (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes && bounded.feedback) {
-    const feedback = { ...bounded.feedback } as Record<string, unknown>;
-    bounded.feedback = feedback as HookEventFeedback;
-    for (const field of ['reasonKey', 'semantic', 'supersedesFeedbackId', 'feedbackId'] as const) {
-      if (Buffer.byteLength(JSON.stringify(bounded)) <= maxBytes) break;
-      const rawValue = feedback[field];
-      if (typeof rawValue !== 'string' || !rawValue) continue;
-      delete feedback[field];
-      if (Buffer.byteLength(JSON.stringify(bounded)) <= maxBytes) {
-        const fitted = fitStringToByteBudget(
-          rawValue,
-          maxBytes,
-          candidate => Buffer.byteLength(JSON.stringify({
-            ...bounded,
-            feedback: { ...feedback, ...(candidate ? { [field]: candidate } : {}) },
-          })),
-        );
-        if (fitted) feedback[field] = fitted;
-        break;
-      }
-    }
-    if (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes && typeof feedback.buttonKey === 'string') {
-      const rawButtonKey = feedback.buttonKey;
-      const fitted = fitStringToByteBudget(
-        rawButtonKey,
-        maxBytes,
-        candidate => Buffer.byteLength(JSON.stringify({
-          ...bounded,
-          feedback: { ...feedback, buttonKey: candidate },
-        })),
-      );
-      if (fitted && fitted !== '*') feedback.buttonKey = fitted;
-      else if (rawButtonKey.length > 0 && rawButtonKey[0] !== '*') feedback.buttonKey = rawButtonKey[0];
-    }
-  }
+  // Never mutate authentication/identity fields (e.g. buttonKey, scope, actor)
+  // to make an oversized event fit; reject and audit upstream instead.
+  if (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes) return undefined;
   return bounded;
 }
 
@@ -252,6 +216,11 @@ export async function reconcileFeedbackSurfaces(input: {
           execution: buildFeedbackHookExecution(feedbackDelivery),
           actor: { subjectId: data.operatorSubjectId, appId: input.appId }, context, contextRef: null,
         });
+        if (!hookEvent) {
+          logger.warn(`[feedback-extension] skipped hook=${hook.id} event=${event.eventId} reason=feedback_hook_event_too_large`);
+          extensions.audit(executionId, 'feedback_hook_event_too_large', input.now());
+          continue;
+        }
         jobs.push({ id: executionId, kind: 'hook', payload: { appId: input.appId, hookId: hook.id, hookVersion: hook.version, event: hookEvent } });
       }
     }

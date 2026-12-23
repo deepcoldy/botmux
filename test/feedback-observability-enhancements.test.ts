@@ -4,6 +4,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { openDatabaseSync } from '../src/services/sqlite-compat.js';
+import { feedbackRows, workingFeedbackSnapshot, createFeedbackSnapshot } from '../src/services/feedback-snapshot.js';
+import { beginFeedbackMaintenance, freezeFeedbackSource } from '../src/services/feedback-maintenance.js';
 import { SkillFeedbackStore } from '../src/services/skill-feedback-store.js';
 import { FeedbackExtensionStore } from '../src/services/feedback-extension-store.js';
 import { reconcileFeedbackSurfaces } from '../src/services/feedback-extension-runtime.js';
@@ -150,6 +153,19 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
       expect(store.integrityCheck()).toEqual({ integrity: 'ok', foreignKeys: [] });
     } finally {
       store.close();
+    }
+
+    // Maintenance freeze + working snapshot must accept v9 SQLite and carry native_turn_id through migration rows.
+    await beginFeedbackMaintenance(dataDir, 'mig-v9-check');
+    await freezeFeedbackSource(dataDir, 'mig-v9-check');
+    const snap = await createFeedbackSnapshot(dataDir, 'mig-v9-check');
+    const working = await workingFeedbackSnapshot(snap.snapshotPath);
+    try {
+      const deliveryRows = feedbackRows(working, 'deliveries');
+      expect(deliveryRows.find(r => r.delivery_id === 'del_v8')?.native_turn_id).toBeNull();
+      expect(deliveryRows.find(r => r.platform_message_id === 'om_new')?.native_turn_id).toBe('nt_opening_entry_1');
+    } finally {
+      working.close();
     }
   });
 
@@ -643,6 +659,34 @@ describe('CLI runtime nativeTurnId capture', () => {
     expect(emitted[0]?.nativeTurnId).toBeUndefined();
   });
 
+  it('Pi transcript keeps nativeTurnId undefined when the opening user lacks an id even if a mid-turn steer carries one', () => {
+    const dir = tempDir('pi-missing-open-id-');
+    const transcript = join(dir, '20261223_66666666-6666-4666-8666-666666666666.jsonl');
+    const now = Date.now();
+    writeFileSync(transcript, [
+      { type: 'custom', timestamp: now, customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: null } },
+      // Turn 1: opening user entry has NO id; mid-turn steer HAS id -> must stay undefined!
+      { type: 'message', timestamp: now + 10, message: { role: 'user', content: [{ type: 'text', text: 'turn 1 without id' }] } },
+      { type: 'message', id: 'a1-tool', timestamp: now + 20, message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 't1', name: 'bash', arguments: {} }] } },
+      { type: 'message', id: 'u1-steer-with-id', timestamp: now + 30, message: { role: 'user', content: [{ type: 'text', text: 'steered input' }] } },
+      { type: 'message', id: 'a1-final', timestamp: now + 40, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'turn 1 answer' }] } },
+      // Turn 2: fresh opening user WITH id -> must capture turn 2's id cleanly.
+      { type: 'message', id: 'u2-open', timestamp: now + 50, message: { role: 'user', content: [{ type: 'text', text: 'turn 2 with id' }] } },
+      { type: 'message', id: 'a2-final', timestamp: now + 60, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'turn 2 answer' }] } },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    const drained = drainPiTranscript(transcript, 0, now + 70);
+    const users = drained.events.filter(e => e.kind === 'user');
+    const finals = drained.events.filter(e => e.kind === 'assistant_final');
+    expect(users).toHaveLength(3);
+    expect(users[0]?.nativeTurnId).toBeUndefined();
+    expect(users[1]?.nativeTurnId).toBeUndefined();
+    expect(users[2]?.nativeTurnId).toBe('u2-open');
+    expect(finals).toHaveLength(2);
+    expect(finals[0]?.nativeTurnId).toBeUndefined();
+    expect(finals[1]?.nativeTurnId).toBe('u2-open');
+  });
+
   it('Pi transcript drain + CodexBridgeQueue preserves opening nativeTurnId through steer and late-attach settle', () => {
     const dir = tempDir('pi-native-turn-');
     const transcript = join(dir, '20261223_11111111-1111-4111-8111-111111111111.jsonl');
@@ -897,58 +941,81 @@ describe('enriched feedback.revised hook payload and 64 KiB boundary', () => {
     }
   });
 
-  it('bounds policy key lengths at validation time and keeps legacy 70 KiB buttonKey/reasonKey hook events within 64 KiB', async () => {
-    const oversizedKey = 'k'.repeat(129);
-    expect(() => normalizeFeedbackPolicy({
+  it('preserves backward compatibility for >128-char policy keys and rejects/audits irreducible >64 KiB hook events without mutating buttonKey', async () => {
+    // Legacy configs and persisted SQLite policy snapshots with >128-char keys must stay readable.
+    const longKey = 'k'.repeat(129);
+    const longPolicy = normalizeFeedbackPolicy({
       enabled: true,
       buttons: [
-        { key: 'ok', label: 'OK', semantic: 'positive' },
-        { key: oversizedKey, label: 'Too long', semantic: 'negative' },
-      ],
-    })).toThrow(/at most 128 characters/);
-    expect(() => normalizeFeedbackPolicy({
-      enabled: true,
-      negativeFollowup: { reasons: [{ key: oversizedKey, label: 'Too long reason' }] },
-    })).toThrow(/at most 128 characters/);
-    // Valid keys within the limit still pass cleanly.
-    expect(normalizeFeedbackPolicy({
-      enabled: true,
-      buttons: [
-        { key: 'k'.repeat(128), label: 'Valid', semantic: 'positive' },
+        { key: longKey, label: 'Legacy Positive', semantic: 'positive' },
         { key: 'mid', label: 'Progress', semantic: 'progress' },
         { key: 'bad', label: 'Bad', semantic: 'negative' },
       ],
-    }).buttons[0]?.key).toHaveLength(128);
+      negativeFollowup: { reasons: [{ key: `r_${longKey}`, label: 'Legacy Reason' }] },
+    });
+    expect(longPolicy.buttons[0]?.key).toBe(longKey);
+    expect(longPolicy.negativeFollowup.reasons[0]?.key).toBe(`r_${longKey}`);
 
-    // Even if historical SQLite rows contain 70 KiB buttonKey and reasonKey, the enqueued event must stay <= 64 KiB and pass runner.
-    const dir = tempDir('feedback-hook-huge-keys-');
+    const dir = tempDir('feedback-hook-irreducible-64k-');
     const source = await SkillFeedbackStore.open(dir);
     const extensions = await FeedbackExtensionStore.open(dir);
     try {
+      // Persisted SQLite snapshot with >128-char key reads back via findDeliveryById without throwing.
+      const legacyDelivery = source.recordTurnDelivery({
+        botAppId: 'app_1', sessionId: 'sid_legacy_key', turnId: 'turn_legacy_key',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_legacy_key',
+        chatId: 'oc_chat_1', topicRootId: 'om_root_1', content: 'ans',
+        cardMode: 'feedback', status: 'delivered', policy: longPolicy,
+      });
+      expect(source.findDeliveryById(legacyDelivery.deliveryId)?.policy?.buttons[0]?.key).toBe(longKey);
+
       const runner = tsEvalArgs(`let raw='';for await (const c of process.stdin) raw+=c;
         const ev=JSON.parse(raw);process.stdout.write(JSON.stringify({schemaVersion:1,executionId:ev.executionId,
-        outcome:'succeeded',publicMessage:'ok',receiptRefs:['event:huge-keys']}));`);
+        outcome:'succeeded',publicMessage:'ok',receiptRefs:['event:ok']}));`);
       const hook = normalizeFeedbackHook({
         id: 'obs-hook', version: 1, protocolVersion: 1, hostId: 'host-1',
         command: [runner.command, ...runner.args], cwd: process.cwd(),
         allowedBotAppIds: ['app_1'], allowedChatIds: ['*'], allowedActionIds: [],
         timeoutMs: 3000, concurrency: 1, envRefs: {}, enabled: true,
       });
+
+      // Case 1: 70 KiB buttonKey -> irreducible; must NOT truncate buttonKey or enqueue, MUST audit feedback_hook_event_too_large.
+      const hugeButtonKey = 'btn_' + 'a'.repeat(70_000);
       source.recordTurnDelivery({
-        botAppId: 'app_1', sessionId: 'sid_keys', turnId: 'turn_keys',
-        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_keys',
+        botAppId: 'app_1', sessionId: 'sid_big_btn', turnId: 'turn_big_btn',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_big_btn',
         chatId: 'oc_chat_1', topicRootId: 'om_root_1', content: 'ans',
         cardMode: 'feedback', status: 'delivered',
       });
       source.recordFeedback({
-        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_keys',
-        operatorSubjectId: 'on_1',
-        result: 'btn_' + 'a'.repeat(70_000),
-        semantic: 'negative',
-        reasonKey: 'rsn_' + 'b'.repeat(70_000),
-        comment: 'short note',
-        callbackKey: 'cb_keys',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_big_btn',
+        operatorSubjectId: 'on_1', result: hugeButtonKey, semantic: 'negative', callbackKey: 'cb_big_btn',
       });
+
+      // Case 2: 70 KiB operatorSubjectId -> irreducible; must NOT enqueue, MUST audit feedback_hook_event_too_large.
+      source.recordTurnDelivery({
+        botAppId: 'app_1', sessionId: 'sid_big_actor', turnId: 'turn_big_actor',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_big_actor',
+        chatId: 'oc_chat_1', topicRootId: 'om_root_1', content: 'ans',
+        cardMode: 'feedback', status: 'delivered',
+      });
+      source.recordFeedback({
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_big_actor',
+        operatorSubjectId: 'on_' + 'b'.repeat(70_000), result: 'incorrect', semantic: 'negative', callbackKey: 'cb_big_actor',
+      });
+
+      // Case 3: normal event after the two oversized ones -> still enqueues and executes cleanly.
+      source.recordTurnDelivery({
+        botAppId: 'app_1', sessionId: 'sid_normal', turnId: 'turn_normal',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_normal',
+        chatId: 'oc_chat_1', topicRootId: 'om_root_1', content: 'ans',
+        cardMode: 'feedback', status: 'delivered',
+      });
+      source.recordFeedback({
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_normal',
+        operatorSubjectId: 'on_1', result: 'incorrect', semantic: 'negative', callbackKey: 'cb_normal',
+      });
+
       await reconcileFeedbackSurfaces({
         appId: 'app_1', sourceKey: 'src', source, extensions, now: Date.now,
         send: async () => { throw new Error('unexpected send'); },
@@ -959,10 +1026,31 @@ describe('enriched feedback.revised hook payload and 64 KiB boundary', () => {
           subscriptions: [{ id: 'sub-all', appId: 'app_1', chatId: '*', buttonKey: '*', hookId: 'obs-hook' }],
         },
       });
-      const event = extensions.jobsForApp('app_1')[0]!.payload.event as HookEvent;
-      expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(HOOK_EVENT_MAX_BYTES);
-      expect(event.feedback?.buttonKey?.startsWith('btn_')).toBe(true);
-      expect((await runFeedbackHook({ hook, event, hostId: 'host-1', env: {} })).outcome).toBe('succeeded');
+
+      const jobs = extensions.jobsForApp('app_1');
+      expect(jobs).toHaveLength(1);
+      expect((jobs[0]!.payload.event as any).answer.messageIds).toEqual(['om_normal']);
+      expect((await runFeedbackHook({ hook, event: jobs[0]!.payload.event as HookEvent, hostId: 'host-1', env: {} })).outcome)
+        .toBe('succeeded');
+
+      // Narrowing subscription to a truncated prefix must never authorize the original 70 KiB buttonKey event.
+      expect(pendingFeedbackHookAuthorized({
+        version: 1, hostId: 'host-1', templates: [], actions: [], presentations: {},
+        hooks: [hook],
+        subscriptions: [{ id: 'sub-prefix', appId: 'app_1', chatId: 'oc_chat_1', buttonKey: hugeButtonKey.slice(0, 64), hookId: 'obs-hook' }],
+      }, 'obs-hook', {
+        type: 'feedback.revised', bot: { appId: 'app_1' }, scope: { chatId: 'oc_chat_1' },
+        feedback: { buttonKey: hugeButtonKey }, action: null,
+      })).toBe(false);
+
+      // Verify both oversized events were audited with feedback_hook_event_too_large.
+      const extDb = await openDatabaseSync(join(dir, 'feedback-extensions.sqlite'), { readOnly: true });
+      try {
+        const audits = extDb.prepare("SELECT outcome FROM reconciliations WHERE outcome='feedback_hook_event_too_large'").all() as Array<{ outcome: string }>;
+        expect(audits).toHaveLength(2);
+      } finally {
+        extDb.close();
+      }
     } finally {
       extensions.close();
       source.close();

@@ -78,7 +78,6 @@ const DEFAULT_BUTTONS: FeedbackButton[] = [
   { key: 'incorrect', label: '结论有误', semantic: 'negative', style: 'danger' },
 ];
 const KEY = /^[a-z0-9_-]+$/;
-const KEY_MAX_LENGTH = 128;
 
 /** Shared by the full normalizer and the partial layer validator. */
 export function validateButtonAlign(value: unknown, path = 'feedback.buttonAlign'): FeedbackButtonAlign {
@@ -98,7 +97,6 @@ function text(value: unknown, path: string, max: number): string {
 
 function key(value: unknown, path: string): string {
   if (typeof value !== 'string' || !KEY.test(value)) throw new Error(`${path} key must match [a-z0-9_-]+`);
-  if (value.length > KEY_MAX_LENGTH) throw new Error(`${path} key must be at most ${KEY_MAX_LENGTH} characters`);
   return value;
 }
 
