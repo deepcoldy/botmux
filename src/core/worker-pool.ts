@@ -30045,9 +30045,6 @@ function forkWorkerPrepared(
   if (ds.session.queuedActivationPending && ds.session.queuedActivationResume !== undefined) {
     resume = ds.session.queuedActivationResume;
   }
-  promptPayload = prepareFollowUpReforkInput(ds, promptPayload);
-  prompt = promptPayload.content;
-
   // Central double-fork guard. A live worker with durable ownership must never
   // be killed and replaced: empty reforks are rejected, while a real follow-up
   // is appended through the existing worker's ordinary durable FIFO. Keep this
@@ -30126,6 +30123,12 @@ function forkWorkerPrepared(
     reportAdmission(routed ? 'accepted' : 'rejected');
     return true;
   }
+
+  // Only a real cold fork may add declarations or rebind transport-specific
+  // prompt blocks. The guard above can instead route the original payload into
+  // the still-running previous runtime.
+  promptPayload = prepareFollowUpReforkInput(ds, promptPayload);
+  prompt = promptPayload.content;
 
   const cb = requireCallbacks();
   const missingWorkingDirRefusal = (path: string, turnId: string | undefined): MissingWorkingDirError => {

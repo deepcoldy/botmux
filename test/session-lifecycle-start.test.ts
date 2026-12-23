@@ -8223,6 +8223,44 @@ describe('Codex App clean-input feature gate', () => {
     expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
   });
 
+  it('keeps a dsh payload on the existing official worker when live TUI config meets the double-fork guard', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true });
+    ds.initConfig = { cliId: 'dsh', dshRuntime: 'official' } as any;
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const transcriptTail = tr('ai.whiteboard.block_tail_transcript', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`,
+      '',
+      '<whiteboard id="wb_dsh">', transcriptTail, '</whiteboard>',
+      '',
+      '<user_message>', 'FROZEN_OFFICIAL_FOLLOWER', '</user_message>',
+    ].join('\n');
+    Object.assign(ds.session, {
+      cliId: 'dsh',
+      queuedActivationPending: true,
+      queuedActivationToken: 'opening-token',
+      queuedActivationInput: { content: 'OPENING_N' },
+      queuedActivationTurnId: 'turn-opening',
+    });
+
+    forkWorker(ds, { content: original, isFollowUp: true }, {
+      resume: true,
+      turnId: 'turn-dsh-follower',
+    });
+
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(worker.kill).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail).toEqual([
+      expect.objectContaining({
+        turnId: 'turn-dsh-follower',
+        cliInput: expect.objectContaining({ content: original }),
+      }),
+    ]);
+  });
+
   it('rejects a gated non-Codex double-fork when exact-tail persistence fails', () => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code' }));
     const worker = makeFakeWorker();

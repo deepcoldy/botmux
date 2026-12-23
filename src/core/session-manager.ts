@@ -4004,60 +4004,82 @@ function insertReforkDeclarations(content: string, declarations: readonly string
 }
 
 /**
- * Restore the once-per-process declarations on a persisted follow-up only when
- * it is actually cold-forked. The live payload stays slim. This covers both a
- * native resume and a fresh start of an existing/empty-started session.
- *
- * This boundary deliberately accepts the whole CliTurnPayload instead of
- * rebuilding from the raw user text: queued activation, XPI and recovery records
- * retain attachments, structured Codex input, hook envelopes and caller metadata
- * which a piecemeal rebuild would drop. `isFollowUp` excludes openings and raw
- * native commands; registry-only provider input is exact provider control text.
+ * Rebind only the transport-owned parts of a persisted dsh follow-up when the
+ * cold fork will run the other runtime. Ordinary delivery reminders carry the
+ * silence sentinel; an adjacent whiteboard disambiguates the real block from
+ * quoted context. No-transport/duty reminders deliberately carry neither that
+ * token nor `--response-kind final`, so special and omit-reminder turns stay exact.
+ * Everything from `<user_message>` onward is outside the rewrite boundary.
  */
-export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayload): CliTurnPayload {
-  if (input.isFollowUp !== true || ds.adoptedFrom || input.linkRefs?.presentation === 'registry-only') return input;
-  const bot = getBot(ds.larkAppId);
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
-  if (zeroPromptInjectionForBot(ds.larkAppId, cliId, sessionPromptInjection(ds))) return input;
-  const effectiveCliId = cliId === 'dsh'
-    ? (() => { try { return resolveEffectiveCliId(cliId, bot.config.dshRuntime); } catch { return cliId; } })()
-    : cliId;
-  const adapter = createCliAdapterSync(effectiveCliId, sessionCliPathOverride(ds.session, bot.config));
-  if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') return input;
+function rebindDshFollowUpDeliveryForRefork(
+  content: string,
+  targetRuntime: 'official' | 'tui',
+  locale: Locale,
+): string {
+  const userEnvelopeAt = content.indexOf('<user_message>');
+  if (userEnvelopeAt < 0) return content;
+  const header = content.slice(0, userEnvelopeAt);
+  const reminderPattern = /<botmux_reminder>([\s\S]*?)<\/botmux_reminder>/g;
+  const deliveryReminders = [...header.matchAll(reminderPattern)]
+    .filter(match => match[1]?.includes('BOTMUX_NOTHING_TO_SEND'));
+  const followedByWhiteboard = deliveryReminders.filter(match =>
+    header.slice(match.index! + match[0].length).startsWith('\n\n<whiteboard'));
+  const match = followedByWhiteboard.length === 1
+    ? followedByWhiteboard[0]!
+    : deliveryReminders.length === 1 ? deliveryReminders[0]! : undefined;
+  if (!match) return content;
+  const sourceRuntime = match[1]!.includes('--response-kind final') ? 'tui' : 'official';
+  if (sourceRuntime === targetRuntime) return content;
 
-  const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
-  const sessionMarker = `<session_id>${xmlEscape(ds.session.sessionId)}</session_id>`;
-  const userEnvelopeAt = input.content.indexOf('<user_message>');
-  const leading = userEnvelopeAt >= 0 ? input.content.slice(0, userEnvelopeAt) : input.content;
-  // A refork builder emits session_id first or directly after role. Restrict the
-  // idempotence check to that structural position so bare user prose quoting the
-  // same UUID cannot suppress the real declaration.
-  const hasSessionMarker = input.content.startsWith(sessionMarker)
-    || (input.content.startsWith('<role') && leading.includes(sessionMarker));
-  const formatting = followUpFormattingBlock({
-    cliId, larkAppId: ds.larkAppId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
-  }, { noTransport, injectsSessionContext: false });
-  const formattingPattern = /<botmux_formatting>[\s\S]*?<\/botmux_formatting>/;
-  const formattingMatch = formattingPattern.exec(input.content);
-  // Only the structured header may be rewritten. Bare turns have no reliable
-  // user-body delimiter, so conservatively leave any existing formatting-shaped
-  // text untouched and prepend the full declaration when it is absent.
-  const hasHeaderFormatting = formattingMatch !== null
-    && userEnvelopeAt >= 0 && formattingMatch.index < userEnvelopeAt;
-  const hasFullFormatting = !!formatting && (userEnvelopeAt >= 0
-    ? leading.includes(formatting)
-    : input.content.includes(formatting));
-  const declarations = [
-    ...(!hasSessionMarker ? [sessionMarker] : []),
-    ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
-  ];
-  let content = insertReforkDeclarations(input.content, declarations);
-  // A non-bare live payload may carry the one-line hideLocalAddresses reminder
-  // in its structured header. Cold-fork replaces that header block with the
-  // complete declaration, never a same-shaped block inside the user body.
-  if (formatting && hasHeaderFormatting) content = content.replace(formattingPattern, () => formatting);
+  const reminderKey = targetRuntime === 'official'
+    ? 'ai.followup.reminder_runner_auto'
+    : resolveConditionalLine('ai.followup.reminder_no_resend', config.noVisibleOutputHint)
+      ? 'ai.followup.reminder_no_resend'
+      : 'ai.followup.reminder';
+  const reminder = `<botmux_reminder>${t(reminderKey, undefined, locale)}</botmux_reminder>`;
+  const reminderAt = match.index!;
+  const reminderEnd = reminderAt + match[0].length;
+  let nextHeader = `${header.slice(0, reminderAt)}${reminder}${header.slice(reminderEnd)}`;
+
+  // The real whiteboard immediately follows its delivery reminder. Restrict the
+  // tail rewrite to that adjacent block: role/summary/related-topic context may
+  // quote same-shaped examples and must stay byte-identical. Match complete
+  // rendered tails in current and fallback locales, including multiline overrides.
+  if (header.slice(reminderEnd).startsWith('\n\n<whiteboard')) {
+    const locales: Locale[] = [...new Set([locale, 'zh' as const, 'en' as const])];
+    const priorTails = new Set(locales.flatMap(item => [
+      t('ai.whiteboard.block_tail_send', undefined, item),
+      t('ai.whiteboard.block_tail_transcript', undefined, item),
+    ]));
+    const targetTail = t(targetRuntime === 'official'
+      ? 'ai.whiteboard.block_tail_transcript'
+      : 'ai.whiteboard.block_tail_send', undefined, locale);
+    const whiteboardAt = reminderEnd + 2;
+    const whiteboardCloseAt = header.indexOf('</whiteboard>', whiteboardAt);
+    if (whiteboardCloseAt >= 0) {
+      const whiteboardEnd = whiteboardCloseAt + '</whiteboard>'.length;
+      const block = header.slice(whiteboardAt, whiteboardEnd);
+      const closing = '\n</whiteboard>';
+      const bodyEnd = block.length - closing.length;
+      for (const priorTail of priorTails) {
+        if (!priorTail || !block.slice(0, bodyEnd).endsWith(priorTail)) continue;
+        const rebound = `${block.slice(0, bodyEnd - priorTail.length)}${targetTail}${closing}`;
+        nextHeader = `${header.slice(0, reminderAt)}${reminder}\n\n${rebound}${header.slice(whiteboardEnd)}`;
+        break;
+      }
+    }
+  }
+  return `${nextHeader}${content.slice(userEnvelopeAt)}`;
+}
+
+/** Keep every payload sidecar and every durable reference pointed at the exact
+ * upgraded content. Identity equality preserves the existing no-op contract. */
+function updateReforkInputContent(
+  ds: DaemonSession,
+  input: CliTurnPayload,
+  content: string,
+): CliTurnPayload {
   if (content === input.content) return input;
-
   const upgraded = { ...input, content };
   if (ds.lastCliInput === input.content) ds.lastCliInput = content;
   let sessionChanged = false;
@@ -4077,6 +4099,70 @@ export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayl
   }
   if (sessionChanged) sessionStore.updateSession(ds.session);
   return upgraded;
+}
+
+/**
+ * Restore the once-per-process declarations on a persisted follow-up only when
+ * it is actually cold-forked. The live payload stays slim. This covers both a
+ * native resume and a fresh start of an existing/empty-started session.
+ *
+ * This boundary deliberately accepts the whole CliTurnPayload instead of
+ * rebuilding from the raw user text: queued activation, XPI and recovery records
+ * retain attachments, structured Codex input, hook envelopes and caller metadata
+ * which a piecemeal rebuild would drop. `isFollowUp` excludes openings and raw
+ * native commands; registry-only provider input is exact provider control text.
+ */
+export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayload): CliTurnPayload {
+  if (input.isFollowUp !== true || ds.adoptedFrom || input.linkRefs?.presentation === 'registry-only') return input;
+  const bot = getBot(ds.larkAppId);
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
+  if (zeroPromptInjectionForBot(ds.larkAppId, cliId, sessionPromptInjection(ds))) return input;
+  const dshRuntime = cliId === 'dsh' ? (bot.config.dshRuntime === 'tui' ? 'tui' as const : 'official' as const) : undefined;
+  const effectiveCliId = dshRuntime ? resolveEffectiveCliId(cliId, dshRuntime) : cliId;
+  const adapter = createCliAdapterSync(effectiveCliId, sessionCliPathOverride(ds.session, bot.config));
+  // This is a cold fork: the next worker reads live dshRuntime, regardless of
+  // the stopped worker's old init. Rebind before the official adapter's
+  // injectsSessionContext early return, which otherwise preserves the old TUI
+  // reminder and skips all durable reference updates.
+  let content = dshRuntime
+    ? rebindDshFollowUpDeliveryForRefork(input.content, dshRuntime, localeForBot(ds.larkAppId))
+    : input.content;
+  if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') {
+    return updateReforkInputContent(ds, input, content);
+  }
+
+  const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
+  const sessionMarker = `<session_id>${xmlEscape(ds.session.sessionId)}</session_id>`;
+  const userEnvelopeAt = content.indexOf('<user_message>');
+  const leading = userEnvelopeAt >= 0 ? content.slice(0, userEnvelopeAt) : content;
+  // A refork builder emits session_id first or directly after role. Restrict the
+  // idempotence check to that structural position so bare user prose quoting the
+  // same UUID cannot suppress the real declaration.
+  const hasSessionMarker = content.startsWith(sessionMarker)
+    || (content.startsWith('<role') && leading.includes(sessionMarker));
+  const formatting = followUpFormattingBlock({
+    cliId, larkAppId: ds.larkAppId, locale: localeForBot(ds.larkAppId), isAdoptMode: false, isRefork: true,
+  }, { noTransport, injectsSessionContext: false });
+  const formattingPattern = /<botmux_formatting>[\s\S]*?<\/botmux_formatting>/;
+  const formattingMatch = formattingPattern.exec(content);
+  // Only the structured header may be rewritten. Bare turns have no reliable
+  // user-body delimiter, so conservatively leave any existing formatting-shaped
+  // text untouched and prepend the full declaration when it is absent.
+  const hasHeaderFormatting = formattingMatch !== null
+    && userEnvelopeAt >= 0 && formattingMatch.index < userEnvelopeAt;
+  const hasFullFormatting = !!formatting && (userEnvelopeAt >= 0
+    ? leading.includes(formatting)
+    : content.includes(formatting));
+  const declarations = [
+    ...(!hasSessionMarker ? [sessionMarker] : []),
+    ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
+  ];
+  content = insertReforkDeclarations(content, declarations);
+  // A non-bare live payload may carry the one-line hideLocalAddresses reminder
+  // in its structured header. Cold-fork replaces that header block with the
+  // complete declaration, never a same-shaped block inside the user body.
+  if (formatting && hasHeaderFormatting) content = content.replace(formattingPattern, () => formatting);
+  return updateReforkInputContent(ds, input, content);
 }
 
 /**

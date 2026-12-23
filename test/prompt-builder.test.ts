@@ -2628,4 +2628,109 @@ describe('dsh official runner reminder parity with codex-app', () => {
     const content = buildFollowUpContent('继续', SID, followOpts());
     expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
   });
+
+  it('official 持久化载荷在 TUI cold-fork 重绑交付契约，并保留整包、正文与持久化引用', () => {
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    mockBotConfig.dshRuntime = 'official';
+    const attachments = [{ type: 'image' as const, path: '/tmp/dsh-replay.png', name: 'dsh-replay.png' }];
+    const quotedContext = [
+      '<related_topics>', '<whiteboard id="quoted">', wbTranscriptTail, '</whiteboard>',
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '</related_topics>',
+    ].join('\n');
+    const built = buildFollowUpCliInput('恢复上一轮', SID, followOpts({
+      whiteboardId: 'wb_dsh', attachments, displayText: '恢复上一轮', relatedTopics: quotedContext,
+    }));
+    // Simulate the persisted/reloaded payload boundary; the replayed session
+    // slots below deliberately hold this exact deserialized object.
+    const input = JSON.parse(JSON.stringify({
+      ...built, attachments, displayText: '恢复上一轮', enqueuedAt: 1_234_567,
+    })) as typeof built & { attachments: typeof attachments; displayText: string; enqueuedAt: number };
+    const originalSuffix = input.content.slice(input.content.indexOf('<user_message>'));
+    expect(input.content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(input.content).toContain(wbTranscriptTail);
+
+    mockBotConfig.dshRuntime = 'tui';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null, lastCliInput: input.content,
+      session: {
+        sessionId: SID, chatId: 'oc_1', cliId: 'dsh', lastCliInput: input.content,
+        queuedActivationInput: input,
+      },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    const reboundPrefix = cold.content.slice(0, cold.content.indexOf(quotedContext));
+    expect(cold).not.toBe(input);
+    expect(reboundPrefix).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(reboundPrefix).not.toContain(runnerReminder);
+    expect(reboundPrefix).toContain(wbSendTail);
+    expect(reboundPrefix).not.toContain(wbTranscriptTail);
+    expect(cold.content).toContain(quotedContext);
+    expect(cold.content).toContain(`<session_id>${SID}</session_id>`);
+    expect(cold.content.slice(cold.content.indexOf('<user_message>'))).toBe(originalSuffix);
+    expect(cold.enqueuedAt).toBe(1_234_567);
+    expect(cold.displayText).toBe('恢复上一轮');
+    expect(cold.attachments).toBe(input.attachments);
+    expect(ds.lastCliInput).toBe(cold.content);
+    expect(ds.session.lastCliInput).toBe(cold.content);
+    expect(ds.session.queuedActivationInput).toBe(cold);
+    expect(prepareFollowUpReforkInput(ds, cold)).toBe(cold);
+    // The persisted source object is immutable; only its durable slots advance.
+    expect(input.content).toContain(runnerReminder);
+  });
+
+  it('TUI 持久化载荷在 official cold-fork 重绑交付契约，保留已有声明且不重复补偿', () => {
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    mockBotConfig.dshRuntime = 'tui';
+    const live = buildFollowUpCliInput('反向恢复', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const tuiCold = prepareFollowUpReforkInput(ds, live);
+    const originalSuffix = tuiCold.content.slice(tuiCold.content.indexOf('<user_message>'));
+    expect(tuiCold.content).toContain(`<session_id>${SID}</session_id>`);
+    expect(tuiCold.content).toContain('<botmux_formatting>');
+    expect(tuiCold.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+
+    mockBotConfig.dshRuntime = 'official';
+    const officialCold = prepareFollowUpReforkInput(ds, tuiCold);
+    expect(officialCold.content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(officialCold.content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(officialCold.content).toContain(wbTranscriptTail);
+    expect(officialCold.content).not.toContain(wbSendTail);
+    expect(officialCold.content.match(/<session_id>/g)).toHaveLength(1);
+    expect(officialCold.content.match(/<botmux_formatting>/g)).toHaveLength(1);
+    expect(officialCold.content.slice(officialCold.content.indexOf('<user_message>'))).toBe(originalSuffix);
+    expect(prepareFollowUpReforkInput(ds, officialCold)).toBe(officialCold);
+  });
+
+  it('跨 runtime cold-fork 不改写 no-transport、duty 与 omitReminder 特殊轮次', () => {
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    for (const testCase of [
+      { chatId: 'http_wait_test', opts: followOpts({ chatId: 'http_wait_test', whiteboardId: 'wb_dsh' }) },
+      { chatId: 'oc_1', opts: followOpts({ turnId: 'trg_duty_replay', whiteboardId: 'wb_dsh' }) },
+    ]) {
+      mockBotConfig.dshRuntime = 'official';
+      const input = buildFollowUpCliInput('特殊轮次', SID, testCase.opts);
+      expect(input.content).toContain(noTransportReminder);
+      mockBotConfig.dshRuntime = 'tui';
+      const ds = {
+        larkAppId: 'app_test', chatId: testCase.chatId, worker: null,
+        session: { sessionId: SID, chatId: testCase.chatId, cliId: 'dsh' },
+      } as unknown as DaemonSession;
+      const cold = prepareFollowUpReforkInput(ds, input);
+      expect(cold.content).toContain(noTransportReminder);
+      expect(cold.content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+      expect(cold.content).not.toContain(runnerReminder);
+    }
+
+    mockBotConfig.dshRuntime = 'official';
+    const silent = buildFollowUpCliInput('静默轮', SID, followOpts({ omitReminder: true }));
+    mockBotConfig.dshRuntime = 'tui';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    expect(prepareFollowUpReforkInput(ds, silent).content).not.toContain('<botmux_reminder>');
+  });
 });
