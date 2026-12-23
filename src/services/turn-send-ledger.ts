@@ -418,6 +418,15 @@ export class TurnSendLedger {
     return record;
   }
 
+  /** Like readPath, but a record that vanished after the directory snapshot yields undefined. */
+  private readPathIfPresent(path: string): TurnSendLedgerRecord | undefined {
+    try { return this.readPath(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
   private readPath(path: string): TurnSendLedgerRecord {
     const parent = dirname(path);
     for (const directory of parent === this.directory ? [this.directory] : [this.directory, parent]) {
@@ -607,7 +616,9 @@ export class TurnSendLedger {
     const paths = this.recordPaths();
     const rejectedPaths = new Set<string>();
     for (const path of paths) {
-      const record = this.readPath(path);
+      // The record may vanish between the snapshot and this read.
+      const record = this.readPathIfPresent(path);
+      if (!record) continue;
       if (record.scheduleResultRejected && !record.final && !record.publication) rejectedPaths.add(path);
     }
     // Completed bodies are pruned before rejection tombstones. A newer rejection
@@ -616,8 +627,8 @@ export class TurnSendLedger {
       if (rejectedPaths.has(path)) continue;
       try {
         await withFileLock(path, async () => {
-          if (!existsSync(path)) return;
-          const record = this.readPath(path);
+          const record = this.readPathIfPresent(path);
+          if (!record) return;
           if (record.scheduleResultRejected && !record.final && !record.publication) return;
           if (existsSync(this.retainedFinalPath(record))) { retained++; return; }
           if (record.final && record.final.deliveredAtMs <= cutoffMs) {
@@ -650,16 +661,16 @@ export class TurnSendLedger {
     }
     for (const path of rejectedPaths) {
       try {
-        if (!existsSync(path)) continue;
-        const snapshot = this.readPath(path);
+        const snapshot = this.readPathIfPresent(path);
+        if (!snapshot) continue;
         const separator = snapshot.turnId.lastIndexOf(':');
         if (separator < 0) throw new Error('Invalid scheduled-result rejection key');
         const targetPrefix = snapshot.turnId.slice(0, separator);
         const serializationKey = { larkAppId: snapshot.larkAppId, sessionId: snapshot.sessionId,
           turnId: `${targetPrefix}:serialization` };
         await withFileLock(this.recordPath(serializationKey), async () => {
-          if (!existsSync(path)) return;
-          const record = this.readPath(path);
+          const record = this.readPathIfPresent(path);
+          if (!record) return;
           const rejected = record.scheduleResultRejected;
           if (!rejected || record.final || record.publication || record.nonIdempotentSequence) return;
           if (existsSync(this.retainedFinalPath(record)) || rejected.rejectedAtMs > cutoffMs) {
@@ -679,7 +690,8 @@ export class TurnSendLedger {
             return;
           }
           await withFileLock(path, async () => {
-            const current = this.readPath(path);
+            const current = this.readPathIfPresent(path);
+            if (!current) return;
             if (current.final || current.publication || current.nonIdempotentSequence
               || current.scheduleResultRejected?.rejectedAtMs !== rejected.rejectedAtMs) return;
             unlinkSync(path);
@@ -703,7 +715,9 @@ export class TurnSendLedger {
 
     const liveReservationPaths = new Set<string>();
     for (const path of this.recordPaths()) {
-      const reservationPath = this.scheduleResultReservationPathForRecord(this.readPath(path));
+      const record = this.readPathIfPresent(path);
+      if (!record) continue;
+      const reservationPath = this.scheduleResultReservationPathForRecord(record);
       if (reservationPath) liveReservationPaths.add(reservationPath);
     }
 
