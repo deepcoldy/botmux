@@ -3444,7 +3444,8 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   } catch { return false; }
 }
 
-function streamingStatusCardSuppressed(ds: DaemonSession, turnId?: string): boolean {
+/** This turn posts no live card at all, so nothing will ever clear its pending mark. */
+export function streamingStatusCardSuppressed(ds: DaemonSession, turnId?: string): boolean {
   return isGroupJoinStatusTurn(ds, turnId) || streamingCardDisabled(ds, turnId);
 }
 

@@ -33,6 +33,9 @@
  *    idle again after it;
  *  - background tasks do not hold the compact back (see
  *    {@link idleAutoCompactBlockers}); every other fire-time exclusion does;
+ *  - a session waiting for a person (an unanswered ask card, an authorization)
+ *    is not compacted however long that takes, and its idle time starts over
+ *    once the wait is gone;
  *  - the daemon's 60s idle sweep calls {@link runIdleAutoCompactSweep}, and
  *    logs why a stretch is still waiting once per reason per stretch;
  *  - the compact itself goes through the same passthrough path as the card
@@ -110,6 +113,11 @@ export interface IdleAutoCompactSetting {
    *  far and why the last one was refused. The next sweep inside the window
    *  tries again, up to IDLE_AUTO_COMPACT_MAX_ATTEMPTS. */
   retry?: { stretch: number; attempts: number; reason: IdleAutoCompactRefusalReason };
+  /** The session was waiting for a person at the last sweep, and when such a
+   *  wait was last seen over: idle time counts from there. Persisted so a wait
+   *  that ends while the daemon is down still counts. */
+  waitingOnPerson?: true;
+  waitEndedAt?: number;
 }
 
 export interface IdleAutoCompactArm {
@@ -269,6 +277,8 @@ export function applyIdleAutoCompactSetting(
     if (prev.idleSince !== undefined) next.idleSince = prev.idleSince;
     if (prev.inFlight) next.inFlight = prev.inFlight;
     if (prev.armed) next.armed = prev.armed;
+    if (prev.waitingOnPerson) next.waitingOnPerson = true;
+    if (prev.waitEndedAt !== undefined) next.waitEndedAt = prev.waitEndedAt;
   }
   session.idleAutoCompact = next;
   return next;
@@ -416,11 +426,25 @@ export function noteIdleAutoCompactTranscriptClock(
   ds.lastActivityRequestAt = later(ds.lastActivityRequestAt, report.lastActivityRequestAt);
 }
 
-/** When the session was last in use: activity reported after the stretch
- *  began, else the stretch start. */
+/** When the session was last in use: activity reported, or a wait on a person
+ *  that ended, after the stretch began, else the stretch start. */
 function idleFrom(ds: IdleAutoCompactSessionState, stretch: number, now: number): number {
-  const seen = ds.lastActivityRequestAt;
-  return seen !== undefined && seen > stretch && seen <= now ? seen : stretch;
+  let from = stretch;
+  for (const seen of [ds.lastActivityRequestAt, ds.session.idleAutoCompact?.waitEndedAt]) {
+    if (seen !== undefined && seen > from && seen <= now) from = seen;
+  }
+  return from;
+}
+
+/** Someone's reply is due, and it belongs to the conversation as it stands. */
+const WAITS_ON_PERSON: ReadonlySet<AutoCompactBlocker> = new Set<AutoCompactBlocker>(['pending_ask', 'awaiting_authorization']);
+
+/** Follow a wait on a person across sweeps. Returns true when the caller saves the row. */
+function trackWaitOnPerson(setting: IdleAutoCompactSetting, waiting: boolean, now: number): boolean {
+  if (waiting === (setting.waitingOnPerson === true)) return false;
+  if (waiting) setting.waitingOnPerson = true;
+  else { delete setting.waitingOnPerson; setting.waitEndedAt = now; }
+  return true;
 }
 
 /** The latest moment the cache is known to have been read. A real older report
@@ -704,6 +728,17 @@ export function noteIdleAutoCompactTurnStarted(
   // turn runs on in the same busy period.
   ds.idleAutoCompactArm = { at: now, busy: BUSY_SCREEN_STATUSES.has(ds.lastScreenStatus ?? '') };
   return endedInFlight || invalidation.changed;
+}
+
+/** A turn was handed to the worker but the screen still shows the idle state
+ *  from before it: a compact now would land on top of that turn. Ends at the
+ *  turn's busy edge, or with the grace period when it never runs. */
+export function idleAutoCompactTurnStarting(
+  ds: Pick<DaemonSession, 'idleAutoCompactArm'>,
+  now = Date.now(),
+): boolean {
+  const arm = ds.idleAutoCompactArm;
+  return arm !== undefined && !arm.busy && now - arm.at <= IDLE_AUTO_COMPACT_ARM_BUSY_GRACE_MS;
 }
 
 /** A direct Web-terminal submit is positive user-attribution, not a repaint to
@@ -1212,9 +1247,15 @@ export function runIdleAutoCompactSweep(
         current()!.idleSince = live;
         deps.persist(ds);
       }
+      // Read on every sweep, not only when due: the end of a wait must be seen.
+      const blockers = deps.blockers(ds);
+      if (trackWaitOnPerson(current()!, blockers.some(blocker => WAITS_ON_PERSON.has(blocker)), now)) {
+        if (!current()!.waitingOnPerson) deps.log(`[idle-compact] ${id} no longer waiting on a person; the idle time starts over`);
+        deps.persist(ds);
+      }
       const decision = decideIdleAutoCompact(ds, current()!, {
         now,
-        blockers: () => deps.blockers(ds),
+        blockers: () => blockers,
         contextTokens: () => deps.contextTokens(ds),
         minContextTokens: minTokens,
       });
