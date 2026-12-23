@@ -387,7 +387,6 @@ import { noteDurableIngressWaiting } from './core/durable-ingress-wait.js';
 import { permanentStartupFailureCloseOperationId } from './core/worker-start-failure.js';
 import { requestDurableSessionControl } from './services/durable-session-control-request.js';
 import { buildSessionControlPendingCard } from './im/lark/session-control-pending-card.js';
-import { buildBusyCloseConfirmCard } from './im/lark/close-busy-confirm.js';
 import { guardCloseEffectWithBusyConfirmation } from './core/session-close-busy-runtime.js';
 import {
   createDurableGroupContextRecallFacade,
@@ -44145,6 +44144,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             }),
             authorizePrimaryControl: async data =>
               await primaryControlRuntime?.authorizeBeforeAck(data) === true,
+            busyCloseToastPrimaryControl: (operationId, waitMs) =>
+              primaryControlRuntime?.busyCloseToastBeforeAck(operationId, waitMs) ?? Promise.resolve(undefined),
             pendingPrimaryControlCard: data =>
               primaryControlRuntime?.pendingCardBeforeAck(data),
             readPrimarySession: async stableKey =>
@@ -44199,9 +44200,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             ),
             isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
             buildClosedCard: ds => buildClosedSessionCardAsync(ds, localeForBot(cfg.larkAppId)),
-            buildActiveCard: ds => buildStreamingCardJson(
+            buildActiveCard: (ds, closeBusy) => buildStreamingCardJson(
               ds,
               ds.session.suspendedColdResume ? 'idle' : undefined,
+              closeBusy,
             ),
             guardCloseEffect: (sessionId, effect) => guardCloseEffectWithBusyConfirmation(
               () => findActiveBySessionId(sessionId),
@@ -44212,13 +44214,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 action,
               ),
             ),
-            buildBusyCloseCard: (session, busy, rootId) => buildBusyCloseConfirmCard({
-              sessionId: session.sessionId,
-              rootId,
-              larkAppId: session.larkAppId ?? cfg.larkAppId,
-              chatId: session.chatId,
-              cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId ?? cfg.cliId,
-            }, busy, localeForBot(cfg.larkAppId)),
             buildPendingCard: action => buildSessionControlPendingCard(
               action,
               localeForBot(cfg.larkAppId),

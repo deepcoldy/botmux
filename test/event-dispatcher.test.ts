@@ -3921,51 +3921,95 @@ describe('Lark event dispatcher — durable primary processor', () => {
     },
   );
 
-  it.each([{ confirm_busy: '1' }, { busy_close_cancel: '1' }])(
-    'keeps busy-close confirm/cancel on the authorized durable control lane: %j',
-    async marker => {
-      setupBotState({ allowedUsers: [USER_OPEN_ID] });
-      const handlers = makeHandlers();
-      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
-      const authorizePrimaryControl = vi.fn(() => true);
-      const runtime = createLarkEventDispatcherRuntime(
-        MY_APP_ID,
-        'secret',
-        handlers,
-        'feishu',
-        undefined,
-        {
-          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
-          enqueuePrimaryControl,
-          authorizePrimaryControl,
-        },
-      );
-      runtime.connect();
-      const value = {
-        action: 'close',
-        session_id: 'session-primary',
-        root_id: 'om_primary_root',
-        ...marker,
-      };
-      const result = await capturedHandlers['card.action.trigger']({
-        event_id: `evt_${Object.keys(marker)[0]}`,
-        action: { value },
-        operator: { open_id: USER_OPEN_ID },
-        context: { open_message_id: 'om_primary_lifecycle' },
-      });
+  it('keeps native busy-close confirmation on the authorized durable control lane', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = makeHandlers();
+    const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const authorizePrimaryControl = vi.fn(() => true);
+    const busyCloseToastPrimaryControl = vi.fn(async () => 'should not be read');
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      handlers,
+      'feishu',
+      undefined,
+      {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        enqueuePrimaryControl,
+        authorizePrimaryControl,
+        busyCloseToastPrimaryControl,
+      },
+    );
+    runtime.connect();
+    const value = {
+      action: 'close',
+      session_id: 'session-primary',
+      root_id: 'om_primary_root',
+      confirm_busy: '1',
+    };
+    const result = await capturedHandlers['card.action.trigger']({
+      event_id: 'evt_confirm_busy',
+      action: { value },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_primary_lifecycle' },
+    });
 
-      expect(result).toMatchObject({ toast: { type: 'info' } });
-      expect(authorizePrimaryControl).toHaveBeenCalledOnce();
-      expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
-        data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
-      }));
-      expect(handlers.handleCardAction).not.toHaveBeenCalled();
-      runtime.close();
-    },
-  );
+    expect(result).toMatchObject({ toast: { type: 'info' } });
+    expect(authorizePrimaryControl).toHaveBeenCalledOnce();
+    expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
+    }));
+    expect(busyCloseToastPrimaryControl).not.toHaveBeenCalled();
+    expect(handlers.handleCardAction).not.toHaveBeenCalled();
+    runtime.close();
+  });
 
-  it.each(['confirm_busy', 'busy_close_cancel'])(
-    'keeps an operator-only busy-close %s callback on the private card handler',
+  it('returns a real warning toast for a completed durable busy close without a pending replacement card', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], cardActionAckTimeoutMs: 500 });
+    const handlers = makeHandlers();
+    const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const pendingPrimaryControlCard = vi.fn(async () => ({ schema: '2.0' }));
+    const busyToast = 'busy-refresh-warning';
+    const busyCloseToastPrimaryControl = vi.fn(async (_operationId: string, _waitMs: number) => busyToast);
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      handlers,
+      'feishu',
+      undefined,
+      {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        enqueuePrimaryControl,
+        authorizePrimaryControl: () => true,
+        pendingPrimaryControlCard,
+        busyCloseToastPrimaryControl,
+      },
+    );
+    runtime.connect();
+    const result = await capturedHandlers['card.action.trigger']({
+      event_id: 'evt_busy_refresh',
+      action: { value: { action: 'close', session_id: 'session-primary', root_id: 'om_primary_root' } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_primary_lifecycle' },
+    });
+
+    expect(result).toEqual({
+      toast: { type: 'warning', content: busyToast },
+    });
+    expect(busyCloseToastPrimaryControl).toHaveBeenCalledExactlyOnceWith(
+      `card.action.trigger:${MY_APP_ID}:evt_busy_refresh`,
+      expect.any(Number),
+    );
+    const waitMs = busyCloseToastPrimaryControl.mock.calls[0][1];
+    expect(waitMs).toBeGreaterThan(0);
+    expect(waitMs).toBeLessThan(500);
+    expect(pendingPrimaryControlCard).not.toHaveBeenCalled();
+    expect(handlers.handleCardAction).not.toHaveBeenCalled();
+    runtime.close();
+  });
+
+  it.each([undefined, 'confirm_busy', 'busy_close_cancel'] as const)(
+    'keeps an operator-only private close callback on the direct card handler (marker=%s)',
     async marker => {
       setupBotState({ allowedUsers: [USER_OPEN_ID] });
       const handlers = makeHandlers();
@@ -3990,7 +4034,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
           session_id: 'session-primary',
           root_id: 'om_primary_root',
           visibility: 'private',
-          [marker]: '1',
+          ...(marker ? { [marker]: '1' } : {}),
         } },
         operator: { open_id: USER_OPEN_ID },
         context: { open_message_id: 'om_private_confirm' },
