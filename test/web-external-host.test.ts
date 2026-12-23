@@ -1,5 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const osMock = vi.hoisted(() => ({ lanIp: undefined as undefined | (() => string) }));
+
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  networkInterfaces: vi.fn(() => {
+    if (!osMock.lanIp) throw new Error('LAN IP fixture not installed');
+    return {
+      en0: [{ family: 'IPv4', internal: false, address: osMock.lanIp() }],
+    };
+  }),
+}));
+vi.mock('../src/setup/ensure-tmux.js', () => ({
+  probeTmuxFunctional: () => ({ ok: false }),
+}));
+
 describe('web external host', () => {
   const original = {
     WEB_EXTERNAL_HOST: process.env.WEB_EXTERNAL_HOST,
@@ -9,8 +24,7 @@ describe('web external host', () => {
 
   afterEach(() => {
     vi.resetModules();
-    vi.doUnmock('node:os');
-    vi.doUnmock('../src/setup/ensure-tmux.js');
+    osMock.lanIp = undefined;
     for (const [k, v] of Object.entries(original)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
@@ -21,15 +35,7 @@ describe('web external host', () => {
    *  access, so a test can flip it and re-read config.*.externalHost. */
   async function loadConfig(lanIp: () => string) {
     vi.resetModules();
-    vi.doMock('node:os', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('node:os')>()),
-      networkInterfaces: vi.fn(() => ({
-        en0: [{ family: 'IPv4', internal: false, address: lanIp() }],
-      })),
-    }));
-    vi.doMock('../src/setup/ensure-tmux.js', () => ({
-      probeTmuxFunctional: () => ({ ok: false }),
-    }));
+    osMock.lanIp = lanIp;
     return (await import('../src/config.js')).config;
   }
 

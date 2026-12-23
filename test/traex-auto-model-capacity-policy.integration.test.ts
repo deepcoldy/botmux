@@ -43,9 +43,21 @@ describe("TraeX auto-model capacity policy real Worker and PTY", () => {
       traexAutoModelRuntime: expect.objectContaining({ model: 'last', waitingOnFinalModel: true }) }));
   }, 65_000);
   it('prefers the earlier available model, proceeds if it queues, then retains it for the next turn', async () => {
+    // The notification predicate must accept both load-known and load-unknown
+    // production variants; otherwise the hold hook and the assertion can both
+    // miss a perfectly valid second notice under startup timing pressure.
+    for (const key of [
+      'worker.traex_auto_model.capacity_switch',
+      'worker.traex_auto_model.capacity_switch_with_load',
+      'worker.traex_auto_model.queued_backup',
+      'worker.traex_auto_model.queued_backup_with_load',
+    ] as const) {
+      expect(t(key, { fromModel: 'core', toModel: 'backup', seconds: 5, load: 100 }))
+        .toContain(modelOrderNoticeFragment);
+    }
     // Last positional arg: hold the 2nd capacity-switch notice in the worker
-    // for 1.8s (deterministic stand-in for CI IPC scheduling lag — see fixture).
-    const f = await fixture(true, 'ordered', false, undefined, undefined, undefined, undefined, undefined, undefined, 1_800);
+    // until this test releases it after the third PTY submission (see fixture).
+    const f = await fixture(true, 'ordered', false, undefined, undefined, undefined, undefined, undefined, undefined, true);
     f.child.send({ type: 'message', content: 'original ask', turnId: 'om_first' } satisfies DaemonToWorker);
     await f.wait(() => rows(f.submissions).length === 2, 'earlier available backup');
     expect(rows(f.launches).map(row => row.model)).toEqual(['core', 'backup']);
@@ -61,17 +73,19 @@ describe("TraeX auto-model capacity policy real Worker and PTY", () => {
     expect(rows(f.launches)[2].args).toContain('model_backend_variant="max"');
     expect(rows(f.submissions).filter(row => row.text.startsWith('next ask'))).toHaveLength(0);
     expect(rows(f.submissions).filter(row => row.text.startsWith('original ask'))).toHaveLength(1);
-    // The switch notice travels on the worker IPC channel, the submission on
-    // the PTY channel: submissions===3 does not imply both notices arrived.
-    // Wait on the SAME channel we assert (loaded CI runners otherwise see 1);
-    // this test injects a worker-side delay on the 2nd notice via
-    // delaySecondModelOrderNoticeMs to make that ordering deterministic.
+    const capacitySwitchNotices = () => f.messages.filter(message => message.type === 'user_notify'
+      && message.message.includes(modelOrderNoticeFragment));
+    // The switch notice travels on worker IPC while the submission travels on
+    // the PTY. The fixture still holds the second notice here, proving that
+    // submissions===3 does not imply both notices arrived; release it only now,
+    // then wait on the SAME channel we assert. No fixed-delay race remains.
+    expect(capacitySwitchNotices()).toHaveLength(1);
+    f.releaseSecondModelOrderNotice();
     await f.wait(
-      () => f.messages.filter(message => message.type === 'user_notify'
-        && message.message.includes(modelOrderNoticeFragment)).length === 2,
+      () => capacitySwitchNotices().length === 2,
       'both capacity-switch notices (core→backup, backup→last)',
     );
-    expect(f.messages.filter(message => message.type === 'user_notify' && message.message.includes(modelOrderNoticeFragment))).toHaveLength(2);
+    expect(capacitySwitchNotices()).toHaveLength(2);
     for (const launch of rows(f.launches)) {
       expect(launch.args[0]).toBe('resume');
       expect(launch.args.at(-1)).toBe(f.nativeId);

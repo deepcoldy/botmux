@@ -11,6 +11,7 @@ import { applyLoginShellPathShim, findRealToolBinary, sessionIdentityDataDir, se
 import { resolveEntrySpawn } from './self-spawn.js';
 import { headlessChatId, isHeadlessId } from '../services/headless-session-store.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
+import { clearOwnerReadTurnDelegations } from './owner-read-delegation.js';
 import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from './lark-document-budget.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import type { ProtectedLoopbackService } from './protected-http-egress-host.js';
@@ -205,6 +206,8 @@ export function cleanupLarkToolBinding(dataDir: string, sessionId: string): void
     rmSync(join(sessionIdentityDataDir(rootDir, sessionId), 'lark-config'), { recursive: true, force: true });
     clearLarkToolDelegations(dataDir, sessionId);
     clearLarkToolDelegations(rootDir, sessionId);
+    clearOwnerReadTurnDelegations(dataDir, sessionId);
+    clearOwnerReadTurnDelegations(rootDir, sessionId);
     const binDir = sessionIdentityBinDir(rootDir, sessionId);
     const wrapperPath = join(binDir, 'lark-cli');
     try {

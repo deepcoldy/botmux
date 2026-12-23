@@ -41,6 +41,11 @@ export const PROVIDER_RECOVERY_MAX_WAIT_MINUTES_CACHE_1H = 55;
 export const PROVIDER_RECOVERY_MAX_WAIT_MINUTES_DEFAULT = 15;
 export const PROVIDER_RECOVERY_MAX_WAIT_MINUTES_MAX = 240;
 
+/** CLIs that participate in window-paced `providerRecovery` (`[BOTMUX_RECOVERY]`). */
+export function isProviderRecoveryCli(cliId: string | undefined): boolean {
+  return cliId === 'claude-code' || cliId === 'antigravity';
+}
+
 const KEYS = new Set(['enabled', 'maxWaitMinutes']);
 
 /** Strict normalizer for writes (Dashboard PUT, `/config set`, bots.json

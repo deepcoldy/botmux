@@ -36,23 +36,39 @@ export const interruptionNotices = (messages: WorkerToDaemon[]) => messages.filt
       cliName: lookupCliDisplayName('traex') ?? 'CLI', noteDelivered,
     })));
 
-// Structural match for the capacity-switch notices, not a hard-coded copy line:
-// take a placeholder-free literal shared by both the initial and backup switch
-// zh templates (the test worker runs with the default zh locale). A copy edit
-// in zh.ts then moves this fragment, the assertion and the worker-side delay
-// hook together, so the hook can never silently stop matching.
-const capacitySwitchTemplate = zhMessages['worker.traex_auto_model.capacity_switch_with_load'];
-const backupSwitchTemplate = zhMessages['worker.traex_auto_model.queued_backup_with_load'];
-export const modelOrderNoticeFragment = backupSwitchTemplate
-  .split(/\{[^}]*\}/).map(part => part.trim())
-  .filter(part => part.length >= 4 && capacitySwitchTemplate.includes(part))
-  .sort((a, b) => b.length - a.length)[0];
-// Fail at module load with an actionable message if the templates diverge so no
-// shared literal remains: otherwise the value would silently be undefined,
-// the worker delay hook would never match, and the regression would only show
-// up as a confusing notice-count timeout deep inside the test.
+// Structural match for both capacity-switch notices, with OR without load.
+// Production legitimately falls back to the no-load template when a model-load
+// reply loses the startup race. Derive the longest shared literal across all
+// four templates (including substrings of literal runs, since their prefixes
+// differ), rather than matching only the two `_with_load` variants. A copy edit
+// moves the assertion and the worker-side hold hook together.
+const capacityNoticeTemplates = [
+  zhMessages['worker.traex_auto_model.capacity_switch'],
+  zhMessages['worker.traex_auto_model.capacity_switch_with_load'],
+  zhMessages['worker.traex_auto_model.queued_backup'],
+  zhMessages['worker.traex_auto_model.queued_backup_with_load'],
+] as const;
+
+function longestSharedLiteral(templates: readonly string[]): string {
+  const [source, ...others] = templates;
+  let longest = '';
+  for (const run of source!.split(/\{[^}]*\}/)) {
+    for (let start = 0; start < run.length; start++) {
+      for (let end = run.length; end > start + 3; end--) {
+        const candidate = run.slice(start, end).trim();
+        if (candidate.length <= longest.length) continue;
+        if (others.every(template => template.includes(candidate))) longest = candidate;
+      }
+    }
+  }
+  return longest;
+}
+
+export const modelOrderNoticeFragment = longestSharedLiteral(capacityNoticeTemplates);
+// Fail at module load if the four templates diverge so the hold hook cannot
+// silently stop matching and turn the regression into a notice-count timeout.
 if (!modelOrderNoticeFragment) {
-  throw new Error('capacity_switch_with_load and queued_backup_with_load share no >=4-char literal fragment to match');
+  throw new Error('capacity switch templates (with and without load) share no >=4-char literal fragment');
 }
 
 export const children: ChildProcess[] = [];
@@ -186,7 +202,7 @@ export function rows(path: string): any[] {
 export async function fixture(enabled: boolean, loadData: false | 'busy' | 'ordered' = false, reselectPerTurn = false,
   rpcPolicy?: { override?: boolean; global: boolean }, restoreWithoutBanner = false, startupExtraArgs?: string,
   freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue' | 'gated-first-queue' | 'delayed-first-rollout', terminalDelayMs = 0,
-  delaySecondModelOrderNoticeMs = 0, exitFirstReplacement = false, holdPreferredSuccessor = false,
+  holdSecondModelOrderNotice = false, exitFirstReplacement = false, holdPreferredSuccessor = false,
   quota?: { code: string; message?: string; trigger?: 'quota' | 'capacity'; queueModels?: string[];
     modelErrors?: Record<string, { codex_error_info: string; message?: string }>;
     exhaustLast?: boolean; initial?: boolean; blocked?: boolean; effort?: 'high' },
@@ -218,6 +234,7 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   const rpcRequests = join(root, 'catalog-requests.jsonl');
   const poolConfigPath = join(root, 'pool-config.json');
   const release = join(root, 'release');
+  const secondModelOrderNoticeRelease = join(root, 'second-model-order-notice.release');
   const terminalFenceRelease = join(root, 'terminal-fence-release');
   const capacityPaint = join(root, 'capacity-paint');
   const dequeued = join(root, 'dequeued.jsonl');
@@ -583,14 +600,13 @@ setInterval(() => {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any,
   };
   let entry = modules.path('worker.ts');
-  if (!binary && (activityMode || delaySecondModelOrderNoticeMs > 0)) {
+  if (!binary && (activityMode || holdSecondModelOrderNotice)) {
     // Test-only worker bootstrap, generated into the fixture's cleaned root.
     // - activityMode: heartbeats + capture timing for admission measurements;
-    // - delaySecondModelOrderNoticeMs: delay the worker-side send of the 2nd
-    //   capacity-switch notice, reproducing IPC/backpressure delivery lag. The
-    //   notice rides the worker IPC channel while the relaunched CLI's
-    //   submission rides the PTY channel; the notice leads the 3rd submission
-    //   by only a few seconds locally, so 4s reliably inverts their arrival.
+    // - holdSecondModelOrderNotice: hold the worker-side send of the 2nd
+    //   capacity-switch notice until the test releases it after observing the
+    //   third PTY submission. This proves cross-channel ordering with an
+    //   explicit barrier rather than a scheduler-dependent fixed delay.
     const tmuxImport = JSON.stringify(pathToFileURL(modules.path('adapters/backend/tmux-pipe-backend.ts')).href);
     const workerImport = JSON.stringify(pathToFileURL(modules.path('worker.ts')).href);
     const heartbeatProbe = activityMode ? `
@@ -630,8 +646,10 @@ TerminalFenceBackend.prototype.captureViewport = function () {
   return terminalFenceCapture.call(this);
 };
 ` : '';
-    const delayedNoticeSend = delaySecondModelOrderNoticeMs > 0 ? `
+    const delayedNoticeSend = holdSecondModelOrderNotice ? `
+const { existsSync: __secondNoticeReleaseExists } = await import('node:fs');
 const __modelOrderNoticeFragment = ${JSON.stringify(modelOrderNoticeFragment)};
+const __secondNoticeReleasePath = ${JSON.stringify(secondModelOrderNoticeRelease)};
 let __modelOrderNotices = 0;
 const __realSend = process.send?.bind(process);
 if (__realSend) process.send = function (msg, callback) {
@@ -639,7 +657,11 @@ if (__realSend) process.send = function (msg, callback) {
     && msg.message.includes(__modelOrderNoticeFragment)) {
     __modelOrderNotices++;
     if (__modelOrderNotices === 2) {
-      setTimeout(() => __realSend(msg, callback), ${delaySecondModelOrderNoticeMs});
+      const releaseTimer = setInterval(() => {
+        if (!__secondNoticeReleaseExists(__secondNoticeReleasePath)) return;
+        clearInterval(releaseTimer);
+        __realSend(msg, callback);
+      }, 10);
       return true;
     }
   }
@@ -720,6 +742,7 @@ if (__realSend) process.send = function (msg, callback) {
       lastScreens: messages.filter((message): message is Extract<WorkerToDaemon, { type: 'screen_update' }> => message.type === 'screen_update')
         .slice(-3).map(message => ({ status: message.status, turnId: message.turnId, content: message.content.slice(0, 160) })),
       hostErrors: hostErrors.map(String),
+      notices: messages.filter(message => message.type === 'user_notify'),
       submissions: rows(submissions),
     };
     throw new Error(`timeout: ${description}\n${JSON.stringify(state)}\n${logs.join('')}`);
@@ -779,5 +802,6 @@ if (__realSend) process.send = function (msg, callback) {
     child.send(message);
   };
   return { child, spawnWorker, messages, wait, submissions, launches, release, terminalFenceRelease, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
+    releaseSecondModelOrderNotice: () => writeFileSync(secondModelOrderNoticeRelease, 'go'),
     sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root };
 }

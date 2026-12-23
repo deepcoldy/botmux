@@ -35,10 +35,11 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
   const repliedTexts: Array<{ targetMessageId: string; text: string; replyInThread?: boolean; messageId: string }> = [];
   const repliedCards: Array<{ targetMessageId: string; cardJson: string; replyInThread?: boolean; messageId: string }> = [];
-  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string; workingDir?: string; resumeSessionId?: string }> = [];
+  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string; workingDir?: string; resumeSessionId?: string; ownerReadDelegation?: SuperAgentWorkerDeliverPayload['ownerReadDelegation'] }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
   const ownerNotices: string[] = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
+  const ownerReadMintInputs: Array<Parameters<NonNullable<Parameters<typeof createSuperAgentService>[0]['mintOwnerReadDelegation']>>[0]> = [];
   const routerCallbacks: SuperAgentRouterCallbackPayload[] = [];
   const workerSessionByThread = new Map<string, string>();
   const createdGroups: Array<{ name: string; workerAppId: string; ownerOpenId?: string; chatMode?: 'group' | 'topic'; chatId: string }> = [];
@@ -153,6 +154,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
         ownerOpenId: input.ownerOpenId,
         workingDir: input.workingDir,
         resumeSessionId: input.resumeSessionId,
+        ownerReadDelegation: input.ownerReadDelegation,
       });
       const threadKey = input.threadRootId ?? `chat:${input.chatId}`;
       const existingSessionId = workerSessionByThread.get(threadKey);
@@ -176,6 +178,21 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     deliverPeerWorkerTurn: async (targetAppId, payload) => {
       peerDeliveries.push({ targetAppId, payload });
       return { ok: true, sessionId: payload.workerSessionId ?? `sess_peer_${peerDeliveries.length}` };
+    },
+    mintOwnerReadDelegation: async input => {
+      ownerReadMintInputs.push(input);
+      if (input.requesterOpenId !== 'ou_owner') return undefined;
+      return {
+        payload: {
+          domain: 'botmux.superagent-owner-read.v1', routerAppId: 'cli_router',
+          ...(input.routerSessionId ? { routerSessionId: input.routerSessionId } : {}),
+          routerTurnId: input.routerTurnId, ticketId: input.ticketId, turnId: input.turnId,
+          workerAppId: input.workerAppId, workerChatId: input.workerChatId,
+          ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+          requesterUnionId: 'on_owner', issuedAt: 10_000,
+        },
+        signature: 'test-signature',
+      };
     },
     forwardRouterCallback: async (_routerAppId, payload) => {
       routerCallbacks.push(payload);
@@ -201,6 +218,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     localRouterTurns,
     ownerNotices,
     peerDeliveries,
+    ownerReadMintInputs,
     routerCallbacks,
     createdGroups,
     setNow: (ms: number) => { currentNow = ms; },
@@ -454,6 +472,60 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         isSlashCommand: true,
       });
       expect(slash).toEqual({ handled: false, decision: { kind: 'bypass_command' } });
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('同 app 本地 Worker 也按真实请求人签发 Owner 委派，同时保留旧 owner-fallback 输入', async () => {
+    const h = setupHarness();
+    try {
+      for (const callerOpenId of ['ou_owner', 'ou_other']) {
+        await h.service.handleCli(
+          { action: 'route', isNew: true, title: `本地任务 ${callerOpenId}`, brief: '验证实际请求人', workerAppId: 'cli_router' },
+          { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+            ownerOpenId: 'ou_router_scoped_id', callerOpenId },
+        );
+      }
+      expect(h.peerDeliveries).toHaveLength(0);
+      expect(h.ownerReadMintInputs.map(input => input.requesterOpenId)).toEqual(['ou_owner', 'ou_other']);
+      expect(h.localWorkerTurns[0].ownerReadDelegation?.payload).toMatchObject({
+        workerAppId: 'cli_router', turnId: h.localWorkerTurns[0].turnId,
+      });
+      expect(h.localWorkerTurns[1].ownerReadDelegation).toBeUndefined();
+      // The new proof does not rewrite the legacy owner-fallback identity field.
+      expect(h.localWorkerTurns.map(turn => turn.ownerOpenId)).toEqual(['ou_router_scoped_id', 'ou_router_scoped_id']);
+    } finally { h.service.close(); }
+  });
+
+  it('跨 Bot 派发只为 Owner 请求签发并携带 Owner 只读委派，非 Owner 不带', async () => {
+    const h = setupHarness();
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'Owner 跨 Bot 任务', brief: '读 Owner 私聊', workerAppId: 'cli_fe_worker' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+          ownerOpenId: 'ou_router_scoped_id', callerOpenId: 'ou_owner' },
+      );
+      expect(h.peerDeliveries).toHaveLength(1);
+      const ownerPayload = h.peerDeliveries[0].payload;
+      expect(ownerPayload.ownerReadDelegation?.payload).toMatchObject({
+        ticketId: ownerPayload.ticketId, turnId: ownerPayload.turnId,
+        workerAppId: 'cli_fe_worker', workerChatId: ownerPayload.workerChatId,
+        ...(ownerPayload.workerThreadRoot ? { workerThreadRoot: ownerPayload.workerThreadRoot } : {}),
+      });
+      expect(h.ownerReadMintInputs[0]).toMatchObject({ requesterOpenId: 'ou_owner',
+        routerSessionId: 'sess_r', ticketId: ownerPayload.ticketId, turnId: ownerPayload.turnId });
+      // Cross-app delivery still never carries the Router app's open_id.
+      expect(ownerPayload.ownerOpenId).toBeUndefined();
+
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '非 Owner 跨 Bot 任务', brief: '不应获得 Owner 委派', workerAppId: 'cli_fe_worker' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+          ownerOpenId: 'ou_router_scoped_id', callerOpenId: 'ou_other' },
+      );
+      expect(h.peerDeliveries).toHaveLength(2);
+      expect(h.peerDeliveries[1].payload.ownerReadDelegation).toBeUndefined();
+      expect(h.ownerReadMintInputs[1]).toMatchObject({ requesterOpenId: 'ou_other' });
     } finally {
       h.service.close();
     }
