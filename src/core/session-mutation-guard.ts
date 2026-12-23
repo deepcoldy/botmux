@@ -110,6 +110,7 @@ export type SessionMutationBlockAction =
   | 'switch_working_dir'
   | 'switch_repo'
   | 'switch_native_thread'
+  | 'switch_antigravity_shared'
   | 'adopt_external'
   | 'import_external';
 
@@ -118,6 +119,7 @@ const ACTION_CLAUSES: Record<SessionMutationBlockAction, { verb: string; close: 
   switch_working_dir: { verb: '暂不能切换工作目录', close: '关闭会话' },
   switch_repo: { verb: '暂不能切换仓库', close: '关闭会话' },
   switch_native_thread: { verb: '不能切换原生 thread', close: '先关闭会话' },
+  switch_antigravity_shared: { verb: '不能切换 Antigravity 共享对话', close: '先关闭会话' },
   adopt_external: { verb: '不能切换到外部会话', close: '先关闭会话' },
   import_external: { verb: '不能导入外部会话', close: '先关闭会话' },
 };
@@ -192,7 +194,7 @@ export function sessionMutationBlockedMessage(
 ): string {
   const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
   if (
-    (action === 'switch_native_thread' || action === 'adopt_external' || action === 'import_external')
+    (action === 'switch_native_thread' || action === 'switch_antigravity_shared' || action === 'adopt_external' || action === 'import_external')
     && session.antigravitySharedOpening?.phase === 'creating'
   ) {
     const { verb, close } = ACTION_CLAUSES[action];

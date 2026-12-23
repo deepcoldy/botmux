@@ -217,6 +217,25 @@ function mutateDurableRow(sessionId: string, mutate: (row: Session) => void) {
 }
 
 describe('Antigravity shared /adopt durable admission', () => {
+  it.each([
+    ['queued', (ds: DaemonSession) => { ds.session.queued = true; }, '排队中的待办消息'],
+    ['creating', (ds: DaemonSession) => {
+      ds.session.antigravitySharedOpening = { phase: 'creating' } as Session['antigravitySharedOpening'];
+    }, '待对账'],
+  ])('names the blocking owner when %s refuses the takeover', async (_name, block, wording) => {
+    const input = fixture();
+    block(input.ds);
+    const sent: string[] = [];
+    input.deps.sessionReply = vi.fn(async (_rootId, content) => { sent.push(content); return 'om_test_reply'; });
+
+    await startAntigravitySharedConversationSession(conversation, input.ds, input.deps, APP_ID, sourceBinding);
+
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain(wording);
+    expect(sent[0]).toContain('不能切换 Antigravity 共享对话');
+  });
+
   it('restores the complete original row and reports start_failed when fork throws after the first commit', async () => {
     const input = fixture();
     vi.mocked(forkWorker).mockImplementation(() => { throw new Error('controlled fork throw'); });

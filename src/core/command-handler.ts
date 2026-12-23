@@ -10590,7 +10590,11 @@ export async function startAntigravitySharedConversationSession(
     );
     if (!current || current !== ds) return { status: 'gone' as const };
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
-      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+      return {
+        status: 'pending' as const,
+        anchor: sessionAnchorId(current),
+        message: sessionMutationBlockedMessage(current, 'switch_antigravity_shared'),
+      };
     }
     if (
       current.session.sharedServer
@@ -10797,7 +10801,7 @@ export async function startAntigravitySharedConversationSession(
     return;
   }
   if (switched.status === 'pending') {
-    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.pending_mutation', undefined, loc));
+    await sessionReply(switched.anchor, switched.message);
     return;
   }
   if (switched.status === 'source_changed') {
