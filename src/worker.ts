@@ -27950,7 +27950,7 @@ function noteTraexProcessFileSource(pid: number): void {
  *  remembers the sid so the 1s poller can keep retrying. */
 function codexBridgeNotifyCliSessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; transcriptFloorOffset?: number } = {},
 ): void {
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
@@ -28190,7 +28190,11 @@ function codexBridgeNotifyCliSessionId(
         emitReadyCodexTurns();
         codexBridgeDetachFile();
         codexBridgePendingSessionId = undefined;
-        codexBridgeAttach(next, 'fresh-empty');
+        // A v1→v2 rebuilt log already contains pre-migration turns before the
+        // write floor proven by writeInput. Start fresh-empty at that floor so
+        // history is never replayed into the current Lark turn; without a floor
+        // (non-write observers) keep the historical from-zero attach.
+        codexBridgeAttach(next, 'fresh-empty', options.transcriptFloorOffset);
       }
     }
     if (!structuredBridgeIs('antigravity')) return;
@@ -33508,6 +33512,7 @@ async function writeAdoptMessage(
           adoptRotationStartMs: inputDeliveryEvidence.writeStartedAtMs({
             turnId, dispatchAttempt, cliGeneration: cliSpawnGeneration,
           }),
+          transcriptFloorOffset: result.transcriptFloorOffset,
         });
       }
       if (result?.submitted === true && adoptStructuredBridgeTurnId) {
@@ -46958,7 +46963,9 @@ async function flushPending(): Promise<void> {
           // First successful Codex submit also reveals the rollout path.
           // Late-attach now so subsequent assistant_final events get
           // attributed to this turn.
-          if (codexBridgeActive) codexBridgeNotifyCliSessionId(result.cliSessionId);
+          if (codexBridgeActive) codexBridgeNotifyCliSessionId(result.cliSessionId, {
+            transcriptFloorOffset: result.transcriptFloorOffset,
+          });
         }
       } else if (result?.unprovenCliSessionId && codexBridgeActive) {
         codexBridgeNoteUnprovenCliSessionId(result.unprovenCliSessionId, {

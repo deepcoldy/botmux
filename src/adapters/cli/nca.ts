@@ -186,11 +186,16 @@ async function writeNcaInput(pty: PtyHandle, content: string): ReturnType<CliAda
   if (!pid) return;
   // NCA keeps the previous writer open after /new. Only a newly admitted
   // copy of this input identifies the writer that actually received it.
-  const recheck = (): false | { submitted: true; cliSessionId: string } => {
+  // The pre-submit byte size is also the deterministic live floor: a rebuilt
+  // session.v2.jsonl carries pre-migration turns before this offset, and the
+  // worker's path switch must not replay them into the current Lark turn.
+  const recheck = (): false | { submitted: true; cliSessionId: string; transcriptFloorOffset: number } => {
     const matches = findOwnedNcaTranscripts(pid).filter(({ path }) =>
       drainNcaTranscript(path, offsets.get(path) ?? 0).events.some(event =>
         event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText));
-    return matches.length === 1 ? { submitted: true, cliSessionId: matches[0].id } : false;
+    return matches.length === 1
+      ? { submitted: true, cliSessionId: matches[0].id, transcriptFloorOffset: offsets.get(matches[0].path) ?? 0 }
+      : false;
   };
   for (let attempt = 0; attempt < 5; attempt++) {
     const result = recheck();

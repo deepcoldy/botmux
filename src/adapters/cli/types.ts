@@ -78,6 +78,11 @@ export interface PtyHandle {
 export type SubmitRecheckResult = boolean | {
   submitted: boolean;
   cliSessionId?: string;
+  /** Byte offset in the matched transcript path immediately BEFORE this
+   *  submit's bytes were appended. Adapters whose log can contain rebuilt
+   *  history (e.g. NCA v1→v2 migration) use this as a deterministic attach
+   *  floor so a path switch never replays pre-live turns into the queue. */
+  transcriptFloorOffset?: number;
   /** Positive native ownership of the matched record (see the Codex adapter).
    *  Absent means "submitted, but not proven to be THIS pane's conversation". */
   ownershipProven?: boolean;
@@ -785,6 +790,10 @@ export interface CliAdapter {
   ): Promise<void | {
     submitted: boolean;
     cliSessionId?: string;
+    /** Byte offset in the matched transcript immediately before this submit's
+     *  bytes; lets a rebuilt-log path switch skip pre-live history. See
+     *  SubmitRecheckResult.transcriptFloorOffset. */
+    transcriptFloorOffset?: number;
     /** Positive native ownership of the submit evidence; see SubmitRecheckResult. */
     ownershipProven?: boolean;
     /** Not-yet-owned session id candidate; see SubmitRecheckResult. */

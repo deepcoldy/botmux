@@ -325,7 +325,60 @@ describe('NCA local CLI adapter', () => {
         write: vi.fn(),
         sendSpecialKeys: () => appendFileSync(join(dirs[1], 'session.jsonl'), input(rotatedId)),
       }, text);
-      expect(result).toEqual({ submitted: true, cliSessionId: rotatedId });
+      expect(result).toEqual({ submitted: true, cliSessionId: rotatedId, transcriptFloorOffset: 0 });
+    } finally {
+      probe.mockRestore();
+      children.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('captures the pre-write byte floor of a rebuilt v2 log so the switch skips old history', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-nca-v2-floor-'));
+    const dir = join(root, 'v3', 'sessions', NATIVE_ID);
+    const v2 = join(dir, 'session.v2.jsonl');
+    const text = 'new turn text';
+    const probe = vi.spyOn(processOpenFiles, 'listProcessOpenFiles');
+    const children = vi.spyOn(sessionDiscovery, 'snapshotChildPids').mockReturnValue(() => []);
+    const v2Record = (seq: number, type: string, data: object, extra: object = {}) => JSON.stringify({
+      version: 2, seq, recorded_at: Date.now() - 60_000, session: NATIVE_ID, id: `e-${seq}`,
+      commit_group: 'g-old', event: { type, data }, ...extra,
+    }) + '\n';
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'session.jsonl'), JSON.stringify({ version: 1, session: NATIVE_ID }) + '\n');
+      // Valid rebuilt header group (seq 1..3) plus an old committed turn group.
+      const header = [
+        JSON.stringify({ version: 2, seq: 1, recorded_at: Date.now() - 120_000, session: NATIVE_ID, id: 'h1', commit_group: 'gH', event: { type: 'session/created', data: {} } }),
+        JSON.stringify({ version: 2, seq: 2, recorded_at: Date.now() - 120_000, session: NATIVE_ID, id: 'h2', commit_group: 'gH', event: { type: 'legacy/rebuilt', data: {} } }),
+        JSON.stringify({ version: 2, seq: 3, recorded_at: Date.now() - 120_000, session: NATIVE_ID, id: 'gH', event: { type: 'commit/group', data: { first_seq: 1, count: 2 } } }),
+      ].join('\n') + '\n';
+      const oldGroup = v2Record(4, 'turn/end', { turn: 'T-old', status: 'completed' })
+        + JSON.stringify({ version: 2, seq: 5, recorded_at: Date.now() - 60_000, session: NATIVE_ID, id: 'g-old', event: { type: 'commit/group', data: { first_seq: 4, count: 1 } } }) + '\n';
+      const oldContent = header + oldGroup;
+      writeFileSync(v2, oldContent);
+      const floor = Buffer.byteLength(oldContent, 'utf8');
+      probe.mockReturnValue([join(dir, 'writer.lock')]);
+      const newGroup = () => {
+        const at = Date.now();
+        const rows = [
+          JSON.stringify({ version: 2, seq: 10, recorded_at: at, session: NATIVE_ID, id: 'n1', commit_group: 'g-new', event: { type: 'message/added', data: { surface: { type: 'main' }, message: { id: 'm-new', role: 'user', source: { kind: 'user', form: 'text' }, content: [{ type: 'text', text }] } } } }),
+          JSON.stringify({ version: 2, seq: 11, recorded_at: at, session: NATIVE_ID, id: 'n2', commit_group: 'g-new', event: { type: 'input/admitted', data: { message: 'm-new' } } }),
+        ].join('\n') + '\n';
+        const marker = JSON.stringify({ version: 2, seq: 12, recorded_at: at, session: NATIVE_ID, id: 'g-new', event: { type: 'commit/group', data: { first_seq: 10, count: 2 } } }) + '\n';
+        return rows + marker;
+      };
+      const adapter = createCliAdapterSync('nca');
+      const result = await adapter.writeInput({
+        cliPid: 123,
+        write: vi.fn(),
+        sendBracketedPaste: vi.fn(),
+        sendSpecialKeys: () => appendFileSync(v2, newGroup()),
+      }, text);
+      expect(result?.submitted).toBe(true);
+      expect(result?.cliSessionId).toBe(NATIVE_ID);
+      expect(result?.transcriptFloorOffset).toBe(floor);
+      expect(floor).toBeGreaterThan(0);
     } finally {
       probe.mockRestore();
       children.mockRestore();
@@ -394,7 +447,7 @@ describe('NCA local CLI adapter', () => {
       expect(result?.submitted).toBe(false);
       expect(await result?.recheck?.()).toBe(false);
       appendFileSync(transcript, record(Date.now()));
-      expect(await result?.recheck?.()).toEqual({ submitted: true, cliSessionId: NATIVE_ID });
+      expect(await result?.recheck?.()).toEqual({ submitted: true, cliSessionId: NATIVE_ID, transcriptFloorOffset: 0 });
       expect(enter).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllEnvs();
