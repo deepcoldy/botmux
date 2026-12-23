@@ -14,57 +14,53 @@ export interface ClaudeFolderTrustContext {
   phase: 'initial' | 'postDown';
 }
 
-export interface ClaudeFolderTrustInspection {
-  action: 'enter' | 'down';
-  home: boolean;
-}
+/**
+ * Classification of the authoritative viewport. The worker acts on the kind:
+ * - action: a key is authorised (enter / down), with the verified HOME flag.
+ * - wait:   the matching dialog is still rendering / still shows No after Down;
+ *           the caller may re-capture within a bounded window without losing phase.
+ * - hold:   the matching dialog is in a state policy refuses to act on (an
+ *           operator-selected early Yes on the HOME form, or a selected No on
+ *           the legacy layout); stop and leave it to the operator.
+ * - absent: the viewport is not the exact expected dialog (wrong folder, more
+ *           than one title, mixed frames, ambiguous rows); fail closed and reset.
+ */
+export type ClaudeFolderTrustOutcome =
+  | { kind: 'action'; action: 'enter' | 'down'; home: boolean }
+  | { kind: 'wait' }
+  | { kind: 'hold' }
+  | { kind: 'absent' };
 
 const CLAUDE_LEGACY_TITLE = /^[ \t│┃]*Quick safety check: Is this a project you created or one you trust\?[ \t]*$/;
 const CLAUDE_NEW_TITLE = /^[ \t│┃]*Trust this folder\?[ \t]*$/;
 const OPTION_ROW = /^[ \t│┃]*(❯)?[ \t]*(?:\d+[.)][ \t]*)?(Yes, I trust this folder|No, exit)[ \t]*$/;
 
-interface OptionRows {
-  yes: number;
-  no: number;
-  selectedYes: number;
-  selectedNo: number;
+type TitleKind = 'legacy' | 'new';
+
+function titleKind(line: string): TitleKind | null {
+  if (CLAUDE_NEW_TITLE.test(line)) return 'new';
+  if (CLAUDE_LEGACY_TITLE.test(line)) return 'legacy';
+  return null;
 }
 
-/** Locate exactly one Yes/No pair in the authoritative viewport. Multiple
- *  frames or multiple highlighted rows are ambiguous and therefore unsafe. */
-function optionRows(lines: readonly string[]): OptionRows | null {
-  const yes: number[] = [];
-  const no: number[] = [];
-  const selectedYes: number[] = [];
-  const selectedNo: number[] = [];
+interface OptionRows {
+  yes: number[];
+  no: number[];
+  selectedYes: number[];
+  selectedNo: number[];
+}
+
+/** Collect Yes/No rows within ONE dialog region (lines after its title). */
+function optionRows(lines: readonly string[]): OptionRows {
+  const rows: OptionRows = { yes: [], no: [], selectedYes: [], selectedNo: [] };
   for (const [index, line] of lines.entries()) {
     const match = OPTION_ROW.exec(line);
     if (!match) continue;
-    const target = match[2] === 'Yes, I trust this folder' ? yes : no;
-    target.push(index);
-    if (match[1]) (target === yes ? selectedYes : selectedNo).push(index);
+    const isYes = match[2] === 'Yes, I trust this folder';
+    (isYes ? rows.yes : rows.no).push(index);
+    if (match[1]) (isYes ? rows.selectedYes : rows.selectedNo).push(index);
   }
-  if (yes.length !== 1 || no.length !== 1 || selectedYes.length + selectedNo.length > 1) return null;
-  return {
-    yes: yes[0]!,
-    no: no[0]!,
-    selectedYes: selectedYes[0] ?? -1,
-    selectedNo: selectedNo[0] ?? -1,
-  };
-}
-
-function dialogShape(lines: readonly string[]): { folder: string; newTitle: boolean } | null {
-  for (const [index, line] of lines.entries()) {
-    const newTitle = CLAUDE_NEW_TITLE.test(line);
-    if (!newTitle && !CLAUDE_LEGACY_TITLE.test(line)) continue;
-    // Claude prints the asked-about folder on the first non-empty line after
-    // the question. A wrapped/truncated path does not compare equal and thus
-    // fails closed instead of authorising a key from an unverified folder.
-    const folderLine = lines.slice(index + 1).find(candidate => candidate.trim());
-    if (!folderLine) return null;
-    return { folder: folderLine.trim(), newTitle };
-  }
-  return null;
+  return rows;
 }
 
 /**
@@ -72,41 +68,77 @@ function dialogShape(lines: readonly string[]): { folder: string; newTitle: bool
  * Code's folder-trust dialog. PTY chunks only arm a delayed check; they never
  * authorise input themselves. Folder identity comes from the actual launch cwd
  * and HOME, not from the "This is your home folder" line (absent in real builds
- * such as 2.1.357). Every other shape fails closed.
+ * such as 2.1.357). Every shape that cannot be bound to a single coherent dialog
+ * fails closed as `absent`.
  */
 export function inspectClaudeFolderTrustDialog(
   rawScreen: string,
   context: ClaudeFolderTrustContext,
-): ClaudeFolderTrustInspection | null {
+): ClaudeFolderTrustOutcome {
   const screen = stripAnsiScreenText(rawScreen ?? '');
-  if (!screen || !context.workingDir || !context.homeDir) return null;
+  if (!screen || !context.workingDir || !context.homeDir) return { kind: 'absent' };
   const lines = screen.split(/\r?\n/);
-  const shape = dialogShape(lines);
-  if (!shape || shape.folder !== context.workingDir) return null;
-  const rows = optionRows(lines);
-  if (!rows) return null;
+
+  // A viewport may contain at most one trust title. Two titles means two frames
+  // stitched together (or a residual title plus the live dialog): never authorise.
+  const titles: { index: number; kind: TitleKind }[] = [];
+  lines.forEach((line, index) => {
+    const kind = titleKind(line);
+    if (kind) titles.push({ index, kind });
+  });
+  if (titles.length !== 1) return { kind: 'absent' };
+  const titleIndex = titles[0]!.index;
+  const newTitle = titles[0]!.kind === 'new';
+
+  // Claude prints the asked-about folder on the first non-empty line after the
+  // question. A wrapped/truncated path does not compare equal and fails closed.
+  const folderLine = lines.slice(titleIndex + 1).find(candidate => candidate.trim());
+  if (!folderLine) return { kind: 'absent' };
+  if (folderLine.trim() !== context.workingDir) return { kind: 'absent' };
+
+  // Bind the option rows to THIS title's tail so a title/folder from one frame
+  // cannot be combined with options from another directory's frame.
+  const rows = optionRows(lines.slice(titleIndex + 1));
   const home = context.workingDir === context.homeDir;
 
-  if (context.phase === 'postDown') {
-    // The post-Down capture must prove Yes is highlighted on this exact folder
-    // and title. The reversed No-first form is not HOME-specific in 2.1.357.
-    return shape.newTitle && rows.selectedYes === rows.yes
-      ? { action: 'enter', home }
-      : null;
+  // Ambiguous multiplicity (two of a label, or two highlighted rows) is unsafe.
+  if (rows.yes.length > 1 || rows.no.length > 1
+    || rows.selectedYes.length + rows.selectedNo.length > 1) {
+    return { kind: 'absent' };
   }
-  if (rows.selectedYes === rows.yes) {
-    // The legacy dialog keeps its original default-Yes behaviour. The new HOME
-    // form is different: an early Yes may be the operator's own move, so only a
-    // selection verified after our Down can authorise Enter.
-    if (home && shape.newTitle) return null;
-    return { action: 'enter', home };
+  // A partially rendered dialog (one label not painted yet) is worth re-capturing.
+  if (rows.yes.length !== 1 || rows.no.length !== 1) return { kind: 'wait' };
+
+  const yes = rows.yes[0]!;
+  const no = rows.no[0]!;
+  const selectedYes = rows.selectedYes[0] ?? -1;
+  const selectedNo = rows.selectedNo[0] ?? -1;
+  const reversedNoFirst = newTitle && selectedNo === no && no + 1 === yes;
+
+  if (selectedYes === yes) {
+    // Post-Down capture proving Yes is highlighted on the same new dialog authorises Enter.
+    if (context.phase === 'postDown') {
+      return newTitle
+        ? { kind: 'action', action: 'enter', home }
+        : { kind: 'absent' };
+    }
+    // The new HOME form defaults to No; an early Yes before our Down may be the
+    // operator's own move, so it must not unlock the initial Enter.
+    if (home && newTitle) return { kind: 'hold' };
+    return { kind: 'action', action: 'enter', home };
   }
-  // Claude Code 2.1.357 renders the new "Trust this folder?" form with "No,
-  // exit" first and highlighted for every folder (empty dir, git repo and $HOME
-  // alike). The adjacency + selection guards identify that reversed shape, so
-  // HOME identity is not what authorises the Down; the post-Down Yes recheck is.
-  if (shape.newTitle && rows.selectedNo === rows.no && rows.no + 1 === rows.yes) {
-    return { action: 'down', home };
+
+  if (selectedNo === no) {
+    if (context.phase === 'postDown') {
+      // Our Down has not moved the highlight to Yes yet (slow repaint). Keep waiting.
+      return { kind: 'wait' };
+    }
+    if (!newTitle) return { kind: 'hold' }; // legacy layout, explicit No choice
+    if (reversedNoFirst) return { kind: 'action', action: 'down', home };
+    // New title but the No/Yes pair is not the verified adjacent structure.
+    return { kind: 'absent' };
   }
-  return null;
+
+  // No highlight marker readable yet (colour-only / mid-repaint): re-capture.
+  return { kind: 'wait' };
 }

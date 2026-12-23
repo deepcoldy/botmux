@@ -36277,11 +36277,12 @@ let claudeTrustAwaitYes = false;
 // redirection), used to honour an existing explicit folder-trust denial.
 let activeClaudeStateJsonPath: string | undefined;
 const CLAUDE_HOME_TRUST_RECHECK_MS = 150;
-// Bounded redraw wait after Down: a local TUI repaint is normally a few tens of
-// ms; the first capture is at 150ms and these retries cover scheduler stalls.
-// Every capture re-validates generation/authority/folder/denial, so a wrong
-// screen never authorises a key.
-const CLAUDE_TRUST_DOWN_RECHECK_MAX_ATTEMPTS = 6;
+// Bounded re-capture budget for one arm. A local TUI repaint is normally a few
+// tens of ms; the first evaluation is at 400ms (key-handler readiness), and
+// these 150ms ticks cover slow repaints, partial frames and one-off capture
+// failures (~3s). Every tick re-validates generation/authority/folder/denial, so
+// a wrong screen never authorises a key. A later qualifying frame can re-arm.
+const CLAUDE_TRUST_MAX_TICKS = 20;
 // Codex ≥0.177 "Folder access / Open restricted" gate for an explicitly
 // untrusted cwd/git-root (the trust override is deliberately withheld). Its
 // default Enter opens restricted WITHOUT granting trust; handled once per gen.
@@ -37085,16 +37086,20 @@ function handleVisibleStartupInteraction(data: string): boolean {
     log('Claude folder-trust dialog detected; verifying the selected row before any key');
     const current = () => backend === backendAtSchedule && cliSpawnGeneration === generationAtSchedule;
     const explicitlyDenied = () => hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath);
-    const inspectCurrentDialog = (phase: 'initial' | 'postDown') => {
+    // 'retry' = a transient capture failure worth re-capturing; 'stop' = a stable
+    // ownership/authority gate that will not recover within this generation.
+    type ClaudeInspectResult = ReturnType<typeof inspectClaudeFolderTrustDialog> | 'retry' | 'stop';
+    const inspectCurrentDialog = (phase: 'initial' | 'postDown'): ClaudeInspectResult => {
       if (!current() || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint
-        || lastInitConfig?.sharedServer || isWorkflowWorker() || explicitlyDenied()) return null;
+        || lastInitConfig?.sharedServer || isWorkflowWorker() || explicitlyDenied()) return 'stop';
       // Historical ZMX scrollback and remote snapshots cannot authorise input.
-      if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return null;
-      if (!backendScreenEvidenceIsAuthoritativeForMutation()) return null;
+      if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return 'stop';
+      if (!backendScreenEvidenceIsAuthoritativeForMutation()) return 'stop';
       try {
         return inspectClaudeFolderTrustDialog(captureBackendScreen(backendAtSchedule), { ...dialogContext, phase });
       } catch {
-        return null;
+        // A one-off capture-pane failure must not permanently drop a static dialog.
+        return 'retry';
       }
     };
     const sendKey = (key: 'Down' | 'Enter'): boolean => {
@@ -37125,49 +37130,57 @@ function handleVisibleStartupInteraction(data: string): boolean {
       }
       return ok;
     };
-    // After Down, keep re-capturing the authoritative screen for a bounded window:
-    // the TUI may repaint Yes after the first 150ms check. Each attempt re-runs
-    // the generation/authority/folder/denial guards inside inspectCurrentDialog.
-    const recheckAfterDown = (attempt: number): void => {
+    // Bounded re-capture loop. Every tick re-runs generation/authority/folder/
+    // denial checks. `wait`/`retry` keep the Down phase; `absent`/`hold` reset
+    // it because the screen is definitively not the actionable dialog.
+    const trustTick = (attempt: number): void => {
       if (!current()) return;
-      const dialog = inspectCurrentDialog('postDown');
-      if (dialog?.action === 'enter') {
-        deliverEnter();
+      const phase = claudeTrustAwaitYes ? 'postDown' : 'initial';
+      const result = inspectCurrentDialog(phase);
+      const keepWaiting = () => {
+        if (attempt + 1 < CLAUDE_TRUST_MAX_TICKS) {
+          setTimeout(() => trustTick(attempt + 1), CLAUDE_HOME_TRUST_RECHECK_MS);
+        } else {
+          // Budget exhausted: release the arm but KEEP await-Yes so a later
+          // qualifying frame re-arms into post-Down semantics.
+          claudeTrustConfirmPending = false;
+          log('Claude trust dialog not actionable within the recheck window; waiting for a later frame');
+        }
+      };
+      if (result === 'retry') {
+        keepWaiting();
         return;
       }
-      if (attempt + 1 < CLAUDE_TRUST_DOWN_RECHECK_MAX_ATTEMPTS) {
-        setTimeout(() => recheckAfterDown(attempt + 1), CLAUDE_HOME_TRUST_RECHECK_MS);
-        return;
-      }
-      // Window exhausted without a verified Yes: release the arm but keep the
-      // await-Yes phase so a later authoritative Yes frame still confirms.
-      claudeTrustConfirmPending = false;
-      log('Claude trust Yes selection not observed within the recheck window; waiting for a later frame');
-    };
-    setTimeout(() => {
-      if (!current()) return;
-      // A re-armed frame after our Down uses post-Down semantics: the Yes it
-      // shows is the expected result of our own Down, not an operator early move.
-      const dialog = inspectCurrentDialog(claudeTrustAwaitYes ? 'postDown' : 'initial');
-      if (!dialog) {
+      if (result === 'stop') {
+        // Stable ownership/authority gate: release the arm; a later frame can re-arm.
         claudeTrustConfirmPending = false;
         claudeTrustAwaitYes = false;
         return;
       }
-      if (dialog.action === 'enter') {
-        deliverEnter();
+      if (result.kind === 'wait') {
+        keepWaiting();
         return;
       }
-      if (dialog.action === 'down') {
+      if (result.kind === 'hold' || result.kind === 'absent') {
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        return;
+      }
+      if (result.kind === 'action') {
+        if (result.action === 'enter') {
+          deliverEnter();
+          return;
+        }
         if (!sendKey('Down')) {
           claudeTrustConfirmPending = false;
           claudeTrustAwaitYes = false;
           return;
         }
         claudeTrustAwaitYes = true;
-        setTimeout(() => recheckAfterDown(0), CLAUDE_HOME_TRUST_RECHECK_MS);
+        setTimeout(() => trustTick(0), CLAUDE_HOME_TRUST_RECHECK_MS);
       }
-    }, 400);
+    };
+    setTimeout(() => trustTick(0), 400);
     return true;
   }
   if (!TRUST_DIALOG_PATTERN.test(stripped)) return false;

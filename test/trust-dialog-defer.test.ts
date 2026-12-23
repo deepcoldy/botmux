@@ -106,7 +106,7 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
   g.activeClaudeStateJsonPath = '/tmp/test-claude.json';
   g.cliAdapter = { claudeStateJsonPath: '/tmp/test-claude.json' };
   g.CLAUDE_HOME_TRUST_RECHECK_MS = 150;
-  g.CLAUDE_TRUST_DOWN_RECHECK_MAX_ATTEMPTS = 6;
+  g.CLAUDE_TRUST_MAX_TICKS = 20;
   g.isCodexFamilyCliId = isCodexFamilyCliId;
   // Evidence-authority gates the production timer consults before sending.
   g.backendScreenEvidenceIsAuthoritativeForMutation = () => mutationAuthoritative;
@@ -557,7 +557,7 @@ describe('Claude home-folder trust confirmation', () => {
     const handler = extractTrustHandler();
     handler(CLAUDE_HOME_NO);
     // Advance past the 400ms arm + all six 150ms post-Down rechecks.
-    vi.advanceTimersByTime(400 + 6 * 150 + 50);
+    vi.advanceTimersByTime(400 + 20 * 150 + 50);
     expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
     expect(trustHandledValue).toBe(false);
     expect(claudePendingValue, 'retry window exhausted releases the arm').toBe(false);
@@ -655,7 +655,7 @@ describe('Claude home-folder trust confirmation', () => {
     const handler = extractTrustHandler();
     handler(CLAUDE_HOME_NO);
     // Let the whole bounded recheck window elapse while the screen stays No.
-    vi.advanceTimersByTime(400 + 6 * 150 + 50);
+    vi.advanceTimersByTime(400 + 20 * 150 + 50);
     expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
     expect(claudePendingValue).toBe(false);
     expect(claudeAwaitYesValue, 'our Down phase is retained').toBe(true);
@@ -664,6 +664,45 @@ describe('Claude home-folder trust confirmation', () => {
     handler(CLAUDE_HOME_YES);
     vi.advanceTimersByTime(400);
     expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('keeps the await-Yes phase across a duplicate No frame after the recheck window and still confirms the late Yes', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    // Exhaust the bounded post-Down window while the screen stays No.
+    vi.advanceTimersByTime(400 + 20 * 150 + 50);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    // A duplicate same-No frame re-arms; its 400ms tick still sees No.
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(400);
+    expect(claudeAwaitYesValue, 'a same-dialog No frame must not clear await-Yes').toBe(true);
+    // The slow Yes finally paints.
+    authoritativeScreen = CLAUDE_HOME_YES;
+    handler(CLAUDE_HOME_YES);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('retries the initial check after a one-time capture failure even with no new frame', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
+    authoritativeScreen = CLAUDE_ORDINARY_YES;
+    let captureCalls = 0;
+    (globalThis as Record<string, unknown>).captureBackendScreen = () => {
+      captureCalls += 1;
+      if (captureCalls === 1) throw new Error('tmux capture-pane transient failure');
+      return CLAUDE_ORDINARY_YES;
+    };
+    const handler = extractTrustHandler();
+    handler('Yes, I trust this folder');
+    // First 400ms tick hits the injected throw; the bounded retry confirms.
+    vi.advanceTimersByTime(400 + 400);
+    expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
     expect(trustHandledValue).toBe(true);
   });
 
