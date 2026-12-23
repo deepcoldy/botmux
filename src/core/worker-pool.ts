@@ -467,7 +467,7 @@ import {
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
-import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
@@ -556,7 +556,16 @@ import { readLatestClaudeAdvisorReceipt, type ClaudeAdvisorNote, type ClaudeAdvi
 import { resolveSubstituteCardControl, type SubstituteCardControl } from '../im/lark/substitute-card-control.js';
 import { isLarkContentAuditError, larkErrorCode } from '../im/lark/content-audit.js';
 import { contentAuditRedactionOutcome, sendWithContentAuditRedaction } from '../im/lark/content-audit-redaction.js';
-import { LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG } from '../im/lark/lark-errors.js';
+import {
+  buildCardRejectedPlainTextFallback,
+  cardAttemptFailureMayHaveCommitted,
+  deriveCardTextFallbackUuid,
+  hasPriorUncertainCardAttempt,
+  isDefiniteInvalidUserResourceError,
+  isLarkCardContentRejectionForTextFallback,
+  isNonRetryableReplyCardContentError,
+} from '../im/lark/card-text-fallback.js';
+import { isInvalidUserResourceLarkError } from '../im/lark/lark-errors.js';
 import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/api-gate.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
@@ -591,7 +600,7 @@ import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
-import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
@@ -6246,30 +6255,38 @@ function deliverReadonlyTaskContinuationPending(
     content: pending.content,
     lastUuid: `readonly:${state.leaseId}:${state.currentTurnId}:${state.currentDispatchAttempt ?? ''}`,
   };
+  const onFinalDelivered = (owned: boolean, messageId?: string): void => {
+    if (!owned || !messageId) {
+      failReadonlyTaskContinuationVisible(
+        ds.session, state.currentTurnId, state.currentDispatchAttempt, workerGeneration!,
+        owned
+          ? 'readonly_continuation_final_delivery_unproven'
+          : 'readonly_continuation_final_delivery_failed',
+      );
+      return;
+    }
+    if (pending.kind === 'completed') {
+      completeReadonlyTaskContinuation(
+        ds.session, state.currentTurnId, state.currentDispatchAttempt,
+        messageId, workerGeneration!,
+      );
+    } else {
+      finishReadonlyTaskContinuationAwaitUser(
+        ds.session, state.currentTurnId, state.currentDispatchAttempt,
+        messageId, workerGeneration!,
+      );
+    }
+  };
+  const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+  const directSink = directJournal.sink(ds.session.sessionId, state.logicalTurnId) ?? freezeOutputSink(ds, finalMessage);
+  if (directSink.kind === 'im') {
+    void deliverDirectFinalOutputWithJournal(ds, finalMessage, tag(ds), directJournal, directSink, stillOwnsDelivery)
+      .then(({ owned, messageId }) => onFinalDelivered(owned, messageId));
+    return;
+  }
   deliverFinalOutput(
     ds, finalMessage, tag(ds), 0,
-    (owned, messageId) => {
-      if (!owned || !messageId) {
-        failReadonlyTaskContinuationVisible(
-          ds.session, state.currentTurnId, state.currentDispatchAttempt, workerGeneration!,
-          owned
-            ? 'readonly_continuation_final_delivery_unproven'
-            : 'readonly_continuation_final_delivery_failed',
-        );
-        return;
-      }
-      if (pending.kind === 'completed') {
-        completeReadonlyTaskContinuation(
-          ds.session, state.currentTurnId, state.currentDispatchAttempt,
-          messageId, workerGeneration!,
-        );
-      } else {
-        finishReadonlyTaskContinuationAwaitUser(
-          ds.session, state.currentTurnId, state.currentDispatchAttempt,
-          messageId, workerGeneration!,
-        );
-      }
-    },
+    onFinalDelivered,
     stillOwnsDelivery,
     frozenReplyContextForTurn(ds, state.currentTurnId).target,
   );
@@ -6285,6 +6302,27 @@ function deliverReadonlyTaskContinuationWarningPending(
       && !!current.pendingWarning
       && current.warningDispatched !== true;
   };
+  const onWarningDelivered = (owned: boolean, messageId?: string): void => {
+    if (owned && messageId) {
+      completeReadonlyTaskContinuationWarning(ds.session, state.leaseId, messageId);
+    } else {
+      failReadonlyTaskContinuationWarningDelivery(ds.session, state.leaseId);
+    }
+  };
+  const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+  const warningMessage: Extract<WorkerToDaemon, { type: 'final_output' }> = {
+    type: 'final_output',
+    sessionId: ds.session.sessionId,
+    turnId: state.logicalTurnId,
+    content: readonlyTaskContinuationWarning(state),
+    lastUuid: `readonly-warning:${state.leaseId}`,
+  };
+  const directSink = directJournal.sink(ds.session.sessionId, state.logicalTurnId) ?? freezeOutputSink(ds, warningMessage);
+  if (directSink.kind === 'im') {
+    void deliverDirectFinalOutputWithJournal(ds, warningMessage, tag(ds), directJournal, directSink, stillOwnsWarning)
+      .then(({ owned, messageId }) => onWarningDelivered(owned, messageId));
+    return;
+  }
   deliverFinalOutput(
     ds,
     {
@@ -6296,13 +6334,7 @@ function deliverReadonlyTaskContinuationWarningPending(
     },
     tag(ds),
     0,
-    (owned, messageId) => {
-      if (owned && messageId) {
-        completeReadonlyTaskContinuationWarning(ds.session, state.leaseId, messageId);
-      } else {
-        failReadonlyTaskContinuationWarningDelivery(ds.session, state.leaseId);
-      }
-    },
+    onWarningDelivered,
     stillOwnsWarning,
     frozenReplyContextForTurn(ds, state.logicalTurnId).target,
   );
@@ -7300,14 +7332,15 @@ function addressZeroPromptReply(
   dispatcherOpenId: string | undefined,
   t: string,
   turnId: string,
-): { text: string; recipientOpenId: string | undefined } {
+): { text: string; recipientOpenId: string | undefined; resolvedMentionOpenIds: readonly string[] } {
   const bodyInitiator = ds.chatType !== 'p2p' && initiator && initiator.isBot !== false
     && initiator.openId !== dispatcherOpenId ? initiator : null;
   const withBodyInitiator = (value: string, alreadyInline = false) => bodyInitiator && !alreadyInline
     ? `<at id=${bodyInitiator.openId}></at>${value ? ` ${value}` : ''}`
     : value;
-  if (ds.chatType === 'p2p') return { text, recipientOpenId };
-  if (!text.includes('@')) return { text: withBodyInitiator(text), recipientOpenId };
+  const baseMentions = bodyInitiator ? [bodyInitiator.openId] : [];
+  if (ds.chatType === 'p2p') return { text, recipientOpenId, resolvedMentionOpenIds: [] };
+  if (!text.includes('@')) return { text: withBodyInitiator(text), recipientOpenId, resolvedMentionOpenIds: baseMentions };
   let prose: ReturnType<typeof resolveProseBotMentions>;
   try {
     const dataDir = config.session.dataDir;
@@ -7320,10 +7353,10 @@ function addressZeroPromptReply(
       convoBotAppIds: new Set(),
     });
   } catch {
-    return { text: withBodyInitiator(text), recipientOpenId };
+    return { text: withBodyInitiator(text), recipientOpenId, resolvedMentionOpenIds: baseMentions };
   }
   if (prose.mentions.length === 0 && prose.unresolved.length === 0) {
-    return { text: withBodyInitiator(text), recipientOpenId };
+    return { text: withBodyInitiator(text), recipientOpenId, resolvedMentionOpenIds: baseMentions };
   }
   if (prose.unresolved.length > 0) {
     logger.warn(
@@ -7332,9 +7365,14 @@ function addressZeroPromptReply(
     );
   }
   const inline = applyInlineMentions(text, prose.mentions.filter(m => m.open_id !== dispatcherOpenId));
+  const resolvedMentionOpenIds = [...new Set([
+    ...(bodyInitiator ? [bodyInitiator.openId] : []),
+    ...inline.usedIds,
+  ])];
   return {
     text: withBodyInitiator(inline.text, !!bodyInitiator && inline.usedIds.has(bodyInitiator.openId)),
     recipientOpenId: undefined,
+    resolvedMentionOpenIds,
   };
 }
 
@@ -22184,6 +22222,9 @@ function ordinaryImTurnIdsForWorker(worker: ChildProcess): Set<string> {
 }
 
 export function __testOnly_resetOrdinaryImDeliveries(): void {
+  directFinalOutputResetGeneration += 1;
+  universalOutputProcessors.clear();
+  __testOnly_closeOutputDeliveryJournals();
   for (const record of pendingOrdinaryImDeliveries.values()) {
     if (record.timer) clearTimeout(record.timer);
   }
@@ -34951,10 +34992,18 @@ function setupWorkerHandlers(
                   ? !!await deliverFinalOutputWithOutputControl(ds, msg, t,
                       { ...outputControl, owns: () => outputControl.owns() && ownsNativeDelivery() },
                       outputControl.record.sink.kind === 'im' ? outputControl.record.sink.context.target : preview.settledEntry.replyTarget)
-                  : await new Promise<boolean>(resolve => {
-                    deliverFinalOutput(ds, msg, t, 0, (owned, _messageId, withdrawn) => resolve(owned || !!withdrawn),
-                      ownsNativeDelivery, preview.settledEntry.replyTarget);
-                  });
+                  : await (async () => {
+                      const directJournal = journal ?? outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+                      const baseSink = directJournal.sink(ds.session.sessionId, finalOutputPolicyTurnId(msg)) ?? freezeOutputSink(ds, msg);
+                      if (baseSink?.kind === 'im') {
+                        const sink = { ...baseSink, context: { ...baseSink.context, target: preview.settledEntry.replyTarget ?? baseSink.context.target } };
+                        return (await deliverDirectFinalOutputWithJournal(ds, msg, t, directJournal, sink, ownsNativeDelivery)).owned;
+                      }
+                      return await new Promise<boolean>(resolve => {
+                        deliverFinalOutput(ds, msg, t, 0, (owned, _messageId, withdrawn) => resolve(owned || !!withdrawn),
+                          ownsNativeDelivery, preview.settledEntry.replyTarget);
+                      });
+                    })();
               if (!owned) return false;
 
               // Re-read after the asynchronous external delivery. A concurrent
@@ -35147,16 +35196,17 @@ function setupWorkerHandlers(
           markMessageListenerRunPreviewRunning(msg.turnId);
         }
         if (!outputControl) {
-          const directJournal = journal ?? (ds.initConfig?.finalOutputHandoff?.admitNew
-            ? outputDeliveryJournal(config.session.dataDir, ds.larkAppId) : undefined);
-          const directSink = msg.sessionId === ds.session.sessionId
-            ? directJournal?.sink(msg.sessionId, policyTurnId) : undefined;
-          if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, finalOutput)) {
+          const directJournal = journal ?? outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+          const directFinalOutput = msg.sessionId ? finalOutput : { ...finalOutput, sessionId: ds.session.sessionId };
+          const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
+            ? directJournal.sink(ds.session.sessionId, policyTurnId) ?? freezeOutputSink(ds, directFinalOutput)
+            : undefined;
+          if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, directFinalOutput)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
             // cold recovery use, rather than a receipt-less suppression that
             // would leave their required-reply display pending forever.
-            const snapshot = outputSnapshot(ds.larkAppId, finalOutput);
+            const snapshot = outputSnapshot(ds.larkAppId, directFinalOutput);
             const record = directJournal!.accept(snapshot, directSink);
             if (record.state !== 'settled' && record.state !== 'rejected') {
               const owner = directJournal!.newOwner();
@@ -35170,7 +35220,12 @@ function setupWorkerHandlers(
           if (sessionController && ownsWorkerSession() && !isSessionTransferring(ds) && !sessionController.currentAuthority()) {
             reportUndeliveredFinal(msg, 'superseded_runtime');
           }
-          deliverFinalOutputWithShutdownDrain(ds, finalOutput, t, ownsLifecycleMutation, answerPersisted);
+          if (directSink?.kind === 'im') {
+            void deliverDirectFinalOutputWithJournal(ds, directFinalOutput, t, directJournal, directSink, ownsLifecycleMutation)
+              .then(({ owned }) => answerPersisted(owned));
+            return undefined;
+          }
+          deliverFinalOutputWithShutdownDrain(ds, directFinalOutput, t, ownsLifecycleMutation, answerPersisted);
           return undefined;
         }
         try {
@@ -47194,6 +47249,52 @@ function finalOutputPersistAck(
   };
 }
 
+/**
+ * Direct/V1 IM finals use the same durable authority as V2: accepting the row
+ * starts recovery ownership, the nested TurnSendLedger serializes explicit
+ * sends, and frozen fallback transports survive a lost ACK or daemon restart.
+ * The caller keeps its existing acknowledgement semantics through the mapped
+ * result instead of invoking the unstructured delivery primitive directly.
+ */
+let directFinalOutputResetGeneration = 0;
+
+async function deliverDirectFinalOutputWithJournal(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+  t: string,
+  journal: OutputDeliveryJournal,
+  sink: Extract<OutputSink, { kind: 'im' }>,
+  isStillOwned: () => boolean,
+): Promise<{ owned: boolean; messageId?: string }> {
+  const normalized = msg.sessionId ? msg : { ...msg, sessionId: ds.session.sessionId };
+  const finishDirectDrain = beginFinalOutputDelivery(ds, normalized.turnId);
+  let outcome: { owned: boolean; messageId?: string } = { owned: false };
+  try {
+    const resetGeneration = directFinalOutputResetGeneration;
+    const record = journal.accept(outputSnapshot(ds.larkAppId, normalized), sink);
+    const coordinator = new OutputDeliveryCoordinator(journal);
+    await coordinator.deliver(record, {
+      owns: () => resetGeneration === directFinalOutputResetGeneration && isStillOwned(),
+      process: (stored, control) => deliverFinalOutputWithOutputControl(
+        ds, normalized, t, control,
+        stored.sink.kind === 'im' ? stored.sink.context.target : sink.context.target,
+        { reconcileKnownFinal: true, allowSuppressedWithoutMessageId: true, drainOwnedByCaller: true },
+      ),
+      settled: settled => { outcome = { owned: true, ...(settled.receipt?.messageId ? { messageId: settled.receipt.messageId } : {}) }; },
+      rejected: () => { outcome = { owned: false }; },
+      error: error => {
+        outcome = { owned: false };
+        logger.warn(`[${t}] Direct final remains durable in output journal: ${String(error)}`);
+      },
+    });
+  } catch (error) {
+    logger.warn(`[${t}] Direct final journal admission/delivery failed: ${String(error)}`);
+  } finally {
+    finishDirectDrain();
+  }
+  return outcome;
+}
+
 function deliverFinalOutputWithShutdownDrain(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -47221,11 +47322,16 @@ function deliverFinalOutputWithShutdownDrain(
   }
 }
 
+/** Direct/V1 permanent rejections historically settle as suppressed without a
+ * provider message ID; keep that distinct from an unconfirmed delivery. */
+const DIRECT_FINAL_SUPPRESSED = 'output_delivery_suppressed';
+
 /** Acquire publication before the reply-card lock. Explicit CLI finals and
  * all automatic IM final producers therefore share one publication authority. */
 async function deliverFinalOutputWithOutputControl(
   ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>, t: string,
   control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
+  options?: { reconcileKnownFinal?: boolean; allowSuppressedWithoutMessageId?: boolean; drainOwnedByCaller?: boolean },
 ): Promise<OutputReceipt | undefined> {
   // finalOnly 过期/关闭/被取代的 Router 完成事件必须在进入 TurnSendLedger 之前
   // 以「正式 suppressed 终态」收口：若走到 ledger 回调里再 onComplete(true) 且无
@@ -47243,8 +47349,10 @@ async function deliverFinalOutputWithOutputControl(
     );
     return { status: 'suppressed', owner: `superagent_final_only:${finalOnlyGuardReason}` };
   }
-  const dispatch = async (): Promise<OutputReceipt | undefined> => {
-    const finish = beginFinalOutputDelivery(ds, msg.turnId);
+  const dispatch = async (recoveredFinalPublication = false, knownFinalMessageId?: string): Promise<OutputReceipt | undefined> => {
+    // The direct journal helper owns one outer drain across admission, ledger
+    // replay and dispatch. Other coordinator callers retain the local fence.
+    const finish = options?.drainOwnedByCaller ? () => {} : beginFinalOutputDelivery(ds, msg.turnId);
     let frozenInitiator: ZeroPromptFinalInitiator | undefined;
     if (control.record.sink.kind === 'im' && sessionPromptInjection(ds) === 'none') {
       const context = control.record.sink.context;
@@ -47260,7 +47368,10 @@ async function deliverFinalOutputWithOutputControl(
         finish();
         if (withdrawn) { reject(withdrawn); return; }
         resolve(ok ? { status: control.rejectedReason ? 'suppressed' : messageId || control.record.sink.kind === 'doc' ? 'delivered' : control.record.sink.kind === 'http' ? 'captured' : 'suppressed', ...(messageId ? { messageId } : {}), ...(control.rejectedReason ? { owner: `rejected:${control.rejectedReason}` } : {}) } : undefined);
-      }, control.owns, target, undefined, frozenInitiator, undefined, undefined, control); }
+      }, control.owns, target, undefined, frozenInitiator,
+        { omitImages: false, ...(control.reusedPublication || recoveredFinalPublication ? { hadUncertainCardAttempt: true } : {}) },
+        undefined, control, undefined, undefined, undefined,
+        knownFinalMessageId ? { messageId: knownFinalMessageId } : undefined); }
       catch (error) { finish(); reject(error); }
     });
   };
@@ -47269,23 +47380,50 @@ async function deliverFinalOutputWithOutputControl(
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
   const publication = await ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
-    'final', nativeFinalPublicationContent(control.record), async uuid => {
+    'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
-      receipt = await dispatch();
-      if (!receipt?.messageId) throw new Error('output_publication_unconfirmed');
+      control.reusedPublication = execContext?.reusedPublication === true;
+      control.recoveredFinalPublication = execContext?.reusedPublication === true;
+      delete control.noSideEffectError;
+      receipt = await dispatch(control.recoveredFinalPublication);
+      if (!receipt?.messageId) {
+        if (control.rejectedReason && options?.allowSuppressedWithoutMessageId
+          && !control.recoveredFinalPublication) {
+          throw new Error(DIRECT_FINAL_SUPPRESSED);
+        }
+        if (control.recoveredFinalPublication && control.noSideEffectError !== undefined) {
+          throw control.noSideEffectError;
+        }
+        throw new Error('output_publication_unconfirmed');
+      }
       return receipt.messageId;
     }, { fenced: true, providerUuid: msg.codexAppSettlement ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50) : bridgeFinalOutputUuid(ds, msg), reuseExistingFinal: true,
       beforeDispatch: () => {
         if (!control.owns()) throw new Error('output_authority_changed');
         if (internalBridgeFinal) throw new OutputDeliveryTerminalError(INTERNAL_BRIDGE_FINAL_REJECTION);
       },
-      noSideEffect: error => error instanceof MessageWithdrawnError,
+      noSideEffect: error => error instanceof MessageWithdrawnError
+        || (control.recoveredFinalPublication === true && error === control.noSideEffectError)
+        || (options?.allowSuppressedWithoutMessageId === true && !control.recoveredFinalPublication
+          && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED),
     }).catch(error => {
       // The ledger preserves any earlier uncertain publication as FinalPublicationUnknownError.
+      if (options?.allowSuppressedWithoutMessageId && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED) {
+        return undefined;
+      }
       if (error instanceof MessageWithdrawnError) return undefined;
       throw error;
     }).finally(() => ledger.close());
-  if (!publication) return { status: 'suppressed', owner: 'rejected:message_withdrawn' };
+  if (!publication) {
+    return { status: 'suppressed', owner: control.rejectedReason ? `rejected:${control.rejectedReason}` : 'rejected:message_withdrawn' };
+  }
+  if (!receipt && options?.reconcileKnownFinal && publication.replayed) {
+    // Direct delivery historically completed unified/Oncall/dedupe
+    // acknowledgement even when the provider final already existed. Run that
+    // reconciliation with the known ID instead of skipping it behind the
+    // ledger replay fast-path; V2 keeps its existing settled-callback model.
+    receipt = await dispatch(false, publication.messageId);
+  }
   return receipt ?? { status: 'delivered', messageId: publication.messageId,
     ...(internalBridgeFinal ? { owner: REUSED_IM_FINAL_RECEIPT } : {}) };
 }
@@ -48168,6 +48306,14 @@ interface HandoffDeliveryContext {
 // order against and starts a fresh delivery epoch.
 let nextReplyEffortDeliverySequence = 0;
 
+interface CardPlainTextFallbackState {
+  text: string;
+  uuid: string;
+  mentionsIncluded: readonly string[];
+  overflowMessageId?: string;
+  fromUnifiedCard?: boolean;
+}
+
 function deliverFinalOutput(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -48178,12 +48324,18 @@ function deliverFinalOutput(
   frozenReplyTarget?: FrozenSessionReplyTarget,
   frozenRenderSnapshot?: ReplyCardRenderSnapshot,
   frozenInitiator?: ZeroPromptFinalInitiator | null,
-  imageFallback: ReplyImageState & { replyFile?: PreparedReplyFile; background?: AntigravityBackgroundCarrierState } = { omitImages: false },
+  imageFallback: ReplyImageState & {
+    replyFile?: PreparedReplyFile;
+    background?: AntigravityBackgroundCarrierState;
+    plainTextFallback?: CardPlainTextFallbackState;
+    hadUncertainCardAttempt?: boolean;
+  } = { omitImages: false },
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
   frozenScheduledTurnId?: string,
   frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
   deliverySequence?: number,
+  knownFinalReceipt?: { messageId: string },
 ): void {
   const effortSequence = deliverySequence ?? ++nextReplyEffortDeliverySequence;
   if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
@@ -48292,7 +48444,7 @@ function deliverFinalOutput(
       setTimeout(() => deliverFinalOutput(
         ds, unresolvedMsg, t, next, onComplete, isStillOwned,
         frozenReplyTarget, frozenRenderSnapshot, frozenInitiator, imageFallback, handoff, outputControl,
-        scheduledTurnAuthority, remoteReply, effortSequence,
+        scheduledTurnAuthority, remoteReply, effortSequence, knownFinalReceipt,
       ), FINAL_OUTPUT_RETRY_BACKOFF_MS[next] ?? 0);
       return;
     }
@@ -48662,8 +48814,10 @@ function deliverFinalOutput(
         uuid => replayVettedBody(transport.content, transport.msgType, () => withAuditRedaction(transport.content, transport.msgType, body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
           { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); }, replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId }))),
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
-          noSideEffect: error => error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
-            || [LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG].includes(larkErrorCode(error) ?? -1) },
+          noSideEffect: error => !hasPriorUncertainCardAttempt(error)
+            && (error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
+              || isDefiniteInvalidUserResourceError(error)
+              || isNonRetryableReplyCardContentError(error)) },
       ).then(result => {
         handoff.suppressed = result.replayed;
         if (result.messageId && ds.workerGeneration !== undefined) {
@@ -48686,12 +48840,16 @@ function deliverFinalOutput(
         .finally(() => ledger.close());
     }
     let frozen: { content: string; msgType: string } | undefined;
-    if (outputControl?.record.sink.kind === 'im' && replyCardModeFor(ds, msg.turnId) === 'legacy') {
+    if (outputControl?.record.sink.kind === 'im' && !outputControl.rejectedReason
+      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text')) {
       const providerUuid = opts?.uuid ?? outputControl.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
-      const transport = outputControl.freezeTransport(`${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`,
+      const transportKey = msgType === 'text'
+        ? `text:${providerUuid}`
+        : `${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`;
+      const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
-      legacyFinalTransportContent = transport.content;
+      if (transport.msgType === 'interactive') legacyFinalTransportContent = transport.content;
       content = transport.content; msgType = transport.msgType;
       opts = { ...opts, uuid: transport.providerUuid };
     }
@@ -49529,24 +49687,6 @@ function deliverFinalOutput(
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
             ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
-      const unifiedReply = recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff || substituteOwnerDelivery
-        ? undefined
-        : !managedReceiver && (!msg.kind || msg.kind === 'bridge')
-          ? await updateTurnReplyCard(ds, msg.turnId, {
-              kind: 'final', text: safeAssistantText, card: cardJson, source: 'bridge',
-              // A turnFailed final is a failure carrier (e.g. TRAE image upload /
-              // failed-prompt actions) that precedes the authoritative failed
-              // terminal; do not let the late-final reconciliation mark it
-              // completed before that terminal settles the card.
-              ...(msg.turnFailed === true ? { failure: true as const } : {}),
-              ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
-            }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
-              frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
-            { dispatchAttempt: msg.dispatchAttempt,
-              ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
-              owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
-              ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
-          : undefined;
       const sendFinal = (content: string) => scopedReply(
         content,
         providerOutput.msgType,
@@ -49555,29 +49695,274 @@ function deliverFinalOutput(
           ? { ...deliveryReplyOptions, replyTarget: frozenReplyTarget }
           : deliveryReplyOptions,
       );
-      // Unified cards persist their own image downgrade. Managed VC replies
-      // retain their audited payload; only legacy replies use this fallback.
-      const messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
-        ? sendFinal(providerOutput.content)
-        : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      const plainTextFallbackAllowed = !managedReceiver
+        && !resolveDocCommentTarget(ds, msg.turnId)
+        && !sendReplyFile
+        && !substituteOwnerDelivery
+        && !recoveredBackgroundMessageId
+        && !durableDelivery
+        && !knownFinalReceipt;
+      const primaryUuidForFallback = outputControl?.publicationUuid ?? deliveryReplyOptions.uuid;
+      const fallbackTextUuid = deriveCardTextFallbackUuid(primaryUuidForFallback, 'text');
+      const fallbackMentionlessUuid = deriveCardTextFallbackUuid(primaryUuidForFallback, 'mentionless');
+      const sendPlainTextFallback = (state: CardPlainTextFallbackState) => scopedReply(
+        state.text,
+        'text',
+        msg.replyTurnId ?? msg.turnId,
+        frozenReplyTarget && !managedReceiver
+          ? { ...deliveryReplyOptions, uuid: state.uuid, replyTarget: frozenReplyTarget }
+          : { ...deliveryReplyOptions, uuid: state.uuid },
+      );
+      const parseFrozenMentions = (text: string): string[] => {
+        const ids: string[] = [];
+        for (const match of text.matchAll(/<at user_id="(ou_[A-Za-z0-9_-]{8,128})"><\/at>/g)) {
+          if (match[1] && !ids.includes(match[1])) ids.push(match[1]);
+        }
+        return ids;
+      };
+      const readUnifiedFallbackRecord = () => {
+        try {
+          return new TurnReplyCardStore(config.session.dataDir)
+            .read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+        } catch {
+          return undefined;
+        }
+      };
+      const readUnifiedOverflowMessageId = (): string | undefined => readUnifiedFallbackRecord()?.overflowMessageId;
+      // Recover an already-started plain-text fallback without retrying the
+      // previously refused card first (prevents card+text duplication after a
+      // lost acknowledgement or crash recovery).
+      let activePlainTextFallback: CardPlainTextFallbackState | undefined = imageFallback.plainTextFallback;
+      if (!activePlainTextFallback && plainTextFallbackAllowed) {
+        if (handoff && !handoff.auxiliary && handoff.record.transport?.msgType === 'text') {
+          activePlainTextFallback = {
+            text: handoff.record.transport.content,
+            uuid: handoff.record.transport.providerUuid,
+            mentionsIncluded: parseFrozenMentions(handoff.record.transport.content),
+          };
+        } else if (outputControl?.record.sink.kind === 'im') {
+          const recoveredTransport = outputControl.readTransport?.(`text:${fallbackMentionlessUuid}`)
+            ?? outputControl.readTransport?.(`text:${fallbackTextUuid}`);
+          if (recoveredTransport?.msgType === 'text') {
+            const fromUnifiedCard = !handoff && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+            activePlainTextFallback = {
+              text: recoveredTransport.content,
+              uuid: recoveredTransport.providerUuid,
+              mentionsIncluded: parseFrozenMentions(recoveredTransport.content),
+              ...(fromUnifiedCard ? { fromUnifiedCard: true, overflowMessageId: readUnifiedOverflowMessageId() } : {}),
+            };
+          }
+        }
+      }
+
+      const knownUnifiedReceiptRecord = knownFinalReceipt && (!msg.kind || msg.kind === 'bridge')
+        && replyCardModeFor(ds, msg.turnId) !== 'legacy'
+        ? readUnifiedFallbackRecord()
+        : undefined;
+      const canReuseKnownUnifiedRecord = !!knownFinalReceipt
+        && knownUnifiedReceiptRecord?.messageId === knownFinalReceipt.messageId
+        && knownUnifiedReceiptRecord.finalDelivered === true
+        && replyCardIsTerminal(knownUnifiedReceiptRecord);
+      const willTryUnifiedReply = !activePlainTextFallback
+        && !(recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff || substituteOwnerDelivery)
+        && !managedReceiver && (!msg.kind || msg.kind === 'bridge')
+        && (!knownFinalReceipt || canReuseKnownUnifiedRecord);
+      let unifiedReply: Awaited<ReturnType<typeof updateTurnReplyCard>> | undefined;
+      let deliveredAsPlainText = false;
+      let messageId: string;
+      if (activePlainTextFallback) {
+        imageFallback.plainTextFallback = activePlainTextFallback;
+        messageId = await sendPlainTextFallback(activePlainTextFallback);
+        deliveredAsPlainText = true;
+      } else {
+        try {
+          unifiedReply = willTryUnifiedReply
+            ? await updateTurnReplyCard(ds, msg.turnId, {
+                kind: 'final', text: safeAssistantText, card: cardJson, source: 'bridge',
+                // A turnFailed final is a failure carrier (e.g. TRAE image upload /
+                // failed-prompt actions) that precedes the authoritative failed
+                // terminal; do not let the late-final reconciliation mark it
+                // completed before that terminal settles the card.
+                ...(msg.turnFailed === true ? { failure: true as const } : {}),
+                ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
+              }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
+                frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
+              { dispatchAttempt: msg.dispatchAttempt,
+                ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
+                owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
+                ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
+            : undefined;
+          // Unified cards persist their own image downgrade. Managed VC replies
+          // retain their audited payload; only legacy replies use this fallback.
+          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
+            ? sendFinal(providerOutput.content)
+            : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+        } catch (cardErr) {
+          if (!plainTextFallbackAllowed
+            || imageFallback.hadUncertainCardAttempt
+            || !isLarkCardContentRejectionForTextFallback(cardErr)) {
+            if (cardAttemptFailureMayHaveCommitted(cardErr)) {
+              imageFallback.hadUncertainCardAttempt = true;
+            }
+            throw cardErr;
+          }
+          if (!isStillOwned()) { onComplete?.(false); return; }
+          if ((ds.session.status as string) === 'closed') {
+            logger.info(`[${t}] Bridge final_output plain-text fallback abandoned — session closed (turn ${msg.turnId.substring(0, 8)})`);
+            onComplete?.(true);
+            return;
+          }
+          assertProtectedFinalOpen();
+          assertFinalStillNeeded();
+          const fromUnifiedCard = willTryUnifiedReply && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+          let unifiedRecord: ReturnType<TurnReplyCardStore['read']> | undefined;
+          if (fromUnifiedCard) {
+            try {
+              unifiedRecord = new TurnReplyCardStore(config.session.dataDir)
+                .read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+            } catch {
+              // Fail closed: cannot verify whether an authoritative explicit
+              // final owns this unified reply card.
+              throw cardErr;
+            }
+            if (unifiedRecord?.finalSource && unifiedRecord.finalSource !== 'bridge') {
+              // Never substitute automatic bridge prose for a rejected
+              // authoritative explicit final recorded on the unified card.
+              throw cardErr;
+            }
+          }
+          const overflowMessageId = unifiedRecord?.overflowMessageId;
+          const trustedMentionOpenIds = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
+            ? [cardRecipientOpenId]
+            : [
+                failureDispatcherOpenId,
+                adminFallbackOpenId,
+                runnerBotRecipientOpenId,
+                ...(zeroPromptAddressed?.resolvedMentionOpenIds ?? []),
+                cardRecipientOpenId,
+              ];
+          const turnErrorLine = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli')
+            && msg.turnFailed && ['turn_budget_exhausted', 'execution_failed'].includes(msg.turnFailureCode ?? '')
+            ? tr('card.turn_failed.field_error', { errorCode: msg.turnFailureCode! }, localeForBot(ds.larkAppId))
+            : undefined;
+          const buildFallback = (omitMentions: boolean) => buildCardRejectedPlainTextFallback({
+            assistantText: safeAssistantText,
+            ...(msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
+              ? { localTurn: { title: localTurnTitle, ...(msg.kind === 'local-turn' ? { userText: safeUserText } : {}) } }
+              : {}),
+            ...(msg.restoredTurn && !managedReceiver
+              ? { restoredNotice: restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId)) }
+              : {}),
+            ...(turnErrorLine ? { turnErrorLine } : {}),
+            overflowAttachmentDelivered: Boolean(overflowMessageId),
+            chatType: ds.chatType,
+            trustedMentionOpenIds,
+            omitMentions,
+            locale: localeForBot(ds.larkAppId),
+          });
+          const initialOmitMentions = isInvalidUserResourceLarkError(cardErr);
+          const built = buildFallback(initialOmitMentions);
+          if (!built) throw cardErr;
+          const localAddressContext = localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
+          const armFallback = (
+            candidate: NonNullable<typeof built>,
+            allowedPreviousMsgTypes: readonly string[],
+          ): CardPlainTextFallbackState => {
+            const uuid = candidate.mentionsIncluded.length > 0 ? fallbackTextUuid : fallbackMentionlessUuid;
+            const nextState: CardPlainTextFallbackState = {
+              text: candidate.text,
+              uuid,
+              mentionsIncluded: candidate.mentionsIncluded,
+              ...(overflowMessageId ? { overflowMessageId } : {}),
+              ...(fromUnifiedCard ? { fromUnifiedCard: true } : {}),
+            };
+            if (handoff && !handoff.auxiliary) {
+              const preparedText = prepareLocalAddressContent(candidate.text, 'text', localAddressContext);
+              const frozenHandoff = handoff.store.replaceRejectedTransport(
+                handoff.record.intentId,
+                handoff.record.claim!,
+                { content: preparedText, msgType: 'text', providerUuid: uuid },
+                allowedPreviousMsgTypes,
+              );
+              nextState.text = frozenHandoff.content;
+              nextState.uuid = frozenHandoff.providerUuid;
+              nextState.mentionsIncluded = parseFrozenMentions(frozenHandoff.content);
+            }
+            imageFallback.plainTextFallback = nextState;
+            return nextState;
+          };
+          activePlainTextFallback = armFallback(built, ['interactive']);
+          logger.warn(
+            `[${t}] Bridge final_output card rejected (code=${larkErrorCode(cardErr) ?? 'unknown'}); `
+            + `falling back to in-place plain text (turn ${msg.turnId.substring(0, 8)}, `
+            + `mentions=${activePlainTextFallback.mentionsIncluded.length}, overflow=${Boolean(overflowMessageId)})`,
+          );
+          try {
+            messageId = await sendPlainTextFallback(activePlainTextFallback);
+          } catch (textErr) {
+            if (activePlainTextFallback.mentionsIncluded.length > 0
+              && isDefiniteInvalidUserResourceError(textErr)) {
+              const mentionless = buildFallback(true);
+              if (!mentionless) throw textErr;
+              activePlainTextFallback = armFallback(mentionless, ['interactive', 'text']);
+              logger.warn(
+                `[${t}] Bridge final_output plain-text fallback rejected for invalid user mention; `
+                + `retrying without mentions (turn ${msg.turnId.substring(0, 8)})`,
+              );
+              messageId = await sendPlainTextFallback(activePlainTextFallback);
+            } else {
+              throw textErr;
+            }
+          }
+          deliveredAsPlainText = true;
+        }
+      }
+      if (deliveredAsPlainText) {
+        // Clear any stale delivery_unknown callback recorded when the unified
+        // card threw 230099 before plain-text fallback succeeded.
+        finalPublication = undefined;
+        if (activePlainTextFallback?.fromUnifiedCard) {
+          try {
+            const cleaned = await new TurnReplyCardStore(config.session.dataDir)
+              .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: true });
+            if (cleaned.updated && cleaned.hadMessageId && cleaned.terminal) {
+              void updateTurnReplyCard(ds, msg.turnId, { kind: 'refresh' },
+                (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
+                  frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
+                { dispatchAttempt: msg.dispatchAttempt,
+                  ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
+                  owns: () => isStillOwned() },
+              ).catch(refreshErr => {
+                logger.debug(`[${t}] Post-fallback unified reply card refresh skipped: ${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`);
+              });
+            }
+          } catch (cleanupErr) {
+            logger.warn(`[${t}] Could not reconcile unified reply card after plain-text fallback: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+          }
+        }
+      }
       // Only the main card can carry effortMenu. Background recovery builds a
-      // separate auxiliary card, and a file reply has no interactive footer;
-      // neither may invalidate the last actually usable reply target.
-      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile || substituteOwnerDelivery) ? undefined : messageId;
+      // separate auxiliary card, and file / plain-text replies have no interactive
+      // footer; none of them may invalidate the last actually usable reply target.
+      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile || substituteOwnerDelivery || deliveredAsPlainText) ? undefined : messageId;
       const priorEffortTarget = ds.replyEffortTarget;
       if (effortMenuMessageId && effortMenu
         && (priorEffortTarget?.sequence === undefined || priorEffortTarget.sequence <= effortMenu.sequence)) {
         ds.replyEffortTarget = { messageId: effortMenuMessageId, nonce: effortMenu.nonce, sequence: effortMenu.sequence,
           workerGeneration: effortMenu.workerGeneration, nativeId: effortMenu.nativeId };
       }
-      if (messageId && failureDispatcherOpenId) {
-        // 卡片确实发出才开始冷却：发送前被拦或投递失败不占名额，下一轮失败仍会唤醒派活方。
+      if (messageId && failureDispatcherOpenId
+        && (!deliveredAsPlainText || activePlainTextFallback?.mentionsIncluded.includes(failureDispatcherOpenId))) {
+        // 卡片/纯文本确实带 @ 发出才开始冷却：发送前被拦、投递失败或去 @ 降级不占名额，下一轮失败仍会唤醒派活方。
         recordFailureDispatcherMention(ds.session.sessionId, failureDispatcherOpenId, msg.turnId, Date.now());
       }
       // Owner delivery sends plain text, not cardJson. A body @ computed only
       // into the unsent card is not delivery evidence; retain the HTTP report.
-      let zeroPromptBodyWakeOnActualCard = zeroPromptBodyWakeDelivered && !substituteOwnerDelivery;
-      if (zeroPromptBodyWakeDelivered && legacyFinalTransportContent !== undefined
+      // Same when plain-text fallback omitted mentions (e.g. 100290 invalid user).
+      let zeroPromptBodyWakeOnActualCard = zeroPromptBodyWakeDelivered && !substituteOwnerDelivery
+        && (!deliveredAsPlainText
+          || (!!zeroPromptBodyInitiator && !!activePlainTextFallback?.mentionsIncluded.includes(zeroPromptBodyInitiator.openId)));
+      if (!deliveredAsPlainText && zeroPromptBodyWakeDelivered && legacyFinalTransportContent !== undefined
         && zeroPromptBodyInitiator
         && !replyCardHasBodyMention(legacyFinalTransportContent, zeroPromptBodyInitiator.openId)) {
         // A recovered legacy journal can replay a footer-only card frozen by an
@@ -49636,12 +50021,16 @@ function deliverFinalOutput(
         }
         recordTurnTerminalCarrier(ds, msg.turnId, {
           messageId,
-          kind: sendReplyFile || substituteOwnerDelivery ? 'non_patchable' : 'standard_reply_card',
+          kind: sendReplyFile || substituteOwnerDelivery || deliveredAsPlainText ? 'non_patchable' : 'standard_reply_card',
           responseKind: 'final',
         });
       }
       recordPrimaryOutput(messageId);
-      const explicit = unifiedReply?.record.finalSource === 'explicit' ? unifiedReply.record : undefined;
+      const explicit = (unifiedReply?.record.finalSource === 'explicit'
+        ? unifiedReply.record
+        : knownUnifiedReceiptRecord?.finalSource === 'explicit'
+          ? knownUnifiedReceiptRecord
+          : undefined);
       if (messageId && !managedReceiver) {
         if (outputControl?.record.sink.kind !== 'im' || !outputControl.record.sink.answerRequired) {
           noteFinalOutputReceipt(ds, msg.turnId, {
@@ -49650,9 +50039,9 @@ function deliverFinalOutput(
             text: explicit?.finalText ?? safeAssistantText,
           });
         }
-        if (!sendReplyFile && !substituteOwnerDelivery) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
+        if (!sendReplyFile && !substituteOwnerDelivery && !deliveredAsPlainText) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
       }
-      if (!managedReceiver && !sendReplyFile) {
+      if (!managedReceiver && !sendReplyFile && !deliveredAsPlainText) {
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
@@ -49692,11 +50081,12 @@ function deliverFinalOutput(
         // Normal fallback final only; managed VC receivers have their own
         // delivery accounting and no feedback turn_terminal to correlate to.
         await persistFinalOutputDelivery(ds, msg, explicit?.finalText ?? safeAssistantText, effectiveCliId, messageId,
-          explicit ? explicit.feedback?.policy : feedbackPolicy,
-          explicit ? (explicit.feedback && explicit.finalCard ? JSON.parse(explicit.finalCard) as Record<string, unknown> : undefined) : baseFeedbackCard,
-          explicit ? explicit.feedback?.requesterSubjectId : feedbackRequesterSubjectId,
+          deliveredAsPlainText ? undefined : (explicit ? explicit.feedback?.policy : feedbackPolicy),
+          deliveredAsPlainText ? undefined : (explicit ? (explicit.feedback && explicit.finalCard ? JSON.parse(explicit.finalCard) as Record<string, unknown> : undefined) : baseFeedbackCard),
+          deliveredAsPlainText ? undefined : (explicit ? explicit.feedback?.requesterSubjectId : feedbackRequesterSubjectId),
           getBot(ds.larkAppId).config.feedbackWebhooks?.destinations, t, explicit ? messageId : undefined);
       }
+      const deliveredOverflowMessageId = unifiedReply?.record.overflowMessageId ?? activePlainTextFallback?.overflowMessageId;
       observeTurnResultDelivery(resultBinding, finalPublication?.output ?? (explicit
         ? { status: 'unavailable', reason: 'explicit_publication_unproven' }
         : msg.turnFailed
@@ -49705,8 +50095,8 @@ function deliverFinalOutput(
             source: 'transcript' }),
       resultReceipt(finalPublication?.receipt.status ?? (explicit ? 'unknown' : 'delivered'), finalPublication?.receipt.messages ?? (explicit ? [] : [
         { kind: 'primary', messageId },
-        ...(unifiedReply?.record.overflowMessageId
-          ? [{ kind: 'attachment' as const, messageId: unifiedReply.record.overflowMessageId }] : []),
+        ...(deliveredOverflowMessageId
+          ? [{ kind: 'attachment' as const, messageId: deliveredOverflowMessageId }] : []),
       ]), finalPublication?.receipt.reason));
       confirmLinkRefDraft();
       onComplete?.(true, messageId);
@@ -49733,6 +50123,7 @@ function deliverFinalOutput(
         return;
       }
       if (err instanceof ReplyCardWithdrawnError) {
+        if (outputControl) outputControl.rejectedReason = 'message_withdrawn';
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'message_withdrawn'));
@@ -49747,11 +50138,20 @@ function deliverFinalOutput(
       // payload can never be delivered — a long transcript final (Antigravity
       // reads its untruncated log) reaches it, and retrying only ends in a
       // silent give-up with nothing in the chat.
-      const rejectedCode = larkErrorCode(err);
       const localAddressRejected = err instanceof LocalAddressOutboundError;
       const cardRejected = !managedReceiver && !resolveDocCommentTarget(ds, msg.turnId)
-        && (rejectedCode === LARK_CODE_CARD_CONTENT_REJECTED || rejectedCode === LARK_CODE_MESSAGE_CONTENT_TOO_LONG);
+        && !imageFallback.hadUncertainCardAttempt
+        && isNonRetryableReplyCardContentError(err);
       if (isLarkContentAuditError(err) || cardRejected || localAddressRejected) {
+        if (!managedReceiver && !resolveDocCommentTarget(ds, msg.turnId)
+          && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+          try {
+            await new TurnReplyCardStore(config.session.dataDir)
+              .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: false });
+          } catch (cleanupErr) {
+            logger.debug(`[${t}] Could not clear rejected unified reply card pending state: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+          }
+        }
         const deliveredParts = partialResultMessages();
         const permanentReason = localAddressRejected ? 'local_address_outbound_rejected'
           : cardRejected ? 'card_content_rejected' : 'content_audit_blocked';
@@ -49902,7 +50302,7 @@ function deliverFinalOutput(
         return;
       }
       logger.warn(`[${t}] Bridge final_output attempt ${next} failed (${err.message}); retrying in ${FINAL_OUTPUT_RETRY_BACKOFF_MS[next]}ms`);
-      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply, effortSequence);
+      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply, effortSequence, knownFinalReceipt);
     }
   };
   setTimeout(runDeliveryAttempt, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
@@ -49913,6 +50313,8 @@ function deliverFinalOutput(
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
 export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
+export const __testOnly_deliverDirectFinalOutputWithJournal = deliverDirectFinalOutputWithJournal;
+export const __testOnly_deliverReadonlyTaskContinuationPending = deliverReadonlyTaskContinuationPending;
 export const __testOnly_setupWorkerHandlers = setupWorkerHandlers;
 export const __testOnly_reserveWorkerGeneration = reserveWorkerGeneration;
 export const __testOnly_bindPreparedGroupContextWorker = bindPreparedGroupContextWorker;

@@ -2273,8 +2273,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       seedRequester(ds, 'om_overlap_b', 'ou_dispatcher_bot', true);
 
       ds.worker!.emit('message', { ...failedTurn('om_overlap_a'), sessionId: ds.session.sessionId });
-      await vi.advanceTimersByTimeAsync(20);
-      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']);
+      await vi.waitFor(() => expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']));
 
       // The second failure arrives while the first provider send is unresolved.
       ds.worker!.emit('message', { ...failedTurn('om_overlap_b'), sessionId: ds.session.sessionId });
@@ -2282,8 +2281,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a']);
 
       pending[0]!.resolve('om_overlap_a_sent');
-      await vi.advanceTimersByTimeAsync(20);
-      expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a', 'om_overlap_b']);
+      await vi.waitFor(() => expect(pending.map(call => call.turnId)).toEqual(['om_overlap_a', 'om_overlap_b']));
       expect(mentions(pending[0]!.card)).toContain('ou_dispatcher_bot');
       expect(mentions(pending[1]!.card)).not.toContain('ou_dispatcher_bot');
       expect(mentions(pending[1]!.card)).toContain('ou_admin_human');
@@ -3126,16 +3124,16 @@ describe('Bridge final_output delivery (P2 retry)', () => {
   });
 
   it.each([
-    { imageRejected: false, noticeFails: false },
-    { imageRejected: true, noticeFails: false },
-    { imageRejected: false, noticeFails: true },
-  ])('settles permanent card rejection without replay or blocking the next turn: %j', async ({ imageRejected, noticeFails }) => {
+    { imageRejected: false, fallbackTransientFail: false },
+    { imageRejected: true, fallbackTransientFail: false },
+    { imageRejected: false, fallbackTransientFail: true },
+  ])('falls back to in-place plain text on 230099 card rejection without replay or blocking the next turn: %j', async ({ imageRejected, fallbackTransientFail }) => {
     const rejection = imageRejected
       ? new Error('Failed to reply message: ErrCode: 200570; card contains invalid image keys (code: 230099)')
       : { response: { status: 400, data: { code: 230099, msg: 'Invalid card schema' } } };
     const sessionReply = vi.fn().mockRejectedValueOnce(rejection);
     if (imageRejected) sessionReply.mockRejectedValueOnce(rejection);
-    if (noticeFails) sessionReply.mockRejectedValueOnce(new Error('notice unavailable'));
+    if (fallbackTransientFail) sessionReply.mockRejectedValueOnce(new Error('transient network timeout'));
     sessionReply.mockResolvedValue('om_reply');
     const closeSession = vi.fn();
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession });
@@ -3160,15 +3158,21 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     worker.emit('message', final);
     await vi.advanceTimersByTimeAsync(30_000);
     await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger).toHaveLength(1));
-    const expectedCalls = imageRejected ? 3 : 2;
+    const expectedCalls = (imageRejected ? 3 : 2) + (fallbackTransientFail ? 1 : 0);
     expect(sessionReply).toHaveBeenCalledTimes(expectedCalls);
-    const notice = sessionReply.mock.calls.at(-1)!;
-    expect(notice[2]).toBe('text');
-    expect(notice[1]).toContain('230099');
-    expect(notice[1]).not.toContain('Answer A.');
-    expect(notice[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
-    expect(notice[5].uuid).toHaveLength(50);
-    expect(ds.agentAttention).toMatchObject({ kind: 'blocked', reason: 'card content 230099' });
+    const fallbackCall = sessionReply.mock.calls.at(-1)!;
+    expect(fallbackCall[2]).toBe('text');
+    expect(fallbackCall[1]).toContain('Answer A.');
+    expect(fallbackCall[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
+    expect(fallbackCall[5].uuid).toMatch(/^c[fm]_[0-9a-f]{46}$/);
+    expect(fallbackCall[5].uuid).not.toBe(sessionReply.mock.calls[0][5].uuid);
+    if (fallbackTransientFail) {
+      // Retry reuses the exact plain-text payload and UUID without re-trying the refused card.
+      const priorAttempt = sessionReply.mock.calls.at(-2)!;
+      expect(priorAttempt[2]).toBe('text');
+      expect(priorAttempt[5].uuid).toBe(fallbackCall[5].uuid);
+    }
+    expect(ds.agentAttention).not.toMatchObject({ kind: 'blocked' });
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'codex_app_dispatch_persisted', requestId: 'settle-a', ok: true,
     }));
@@ -3194,6 +3198,53 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger).toHaveLength(0));
     expect(sessionReply).toHaveBeenCalledTimes(expectedCalls + 1);
     expect(sessionReply.mock.calls.at(-1)?.[1]).toContain('Answer B.');
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { noticeFails: false },
+    { noticeFails: true },
+  ])('settles permanent card+fallback rejection without replay or blocking the next turn: %j', async ({ noticeFails }) => {
+    const rejection = { response: { status: 400, data: { code: 230099, msg: 'Invalid card schema' } } };
+    const sessionReply = vi.fn()
+      .mockRejectedValueOnce(rejection) // interactive card rejected
+      .mockRejectedValueOnce(rejection); // plain-text fallback also permanently rejected
+    if (noticeFails) sessionReply.mockRejectedValueOnce(new Error('notice unavailable'));
+    sessionReply.mockResolvedValue('om_reply');
+    const closeSession = vi.fn();
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.session.codexAppDispatchLedger = [
+      { dispatchId: 'dispatch-a', turnId: 'turn-a', state: 'prepared', content: 'A',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_topic_a' } },
+      { dispatchId: 'dispatch-b', turnId: 'turn-b', state: 'accepted', content: 'B' },
+    ];
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const final = {
+      type: 'final_output', sessionId: ds.session.sessionId,
+      content: 'Answer A.',
+      lastUuid: 'uuid-a', turnId: 'turn-a',
+      codexAppSettlement: {
+        requestId: 'settle-a', generation: 'generation-1', seq: 1, dispatchId: 'dispatch-a',
+      },
+    } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>;
+    worker.emit('message', final);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(() => expect(ds.session.codexAppDispatchLedger).toHaveLength(1));
+    expect(sessionReply).toHaveBeenCalledTimes(3);
+    const notice = sessionReply.mock.calls.at(-1)!;
+    expect(notice[2]).toBe('text');
+    expect(notice[1]).toContain('230099');
+    expect(notice[1]).not.toContain('Answer A.');
+    expect(notice[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
+    expect(notice[5].uuid).toHaveLength(50);
+    expect(ds.agentAttention).toMatchObject({ kind: 'blocked', reason: 'card content 230099' });
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'codex_app_dispatch_persisted', requestId: 'settle-a', ok: true,
+    }));
     expect(closeSession).not.toHaveBeenCalled();
   });
 
@@ -4033,7 +4084,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(clearPendingDraft).toHaveBeenCalledOnce();
   });
 
-  it.each(['revoked_after_receipt', 'card_rejected', 'local_address_rejected'] as const)('settles the real handoff delivery pipeline for %s', async scenario => {
+  it.each(['revoked_after_receipt', 'card_rejected_fallback_delivered', 'card_rejected_unrecoverable', 'local_address_rejected'] as const)('settles the real handoff delivery pipeline for %s', async scenario => {
     const previousDir = config.session.dataDir;
     const directory = mkdtempSync(join(tmpdir(), 'handoff-real-pool-'));
     (config.session as any).dataDir = directory;
@@ -4046,10 +4097,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       store.accept(snapshot, { mode: 'thread', rootMessageId: 'om_original_target' }, 'ou_original_requester');
       let allowed = true;
       const sessionReply = vi.fn(async (_root: string, body: string, kind: string) => {
-        if (scenario === 'card_rejected' && kind === 'interactive') throw { response: { data: { code: 230099, msg: 'rejected card' } } };
+        if (scenario === 'card_rejected_fallback_delivered' && kind === 'interactive') {
+          throw { response: { data: { code: 230099, msg: 'rejected card' } } };
+        }
+        if (scenario === 'card_rejected_unrecoverable' && kind === 'interactive') {
+          throw { response: { data: { code: 230025, msg: 'content too long' } } };
+        }
         if (scenario === 'local_address_rejected' && kind === 'interactive') throw new LocalAddressOutboundError();
         if (scenario === 'revoked_after_receipt') allowed = false;
-        return kind === 'text' ? 'om_aux_notice' : 'om_known_final';
+        return kind === 'text' ? 'om_text_delivery' : 'om_known_final';
       });
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js');
@@ -4073,6 +4129,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       if (scenario === 'revoked_after_receipt') {
         expect(sessionReply).toHaveBeenCalledTimes(1);
         expect(store.read(snapshot.intentId)).toMatchObject({ state: 'delivered', messageId: 'om_known_final' });
+      } else if (scenario === 'card_rejected_fallback_delivered') {
+        expect(sessionReply).toHaveBeenCalledTimes(2);
+        expect(sessionReply.mock.calls[0][2]).toBe('interactive');
+        expect(sessionReply.mock.calls[1][2]).toBe('text');
+        expect(sessionReply.mock.calls[1][1]).not.toContain('/custom/project/');
+        expect(sessionReply.mock.calls[1][1]).toContain('final answer src/index.ts');
+        expect(store.read(snapshot.intentId)).toMatchObject({ state: 'delivered', messageId: 'om_text_delivery' });
+        expect(store.read(snapshot.intentId)?.transport?.msgType).toBe('text');
+        expect(ledger.read({ larkAppId: ds.larkAppId, sessionId: output.sessionId, turnId: output.turnId })?.final?.messageId).toBe('om_text_delivery');
       } else {
         expect(sessionReply).toHaveBeenCalledTimes(2);
         expect(sessionReply.mock.calls[0][2]).toBe('interactive');
@@ -4258,9 +4323,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       ...finalOutputMsg(),
       sessionId: ds.session.sessionId,
     });
-    await vi.advanceTimersByTimeAsync(1);
-
-    expect(sessionReply).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
     expect(ds.finalOutputDeliveriesInFlight?.size).toBe(1);
 
     resolveReply('om_reply');
@@ -4315,8 +4378,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       ...finalOutputMsg(),
       sessionId: ds.session.sessionId,
     });
-    await vi.advanceTimersByTimeAsync(10);
-
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
     expect(ds.usageLimit).toBeUndefined();
     expect(ds.lastScreenStatus).not.toBe('limited');
     expect(sessionReply).toHaveBeenCalled();
@@ -4427,7 +4489,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       sourceHermesSessionId: 'hermes-A',
     });
 
-    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(ds.lastBridgeEmittedUuid).toBe(SCOPED_DEDUPE_KEY));
 
     expect(ds.hermesBridgeSourceSessionIds).toEqual(new Set(['hermes-A']));
     expect(sessionReply).toHaveBeenCalledTimes(1);
@@ -4629,9 +4691,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       sessionId: ds.session.sessionId,
     });
 
-    await vi.advanceTimersByTimeAsync(10);
-
-    expect(sessionReply).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
     expect(ds.lastBridgeEmittedUuid).toBe(SCOPED_DEDUPE_KEY);
   });
 
@@ -5612,8 +5672,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId: 'local-native-2',
         lastUuid: 'uuid-2', terminalLocal: true, content: 'Next terminal final',
       });
-      await vi.advanceTimersByTimeAsync(10);
-      expect(sessionReply).toHaveBeenCalledTimes(3);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(3));
       expect(String(sessionReply.mock.calls[2][1])).toContain('<at id=ou_later></at>');
       expect(sessionReply.mock.calls[2][5]).toMatchObject({ replyTarget: { mode: 'quote', rootMessageId: 'om_new_topic' } });
     },
@@ -7904,6 +7963,187 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     expect(ds.lastBridgeEmittedUuid).toBeUndefined();
   });
+
+  it('keeps direct IPC restart uncertainty and stable redelivery identity', async () => {
+    const output = {
+      ...finalOutputMsg(), sessionId: 'sid-final-out', turnId: 'om_main_restart', content: 'Main direct answer', persistAckRequestId: 'main-ack-1',
+    };
+    const snapshot = outputSnapshot('app_test', output);
+    const committed: string[] = [];
+    const firstDs = makeDs();
+    firstDs.adoptedFrom = undefined;
+    initWorkerPool({
+      sessionReply: async () => {
+        committed.push('om_main_card_committed_before_timeout');
+        firstDs.worker = undefined;
+        throw { isAxiosError: true, code: 'ETIMEDOUT', message: 'main IPC crash after possible card commit' };
+      },
+      getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+    });
+    __testOnly_setupWorkerHandlers(firstDs, firstDs.worker!);
+    (firstDs.worker as any).emit('message', output);
+    await vi.waitFor(() => expect(committed).toHaveLength(1));
+    await vi.waitFor(() => expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('blocked'));
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    const secondDs = makeDs();
+    secondDs.adoptedFrom = undefined;
+    const run2Kinds: string[] = [];
+    initWorkerPool({
+      sessionReply: async (_root: string, _body: string, kind: string) => {
+        run2Kinds.push(kind);
+        if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'clean rejection after restart' } } };
+        committed.push('om_main_forbidden_restart_text');
+        return 'om_main_forbidden_restart_text';
+      },
+      getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+    });
+    __testOnly_setupWorkerHandlers(secondDs, secondDs.worker!);
+    (secondDs.worker as any).emit('message', { ...output, persistAckRequestId: 'main-ack-2', pendingFinalRedelivery: true });
+    await vi.waitFor(() => expect(run2Kinds).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(secondDs.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'final_output_persisted', requestId: 'main-ack-2', ok: false,
+    })), { timeout: 30_000 });
+    expect(run2Kinds).toHaveLength(3);
+    expect(run2Kinds.every(kind => kind === 'interactive')).toBe(true);
+    expect(committed).toEqual(['om_main_card_committed_before_timeout']);
+    expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('blocked');
+  });
+
+  it('replays a settled direct IPC final across changed ACK metadata without another provider effect', async () => {
+    const output = {
+      ...finalOutputMsg(), sessionId: 'sid-final-out', turnId: 'om_main_settled_replay', content: 'Settled direct answer', persistAckRequestId: 'main-settled-ack-1',
+    };
+    const snapshot = outputSnapshot('app_test', output);
+    const firstDs = makeDs();
+    firstDs.adoptedFrom = undefined;
+    const firstReply = vi.fn(async () => 'om_main_settled_answer');
+    initWorkerPool({ sessionReply: firstReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    __testOnly_setupWorkerHandlers(firstDs, firstDs.worker!);
+    (firstDs.worker as any).emit('message', output);
+    await vi.waitFor(() => expect(firstDs.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'final_output_persisted', requestId: 'main-settled-ack-1', ok: true,
+    })));
+    expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('settled');
+
+    const secondDs = makeDs();
+    secondDs.adoptedFrom = undefined;
+    const secondReply = vi.fn(async () => 'om_forbidden_second_provider_effect');
+    initWorkerPool({ sessionReply: secondReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    __testOnly_setupWorkerHandlers(secondDs, secondDs.worker!);
+    (secondDs.worker as any).emit('message', { ...output, persistAckRequestId: 'main-settled-ack-2', pendingFinalRedelivery: true });
+    await vi.waitFor(() => expect(secondDs.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'final_output_persisted', requestId: 'main-settled-ack-2', ok: true,
+    })));
+    expect(secondReply).not.toHaveBeenCalled();
+    expect(firstReply).toHaveBeenCalledTimes(1);
+    expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('settled');
+  });
+
+  it('serializes a legacy automatic final with a later explicit send', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    getBot('app_test').config.replyCardMode = 'legacy';
+    const turnId = 'om_legacy_explicit_race';
+    let automaticStarted = false;
+    let releaseAutomatic: ((messageId: string) => void) | undefined;
+    const sessionReply = vi.fn(async () => {
+      automaticStarted = true;
+      return new Promise<string>(resolve => { releaseAutomatic = messageId => resolve(messageId); });
+    });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    (ds.worker as any).emit('message', {
+      ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Legacy automatic answer',
+    });
+    await vi.waitFor(() => expect(automaticStarted).toBe(true));
+
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    try {
+      let explicitDispatched = false;
+      const explicit = ledger.execute(
+        { larkAppId: 'app_test', sessionId: ds.session.sessionId, turnId },
+        'final', 'Legacy explicit answer',
+        async () => { explicitDispatched = true; return 'om_forbidden_legacy_explicit'; },
+        { fenced: true, providerUuid: 'brc_legacy_explicit_race', reuseExistingFinal: true },
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(explicitDispatched).toBe(false);
+
+      let explicitResult: Awaited<typeof explicit> | undefined;
+      void explicit.then(result => { explicitResult = result; });
+      releaseAutomatic?.('om_legacy_automatic_final');
+      await vi.waitFor(() => expect(explicitResult).toBeDefined());
+      expect(explicitResult).toMatchObject({ messageId: 'om_legacy_automatic_final', replayed: true });
+      expect(explicitDispatched).toBe(false);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseAutomatic?.('om_legacy_automatic_cleanup');
+      ledger.close();
+    }
+  });
+
+  it('serializes an in-flight main IPC text fallback with an explicit ledger retry', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    getBot('app_test').config.replyCardMode = 'unified';
+    const turnId = 'om_main_explicit_race';
+    const explicitText = 'Main explicit authoritative A';
+    const { updateTurnReplyCard } = await import('../src/core/turn-reply-card.js');
+    await expect(updateTurnReplyCard(ds, turnId, {
+      kind: 'final', text: explicitText,
+      card: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: explicitText }] } }),
+      source: 'explicit',
+    }, async () => { throw { response: { status: 400, data: { code: 230099, msg: 'main explicit rejected' } } }; })).rejects.toBeDefined();
+
+    const committed: string[] = [];
+    let releaseText!: (messageId: string) => void;
+    let textStarted = false;
+    let sentTextBody = '';
+    initWorkerPool({
+      sessionReply: async (_root: string, body: string, kind: string) => {
+        if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'main explicit rejected on replay' } } };
+        textStarted = true;
+        sentTextBody = body;
+        return await new Promise<string>(resolve => {
+          releaseText = messageId => { committed.push(messageId); resolve(messageId); };
+        });
+      },
+      getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    (ds.worker as any).emit('message', { ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Main automatic bridge B' });
+    await vi.waitFor(() => expect(textStarted).toBe(true));
+
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    let explicitDispatched = false;
+    try {
+      const explicit = ledger.execute(
+        { larkAppId: 'app_test', sessionId: ds.session.sessionId, turnId },
+        'final', explicitText,
+        async () => {
+          explicitDispatched = true;
+          committed.push('om_main_explicit_retry_card');
+          return 'om_main_explicit_retry_card';
+        },
+        { fenced: true, providerUuid: 'brc_main_explicit_retry', reuseExistingFinal: true },
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(explicitDispatched).toBe(false);
+      let explicitResult: Awaited<typeof explicit> | undefined;
+      void explicit.then(result => { explicitResult = result; });
+      releaseText('om_main_serialized_text');
+      await vi.waitFor(() => expect(explicitResult).toBeDefined());
+      expect(explicitResult!.messageId).toBe('om_main_explicit_retry_card');
+      expect(explicitDispatched).toBe(true);
+      expect(committed).toEqual(['om_main_serialized_text', 'om_main_explicit_retry_card']);
+      expect(sentTextBody).not.toContain(explicitText);
+      expect(sentTextBody).not.toContain('Main automatic bridge B');
+    } finally {
+      ledger.close();
+    }
+  });
 });
 
 describe('Worker hidden schedule retirement', () => {
@@ -8427,12 +8667,13 @@ describe('Worker turn_terminal routing', () => {
     expect(sessionReply.mock.calls[0][1]).toBe('trigger warning still shows');
 
     // … and an unrelated turn on the same session keeps its final_output loud.
-    (ds.worker as any).emit('message', {
+    // Durable IPC admission is completion-based, not a fixed wall-clock bound.
+    const otherTurn = {
       type: 'final_output', sessionId: ds.session.sessionId,
       content: 'human turn answer', lastUuid: 'human-uuid', turnId: 'other-turn',
-    } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>);
-    await new Promise(r => setTimeout(r, 10));
-    expect(sessionReply).toHaveBeenCalledTimes(2);
+    } satisfies Extract<WorkerToDaemon, { type: 'final_output' }>;
+    (ds.worker as any).emit('message', otherTurn);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
     expect(sessionReply.mock.calls[1][1]).toContain('human turn answer');
     expect(sessionReply.mock.calls[1][4]).toBe('other-turn');
   });
