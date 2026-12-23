@@ -14189,10 +14189,9 @@ async function cmdSend(
   const fallbackEnvSessionId = opencode2NativeDecisionRequired
     ? undefined
     : process.env.BOTMUX_SESSION_ID;
-  const inferredSessionId = (liveMarkerCtx?.sessionId || undefined)
-    ?? (opencode2NativeDecisionRequired
-      ? nativeAuthoritativeSessionId
-      : ancestorCtx?.sessionId);
+  const inferredSessionId = opencode2NativeDecisionRequired
+    ? (liveMarkerCtx?.sessionId || nativeAuthoritativeSessionId)
+    : ancestorCtx?.sessionId;
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
