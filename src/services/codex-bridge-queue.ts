@@ -274,9 +274,6 @@ export interface CodexPendingTurn {
   /** Opaque native turn identifier carried as additive observability metadata
    *  without participating in steer/HOL-drop routing. */
   nativeTurnId?: string;
-  /** True once a `cli_settled` boundary marker has already been observed for
-   *  this closed turn, preventing a later turn's marker from backfilling it. */
-  settledObserved?: boolean;
   sourceMessageId?: string;
   /** A fresh lifecycle observed while this HOL successor still owns the
    * input. It is only a candidate until a terminal or another user arrives;
@@ -2068,24 +2065,6 @@ export class CodexBridgeQueue {
       return;
     }
     if (ev.kind === 'cli_settled') {
-      // Backfill nativeTurnId from the turn-settled marker ONLY onto the single
-      // most recent active/closed turn, once per turn and within the same
-      // session, so a later turn's marker can never stamp an earlier closed turn.
-      for (let i = this.queue.length - 1; i >= 0; i--) {
-        const candidate = this.queue[i]!;
-        if (!candidate.started && candidate.finalText === undefined) continue;
-        if (candidate.finalText !== undefined && !candidate.settledObserved) {
-          candidate.settledObserved = true;
-          if (
-            ev.nativeTurnId
-            && !candidate.nativeTurnId
-            && (!candidate.sourceSessionId || !ev.sourceSessionId || candidate.sourceSessionId === ev.sourceSessionId)
-          ) {
-            candidate.nativeTurnId = ev.nativeTurnId;
-          }
-        }
-        break;
-      }
       // Queued input is taken up before the CLI settles. A head still held
       // here went back to the editor (abort) or was otherwise dropped, so its
       // normal lease runs again from now.

@@ -39053,6 +39053,7 @@ async function handleTrustedCodexAppMarker(
       : receivedAtMs;
     let turnId: string;
     let nativeTurnId: string | undefined;
+    let observedNativeTurnId: string | undefined;
     let replyTurnId: string | undefined;
     let dispatchAttempt: number | undefined;
     let linkRefMode: 'observe' | 'enabled' | undefined;
@@ -39081,6 +39082,7 @@ async function handleTrustedCodexAppMarker(
         dispatchId: codexAppDispatchId,
         handle: codexAppDispatchHandle,
       } = settlement);
+      observedNativeTurnId = nativeTurnId;
       // R4-B4 worker-side defense-in-depth: a superseded settlement is only valid
       // for a steerable exact head that STILL has a successor reservation
       // (remaining > 0). A single forged superseded on the only head would
@@ -39135,6 +39137,9 @@ async function handleTrustedCodexAppMarker(
         && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
         ? payload.dispatchAttempt
         : undefined;
+      const payloadNativeTurnId = typeof payload.nativeTurnId === 'string' && payload.nativeTurnId.trim()
+        ? payload.nativeTurnId.trim()
+        : undefined;
       if (!identity.ok) {
         let reconciledTurnId: string | undefined;
         if (isSteerableAcpRunner) {
@@ -39153,6 +39158,7 @@ async function handleTrustedCodexAppMarker(
             )) {
             reconciledTurnId = matchedQueued.turnId;
             nativeTurnId = markerTurnId;
+            observedNativeTurnId = payloadNativeTurnId;
             dispatchAttempt = matchedQueued.dispatchAttempt;
           } else if (currentBotmuxTurnId && Array.isArray(payload.steeredTurns)) {
             // Case 2: mid-turn `botmux send --response-kind final` already
@@ -39172,6 +39178,7 @@ async function handleTrustedCodexAppMarker(
             if (matchedSteeredCurrent && host?.turnId === markerTurnId && host.dispatchAttempt === markerDispatchAttempt) {
               reconciledTurnId = currentBotmuxTurnId;
               nativeTurnId = markerTurnId;
+              observedNativeTurnId = payloadNativeTurnId;
               dispatchAttempt = currentBotmuxDispatchAttempt;
               onlyloopsReconciledHostTurn = {
                 turnId: markerTurnId,
@@ -39195,6 +39202,7 @@ async function handleTrustedCodexAppMarker(
         turnId = reconciledTurnId;
       } else {
         ({ turnId, nativeTurnId } = identity);
+        observedNativeTurnId = identity.nativeTurnId;
         if (payload.dispatchAttempt !== undefined
             && payload.dispatchAttempt !== currentBotmuxDispatchAttempt) {
           log(
@@ -39393,7 +39401,7 @@ async function handleTrustedCodexAppMarker(
         content: (suppressDelivery || isSuperseded) ? '' : deliverableContent,
         lastUuid: turnId,
         turnId,
-        ...(nativeTurnId ? { nativeTurnId } : {}),
+        ...(observedNativeTurnId ? { nativeTurnId: observedNativeTurnId } : {}),
         ...(replyTurnId ? { replyTurnId } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -39463,7 +39471,7 @@ async function handleTrustedCodexAppMarker(
         content: deliverableContent,
         lastUuid: turnId,
         turnId,
-        ...(nativeTurnId ? { nativeTurnId } : {}),
+        ...(observedNativeTurnId ? { nativeTurnId: observedNativeTurnId } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
         ...(linkRefMode ? { linkRefMode } : {}),
@@ -39484,7 +39492,7 @@ async function handleTrustedCodexAppMarker(
           content: '',
           lastUuid: turnId,
           turnId,
-          ...(nativeTurnId ? { nativeTurnId } : {}),
+          ...(observedNativeTurnId ? { nativeTurnId: observedNativeTurnId } : {}),
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(linkRefMode ? { linkRefMode } : {}),
           suppressDelivery: true,

@@ -972,19 +972,18 @@ function piTurnBoundaryStopReason(obj: any): { present: boolean; lastStopReason?
 function flushHeldPiError(
   state: PiPendingTurnState,
   sessionId: string | undefined,
-  boundaryNativeTurnId?: string,
 ): PiBridgeEvent[] {
   const held = state.error;
   if (!held) return [];
   state.error = undefined;
-  const nativeTurnId = held.nativeTurnId ?? boundaryNativeTurnId;
+  state.openingUserEntryId = undefined;
   return [{
     uuid: held.uuid,
     timestampMs: held.timestampMs,
     kind: 'assistant_final',
     text: held.text,
     sourceSessionId: sessionId,
-    ...(nativeTurnId ? { nativeTurnId } : {}),
+    ...(held.nativeTurnId ? { nativeTurnId: held.nativeTurnId } : {}),
     ...piTerminalOutcome('error', held.errorMessage),
   }];
 }
@@ -1065,7 +1064,6 @@ export function drainPiTranscript(
         kind: 'cli_settled',
         text: '',
         sourceSessionId: sessionId,
-        ...(boundary.nativeTurnId ? { nativeTurnId: boundary.nativeTurnId } : {}),
       });
       // One marker proves the extension is live here; from now on the marker
       // (or the backstop) resolves holds, never a bare user record. Set before
@@ -1079,7 +1077,7 @@ export function drainPiTranscript(
       // error. Only a marker that actually closes a turn resolves the hold.
       if (boundary.lastStopReason === undefined) continue;
       if (boundary.lastStopReason === PI_TURN_BOUNDARY_STOP_REASON_ERROR) {
-        events.push(...flushHeldPiError(pending, sessionId, boundary.nativeTurnId));
+        events.push(...flushHeldPiError(pending, sessionId));
       } else {
         pending.error = undefined;
       }

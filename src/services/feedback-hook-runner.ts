@@ -64,11 +64,19 @@ export async function runFeedbackHook(input: {
   const hook = normalizeFeedbackHook(input.hook);
   const result = (outcome: HookResult['outcome'], publicMessage: string): HookResult =>
     ({ schemaVersion: 1, executionId: input.event.executionId, outcome, publicMessage, receiptRefs: [] });
+  const isFeedbackRevised = input.event.type === 'feedback.revised';
+  const validFeedbackRevisedShape = !isFeedbackRevised
+    || (input.event.action === null
+      && typeof input.event.feedback?.buttonKey === 'string'
+      && input.event.feedback.buttonKey.length > 0
+      && input.event.feedback.buttonKey !== '*');
+  const validActionAuthorization = input.event.action !== null
+    ? (!isFeedbackRevised && hook.allowedActionIds.includes(input.event.action.id))
+    : isFeedbackRevised;
   if (!hook.enabled || hook.hostId !== input.hostId || !hook.allowedBotAppIds.includes(input.event.bot.appId)
     || !hookAllowsChat(hook, input.event.scope.chatId)
-    || (input.event.action !== null
-      ? !hook.allowedActionIds.includes(input.event.action.id)
-      : input.event.type !== 'feedback.revised')) {
+    || !validFeedbackRevisedShape
+    || !validActionAuthorization) {
     return result('blocked', 'Hook is disabled or outside its authorized scope');
   }
   if (Object.keys(input.env).some(name => !(name in hook.envRefs))) return result('blocked', 'Unexpected environment variable');

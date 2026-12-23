@@ -253,10 +253,10 @@ function findTurnOpeningUserEntryId(
         break;
       }
     }
-    if (!foundBaseline && lastBoundaryIdx === -1) return undefined;
+    if (!foundBaseline) return undefined;
   } else if (baseline.count > 0 && baseline.count <= entries.length) {
     baselineStart = baseline.count;
-  } else if (baseline.count > entries.length && lastBoundaryIdx === -1) {
+  } else if (baseline.count > entries.length) {
     return undefined;
   }
   const startIdx = lastBoundaryIdx >= 0 ? Math.max(lastBoundaryIdx + 1, baselineStart) : baselineStart;

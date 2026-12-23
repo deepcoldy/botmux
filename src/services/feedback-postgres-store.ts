@@ -43,7 +43,7 @@ function cardTemplate(value: Record<string, unknown> | undefined): Record<string
   return card;
 }
 
-export class PostgresFeedbackStore implements FeedbackStore {
+class PostgresFeedbackStore implements FeedbackStore {
   constructor(private readonly pool: Pool, private readonly dataDir?: string) {}
   async close(): Promise<void> { await this.pool.end(); }
   private async transaction<Result>(operation: (client: PoolClient) => Promise<Result>, ordered = true): Promise<Result> {

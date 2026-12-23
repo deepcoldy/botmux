@@ -1,6 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SkillFeedbackStore } from '../src/services/skill-feedback-store.js';
 import { FeedbackExtensionStore } from '../src/services/feedback-extension-store.js';
@@ -11,17 +13,29 @@ import { HOOK_EVENT_MAX_BYTES, runFeedbackHook, type HookEvent } from '../src/se
 import { pendingFeedbackHookAuthorized } from '../src/services/feedback-extension-host.js';
 import { feedbackSupabaseSchemaSql } from '../src/services/feedback-supabase-schema.js';
 import { ensurePostgresFeedbackSchema } from '../src/services/feedback-postgres-schema.js';
-import { PostgresFeedbackStore } from '../src/services/feedback-postgres-store.js';
+import { openPostgresFeedbackStore } from '../src/services/feedback-postgres-store.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { defaultFeedbackTemplate } from '../src/services/feedback-template.js';
 import { recordRelayedTurnDelivery } from '../src/core/relayed-turn-delivery.js';
-import { drainPiTranscript, resetPiPendingTurnState } from '../src/services/pi-transcript.js';
+import {
+  drainPiTranscript,
+  PI_TURN_BOUNDARY_TIMEOUT_MS,
+  resetPiPendingTurnState,
+} from '../src/services/pi-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
+import {
+  projectLarkTurnInbound,
+  recordSessionTurnInput,
+  stageSessionTurnInbound,
+  updateSessionTurnNativeAnchor,
+} from '../src/services/session-turns.js';
 import registerBotmuxTurnBoundaryExtension, {
   PI_TURN_BOUNDARY_CUSTOM_TYPE,
 } from '../src/adapters/cli/pi-turn-boundary-extension.js';
-import { tsEvalArgs } from './helpers/ts-runner.js';
+import { spawnSyncTsScript, tsEvalArgs } from './helpers/ts-runner.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import type { Session } from '../src/types.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -200,6 +214,67 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
     }
   });
 
+  it('populates nativeTurnId from persisted session-turns anchor during direct host cmdSend delivery and leaves it undefined when absent', async () => {
+    const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
+    const runDirectSend = (withAnchor: boolean) => {
+      const root = tempDir('feedback-cmdsend-ntid-');
+      const dataDir = join(root, 'data');
+      const turnId = 'om_human_turn_1';
+      const session = {
+        sessionId: 'sid_direct', status: 'active', cliId: 'codex', cliSessionId: 'ns_direct_1',
+        larkAppId: 'cli_test', chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread',
+        chatType: 'group', workingDir: root, ownerOpenId: 'ou_owner',
+      } as Session;
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: session.sessionId, turnId,
+      }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: 'cli_test', larkAppSecret: 'test-secret', cliId: 'codex', replyCardMode: 'legacy',
+        feedback: { enabled: true, audience: 'everyone' },
+      }]));
+      seedPersistedSessionRows(dataDir, 'cli_test', { [session.sessionId]: session });
+      if (withAnchor) {
+        stageSessionTurnInbound(dataDir, session.sessionId, turnId, projectLarkTurnInbound({
+          messageId: turnId, rootId: 'om_root', senderId: 'ou_owner', senderType: 'user',
+          createTime: '0', msgType: 'text', content: 'hello',
+        }, []));
+        recordSessionTurnInput({ dataDir, sessionId: session.sessionId, turnId, input: 'hello', cliId: 'codex' });
+        updateSessionTurnNativeAnchor(dataDir, session.sessionId, turnId, 'ns_direct_1', 'native-turn-anchor-99');
+      }
+      const res = spawnSyncTsScript(fixture, ['send', 'direct final answer', '--response-kind', 'final', '--no-mention'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 30_000,
+        env: {
+          PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
+          BOTS_CONFIG: join(root, 'bots.json'), BOTMUX_SESSION_ID: session.sessionId,
+          BOTMUX_TURN_ID: turnId, BOTMUX_LARK_APP_ID: 'cli_test',
+        },
+      });
+      expect(res.status, String(res.stderr)).toBe(0);
+      return dataDir;
+    };
+
+    const dirWithAnchor = runDirectSend(true);
+    const storeWith = await SkillFeedbackStore.open(dirWithAnchor);
+    try {
+      const deliveries = storeWith.listSubjectDeliveries('cli_test', 'oc_test', 'om_root');
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]?.nativeTurnId).toBe('native-turn-anchor-99');
+    } finally {
+      storeWith.close();
+    }
+
+    const dirWithoutAnchor = runDirectSend(false);
+    const storeWithout = await SkillFeedbackStore.open(dirWithoutAnchor);
+    try {
+      const deliveries = storeWithout.listSubjectDeliveries('cli_test', 'oc_test', 'om_root');
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]?.nativeTurnId).toBeUndefined();
+    } finally {
+      storeWithout.close();
+    }
+  });
+
   it('normalizes whitespace-only nativeTurnId to NULL across SQLite reads and events', async () => {
     const dataDir = tempDir('feedback-empty-ntid-');
     const store = await SkillFeedbackStore.open(dataDir);
@@ -256,7 +331,7 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
     await ensurePostgresFeedbackSchema(fakeClientPresent, 'feedback_test', 'inst-1');
     expect(queriesPresent.some(sql => /ALTER TABLE/i.test(sql))).toBe(false);
 
-    // Behavioral round-trip through PostgresFeedbackStore (recordTurnDelivery -> findDeliveryById -> recordTurnTerminal).
+    // Behavioral round-trip through production openPostgresFeedbackStore (no test-only class export).
     const tables = {
       responses: new Map<string, Record<string, any>>(),
       deliveries: new Map<string, Record<string, any>>(),
@@ -270,8 +345,11 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
         if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(norm) || /pg_advisory_xact_lock/i.test(norm)) {
           return { rowCount: 0, rows: [] };
         }
+        if (/FROM\s+pg_namespace\b/i.test(norm)) return { rowCount: 1, rows: [{}] };
+        if (/to_regclass/i.test(norm)) return { rowCount: 1, rows: [{ name: 'feedback_test.feedback_storage_meta' }] };
+        if (/information_schema\.columns/i.test(norm)) return { rowCount: 1, rows: [{}] };
         if (/^SELECT\b.*\bFROM\s+feedback_storage_meta\b/i.test(norm)) {
-          return { rowCount: 1, rows: [{ version: 1, instance_id: 'inst-1', state: 'active' }] };
+          return { rowCount: 1, rows: [{ version: 1, instance_id: 'inst-1', state: 'active', migration_id: null }] };
         }
         const insertMatch = norm.match(/^INSERT INTO (\w+)\s*\(([^)]+)\)/i);
         if (insertMatch) {
@@ -339,31 +417,46 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
         return { rowCount: 0, rows: [] };
       }),
     };
-    const pgStore = new PostgresFeedbackStore(
-      { connect: async () => mockClient, query: mockClient.query, end: async () => {} } as any,
-    );
-    const pgDelivery = await pgStore.recordTurnDelivery({
-      botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg',
-      nativeSessionId: 'ns_pg', nativeTurnId: 'nt_pg_1',
-      platform: 'lark', platformAppId: 'app_pg', platformMessageId: 'om_pg_1',
-      chatId: 'oc_pg', topicRootId: 'om_root_pg', dispatchAttempt: 1,
-      content: 'pg answer', cardMode: 'feedback', status: 'delivered',
-    });
-    expect(pgDelivery.nativeTurnId).toBe('nt_pg_1');
-    expect((await pgStore.findDeliveryById(pgDelivery.deliveryId))?.nativeTurnId).toBe('nt_pg_1');
-    const pgCompleted = await pgStore.recordTurnTerminal({
-      botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg', dispatchAttempt: 1, status: 'completed',
-    });
-    expect(pgCompleted?.nativeTurnId).toBe('nt_pg_1');
+    const connectSpy = vi.spyOn(Pool.prototype, 'connect').mockImplementation((async () => mockClient) as any);
+    const querySpy = vi.spyOn(Pool.prototype, 'query').mockImplementation((mockClient.query as any));
+    const endSpy = vi.spyOn(Pool.prototype, 'end').mockImplementation((async () => {}) as any);
+    try {
+      const pgStore = await openPostgresFeedbackStore({
+        kind: 'postgres', host: '127.0.0.1', port: 5432, database: 'feedback',
+        user: 'botmux', schema: 'feedback_test', passwordRef: 'env:PG_PASS',
+        tls: { mode: 'disable' }, connectTimeoutMs: 1000,
+      }, 'secret', 'inst-1');
+      try {
+        const pgDelivery = await pgStore.recordTurnDelivery({
+          botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg',
+          nativeSessionId: 'ns_pg', nativeTurnId: 'nt_pg_1',
+          platform: 'lark', platformAppId: 'app_pg', platformMessageId: 'om_pg_1',
+          chatId: 'oc_pg', topicRootId: 'om_root_pg', dispatchAttempt: 1,
+          content: 'pg answer', cardMode: 'feedback', status: 'delivered',
+        });
+        expect(pgDelivery.nativeTurnId).toBe('nt_pg_1');
+        expect((await pgStore.findDeliveryById(pgDelivery.deliveryId))?.nativeTurnId).toBe('nt_pg_1');
+        const pgCompleted = await pgStore.recordTurnTerminal({
+          botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg', dispatchAttempt: 1, status: 'completed',
+        });
+        expect(pgCompleted?.nativeTurnId).toBe('nt_pg_1');
 
-    // Empty/whitespace nativeTurnId normalizes to null/undefined in Postgres too.
-    const pgEmpty = await pgStore.recordTurnDelivery({
-      botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg_empty',
-      nativeTurnId: '  ',
-      platform: 'lark', platformAppId: 'app_pg', platformMessageId: 'om_pg_2',
-      content: 'pg answer 2', cardMode: 'card', status: 'delivered',
-    });
-    expect(pgEmpty.nativeTurnId).toBeUndefined();
+        // Empty/whitespace nativeTurnId normalizes to null/undefined in Postgres too.
+        const pgEmpty = await pgStore.recordTurnDelivery({
+          botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg_empty',
+          nativeTurnId: '  ',
+          platform: 'lark', platformAppId: 'app_pg', platformMessageId: 'om_pg_2',
+          content: 'pg answer 2', cardMode: 'card', status: 'delivered',
+        });
+        expect(pgEmpty.nativeTurnId).toBeUndefined();
+      } finally {
+        await pgStore.close();
+      }
+    } finally {
+      connectSpy.mockRestore();
+      querySpy.mockRestore();
+      endSpy.mockRestore();
+    }
 
     const supabaseSql = feedbackSupabaseSchemaSql('feedback_test', '54b7e556-dd56-4018-99f9-a6c84f3d5c47');
     expect(supabaseSql).toMatch(/ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS native_turn_id TEXT;/i);
@@ -448,11 +541,56 @@ describe('CLI runtime nativeTurnId capture', () => {
       expect(appendEntry).toHaveBeenLastCalledWith(PI_TURN_BOUNDARY_CUSTOM_TYPE, {
         lastStopReason: 'stop',
       });
+
+      // Branch rewrite that deletes the current baseline marker while retaining an older declaration + historical U1 + current U2:
+      // must NOT fall back to the older declaration and mis-pick historical U1.
+      entries.splice(
+        0,
+        entries.length,
+        { type: 'custom', id: 'decl-old', customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: null } },
+        { type: 'message', id: 'u-hist-1', message: { role: 'user', content: 'old turn 1' } },
+        { type: 'message', id: 'u-cur-2', message: { role: 'user', content: 'new turn 2' } },
+      );
+      handlers.agent_end({ messages: [{ role: 'assistant', stopReason: 'stop' }] }, ctx);
+      handlers.agent_settled({}, ctx);
+      expect(appendEntry).toHaveBeenLastCalledWith(PI_TURN_BOUNDARY_CUSTOM_TYPE, {
+        lastStopReason: 'stop',
+      });
     });
   }
 
-  it('Pi transcript preserves followUp error nativeTurnId without overwriting it from turn 1 boundary marker, and CodexBridgeQueue never stamps already-settled turns', () => {
-    const dir = tempDir('pi-followup-err-');
+  it('Pi transcript clears openingUserEntryId on held-error timeout so the next turn gets U2 instead of inheriting U1', () => {
+    const dir = tempDir('pi-timeout-clear-');
+    const transcript = join(dir, '20261223_33333333-3333-4333-8333-333333333333.jsonl');
+    const now = Date.now();
+    const lines = [
+      { type: 'custom', timestamp: now, customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: null } },
+      { type: 'message', id: 'u-timeout-1', timestamp: now + 10, message: { role: 'user', content: [{ type: 'text', text: 'first turn' }] } },
+      { type: 'message', id: 'a-timeout-1', timestamp: now + 20, message: { role: 'assistant', stopReason: 'error', errorMessage: 'provider died', content: [] } },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n';
+    writeFileSync(transcript, lines);
+
+    const first = drainPiTranscript(transcript, 0, now + 30);
+    expect(first.events.some(e => e.kind === 'assistant_final')).toBe(false);
+
+    // Timeout fires with no new bytes -> flushes held error for U1 AND clears openingUserEntryId.
+    const timedOut = drainPiTranscript(transcript, first.newOffset, now + 30 + PI_TURN_BOUNDARY_TIMEOUT_MS + 1);
+    expect(timedOut.events).toHaveLength(1);
+    expect(timedOut.events[0]).toMatchObject({ kind: 'assistant_final', nativeTurnId: 'u-timeout-1' });
+
+    // Next turn U2 arrives -> must carry U2 on both user and final, never inheriting U1.
+    const nextLines = [
+      { type: 'message', id: 'u-next-2', timestamp: now + 400_000, message: { role: 'user', content: [{ type: 'text', text: 'second turn' }] } },
+      { type: 'message', id: 'a-next-2', timestamp: now + 400_010, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'second answer' }] } },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n';
+    writeFileSync(transcript, lines + nextLines);
+    const second = drainPiTranscript(transcript, timedOut.newOffset, now + 400_020);
+    expect(second.events.find(e => e.kind === 'user')?.nativeTurnId).toBe('u-next-2');
+    expect(second.events.find(e => e.kind === 'assistant_final')?.nativeTurnId).toBe('u-next-2');
+  });
+
+  it('Pi late-attach success and failure stay undefined instead of guessing a batch marker id, and followUp errors keep their own id', () => {
+    const dir = tempDir('pi-followup-late-');
     const transcript = join(dir, '20261223_22222222-2222-4222-8222-222222222222.jsonl');
     const now = Date.now();
     writeFileSync(transcript, [
@@ -470,14 +608,35 @@ describe('CLI runtime nativeTurnId capture', () => {
     expect(finals[0]?.nativeTurnId).toBe('u-turn-1');
     expect(finals[1]?.nativeTurnId).toBe('u-followup-2');
 
-    // CodexBridgeQueue: once a closed turn has seen a cli_settled boundary, a subsequent cli_settled cannot overwrite it.
+    // Late-attach failure: worker attaches after opening user record and only sees error + batch marker { nativeTurnId: 'u-batch-1' }.
+    const lateErrPath = join(dir, '20261223_44444444-4444-4444-8444-444444444444.jsonl');
+    writeFileSync(lateErrPath, [
+      { type: 'message', id: 'a-late-err', timestamp: now + 40, message: { role: 'assistant', stopReason: 'error', errorMessage: 'boom', content: [] } },
+      { type: 'custom', timestamp: now + 50, customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: 'error', nativeTurnId: 'u-batch-1' } },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const lateErr = drainPiTranscript(lateErrPath, 0, now + 60);
+    const lateErrFinal = lateErr.events.find(e => e.kind === 'assistant_final');
+    expect(lateErrFinal).toBeDefined();
+    expect(lateErrFinal?.nativeTurnId).toBeUndefined();
+
+    // Late-attach success: worker attaches after opening user record and only sees assistant_final + batch marker { nativeTurnId: 'u-batch-1' }.
+    const lateOkPath = join(dir, '20261223_55555555-5555-4555-8555-555555555555.jsonl');
+    writeFileSync(lateOkPath, [
+      { type: 'message', id: 'a-late-ok', timestamp: now + 40, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'late ok answer' }] } },
+      { type: 'custom', timestamp: now + 50, customType: PI_TURN_BOUNDARY_CUSTOM_TYPE, data: { lastStopReason: 'stop', nativeTurnId: 'u-batch-1' } },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const lateOk = drainPiTranscript(lateOkPath, 0, now + 60);
+    const lateOkFinal = lateOk.events.find(e => e.kind === 'assistant_final');
+    expect(lateOkFinal).toBeDefined();
+    expect(lateOkFinal?.nativeTurnId).toBeUndefined();
+
+    // CodexBridgeQueue must never speculatively stamp nativeTurnId from cli_settled onto an unobserved turn.
     const q = new CodexBridgeQueue(() => now + 60);
     q.mark('t-1', 'first', now);
     q.ingest([
       { uuid: 'e1', timestampMs: now + 10, kind: 'user', text: 'first', sourceSessionId: 's-1' },
       { uuid: 'e2', timestampMs: now + 20, kind: 'assistant_final', text: 'done 1', sourceSessionId: 's-1' },
-      { uuid: 'e3', timestampMs: now + 30, kind: 'cli_settled', text: '', sourceSessionId: 's-1' },
-      { uuid: 'e4', timestampMs: now + 40, kind: 'cli_settled', text: '', sourceSessionId: 's-1', nativeTurnId: 'u-from-later-turn' },
+      { uuid: 'e3', timestampMs: now + 30, kind: 'cli_settled', text: '', sourceSessionId: 's-1', nativeTurnId: 'u-batch-1' },
     ]);
     const emitted = q.drainEmittable();
     expect(emitted).toHaveLength(1);
@@ -737,6 +896,78 @@ describe('enriched feedback.revised hook payload and 64 KiB boundary', () => {
       source.close();
     }
   });
+
+  it('bounds policy key lengths at validation time and keeps legacy 70 KiB buttonKey/reasonKey hook events within 64 KiB', async () => {
+    const oversizedKey = 'k'.repeat(129);
+    expect(() => normalizeFeedbackPolicy({
+      enabled: true,
+      buttons: [
+        { key: 'ok', label: 'OK', semantic: 'positive' },
+        { key: oversizedKey, label: 'Too long', semantic: 'negative' },
+      ],
+    })).toThrow(/at most 128 characters/);
+    expect(() => normalizeFeedbackPolicy({
+      enabled: true,
+      negativeFollowup: { reasons: [{ key: oversizedKey, label: 'Too long reason' }] },
+    })).toThrow(/at most 128 characters/);
+    // Valid keys within the limit still pass cleanly.
+    expect(normalizeFeedbackPolicy({
+      enabled: true,
+      buttons: [
+        { key: 'k'.repeat(128), label: 'Valid', semantic: 'positive' },
+        { key: 'mid', label: 'Progress', semantic: 'progress' },
+        { key: 'bad', label: 'Bad', semantic: 'negative' },
+      ],
+    }).buttons[0]?.key).toHaveLength(128);
+
+    // Even if historical SQLite rows contain 70 KiB buttonKey and reasonKey, the enqueued event must stay <= 64 KiB and pass runner.
+    const dir = tempDir('feedback-hook-huge-keys-');
+    const source = await SkillFeedbackStore.open(dir);
+    const extensions = await FeedbackExtensionStore.open(dir);
+    try {
+      const runner = tsEvalArgs(`let raw='';for await (const c of process.stdin) raw+=c;
+        const ev=JSON.parse(raw);process.stdout.write(JSON.stringify({schemaVersion:1,executionId:ev.executionId,
+        outcome:'succeeded',publicMessage:'ok',receiptRefs:['event:huge-keys']}));`);
+      const hook = normalizeFeedbackHook({
+        id: 'obs-hook', version: 1, protocolVersion: 1, hostId: 'host-1',
+        command: [runner.command, ...runner.args], cwd: process.cwd(),
+        allowedBotAppIds: ['app_1'], allowedChatIds: ['*'], allowedActionIds: [],
+        timeoutMs: 3000, concurrency: 1, envRefs: {}, enabled: true,
+      });
+      source.recordTurnDelivery({
+        botAppId: 'app_1', sessionId: 'sid_keys', turnId: 'turn_keys',
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_keys',
+        chatId: 'oc_chat_1', topicRootId: 'om_root_1', content: 'ans',
+        cardMode: 'feedback', status: 'delivered',
+      });
+      source.recordFeedback({
+        platform: 'lark', platformAppId: 'app_1', platformMessageId: 'om_keys',
+        operatorSubjectId: 'on_1',
+        result: 'btn_' + 'a'.repeat(70_000),
+        semantic: 'negative',
+        reasonKey: 'rsn_' + 'b'.repeat(70_000),
+        comment: 'short note',
+        callbackKey: 'cb_keys',
+      });
+      await reconcileFeedbackSurfaces({
+        appId: 'app_1', sourceKey: 'src', source, extensions, now: Date.now,
+        send: async () => { throw new Error('unexpected send'); },
+        answerUrl: () => 'https://example.com', removeInline: async () => {},
+        config: {
+          version: 1, hostId: 'host-1', templates: [], actions: [], presentations: {},
+          hooks: [hook],
+          subscriptions: [{ id: 'sub-all', appId: 'app_1', chatId: '*', buttonKey: '*', hookId: 'obs-hook' }],
+        },
+      });
+      const event = extensions.jobsForApp('app_1')[0]!.payload.event as HookEvent;
+      expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(HOOK_EVENT_MAX_BYTES);
+      expect(event.feedback?.buttonKey?.startsWith('btn_')).toBe(true);
+      expect((await runFeedbackHook({ hook, event, hostId: 'host-1', env: {} })).outcome).toBe('succeeded');
+    } finally {
+      extensions.close();
+      source.close();
+    }
+  });
 });
 
 describe('wildcard subscriptions, event-only hooks, fail-closed auth, and dedup stability', () => {
@@ -976,6 +1207,25 @@ describe('wildcard subscriptions, event-only hooks, fail-closed auth, and dedup 
       expect((await runFeedbackHook({
         hook: hookA,
         event: { ...obsEvent, scope: { chatId: '*' } },
+        hostId: 'host-1', env: {},
+      })).outcome).toBe('blocked');
+      // Direct runner fail-closed checks on feedback.revised shape (even when hook allows actions).
+      const hookWithAction = normalizeFeedbackHook({
+        ...hookA, id: 'act-hook', allowedActionIds: ['escalate'],
+      });
+      expect((await runFeedbackHook({
+        hook: hookWithAction,
+        event: { ...obsEvent, type: 'feedback.revised', action: { id: 'escalate' } },
+        hostId: 'host-1', env: {},
+      })).outcome).toBe('blocked');
+      expect((await runFeedbackHook({
+        hook: hookA,
+        event: { ...obsEvent, type: 'feedback.revised', feedback: { ...obsEvent.feedback, buttonKey: '*' } },
+        hostId: 'host-1', env: {},
+      })).outcome).toBe('blocked');
+      expect((await runFeedbackHook({
+        hook: hookA,
+        event: { ...obsEvent, type: 'feedback.revised', feedback: null },
         hostId: 'host-1', env: {},
       })).outcome).toBe('blocked');
     } finally {

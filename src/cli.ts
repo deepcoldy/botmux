@@ -19142,6 +19142,13 @@ async function cmdSend(
       const carriesFeedbackControl = !!feedbackPolicy;
       const deliveryTurnId = currentTurnId ?? `send:${messageId}`;
       const correlationDiscriminator = currentTurnId ? messageId : undefined;
+      let directNativeTurnId: string | undefined;
+      if (currentTurnId && (originDispatchAttempt === undefined || originDispatchAttempt <= 1)) {
+        try {
+          const { readSessionTurnNativeAnchor } = await import('./services/session-turns.js');
+          directNativeTurnId = readSessionTurnNativeAnchor(resolveDataDir(), sid, currentTurnId)?.cliEntryId;
+        } catch { /* best-effort: missing or unreadable session-turns store must not fail delivery bookkeeping */ }
+      }
       let indexError: unknown;
       try {
         const { getSkillFeedbackStore } = await import('./services/skill-feedback-store.js');
@@ -19152,6 +19159,7 @@ async function cmdSend(
           turnId: deliveryTurnId,
           correlationDiscriminator,
           nativeSessionId: s.cliSessionId,
+          ...(directNativeTurnId ? { nativeTurnId: directNativeTurnId } : {}),
           platform: 'lark',
           platformAppId: appId,
           platformMessageId: messageId,

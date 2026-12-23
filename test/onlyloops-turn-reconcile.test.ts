@@ -1037,4 +1037,73 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
       'om_steered_d',
     ]);
   });
+
+  it('never leaks Botmux logical turn ids as nativeTurnId across queued, host-steer, and post-final-steer reconciliations', async () => {
+    // 1) Queued turn promotion without payload.nativeTurnId -> nativeTurnId must stay undefined.
+    const queued = createControlHarness();
+    queued.scope.setCaptureIdentity('om_host_a');
+    queued.scope.queuedTypeAheadTurns.push({ turnId: 'om_queued_b', dispatchAttempt: 1 });
+    queued.scope.oscFinal({ turnId: 'om_queued_b', dispatchAttempt: 1, content: 'queued reply' });
+    await Promise.resolve();
+    const queuedFinal = queued.sent.find(m => m.type === 'final_output');
+    expect(queuedFinal).toMatchObject({ turnId: 'om_queued_b', content: 'queued reply' });
+    expect(queuedFinal?.nativeTurnId).toBeUndefined();
+
+    // 1b) Queued turn promotion WITH proven payload.nativeTurnId -> propagates that exact native id.
+    const queuedWithNative = createControlHarness();
+    queuedWithNative.scope.setCaptureIdentity('om_host_a');
+    queuedWithNative.scope.queuedTypeAheadTurns.push({ turnId: 'om_queued_b', dispatchAttempt: 1 });
+    queuedWithNative.scope.oscFinal({
+      turnId: 'om_queued_b', dispatchAttempt: 1, nativeTurnId: 'acp-native-turn-1', content: 'queued reply',
+    });
+    await Promise.resolve();
+    expect(queuedWithNative.sent.find(m => m.type === 'final_output')).toMatchObject({
+      turnId: 'om_queued_b', nativeTurnId: 'acp-native-turn-1',
+    });
+
+    // 2) Host-steer reconciled with promoted current turn -> never leaks host turnId om_host_a as nativeTurnId.
+    const hostSteer = createControlHarness();
+    hostSteer.scope.setCaptureIdentity('om_host_a');
+    hostSteer.scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+    expect(await hostSteer.scope.handleTrustedCodexAppMarker('turn_started', {
+      turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    hostSteer.scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
+    expect(await hostSteer.scope.handleTrustedCodexAppMarker('steer_accepted', {
+      turnId: 'om_steered_b', acceptedAtMs: 2_000, hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    hostSteer.scope.queuedTypeAheadTurns.length = 0;
+    hostSteer.scope.setCaptureIdentity('om_steered_b');
+    hostSteer.scope.markActiveTurnStarted({ turnId: 'om_steered_b' });
+    hostSteer.scope.oscFinal({
+      turnId: 'om_host_a', content: 'reconciled steer reply', steeredTurns: [{ turnId: 'om_steered_b' }],
+    });
+    await Promise.resolve();
+    const hostSteerFinal = hostSteer.sent.find(m => m.type === 'final_output');
+    expect(hostSteerFinal).toMatchObject({ turnId: 'om_steered_b', content: 'reconciled steer reply' });
+    expect(hostSteerFinal?.nativeTurnId).toBeUndefined();
+
+    // 3) Post-final steered ACP attribution -> never leaks host turnId om_host_a as nativeTurnId.
+    const postFinal = createControlHarness();
+    postFinal.scope.setCaptureIdentity('om_host_a');
+    postFinal.scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+    expect(await postFinal.scope.handleTrustedCodexAppMarker('turn_started', {
+      turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    postFinal.scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
+    postFinal.scope.readSendMarkers = () => [{
+      sessionId: 'sid-onlyloops', turnId: 'om_host_a', responseKind: 'final',
+      sentAtMs: 1_000, content: 'host explicit final',
+    }];
+    expect(await postFinal.scope.handleTrustedCodexAppMarker('steer_accepted', {
+      turnId: 'om_steered_b', acceptedAtMs: 2_000, hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    postFinal.scope.oscFinal({
+      turnId: 'om_host_a', content: 'steered follow-up answer', steeredTurns: [{ turnId: 'om_steered_b' }],
+    });
+    await Promise.resolve();
+    const postFinalMsg = postFinal.sent.find(m => m.type === 'final_output');
+    expect(postFinalMsg).toMatchObject({ turnId: 'om_steered_b', content: 'steered follow-up answer' });
+    expect(postFinalMsg?.nativeTurnId).toBeUndefined();
+  });
 });
