@@ -69,6 +69,7 @@ import {
   decideOrdinaryImRejectionAction,
   decidePendingRawInputAction,
   isDurableArgvCliId,
+  isOrdinaryImExecutionConsumed,
   resolveQueuedActivationEffectiveTurn,
   shouldSkipResumeForReconciledBridge,
   type ReconcileQueuedActivationHint,
@@ -21783,7 +21784,7 @@ async function rejectOrdinaryImDelivery(
       const controller = expected ? controllerForSession(ds, false) : undefined;
       const execution = expected && controller?.store.execution(controller.ref, expected.executionId);
       confirmed = !!execution && sameExecution(execution.ref, expected)
-        && ['accepted', 'running', 'waiting_input', 'blocked', 'succeeded', 'failed', 'cancelled'].includes(execution.phase);
+        && isOrdinaryImExecutionConsumed(execution);
     } catch (err) {
       logger.warn(`[${tag(ds)}] Could not reconcile ordinary IM execution: ${err instanceof Error ? err.message : String(err)}`);
     }

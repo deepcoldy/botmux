@@ -9,7 +9,7 @@ import { sameWorker, contractTerminalStatus } from '../src/services/session-cont
 import { loadWorkerPoolFunction, loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
-import { decideOrdinaryImRejectionAction } from '../src/services/queued-activation-reconcile.js';
+import { decideOrdinaryImRejectionAction, isOrdinaryImExecutionConsumed } from '../src/services/queued-activation-reconcile.js';
 import { t } from '../src/i18n/index.js';
 
 const stores: SessionContractStore[] = [];
@@ -52,7 +52,7 @@ function fixture() {
     logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }, tag: () => 'receipt',
     getBot: () => ({ config: {} }),
     failOrdinaryImDelivery: failures, recordWorkerCommittedTurn: vi.fn(),
-    decideOrdinaryImRejectionAction, reportOrdinaryTurnUndelivered: reports,
+    decideOrdinaryImRejectionAction, isOrdinaryImExecutionConsumed, reportOrdinaryTurnUndelivered: reports,
   };
   env.assistantLiveInputAdmission = loadWorkerPoolFunction('assistantLiveInputAdmission', env);
   for (const name of ['ordinaryImDeliveryKey', 'clearOrdinaryImDelivery', 'clearOrdinaryImDeliveryTimer',
@@ -136,8 +136,8 @@ describe('ordinary IM delivery through the strict session contract', () => {
     },
   );
 
-  it.each(['accepted', 'running', 'waiting_input', 'blocked', 'succeeded', 'failed', 'cancelled'] as const)(
-    'quietly settles a duplicate refusal with exact persisted evidence (%s)', async phase => {
+  it.each(['accepted', 'running', 'waiting_input', 'blocked'] as const)(
+    'quietly settles a duplicate refusal with exact beyond-submitting evidence (%s)', async phase => {
       const s = fixture(); const turnId = 'om_restart_confirmed';
       s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
       s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
@@ -152,6 +152,54 @@ describe('ordinary IM delivery through the strict session contract', () => {
       expect(s.worker.send).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each(['succeeded', 'failed', 'cancelled'] as const)(
+    'quietly settles a duplicate refusal only with native terminal evidence (%s)', async phase => {
+      const s = fixture(); const turnId = 'om_restart_native_terminal';
+      s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+      s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+      const execution = s.wire.at(-1).sessionCommand.execution;
+      s.store.bindQueuedExecution(s.controller.ref, execution, s.binding.runtime!);
+      // Production terminal rows carry proof-grade evidence; phase alone does not.
+      s.store.apply(s.controller.ref, {
+        type: 'execution_terminal', runtime: s.binding.runtime!, execution, status: phase, evidence: 'native_terminal',
+      }, 'native-terminal');
+      const row = s.store.execution(s.controller.ref, execution.executionId);
+      expect(row?.phase).toBe(phase);
+      expect(row?.terminal?.evidence).toBe('native_terminal');
+      await s.handle({ ...s.receipt('turn_input_rejected'), reason: 'execution_reconciliation_required' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(s.reports).not.toHaveBeenCalled();
+      expect(s.pending.size).toBe(0);
+      expect(s.worker.send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('reports unknown when a synthetic supersession cancels the execution without native receipt', async () => {
+    const s = fixture(); const turnId = 'om_superseded_head_of_line';
+    s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+    const execution = s.wire.at(-1).sessionCommand.execution;
+    // Production bridge head-of-line drop: the turn produced no assistant text
+    // and a newer turn started. The real contract ingest mints a synthetic
+    // cancelled/worker_superseded terminal, which is NOT consumption evidence.
+    const admitted = s.controller.ingest(
+      { ...s.receipt('turn_input_superseded', s.wire.at(-1)), reason: 'bridge_head_of_line_dropped' } as any,
+      s.producer,
+    );
+    expect(admitted.kind).not.toBe('reject');
+    expect(admitted.kind).not.toBe('defer');
+    const row = s.store.execution(s.controller.ref, execution.executionId);
+    expect(row?.phase).toBe('cancelled');
+    expect(row?.terminal?.evidence).toBe('worker_superseded');
+    // The recovery gate then refuses the carried input for the same turn.
+    await s.env.rejectOrdinaryImDelivery(s.ds, turnId, 1, { reason: 'execution_reconciliation_required' });
+    expect(s.reports).toHaveBeenCalledExactlyOnceWith(s.ds, turnId,
+      'worker_rejected:execution_reconciliation_required', 'worker.input_execution_unconfirmed');
+    expect(s.pending.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.worker.send).toHaveBeenCalledTimes(1);
+  });
 
   it.each(['missing', 'another_execution', 'read_failure'] as const)(
     'does not silence an unconfirmed input using unrelated or unavailable evidence (%s)', async kind => {
