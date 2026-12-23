@@ -56,6 +56,31 @@ export function validateWorkingDir(
   return { ok: true, resolvedPath };
 }
 
+export const NEW_BOT_DEFAULT_WORKING_DIR = '~/botmux-workspace';
+
+export type NewBotDirectoryMode = 'fixed' | 'card' | undefined;
+
+/**
+ * Validate the directory for a NEW bot only. A blank fixed directory gets an
+ * isolated workspace which this one path may create; a blank card scan root
+ * remains `~`. Explicit paths (including an explicit `~`) keep their existing
+ * must-already-exist semantics. Runtime fallbacks and persisted bot loading do
+ * not call this helper, so old bots.json files never gain a mkdir side effect.
+ */
+export function validateNewBotWorkingDir(
+  input: string | undefined,
+  dirMode: NewBotDirectoryMode,
+  locale?: Locale,
+): { workingDir: string; validation: ReturnType<typeof validateWorkingDir> } {
+  const explicit = input?.trim();
+  const useDefaultWorkspace = dirMode === 'fixed' && !explicit;
+  const workingDir = explicit || (useDefaultWorkspace ? NEW_BOT_DEFAULT_WORKING_DIR : '~');
+  return {
+    workingDir,
+    validation: validateWorkingDir(workingDir, locale, { autoCreate: useDefaultWorkspace }),
+  };
+}
+
 /**
  * Resolve a caller-chosen directory against an admin-configured root: the
  * core-only `options.connectorWorkingDirectory` and a webhook's `workingDir`

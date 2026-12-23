@@ -531,7 +531,7 @@ export const en: Record<keyof typeof zh, string> = {
   'botOnboarding.dirModeCard': 'Choose a repository each time',
   'botOnboarding.dirLabelFixed': 'Default working directory',
   'botOnboarding.dirLabelCard': 'Repo scan root',
-  'botOnboarding.dirPlaceholderFixed': 'Default ~ (home); must exist on the daemon host',
+  'botOnboarding.dirPlaceholderFixed': 'Default ~/botmux-workspace (created if missing), or an existing directory on the daemon host',
   'botOnboarding.dirPlaceholderCard': 'e.g. ~/projects — the card lists git repos under it; must exist on the daemon host',
   'botOnboarding.modelLabel': 'Model (optional)',
   'botOnboarding.startScan': 'Scan to add',

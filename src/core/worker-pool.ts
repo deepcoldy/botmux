@@ -60,6 +60,7 @@ export { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain
 
 import { isLeadOnlySession } from './lead-only.js';
 import { decideAssistantAdmission, decideAssistantLiveInputAdmission } from './assistant-spawn.js';
+import { reconcilePreparedWorker, type preparedOwner } from './codex-app-reboot-recovery.js';
 import { controllerForSession, readPersistedExecutionContract, type WorkerContractContext } from './session-controller.js';
 import { WorkerOutputJournal } from '../services/worker-output-journal.js';
 import {
@@ -126,6 +127,8 @@ import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './sessi
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
+import { sessionCloseBusyState, type SessionCloseBusyState } from './session-close-busy.js';
+import { hasQueuedCardCommand } from './card-command-queue-state.js';
 export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
@@ -257,7 +260,7 @@ import {
   markMessageListenerRunPreviewRunning,
   markMessageListenerRunPreviewCompleted,
 } from '../services/message-listener-run-preview-store.js';
-import { compactRoleDecision, persistStreamCardState, rememberLastCliInput, prepareFollowUpReforkInput } from './session-manager.js';
+import { compactRoleDecision, persistStreamCardState, rememberLastCliInput, prepareFollowUpReforkInput, rebindDshFollowUpDeliveryForRuntime } from './session-manager.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { MissingWorkingDirError } from './working-dir-recovery.js';
 import { spawnWorker, isStandaloneBinary, preloadImportSpecifier, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
@@ -11602,6 +11605,17 @@ export function resolvePrivateCardAudience(ds: DaemonSession): string[] {
  * Returns per-recipient counts so the caller can report progress without leaking
  * the audience list into the chat.
  */
+/** Static/private cards use the same complete busy evidence as the close guard. */
+function sessionCardCloseBusy(ds: DaemonSession) {
+  return sessionCloseBusyState(ds, {
+    pendingOrdinaryInput: hasPendingOrdinaryImInput(ds),
+    unsettledAcceptedInput: hasUnsettledAcceptedInput(ds),
+    rawInputUnsettled: !rawInputSettled(ds),
+    postTerminalLiveWork: sessionHasLiveWorkAfterTerminal(ds),
+    queuedCardCommand: hasQueuedCardCommand(ds),
+  });
+}
+
 export async function postPrivateSnapshotCard(
   ds: DaemonSession,
   audience: string[],
@@ -11616,7 +11630,7 @@ export async function postPrivateSnapshotCard(
   const cardJson = buildPrivateSnapshotCard(
     readUrl, title, status, effectiveCliId, ds.currentImageKey, ds.lastScreenContent ?? '',
     ds.session.sessionId, sessionAnchorId(ds), localeForBot(ds.larkAppId), cardUsageLimit(ds),
-    sessionRuntimeDisplayName(ds, botCfg),
+    sessionRuntimeDisplayName(ds, botCfg), sessionCardCloseBusy(ds),
   );
 
   let sent = 0;
@@ -11718,6 +11732,8 @@ export function buildWritableTerminalCard(ds: DaemonSession): string | null {
       sessionRuntimeDisplayName(ds, botCfg),
       sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
       sessionModelPinView(ds),
+      sessionCardCloseBusy(ds),
+      'private',
     );
   }
   const port = ds.workerPort ?? ds.session.webPort;
@@ -11737,6 +11753,8 @@ export function buildWritableTerminalCard(ds: DaemonSession): string | null {
     sessionRuntimeDisplayName(ds, botCfg),
     sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
     sessionModelPinView(ds),
+    sessionCardCloseBusy(ds),
+    'private',
   );
 }
 
@@ -11828,6 +11846,8 @@ function buildSubstituteControlCard(ds: DaemonSession): string | null {
     sessionRuntimeDisplayName(ds, botCfg),
     sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
     sessionModelPinView(ds),
+    sessionCardCloseBusy(ds),
+    'private',
   );
 }
 
@@ -17601,6 +17621,51 @@ export function sessionAcceptsDirectCommand(ds: DaemonSession): boolean {
   return true;
 }
 
+function sessionRolloutPath(ds: DaemonSession) {
+  if (!ds.session.cliSessionId) return;
+  const binding = effectiveCodexInstanceBinding(
+    ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
+    ds.session,
+  );
+  // A bound instance must never fall back to another instance's history.
+  // Unbound workers may use a bot-local home (isolated authentication);
+  // share the resolver's home lookup and fresh miss handling with usage.
+  return binding
+    ? findCodexRolloutBySessionId(ds.session.cliSessionId, {
+      codexHome: binding.codexHome, noFollow: binding.source !== 'legacy',
+    })
+    : resolveSessionTranscriptPath({
+      cliId: 'codex', sessionId: ds.session.sessionId,
+      cliSessionId: ds.session.cliSessionId,
+      cwd: ds.workingDir ?? ds.session.workingDir,
+      larkAppId: ds.larkAppId, fresh: true,
+    })?.path;
+}
+
+export function restorePreparedCodexAppWorker(ds: DaemonSession, owner: NonNullable<ReturnType<typeof preparedOwner>>,
+  live: boolean, canResume: (caller: TrustedCaller) => boolean): TrustedCaller | undefined {
+  const controller = controllerForSession(ds);
+  if (!controller || ds.worker || isSessionTransferring(ds) || ds.adoptedFrom) return;
+  const caller = reconcilePreparedWorker(ds.session, controller, owner, {
+    live,
+    allowed: caller => {
+      if (!ordinaryTurnRecoveryEligible(ds) || !codexRecoveryEnabled(getBot(ds.larkAppId).config)
+        || !canResume(caller)) return false;
+      const sent = new TurnSendLedger(config.session.dataDir).read({
+        larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: ds.session.lastCliInputTurnId!,
+      });
+      return !sent?.final && !sent?.publication && !sent?.nonIdempotentSequence;
+    },
+    rollout: () => sessionRolloutPath(ds),
+    persist: () => sessionStore.updateSession(ds.session),
+  });
+  if (caller) {
+    disposeOrdinaryTurnRecovery(ds.session);
+    ensureOrdinaryTurnRecoveryAttached(ds);
+  }
+  return caller;
+}
+
 /** Caller holds the bot mutation gate. Never interrupt or replay a business turn. */
 export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, actor?: PinEffortActor): 'saved' | 'busy' | 'unsupported' | 'invalid' {
   const control = sessionReasoningControl(ds);
@@ -17634,23 +17699,7 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
     // Require a real turn boundary before accepting an idle-only change. Bound the read;
     // missing/partial history is uncertainty, never permission to interrupt.
     try {
-      const binding = effectiveCodexInstanceBinding(
-        ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
-        ds.session,
-      );
-      // A bound instance must never fall back to another instance's history.
-      // Unbound workers may use a bot-local home (isolated authentication);
-      // share the resolver's home lookup and fresh miss handling with usage.
-      const path = binding
-        ? findCodexRolloutBySessionId(ds.session.cliSessionId, {
-          codexHome: binding.codexHome, noFollow: binding.source !== 'legacy',
-        })
-        : resolveSessionTranscriptPath({
-          cliId: 'codex', sessionId: ds.session.sessionId,
-          cliSessionId: ds.session.cliSessionId,
-          cwd: ds.workingDir ?? ds.session.workingDir,
-          larkAppId: ds.larkAppId, fresh: true,
-        })?.path;
+      const path = sessionRolloutPath(ds);
       if (!path) return 'busy';
       const tail = drainCodexRollout(path, Math.max(0, statSync(path).size - 1024 * 1024));
       const last = tail.events.filter(event => event.kind !== 'cot').at(-1);
@@ -19552,7 +19601,11 @@ export function substituteCardControlFor(ds: DaemonSession): SubstituteCardContr
  *  screen-update flow — notably the Lark 恢复会话 button — can restore the SAME
  *  card the session had while running, instead of a stripped-down variant.
  *  `status` defaults to the session's last known screen status. */
-export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus): string {
+export function buildStreamingCardJson(
+  ds: DaemonSession,
+  status?: StreamStatus,
+  closeBusy?: SessionCloseBusyState,
+): string {
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   return buildStreamingCard(
@@ -19586,6 +19639,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
     ds.cliStartupFailureReason,
     ds.session.streamMoreActionsPinned === true,
     getBot(ds.larkAppId).config,
+    closeBusy,
   );
 }
 
@@ -27003,6 +27057,9 @@ function sendWorkerInputUnmetered(
           content: normalized.content,
           ...(normalized.displayText ? { displayText: normalized.displayText } : {}),
           ...(normalized.isFollowUp ? { isFollowUp: true as const } : {}),
+          ...(normalized.dshFollowUpDelivery
+            ? { dshFollowUpDelivery: { ...normalized.dshFollowUpDelivery } }
+            : {}),
           ...(normalized.compactRole ? { compactRole: { ...normalized.compactRole } } : {}),
           ...(normalized.hookEnvelope ? { hookEnvelope: normalized.hookEnvelope } : {}),
           ...(normalized.codexAppInput
@@ -27759,31 +27816,44 @@ export function promoteQueuedActivationTail(
   // a true→false toggle between N+1 admission and N's ACK would otherwise
   // discard N+1's exact sidecar/hidden context. Only fill the deterministic id
   // for legacy entries persisted before admission began stamping it.
+  const promotionBotConfig = getBot(ds.larkAppId).config;
+  const promotionCliId = sessionCliId(ds, promotionBotConfig);
+  const promotionDshRuntime = promotionCliId === 'dsh'
+    ? ds.worker && !ds.worker.killed && ds.initConfig?.cliId === 'dsh'
+      ? (ds.initConfig.dshRuntime === 'tui' ? 'tui' as const : 'official' as const)
+      : (promotionBotConfig.dshRuntime === 'tui' ? 'tui' as const : 'official' as const)
+    : undefined;
+  const deliveryInput = promotionDshRuntime
+    ? rebindDshFollowUpDeliveryForRuntime(head.cliInput, promotionDshRuntime, botLocale(promotionBotConfig))
+    : head.cliInput;
   let codexAppInput = cloneFrozenCodexAppInput(
-    head.cliInput.codexAppInput,
+    deliveryInput.codexAppInput,
     head.turnId,
   );
   let exactInput: CliTurnPayload = {
-    content: head.cliInput.content,
+    content: deliveryInput.content,
     // Carry the original enqueue time into the durable queuedActivationInput
     // journal so a crash/daemon-restart cold fork replays init with the same
     // timestamp instead of stamping the recovery moment.
     ...(typeof head.enqueuedAt === 'number' && Number.isFinite(head.enqueuedAt) && head.enqueuedAt >= 0
       ? { enqueuedAt: head.enqueuedAt }
       : {}),
-    ...(head.cliInput.displayText ? { displayText: head.cliInput.displayText } : {}),
-    ...(head.cliInput.isFollowUp ? { isFollowUp: true as const } : {}),
-    ...(head.cliInput.compactRole ? { compactRole: { ...head.cliInput.compactRole } } : {}),
-    ...(head.cliInput.hookEnvelope ? { hookEnvelope: head.cliInput.hookEnvelope } : {}),
+    ...(deliveryInput.displayText ? { displayText: deliveryInput.displayText } : {}),
+    ...(deliveryInput.isFollowUp ? { isFollowUp: true as const } : {}),
+    ...(deliveryInput.dshFollowUpDelivery
+      ? { dshFollowUpDelivery: { ...deliveryInput.dshFollowUpDelivery } }
+      : {}),
+    ...(deliveryInput.compactRole ? { compactRole: { ...deliveryInput.compactRole } } : {}),
+    ...(deliveryInput.hookEnvelope ? { hookEnvelope: deliveryInput.hookEnvelope } : {}),
     ...(codexAppInput ? { codexAppInput } : {}),
-    ...(head.cliInput.localImages?.length ? { localImages: [...head.cliInput.localImages] } : {}),
-    ...(head.cliInput.linkRefs ? { linkRefs: head.cliInput.linkRefs } : {}),
+    ...(deliveryInput.localImages?.length ? { localImages: [...deliveryInput.localImages] } : {}),
+    ...(deliveryInput.linkRefs ? { linkRefs: deliveryInput.linkRefs } : {}),
     // R5-B1-2: preserve the frozen steer authorization onto the promoted
     // queuedActivationInput so the ensuing fork/accept-ledger COPY (below) sees
     // it. Only `=== true`; a missing/false tail head stays forced-serial.
-    ...(head.cliInput.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
-    ...(head.cliInput.trustedCaller ? { trustedCaller: head.cliInput.trustedCaller } : {}),
-    ...(head.cliInput.trustedController ? { trustedController: head.cliInput.trustedController } : {}),
+    ...(deliveryInput.codexAppSteerable === true ? { codexAppSteerable: true as const } : {}),
+    ...(deliveryInput.trustedCaller ? { trustedCaller: deliveryInput.trustedCaller } : {}),
+    ...(deliveryInput.trustedController ? { trustedController: deliveryInput.trustedController } : {}),
   };
   const vcMeetingImTurnOrigin = resolveVcMeetingImTurnOrigin(ds.session, head.turnId);
   // A queued successor can wait long enough for earlier native-input receipts
@@ -28120,6 +28190,9 @@ export function admitQueuedActivationTail(
       content: frozenInput.content,
       ...(frozenInput.displayText ? { displayText: frozenInput.displayText } : {}),
       ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
+      ...(frozenInput.dshFollowUpDelivery
+        ? { dshFollowUpDelivery: { ...frozenInput.dshFollowUpDelivery } }
+        : {}),
       ...(frozenInput.compactRole ? { compactRole: { ...frozenInput.compactRole } } : {}),
       ...(frozenInput.hookEnvelope ? { hookEnvelope: frozenInput.hookEnvelope } : {}),
       ...(acceptedCodexAppInput ? { codexAppInput: acceptedCodexAppInput } : {}),
@@ -28927,6 +29000,9 @@ function queueBehindPendingProtectedHttpEgressFork(
           content: payload.content,
           ...(payload.displayText ? { displayText: payload.displayText } : {}),
           ...(payload.isFollowUp ? { isFollowUp: true as const } : {}),
+          ...(payload.dshFollowUpDelivery
+            ? { dshFollowUpDelivery: { ...payload.dshFollowUpDelivery } }
+            : {}),
           ...(payload.compactRole ? { compactRole: { ...payload.compactRole } } : {}),
           ...(payload.hookEnvelope ? { hookEnvelope: payload.hookEnvelope } : {}),
           ...(payload.codexAppInput ? { codexAppInput: payload.codexAppInput } : {}),
@@ -30133,15 +30209,23 @@ function forkWorkerPrepared(
   if (ds.session.queuedActivationPending && ds.session.queuedActivationResume !== undefined) {
     resume = ds.session.queuedActivationResume;
   }
-  promptPayload = prepareFollowUpReforkInput(ds, promptPayload);
+  const routeThroughExistingDurableOwner = !!(ds.worker && !ds.worker.killed
+    && hasProtectedSessionMutationOwnership(ds));
+  const targetDshRuntime = routeThroughExistingDurableOwner && !ds.initConfig?.cliId
+    // Legacy workers have no launch init to consult. Preserve the persisted
+    // source runtime when known; otherwise dsh's historical default is official.
+    ? promptPayload.dshFollowUpDelivery?.runtime ?? 'official'
+    : routeThroughExistingDurableOwner && ds.initConfig?.cliId === 'dsh'
+      ? (ds.initConfig.dshRuntime === 'tui' ? 'tui' as const : 'official' as const)
+      : undefined;
+  promptPayload = prepareFollowUpReforkInput(ds, promptPayload, { targetDshRuntime });
   prompt = promptPayload.content;
 
   // Central double-fork guard. A live worker with durable ownership must never
   // be killed and replaced: empty reforks are rejected, while a real follow-up
   // is appended through the existing worker's ordinary durable FIFO. Keep this
   // before queued/cwd/sandbox mutations so a rejected refork is side-effect free.
-  if (ds.worker && !ds.worker.killed
-    && hasProtectedSessionMutationOwnership(ds)) {
+  if (routeThroughExistingDurableOwner) {
     if (prompt.length === 0) {
       logger.warn(`[${tag(ds)}] Refused empty worker refork while durable activation ownership is non-empty`);
       reportAdmission('rejected');
@@ -30156,6 +30240,9 @@ function forkWorkerPrepared(
         cliInput: {
           content: prompt,
           ...(promptPayload.displayText ? { displayText: promptPayload.displayText } : {}),
+          ...(promptPayload.dshFollowUpDelivery
+            ? { dshFollowUpDelivery: { ...promptPayload.dshFollowUpDelivery } }
+            : {}),
           ...(promptPayload.compactRole ? { compactRole: { ...promptPayload.compactRole } } : {}),
           ...(promptPayload.hookEnvelope ? { hookEnvelope: promptPayload.hookEnvelope } : {}),
           ...(promptPayload.codexAppInput
@@ -37189,6 +37276,7 @@ function setupWorkerHandlers(
               sessionRuntimeDisplayName(ds, botCfg),
               sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
               sessionModelPinView(ds),
+              sessionCardCloseBusy(ds),
             );
             staticHash = hashStreamingCardBody(cardJson);
             const staleOnDedup = hasDivergentUnknownOutcomeBody(fallback, staticHash);
@@ -37218,6 +37306,7 @@ function setupWorkerHandlers(
                 sessionRuntimeDisplayName(ds, botCfg),
                 sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
                 sessionModelPinView(ds),
+                sessionCardCloseBusy(ds),
               ) : cardJson;
               try {
                 const delivered = await new Promise<boolean>(resolve => {

@@ -1916,6 +1916,7 @@ export const messages: Record<string, string> = {
   'ai.followup.reminder_no_transport': 'This turn is a program-driven request/response: your entire reply is returned verbatim to the caller, not shown in any chat. Just follow the <botmux_http_response_mode> instructions in this turn\'s content; do not call botmux send, do not post to Feishu/Lark.',
   'ai.followup.attention_unsupported': 'This turn\'s delivery channel does not support `botmux send --attention`; do not add that flag. To report a human blocker, use this turn\'s existing ordinary reply contract and do not claim that a hand was raised or that the session was placed in Dashboard "Needs you".',
   'ai.followup.reminder_native_gateway': 'Your final reply this turn is delivered by the channel gateway into the current chat, where people will read it. Follow the <botmux_http_response_mode> instructions in this turn\'s content; send nothing yourself unless <botmux_task> gives you a delivery instruction for this turn, and then use exactly that (no other form of botmux send, nothing to Feishu/Lark).',
+  'ai.followup.reminder_runner_auto': 'Your final reply is captured by the runner and delivered to this chat automatically; do not call botmux send or any other messaging command. For a request addressed to you, give the result or a concrete blocker directly in your final reply; finishing a query or sending progress is not delivery. Only when a message is not for you should your final reply be exactly BOTMUX_NOTHING_TO_SEND.',
   'ai.native_gateway.ask_hint': 'When the user must choose between a few clear options and the next steps have to wait for that answer, you can post a question card to the current chat: `botmux ask buttons --options "yes=Continue,no=Stop" "Continue?"`. The command waits until someone picks an option (up to 300 seconds by default) and prints the chosen key (e.g. yes) to stdout. A question is valid only within this turn and is void once the turn ends; a timeout, a void question or a text-only reply means no option was chosen, which is not consent. Never use a question to ask for passwords, keys or other secrets.',
   'ai.cursor.sender_note': 'The sender tag is metadata identifying the current speaker — never copy its open_id or name (e.g. ou_xxx:Alice) into your botmux send body or opening line; to @ the triggerer use botmux send --mention-back.',
   // Cursor moves a shell command that outlives its wait limit into a background
@@ -2108,7 +2109,9 @@ export const messages: Record<string, string> = {
   'card.close_busy.reason_queued': 'Queued input is still waiting to run',
   'card.close_busy.reason_background': '{count} background subtasks are still running',
   'card.close_busy.confirm_text': 'Closing the session will immediately interrupt or discard this unfinished work. Close anyway?',
-  'card.close_busy.confirm_button': 'Close session',
+  'card.close_busy.refresh_toast': 'The status card has been refreshed. If you still want to close the session, click "Close Session" again.',
+  'card.close_busy.private_refresh_toast': 'This private snapshot cannot be refreshed in place. Refresh it or return to the status card to confirm closing.',
+  'card.close_busy.unpatchable_refresh_toast': 'This card cannot be refreshed in place. Return to the latest status card to confirm closing.',
   'card.voice.toast_wait': '🔊 Generating a voice summary, hang tight…',
   'card.voice.toast_already': '🔊 A voice summary for this reply is already on the way.',
   'card.voice.toast_session_gone': '⚠️ Session is offline; cannot generate a voice summary.',
@@ -2552,6 +2555,7 @@ export const messages: Record<string, string> = {
   'setup.dir.repo_picker_hint': 'New topics pop a card to select a scanned git repo before starting',
   'setup.dir.scan_prompt': 'Repo scan root directories (comma-separated for multiple) [~]: ',
   'setup.dir.default_prompt': 'Default working directory (new topics start here) [~]: ',
+  'setup.dir.default_prompt_workspace': 'Default working directory (new topics start here) [~/botmux-workspace; created if missing]: ',
 
   'setup.owner.title': 'Admin (owner)',
   'setup.owner.help_1': 'Required. At least one admin who can operate the bot, comma-separated for multiple.',

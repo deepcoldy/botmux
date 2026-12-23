@@ -59,6 +59,7 @@ import { expandHomePath } from '../../utils/working-dir.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
 import { listPendingAsksByAnchor } from '../../core/ask-broker.js';
 import { classifySlash } from '../../core/command-router.js';
+import { closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
 import { commandSpec, isBuiltinMentionlessInvocation, isBuiltinSlashCommandName, DAEMON_COMMANDS } from '../../core/command-schema.js';
 import { pluginCommandGateway } from '../../core/plugins/commands/runtime.js';
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
@@ -1832,11 +1833,16 @@ function cardActionMessageId(data: any): string | undefined {
   return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
 }
 
+function cardActionAckBudgetMs(larkAppId: string): number {
+  const configured = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
+  const hosted = hostedIngressCardAckBudgetMs();
+  return hosted === undefined ? configured : Math.min(configured, hosted);
+}
+
+const CARD_ACTION_ACK_RESPONSE_HEADROOM_MS = 100;
+
 const PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS = new Set([
-  // Busy-close confirmation AND its cancellation both intentionally use
-  // action:'close'. The durable resolver re-checks confirm_busy before any
-  // close effect, while busy_close_cancel becomes an authorized no-op that
-  // restores the live card on the same owner-routed control lane.
+  // The durable resolver re-checks confirm_busy before any close effect.
   'close',
   'restart',
   'resume',
@@ -2048,11 +2054,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     return { toast: { type: 'info', content: t('toast.action_in_progress', undefined, localeForBot(larkAppId)) } };
   }
 
-  const configuredAckTimeoutMs = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
-  const hostedAckBudgetMs = hostedIngressCardAckBudgetMs();
-  const ackTimeoutMs = hostedAckBudgetMs === undefined
-    ? configuredAckTimeoutMs
-    : Math.min(configuredAckTimeoutMs, hostedAckBudgetMs);
+  const ackTimeoutMs = cardActionAckBudgetMs(larkAppId);
   cardActionInFlight.add(key);
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
@@ -8477,6 +8479,9 @@ export interface LarkEventDispatcherRuntimeOptions {
   }) => Promise<Array<{ messageId: string; deletedAt: number }>>;
   /** ACK 前的同步权限/生命周期预检；consumer 仍会在副作用前再次验证。 */
   authorizePrimaryControl?: (data: unknown) => boolean | Promise<boolean>;
+  /** Read a quickly completed busy-close result before the synchronous ACK so
+   *  the operator gets a warning toast instead of a separate notice message. */
+  busyCloseToastPrimaryControl?: (operationId: string, waitMs: number) => Promise<string | undefined>;
   /** Rendered only after a new durable control event is inserted. */
   pendingPrimaryControlCard?: (
     data: unknown,
@@ -11903,21 +11908,22 @@ export function createLarkEventDispatcherRuntime(
     [VC_PARTICIPANT_MEETING_JOINED_EVENT]: (data: any) =>
       handleVcMeetingPushEventAckSafe(data, larkAppId, handlers, 'participant_meeting_joined', VC_PARTICIPANT_MEETING_JOINED_EVENT),
     'card.action.trigger': async (data: any) => {
+      const receivedAtMs = Date.now();
       const normalized = normalizeCardActionData(data);
       logCardActionDiagnostics('dispatcher', data, normalized);
       data = normalized;
       const actionType = cardActionType(data);
-      // A separate operator-only busy-close card cannot join the public
-      // canonical-card durable lane. Only its explicit second-step decisions
-      // use the direct private handler; an UNCONFIRMED private lifecycle click
-      // keeps the existing fail-closed durable-primary behavior.
-      const privateBusyCloseDecision = actionType === 'close'
-        && data?.action?.value?.visibility === 'private'
-        && (data?.action?.value?.confirm_busy === '1' || data?.action?.value?.busy_close_cancel === '1');
+      // Private one-shot snapshots and noncanonical auxiliary session cards
+      // cannot join the public canonical-card durable lane. Their close clicks
+      // use the direct handler for the live busy guard/toast and native-dialog-
+      // confirmed close. Auxiliary routing is independent of feedback privacy.
+      const directSessionCardClose = actionType === 'close'
+        && (data?.action?.value?.visibility === 'private'
+          || data?.action?.value?.auxiliary_card === '1');
       if (
         runtimeOptions.enqueuePrimary
         && actionType
-        && !privateBusyCloseDecision
+        && !directSessionCardClose
         && PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS.has(actionType)
         && (actionType !== 'toggle_display'
           || (data?.action?.value?.visibility !== 'private'
@@ -11964,17 +11970,48 @@ export function createLarkEventDispatcherRuntime(
                 },
               };
             }
+            const busyCloseToast = actionType === 'close'
+                && !closeBusyAlreadyConfirmed(data?.action?.value)
+              ? runtimeOptions.busyCloseToastPrimaryControl
+              : undefined;
+            if (busyCloseToast) {
+              try {
+                const waitMs = Math.max(
+                  0,
+                  cardActionAckBudgetMs(larkAppId)
+                    - (Date.now() - receivedAtMs)
+                    - CARD_ACTION_ACK_RESPONSE_HEADROOM_MS,
+                );
+                const content = waitMs > 0
+                  ? await busyCloseToast(eventId, waitMs)
+                  : undefined;
+                if (content) return { toast: { type: 'warning', content } };
+              } catch (error) {
+                // The durable control remains authoritative. A presentation
+                // read failure falls back to the generic background ACK without
+                // a card replacement; the final outbox update still converges it.
+                logger.warn(
+                  `[card-action] busy-close toast read failed: app=${larkAppId} `
+                  + `error=${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }
             let pendingCard: Record<string, unknown> | undefined;
-            try {
-              pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
-            } catch (error) {
-              // The durable event is already authoritative. A presentation
-              // failure must not turn a safely accepted lifecycle request into
-              // a false rejection; the final outbox update still converges it.
-              logger.warn(
-                `[card-action] durable primary pending card render failed: app=${larkAppId} `
-                + `action=${actionType} error=${error instanceof Error ? error.message : String(error)}`,
-              );
+            // Once the close waited for a final result, its durable outbox owns
+            // the card exclusively. A pending callback card returned afterwards
+            // can overwrite an active/closed PATCH that already won the race.
+            if (!busyCloseToast) {
+              try {
+                pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
+              } catch (error) {
+                // The durable event is already authoritative. A presentation
+                // failure must not turn a safely accepted lifecycle request into
+                // a false rejection; the final outbox update still converges it.
+                logger.warn(
+                  `[card-action] durable primary pending card render failed: app=${larkAppId} `
+                  + `action=${actionType} error=${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
             }
             return {
               toast: {

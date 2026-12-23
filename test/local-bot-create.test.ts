@@ -7,7 +7,7 @@
  * Run: bunx vitest run test/local-bot-create.test.ts test/dashboard-bot-onboarding-local.test.ts
  */
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -282,6 +282,33 @@ describe('setup add --local', () => {
       brandOf: () => 'feishu',
     });
     expect(invalid).toEqual([]);
+  }, 60_000);
+
+  it('defaults a new fixed bot to an isolated workspace without rewriting legacy bots', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-local-default-home-'));
+    homes.push(home);
+    const configDir = join(home, '.botmux');
+    mkdirSync(configDir, { recursive: true });
+    const legacy = {
+      larkAppId: 'cli_legacy', larkAppSecret: 'keep-secret', cliId: 'claude-code',
+      workingDir: '~', defaultWorkingDir: '~', custom: { keep: true },
+    };
+    writeFileSync(join(configDir, 'bots.json'), JSON.stringify([legacy], null, 2));
+
+    const { code, stdout, stderr } = await runCli(home, [
+      'setup', 'add', '--local', '--name', 'Fresh Workspace', '--cli', 'riff', '--json',
+    ]);
+    expect(code, stderr).toBe(0);
+    expect(JSON.parse(stdout).ok).toBe(true);
+    const raw = JSON.parse(readFileSync(join(configDir, 'bots.json'), 'utf8'));
+    expect(raw[0]).toEqual(legacy);
+    expect(raw[1]).toMatchObject({
+      larkAppId: 'local_fresh_workspace',
+      cliId: 'riff',
+      defaultWorkingDir: '~/botmux-workspace',
+    });
+    expect(raw[1].workingDir).toBeUndefined();
+    expect(existsSync(join(home, 'botmux-workspace'))).toBe(true);
   }, 60_000);
 
   it('accepts --cli traecli and stores cliId traex without launching Trae', async () => {
