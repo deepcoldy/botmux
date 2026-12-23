@@ -3881,15 +3881,28 @@ export function clearSessionPidsIfUnchanged(
     return session && session.pid === e.pid && session.pidProcStart === e.procStart ? [session] : [];
   });
   if (targets.length === 0 || !ownStore) return 0;
+  // A crash after this sweep but before worker recovery must not erase
+  // the only evidence of a host reboot. Commit the proof with the PID clear.
+  const cleared = targets.map(session => {
+    const { pid, pidProcStart, workerGeneration: generation, cliSessionId: thread } = session;
+    const next = { ...session, pid: undefined, pidProcStart: undefined };
+    if (session.cliId === 'codex-app' && pid && pidProcStart && generation && thread && session.codexAppDispatchLedger) {
+      next.codexAppDispatchLedger = session.codexAppDispatchLedger.map(entry => entry.state === 'prepared'
+        ? { ...entry, sweptWorker: { pid, pidProcStart, generation, thread } } : entry);
+    }
+    return next;
+  });
   ownStore.db.exec('BEGIN IMMEDIATE');
   try {
-    for (const session of targets) persistRow({ ...session, pid: undefined, pidProcStart: undefined });
+    for (const session of cleared) persistRow(session);
     ownStore.db.exec('COMMIT');
   } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
-  for (const session of targets) {
+  cleared.forEach((row, index) => {
+    const session = targets[index];
     session.pid = undefined;
     session.pidProcStart = undefined;
-  }
+    if (row.codexAppDispatchLedger) session.codexAppDispatchLedger = row.codexAppDispatchLedger;
+  });
   return targets.length;
 }
 

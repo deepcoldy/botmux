@@ -2829,6 +2829,8 @@ export type CodexAppDeliverySink =
  * prepared recovery fails closed and requires exact generation fencing.
  */
 export interface CodexAppDispatchLedgerEntry {
+  /** Last worker swept while this dispatch was prepared. Never a signal target. */
+  sweptWorker?: { pid: number; pidProcStart: string; generation: number; thread: string };
   dispatchId: string;
   turnId: string;
   /** Links a queued activation journal to the exact accepted FIFO item. */
