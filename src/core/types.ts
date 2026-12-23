@@ -536,6 +536,14 @@ export interface DaemonSession {
    *  human turn authority; the worker rotates this turn immediately before
    *  the command is written to the CLI. */
   pendingRawTurnId?: string;
+  /** The pending literal command belongs to a durable-primary ingress attempt.
+   *  Used only to retain same-turn IPC acceptance evidence after the one-shot
+   *  buffer dequeues; never projected as native/provider submission proof. */
+  pendingRawDurablePrimary?: true;
+  /** Bounded in-memory turn → worker-generation history for durable raw IPC
+   *  accepts. Unlike pendingRawInput, this survives prompt_ready dequeue so an
+   *  Inbox retry cannot type the same command into the same live worker twice. */
+  durableRawInputDispatches?: Map<string, number>;
   /** Wrapped prompt for messages buffered while a pendingRawInput session
    *  waited for repo selection (pendingFollowUps / attachments). Built at the
    *  fork site (where prompt-building context lives) and delivered right

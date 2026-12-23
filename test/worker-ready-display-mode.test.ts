@@ -173,6 +173,7 @@ import {
   commitCaptureIdentity,
   displayableStreamingCardImageKey,
   canExpectFreshStreamingScreenshot,
+  hasCurrentDurableRawInputDispatch,
   buildStreamingCardJson,
 } from '../src/core/worker-pool.js';
 import { MessageWithdrawnError } from '../src/im/lark/client.js';
@@ -1794,6 +1795,47 @@ describe('Worker ready: set_display_mode re-sync', () => {
     expect(fakeWorker.send).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: 'raw_input' }),
     );
+  });
+
+  it('retains same-generation durable raw IPC evidence after the one-shot buffer dequeues', async () => {
+    const fakeWorker = makeFakeWorker();
+    const ds = makeDs({
+      worker: fakeWorker,
+      pendingRawInput: '/goal durable raw replay fence',
+      pendingRawTurnId: 'om_durable_raw_turn',
+      pendingRawDurablePrimary: true,
+    } as Partial<DaemonSession>);
+
+    setupActiveWorkerHandlers(ds, fakeWorker);
+    fakeWorker.emit('message', { type: 'prompt_ready' });
+    await flush();
+
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawDurablePrimary).toBeUndefined();
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_turn')).toBe(true);
+    expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
+
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_turn')).toBe(false);
+  });
+
+  it('does not record durable raw dispatch evidence when the worker rejects IPC', async () => {
+    const fakeWorker = makeFakeWorker();
+    fakeWorker.connected = false;
+    const ds = makeDs({
+      worker: fakeWorker,
+      pendingRawInput: '/goal rejected durable raw',
+      pendingRawTurnId: 'om_durable_raw_rejected',
+      pendingRawDurablePrimary: true,
+    } as Partial<DaemonSession>);
+
+    setupActiveWorkerHandlers(ds, fakeWorker);
+    fakeWorker.emit('message', { type: 'prompt_ready' });
+    await flush();
+
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_rejected')).toBe(false);
+    expect(ds.durableRawInputDispatches).toBeUndefined();
+    expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
   });
 
   it('replays a restored raw opening with its durable token and releases only on the matching ACK', async () => {

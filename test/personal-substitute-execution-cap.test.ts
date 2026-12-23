@@ -97,8 +97,10 @@ describe('personal bridge execution cap after full command classification', () =
       isResumeRecoveryPlaceholder: () => false,
       isRemoteBackendSession: () => false,
       hasQueuedActivationAdmissionGate: () => false,
+      hasCurrentDurableRawInputDispatch: () => false,
       fastToggleUnsupportedBackend: () => false,
       framedChatCompactBusy: () => false,
+      shouldColdResumeDormantPassthrough: () => false,
       deliverPassthroughToExistingSession: vi.fn((...args: any[]) => { delivered.push(args); }),
     };
     const execute = loadDaemonFunction('executeThreadSlash', scope);

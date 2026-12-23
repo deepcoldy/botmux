@@ -17092,6 +17092,34 @@ export function rawInputFenceFor(
   };
 }
 
+const DURABLE_RAW_INPUT_DISPATCH_LIMIT = 64;
+
+/** Remember only the worker/turn identity whose daemon-to-worker raw IPC was
+ * accepted. This is deliberately NOT native/provider commit evidence. */
+function noteDurableRawInputDispatch(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  workerGeneration: number,
+): void {
+  if (!turnId) return;
+  const dispatches = ds.durableRawInputDispatches ?? (ds.durableRawInputDispatches = new Map());
+  dispatches.delete(turnId);
+  dispatches.set(turnId, workerGeneration);
+  while (dispatches.size > DURABLE_RAW_INPUT_DISPATCH_LIMIT) {
+    const oldest = dispatches.keys().next().value;
+    if (oldest === undefined) break;
+    dispatches.delete(oldest);
+  }
+}
+
+/** A retry may suppress only an exact turn already accepted by the SAME live
+ * worker generation. A replacement generation has no proof that the old worker
+ * consumed its accepted IPC and must remain recoverable. */
+export function hasCurrentDurableRawInputDispatch(ds: DaemonSession, turnId: string): boolean {
+  const generation = ds.workerGeneration ?? ds.session.workerGeneration;
+  return generation !== undefined && ds.durableRawInputDispatches?.get(turnId) === generation;
+}
+
 /** The worker reported writing this turn's input. Only the first report
  *  counts: a replayed or duplicate start must not move the fence later. */
 export function noteRawInputStarted(ds: DaemonSession, turnId: string): void {
@@ -37513,7 +37541,9 @@ function setupWorkerHandlers(
           ds.pendingRawInput = undefined;
           ds.pendingRawInputEnqueuedAt = undefined;
           const rawTurnId = ds.pendingRawTurnId;
+          const durableRaw = ds.pendingRawDurablePrimary === true;
           ds.pendingRawTurnId = undefined;
+          ds.pendingRawDurablePrimary = undefined;
           // Input buffered while the repo card was pending rides on the SAME
           // IPC: worker message handlers run concurrently (async handlers
           // don't serialize), so a separate `message` IPC could write into
@@ -37626,7 +37656,10 @@ function setupWorkerHandlers(
                   : {}),
               });
               logger.info(`[${t}] Sent pending raw input after prompt_ready: ${rawInput.substring(0, 80)}${followUp ? ` (+follow-up ${followUp.cliInput.length} chars)` : ''}`);
-              if (sentRaw) ds.rawInputFence = rawInputFenceFor(ds, effectiveRawTurnId, followUp?.turnId);
+              if (sentRaw) {
+                if (durableRaw) noteDurableRawInputDispatch(ds, effectiveRawTurnId, workerGeneration);
+                ds.rawInputFence = rawInputFenceFor(ds, effectiveRawTurnId, followUp?.turnId);
+              }
               if (sentRaw && followUp) rememberLastCliInput(ds, followUp.userPrompt, {
                 content: followUp.cliInput,
                 ...(followUpCodexAppInput ? { codexAppInput: followUpCodexAppInput } : {}),

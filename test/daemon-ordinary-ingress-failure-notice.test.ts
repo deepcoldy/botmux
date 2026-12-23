@@ -3480,6 +3480,179 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(repliedText()).not.toContain(admittedNotice());
   });
 
+  it.each([
+    ['claude-code', 'a null worker', null],
+    ['codex', 'a null worker', null],
+    ['traex', 'a killed worker', { killed: true }],
+  ] as const)('cold-resumes a suspended %s session for literal /goal passthrough with %s', async (cliId, label, worker) => {
+    const anchor = `om_thread_dormant_goal_${cliId}_${label.replaceAll(' ', '_')}`;
+    const messageId = `${anchor}_input`;
+    const command = '/goal continue the previous analysis';
+    getBot(APP).config.cliId = cliId;
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.worker = worker;
+    ds.session.cliId = cliId;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    mocks.forkWorker.mockImplementation((target: any) => {
+      target.worker = { killed: false, send: vi.fn() };
+      return true;
+    });
+    const ctx = makeCtx(anchor, messageId);
+
+    await handleThreadReply(makeEventData(messageId, command, anchor), ctx);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const resume = mocks.forkWorker.mock.calls[0]![2];
+    expect(resume === true || resume?.resume === true).toBe(true);
+    expect(ds.pendingRawInput).toBe(command);
+    expect(ds.pendingRawTurnId).toBe(messageId);
+    expect(ctx.ingressAdmission?.admitted).toBe(true);
+    expect(repliedText()).not.toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/goal' }, localeForBot(APP)));
+  });
+
+  it('does not wake a suspended session for non-cold-start /model passthrough', async () => {
+    const anchor = 'om_thread_dormant_model';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.cliId = 'claude-code';
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+
+    await handleThreadReply(
+      makeEventData('om_msg_dormant_model', '/model opus', anchor),
+      makeCtx(anchor, 'om_msg_dormant_model'),
+    );
+
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(repliedText()).toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/model' }, localeForBot(APP)));
+  });
+
+  it('does not resurrect a closed session for /goal passthrough', async () => {
+    const anchor = 'om_thread_closed_goal';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.status = 'closed';
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+
+    await handleThreadReply(
+      makeEventData('om_msg_closed_goal', '/goal must stay closed', anchor),
+      makeCtx(anchor, 'om_msg_closed_goal'),
+    );
+
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(repliedText()).toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/goal' }, localeForBot(APP)));
+  });
+
+  it('uses raw fork admission without waiting for or inventing durable provider proof', async () => {
+    const anchor = 'om_thread_dormant_goal_primary';
+    const turnId = 'om_msg_dormant_goal_primary';
+    const command = '/goal raw admission must not replay';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.workerGeneration = 4;
+    ds.session.workerGeneration = 4;
+    ds.session.cliId = 'claude-code';
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    const ctx = makeCtx(anchor, turnId);
+    ctx.durablePrimaryDispatch = {
+      attempt: 7,
+      signal: new AbortController().signal,
+      admissionEvidence: { inputReachedWorker: false },
+    };
+    ctx.queuePostAdmissionOutput = vi.fn();
+    mocks.forkWorker.mockImplementationOnce((target: any, input: unknown, resume: any, options: any) => {
+      expect(input).toBe('');
+      expect(resume).toMatchObject({
+        resume: true,
+        turnId,
+        dispatchAttempt: 7,
+        durablePrimaryInbox: true,
+      });
+      target.workerGeneration = 5;
+      target.session.workerGeneration = 5;
+      target.worker = { killed: false, send: vi.fn() };
+      options.onAdmission?.('accepted');
+      return true;
+    });
+
+    await handleThreadReply(makeEventData(turnId, command, anchor), ctx);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ctx.ingressAdmission).toEqual({ admitted: true });
+    expect(ctx.durablePrimaryDispatch.admissionEvidence.inputReachedWorker).toBe(false);
+    expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
+    expect(ds.pendingRawInput).toBe(command);
+    expect(ds.pendingRawTurnId).toBe(turnId);
+  });
+
+  it('clears the raw buffer and stays unadmitted when a dormant refork is rejected', async () => {
+    const anchor = 'om_thread_dormant_goal_rejected';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    mocks.forkWorker.mockReturnValue(false);
+    const ctx = makeCtx(anchor, 'om_msg_dormant_goal_rejected');
+
+    await handleThreadReply(
+      makeEventData(ctx.messageId, '/goal rejected before launch', anchor),
+      ctx,
+    );
+
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawTurnId).toBeUndefined();
+    expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+  });
+
+  it('does not wake a dormant /goal session when the ordinary quota gate rejects the sender', async () => {
+    const anchor = 'om_thread_dormant_goal_quota';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    getBot(APP).resolvedAllowedUsers = ['ou_someone_else'];
+    const ctx = makeCtx(anchor, 'om_msg_dormant_goal_quota');
+
+    await handleThreadReply(
+      makeEventData(ctx.messageId, '/goal must not bypass quota', anchor),
+      ctx,
+    );
+
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+    expect(repliedText()).not.toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/goal' }, localeForBot(APP)));
+  });
+
+  it('keeps a dormant /goal unadmitted and advises a resend when its resume fork fails', async () => {
+    const anchor = 'om_thread_dormant_goal_fork_fail';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    mocks.forkWorker.mockImplementation(() => {
+      throw new Error('dormant raw fork failed: EAGAIN');
+    });
+    const ctx = makeCtx(anchor, 'om_msg_dormant_goal_fork_fail');
+
+    await expect(handleThreadReply(
+      makeEventData(ctx.messageId, '/goal retry only after failure', anchor),
+      ctx,
+    )).rejects.toThrow('dormant raw fork failed: EAGAIN');
+
+    expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawTurnId).toBeUndefined();
+    expect(repliedText()).toContain(resendNotice());
+    expect(repliedText()).not.toContain(admittedNotice());
+  });
+
   it('a rejected /vc-auth (pure-reply branch, no side effect) still advises a resend', async () => {
     const anchor = 'om_thread_vc_auth_help';
     seedThreadSession(anchor, 'seeded');
