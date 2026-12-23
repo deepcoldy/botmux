@@ -1275,4 +1275,23 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
     expect(resolveSessionId(env, sameOwner)).toBe('s-shared');
     expect(sameOwner).toHaveBeenCalledTimes(2);
   });
+
+  it('resolves OpenCode 2 shared-service sessions via OPENCODE_SESSION_ID and fails closed on conflicts', () => {
+    const ocSid = 'ses_0123456789abcdef0123456789';
+    const agyUuid = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+    const lookup = vi.fn(() => 's-oc2');
+    expect(resolveSessionId({ OPENCODE_SESSION_ID: `  ${ocSid}  ` }, lookup)).toBe('s-oc2');
+    expect(lookup).toHaveBeenCalledWith({ cliId: 'opencode2', cliSessionId: ocSid });
+
+    const lookupBad = vi.fn(() => 's-never');
+    expect(resolveSessionId({ OPENCODE_SESSION_ID: 'bad-id' }, lookupBad)).toBeUndefined();
+    expect(resolveSessionId({ OPENCODE_SESSION_ID: 'ses_' }, lookupBad)).toBeUndefined();
+    expect(lookupBad).not.toHaveBeenCalled();
+
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? 's-oc2' : 's-agy');
+    expect(resolveSessionId({
+      ANTIGRAVITY_CONVERSATION_ID: agyUuid,
+      OPENCODE_SESSION_ID: ocSid,
+    }, conflict)).toBeUndefined();
+  });
 });

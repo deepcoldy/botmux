@@ -873,6 +873,112 @@ export function findLiveAntigravitySharedSessionMarkerContext(
   return findLiveSessionMarkerContextBySessionId(dataDir, matchedSessionId);
 }
 
+const OPENCODE_SESSION_ID_RE = /^ses_[0-9A-Za-z]+$/;
+
+/**
+ * Extract the owning OpenCode 2 native session id injected into shell tool
+ * subprocesses by the shared `opencode serve --service` daemon.
+ */
+export function extractOpencodeSessionIdFromEnv(
+  env: Record<string, string | undefined>,
+): string | undefined {
+  const raw = env.OPENCODE_SESSION_ID?.trim();
+  return raw && OPENCODE_SESSION_ID_RE.test(raw) ? raw : undefined;
+}
+
+function resolveSharedServerActiveSessionId(
+  dataDir: string,
+  env: Record<string, string | undefined>,
+): { sessionId?: string; conflicted: boolean } {
+  const candidates: Array<{
+    cliId: string;
+    cliSessionId: string;
+    requireSharedServerTransport?: string;
+  }> = [];
+  const antigravityConvId = extractAntigravityConversationIdFromEnv(env);
+  if (antigravityConvId) {
+    candidates.push({
+      cliId: 'antigravity',
+      cliSessionId: antigravityConvId,
+      requireSharedServerTransport: 'agy-connect',
+    });
+  }
+  const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
+  if (opencodeSessionId) {
+    candidates.push({
+      cliId: 'opencode2',
+      cliSessionId: opencodeSessionId,
+    });
+  }
+  let resolved: string | undefined;
+  for (const candidate of candidates) {
+    let matched: string | undefined;
+    try {
+      matched = findActiveSessionIdByCliSessionId({
+        ...candidate,
+        dataDir,
+      });
+    } catch {
+      return { conflicted: true };
+    }
+    if (!matched) continue;
+    // Fail closed if a shared service inherited another CLI's native identity
+    // that maps to a different active botmux session.
+    if (resolved !== undefined && matched !== resolved) {
+      return { conflicted: true };
+    }
+    resolved = matched;
+  }
+  return { sessionId: resolved, conflicted: false };
+}
+
+/**
+ * Resolve the live thin-client PID marker context for an OpenCode 2 shared
+ * service (`opencode serve --service`) tool subprocess running outside
+ * BotMux's tmux pane ancestry. Fail-closed: requires a valid `ses_*`
+ * `OPENCODE_SESSION_ID` mapping to a unique active `opencode2` session
+ * (matching `envSessionId` if supplied) and a unique live, non-zombie,
+ * birth-verified marker for that session. Never exposes top-level `capability`.
+ */
+export function findLiveOpencode2SharedSessionMarkerContext(
+  dataDir: string,
+  envSessionId?: string,
+  env: Record<string, string | undefined> = process.env,
+): AncestorSessionMarkerContext | null {
+  const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
+  if (!opencodeSessionId) return null;
+  let matchedSessionId: string | undefined;
+  try {
+    matchedSessionId = findActiveSessionIdByCliSessionId({
+      cliId: 'opencode2',
+      cliSessionId: opencodeSessionId,
+      dataDir,
+    });
+  } catch {
+    return null;
+  }
+  if (!matchedSessionId) return null;
+  if (envSessionId && matchedSessionId !== envSessionId) return null;
+  return findLiveSessionMarkerContextBySessionId(dataDir, matchedSessionId);
+}
+
+/**
+ * Resolve the live thin-client PID marker context across supported shared
+ * Server backends (Antigravity `agy-connect` and OpenCode 2 `serve --service`).
+ * Fails closed if both native ids resolve to different active sessions or if
+ * `envSessionId` disagrees with the resolved session.
+ */
+export function findLiveSharedServerSessionMarkerContext(
+  dataDir: string,
+  envSessionId?: string,
+  env: Record<string, string | undefined> = process.env,
+): AncestorSessionMarkerContext | null {
+  const { sessionId: matchedSessionId, conflicted } = resolveSharedServerActiveSessionId(dataDir, env);
+  if (conflicted || !matchedSessionId) return null;
+  if (envSessionId && matchedSessionId !== envSessionId) return null;
+  return findLiveSessionMarkerContextBySessionId(dataDir, matchedSessionId);
+}
+
 export function resolveSessionContext(
   dataDir: string,
   envSessionId: string | undefined,
@@ -906,30 +1012,21 @@ export function resolveSessionContext(
       ...(protectedClaim.linkRefMode ? { linkRefMode: protectedClaim.linkRefMode } : {}),
     };
   }
-  // Shared Antigravity Server executes `run_command` under `antigravity-cli-daemon`,
-  // outside BotMux's tmux pane ancestry and without inherited `BOTMUX_*` vars.
-  // Fail-closed fallback: map the daemon-injected conversation UUID to the sole
-  // active `agy-connect` session, then adopt the live thin-client PID marker's
+  // Shared Server backends (Antigravity `agy-connect` and OpenCode 2 `serve
+  // --service`) execute tool shells outside BotMux's tmux pane ancestry, so no
+  // ancestor PID marker is visible and `BOTMUX_TURN_ID` is absent or stale.
+  // Fail-closed fallback: map the server-injected native session id to the
+  // sole active Botmux session, then adopt the live thin-client PID marker's
   // turn context when birth-stamp verification succeeds. When a caller already
   // supplies `envSessionId` (e.g. a second-stage `resolveSessionContext(dir, sid)`
-  // turnId lookup), honor the live marker ONLY if the Antigravity conversation
+  // turnId lookup), honor the live marker ONLY if the native identity
   // independently proves that exact same session.
-  const antigravityConvId = extractAntigravityConversationIdFromEnv(env);
-  if (antigravityConvId) {
-    let matchedSessionId: string | undefined;
-    try {
-      matchedSessionId = findActiveSessionIdByCliSessionId({
-        cliId: 'antigravity',
-        cliSessionId: antigravityConvId,
-        dataDir,
-        requireSharedServerTransport: 'agy-connect',
-      });
-    } catch {
-      return envSessionId ? { sessionId: envSessionId } : null;
-    }
-    if (matchedSessionId && (!envSessionId || matchedSessionId === envSessionId)) {
-      return findLiveSessionMarkerBySessionId(dataDir, matchedSessionId) ?? { sessionId: matchedSessionId };
-    }
+  const { sessionId: matchedSessionId, conflicted } = resolveSharedServerActiveSessionId(dataDir, env);
+  if (conflicted) {
+    return envSessionId ? { sessionId: envSessionId } : null;
+  }
+  if (matchedSessionId && (!envSessionId || matchedSessionId === envSessionId)) {
+    return findLiveSessionMarkerBySessionId(dataDir, matchedSessionId) ?? { sessionId: matchedSessionId };
   }
   if (envSessionId) return { sessionId: envSessionId };
   return fromMarker;

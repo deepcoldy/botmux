@@ -96,7 +96,7 @@ import {
   advanceAncestorSessionTurn,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
   findAuthenticatedAncestorSessionContext,
-  findLiveAntigravitySharedSessionMarkerContext,
+  findLiveSharedServerSessionMarkerContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
@@ -14148,28 +14148,29 @@ async function cmdSend(
   )
     ? trustedRelayCandidate
     : undefined;
-  // Shared Antigravity Server tool subprocesses run under antigravity-cli-daemon
-  // outside BotMux's tmux pane ancestry. Only when no ancestor marker exists AND
-  // no sandbox/relay/read-isolation gate or parent-verified host relay applies,
-  // resolve the unique live thin-client marker for the conversation's sole
-  // active `agy-connect` session so `originTurnId` / `originDispatchAttempt`
-  // and the turn-send ledger stay authoritative (never exposing `capability`,
-  // bypassing isolation, or letting an unverified `BOTMUX_HOST_RELAY_AUTHORIZED`
-  // env var skip ledger enforcement).
+  // Shared Server tool subprocesses (Antigravity `agy-connect` and OpenCode 2
+  // `opencode serve --service`) run outside BotMux's tmux pane ancestry. Only
+  // when no ancestor marker exists AND no sandbox/relay/read-isolation gate or
+  // parent-verified host relay applies, resolve the unique live thin-client
+  // marker for the native session's sole active Botmux session so
+  // `originTurnId` / `originDispatchAttempt` and the turn-send ledger stay
+  // authoritative (never exposing `capability`, bypassing isolation, or letting
+  // an unverified `BOTMUX_HOST_RELAY_AUTHORIZED` env var skip ledger
+  // enforcement).
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
     if (relayDir || isolatedSendRequired || relayIsolationDetected || isolatedCapabilityCtx || trustedRelayCtx) {
       return ancestor;
     }
-    return findLiveAntigravitySharedSessionMarkerContext(
+    return findLiveSharedServerSessionMarkerContext(
       sendDataDir,
       inheritedSessionId,
       process.env,
     );
   };
   if (!liveMarkerCtx && !relayDir && !isolatedSendRequired && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx) {
-    liveMarkerCtx = findLiveAntigravitySharedSessionMarkerContext(
+    liveMarkerCtx = findLiveSharedServerSessionMarkerContext(
       sendDataDir,
       inheritedSessionId,
       process.env,

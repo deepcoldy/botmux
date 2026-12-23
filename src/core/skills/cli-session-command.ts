@@ -9,7 +9,10 @@ import type { SessionSkillManifest, SkillDiagnostic, SkillSource } from './types
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
 import { workflowSessionKind } from '../../workflows/session-kind.js';
 import { findActiveSessionIdByCliSessionId } from '../../services/session-store.js';
-import { extractAntigravityConversationIdFromEnv } from '../session-marker.js';
+import {
+  extractAntigravityConversationIdFromEnv,
+  extractOpencodeSessionIdFromEnv,
+} from '../session-marker.js';
 
 export interface SkillCommandResult {
   code: number;
@@ -63,6 +66,13 @@ export function resolveSessionId(
       cliId: 'antigravity',
       cliSessionId: antigravityId,
       requireSharedServerTransport: 'agy-connect',
+    });
+  }
+  const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
+  if (opencodeSessionId) {
+    candidates.push({
+      cliId: 'opencode2',
+      cliSessionId: opencodeSessionId,
     });
   }
   let resolved: string | undefined;
