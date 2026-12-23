@@ -17,7 +17,7 @@ import {
   type EffectiveSubstituteMode,
   type PersonalSubstituteGateResult,
 } from './personal-substitute-runtime.js';
-import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
@@ -404,7 +404,7 @@ export function createPersonalSubstituteInboundDelivery(
   const log = options.log ?? logger;
   return async (message) => {
     const mode = options.resolveMode();
-    if (!mode?.personalSubstitute) return;
+    if (!mode?.personalSubstitute || personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
       message,
@@ -469,6 +469,11 @@ export function createPersonalSubstituteInboundDelivery(
         },
         ownerPolicy: {
           personal: true,
+          transport: mode.personalSubstitute.transport ?? 'plugin',
+          personalOwner: {
+            ...(target.openId ? { openId: target.openId } : {}),
+            ...(target.unionId ? { unionId: target.unionId } : {}),
+          },
           ...(mode.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
         },
       };
@@ -594,7 +599,8 @@ export class PersonalSubstituteInboundPoller {
     let key = '';
     try {
       const personal = this.options.readConfig();
-      const active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId;
+      const active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId
+        && personalSubstituteTransport(personal) === 'plugin';
       key = active
         ? `${this.options.larkAppId}\0${[...new Set(this.options.enabledPluginIds())].sort().join('\0')}`
         : '';

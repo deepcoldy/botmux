@@ -90,6 +90,8 @@ import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
+  ANTIGRAVITY_REASONING_EFFORTS,
+  cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
   isCodexReasoningCliId,
@@ -257,7 +259,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'ownerGroupFollow', configKey: 'ownerGroupFollow', kind: 'json', effect: 'immediate', clearable: true, hint: '主人进新群时自动邀请本机器人，默认关闭；JSON 支持 enabled、excludeChatIds、按群名或描述匹配的 includeRules / excludeRules、pollIntervalSeconds、默认 Oncall 启用时的人数上限 maxOncallChatMembers。仅使用主人本人的用户授权，首次扫描只建立基线；被移出后不再补拉；unset 关闭' },
   { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=Antigravity 重派同步与回合结束补漏，默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
-  { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；默认关闭，unset 关闭' },
+  { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"finalOnlyOriginChats":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；finalOnlyOriginChats=只向这些来源会话交付整理后的最终结果，不发路由回执/relay 卡；默认关闭，unset 关闭' },
   { key: 'internalTaskIngress', configKey: 'internalTaskIngress', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '固定群内部任务接收，默认关闭。示例 {"enabled":true,"fixedChatId":"oc_协作群","presentation":"text","peers":[{"appId":"cli_对端应用","receiverOpenId":"ou_对端","unionId":"on_可选"}]}。所有接收端升级后可将 presentation 设为 card，默认折叠协议数据。仅信任飞书事件和已配置身份。执行另需开启 internalTaskExecution。重启后生效。' },
   { key: 'internalTaskExecution', configKey: 'internalTaskExecution', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '内部任务执行池，独立于 assign/taskRouting；默认关闭。配置 hostId、agents 能力与内部群 peers；需重启 daemon 生效。实验链路完整验收前不要启用业务写入；unset 关闭' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
@@ -855,6 +857,16 @@ async function applyConfigFieldInternal(
   }
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
+  let clearedIncompatibleEffort = false;
+  let committedReasoningEffort: BotConfig['reasoningEffort'];
+  let syncReasoningEffortMemory = false;
+  // Authoritative committed model captured under the lock and published in
+  // onCommitted, so a delayed older model write cannot overwrite a newer
+  // base/tier switch after the lock releases (reverse-interleave regression).
+  let committedModel: string | undefined;
+  let syncModelMemory = false;
+  let committedModelBackendVariant: BotConfig['modelBackendVariant'];
+  let syncModelBackendVariantMemory = false;
   // Authoritative committed qoder value captured under the lock; published to
   // memory in onCommitted so concurrent writes apply in commit order rather than
   // in the (possibly inverted) order their post-lock continuations run.
@@ -863,6 +875,13 @@ async function applyConfigFieldInternal(
   let qoderMemoryPublish = false;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
+    clearedIncompatibleEffort = false;
+    committedReasoningEffort = undefined;
+    syncReasoningEffortMemory = false;
+    committedModel = undefined;
+    syncModelMemory = false;
+    committedModelBackendVariant = undefined;
+    syncModelBackendVariantMemory = false;
     committedQoderPermissionMode = undefined;
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = false;
@@ -1039,9 +1058,35 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
     // An unrelated field preserves the raw pair, even if config load filters its effort.
+    // When switching model/CLI to an Antigravity model that cannot honor the
+    // inherited effort, reconcile it instead of rejecting the switch:
+    //   - a real model/CLI change clears the inherited effort;
+    //   - an unchanged tier/orchestrator pair carrying a verified low/medium/high
+    //     level is a restorable legacy preference (the tier id encodes it), so
+    //     keep the disk value;
+    //   - a permanently illegal level (xhigh/max/ultra on any Antigravity model)
+    //     is purged even on an unchanged pair.
+    // Explicit reasoningEffort writes still fail closed.
     if (effortPairWrite && nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
         && !cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)) {
-      return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      if (spec.configKey === 'reasoningEffort') {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      if (nextCliId !== 'antigravity') {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      // Antigravity model ids are matched case-insensitively by its predicates
+      // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
+      // is the same tier and must not be treated as a real switch that drops the
+      // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
+      const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
+      const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
+      const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
+      if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
+        // Preserve the untouched legacy pair on disk; launch resolution filters it.
+      } else {
+        clearedIncompatibleEffort = true;
+      }
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
       ? entry.modelBackendVariant
@@ -1188,7 +1233,32 @@ async function applyConfigFieldInternal(
       delete entry.modelBackendVariant;
     }
     if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
-    if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
+    if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
+    if (effortPairWrite || clearedIncompatibleEffort || clearedRemoteOptions.reasoningEffort) {
+      // Publish the reconciled effort to live memory in commit order so
+      // switching from a filtered legacy tier model back to an effort-capable
+      // base model restores the persisted effort without requiring a restart,
+      // and a delayed older write cannot resurrect a cleared value. The disk
+      // pair may retain a restorable level that the FINAL model filters (e.g. a
+      // tier id encodes it); mirror config load's keep-rule so memory never
+      // carries a level the launch resolver would omit.
+      const rawCommittedEffort = isConfigurableReasoningCliId(nextCliId) && isCodexReasoningEffort(entry.reasoningEffort)
+        ? entry.reasoningEffort
+        : undefined;
+      committedReasoningEffort = rawCommittedEffort
+        && cliModelMayKeepReasoningEffort(nextCliId, nextModel, rawCommittedEffort, reasoningCatalog)
+        ? rawCommittedEffort
+        : undefined;
+      syncReasoningEffortMemory = true;
+    }
+    if (spec.configKey === 'model') {
+      committedModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
+      syncModelMemory = true;
+    }
+    if (clearedRemoteOptions.modelBackendVariant || spec.configKey === 'modelBackendVariant') {
+      committedModelBackendVariant = entry.modelBackendVariant ?? undefined;
+      syncModelBackendVariantMemory = true;
+    }
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
     // Private pane-launch files removed the old deterministic tmux failure, but
     // keep shrinking (including clear) allowed so an already-oversized legacy
@@ -1245,7 +1315,16 @@ async function applyConfigFieldInternal(
         if (!isCodexServiceTierCliId(cliSelection.cliId)) currentConfig.serviceTier = undefined;
         if (!isBackendVariantCliId(cliSelection.cliId)) currentConfig.modelBackendVariant = undefined;
         if (clearedRemoteOptions.modelBackendVariant) currentConfig.modelBackendVariant = undefined;
-        if (clearedRemoteOptions.reasoningEffort) currentConfig.reasoningEffort = undefined;
+        if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) currentConfig.reasoningEffort = undefined;
+      }
+      if (syncReasoningEffortMemory) {
+        getBot(larkAppId).config.reasoningEffort = committedReasoningEffort;
+      }
+      if (syncModelMemory) {
+        getBot(larkAppId).config.model = committedModel;
+      }
+      if (syncModelBackendVariantMemory) {
+        getBot(larkAppId).config.modelBackendVariant = committedModelBackendVariant;
       }
       if (qoderMemoryPublish) {
         const committedBot = getBot(larkAppId);
@@ -1279,8 +1358,12 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
-  } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
-    // qoderPermissionMode memory is published in commit order via onCommitted.
+  } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
+      && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model'
+      && spec.configKey !== 'modelBackendVariant') {
+    // qoderPermissionMode / reasoningEffort / model / modelBackendVariant memory
+    // is published in commit order via onCommitted. A delayed older write must
+    // not resurrect a value a newer concurrent commit already changed.
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     if (spec.configKey === 'replyCardRecap') {
@@ -1296,14 +1379,25 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'qoderPermissionMode') {
     // Memory is published in commit order via onCommitted (see above); assigning
     // here post-lock could apply an older call after a newer concurrent commit.
+  } else if (spec.configKey === 'reasoningEffort') {
+    // The reconciled effort is published in commit order via onCommitted
+    // (committedReasoningEffort); a post-lock assignment here could let a stale
+    // older write overwrite a newer model-switch cleanup after the lock releases.
+  } else if (spec.configKey === 'model') {
+    // The committed model is published in commit order via onCommitted
+    // (committedModel); a delayed older model write must not clobber a newer
+    // base/tier switch in live memory after the lock releases.
+  } else if (spec.configKey === 'modelBackendVariant') {
+    // The committed backend variant is likewise published only via onCommitted
+    // (committedModelBackendVariant); a post-lock enum/null assignment here
+    // could invert a newer value/clear commit (TraeX/remote-runner interleaving).
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
-  // CLI selection cleanup (reasoning/service-tier/backend-variant/remote
-  // options) is published in onCommitted against the CURRENT registry object.
-  // qoderPermissionMode memory is likewise published in onCommitted in order.
-  if (!cliSelection && clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
-  if (!cliSelection && clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
+  // Model/effort/backend-variant reconciliation clears are all published in
+  // onCommitted against the CURRENT registry object in commit order; do not
+  // repeat them here on the captured bot, where a delayed continuation could
+  // overwrite a newer commit (reverse-interleave regression).
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? cliSelection ? selectionKeyForBot(cliSelection.cliId, cliSelection.wrapperCli, cliSelection.cliLaunchMode) : oldText

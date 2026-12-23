@@ -24,6 +24,7 @@ export function TraexAutoModelEditor(props: {
   timeoutSeconds: string;
   cooldownSeconds: string;
   candidates: string[];
+  modelLabels?: Readonly<Record<string, string>>;
   capabilities?: ModelCapabilities[];
   busy: boolean;
   dirty?: boolean;
@@ -135,6 +136,7 @@ export function TraexAutoModelEditor(props: {
               <div className="bd-auto-model-picker">
                 <ModelPickerField value={model} options={props.candidates.filter(candidate =>
                   !props.models.some((entry, at) => at !== index && entry.toLowerCase() === candidate.toLowerCase()))}
+                  modelLabels={props.modelLabels}
                   disabled={props.busy} dataInput={`autoModel${index}`} ariaLabel={`${tr('botDefaults.agentModel')} ${index + 1}`}
                   defaultLabel={tr('botDefaults.modelPickerDefault')} customLabel={tr('botDefaults.modelPickerCustom')}
                   menuClassName="bd-field-menu"

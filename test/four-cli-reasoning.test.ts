@@ -82,6 +82,25 @@ describe('four CLI reasoning observations', () => {
     expect(card.reasoningEffort).toBeUndefined();
   });
 
+  it('filters the retained Antigravity effort by the final launch model on the card', () => {
+    // Tier/orchestrator ids encode the level in the model id, so the launch omits
+    // --effort: the card must not report the retained preference as running. A
+    // legal level on an unsuffixed base model still shows; an out-of-table ultra
+    // is suppressed.
+    const cases: Array<[string, string, string | undefined]> = [
+      ['gemini-4-neon-high', 'high', undefined],
+      ['gemini-4-neon-high', 'medium', undefined],
+      ['gemini-pro-orchestrator', 'high', undefined],
+      ['Gemini Orchestrator', 'high', undefined],
+      ['gemini-4-neon', 'high', 'high'],
+      ['gemini-4-neon', 'ultra', undefined],
+    ];
+    for (const [model, saved, expected] of cases) {
+      const state = { activeModel: model, session: { cliId: 'antigravity', model, reasoningEffort: saved } } as DaemonSession;
+      expect(withCardRuntimeIdentity(state, { context: null, tokens: null }, 'antigravity').reasoningEffort).toBe(expected);
+    }
+  });
+
   it('native process attestation retires the previous Grok display generation', () => {
     const state = ds('grok'); state.localProcessAttestation = { cliSpawnGeneration: 1 } as any;
     const handle = loadWorkerPoolMessageHandlers(['native_reasoning', 'local_process_attestation'], {

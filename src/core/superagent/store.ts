@@ -31,7 +31,7 @@ import {
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 12;
 
 export interface SuperAgentRouterState {
   routerAppId: string;
@@ -136,6 +136,45 @@ export interface SuperAgentRelayReceipt {
   kind: 'explicit' | 'auto';
   globalMessageId: string;
   createdAt: number;
+}
+
+/** finalOnly 入口的内部完成事件持久投递记录：注入失败时保留完整正文供后台重试。 */
+export interface SuperAgentInternalCompletion {
+  routerAppId: string;
+  turnId: string;
+  ticketId: string;
+  originChatId: string;
+  targetChatId: string;
+  prompt: string;
+  status: 'pending' | 'delivered' | 'failed' | 'cancelled';
+  attempts: number;
+  lastError?: string;
+  stale: boolean;
+  /** 恢复时把旧 staleTurn=false 提示降级为更正提示后置真；后续投递使用独立的更正 turnId，避免被旧提示的会话收据去重。 */
+  corrective: boolean;
+  ownerOpenId?: string;
+  sessionTitle?: string;
+  workerSessionId?: string;
+  workerTurnId?: string;
+  receiptKind?: 'explicit' | 'auto';
+  notifiedAt?: number;
+  nextAttemptAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** finalOnly 脱敏失败通知持久队列：发送失败可重试、成功后确认避免重复。 */
+export interface SuperAgentFailureNotice {
+  routerAppId: string;
+  noticeKey: string;
+  content: string;
+  status: 'pending' | 'sent';
+  attempts: number;
+  lastError?: string;
+  nextAttemptAt: number;
+  claimedAt?: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export type RecordHandbackResult =
@@ -495,6 +534,42 @@ export class SuperAgentStore {
           created_at INTEGER NOT NULL,
           PRIMARY KEY (router_app_id, session_id, turn_id)
         );
+        CREATE TABLE IF NOT EXISTS sa_internal_completions (
+          router_app_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          origin_chat_id TEXT NOT NULL,
+          target_chat_id TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          stale INTEGER NOT NULL DEFAULT 0,
+          corrective INTEGER NOT NULL DEFAULT 0,
+          owner_open_id TEXT,
+          session_title TEXT,
+          worker_session_id TEXT,
+          worker_turn_id TEXT,
+          receipt_kind TEXT,
+          notified_at INTEGER,
+          next_attempt_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (router_app_id, turn_id)
+        );
+        CREATE TABLE IF NOT EXISTS sa_failure_notices (
+          router_app_id TEXT NOT NULL,
+          notice_key TEXT NOT NULL,
+          content TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          next_attempt_at INTEGER NOT NULL,
+          claimed_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (router_app_id, notice_key)
+        );
 
         PRAGMA user_version = ${SCHEMA_VERSION};
       `);
@@ -618,6 +693,55 @@ export class SuperAgentStore {
         const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
         if (!externalCols.some(c => c.name === 'worker_generation')) {
           this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_generation INTEGER;');
+        }
+      }
+      if (version < 10) {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS sa_internal_completions (
+            router_app_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            origin_chat_id TEXT NOT NULL,
+            target_chat_id TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            stale INTEGER NOT NULL DEFAULT 0,
+            owner_open_id TEXT,
+            session_title TEXT,
+            worker_session_id TEXT,
+            worker_turn_id TEXT,
+            receipt_kind TEXT,
+            notified_at INTEGER,
+            next_attempt_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (router_app_id, turn_id)
+          );
+        `);
+      }
+      if (version < 11) {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS sa_failure_notices (
+            router_app_id TEXT NOT NULL,
+            notice_key TEXT NOT NULL,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            next_attempt_at INTEGER NOT NULL,
+            claimed_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (router_app_id, notice_key)
+          );
+        `);
+      }
+      if (version < 12) {
+        const completionCols = this.db.prepare('PRAGMA table_info(sa_internal_completions)').all() as Array<{ name?: string }>;
+        if (!completionCols.some(c => c.name === 'corrective')) {
+          this.db.exec('ALTER TABLE sa_internal_completions ADD COLUMN corrective INTEGER NOT NULL DEFAULT 0;');
         }
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
@@ -2111,6 +2235,394 @@ export class SuperAgentStore {
         receipt: this.getRelayReceipt(input.routerAppId, input.sessionId, input.turnId)!,
       };
     });
+  }
+
+  getInternalCompletion(routerAppId: string, turnId: string): SuperAgentInternalCompletion | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM sa_internal_completions WHERE router_app_id = ? AND turn_id = ?')
+      .get(routerAppId, turnId) as {
+        router_app_id: string; turn_id: string; ticket_id: string; origin_chat_id: string; target_chat_id: string;
+        prompt: string; status: 'pending' | 'delivered' | 'failed' | 'cancelled'; attempts: number; last_error: string | null;
+        stale: number; corrective: number; owner_open_id: string | null; session_title: string | null; worker_session_id: string | null;
+        worker_turn_id: string | null; receipt_kind: 'explicit' | 'auto' | null; notified_at: number | null;
+        next_attempt_at: number; created_at: number; updated_at: number;
+      } | undefined;
+    return row ? {
+      routerAppId: row.router_app_id,
+      turnId: row.turn_id,
+      ticketId: row.ticket_id,
+      originChatId: row.origin_chat_id,
+      targetChatId: row.target_chat_id,
+      prompt: row.prompt,
+      status: row.status,
+      attempts: Number(row.attempts),
+      ...(row.last_error ? { lastError: row.last_error } : {}),
+      stale: Number(row.stale) === 1,
+      corrective: Number(row.corrective) === 1,
+      ...(row.owner_open_id ? { ownerOpenId: row.owner_open_id } : {}),
+      ...(row.session_title ? { sessionTitle: row.session_title } : {}),
+      ...(row.worker_session_id ? { workerSessionId: row.worker_session_id } : {}),
+      ...(row.worker_turn_id ? { workerTurnId: row.worker_turn_id } : {}),
+      ...(row.receipt_kind ? { receiptKind: row.receipt_kind } : {}),
+      ...(row.notified_at !== null ? { notifiedAt: Number(row.notified_at) } : {}),
+      nextAttemptAt: Number(row.next_attempt_at),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    } : undefined;
+  }
+
+  recordInternalCompletionPending(input: {
+    routerAppId: string;
+    turnId: string;
+    ticketId: string;
+    originChatId: string;
+    targetChatId: string;
+    prompt: string;
+    stale: boolean;
+    corrective?: boolean;
+    ownerOpenId?: string;
+    sessionTitle?: string;
+    workerSessionId?: string;
+    workerTurnId?: string;
+    receiptKind?: 'explicit' | 'auto';
+    error: string;
+    nextAttemptAt: number;
+    now: number;
+  }): SuperAgentInternalCompletion {
+    return this.runInTx(() => {
+      this.db
+        .prepare(`
+          INSERT INTO sa_internal_completions (
+            router_app_id, turn_id, ticket_id, origin_chat_id, target_chat_id, prompt,
+            status, attempts, last_error, stale, corrective, owner_open_id, session_title,
+            worker_session_id, worker_turn_id, receipt_kind, next_attempt_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(router_app_id, turn_id) DO UPDATE SET
+            ticket_id = excluded.ticket_id,
+            origin_chat_id = excluded.origin_chat_id,
+            target_chat_id = excluded.target_chat_id,
+            prompt = excluded.prompt,
+            stale = excluded.stale,
+            corrective = CASE WHEN excluded.corrective = 1 THEN 1 ELSE sa_internal_completions.corrective END,
+            owner_open_id = COALESCE(excluded.owner_open_id, sa_internal_completions.owner_open_id),
+            session_title = COALESCE(excluded.session_title, sa_internal_completions.session_title),
+            worker_session_id = COALESCE(excluded.worker_session_id, sa_internal_completions.worker_session_id),
+            worker_turn_id = COALESCE(excluded.worker_turn_id, sa_internal_completions.worker_turn_id),
+            receipt_kind = COALESCE(excluded.receipt_kind, sa_internal_completions.receipt_kind),
+            status = 'pending',
+            attempts = sa_internal_completions.attempts + 1,
+            last_error = excluded.last_error,
+            next_attempt_at = excluded.next_attempt_at,
+            updated_at = excluded.updated_at
+          WHERE sa_internal_completions.status != 'delivered'
+        `)
+        .run(
+          input.routerAppId,
+          input.turnId,
+          input.ticketId,
+          input.originChatId,
+          input.targetChatId,
+          input.prompt,
+          input.error,
+          input.stale ? 1 : 0,
+          input.corrective ? 1 : 0,
+          input.ownerOpenId ?? null,
+          input.sessionTitle ?? null,
+          input.workerSessionId ?? null,
+          input.workerTurnId ?? null,
+          input.receiptKind ?? null,
+          input.nextAttemptAt,
+          input.now,
+          input.now,
+        );
+      return this.getInternalCompletion(input.routerAppId, input.turnId)!;
+    });
+  }
+
+  listDueInternalCompletions(routerAppId: string, now: number, limit = 20): SuperAgentInternalCompletion[] {
+    const capped = Math.max(1, Math.min(100, limit));
+    const rows = this.db
+      .prepare(`
+        SELECT turn_id FROM sa_internal_completions
+        WHERE router_app_id = ? AND status = 'pending' AND next_attempt_at <= ?
+        ORDER BY next_attempt_at ASC, created_at ASC
+        LIMIT ?
+      `)
+      .all(routerAppId, now, capped) as Array<{ turn_id: string }>;
+    return rows
+      .map(row => this.getInternalCompletion(routerAppId, row.turn_id))
+      .filter((record): record is SuperAgentInternalCompletion => Boolean(record));
+  }
+
+  markInternalCompletionDelivered(routerAppId: string, turnId: string, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET status = 'delivered', last_error = NULL, next_attempt_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND status != 'delivered'
+      `)
+      .run(now, now, routerAppId, turnId);
+  }
+
+  /** 记录一次已注入 Router 的内部完成事件，供最终发送前的回合/关闭校验按 Router turnId 查询。 */
+  recordInternalCompletionDelivered(input: {
+    routerAppId: string;
+    turnId: string;
+    ticketId: string;
+    originChatId: string;
+    targetChatId: string;
+    prompt: string;
+    stale: boolean;
+    corrective?: boolean;
+    ownerOpenId?: string;
+    sessionTitle?: string;
+    workerSessionId?: string;
+    workerTurnId?: string;
+    receiptKind?: 'explicit' | 'auto';
+    now: number;
+  }): void {
+    this.db
+      .prepare(`
+        INSERT INTO sa_internal_completions (
+          router_app_id, turn_id, ticket_id, origin_chat_id, target_chat_id, prompt,
+          status, attempts, last_error, stale, corrective, owner_open_id, session_title,
+          worker_session_id, worker_turn_id, receipt_kind, notified_at, next_attempt_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'delivered', 1, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+        ON CONFLICT(router_app_id, turn_id) DO UPDATE SET
+          ticket_id = excluded.ticket_id,
+          origin_chat_id = excluded.origin_chat_id,
+          target_chat_id = excluded.target_chat_id,
+          prompt = excluded.prompt,
+          status = 'delivered',
+          last_error = NULL,
+          stale = excluded.stale,
+          corrective = CASE WHEN excluded.corrective = 1 THEN 1 ELSE sa_internal_completions.corrective END,
+          owner_open_id = COALESCE(excluded.owner_open_id, sa_internal_completions.owner_open_id),
+          session_title = COALESCE(excluded.session_title, sa_internal_completions.session_title),
+          worker_session_id = COALESCE(excluded.worker_session_id, sa_internal_completions.worker_session_id),
+          worker_turn_id = COALESCE(excluded.worker_turn_id, sa_internal_completions.worker_turn_id),
+          receipt_kind = COALESCE(excluded.receipt_kind, sa_internal_completions.receipt_kind),
+          next_attempt_at = excluded.next_attempt_at,
+          updated_at = excluded.updated_at
+        WHERE sa_internal_completions.status != 'delivered'
+      `)
+      .run(
+        input.routerAppId,
+        input.turnId,
+        input.ticketId,
+        input.originChatId,
+        input.targetChatId,
+        input.prompt,
+        input.stale ? 1 : 0,
+        input.corrective ? 1 : 0,
+        input.ownerOpenId ?? null,
+        input.sessionTitle ?? null,
+        input.workerSessionId ?? null,
+        input.workerTurnId ?? null,
+        input.receiptKind ?? null,
+        input.now,
+        input.now,
+        input.now,
+      );
+  }
+
+  markInternalCompletionRetryFailure(
+    routerAppId: string,
+    turnId: string,
+    error: string,
+    nextAttemptAt: number,
+    final: boolean,
+    now: number,
+  ): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET status = ?, attempts = attempts + 1, last_error = ?, next_attempt_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND status != 'delivered'
+      `)
+      .run(final ? 'failed' : 'pending', error, nextAttemptAt, now, routerAppId, turnId);
+  }
+
+  /**
+   * 内联 relay 已由 recordInternalCompletionPending 把 attempts 计到上限后，
+   * 直接把记录终态化为 failed（不再重复 +1），使恢复清扫不再注入第四次。
+   * 已 delivered 的行不回退。
+   */
+  markInternalCompletionExhausted(routerAppId: string, turnId: string, error: string, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET status = 'failed', last_error = ?, next_attempt_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND status IN ('pending', 'failed')
+      `)
+      .run(error, now, now, routerAppId, turnId);
+  }
+
+  getFailureNotice(routerAppId: string, noticeKey: string): SuperAgentFailureNotice | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM sa_failure_notices WHERE router_app_id = ? AND notice_key = ?')
+      .get(routerAppId, noticeKey) as {
+        router_app_id: string; notice_key: string; content: string; status: 'pending' | 'sent';
+        attempts: number; last_error: string | null; next_attempt_at: number; claimed_at: number | null;
+        created_at: number; updated_at: number;
+      } | undefined;
+    return row ? {
+      routerAppId: row.router_app_id,
+      noticeKey: row.notice_key,
+      content: row.content,
+      status: row.status,
+      attempts: Number(row.attempts),
+      ...(row.last_error ? { lastError: row.last_error } : {}),
+      nextAttemptAt: Number(row.next_attempt_at),
+      ...(row.claimed_at !== null ? { claimedAt: Number(row.claimed_at) } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    } : undefined;
+  }
+
+  recordFailureNoticePending(input: {
+    routerAppId: string;
+    noticeKey: string;
+    content: string;
+    error?: string;
+    nextAttemptAt: number;
+    now: number;
+  }): SuperAgentFailureNotice {
+    return this.runInTx(() => {
+      this.db
+        .prepare(`
+          INSERT INTO sa_failure_notices (
+            router_app_id, notice_key, content, status, attempts, last_error,
+            next_attempt_at, claimed_at, created_at, updated_at
+          ) VALUES (?, ?, ?, 'pending', 1, ?, ?, NULL, ?, ?)
+          ON CONFLICT(router_app_id, notice_key) DO UPDATE SET
+            content = excluded.content,
+            status = 'pending',
+            attempts = sa_failure_notices.attempts + 1,
+            last_error = excluded.last_error,
+            next_attempt_at = excluded.next_attempt_at,
+            -- 保留进行中的 claim：同一通知键被并发重记时，不能清空 claimed_at
+            -- 让第二个发送方重复发同一封 Owner 通知；过期 claim 仍可凭租约回收。
+            claimed_at = sa_failure_notices.claimed_at,
+            updated_at = excluded.updated_at
+          WHERE sa_failure_notices.status != 'sent'
+        `)
+        .run(input.routerAppId, input.noticeKey, input.content, input.error ?? null, input.nextAttemptAt, input.now, input.now);
+      return this.getFailureNotice(input.routerAppId, input.noticeKey)!;
+    });
+  }
+
+  listDueFailureNotices(routerAppId: string, now: number, limit = 20): SuperAgentFailureNotice[] {
+    const capped = Math.max(1, Math.min(100, limit));
+    const rows = this.db
+      .prepare(`
+        SELECT notice_key FROM sa_failure_notices
+        WHERE router_app_id = ? AND status = 'pending' AND next_attempt_at <= ?
+          AND (claimed_at IS NULL OR claimed_at <= ?)
+        ORDER BY next_attempt_at ASC, created_at ASC
+        LIMIT ?
+      `)
+      .all(routerAppId, now, now - 60_000, capped) as Array<{ notice_key: string }>;
+    return rows
+      .map(row => this.getFailureNotice(routerAppId, row.notice_key))
+      .filter((notice): notice is SuperAgentFailureNotice => Boolean(notice));
+  }
+
+  claimFailureNotice(routerAppId: string, noticeKey: string, now: number): boolean {
+    const result = this.db
+      .prepare(`
+        UPDATE sa_failure_notices
+        SET claimed_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND notice_key = ? AND status = 'pending'
+          AND next_attempt_at <= ? AND (claimed_at IS NULL OR claimed_at <= ?)
+      `)
+      .run(now, now, routerAppId, noticeKey, now, now - 60_000);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  markFailureNoticeSent(routerAppId: string, noticeKey: string, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_failure_notices
+        SET status = 'sent', claimed_at = NULL, last_error = NULL, updated_at = ?
+        WHERE router_app_id = ? AND notice_key = ? AND status != 'sent'
+      `)
+      .run(now, routerAppId, noticeKey);
+  }
+
+  rescheduleFailureNotice(
+    routerAppId: string,
+    noticeKey: string,
+    error: string,
+    nextAttemptAt: number,
+    now: number,
+  ): void {
+    this.db
+      .prepare(`
+        UPDATE sa_failure_notices
+        SET claimed_at = NULL, attempts = attempts + 1, last_error = ?, next_attempt_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND notice_key = ? AND status = 'pending'
+      `)
+      .run(error, nextAttemptAt, now, routerAppId, noticeKey);
+  }
+
+  markInternalCompletionCancelled(routerAppId: string, turnId: string, reason: string, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET status = 'cancelled', last_error = ?, next_attempt_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND status = 'pending'
+      `)
+      .run(reason, now, now, routerAppId, turnId);
+  }
+
+  markInternalCompletionStale(routerAppId: string, turnId: string, prompt: string, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET stale = 1, corrective = 1, prompt = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND status = 'pending'
+      `)
+      .run(prompt, now, routerAppId, turnId);
+  }
+
+  listInternalCompletionNoticeRetries(routerAppId: string, now: number, limit = 20): SuperAgentInternalCompletion[] {
+    const capped = Math.max(1, Math.min(100, limit));
+    const rows = this.db
+      .prepare(`
+        SELECT turn_id FROM sa_internal_completions
+        WHERE router_app_id = ? AND status = 'failed' AND notified_at IS NULL AND next_attempt_at <= ?
+        ORDER BY next_attempt_at ASC, created_at ASC
+        LIMIT ?
+      `)
+      .all(routerAppId, now, capped) as Array<{ turn_id: string }>;
+    return rows
+      .map(row => this.getInternalCompletion(routerAppId, row.turn_id))
+      .filter((record): record is SuperAgentInternalCompletion => Boolean(record));
+  }
+
+  releaseInternalCompletionNotice(routerAppId: string, turnId: string, nextAttemptAt: number, now: number): void {
+    this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET notified_at = NULL,
+            next_attempt_at = CASE WHEN status = 'failed' THEN ? ELSE next_attempt_at END,
+            updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ? AND notified_at IS NOT NULL
+      `)
+      .run(nextAttemptAt, now, routerAppId, turnId);
+  }
+
+  claimInternalCompletionNotice(routerAppId: string, turnId: string, now: number): boolean {
+    const result = this.db
+      .prepare(`
+        UPDATE sa_internal_completions
+        SET notified_at = ?, updated_at = ?
+        WHERE router_app_id = ? AND turn_id = ?
+          AND notified_at IS NULL AND status IN ('pending', 'failed')
+      `)
+      .run(now, now, routerAppId, turnId);
+    return Number(result.changes ?? 0) > 0;
   }
 
   settlePendingExternalTurnsForTicket(
