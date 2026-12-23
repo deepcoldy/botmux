@@ -155,4 +155,29 @@ describe('idle compact and threshold compact admission', () => {
     expect(ds.session.idleAutoCompact!.inFlight).toBeUndefined();
     expect(persisted!.idleAutoCompact!.inFlight).toBeUndefined();
   });
+
+  it('rolls the stale-claim deletion back when its save fails so the next sweep retries', () => {
+    const ds = idleSession();
+    const staleTurn = dispatchIdleCompact(ds);
+    const compact = vi.fn(() => true);
+    vi.setSystemTime(T0 + 116 * MIN);
+    // First save fails before the store restores the durable row (loadForWrite
+    // shape): the in-memory deletion must be rolled back, not treated as saved.
+    expect(() => runIdleAutoCompactSweep([ds], {
+      now: () => T0 + 116 * MIN, supported: () => true, blockers,
+      contextTokens: () => 150_000, persist: () => { throw new Error('loadForWrite failed'); },
+      compact, notify: () => {}, log: () => {},
+    })).not.toThrow();
+    expect(compact).not.toHaveBeenCalled();
+    expect(ds.session.idleAutoCompact!.inFlight?.turnId).toBe(staleTurn);
+
+    // A later successful sweep expires it and persists the deletion.
+    runIdleAutoCompactSweep([ds], {
+      now: () => T0 + 117 * MIN, supported: () => true, blockers,
+      contextTokens: () => 150_000, persist: () => {},
+      compact, notify: () => {}, log: () => {},
+    });
+    expect(compact).not.toHaveBeenCalled();
+    expect(ds.session.idleAutoCompact!.inFlight).toBeUndefined();
+  });
 });
