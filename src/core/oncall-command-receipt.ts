@@ -20,21 +20,77 @@ export function isBotMemoryError(error: unknown): error is BotMemoryError {
 }
 
 /**
+ * Structural discriminator for the raw file-lock timeout. The bind path has no
+ * Bot Memory around-coordinator, so a post-commit managed-directory retention
+ * release timeout surfaces as the plain `FileLockTimeoutError` class instead of
+ * being normalized to `BotMemoryError(409, 'lock_timeout')`.
+ */
+export function isFileLockTimeoutError(error: unknown): boolean {
+  return (
+    typeof error === 'object'
+    && error !== null
+    && (error as { name?: unknown }).name === 'FileLockTimeoutError'
+  );
+}
+
+/**
+ * Codes whose failure point can be AFTER the bots.json rename.
+ *
+ * The around-coordinator wraps the whole write, and `writeRawConfigAtomic` runs
+ * the managed-directory reservation release in a `finally` after the rename; a
+ * release lock timeout or filesystem error is normalized by the outer wiki lock
+ * wrapper into one of these codes. The same code can also be raised before the
+ * write (e.g. state dir creation), but in every case "check /oncall status" is
+ * the safe receipt — we must not claim the write did not happen. Each code keeps
+ * its own wording because the cause differs (lock wait vs state I/O failure).
+ */
+const OUTCOME_UNKNOWN_MESSAGE_KEY: Record<string, string> = {
+  lock_timeout: 'cmd.oncall.lock_timeout',
+  state_write_failed: 'cmd.oncall.state_write_unknown',
+};
+
+/**
  * Format coordinator failures for the chat /oncall commands.
  *
- * `lock_timeout` is deliberately outcome-unknown: a managed-directory
- * reservation release can time out after the bots.json rename has committed,
- * so the receipt must not claim the write did not happen.
+ * `lock_timeout` and `state_write_failed` are deliberately outcome-unknown: a
+ * post-commit reservation release can fail after the bots.json rename has
+ * committed, so the receipt directs the user to /oncall status instead of
+ * asserting the write landed or did not.
  */
 export function oncallBotMemoryFailureReceipt(
   action: 'bind' | 'unbind',
   error: BotMemoryError,
   loc: Locale,
 ): string {
-  if (error.code === 'lock_timeout') {
-    return t('cmd.oncall.lock_timeout', undefined, loc);
+  const unknownKey = OUTCOME_UNKNOWN_MESSAGE_KEY[error.code];
+  if (unknownKey) {
+    return t(unknownKey, undefined, loc);
   }
   return t(action === 'bind' ? 'cmd.oncall.bind_failed' : 'cmd.oncall.unbind_failed', {
     reason: error.code,
   }, loc);
+}
+
+/** Receipt for a raw lock timeout on the coordinator-less bind path. */
+export function oncallLockTimeoutReceipt(loc: Locale): string {
+  return t('cmd.oncall.lock_timeout', undefined, loc);
+}
+
+/**
+ * Map any recognized oncall write-lock failure to a chat receipt. Returns
+ * `undefined` for unrelated errors so the caller can rethrow them and preserve
+ * the outer log-only catch semantics.
+ */
+export function oncallChatFailureReceipt(
+  action: 'bind' | 'unbind',
+  error: unknown,
+  loc: Locale,
+): string | undefined {
+  if (isBotMemoryError(error)) {
+    return oncallBotMemoryFailureReceipt(action, error, loc);
+  }
+  if (isFileLockTimeoutError(error)) {
+    return oncallLockTimeoutReceipt(loc);
+  }
+  return undefined;
 }
