@@ -1414,6 +1414,7 @@ export function getDaemonStreamingCardUsageSnapshot(
   const taskProgressBotCfg = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
   const resolvedCli = effectiveCliId
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
+  const codexAppFollowUpMode = codexAppFollowUpModeState(ds, resolvedCli);
   const enabled = supportsTaskSummary(resolvedCli);
   const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
     ? commentaryExecution(ds)?.execution : undefined;
@@ -1436,6 +1437,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     modelPin: sessionModelPinView(ds),
     ...(reasoningControl ? { reasoningControl } : {}),
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
+    ...(codexAppFollowUpMode ? { codexAppFollowUpMode } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(toolActivity ? { toolActivity } : {}),
@@ -1683,7 +1685,7 @@ import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hin
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from './session-display-preview.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { codexAppFollowUpModeState, foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,

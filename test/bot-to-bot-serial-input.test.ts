@@ -6,8 +6,10 @@ import { dirname, join } from 'node:path';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
 import { computeCodexAppSteerable } from '../src/utils/codex-app-steerable.js';
 import {
+  codexAppFollowUpModeState,
   foreignBotInputWaitsForActiveTurn,
   isSerialGroupInput,
+  queuesOrdinaryCodexAppFollowUp,
   shouldQueueAfterActiveTurn,
 } from '../src/core/trusted-session-controller.js';
 import {
@@ -121,6 +123,13 @@ describe('computeCodexAppSteerable — bot lane with the serial switch', () => {
     vcMeetingImTurnOrigin: false,
     crossChatFollowUp: false,
   };
+
+  it('makes the opted-in human follow-up serial while preserving explicit bot steering', () => {
+    const humanFacts = { ...botFacts, humanSender: true, isForeignBot: false, isBotSenderType: false };
+    expect(computeCodexAppSteerable(humanFacts)).toBe(true);
+    expect(computeCodexAppSteerable({ ...humanFacts, queueHumanFollowUp: true })).toBe(false);
+    expect(computeCodexAppSteerable({ ...botFacts, queueHumanFollowUp: true, explicitBotSteer: true })).toBe(true);
+  });
 
   it('keeps the default (switch ON): an ordinary foreign bot stays serial, only @steer steers', () => {
     expect(computeCodexAppSteerable({ ...botFacts })).toBe(false);
@@ -274,6 +283,30 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     writeGlobalConfig({ botToBotSerialInput: 'off' });
     expect(readGlobalConfig().botToBotSerialInput).toBeUndefined();
     expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(true);
+  });
+
+  it('defaults Codex App to Steer, scopes Queue to the session, and honors a locked group', () => {
+    seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
+    const session = ptyDs({ chatType: 'p2p', session: { cliId: 'codex-app' } });
+    expect(codexAppFollowUpModeState(session)).toEqual({ mode: 'steer', revision: 0, groupLocked: false });
+    expect(queuesOrdinaryCodexAppFollowUp(session)).toBe(false);
+    const queued = { mode: 'queue', revision: 1 } as const;
+    session.session.codexAppFollowUpMode = queued;
+    expect(queuesOrdinaryCodexAppFollowUp(session)).toBe(true);
+    expect(codexAppFollowUpModeState(session)).toEqual({ ...queued, groupLocked: false });
+    expect(codexAppFollowUpModeState(ptyDs({ session: { cliId: 'codex-app' } })))
+      .toEqual({ mode: 'queue', revision: 0, groupLocked: true });
+    expect(codexAppFollowUpModeState(ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } })))
+      .toEqual({ mode: 'steer', revision: 0, groupLocked: false });
+    for (const target of [
+      ptyDs({ session: { cliId: 'codex', codexAppFollowUpMode: queued } }),
+      ptyDs({ session: { cliId: 'codex-app', codexAppFollowUpMode: queued, backendType: 'remote-runner' } }),
+      ptyDs({ session: { cliId: 'codex-app', codexAppFollowUpMode: queued, sharedThreadOpening: { endpoint: 'ws://127.0.0.1:1' } } }),
+      ptyDs({ adoptedFrom: { cliId: 'codex-app' }, session: { cliId: 'codex-app', codexAppFollowUpMode: queued } }),
+    ]) {
+      expect(codexAppFollowUpModeState(target)).toBeUndefined();
+      expect(queuesOrdinaryCodexAppFollowUp(target)).toBe(false);
+    }
   });
 
   it('groupSerialInput stays an independent intercept when the bot-to-bot switch is OFF', () => {

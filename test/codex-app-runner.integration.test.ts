@@ -2589,6 +2589,53 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('queues an ordinary follow-up without steer authorization behind a steerable native turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-follow-up-queue-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const finishGate = join(dir, 'finish');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'success', control.bootstrap.path, {
+      env: { FAKE_CODEX_FINISH_GATE: finishGate },
+    });
+    const rootId = 'om_follow_up_root';
+    const queuedId = 'om_follow_up_queued';
+    const send = (id: string, steerable: boolean) => harness.child.stdin.write(
+      `${CONTROL_PREFIX}${encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id, steerable)}\r`,
+    );
+    const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === rootId);
+    const turnRequests = () => readRequests(logPath).filter(r => r.method === 'turn/start' || r.method === 'turn/steer');
+
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      send(rootId, true);
+      await waitFor(harness, () => targets().length > 0);
+      const previousTargets = targets().length;
+      send(queuedId, false);
+      // The runner republishes the target after consuming the follow-up.
+      await waitFor(harness, () => targets().length > previousTargets);
+      expect(control.finals).toEqual([]);
+      expect(turnRequests().map(r => r.method)).toEqual(['turn/start']);
+
+      writeFileSync(finishGate, '');
+      await waitFor(harness, () => control.finals.length === 2);
+      expect(turnRequests().map(r => [r.method, r.params.clientUserMessageId])).toEqual([
+        ['turn/start', rootId], ['turn/start', queuedId],
+      ]);
+      expect(control.finals.map(f => [f.turnId, f.content])).toEqual([
+        [rootId, 'fake answer 1'], [queuedId, 'fake answer 2'],
+      ]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     { mode: 'public', root: 'om_A', prefix: ['om_B', 'om_C', 'om_D'], waiting: [] },
     { mode: 'mixed public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D', 'om_E'] },

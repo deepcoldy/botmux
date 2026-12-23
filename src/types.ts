@@ -1471,6 +1471,7 @@ export interface Session {
   streamKeysPanelOpen?: boolean;
   /** Shared initial state of the native More Actions panel on live cards. */
   streamMoreActionsPinned?: boolean;
+  codexAppFollowUpMode?: { mode: 'steer' | 'queue'; revision: number };
   /** Latest uploaded screenshot image_key, persisted so card can re-render after restart. */
   currentImageKey?: string;
   currentTurnTitle?: string;

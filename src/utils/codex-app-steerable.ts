@@ -22,6 +22,7 @@
  */
 export function computeCodexAppSteerable(facts: {
   humanSender: boolean;
+  queueHumanFollowUp?: boolean;
   adopted: boolean;
   isForeignBot: boolean;
   isBotSenderType: boolean;
@@ -42,7 +43,8 @@ export function computeCodexAppSteerable(facts: {
 }): boolean {
   const plainHuman = facts.humanSender
     && !facts.isForeignBot
-    && !facts.isBotSenderType;
+    && !facts.isBotSenderType
+    && !facts.queueHumanFollowUp;
   const foreignBotSteer = facts.isForeignBot
     && (facts.explicitBotSteer === true || facts.allowForeignBotSteer === true);
 

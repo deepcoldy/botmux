@@ -343,6 +343,30 @@ describe('streaming execution activity', () => {
     expect(JSON.stringify(render('working', 'pi'))).not.toContain('botmux_delivery');
   });
 
+  it.each(['zh', 'en'] as const)('shows the selected follow-up mode on the live Codex App card (%s)', locale => {
+    const modeButton = (mode: 'queue' | 'steer', groupLocked = false, cli: 'codex-app' | 'codex' = 'codex-app', nonce?: string) => {
+      const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+        nonce, undefined, false, false, locale, undefined, undefined, false,
+        { context: null, tokens: null, codexAppFollowUpMode: { mode, revision: 7, groupLocked } }));
+      return card.elements
+        .filter((element: any) => element.tag === 'collapsible_panel')
+        .flatMap((element: any) => element.elements)
+        .flatMap((row: any) => row.columns ?? [])
+        .flatMap((column: any) => column.elements)
+        .find((element: any) => element.value?.action === 'set_codex_app_follow_up_mode');
+    };
+    expect(modeButton('steer', false, 'codex-app', 'nonce')).toMatchObject({
+      text: { content: t('card.follow_up.switch_from_steer', undefined, locale) },
+      value: { desired: 'queue', revision: 7, card_nonce: 'nonce', session_id: 's' },
+    });
+    expect(modeButton('queue', false, 'codex-app', 'nonce')).toMatchObject({ value: { desired: 'steer' } });
+    expect(modeButton('queue', true, 'codex-app', 'nonce')).toMatchObject({
+      text: { content: t('card.follow_up.group_locked', undefined, locale) }, disabled: true,
+    });
+    expect(modeButton('steer', false, 'codex', 'nonce')).toBeUndefined();
+    expect(modeButton('steer')).toBeUndefined();
+  });
+
   it('renders delivery rows alongside a background task label', () => {
     const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
       undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,

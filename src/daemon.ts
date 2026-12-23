@@ -1132,7 +1132,7 @@ import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
-import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
+import { isSerialGroupInput, queuesOrdinaryCodexAppFollowUp, trustedSessionController } from './core/trusted-session-controller.js';
 import { resolveBotToBotSerialInput } from './core/bot-to-bot-serial-input.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
@@ -37040,6 +37040,7 @@ async function handleThreadReplyAdmittedInner(
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
     humanSender: parsed.senderType === 'user',
     adopted: !!ds?.adoptedFrom,
+    queueHumanFollowUp: queuesOrdinaryCodexAppFollowUp(ds),
     isForeignBot,
     isBotSenderType,
     explicitBotSteer: botSteerRequested,

@@ -15,6 +15,28 @@ export function isSerialGroupInput(ds: DaemonSession, caller?: TrustedCaller): b
   return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] === true;
 }
 
+export function codexAppFollowUpModeState(ds: DaemonSession, effectiveCliId?: string):
+  { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean } | undefined {
+  if (ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || ds.session.headless || ds.session.vcMeetingReceiver || ds.session.workflowNode
+    || ds.session.messageListenerRun || ds.initConfig?.existingAppServerEndpoint
+    || ds.session.existingAppServerEndpoint || ds.session.sharedThreadOpening
+    || ds.initConfig?.backendType === 'remote-runner' || ds.session.backendType === 'remote-runner'
+    || (ds.chatType !== 'group' && ds.chatType !== 'p2p')) return;
+  const cliId = effectiveCliId ?? ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  let bot;
+  try { bot = getBot(ds.larkAppId).config; } catch { return; }
+  if (bot.apiOnly || !isCodexAppCliId(cliId ?? bot.cliId)) return;
+  const groupLocked = ds.chatType === 'group' && bot.groupSerialInput?.[ds.chatId] === true;
+  const preference = ds.session.codexAppFollowUpMode;
+  return { mode: groupLocked || preference?.mode === 'queue' ? 'queue' : 'steer', revision: preference?.revision ?? 0, groupLocked };
+}
+
+export function queuesOrdinaryCodexAppFollowUp(ds: DaemonSession | undefined): boolean {
+  return ds?.session.codexAppFollowUpMode?.mode === 'queue'
+    && codexAppFollowUpModeState(ds)?.mode === 'queue';
+}
+
 /** Bot→bot input goes to the Queue: an inbound IM message from a foreign bot
  * waits until the CLI's running turn ends unless its first semantic line was
  * `@steer` (parseBotSteerDirective). Without this the worker hands it to a busy
