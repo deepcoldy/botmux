@@ -846,7 +846,11 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (term.exited) return { next: null, retry: false, applied: true };
     next = actual.ok ? parseManagedTmuxSize(actual.stdout) : null;
     if (!resized.ok) logger.debug(`[host-terminal] tmux resize failed for ${term.id}`);
-    return { next, retry: managedResizeValid(term, request) && !managedSizeMatches(next, request), applied: true };
+    // A successful command followed by a valid, different grid can mean tmux
+    // clamped the request or a hook or another client chose a size. Follow that
+    // grid. Retrying it on every poll makes the native application redraw forever.
+    const transientFailure = !next || (!resized.ok && !managedSizeMatches(next, request));
+    return { next, retry: managedResizeValid(term, request) && transientFailure, applied: true };
   }
 
   async function processManagedQueue(term: HostTerminal): Promise<void> {

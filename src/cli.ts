@@ -18,6 +18,7 @@ import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PR
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
  *
@@ -14784,6 +14785,17 @@ async function cmdSend(
   }
   const catchupAdvanced = preCatchupTurnId !== (originTurnId ?? currentTurnId)
     || preCatchupDispatchAttempt !== originDispatchAttempt;
+  // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
+  const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
+    dataDir: resolveDataDir(),
+    routerAppId: s.larkAppId,
+    turnId: currentTurnId ?? originTurnId,
+    targetChatId: overrideChatId ?? s.chatId,
+  });
+  if (finalOnlyGuardReason) {
+    console.error(`botmux send: 已抑制过期或已关闭 Super-Agent 完成事件的最终发送（${finalOnlyGuardReason}）`);
+    process.exit(0);
+  }
   // Snapshot mid-turn absorbed queued turns BEFORE any provider I/O so a
   // follow-up arriving/absorbed while Lark HTTP is in flight can never be
   // silently settled by a final formulated before it existed.
@@ -22627,8 +22639,10 @@ botmux create-group — 用一组机器人新建飞书群
   botmux create-group owner-notice [status|on|off]
 
   新群建好后，创建群的 bot 默认会 @ 群主发「群已创建，后续进展将在本群同步。」。
-  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群等）都不再发这条，
-  群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
+  私聊「每条消息建专属群」(p2pMode=group) 的建群开场消息默认也会 @ 发起人。
+  off 之后本机所有建群入口（本命令、/group、Dashboard 建群、会议监听群、私聊建专属群等）
+  都不再发 @ 提醒；专属群开场消息仍会发送（去掉 @ 标签的纯文本），并继续作为群内回复锚点，
+  不会把首轮回复锚回私聊。群主转让、拉人、设管理员照常。写的是 ~/.botmux/config.json 的 "groupOwnerNotice": false
   （on 会删掉这个键，回到默认）；下一次建群即生效，不用重启 daemon。不带参数 = status。
   文件沙盒内 status/on/off 均拒绝执行：那里的配置视图不代表宿主，写入也不持久。
   请在宿主终端执行，或使用 Dashboard「设置 → 群聊创建」。

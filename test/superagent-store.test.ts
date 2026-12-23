@@ -420,15 +420,63 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
     const verify = openDatabaseSyncOrThrow(dbPath);
     try {
-      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(9);
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(12);
       const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
       expect(ticketCols.some(col => col.name === 'completed_worker_generation')).toBe(true);
       const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
       expect(eventCols.some(col => col.name === 'worker_turns')).toBe(true);
       const externalCols = verify.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name: string }>;
       expect(externalCols.some(col => col.name === 'worker_generation')).toBe(true);
+      const completionCols = verify.prepare('PRAGMA table_info(sa_internal_completions)').all() as Array<{ name: string }>;
+      expect(completionCols.some(col => col.name === 'prompt')).toBe(true);
+      expect(completionCols.some(col => col.name === 'next_attempt_at')).toBe(true);
+      expect(completionCols.some(col => col.name === 'corrective')).toBe(true);
+      const noticeCols = verify.prepare('PRAGMA table_info(sa_failure_notices)').all() as Array<{ name: string }>;
+      expect(noticeCols.some(col => col.name === 'notice_key')).toBe(true);
+      expect(noticeCols.some(col => col.name === 'claimed_at')).toBe(true);
     } finally {
       verify.close();
     }
+  });
+
+  it('内部完成事件的 Owner 失败通知 claim 不得命中已 delivered/cancelled 的行', () => {
+    const { store } = createTempStore();
+    const base = {
+      routerAppId: 'cli_r', ticketId: 'T-1', originChatId: 'oc_o', targetChatId: 'oc_h',
+      prompt: 'p', now: 1000,
+    };
+
+    const deliveredTurn = 'sa-relay:cli_r:T-1:s1:t1';
+    store.recordInternalCompletionDelivered({ ...base, turnId: deliveredTurn, stale: false });
+    // 并发的内联 relay 已成功交付后，恢复清扫的终态失败路径不得再发出误报。
+    expect(store.claimInternalCompletionNotice('cli_r', deliveredTurn, 2000)).toBe(false);
+
+    const pendingTurn = 'sa-relay:cli_r:T-1:s1:t2';
+    store.recordInternalCompletionPending({ ...base, turnId: pendingTurn, stale: false, error: 'e', nextAttemptAt: 1000 });
+    expect(store.claimInternalCompletionNotice('cli_r', pendingTurn, 2000)).toBe(true);
+    expect(store.claimInternalCompletionNotice('cli_r', pendingTurn, 2100)).toBe(false);
+
+    const failedTurn = 'sa-relay:cli_r:T-1:s1:t3';
+    store.recordInternalCompletionPending({ ...base, turnId: failedTurn, stale: false, error: 'e', nextAttemptAt: 1000 });
+    store.markInternalCompletionRetryFailure('cli_r', failedTurn, 'e', 5000, true, 2000);
+    expect(store.claimInternalCompletionNotice('cli_r', failedTurn, 3000)).toBe(true);
+  });
+
+  it('失败通知被并发重记时保留进行中的 claim，防止重复发同一封 Owner 通知', () => {
+    const { store } = createTempStore();
+    const key = 'om_1:passthrough_failed';
+    store.recordFailureNoticePending({
+      routerAppId: 'cli_r', noticeKey: key, content: 'c1', nextAttemptAt: 1000, now: 1000,
+    });
+    // 恢复清扫已 claim 并正在发送。
+    expect(store.claimFailureNotice('cli_r', key, 1000)).toBe(true);
+    // 同一键的失败被并发重记：不得清空 claimed_at。
+    store.recordFailureNoticePending({
+      routerAppId: 'cli_r', noticeKey: key, content: 'c2', nextAttemptAt: 1000, now: 1100,
+    });
+    // 租约有效期内第二个发送方不能再次 claim。
+    expect(store.claimFailureNotice('cli_r', key, 1200)).toBe(false);
+    // 超过 60s 租约（原发送方疑似死亡）后可回收。
+    expect(store.claimFailureNotice('cli_r', key, 62_000)).toBe(true);
   });
 });
