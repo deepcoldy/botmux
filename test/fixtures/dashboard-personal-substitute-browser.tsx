@@ -1,0 +1,193 @@
+// Real SettingsPage with deterministic, non-sensitive fixture data. Browser tests
+// provide all API responses; no host configuration is read or written.
+import React from 'react';
+import '../helpers/dashboard-i18n-register.js';
+import { createRoot } from 'react-dom/client';
+import { SettingsPage } from '../../src/dashboard/web/settings-page.js';
+
+declare const __PERSONAL_OWNER_TEST_DEFAULTS__: Record<
+  'revoked' | 'conflict',
+  Record<string, string> | null
+>;
+
+const fixtureParams = new URLSearchParams(window.location.search);
+const emptyScenario = fixtureParams.get('scenario') === 'empty';
+const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
+const platformScenario = ['platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported']
+  .includes(fixtureParams.get('scenario') ?? '');
+const platformReady = fixtureParams.get('scenario') !== 'platform-unauthorized'
+  && fixtureParams.get('scenario') !== 'platform-unsupported';
+const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
+const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
+const ownerScenarioParam = fixtureParams.get('ownerScenario');
+const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
+  ? ownerScenarioParam
+  : null;
+const avatarUrl = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 48 48%22%3E%3Crect width=%2248%22 height=%2248%22 rx=%2224%22 fill=%22%235b6cff%22/%3E%3Ccircle cx=%2224%22 cy=%2219%22 r=%228%22 fill=%22white%22/%3E%3Cpath d=%22M9 43c2-10 8-14 15-14s13 4 15 14%22 fill=%22white%22/%3E%3C/svg%3E';
+const defaultOwnerTarget = ownerScenario
+  ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
+  : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
+const personalSubstitute = {
+  enabled: !emptyScenario,
+  transport: platformScenario ? 'platform' : 'plugin',
+  targetBotAppId: emptyScenario ? null : 'cli_demo_target',
+  targets: legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
+  enableGroup: true,
+  enableDm: true,
+  chatScope: 'all',
+  chats: ['oc_demo_engineering'],
+  excludedChats: ['oc_demo_external'],
+  allowExternal: false,
+  replyMode: 'quote',
+  requireMention: true,
+  triggerPrefixes: ['/ai', '!ai'],
+  groupRequirePrefix: true,
+  dmRequirePrefix: true,
+  keywords: ['请代答', '帮忙回复'],
+  trustedSenderOpenIds: ['ou_demo_collaborator'],
+  ignoredSenderOpenIds: ['ou_demo_muted'],
+  ignoreMentionsBetweenTargets: true,
+  dutyMode: {
+    enabled: true,
+    until: Date.parse('2026-12-21T18:00:00+08:00'),
+    allowMentionWithoutPrefix: true,
+    allowDmWithoutPrefix: false,
+  },
+  ownerPresencePauseMinutes: 30,
+  explicitPrefixBypassesPresencePause: true,
+  pauseCommand: '/ai-pause',
+  resumeCommand: '/ai-resume',
+  customPrompt: '仅回答已确认的事实；不确定时明确说明，不替本人作承诺。',
+  readOnlyTools: true,
+  defaultOwnerTarget: { unionId: 'on_demo_dashboard_owner', name: 'Dashboard 示例机主' },
+  botOptions: [{
+    larkAppId: 'cli_demo_target',
+    botName: '示例 Bot',
+    cliId: 'claude-code',
+    online: true,
+    legacyReplyAsOwner: platformScenario ? false : true,
+    readOnlySupported: true,
+    ownerGroupFollow: { enabled: followEnabled },
+    ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
+  }, {
+    larkAppId: 'cli_demo_other',
+    botName: '另一 Bot',
+    cliId: 'claude-code',
+    online: true,
+    legacyReplyAsOwner: platformScenario ? false : true,
+    readOnlySupported: true,
+    ownerGroupFollow: { enabled: followEnabled },
+    defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },
+  }],
+  legacyOwnerBotAppIds: platformScenario ? [] : ['cli_demo_target', 'cli_demo_other'],
+};
+
+(window as any).__personalSubstituteSaves = [];
+(window as any).__personalSubstituteResolutions = [];
+(window as any).__personalSubstituteOwnerRefreshes = 0;
+const pendingOwnerRefreshes: Array<{
+  resolve(response: Response): void;
+  targetBotAppId: string;
+  completed?: boolean;
+}> = [];
+(window as any).__pendingOwnerRefreshes = pendingOwnerRefreshes;
+(window as any).__completeOwnerRefresh = (index: number, owner: Record<string, string>) => {
+  const pending = pendingOwnerRefreshes[index];
+  if (!pending || pending.completed) throw new Error(`owner refresh ${index} is not pending`);
+  pending.completed = true;
+  const botOptions = personalSubstitute.botOptions.map(bot => bot.larkAppId === pending.targetBotAppId
+    ? { ...bot, defaultOwnerTarget: owner }
+    : bot);
+  pending.resolve(Response.json({
+    ok: true,
+    authed: true,
+    settings: { personalSubstitute: { ...personalSubstitute, botOptions } },
+  }));
+};
+window.fetch = async (input, init) => {
+  const url = String(typeof input === 'string' ? input : input.url);
+  if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+    const unsupported = fixtureParams.get('scenario') === 'platform-unsupported';
+    return Response.json({
+      ok: true,
+      targetBotAppId: 'cli_demo_target',
+      ownerGroupFollow: { enabled: followEnabled },
+      ownerIdentityComplete: true,
+      platform: {
+        bound: true,
+        endpointDeployed: true,
+        sendAsUserSupported: !unsupported,
+        larkUserScopesStatus: 'known',
+        userAuthorizedSendAsUser: platformReady,
+        ...(unsupported || !platformReady ? { larkUserScopesError: 'scope_unavailable' } : {}),
+        readGroupAsUserSupported: false,
+        readP2pAsUserSupported: false,
+        platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+      },
+    });
+  }
+  if (url.startsWith('/api/im-user-bridge/status')) {
+    return Response.json({
+      ok: true,
+      available: true,
+      bridges: [{
+        pluginId: 'fixture_bridge', displayName: '示例桥接插件', ready: true, authenticated: true,
+        capabilities: ['send', 'inbound', 'status'], user: { name: '示例机主' },
+      }],
+    });
+  }
+  if (url.endsWith('/substitute-targets/resolve') && init?.method === 'POST') {
+    const body = JSON.parse(String(init.body));
+    (window as any).__personalSubstituteResolutions.push({ url, body });
+    const value = body.target?.email ?? body.target?.unionId;
+    if (value === 'on_additional_person') {
+      return Response.json({
+        ok: true,
+        resolution: { input: value, ok: true, openId: 'ou_demo_additional', name: '追加示例身份' },
+      });
+    }
+    if (value === 'second@example.invalid') {
+      return Response.json({
+        ok: true,
+        resolution: {
+          input: value, ok: true, openId: 'ou_demo_email_owner', name: '示例邮箱身份', avatarUrl,
+        },
+      });
+    }
+    return Response.json({ ok: true, resolution: { input: value, ok: false, reason: 'not_visible' } });
+  }
+  if (url === '/api/settings' && init?.method === 'PUT') {
+    const payload = JSON.parse(String(init.body));
+    (window as any).__personalSubstituteSaves.push(payload);
+    if (payload.personalSubstitute) Object.assign(personalSubstitute, payload.personalSubstitute);
+    return Response.json({ ok: true, settings: { personalSubstitute } });
+  }
+  if (url === '/api/settings') {
+    if (init?.cache === 'no-store') {
+      (window as any).__personalSubstituteOwnerRefreshes += 1;
+      if (controlledRefresh) {
+        const targetBotAppId = (document.querySelector('[data-testid="personal-substitute-target"]') as HTMLSelectElement | null)?.value ?? '';
+        return new Promise<Response>(resolve => pendingOwnerRefreshes.push({ resolve, targetBotAppId }));
+      }
+    }
+    return Response.json({
+      ok: true,
+      authed: true,
+      bound: false,
+      settings: { personalSubstitute },
+    });
+  }  if (url.includes('/api/session-env')) return Response.json({
+    ok: true,
+    scope: 'global',
+    rows: [],
+    reserved: { keys: [], prefixes: [] },
+    redactedHostKeys: [],
+    conflicts: [],
+    sessions: [],
+    tmuxServers: [],
+    backendType: 'pty',
+  });
+  return Response.json({ ok: true, tokens: [] });
+};
+
+createRoot(document.getElementById('app-root')!).render(<SettingsPage />);

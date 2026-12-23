@@ -1,0 +1,283 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import ts from 'typescript';
+import {
+  composeEffectiveSubstituteMode,
+  evaluatePersonalSubstituteGate,
+  personalSubstituteTargetIsCurrent,
+  personalSubstituteTrustAdmission,
+  type EffectiveSubstituteMode,
+} from '../src/core/personal-substitute-runtime.js';
+import type { SubstituteTrigger } from '../src/types.js';
+import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+
+// 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
+// 断言的是准入结果和 trigger 变异，不是实现文本。
+let compiledAdmission: string | undefined;
+function admissionSource(): string {
+  if (compiledAdmission) return compiledAdmission;
+  const sourceText = readFileSync(join(process.cwd(), 'src/daemon.ts'), 'utf8');
+  const source = ts.createSourceFile('daemon.ts', sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const declaration = source.statements.find(statement => ts.isFunctionDeclaration(statement)
+    && statement.name?.text === 'prepareSubstituteModeAdmission') as ts.FunctionDeclaration | undefined;
+  if (!declaration) throw new Error('prepareSubstituteModeAdmission not found');
+  compiledAdmission = ts.transpileModule(declaration.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+  }).outputText;
+  return compiledAdmission;
+}
+
+function mode(personal: boolean, patch: Partial<PersonalSubstituteGlobalConfig> = {}): EffectiveSubstituteMode | undefined {
+  return composeEffectiveSubstituteMode('cli_a', {
+    enabled: true,
+    targets: [{ openId: 'ou_owner_a' }],
+    replyAsOwner: true,
+    readOnlyTools: false,
+  }, personal ? {
+    enabled: true,
+    targetBotAppId: 'cli_a',
+    targets: [{ openId: 'ou_owner_a' }],
+    requireMention: true,
+    groupRequirePrefix: true,
+    readOnlyTools: false,
+    ...patch,
+  } : undefined);
+}
+
+async function admit(
+  trigger: SubstituteTrigger,
+  current: EffectiveSubstituteMode | undefined | (() => EffectiveSubstituteMode | undefined),
+  options: {
+    paused?: () => boolean;
+    chatId?: string;
+    trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
+  } = {},
+) {
+  const gate = vi.fn(evaluatePersonalSubstituteGate);
+  const scope: Record<string, unknown> = {
+    resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
+    personalSubstituteTargetIsCurrent,
+    evaluatePersonalSubstituteGate: gate,
+    isPersonalSubstituteOwnerMessage: () => false,
+    isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
+    isSubstituteEnabledForChat: () => true,
+    personalSubstituteOwnerSpokeAt: () => undefined,
+    supportsTranscriptReplyDeliveryForBot: () => true,
+    resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
+    personalSubstituteTrustAdmission,
+    substituteReadOnlySupportReason: () => undefined,
+    resolveBotCodexRpcInput: () => false,
+    config: { codexRpcInputDefault: false },
+  };
+  const proxy = new Proxy(scope, {
+    has: () => true,
+    get: (target, key) => key in target ? target[key as string] : (globalThis as any)[key],
+    set: (target, key, value) => { target[key as string] = value; return true; },
+  });
+  const prepare = new Function('scope', `with (scope) { ${admissionSource()}; return prepareSubstituteModeAdmission; }`)(proxy) as (
+    appId: string, chatId: string, value: SubstituteTrigger, bot: any,
+  ) => Promise<string | undefined>;
+  const rejection = await prepare('cli_a', options.chatId ?? 'oc_chat', trigger, { cliId: 'claude-code', sandbox: false });
+  return { rejection, trigger, gate };
+}
+
+function legacyTrigger(): SubstituteTrigger {
+  return { target: { openId: 'ou_owner_a' }, disclosure: 'prefix' };
+}
+
+function personalTrigger(): SubstituteTrigger {
+  return {
+    target: { openId: 'ou_owner_a' },
+    disclosure: 'prefix',
+    promptText: 'answer',
+    personalSubstitute: true,
+    personalEvidence: {
+      chatType: 'group',
+      targetMentioned: true,
+      messageId: 'om_source',
+      sender: { openId: 'ou_sender', senderType: 'user' },
+      gateText: '/ai answer',
+      keywordText: '/ai answer',
+    },
+  };
+}
+
+function deferredTrust() {
+  let resolve!: (value: import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy) => void;
+  const promise = new Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>(res => { resolve = res; });
+  const trust = vi.fn(() => promise);
+  return { trust, resolve };
+}
+
+describe('personal substitute admission source freeze', () => {
+  it('rejects a legacy trigger before it can be relabelled as personal', async () => {
+    const result = await admit(legacyTrigger(), mode(true));
+    expect(result.rejection).toBe('personal_policy_changed');
+    expect(result.trigger.personalSubstitute).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toBeUndefined();
+    expect(result.gate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a personal trigger when the current policy returns to legacy', async () => {
+    const result = await admit(personalTrigger(), mode(false));
+    expect(result.rejection).toBe('personal_policy_changed');
+    expect(result.gate).not.toHaveBeenCalled();
+  });
+
+  it('revalidates and admits a same-source personal trigger', async () => {
+    const result = await admit(personalTrigger(), mode(true));
+    expect(result.rejection).toBeUndefined();
+    expect(result.gate).toHaveBeenCalledTimes(2);
+    expect(result.trigger).toMatchObject({
+      replyAsOwner: true,
+      personalSubstitute: true,
+      ownerPolicy: { personal: true },
+    });
+  });
+
+  it('keeps a same-source legacy trigger on the legacy admission path', async () => {
+    const result = await admit(legacyTrigger(), mode(false));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.replyAsOwner).toBe(true);
+    expect(result.trigger.personalSubstitute).toBeUndefined();
+    expect(result.gate).not.toHaveBeenCalled();
+  });
+
+  it('revalidates a manual pause that arrives while trust lookup is waiting', async () => {
+    let paused = false;
+    const deferred = deferredTrust();
+    const pending = admit(personalTrigger(), mode(true), { paused: () => paused, trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    paused = true;
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBe('personal_gate_manual_pause');
+    expect(result.trigger.replyAsOwner).not.toBe(true);
+    expect(result.trigger.ownerPolicy).toBeUndefined();
+  });
+
+  it('revalidates a chat block that arrives while trust lookup is waiting', async () => {
+    let current = mode(true);
+    const deferred = deferredTrust();
+    const pending = admit(personalTrigger(), () => current, { trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    current = mode(true, { excludedChats: ['oc_chat'] });
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBe('personal_gate_chat_blocked');
+    expect(result.trigger.ownerPolicy).toBeUndefined();
+  });
+
+  it('rejects a global disable that arrives while trust lookup is waiting', async () => {
+    let current = mode(true);
+    const deferred = deferredTrust();
+    const pending = admit(personalTrigger(), () => current, { trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    current = mode(false);
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBe('personal_policy_changed');
+    expect(result.trigger.ownerPolicy).toBeUndefined();
+  });
+
+  it('admits a deferred trust lookup when the current policy remains unchanged', async () => {
+    const deferred = deferredTrust();
+    const pending = admit(personalTrigger(), mode(true), { trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBeUndefined();
+    expect(result.gate).toHaveBeenCalledTimes(2);
+    expect(result.trigger).toMatchObject({ replyAsOwner: true, ownerPolicy: { personal: true } });
+  });
+
+  it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
+    const trigger = personalTrigger();
+    trigger.personalEvidence!.bridge = {
+      external: false,
+      chatMode: 'group',
+      providerMessageId: '80001',
+      openMessageId: 'om_source',
+      providerChatId: '70001',
+      openChatId: 'oc_chat',
+    };
+    const trust = vi.fn(async () => ({ external: true, trust: 'external' as const }));
+    const result = await admit(trigger, mode(true, { readOnlyTools: true }), { trust });
+    expect(result.rejection).toBeUndefined();
+    expect(trust).not.toHaveBeenCalled();
+    expect(result.trigger.readOnly).toEqual({ external: false, trust: 'internal', source: 'im-user-bridge' });
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true,
+      personalBridge: { providerChatId: '70001', openChatId: 'oc_chat' },
+    });
+  });
+
+  it('revalidates chat scopes with the preferred alias even when openChatId is absent', async () => {
+    for (const testCase of [
+      {
+        patch: { chatScope: 'allowlist' as const, chats: ['oc_chat'] },
+        expected: undefined,
+      },
+      {
+        patch: { chatScope: 'blocklist' as const, excludedChats: ['oc_chat'] },
+        expected: 'personal_gate_chat_blocked',
+      },
+    ]) {
+      const trigger = personalTrigger();
+      trigger.personalEvidence!.bridge = {
+        external: false,
+        chatMode: 'group',
+        providerMessageId: '80001',
+        providerChatId: '70001',
+        chatId: 'oc_chat',
+      };
+      const result = await admit(trigger, mode(true, testCase.patch), { chatId: '70001' });
+      expect(result.rejection).toBe(testCase.expected);
+    }
+  });
+
+  it('freezes the default plugin transport and authenticated owner identity', async () => {
+    const result = await admit(personalTrigger(), mode(true));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true, transport: 'plugin', personalOwner: { openId: 'ou_owner_a' },
+    });
+  });
+
+  it('rejects a transport flip that arrives while trust lookup is waiting', async () => {
+    let current = mode(true);
+    const deferred = deferredTrust();
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'plugin' };
+    const pending = admit(trigger, () => current, { trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    current = mode(true, { transport: 'platform' });
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBe('personal_transport_changed');
+    expect(result.trigger.ownerPolicy).toEqual({ personal: true, transport: 'plugin' });
+  });
+
+  it('keeps a stable platform turn on the platform channel', async () => {
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    const result = await admit(trigger, mode(true, { transport: 'platform' }));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' },
+    });
+  });
+
+  it('rejects an App-target platform turn before it can execute without an owner identity', async () => {
+    const trigger = personalTrigger();
+    trigger.target = { appId: 'cli_peer' };
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    const result = await admit(trigger, mode(true, {
+      transport: 'platform', targets: [{ appId: 'cli_peer' }, { openId: 'ou_owner_a' }],
+    }));
+    expect(result.rejection).toBe('personal_owner_identity_required');
+    expect(result.gate).not.toHaveBeenCalled();
+    expect(result.trigger.replyAsOwner).not.toBe(true);
+  });
+});

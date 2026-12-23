@@ -1,0 +1,249 @@
+import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  readGlobalConfig,
+  writePersonalSubstituteConfig,
+  writePersonalSubstituteMigrationConfig,
+} from '../src/global-config.js';
+import { migratePersonalSubstitute, type PersonalSubstituteMigrationDeps } from '../src/services/personal-substitute-migration.js';
+import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+
+function bot(larkAppId: string, replyAsOwner: boolean, patch: Record<string, unknown> = {}): any {
+  return {
+    larkAppId,
+    cliId: 'claude-code',
+    backendType: 'tmux',
+    apiOnly: false,
+    substituteMode: {
+      enabled: true,
+      targets: [{ openId: `ou_${larkAppId}` }],
+      replyAsOwner,
+      keywords: ['legacy'],
+      customFutureField: { keep: true },
+    },
+    ...patch,
+  };
+}
+
+function harness(bots: any[]) {
+  let current: PersonalSubstituteGlobalConfig | undefined;
+  const calls: string[] = [];
+  const failures = new Set<string>();
+  const deps: PersonalSubstituteMigrationDeps = {
+    loadBots: () => bots,
+    readCurrent: () => current,
+    writeGlobal: config => { calls.push('global'); current = structuredClone(config); },
+    clearLegacyOwner: async appId => {
+      calls.push(`clear:${appId}`);
+      if (failures.has(appId)) throw new Error('injected_cleanup_failure');
+      const entry = bots.find(item => item.larkAppId === appId);
+      delete entry.substituteMode.replyAsOwner;
+    },
+  };
+  return { deps, calls, failures, current: () => current };
+}
+
+describe('personal substitute one-click migration', () => {
+  it('commits the unique global target before cleaning every legacy Bot', async () => {
+    const bots = [bot('cli_a', true), bot('cli_b', true), bot('cli_c', false)];
+    const h = harness(bots);
+    const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_b' }, h.deps);
+
+    expect(h.calls).toEqual(['global', 'clear:cli_a', 'clear:cli_b']);
+    expect(h.current()).toMatchObject({
+      enabled: true,
+      targetBotAppId: 'cli_b',
+      targets: [{ openId: 'ou_cli_b' }],
+      keywords: ['legacy'],
+      readOnlyTools: true,
+      allowExternal: false,
+    });
+    expect(bots[0].substituteMode).toMatchObject({ enabled: true, keywords: ['legacy'], customFutureField: { keep: true } });
+    expect(bots[0].substituteMode.replyAsOwner).toBeUndefined();
+    expect(bots[2].substituteMode.replyAsOwner).toBe(false);
+    expect(result.failed).toEqual([]);
+  });
+
+  it('keeps global suppression after a partial cleanup and retries the remaining Bot', async () => {
+    const bots = [bot('cli_a', true), bot('cli_b', true)];
+    const h = harness(bots);
+    h.failures.add('cli_a');
+    const first = await migratePersonalSubstitute({ targetBotAppId: 'cli_b' }, h.deps);
+    expect(first).toMatchObject({ ok: true, failed: [{ larkAppId: 'cli_a', reason: 'injected_cleanup_failure' }] });
+    expect(h.current()).toMatchObject({ enabled: true, targetBotAppId: 'cli_b' });
+    expect(bots[0].substituteMode.replyAsOwner).toBe(true);
+
+    h.failures.delete('cli_a');
+    const second = await migratePersonalSubstitute({ targetBotAppId: 'cli_b' }, h.deps);
+    expect(second.failed).toEqual([]);
+    expect(bots.every(item => item.substituteMode.replyAsOwner === undefined)).toBe(true);
+  });
+
+  it('copies the selected legacy policy instead of fresh dashboard defaults', async () => {
+    const bots = [bot('cli_a', true, {
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_owner_a' }],
+        replyAsOwner: true,
+        chats: ['oc_only'],
+        excludedChats: ['oc_blocked'],
+        keywords: ['urgent'],
+        replyMode: 'quote',
+        readOnlyTools: false,
+        ownerSendSignature: '— legacy',
+      },
+    })];
+    const h = harness(bots);
+    await h.deps.writeGlobal({
+      enabled: false,
+      targetBotAppId: 'cli_a',
+      chatScope: 'all',
+      chats: [],
+      keywords: [],
+      replyMode: 'thread',
+      readOnlyTools: true,
+    });
+    const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
+    expect(result.config).toMatchObject({
+      chatScope: 'allowlist',
+      chats: ['oc_only'],
+      excludedChats: ['oc_blocked'],
+      keywords: ['urgent'],
+      replyMode: 'quote',
+      readOnlyTools: false,
+      ownerSendSignature: '— legacy',
+    });
+  });
+
+  it('rejects silently switching an already-active target during migration', async () => {
+    const bots = [bot('cli_a', true), bot('cli_b', true)];
+    const h = harness(bots);
+    await migratePersonalSubstitute({ targetBotAppId: 'cli_b' }, h.deps);
+    h.calls.length = 0;
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+      .rejects.toThrow('personalSubstitute_target_conflict');
+    expect(h.calls).toEqual([]);
+  });
+
+  it('validates target existence and read-only launch support before writing', async () => {
+    const bots = [bot('cli_a', true, { cliId: 'codex' })];
+    const h = harness(bots);
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_missing' }, h.deps))
+      .rejects.toThrow('personalSubstitute_target_unknown');
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+      .rejects.toThrow('personalSubstitute_read_only_cli_unsupported');
+    expect(h.calls).toEqual([]);
+
+    bots[0].substituteMode.readOnlyTools = false;
+    const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
+    expect(result.config.readOnlyTools).toBe(false);
+  });
+
+  it('shares apiOnly and transcript capability rejection with ordinary settings', async () => {
+    const bots = [bot('cli_a', true, { apiOnly: true })];
+    const h = harness(bots);
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+      .rejects.toThrow('personalSubstitute_target_apiOnly');
+    expect(h.calls).toEqual([]);
+
+    bots[0].apiOnly = false;
+    bots[0].cliId = 'antigravity';
+    bots[0].sandbox = 'scratch';
+    bots[0].substituteMode.readOnlyTools = false;
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+      .rejects.toThrow('personalSubstitute_transcript_unsupported');
+    expect(h.calls).toEqual([]);
+  });
+
+  it('inherits the selected legacy owner when a freshly selected dashboard draft has no target rows', async () => {
+    const bots = [bot('cli_a', true)];
+    const h = harness(bots);
+    const result = await migratePersonalSubstitute({
+      targetBotAppId: 'cli_a',
+      config: { enabled: false, targetBotAppId: 'cli_a', targets: [], readOnlyTools: true },
+    }, h.deps);
+    expect(result.config).toMatchObject({ enabled: true, targets: [{ openId: 'ou_cli_a' }] });
+  });
+
+  it('uses a supplied validated form without reading stale legacy fields over it', async () => {
+    const bots = [bot('cli_a', true)];
+    const h = harness(bots);
+    const result = await migratePersonalSubstitute({
+      targetBotAppId: 'cli_a',
+      config: {
+        enabled: true,
+        targetBotAppId: 'cli_a',
+        targets: [{ openId: 'ou_new' }],
+        triggerPrefixes: ['/assistant'],
+        customPrompt: 'Brief answers',
+        pauseCommand: '',
+        resumeCommand: '',
+        readOnlyTools: true,
+      },
+    }, h.deps);
+    expect(result.config).toMatchObject({ targets: [{ openId: 'ou_new' }], triggerPrefixes: ['/assistant'], customPrompt: 'Brief answers' });
+    expect(result.config.keywords).toBeUndefined();
+    expect(result.config).not.toHaveProperty('pauseCommand');
+    expect(result.config).not.toHaveProperty('resumeCommand');
+  });
+  it('reuses the platform capability gate before any migration write', async () => {
+    const bots = [bot('cli_a', true)];
+    const h = harness(bots);
+    const validatePlatform = vi.fn(async () => ({ ok: false as const, error: 'personalSubstitute_platform_unavailable' }));
+    h.deps.validatePlatform = validatePlatform;
+    await expect(migratePersonalSubstitute({
+      targetBotAppId: 'cli_a',
+      config: {
+        enabled: true, targetBotAppId: 'cli_a', transport: 'platform',
+        targets: [{ openId: 'ou_new' }], readOnlyTools: true,
+      },
+    }, h.deps)).rejects.toThrow('personalSubstitute_platform_unavailable');
+    expect(validatePlatform).toHaveBeenCalledOnce();
+    expect(h.calls).toEqual([]);
+    expect(bots[0].substituteMode.replyAsOwner).toBe(true);
+  });
+
+  it('rejects an operator disable that lands while platform validation is waiting', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-migration-intervention-'));
+    const configPath = join(directory, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configPath);
+    const bots = [bot('cli_a', true)];
+    const h = harness(bots);
+    let release!: () => void;
+    const validation = new Promise<{ ok: true }>(resolve => { release = () => resolve({ ok: true }); });
+    h.deps.validatePlatform = vi.fn(() => validation);
+    h.deps.readCurrent = () => readGlobalConfig({ fresh: true }).personalSubstitute;
+    h.deps.writeGlobal = (config, expectedCurrent) => {
+      writePersonalSubstituteMigrationConfig(config, { current: expectedCurrent });
+    };
+    try {
+      writePersonalSubstituteConfig({
+        enabled: true, targetBotAppId: 'cli_a', transport: 'platform',
+        targets: [{ openId: 'ou_cli_a' }], readOnlyTools: true,
+      });
+      const pending = migratePersonalSubstitute({
+        targetBotAppId: 'cli_a',
+        config: {
+          enabled: true, targetBotAppId: 'cli_a', transport: 'platform',
+          targets: [{ openId: 'ou_cli_a' }], readOnlyTools: true,
+        },
+      }, h.deps);
+      await vi.waitFor(() => expect(h.deps.validatePlatform).toHaveBeenCalledOnce());
+      // A same-target operator disable used to be overwritten after the await.
+      writePersonalSubstituteConfig({
+        enabled: false, targetBotAppId: 'cli_a', transport: 'platform',
+        targets: [{ openId: 'ou_cli_a' }], readOnlyTools: true,
+      });
+      release();
+      await expect(pending).rejects.toThrow('personalSubstitute_config_changed');
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute).toMatchObject({ enabled: false });
+      expect(h.calls).toEqual([]);
+      expect(bots[0].substituteMode.replyAsOwner).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});

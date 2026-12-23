@@ -1,0 +1,12 @@
+{
+  "assertion": "eyJhbGciOiJFZERTQSIsInR5cCI6ImJvdG11eC13ZWJob29rK2p3dCJ9.eyJhdWQiOiJ0ZXN0LW1hY2hpbmUiLCJzdWIiOiJwZXJzb25AZXhhbXBsZS5jb20iLCJyZXF1ZXN0IjoiSjBNSXZpaWtMWmRpTklQOGU1X2JWQkZDR3lZcTBTemNiMWlzRUsySEIzbyIsImp0aSI6IlVLam9CclF1QkhITDh0T1FQM2xIcXciLCJleHAiOjE3MjAwMDAwMzB9.eIabDOcB7yjGW6-9XMo59E5K5Q-2IQtFWSRdRF8uY5YkrCcagh_jSQ_wKPl_lCCVTWoJ0HmG3_lKzIikJXjaCA",
+  "at": 1720000000,
+  "body": "{\"sender_username\":\"unverified\",\"alert\":\"ci-red\"}",
+  "headers": {
+    "authorization": "Bearer tok_plain_value",
+    "x-botmux-chat-id": "oc_fixed"
+  },
+  "machine": "test-machine",
+  "publicKey": "LxzXLLJlpMOsTFKBYmYuBXI88_9zBEf_QuSlC_9cW54",
+  "target": "/webhook/conn_token"
+}

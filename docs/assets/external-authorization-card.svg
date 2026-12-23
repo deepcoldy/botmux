@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520" role="img" aria-labelledby="title desc">
+  <title id="title">Private external authorization card states</title>
+  <desc id="desc">Structural preview of the waiting, opening, and completed private cards.</desc>
+  <rect width="900" height="520" fill="#f5f7fb"/>
+  <text x="450" y="40" text-anchor="middle" font-family="sans-serif" font-size="20" font-weight="600" fill="#1f2937">Private authorization card · structural preview</text>
+  <g transform="translate(35 75)">
+    <rect width="400" height="180" rx="14" fill="white" stroke="#d7deea"/>
+    <rect width="400" height="48" rx="14" fill="#e8f1ff"/>
+    <rect y="34" width="400" height="14" fill="#e8f1ff"/>
+    <text x="20" y="30" font-family="sans-serif" font-size="17" font-weight="600" fill="#245db3">Authorization required</text>
+    <text x="20" y="78" font-family="sans-serif" font-size="14" fill="#374151">Your own authorization is required.</text>
+    <text x="20" y="101" font-family="sans-serif" font-size="14" fill="#374151">The request remains paused.</text>
+    <rect x="20" y="124" width="160" height="36" rx="7" fill="#2f6fed"/>
+    <text x="100" y="147" text-anchor="middle" font-family="sans-serif" font-size="14" fill="white">Start authorization</text>
+  </g>
+  <g transform="translate(465 75)">
+    <rect width="400" height="180" rx="14" fill="white" stroke="#d7deea"/>
+    <rect width="400" height="48" rx="14" fill="#e8f1ff"/>
+    <rect y="34" width="400" height="14" fill="#e8f1ff"/>
+    <text x="20" y="30" font-family="sans-serif" font-size="17" font-weight="600" fill="#245db3">Authorization required</text>
+    <text x="20" y="78" font-family="sans-serif" font-size="14" fill="#374151">Complete the private flow as yourself.</text>
+    <text x="20" y="101" font-family="sans-serif" font-size="14" fill="#374151">Completion is checked automatically.</text>
+    <rect x="20" y="124" width="125" height="36" rx="7" fill="#2f6fed"/>
+    <text x="82" y="147" text-anchor="middle" font-family="sans-serif" font-size="14" fill="white">Authorize</text>
+    <rect x="157" y="124" width="145" height="36" rx="7" fill="white" stroke="#9bb2d4"/>
+    <text x="229" y="147" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#245db3">I completed it</text>
+  </g>
+  <g transform="translate(250 290)">
+    <rect width="400" height="170" rx="14" fill="white" stroke="#d7deea"/>
+    <rect width="400" height="48" rx="14" fill="#e9f8ef"/>
+    <rect y="34" width="400" height="14" fill="#e9f8ef"/>
+    <text x="20" y="30" font-family="sans-serif" font-size="17" font-weight="600" fill="#237a45">Authorization completed</text>
+    <text x="20" y="82" font-family="sans-serif" font-size="14" fill="#374151">Paused work continues automatically.</text>
+    <text x="20" y="108" font-family="sans-serif" font-size="14" fill="#374151">All matching private cards are refreshed.</text>
+    <text x="20" y="140" font-family="sans-serif" font-size="13" fill="#6b7280">No credential is shown or sent to the CLI.</text>
+  </g>
+</svg>

@@ -1,0 +1,609 @@
+import type { BotConfig } from '../../bot-registry.js';
+import { validateOncallTraceDir, withStoredOncallTrace } from '../oncall-trace.js';
+import { readTraceSummary } from '../oncall-trace-report.js';
+import { scrubSecrets } from '../insight/scrub.js';
+import { buildSafeInsightConversation } from '../insight/report.js';
+import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
+import { listOwnerFollowChatItems, ownerFollowChatPages } from '../owner-group-follow-runtime.js';
+import type { ProtectedResultStore } from '../protected-result-store.js';
+import { messageMentionsBot } from '../../im/lark/message-parser.js';
+import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
+import type { Session } from '../../types.js';
+import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
+
+export type Evidence = EvidenceRef & { text: string; context?: true; archivedTrace?: true };
+export type ReadLark = (resource: 'messages' | 'message' | 'chats', parameters: URLSearchParams) => Promise<any>;
+const groupId = /^oc_[\w-]+$/;
+const messageId = /^om_[\w-]+$/;
+const threadId = /^omt_[\w-]+$/;
+
+const historyPermissionErrors = new Set([99991672, 99991677, 99991679, 230027]);
+
+function historyGap(error: unknown, fallback: string): string {
+  return error instanceof Error && ['history_permission_denied', 'bot_not_in_chat'].includes(error.message)
+    ? error.message : fallback;
+}
+
+// Keep the existing page safety bound while allowing every eligible group on those pages.
+export const IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT = 100;
+
+export function evidenceText(raw: string): string {
+  const cleaned = raw
+    .replace(/<attachments\b[^>]*>[\s\S]*?<\/attachments>/gi, '')
+    .replace(/\[(?:image|file|attachment|card):[^\]]*\]/gi, '')
+    .replace(/\b(?:Bearer|Basic)\s+[\w.+/=:-]{8,}/gi, '[redacted]')
+    .replace(/\b(?:u|t|sk)-(?:[\w-]{12,})\b/g, '[redacted]');
+  return scrubSecrets(cleaned).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, 1200);
+}
+
+function messageText(message: any): string {
+  if (message.deleted || !['text', 'post'].includes(message.msg_type) || typeof message.body?.content !== 'string'
+    || message.body.content.length > 40_000) return '';
+  try {
+    const body = JSON.parse(message.body.content);
+    if (message.msg_type === 'text') return typeof body.text === 'string' ? body.text : '';
+    const post = body.content ? body : body.zh_cn ?? body.en_us;
+    if (!Array.isArray(post?.content)) return '';
+    return post.content.flatMap((line: unknown) => Array.isArray(line) ? line.flatMap(part =>
+      part?.tag === 'text' && typeof part.text === 'string' ? [part.text] : []) : []).join(' ');
+  } catch { return ''; }
+}
+
+function isSessionInScope(session: Session, appId: string, owner: string): boolean {
+  if (session.larkAppId !== appId) return false;
+  if (session.assistantOwnerOpenId && session.assistantOwnerOpenId !== owner) return false;
+  const principal = session.assistantOwnerOpenId ?? session.ownerOpenId;
+  if (session.chatType !== 'group' || session.headless && !session.headless.boundChatId) return principal === owner;
+  return true;
+}
+
+function sessionConversation(session: Session, from: number, to: number) {
+  return buildSafeInsightConversation({ sessionId: session.sessionId, larkAppId: session.larkAppId,
+    cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId, cliSessionId: session.cliSessionId, cwd: session.workingDir },
+  { limit: 100, activityWindow: { from, to, contextTurns: 2 } });
+}
+
+export type ImprovementExpansion = OwnerGroupFollowConfig | { kind: 'all'; excludeChatIds?: string[] };
+
+type ChatSource = 'oncall' | 'expansion';
+type ChatCandidate = [chatId: string, source: ChatSource, name?: string];
+
+export async function* improvementChatCandidates(
+  groups: string[], expansion: ImprovementExpansion | undefined, read: ReadLark, signal: AbortSignal,
+  onExpansionFailure: () => void, onTruncation?: () => void,
+): AsyncGenerator<ChatCandidate> {
+  const bound = new Set(groups.filter(id => groupId.test(id)));
+  for (const chatId of bound) yield [chatId, 'oncall'];
+  if (!expansion || (!('kind' in expansion) && !expansion.includeRules?.length)) return;
+  const broad = 'kind' in expansion;
+  const page = (cursor?: string) => {
+    signal.throwIfAborted();
+    return read('chats', new URLSearchParams({ page_size: '100', ...(broad ? { sort_type: 'ByActiveTimeDesc' } : {}), ...(cursor ? { page_token: cursor } : {}) }));
+  };
+  const paging = { maxPages: IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, signal };
+  try {
+    if (broad) {
+      const excluded = new Set(expansion.excludeChatIds);
+      let pages = 0;
+      for await (const { chats, hasMore } of ownerFollowChatPages(page, paging)) {
+        for (const chat of chats) {
+          if (!bound.has(chat.chatId) && !excluded.has(chat.chatId)) yield [chat.chatId, 'expansion', chat.name];
+        }
+        if (++pages === paging.maxPages && hasMore) {
+          onTruncation?.();
+          return;
+        }
+      }
+      return;
+    }
+    for (const chat of await listOwnerFollowChatItems(page, paging)) {
+      if (!bound.has(chat.chatId) && evaluateOwnerGroupFollowFilter(expansion, chat).matched) {
+        yield [chat.chatId, 'expansion', chat.name];
+      }
+    }
+  } catch {
+    signal.throwIfAborted();
+    onExpansionFailure();
+  }
+}
+
+interface ChatHistoryInput {
+  from: number;
+  to: number;
+  read: ReadLark;
+  signal: AbortSignal;
+}
+
+interface HistoryItem { item: any; at: number }
+interface HistoryState {
+  cursor?: string;
+  cursors: Set<string>;
+  pages: number;
+  done: boolean;
+}
+function newHistoryState(): HistoryState { return { cursors: new Set<string>(), pages: 0, done: false }; }
+
+async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: number,
+  takeRead: () => boolean, state: HistoryState, thread?: string): AsyncGenerator<HistoryItem[]> {
+  while (!state.done && state.pages < maxPages) {
+    input.signal.throwIfAborted();
+    if (!takeRead()) { state.done = true; return; }
+    const params = new URLSearchParams({ container_id_type: thread ? 'thread' : 'chat',
+      container_id: thread ?? chatId, sort_type: 'ByCreateTimeDesc', page_size: '50' });
+    if (!thread) {
+      params.set('start_time', String(Math.floor(input.from / 1000)));
+      params.set('end_time', String(Math.ceil(input.to / 1000)));
+    }
+    if (state.cursor) params.set('page_token', state.cursor);
+    const response = await input.read('messages', params);
+    input.signal.throwIfAborted();
+    if (response.code === 230002) throw new Error('bot_not_in_chat');
+    if (historyPermissionErrors.has(response.code)) throw new Error('history_permission_denied');
+    if (response.code !== 0 || !Array.isArray(response.data?.items)) throw new Error('history_unavailable');
+    const items: HistoryItem[] = [];
+    let passedWindow = false;
+    for (const raw of response.data.items) {
+      if (!raw || (raw.chat_id != null && raw.chat_id !== chatId) || !messageId.test(raw.message_id ?? '')) continue;
+      const at = Number(raw.create_time);
+      if (!Number.isSafeInteger(at)) continue;
+      if (at < input.from) { passedWindow = true; continue; }
+      if (at > input.to) continue;
+      items.push({ item: raw, at });
+    }
+    if (passedWindow || response.data.has_more === false) state.done = true;
+    else {
+      const cursor = response.data.page_token;
+      if (typeof cursor !== 'string' || !cursor || state.cursors.has(cursor)) throw new Error('history_pagination_invalid');
+      state.cursor = cursor;
+      state.cursors.add(cursor);
+    }
+    state.pages++;
+    yield items;
+  }
+}
+
+async function* historyMessages(input: ChatHistoryInput, chatId: string, maxPages: number,
+  onTruncation: () => void, takeRead: () => boolean, thread?: string) {
+  const state = newHistoryState();
+  for await (const items of historyPages(input, chatId, maxPages, takeRead, state, thread)) {
+    for (const item of items) yield item;
+  }
+  if (state.pages >= maxPages && !state.done) onTruncation();
+}
+
+interface DirectoryEntry {
+  chatId: string;
+  name: string;
+  messageCount: number;
+  botMentions: number;
+  repliesToBot: number;
+  snippets: string[];
+}
+
+function directoryPayload(entries: DirectoryEntry[]) {
+  const prefix = '{"chats":[';
+  const suffix = ']}';
+  const json: string[] = [];
+  const shown = new Set<string>();
+  let bytes = Buffer.byteLength(prefix + suffix);
+  entries.sort((a, b) => (b.botMentions + b.repliesToBot) - (a.botMentions + a.repliesToBot)
+    || b.messageCount - a.messageCount);
+  for (const entry of entries) {
+    const serialized = JSON.stringify(entry);
+    const size = Buffer.byteLength(serialized) + Number(json.length > 0);
+    if (bytes + size > IMPROVEMENT_ANALYZER_INPUT_LIMIT) break;
+    json.push(serialized);
+    shown.add(entry.chatId);
+    bytes += size;
+  }
+  return { payload: prefix + json.join(',') + suffix, shown };
+}
+
+type ChatReadInput = ChatHistoryInput & { protection: Pick<ProtectedResultStore, 'redactMessage'> };
+const threadScanLimit = 8;
+
+async function includeOlderThreads(input: ChatReadInput, chatId: string, roots: readonly string[],
+  threads: Set<string>, gap: (reason: string) => void, onTruncation: () => void,
+  takeRead: () => boolean, onRoot?: (item: any) => void) {
+  for (const root of roots) {
+    if (threads.size >= threadScanLimit) { onTruncation(); break; }
+    if (!takeRead()) break;
+    try {
+      const detail = await input.read('message', new URLSearchParams({ message_id: root }));
+      const item = detail?.code === 0 && Array.isArray(detail.data?.items)
+        ? detail.data.items.map((raw: unknown) => input.protection.redactMessage(raw, chatId))
+          .find((entry: any) => entry?.message_id === root && (entry.chat_id == null || entry.chat_id === chatId)) : undefined;
+      if (!item) throw new Error('thread_root_unavailable');
+      onRoot?.(item);
+      if (threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
+    } catch {
+      input.signal.throwIfAborted();
+      gap('thread_root_unavailable');
+    }
+  }
+  if (threads.size > threadScanLimit) onTruncation();
+  return [...threads].slice(0, threadScanLimit);
+}
+
+async function summarizeChat(input: ChatReadInput & { appId: string; botOpenId?: string },
+  chatId: string, name: string | undefined, roots: readonly string[],
+  gap: (reason: string) => void, onTruncation: () => void, takeDirectoryRead: () => boolean): Promise<DirectoryEntry | undefined> {
+  // Directory construction needs only a representative sample, not a second
+  // full-history scan. This local cap also covers thread-root detail requests.
+  let directoryReadsLeft = 3;
+  const takeRead = () => {
+    if (directoryReadsLeft <= 0) { onTruncation(); return false; }
+    if (!takeDirectoryRead()) return false;
+    directoryReadsLeft--;
+    return true;
+  };
+  const seen = new Set<string>();
+  const botMessages = new Set<string>();
+  const replies = new Map<string, number>();
+  const recent: string[] = [];
+  const mentioned: string[] = [];
+  const snippetCount = 3;
+  let botMentions = 0;
+  const threads = new Set<string>();
+  function isBotMessage(item: any): boolean {
+    const sender = item.sender?.id;
+    const senderId = typeof sender === 'string' ? sender : sender?.open_id ?? sender?.app_id;
+    return !!senderId && (senderId === input.appId || senderId === input.botOpenId);
+  }
+  function sample(item: any) {
+    if (item.deleted || seen.has(item.message_id)) return;
+    seen.add(item.message_id);
+    if (isBotMessage(item)) botMessages.add(item.message_id);
+    else {
+      const parent = item.parent_id || item.root_id;
+      if (messageId.test(parent ?? '') && parent !== item.message_id) replies.set(parent, (replies.get(parent) ?? 0) + 1);
+    }
+    const mention = messageMentionsBot({ ...item, mentions: Array.isArray(item.mentions) ? item.mentions : [] }, input.appId, input.botOpenId);
+    if (mention) botMentions++;
+    const samples = mention ? mentioned : recent;
+    if (samples.length < snippetCount && ['text', 'post', 'interactive'].includes(item.msg_type)) {
+      const redacted = input.protection.redactMessage(item, chatId);
+      const text = redacted && evidenceText(messageText(redacted)).slice(0, 200);
+      if (text) samples.push(text);
+    }
+  }
+  for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation, takeRead)) {
+    if (threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
+    sample(item);
+  }
+  const threadIds = await includeOlderThreads(input, chatId, roots, threads, gap, onTruncation, takeRead, root => {
+    if (isBotMessage(root)) botMessages.add(root.message_id);
+  });
+  for (const thread of threadIds) {
+    try {
+      for await (const { item } of historyMessages(input, chatId, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT, onTruncation, takeRead, thread)) {
+        sample(item);
+      }
+    } catch (error) {
+      input.signal.throwIfAborted();
+      gap(historyGap(error, 'thread_unavailable'));
+    }
+  }
+  if (!seen.size) return undefined;
+  let repliesToBot = 0;
+  for (const id of botMessages) repliesToBot += replies.get(id) ?? 0;
+  return { chatId, name: evidenceText(name ?? '') || chatId, messageCount: seen.size, botMentions, repliesToBot,
+    snippets: [...new Set([...mentioned, ...recent])].slice(0, snippetCount) };
+}
+
+export async function collectImprovementEvidence(input: {
+  appId: string; botOpenId?: string; owner: string; from: number; to: number; groups: string[]; sessions: Session[];
+  expansion?: ImprovementExpansion; read: ReadLark; readChats?: ReadLark; readFallback?: ReadLark; signal: AbortSignal;
+  protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
+  selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
+  conversation?: typeof sessionConversation;
+  traceBot?: BotConfig;
+}): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
+  const coverage: ImprovementCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
+  type SizedEvidence = { entry: Evidence; bytes: number; order: number };
+  const selectedEvidence: SizedEvidence[] = [];
+  const otherEvidence: SizedEvidence[] = [];
+  const groupsWithEvidence = new Set<string>();
+  const seen = new Set<string>();
+  const names = new Map<string, string>();
+  const gaps = new Map<string, Set<string>>();
+  function gap(chatId: string, reason: string) {
+    const reasons = gaps.get(chatId) ?? new Set<string>();
+    if (reasons.has(reason)) return;
+    reasons.add(reason);
+    gaps.set(chatId, reasons);
+    const name = names.get(chatId);
+    coverage.chatsSkipped.push({ chatId, reason, ...(name && name !== chatId ? { name } : {}) });
+  }
+  function truncateChat(chatId: string, reason: string) {
+    coverage.truncated = true;
+    if (chatId || reason === 'directory_scan_limit') gap(chatId, reason);
+  }
+  // Each item is charged for its JSON plus a comma, except the first item.
+  const budget = IMPROVEMENT_ANALYZER_INPUT_LIMIT - REVIEW_ENVELOPE_BYTES + 1;
+  let anchorBytes = 0;
+  let otherBytes = 0;
+  let order = 0;
+  function sizeEvidence(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true): SizedEvidence | undefined {
+    if (seen.has(identity)) return;
+    const text = evidenceText(raw);
+    if (!text) return;
+    const entry = { ...ref, id: sha256(identity).slice(0, 24), text, ...(context ? { context } : {}) };
+    return { entry, bytes: Buffer.byteLength(improvementEvidenceJson(entry)) + 1, order: order++ };
+  }
+
+  function add(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true) {
+    const item = sizeEvidence(ref, identity, raw, context);
+    if (!item) return;
+    const { bytes } = item;
+    const chatId = ref.chatId;
+    if (chatId && !groupsWithEvidence.has(chatId)) {
+      if (anchorBytes + bytes > budget) { truncateChat(chatId, 'evidence_budget'); return; }
+      anchorBytes += bytes;
+      selectedEvidence.push(item);
+      groupsWithEvidence.add(chatId);
+    } else {
+      if (otherBytes + bytes > budget) { truncateChat(chatId ?? '', 'evidence_budget'); return; }
+      otherBytes += bytes;
+      otherEvidence.push(item);
+    }
+    seen.add(identity);
+  }
+  const chats = new Map<string, ChatSource>();
+  const candidates: Array<{ chatId: string; name?: string }> = [];
+  const chatReaders = new Map<string, ReadLark>();
+  function readerFor(chatId: string, source: ChatSource): ReadLark {
+    const cached = chatReaders.get(chatId);
+    if (cached) return cached;
+    let useFallback = false;
+    const reader: ReadLark = async (resource, parameters) => {
+      if (resource === 'chats') return (input.readChats ?? input.read)(resource, parameters);
+      if (useFallback && input.readFallback) return input.readFallback(resource, parameters);
+      const response = await input.read(resource, parameters);
+      // A legacy owner grant is only a compatibility fallback for expansion
+      // groups the Bot has not joined. Bound Oncall groups always stay on the
+      // Bot identity so their setup problems remain visible.
+      if (source === 'expansion' && input.readFallback && response?.code === 230002) {
+        useFallback = true;
+        return input.readFallback(resource, parameters);
+      }
+      return response;
+    };
+    chatReaders.set(chatId, reader);
+    return reader;
+  }
+  for await (const [chatId, source, name] of improvementChatCandidates(input.groups, input.expansion,
+    input.readChats ?? input.read, input.signal,
+    () => gap('', 'expansion_list_unavailable'), () => truncateChat('', 'directory_scan_limit'))) {
+    if (source === 'oncall') chats.set(chatId, source);
+    else {
+      candidates.push({ chatId, name });
+      if (name) names.set(chatId, evidenceText(name).slice(0, 200));
+    }
+  }
+
+  const available = new Set([...chats.keys(), ...candidates.map(candidate => candidate.chatId)]);
+  const scopedSessions = input.sessions.filter(s => isSessionInScope(s, input.appId, input.owner))
+    .sort((a, b) => (b.lastMessageAt ?? b.createdAt ?? '').localeCompare(a.lastMessageAt ?? a.createdAt ?? ''));
+  const oldRoots = new Map<string, string[]>();
+  for (const session of scopedSessions) {
+    // Current replies can live under roots created before the window.
+    if (session.chatType !== 'group' || session.scope === 'chat' || !available.has(session.chatId)
+      || !messageId.test(session.rootMessageId ?? '') || Date.parse(session.createdAt) >= input.from) continue;
+    const roots = oldRoots.get(session.chatId) ?? [];
+    if (roots.includes(session.rootMessageId)) continue;
+    if (roots.length >= threadScanLimit) truncateChat(session.chatId, 'history_scan_limit');
+    else {
+      roots.push(session.rootMessageId);
+      oldRoots.set(session.chatId, roots);
+    }
+  }
+  // Keep the shared Lark request budget and reserve enough first pages for
+  // explicit bindings and every eligible expansion group selected for review.
+  const readBudget = 512;
+  const selectionLimit = Math.max(0, Math.min(24, readBudget - chats.size));
+  const reservedAnchorReads = Math.min(chats.size, readBudget) + (candidates.length ? selectionLimit : 0);
+  let readsLeft = readBudget;
+  function takeRead() {
+    if (!readsLeft) return false;
+    readsLeft--;
+    return true;
+  }
+  if (candidates.length) {
+    // Limit in-flight Lark requests, not the number of groups in the directory.
+    const directory = new Array<DirectoryEntry | undefined>(candidates.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(candidates.length, 6) }, async () => {
+      while (next < candidates.length) {
+        const index = next++;
+        const { chatId, name } = candidates[index]!;
+        try {
+          directory[index] = await summarizeChat({ ...input, read: readerFor(chatId, 'expansion') }, chatId, name, oldRoots.get(chatId) ?? [],
+            reason => gap(chatId, reason), () => truncateChat(chatId, 'directory_sample_limit'), () => {
+              if (readsLeft > reservedAnchorReads && takeRead()) return true;
+              truncateChat(chatId, 'directory_read_budget');
+              return false;
+            });
+        } catch (error) {
+          input.signal.throwIfAborted();
+          gap(chatId, historyGap(error, 'history_unavailable'));
+        }
+      }
+    }));
+    const active = directory.filter(entry => entry !== undefined);
+    const { payload, shown } = directoryPayload(active);
+    const selection: NonNullable<ImprovementCoverage['expansionDirectory']> = coverage.expansionDirectory = { active: active.length, shown: shown.size, selected: 0 };
+    for (const entry of active) {
+      if (!shown.has(entry.chatId)) truncateChat(entry.chatId, 'directory_budget');
+    }
+    if (shown.size && input.selectExpansionChats) {
+      const picked = await input.selectExpansionChats(payload);
+      input.signal.throwIfAborted();
+      if (!picked) gap('', 'expansion_selection_unavailable');
+      const pickedIds = new Set<string>();
+      for (const chatId of picked ?? []) {
+        if (typeof chatId !== 'string' || !shown.has(chatId) || pickedIds.has(chatId)) continue;
+        pickedIds.add(chatId);
+        if (selection.selected >= selectionLimit) {
+          truncateChat(chatId, 'expansion_selection_limit');
+          continue;
+        }
+        chats.set(chatId, 'expansion');
+        selection.selected++;
+      }
+      if (pickedIds.size > selection.selected) selection.picked = pickedIds.size;
+      for (const chatId of shown) {
+        if (!pickedIds.has(chatId)) gap(chatId, picked ? 'not_selected' : 'selection_unavailable');
+      }
+    }
+  }
+
+  function groupBudgetSpent(chatId: string, source: ChatSource): boolean {
+    const minBytes = Buffer.byteLength(improvementEvidenceJson({ id: '0'.repeat(24), text: 'x', at: 0, source })) + 1;
+    return groupsWithEvidence.has(chatId) && anchorBytes + otherBytes + minBytes > budget;
+  }
+
+  interface ChatScan { history: HistoryState; threads: Set<string> }
+  const takeChatRead = (chatId: string) => {
+    if (takeRead()) return true;
+    truncateChat(chatId, 'history_read_budget');
+    return false;
+  };
+
+  async function scan(chatId: string, source: ChatSource, thread?: string,
+    scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() }, maxPages = IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT) {
+    const { history, threads } = scanState;
+    const chatInput = { ...input, read: readerFor(chatId, source) };
+    for await (const items of historyPages(chatInput, chatId, maxPages, () => takeChatRead(chatId), history, thread)) {
+      for (const { item: raw, at } of items) {
+        const item = input.protection.redactMessage(raw, chatId);
+        if (!item) continue;
+        if (!thread && threadId.test(item.thread_id ?? '')) threads.add(item.thread_id);
+        add({ source, at, chatId, messageId: item.message_id, ...(threadId.test(item.thread_id ?? thread ?? '') ? { threadId: item.thread_id ?? thread } : {}) },
+          `message:${chatId}:${item.message_id}`, messageText(item));
+      }
+      if (!history.done && groupBudgetSpent(chatId, source)) {
+        truncateChat(chatId, 'evidence_budget');
+        history.done = true;
+      }
+    }
+    if (maxPages === IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT && history.pages >= maxPages && !history.done) {
+      truncateChat(chatId, 'history_scan_limit');
+      history.done = true;
+    }
+  }
+
+  // Give groups their first page in priority order before spending the
+  // remaining API budget on more pages and threads.
+  const mainScans = new Map<string, { scan: ChatScan; source: ChatSource }>();
+  for (const [chatId, source] of chats) {
+    input.signal.throwIfAborted();
+    const scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() };
+    try {
+      await scan(chatId, source, undefined, scanState, 1);
+      if (scanState.history.pages) {
+        mainScans.set(chatId, { scan: scanState, source });
+        coverage.chatsRead++;
+      }
+    } catch (error) {
+      input.signal.throwIfAborted();
+      gap(chatId, historyGap(error, 'history_unavailable'));
+    }
+  }
+  for (const [chatId, { scan: scanState, source }] of mainScans) {
+    input.signal.throwIfAborted();
+    const chatInput = { ...input, read: readerFor(chatId, source) };
+    const roots = oldRoots.get(chatId) ?? [];
+    try {
+      if (!scanState.history.done) {
+        if (groupBudgetSpent(chatId, source)) truncateChat(chatId, 'evidence_budget');
+        else await scan(chatId, source, undefined, scanState);
+      }
+      if (groupBudgetSpent(chatId, source)) {
+        if (roots.length || scanState.threads.size) truncateChat(chatId, 'evidence_budget');
+        continue;
+      }
+      const threadIds = await includeOlderThreads(chatInput, chatId, roots, scanState.threads,
+        reason => gap(chatId, reason), () => truncateChat(chatId, 'history_scan_limit'), () => takeChatRead(chatId));
+      for (const thread of threadIds) {
+        if (groupBudgetSpent(chatId, source)) {
+          truncateChat(chatId, 'evidence_budget');
+          break;
+        }
+        try { await scan(chatId, source, thread); }
+        catch (error) {
+          input.signal.throwIfAborted();
+          gap(chatId, historyGap(error, 'thread_unavailable'));
+        }
+      }
+    } catch (error) {
+      input.signal.throwIfAborted();
+      gap(chatId, historyGap(error, 'history_unavailable'));
+    }
+  }
+  const sessions = scopedSessions.filter(s => !input.expansion || s.chatType !== 'group'
+    || (s.headless && !s.headless.boundChatId) || chats.has(s.headless?.boundChatId ?? s.chatId));
+  if (sessions.length > 150) coverage.truncated = true;
+  for (const session of sessions.slice(0, 150)) {
+    input.signal.throwIfAborted();
+    // A local transcript can contain the same result as a protected delivery.
+    try {
+      if (session.protectedResults === true || input.protection.sessionHasProtection(input.appId, session.sessionId)) { coverage.sessionsSkipped++; continue; }
+    } catch { coverage.sessionsSkipped++; continue; }
+    const result = (input.conversation ?? sessionConversation)(session, input.from, input.to);
+    if (result.status !== 'ok') { coverage.sessionsSkipped++; continue; }
+    if (!result.messages.some(message => (message.turnAtMs ?? 0) >= input.from)) continue;
+    coverage.sessionsRead++;
+    coverage.truncated ||= result.hasMore;
+    for (const message of result.messages) {
+      if (message.turnAtMs === undefined) continue;
+      const text = message.role !== 'system' ? message.text
+        ?? (message.event?.status === 'error' ? `Tool failure: ${message.event.label.id}` : '') : '';
+      add({ source: 'session', at: message.turnAtMs, sessionId: session.sessionId, turnIndex: message.turnIndex },
+        `session:${session.sessionId}:${message.id}`, text ?? '', message.turnAtMs < input.from ? true : undefined);
+    }
+  }
+
+  // Reserve an observation per readable group before selecting the remaining
+  // evidence. Trace context can only supplement that final selection.
+  let bytes = anchorBytes;
+  function includeWithinBudget(item: SizedEvidence): boolean {
+    if (bytes + item.bytes > budget) {
+      truncateChat(item.entry.chatId ?? '', 'evidence_budget');
+      return false;
+    }
+    bytes += item.bytes;
+    selectedEvidence.push(item);
+    return true;
+  }
+  for (const item of otherEvidence) includeWithinBudget(item);
+
+  const bot = input.traceBot;
+  if (bot?.larkAppId === input.appId && !bot.protectedResults && bot.defaultOncall?.enabled && bot.defaultOncall.traceDir) {
+    const root = validateOncallTraceDir(bot.defaultOncall.traceDir);
+    const admitted = new Set(selectedEvidence.filter(x => !x.entry.context).map(x => x.entry.sessionId));
+    if (root.ok) for (const session of sessions.slice(0, 150)) {
+      input.signal.throwIfAborted();
+      if (!session.oncallTraceDir || !admitted.has(session.sessionId) || session.protectedResults
+        || session.chatType !== 'group' || !chats.has(session.chatId)) continue;
+      try {
+        if (input.protection.sessionHasProtection(input.appId, session.sessionId)) continue;
+        withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
+          if (meta.status !== 'closed' || !meta.closedAt || meta.expired || ('protectedGap' in meta && meta.protectedGap)) return;
+          const at = Date.parse(meta.closedAt);
+          if (!(at >= input.from && at <= input.to)) return;
+          const report = readTraceSummary(files, meta);
+          if (!report) return;
+          const identity = 'trace:' + session.sessionId;
+          const item = sizeEvidence({ source: 'session', sessionId: session.sessionId, at }, identity,
+            JSON.stringify({ signal: report.signal ?? report.problem, finding: report.finding }), true);
+          if (!item) return;
+          item.entry.archivedTrace = true;
+          if (includeWithinBudget(item)) seen.add(identity);
+        });
+      } catch { /* Missing, changing or inaccessible archives supply no context. */ }
+    }
+  }
+
+  return { evidence: selectedEvidence.sort((a, b) => a.order - b.order).map(item => item.entry), coverage };
+}

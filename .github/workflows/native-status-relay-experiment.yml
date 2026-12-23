@@ -1,0 +1,44 @@
+name: Native status relay experiment
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  native-status-relay:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'native-relay-experiment')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: bun-linux-x64
+            image: quay.io/pypa/manylinux_2_28_x86_64:latest
+          - runner: ubuntu-24.04-arm
+            target: bun-linux-arm64
+            image: quay.io/pypa/manylinux_2_28_aarch64:latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Pull and record the glibc builder image
+        env:
+          BUILD_IMAGE: ${{ matrix.image }}
+        run: |
+          node scripts/ci-net-retry.mjs docker pull "$BUILD_IMAGE"
+          docker image inspect --format '{{json .RepoDigests}}' "$BUILD_IMAGE"
+      - name: Build and verify mapped native relay on glibc 2.28
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          scripts/build-linux-glibc-baseline.sh \
+            "$BUILD_TARGET" "$RUNNER_TEMP/botmux-native-relay-experiment" \
+            "0.0.0-native-relay.${BUILD_NUMBER}" --experimental-native-status-relay

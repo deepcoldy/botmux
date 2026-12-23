@@ -1,0 +1,124 @@
+// src/dashboard/daemon-reconcile.ts
+import type { DaemonInfo } from './registry.js';
+import type { Aggregator } from './aggregator.js';
+import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
+import { logger } from '../utils/logger.js';
+
+export type DaemonSnapshot = { sessions: any[]; schedules: any[] };
+export type SnapshotFetcher = (port: number, signal: AbortSignal) => Promise<DaemonSnapshot>;
+export type SessionSnapshotFetcher = (port: number, signal: AbortSignal) => Promise<{ sessions: any[] }>;
+
+const defaultFetchSessions: SessionSnapshotFetcher = async (port, signal) => {
+  const response = await fetchDaemonIpc(port, '/api/sessions', { signal });
+  if (!response.ok) throw new Error(`daemon session snapshot returned HTTP ${response.status}`);
+  const body = await response.json() as { sessions?: unknown };
+  if (!Array.isArray(body.sessions)) throw new Error('daemon session snapshot has invalid shape');
+  return { sessions: body.sessions };
+};
+
+const defaultFetchSnapshot: SnapshotFetcher = async (port, signal) => {
+  const [sRes, schRes] = await Promise.all([
+    fetchDaemonIpc(port, '/api/sessions', { signal }),
+    fetchDaemonIpc(port, '/api/schedules', { signal }),
+  ]);
+  const s = await sRes.json() as { sessions: any[] };
+  const sch = await schRes.json() as { schedules: any[] };
+  return { sessions: s.sessions ?? [], schedules: sch.schedules ?? [] };
+};
+
+/**
+ * Refresh only one daemon's Session projection. The standalone Dashboard uses
+ * this before serving `/api/sessions` in primary mode: canonical Session
+ * changes can be committed by another TCE replica and therefore do not appear
+ * on this Pod's daemon SSE stream.
+ *
+ * Fetch every row before mutating the aggregator, and discard the result if
+ * the caller's generation/request was aborted while the snapshot was in
+ * flight. A failed refresh never replaces the last known-good projection.
+ */
+export async function reconcileDaemonSessions(
+  d: DaemonInfo,
+  agg: Aggregator,
+  signal: AbortSignal,
+  fetchSessions: SessionSnapshotFetcher = defaultFetchSessions,
+): Promise<any[] | undefined> {
+  try {
+    const snapshot = await fetchSessions(
+      d.ipcPort,
+      AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    );
+    if (signal.aborted) return undefined;
+    const rows = snapshot.sessions.map((row: any) => (
+      d.botAvatarUrl ? { ...row, botAvatarUrl: d.botAvatarUrl } : row
+    ));
+    agg.hydrateSessions(d.larkAppId, rows);
+    return rows;
+  } catch (e: any) {
+    if (signal.aborted) return undefined;
+    logger.warn(`[dashboard] reconcile sessions ${d.larkAppId}: ${e?.message ?? e}`);
+    return undefined;
+  }
+}
+
+/**
+ * Primary-mode refresh of every daemon before serving `/api/sessions`. A
+ * replica that times out or is mid-restart keeps its last known-good rows in
+ * the aggregator instead of failing the whole board; only when no daemon
+ * answered is there nothing fresh to serve (undefined).
+ */
+export async function reconcileAllDaemonSessions(
+  daemons: readonly DaemonInfo[],
+  agg: Aggregator,
+  timeoutMs: number,
+  fetchSessions: SessionSnapshotFetcher = defaultFetchSessions,
+): Promise<Array<{ daemon: DaemonInfo; rows: any[] }> | undefined> {
+  const snapshots = await Promise.all(daemons.map(daemon =>
+    reconcileDaemonSessions(daemon, agg, AbortSignal.timeout(timeoutMs), fetchSessions)));
+  const refreshed = daemons.flatMap((daemon, index) => {
+    const rows = snapshots[index];
+    return rows ? [{ daemon, rows }] : [];
+  });
+  return refreshed.length > 0 ? refreshed : undefined;
+}
+
+/**
+ * Install one daemon's authoritative snapshot into the aggregator. Runs as
+ * the subscribeDaemon barrier — BEFORE any SSE frame is read — on both
+ * initial attach and reconnect, so the snapshot can never clobber fresher
+ * SSE-delivered state.
+ *
+ * Epoch arbitration: `signal` is the subscription's abort signal. If this
+ * subscription was aborted (daemon offline, superseded by a newer
+ * generation) while the fetches were in flight, the result is discarded
+ * entirely — applying it would reverse-clobber the newer generation's
+ * state. The aggregator's hydrate paths have no version arbitration, so the
+ * subscription generation (this signal) is the arbitration: abort ⟺ this
+ * generation is no longer authoritative for the daemon. The check-then-
+ * mutate sequence below has no await in between, so no abort can interleave.
+ *
+ * Best-effort: on failure the live SSE stream remains the source of truth.
+ */
+export async function reconcileDaemonSnapshot(
+  d: DaemonInfo,
+  agg: Aggregator,
+  signal: AbortSignal,
+  fetchSnapshot: SnapshotFetcher = defaultFetchSnapshot,
+): Promise<DaemonSnapshot | undefined> {
+  try {
+    const snapshot = await fetchSnapshot(
+      d.ipcPort,
+      AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    );
+    if (signal.aborted) return undefined;
+    const rows = snapshot.sessions.map((row: any) => (
+      d.botAvatarUrl ? { ...row, botAvatarUrl: d.botAvatarUrl } : row
+    ));
+    agg.hydrateSessions(d.larkAppId, rows);
+    agg.hydrateSchedules(d.larkAppId, snapshot.schedules);
+    return snapshot;
+  } catch (e: any) {
+    if (signal.aborted) return undefined;
+    logger.warn(`[dashboard] reconcile ${d.larkAppId}: ${e?.message ?? e}`);
+    return undefined;
+  }
+}

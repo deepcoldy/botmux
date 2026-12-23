@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "name": "feishu-kb",
+      "description": "Manage, sync, mount, and search allowlisted Feishu/Lark Knowledge Packs"
+    }
+  ]
+}

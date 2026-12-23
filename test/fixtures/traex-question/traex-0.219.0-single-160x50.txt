@@ -1,0 +1,26 @@
+
+  ▄▄▄▄▄▄▄
+  █ ◆ ◆ █  TRAE CLI (v0.219.0)
+   ▀▀▀▀▀▀
+  /tmp/repo
+  permissions: YOLO mode
+
+  Tip: [tui.keymap] in ~/.trae/traecli.toml lets you rebind supported shortcuts.
+
+
+▍ ask me
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  Question 1/1 (1 unanswered)
+  Choose validity period for the operation?
+
+  ❯ 1. 1 day   Short-lived validity
+    2. 3 days  Multi-round testing
+    3. Other   Type your answer.
+
+  type to answer  |  tab add notes  |  enter submit answer  |  esc interrupt
+
+
+

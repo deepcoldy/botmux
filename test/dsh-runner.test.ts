@@ -1,0 +1,1156 @@
+/**
+ * dsh-runner integration tests: spawn the real runner against the fake dsh
+ * SDK JSON-RPC server (test/fixtures/fake-dsh-server.mjs).
+ *
+ * Run: pnpm vitest run test/dsh-runner.test.ts
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdtempSync, readFileSync, readlinkSync, existsSync, writeFileSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readJsonLines } from './helpers/read-json-lines.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
+import { captureDshProcessIdentity } from '../src/services/dsh-process-attestation.js';
+
+const RUNNER_PATH = resolve('src/dsh-runner.ts');
+const FAKE_SERVER = resolve('test/fixtures/fake-dsh-server.mjs');
+const CONTROL_PREFIX = '::botmux-dsh:';
+
+interface Harness {
+  child: ChildProcessWithoutNullStreams;
+  home: string;
+  logPath: string;
+  stdout: string;
+  stderr: string;
+}
+
+const liveChildren = new Set<ChildProcessWithoutNullStreams>();
+
+function makeFrame(content: string): string {
+  return `${CONTROL_PREFIX}${Buffer.from(JSON.stringify({ type: 'message', content }), 'utf8').toString('base64')}\n`;
+}
+
+function parseMarkers(stdout: string): Array<{ kind: string; payload: any }> {
+  const markers: Array<{ kind: string; payload: any }> = [];
+  const re = /\x1b\]777;botmux:([a-z][a-z0-9_-]*):([A-Za-z0-9+/=]+)\x07/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stdout))) {
+    markers.push({ kind: m[1], payload: JSON.parse(Buffer.from(m[2], 'base64').toString('utf8')) });
+  }
+  return markers;
+}
+
+async function waitFor(
+  get: () => boolean,
+  { timeout = 15_000, interval = 50, label = 'condition' }: { timeout?: number; interval?: number; label?: string } = {},
+): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (get()) return;
+    await new Promise(r => setTimeout(r, interval));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+function spawnRunner(
+  scenario: string,
+  extraArgs: string[] = [],
+  envOverrides: NodeJS.ProcessEnv = {},
+  homeOverride?: string,
+): Harness {
+  const home = homeOverride ?? mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+  const logPath = join(home, 'prompts.jsonl');
+  const child = spawnTsScript(RUNNER_PATH, [
+    '--session-id', 'test-session',
+    '--dsh-bin', FAKE_SERVER,
+    '--cwd', home,
+    '--bot-name', 'TestBot',
+    ...extraArgs,
+  ], {
+    cwd: resolve('.'),
+    env: {
+      ...process.env,
+      HOME: home,
+      DSH_HOME: join(home, '.dsh'),
+      FAKE_DSH_SCENARIO: scenario,
+      FAKE_DSH_LOG: logPath,
+      DSH_CORDIS_CONFIG: '',
+      ...envOverrides,
+    },
+  }) as ChildProcessWithoutNullStreams;
+  liveChildren.add(child);
+  const h: Harness = { child, home, logPath, stdout: '', stderr: '' };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (d: string) => { h.stdout += d; });
+  child.stderr.on('data', (d: string) => { h.stderr += d; });
+  child.on('exit', () => liveChildren.delete(child));
+  return h;
+}
+
+function readLog(h: Harness): any[] {
+  return readJsonLines(h.logPath);
+}
+
+/** Only the session/prompt entries (initialize and phase markers filtered out). */
+function readPrompts(h: Harness): any[] {
+  return readLog(h).filter((r: any) => r.prompt);
+}
+
+/** Write a native ~/.dsh/settings.yaml + optional .credentials.yaml in the test HOME. */
+function writeNativeDshConfig(home: string, settingsYaml: string, credentialsYaml?: string): void {
+  const dshDir = join(home, '.dsh');
+  mkdirSync(dshDir, { recursive: true });
+  writeFileSync(join(dshDir, 'settings.yaml'), settingsYaml, 'utf8');
+  if (credentialsYaml !== undefined) {
+    writeFileSync(join(dshDir, '.credentials.yaml'), credentialsYaml, 'utf8');
+  }
+}
+
+const SUPER_RELAY_SETTINGS = `
+llm-pi-ai:
+  providers:
+    super-relay:
+      apiKeyEnv: SUPER_RELAY_API_KEY
+      api: openai-completions
+      baseURL: https://super-relay.example.com/v1
+      models:
+        - id: model_hub/es1_orange_o48
+          name: es1_orange_o48
+          contextWindow: 1000000
+agent-default-model:
+  provider: super-relay
+  model: model_hub/es1_orange_o48
+`;
+
+const PROFILE_MODEL = `
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: flatkey
+    model: deepseek-v4-1-flash-1017
+- id: unrelated-plugin
+  config:
+    value: !!js "(() => { throw new Error('must not execute'); })()"
+    apiKey: config-secret-must-not-be-logged
+`;
+
+describe('dsh-runner', () => {
+  let h: Harness | undefined;
+
+  beforeEach(() => { h = undefined; });
+  afterEach(() => {
+    if (h && !h.child.killed) {
+      try { h.child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  });
+  afterEach(() => {
+    for (const child of liveChildren) {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+    liveChildren.clear();
+  });
+
+  it('restores the exact native session in another process without replaying old output', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-resume-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store') };
+    const first = spawnRunner('happy', [], env, home);
+    await waitFor(() => first.stdout.includes('›'));
+    first.child.stdin.write(makeFrame('MEMORY_TOPIC_A'));
+    await waitFor(() => parseMarkers(first.stdout).some(m => m.kind === 'final'));
+    const nativeId = parseMarkers(first.stdout).find(m => m.kind === 'thread')!.payload.threadId;
+    first.child.stdin.end();
+    await waitFor(() => first.child.exitCode !== null);
+
+    h = spawnRunner('happy', ['--resume', '--resume-session-id', nativeId], env, home);
+    await waitFor(() => h!.stdout.includes('›'));
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toEqual([]);
+    h.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('MEMORY_TOPIC_A');
+    expect(readPrompts(h).at(-1).prompt).toEqual({ sessionId: nativeId, contentBlocks: [{ type: 'text', text: 'recall' }] });
+    expect(h.stdout).not.toContain('STALE RESUME OUTPUT');
+  });
+
+  it.each([false, true])('recovers native creation before the prompt ACK only in the same store (store changed: %s)', async storeChanged => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-partial-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store') };
+    const first = spawnRunner('durable-before-ack', [], env, home);
+    await waitFor(() => first.stdout.includes('›'));
+    first.child.stdin.write(makeFrame('DURABLE_BEFORE_ACK'));
+    await waitFor(() => existsSync(join(env.FAKE_DSH_STORE, 'session-test-session.json')));
+    expect(parseMarkers(first.stdout).some(m => m.kind === 'thread')).toBe(false);
+    first.child.kill('SIGTERM');
+    await waitFor(() => first.child.exitCode !== null);
+    const startOfRetry = readLog(first).length;
+    h = spawnRunner('happy', ['--resume'], storeChanged ? { FAKE_DSH_STORE: join(home, 'different-store') } : env, home);
+    if (storeChanged) {
+      h.child.stdin.write(makeFrame('must not create another conversation'));
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(h.stderr).toContain('Cannot resume exact DSH session');
+      expect(readLog(h).slice(startOfRetry).filter(row => row.prompt)).toEqual([]);
+      expect(existsSync(join(env.FAKE_DSH_STORE, 'session-test-session.json'))).toBe(true);
+      return;
+    }
+    await waitFor(() => h!.stdout.includes('›'));
+    h.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('DURABLE_BEFORE_ACK');
+  });
+
+  it.each(['missing history', 'session is locked', 'method not found', 'corrupt transcript'])(
+    'fails closed on resume error: %s', async reason => {
+      h = spawnRunner('happy', ['--resume', '--resume-session-id', 'session-original'], { FAKE_DSH_RESUME_ERROR: reason });
+      h.child.stdin.write(makeFrame('must never reach the model'));
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(readPrompts(h)).toEqual([]);
+      expect(h.stderr).toContain(reason);
+      expect(h.stdout).not.toContain('›');
+      expect(readLog(h).find(r => r.resume)?.resume.sessionId).toBe('session-original');
+    },
+  );
+
+  it('cancels a pending restore before admitting queued input', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cancel-'));
+    const store = join(home, 'native-store');
+    mkdirSync(store);
+    writeFileSync(join(store, 'session-test-session.json'), JSON.stringify({ memory: 'keep' }));
+    h = spawnRunner('happy', ['--resume'], {
+      FAKE_DSH_STORE: store, FAKE_DSH_RESUME_DELAY_MS: '300', FAKE_DSH_SHUTDOWN_DELAY_MS: '800',
+    }, home);
+    h.child.stdin.write(makeFrame('do not execute'));
+    await waitFor(() => readLog(h!).some(r => r.resume));
+    h.child.kill('SIGTERM');
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(readPrompts(h)).toEqual([]);
+    expect(h.stdout).not.toContain('›');
+    expect(JSON.parse(readFileSync(join(store, 'session-test-session.json'), 'utf8')).memory).toBe('keep');
+  });
+
+  it('isolates concurrent Topic sessions in the same native home and cwd', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-isolation-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store') };
+    const a = spawnRunner('happy', ['--session-id', 'topic-a'], env, home);
+    const b = spawnRunner('happy', ['--session-id', 'topic-b'], env, home);
+    await waitFor(() => a.stdout.includes('›') && b.stdout.includes('›'));
+    a.child.stdin.write(makeFrame('ONLY_A'));
+    b.child.stdin.write(makeFrame('ONLY_B'));
+    await waitFor(() => [a, b].every(r => parseMarkers(r.stdout).some(m => m.kind === 'final')));
+    const ids = [a, b].map(r => parseMarkers(r.stdout).find(m => m.kind === 'thread')!.payload.threadId);
+    expect(new Set(ids).size).toBe(2);
+    for (const r of [a, b]) r.child.stdin.end();
+    await waitFor(() => [a, b].every(r => r.child.exitCode !== null));
+    const ar = spawnRunner('happy', ['--session-id', 'topic-a', '--resume'], env, home);
+    const br = spawnRunner('happy', ['--session-id', 'topic-b', '--resume'], env, home);
+    await waitFor(() => ar.stdout.includes('›') && br.stdout.includes('›'));
+    for (const r of [ar, br]) r.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => [ar, br].every(r => parseMarkers(r.stdout).some(m => m.kind === 'final')));
+    const text = (r: Harness) => parseMarkers(r.stdout).find(m => m.kind === 'final')!.payload.content;
+    expect(text(ar)).toContain('ONLY_A'); expect(text(ar)).not.toContain('ONLY_B');
+    expect(text(br)).toContain('ONLY_B'); expect(text(br)).not.toContain('ONLY_A');
+  });
+
+  it('does not deliver a final reply or readiness when a turn settles during shutdown', async () => {
+    h = spawnRunner('hang', [], { FAKE_DSH_SHUTDOWN_COMPLETES_TURN: '1', FAKE_DSH_SHUTDOWN_DELAY_MS: '200' });
+    await waitFor(() => h!.stdout.includes('›'));
+    h.child.stdin.write(makeFrame('pending turn'));
+    await waitFor(() => readPrompts(h!).length === 1);
+    h.child.kill('SIGTERM');
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toEqual([]);
+    expect(h.stdout.match(/›/g)).toHaveLength(1);
+  });
+
+  it.each([false, true])('applies the selected workspace before readiness, or fails closed (set failure=%s)', async fail => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-'));
+    const oldCwd = join(home, 'previous-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd); mkdirSync(store);
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store, ...(fail ? { FAKE_DSH_CWD_ERROR: 'permission denied' } : {}) }, home);
+    h.child.stdin.write(makeFrame('run in selected workspace'));
+    if (fail) {
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(readPrompts(h)).toEqual([]);
+      expect(h.stdout).not.toContain('›');
+      expect(JSON.parse(readFileSync(native, 'utf8')).cwd).toBe(oldCwd);
+    } else {
+      await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+      expect(JSON.parse(readFileSync(native, 'utf8'))).toEqual({ memory: 'keep history', cwd: home });
+      const entries = readLog(h);
+      expect(entries.findIndex(r => r.setCwd)).toBeLessThan(entries.findIndex(r => r.prompt));
+    }
+  });
+
+  it('syncs the selected workspace when the native stored cwd was deleted', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-deleted-'));
+    const oldCwd = join(home, 'removed-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(store, { recursive: true });
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    // The previous workspace (e.g. a removed worktree) is gone before restart.
+    rmSync(oldCwd, { recursive: true, force: true });
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store }, home);
+    h.child.stdin.write(makeFrame('recall history'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(JSON.parse(readFileSync(native, 'utf8'))).toEqual({ memory: 'keep history', cwd: home });
+    const entries = readLog(h);
+    expect(entries.findIndex(r => r.setCwd)).toBeLessThan(entries.findIndex(r => r.prompt));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('keep history');
+  });
+
+  it('fails closed when the post-set working directory still cannot be verified', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-bad-result-'));
+    const oldCwd = join(home, 'previous-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(store, { recursive: true });
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store, FAKE_DSH_CWD_BAD_RESULT: '1' }, home);
+    h.child.stdin.write(makeFrame('must never reach the model'));
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(h.child.exitCode).toBe(1);
+    expect(readPrompts(h)).toEqual([]);
+    expect(h.stdout).not.toContain('›');
+  });
+
+  it('uses an official bundled SDK profile without installing legacy plugins or rewriting files', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-bundled-'));
+    const profile = join(home, '.dsh', 'profiles', 'sdk');
+    mkdirSync(profile, { recursive: true });
+    const pkg = JSON.stringify({ dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-sdk-app'] } } });
+    writeFileSync(join(profile, 'package.json'), pkg);
+    h = spawnRunner('happy', ['--dsh-profile', 'sdk'], {}, home);
+    await waitFor(() => h!.stdout.includes('›'));
+    expect(readLog(h).filter(r => r.plugin)).toEqual([]);
+    expect(readFileSync(join(profile, 'package.json'), 'utf8')).toBe(pkg);
+    expect(existsSync(join(profile, 'cordis.patch.yml'))).toBe(false);
+  });
+
+  it('boots, runs a turn, and delivers the final text with usage', async () => {
+    h = spawnRunner('happy');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'process_ready')?.payload).toEqual({});
+    if (process.platform === 'linux') {
+      const pid = h.child.pid!;
+      const runnerArgs = readFileSync(`/proc/${pid}/cmdline`, 'utf8').slice(0, -1).split('\0').slice(1);
+      const proof = captureDshProcessIdentity(pid, readlinkSync(`/proc/${pid}/exe`), runnerArgs);
+      expect(proof).toMatchObject({ runnerPid: pid });
+      expect(proof?.enginePid).not.toBe(pid);
+      expect(readFileSync(`/proc/${proof!.enginePid}/cmdline`, 'utf8')).toContain(FAKE_SERVER);
+    }
+
+    h.child.stdin.write(makeFrame('你好'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('你好，我是 dsh。');
+    expect(final.payload.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 42,
+      cacheReadTokens: 10,
+      cacheCreateTokens: 0,
+    });
+    const entries = parseMarkers(h.stdout).filter(m => m.kind === 'cot').flatMap(m => m.payload.entries);
+    expect(entries.filter(entry => entry.kind === 'thinking')).toEqual([{ kind: 'thinking', text: 'thinking...' }]);
+    expect(entries.some(entry => entry.kind === 'text')).toBe(false);
+    // Tool calls render as progress lines.
+    expect(h.stdout).toContain('🔧 bash');
+    expect(h.stdout).toContain('✓ bash');
+    // The profile directory is created under the native dsh home.
+    expect(existsSync(join(h.home, '.dsh', 'profiles', 'botmux'))).toBe(true);
+    // The legacy ~/.botmux/dsh path must not be created anymore.
+    expect(existsSync(join(h.home, '.botmux', 'dsh'))).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps the SDK usable without engine attestation when proof setup is unavailable', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-no-proof-'));
+    const blocker = join(home, 'not-a-directory');
+    writeFileSync(blocker, 'x');
+    // tsx also writes a cache under TMPDIR; disable only the loader cache so
+    // the real runner can reach the deliberately unavailable proof setup.
+    h = spawnRunner('happy', [], { TMPDIR: blocker, TSX_DISABLE_CACHE: '1' }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready without proof' }).catch(error => {
+      throw new Error(`${error}\nstdout:\n${h!.stdout}\nstderr:\n${h!.stderr}`);
+    });
+
+    const pid = h.child.pid!;
+    const runnerArgs = readFileSync(`/proc/${pid}/cmdline`, 'utf8').slice(0, -1).split('\0').slice(1);
+    expect(captureDshProcessIdentity(pid, readlinkSync(`/proc/${pid}/exe`), runnerArgs)).toBeUndefined();
+
+    h.child.stdin.write(makeFrame('无证明也要完成这一轮'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'final without proof' });
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')?.payload.content).toContain('你好，我是 dsh。');
+    expect(h.child.exitCode).toBeNull();
+  });
+
+  it('emits ordered CoT entries for reasoning without duplicating the final reply', async () => {
+    const finalText = 'cot 最终回复';
+    h = spawnRunner('reasoning', [], { FAKE_DSH_FINAL_TEXT: finalText });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('检查命令输出'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const markers = parseMarkers(h.stdout);
+    const cot = markers.filter(m => m.kind === 'cot');
+    expect(cot).toHaveLength(5);
+    for (const marker of cot) expect(marker.payload.entries).toHaveLength(1);
+    const entries = cot.flatMap(m => m.payload.entries);
+    expect(entries).toEqual([
+      { kind: 'thinking', text: '先确认命令' },
+      { kind: 'text', text: '先执行一下命令。' },
+      { kind: 'tool_call', id: 'call_cot_1', name: 'bash', args: '{"command":"echo cot-probe"}', subject: 'echo cot-probe' },
+      { kind: 'tool_result', id: 'call_cot_1', result: 'cot-probe\n' },
+      { kind: 'thinking', text: '输出已确认' },
+    ]);
+    expect(JSON.stringify(entries)).not.toContain(finalText);
+    const finals = markers.filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toBe(finalText);
+    expect(finals[0].payload.usage).toEqual({
+      inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, cacheCreateTokens: 0,
+    });
+    expect(h.stdout).toContain('🔧 bash {"command":"echo cot-probe"}');
+    expect(h.stdout).toContain('✓ bash');
+  });
+
+  it('passes the question bridge patch to the dsh profile launch', async () => {
+    h = spawnRunner('happy', ['--bridge-patch', '/tmp/botmux-bridge.yml']);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const argvEntry = readLog(h).find((entry: any) => Array.isArray(entry.argv));
+    expect(argvEntry?.argv[0]).toBe('--profile');
+    expect(argvEntry?.argv[1]).toBe('botmux');
+    expect(argvEntry?.argv).toContain('--patch=/tmp/botmux-bridge.yml');
+  });
+
+  it('fails fast when the dsh binary is missing', async () => {
+    h = spawnRunner('happy', ['--dsh-bin', '/nonexistent/dsh']);
+    const exitPromise = new Promise<number | null>(resolve => h!.child.on('exit', resolve));
+    const code = await exitPromise;
+
+    expect(code).toBe(1);
+    expect(h.stdout).not.toContain('dsh connected');
+    expect(h.stdout).not.toContain('›');
+  });
+
+  it('boots with a profile name and reads provider/model from settings.yaml', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', ['--dsh-profile', 'botmux'], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    // The profile directory is created and seeded with package.json + cordis.yml
+    // so `dsh --profile botmux` can start on a clean HOME.
+    const profileDir = join(home, '.dsh', 'profiles', 'botmux');
+    expect(existsSync(profileDir)).toBe(true);
+    const profilePkg = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
+    expect(profilePkg.dependencies['@deepseek-ai/dsh-tool-ask-user']).toBe('^0.1.1-rc.1');
+    const profilePatch = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8');
+    expect(profilePatch).toContain("id: tool-ask-user");
+    expect(profilePatch).toContain("name: '@deepseek-ai/dsh-tool-ask-user'");
+    expect(profilePatch.indexOf('id: tool-ask-user')).toBeLessThan(profilePatch.indexOf('id: sdk-jsonrpc-server'));
+
+    // initialize carries the provider + model from settings.yaml.
+    const entries = readLog(h);
+    const initEntry = entries.find((r: any) => r.initialize);
+    expect(initEntry.initialize.provider).toBe('super-relay');
+    expect(initEntry.initialize.model).toBe('model_hub/es1_orange_o48');
+  });
+
+  it('honors DSH_HOME for profiles, sessions and native settings', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-home-'));
+    const dshHome = join(home, 'custom-dsh-home');
+    mkdirSync(dshHome, { recursive: true });
+    writeFileSync(join(dshHome, 'settings.yaml'), SUPER_RELAY_SETTINGS, 'utf8');
+    h = spawnRunner('happy', ['--dsh-profile', 'botmux'], { DSH_HOME: dshHome }, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(existsSync(join(dshHome, 'profiles', 'botmux'))).toBe(true);
+    expect(existsSync(join(home, '.dsh', 'profiles', 'botmux'))).toBe(false);
+    const initEntry = readLog(h).find((r: any) => r.initialize);
+    expect(initEntry.initialize.provider).toBe('super-relay');
+  });
+
+  it('does not add the botmux-only ask tool to a custom profile', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', ['--dsh-profile', 'custom-profile'], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const profileDir = join(home, '.dsh', 'profiles', 'custom-profile');
+    const profilePkg = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
+    expect(profilePkg.dependencies['@deepseek-ai/dsh-tool-ask-user']).toBeUndefined();
+    const profilePatch = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8');
+    expect(profilePatch).not.toContain('id: tool-ask-user');
+  });
+
+  it('migrates a pre-ask-tool botmux profile so the model can ask questions', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    const profileDir = join(home, '.dsh', 'profiles', 'botmux');
+    mkdirSync(join(profileDir, 'node_modules'), { recursive: true });
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-botmux',
+      private: true,
+      dependencies: {
+        '@deepseek-ai/dsh-sdk-jsonrpc-server': '^0.1.1-rc.1',
+        '@deepseek-ai/dsh-sdk-protocol': '^0.1.1-rc.1',
+      },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }, null, 2) + '\n', 'utf8');
+    writeFileSync(join(profileDir, 'cordis.yml'), '[]\n', 'utf8');
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+      '# DSH profile: botmux (headless JSON-RPC server)',
+      '# Auto-generated by botmux. dsh-base provides the full plugin tree;',
+      '- insert:',
+      '    - id: sdk-jsonrpc-server',
+      "      name: '@deepseek-ai/dsh-sdk-jsonrpc-server'",
+      '',
+    ].join('\n'), 'utf8');
+
+    h = spawnRunner('happy', [], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const migratedPkg = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
+    expect(migratedPkg.dependencies['@deepseek-ai/dsh-tool-ask-user']).toBe('^0.1.1-rc.1');
+    const migratedPatch = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8');
+    expect(migratedPatch).toContain("id: tool-ask-user");
+    expect(migratedPatch).toContain("name: '@deepseek-ai/dsh-tool-ask-user'");
+    expect(migratedPatch.indexOf('id: tool-ask-user')).toBeLessThan(migratedPatch.indexOf('id: sdk-jsonrpc-server'));
+  });
+
+  it('keeps an ask-user version the user already set in the botmux profile', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    const profileDir = join(home, '.dsh', 'profiles', 'botmux');
+    mkdirSync(join(profileDir, 'node_modules', '@deepseek-ai', 'dsh-tool-ask-user'), { recursive: true });
+    writeFileSync(join(profileDir, 'node_modules', '@deepseek-ai', 'dsh-tool-ask-user', 'package.json'), '{}\n', 'utf8');
+    const pkgText = JSON.stringify({
+      name: 'dsh-profile-botmux',
+      private: true,
+      dependencies: {
+        '@deepseek-ai/dsh-sdk-jsonrpc-server': '^0.2.0-rc.2',
+        '@deepseek-ai/dsh-sdk-protocol': '^0.2.0-rc.2',
+        '@deepseek-ai/dsh-tool-ask-user': '^0.2.0-rc.2',
+      },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }, null, 2) + '\n';
+    writeFileSync(join(profileDir, 'package.json'), pkgText, 'utf8');
+    writeFileSync(join(profileDir, 'cordis.yml'), '[]\n', 'utf8');
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+      '# DSH profile: botmux (headless JSON-RPC server)',
+      '# Auto-generated by botmux. dsh-base provides the full plugin tree;',
+      '- insert:',
+      '    - id: tool-ask-user',
+      "      name: '@deepseek-ai/dsh-tool-ask-user'",
+      '    - id: sdk-jsonrpc-server',
+      "      name: '@deepseek-ai/dsh-sdk-jsonrpc-server'",
+      '',
+    ].join('\n'), 'utf8');
+
+    h = spawnRunner('happy', [], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(readFileSync(join(profileDir, 'package.json'), 'utf8')).toBe(pkgText);
+  });
+
+  it('injects the identity preamble only on the first turn (multi-turn)', async () => {
+    h = spawnRunner('happy');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('第一句'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 1, { label: 'first final' });
+    h.child.stdin.write(makeFrame('第二句'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 2, { label: 'second final' });
+
+    const prompts = readPrompts(h);
+    expect(prompts).toHaveLength(2);
+    const firstText = prompts[0].prompt.contentBlocks[0].text;
+    const secondText = prompts[1].prompt.contentBlocks[0].text;
+    expect(firstText).toContain('<botmux_identity>');
+    expect(firstText).toContain('TestBot');
+    expect(firstText).toContain('部署成功必须有实际观测依据');
+    expect(firstText).toContain('第一句');
+    expect(secondText).not.toContain('<botmux_identity>');
+    expect(secondText).toBe('第二句');
+  });
+
+  it('delivers a JSON-RPC error as a final message', async () => {
+    h = spawnRunner('error');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('触发错误'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('boom');
+  });
+
+  it('sends a diagnostic final when the agent produces no text', async () => {
+    h = spawnRunner('empty');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('只调工具'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('没有生成最终回复');
+    expect(final.payload.content).toContain('无法确认任务是否成功');
+    expect(h.stdout).toContain('sent a diagnostic reply');
+  });
+
+  it('takes only the last assistant message as the final text and accumulates usage', async () => {
+    h = spawnRunner('multi-step');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('多步任务'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    // The intermediate step text must not leak into the reply.
+    expect(final.payload.content).toBe('你好，我是 dsh。');
+    expect(final.payload.content).not.toContain('中间步骤');
+    // Per-model-call usage accumulates into a turn total.
+    expect(final.payload.usage).toEqual({
+      inputTokens: 150,
+      outputTokens: 50,
+      cacheReadTokens: 7,
+      cacheCreateTokens: 4,
+    });
+  });
+
+  it('surfaces a turn-level error in the final instead of an empty reply', async () => {
+    h = spawnRunner('turn-error');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('触发 turn 错误'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('Authentication Fails');
+  });
+
+  it('drops stale notifications that arrive before the inbox receipt', async () => {
+    h = spawnRunner('stale');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('有旧通知'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    // The stale assistant/message and idle must not settle or pollute this turn.
+    expect(final.payload.content).toBe('你好，我是 dsh。');
+    expect(final.payload.content).not.toContain('STALE');
+    expect(final.payload.usage).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheCreateTokens: 0 });
+  });
+
+  it('claims the receipt when notifications arrive before the JSON-RPC response', async () => {
+    h = spawnRunner('early-receipt');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('通知先到'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('你好，我是 dsh。');
+    // The fixture logs phase markers: notifications must precede the response.
+    // It logs the response phase only after sending the response, so the final
+    // marker can show up before that line is written.
+    await waitFor(() => readLog(h!).some((r: any) => r.phase === 'response'), { label: 'response phase logged' });
+    const phases = readLog(h).filter((r: any) => r.phase).map((r: any) => r.phase);
+    expect(phases).toEqual(['notifications', 'response']);
+  });
+
+  it('keeps the identity preamble for the retry after a rejected first prompt', async () => {
+    h = spawnRunner('retry');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('第一次'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 1, { label: 'error final' });
+    const errorFinal = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(errorFinal.payload.content).toContain('boom');
+
+    h.child.stdin.write(makeFrame('第二次'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 2, { label: 'success final' });
+
+    const prompts = readPrompts(h);
+    expect(prompts).toHaveLength(2);
+    // The first prompt was rejected, so the second one is still the first
+    // EXECUTED turn and must carry the identity preamble.
+    expect(prompts[1].prompt.contentBlocks[0].text).toContain('<botmux_identity>');
+    expect(prompts[1].prompt.contentBlocks[0].text).toContain('第二次');
+  });
+
+  it('rejects a prompt ACK without a message id instead of waiting for the turn watchdog', async () => {
+    h = spawnRunner('bad-prompt-ack', ['--turn-timeout-ms', '10000']);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('第一次'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 1, {
+      timeout: 3000,
+      label: 'protocol error final',
+    });
+    const errorFinal = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(errorFinal.payload.content).toContain('session/prompt returned no message id');
+
+    h.child.stdin.write(makeFrame('第二次'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 2, { label: 'success final' });
+
+    const prompts = readPrompts(h);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].prompt.contentBlocks[0].text).toContain('<botmux_identity>');
+    expect(prompts[1].prompt.contentBlocks[0].text).toContain('第二次');
+  });
+
+  it('rejects an initialize response without a server identity', async () => {
+    h = spawnRunner('bad-initialize');
+    const exitPromise = new Promise<number | null>(resolve => h!.child.on('exit', resolve));
+    const code = await exitPromise;
+
+    expect(code).toBe(1);
+    expect(h.stderr).toContain('initialize returned no server identity');
+    expect(h.stdout).not.toContain('dsh connected');
+    expect(h.stdout).not.toContain('›');
+  });
+
+  it('retries initialize while a plugin provider has not registered its model yet', async () => {
+    h = spawnRunner('model-not-ready');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(h.stdout).toContain('dsh connected');
+    expect(readLog(h).filter((r: any) => r.initialize)).toHaveLength(3);
+  }, 30_000);
+
+  it('fails at once on any other initialize error', async () => {
+    h = spawnRunner('initialize-error');
+    const code = await new Promise<number | null>(resolve => h!.child.on('exit', resolve));
+
+    expect(code).toBe(1);
+    expect(h.stderr).toContain('boom');
+    expect(readLog(h).filter((r: any) => r.initialize)).toHaveLength(1);
+  });
+
+  it('reaps a wedged turn with the watchdog and exits for restart', async () => {
+    h = spawnRunner('hang', ['--turn-timeout-ms', '500']);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const exitPromise = new Promise<number | null>(resolve => h!.child.on('exit', resolve));
+    h.child.stdin.write(makeFrame('卡住了'));
+    const code = await exitPromise;
+    expect(code).toBe(1);
+
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('timed out');
+  }, 30_000);
+
+  it('does not arm a watchdog when the turn timeout is not configured', async () => {
+    h = spawnRunner('hang');
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('等待外部部署'));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 750));
+
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toHaveLength(0);
+    expect(h.child.exitCode).toBeNull();
+  }, 30_000);
+
+  it('keeps an active turn alive while its correlated tools make progress', async () => {
+    h = spawnRunner('progressive', ['--turn-timeout-ms', '300']);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    h.child.stdin.write(makeFrame('long-running task'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+
+    const finals = parseMarkers(h.stdout).filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toContain('你好，我是 dsh。');
+    expect(h.child.exitCode).toBeNull();
+  }, 30_000);
+
+  it('still terminates a turn that emits progress forever', async () => {
+    // Progress arrives every 90ms; the 1s idle window leaves room for a loaded
+    // host's scheduling gaps, so only the 4s hard limit can end this turn.
+    h = spawnRunner('endless-progress', ['--turn-timeout-ms', '1000']);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const exitPromise = new Promise<number | null>(resolve => h!.child.on('close', code => resolve(code)));
+    h.child.stdin.write(makeFrame('never-ending task'));
+    expect(await exitPromise).toBe(1);
+
+    const finals = parseMarkers(h.stdout).filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toContain('hard limit');
+  }, 30_000);
+
+  it('a watchdog that fires before the runtime accepts the prompt ends the turn with a final and recycles (no crash)', async () => {
+    // The runtime has not ACKed the prompt when the 300ms idle watchdog fires
+    // (a loaded host). That rejected turn must neither surface as an unhandled
+    // rejection (exit 1, no reply) nor wait for an ACK that may never come:
+    // here it would only arrive after the test's own timeout.
+    h = spawnRunner('endless-progress', ['--turn-timeout-ms', '300'], { FAKE_DSH_PROMPT_ACK_DELAY_MS: '60000' });
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const closed = new Promise<number | null>(resolve => h!.child.on('close', code => resolve(code)));
+    h.child.stdin.write(makeFrame('slow to accept'));
+    expect(await closed).toBe(1);
+
+    const finals = parseMarkers(h.stdout).filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toContain('timed out after 300ms');
+    expect(h.stderr).not.toMatch(/unhandled|Unhandled/);
+  }, 30_000);
+
+  it('does not extend the watchdog for notifications without this turn receipt', async () => {
+    h = spawnRunner('unclaimed-progress', ['--turn-timeout-ms', '300']);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const exitPromise = new Promise<number | null>(resolve => h!.child.on('exit', resolve));
+    h.child.stdin.write(makeFrame('unclaimed events'));
+    expect(await exitPromise).toBe(1);
+
+    const finals = parseMarkers(h.stdout).filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toContain('timed out after 300ms');
+    expect(finals[0].payload.content).not.toContain('hard limit');
+  }, 30_000);
+
+  // -------------------------------------------------------------------------
+  // Native ~/.dsh config (settings.yaml + .credentials.yaml)
+  // -------------------------------------------------------------------------
+
+  it('reads pi-ai provider/model from ~/.dsh/settings.yaml for the initialize RPC', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS, 'SUPER_RELAY_API_KEY: test-key-123\n');
+    h = spawnRunner('happy', [], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    // The profile directory is created under the native dsh home.
+    expect(existsSync(join(home, '.dsh', 'profiles', 'botmux'))).toBe(true);
+    // No legacy ~/.botmux/dsh.
+    expect(existsSync(join(home, '.botmux', 'dsh'))).toBe(false);
+
+    // initialize carries the provider + model from settings.yaml.
+    const entries = readLog(h);
+    const initEntry = entries.find((r: any) => r.initialize);
+    expect(initEntry.initialize.provider).toBe('super-relay');
+    expect(initEntry.initialize.model).toBe('model_hub/es1_orange_o48');
+
+    h.child.stdin.write(makeFrame('你好'));
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+  });
+
+  it('passes versioned credential refs to the dsh child without exposing records', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS, `
+version: 1
+refs:
+  SUPER_RELAY_API_KEY: cred-from-versioned-file
+records:
+  llm-pi-ai/super-relay:
+    kind: grant
+    payload:
+      access: must-not-be-an-env-value
+`);
+    h = spawnRunner('happy', [], {
+      SUPER_RELAY_API_KEY: undefined,
+      FAKE_DSH_EXPECT_ENV_JSON: JSON.stringify({ SUPER_RELAY_API_KEY: 'cred-from-versioned-file' }),
+      FAKE_DSH_EXPECT_ABSENT_ENV: 'records',
+    }, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(existsSync(join(home, '.dsh', 'profiles', 'botmux'))).toBe(true);
+  });
+
+  it('retains support for pre-release flat credential files', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS, 'SUPER_RELAY_API_KEY: cred-from-flat-file\n');
+    h = spawnRunner('happy', [], {
+      SUPER_RELAY_API_KEY: undefined,
+      FAKE_DSH_EXPECT_ENV_JSON: JSON.stringify({ SUPER_RELAY_API_KEY: 'cred-from-flat-file' }),
+    }, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+  });
+
+  it('parses flat credential files with YAML comments through the bundled parser', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS, 'SUPER_RELAY_API_KEY: cred-from-flat-file  # production key\n');
+    h = spawnRunner('happy', [], {
+      SUPER_RELAY_API_KEY: undefined,
+      FAKE_DSH_EXPECT_ENV_JSON: JSON.stringify({ SUPER_RELAY_API_KEY: 'cred-from-flat-file' }),
+    }, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+  });
+
+  // 源码结构护栏(K1)：`bun build --compile` 只打包能静态解析的依赖；经 createRequire 得到的
+  // `req('yaml')` 在编译态单文件二进制里解析不到，曾因此退回手写 fallback 解析器。源码态
+  // node_modules 在盘上照样能跑，行为测试测不出来。来历：#1220 改回静态 import，并在编译态二进制
+  // 实测凭据解析。
+  it('keeps yaml as a static import so bun --compile bundles the real parser', () => {
+    const source = readFileSync(RUNNER_PATH, 'utf8');
+    expect(source).toMatch(/^import\s[^;]*\bfrom\s+['"]yaml['"]/m);
+    expect(source).not.toMatch(/\b(?:req|require)\(\s*['"]yaml['"]\s*\)/);
+  });
+
+  it('lets ambient credentials override the versioned credential file', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS, `
+version: 1
+refs:
+  SUPER_RELAY_API_KEY: cred-from-file
+  EMPTY_CREDENTIAL: ''
+`);
+    h = spawnRunner('happy', [], {
+      SUPER_RELAY_API_KEY: 'cred-from-environment',
+      FAKE_DSH_EXPECT_ENV_JSON: JSON.stringify({ SUPER_RELAY_API_KEY: 'cred-from-environment' }),
+      FAKE_DSH_EXPECT_ABSENT_ENV: 'EMPTY_CREDENTIAL',
+    }, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+  });
+
+  it('lets --model argv override the settings.yaml model', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', ['--model', 'custom-model'], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const entries = readLog(h);
+    const initEntry = entries.find((r: any) => r.initialize);
+    expect(initEntry.initialize.model).toBe('custom-model');
+    expect(initEntry.initialize.provider).toBe('super-relay');
+  });
+
+  it('falls back to deepseek-official provider when settings.yaml is missing agent-default-model', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, `
+llm-pi-ai:
+  providers:
+    super-relay:
+      apiKeyEnv: SUPER_RELAY_API_KEY
+`);
+    h = spawnRunner('happy', [], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const entries = readLog(h);
+    const initEntry = entries.find((r: any) => r.initialize);
+    expect(initEntry.initialize.provider).toBe('deepseek-official');
+    expect(initEntry.initialize.model).toBe('deepseek-v4-flash');
+  });
+
+  it('passes the provider from settings.yaml to the initialize RPC even when it is not in llm-pi-ai.providers', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, `
+llm-pi-ai:
+  providers:
+    other-provider:
+      apiKeyEnv: OTHER_KEY
+agent-default-model:
+  provider: super-relay
+  model: some-model
+`);
+    h = spawnRunner('happy', [], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const entries = readLog(h);
+    const initEntry = entries.find((r: any) => r.initialize);
+    // The runner no longer validates provider against llm-pi-ai.providers —
+    // the dsh --profile CLI handles plugin composition independently.
+    expect(initEntry.initialize.provider).toBe('super-relay');
+    expect(initEntry.initialize.model).toBe('some-model');
+  });
+
+  it('passes deepseek-official provider/model from settings.yaml to the initialize RPC', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
+    writeNativeDshConfig(home, `
+agent-default-model:
+  provider: deepseek-official
+  model: deepseek-v4-pro
+`);
+    h = spawnRunner('happy', [], {}, home);
+    await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    const entries = readLog(h);
+    const initEntry = entries.find((r: any) => r.initialize);
+    expect(initEntry.initialize.provider).toBe('deepseek-official');
+    expect(initEntry.initialize.model).toBe('deepseek-v4-pro');
+  });
+
+  it('uses the composed profile model after legacy settings have been imported', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    mkdirSync(join(home, '.dsh'), { recursive: true });
+    writeFileSync(join(home, '.dsh', 'settings.yaml.imported'), SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: PROFILE_MODEL }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(readLog(h).find(entry => entry.initialize)?.initialize).toMatchObject({
+      provider: 'flatkey', model: 'deepseek-v4-1-flash-1017',
+    });
+    h.child.stdin.write(makeFrame('你好'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+    expect(h.stdout + h.stderr).not.toContain('config-secret-must-not-be-logged');
+    const diagnostic = h.stderr.split('\n').find(line => line.startsWith('[botmux:dsh] {'))!;
+    expect(JSON.parse(diagnostic.slice('[botmux:dsh] '.length))).toEqual({
+      profile: 'botmux', provider: 'flatkey', model: 'deepseek-v4-1-flash-1017',
+      providerSource: 'profile', modelSource: 'profile',
+    });
+  });
+
+  it.each([undefined, 'explicit-model'])('preserves pending legacy settings with model override %s', async model => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', model ? ['--model', model] : [], { FAKE_DSH_CONFIG: PROFILE_MODEL }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(readLog(h).find(entry => entry.initialize)?.initialize).toMatchObject({
+      provider: 'super-relay', model: model ?? 'model_hub/es1_orange_o48',
+    });
+  });
+
+  it('queries and launches the same profile, patch, cwd and environment', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    h = spawnRunner('happy', [
+      '--dsh-profile', 'custom-profile', '--bridge-patch', './overlay with spaces.yml',
+      '--turn-timeout-ms', '10000',
+    ], { DSH_HOME: join(home, 'custom-dsh'), FAKE_DSH_CONFIG: PROFILE_MODEL }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const entries = readLog(h);
+    const launch = entries.find(entry => entry.argv);
+    expect(launch).toMatchObject({
+      argv: ['--profile', 'custom-profile', '--patch=./overlay with spaces.yml'],
+      cwd: realpathSync(home), dshHome: join(home, 'custom-dsh'),
+      sessionRoot: join(home, 'custom-dsh', 'sessions', 'botmux', 'test-session'),
+      askTimeout: '5000',
+    });
+    expect(entries.find(entry => entry.dump)?.dump).toEqual({
+      ...launch, argv: [...launch.argv, '--dump-config'],
+    });
+  });
+
+  it('uses profile fields that are absent from pending legacy settings', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    writeNativeDshConfig(home, 'agent-default-model:\n  model: saved-model\n');
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: PROFILE_MODEL }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(readLog(h).find(entry => entry.initialize)?.initialize).toMatchObject({
+      provider: 'flatkey', model: 'saved-model',
+    });
+  });
+
+  it.each(['', 'null'])('uses profile settings when the legacy document is empty (%j)', async settings => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    writeNativeDshConfig(home, settings);
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: PROFILE_MODEL }, home);
+    await waitFor(() => h!.stdout.includes('›') || h!.child.exitCode !== null, { label: 'configuration result' });
+    expect(readLog(h).find(entry => entry.initialize)?.initialize).toMatchObject({
+      provider: 'flatkey', model: 'deepseek-v4-1-flash-1017',
+    });
+  });
+
+  it.each(['group: true', 'name: cordis:group', 'name: "@deepseek-ai/cordis-plugin-group"'])('reads default model settings through nested groups (%s)', async group => {
+    const config = `
+- id: outer-group
+  ${group}
+  config:
+    - id: inner-group
+      group: true
+      config:
+        - id: agent-default-model
+          config:
+            provider: nested-provider
+            model: nested-model
+- id: unrelated-plugin
+  config:
+    - id: agent-default-model
+      config:
+        provider: not-a-plugin-entry
+        model: not-a-model
+- id: empty-group
+  name: cordis:group
+`;
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: config });
+    await waitFor(() => h!.stdout.includes('›') || h!.child.exitCode !== null, { label: 'configuration result' });
+
+    expect(readLog(h).find(entry => entry.initialize)?.initialize).toMatchObject({
+      provider: 'nested-provider', model: 'nested-model',
+    });
+  });
+
+  it.each(['true', '!!js process.env.DISABLED'])('rejects a default model inside a group with disabled=%s', async disabled => {
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: `
+- id: model-group
+  group: true
+  disabled: ${disabled}
+  config:
+${PROFILE_MODEL.trim().split('\n').map(line => `    ${line}`).join('\n')}
+` });
+    await waitFor(() => h!.child.exitCode !== null || h!.stdout.includes('›'), { label: 'group configuration result' });
+    expect(h.child.exitCode).toBe(1);
+    expect(readLog(h).some(entry => entry.initialize || entry.argv)).toBe(false);
+  });
+
+  it('rejects duplicate default models across group boundaries', async () => {
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: `${PROFILE_MODEL}
+- id: model-group
+  group: true
+  config:
+${PROFILE_MODEL.trim().split('\n').map(line => `    ${line}`).join('\n')}
+` });
+    await waitFor(() => h!.child.exitCode !== null || h!.stdout.includes('›'), { label: 'duplicate configuration result' });
+    expect(h.child.exitCode).toBe(1);
+    expect(readLog(h).some(entry => entry.initialize || entry.argv)).toBe(false);
+  });
+
+  it.each<[NodeJS.ProcessEnv, string]>([
+    [{ FAKE_DSH_CONFIG_ERROR: 'query-secret-must-not-be-logged', FAKE_DSH_CONFIG: PROFILE_MODEL }, 'dsh --dump-config failed (exit 2)'],
+    [{ FAKE_DSH_CONFIG: 'not-an-entry-list' }, 'expected a literal YAML entry list'],
+    [{ FAKE_DSH_CONFIG: '- config: [yaml-secret-must-not-be-logged' }, 'invalid YAML'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('provider: flatkey', 'provider: !!js process.env.PROVIDER') }, 'agent-default-model.provider must be'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('model: deepseek-v4-1-flash-1017', 'model: !!js process.env.MODEL') }, 'agent-default-model.model must be'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('provider: flatkey', 'provider: ""') }, 'agent-default-model.provider must be'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('provider: flatkey', 'provider: 42') }, 'agent-default-model.provider must be'],
+    [{ FAKE_DSH_CONFIG: '- id: agent-default-model\n  config: !!js process.env.MODEL_CONFIG' }, 'agent-default-model.config must be a literal mapping'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('    provider: flatkey', '    __jsExpr: process.env.MODEL_CONFIG\n    provider: flatkey') }, 'agent-default-model.config must be a literal mapping'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('  name:', '  disabled: true\n  name:') }, 'agent-default-model or its group is disabled'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('  name:', '  disabled: !!js process.env.DISABLED\n  name:') }, 'agent-default-model or its group is disabled'],
+    [{ FAKE_DSH_CONFIG: PROFILE_MODEL + PROFILE_MODEL }, 'duplicate agent-default-model entries'],
+  ])('fails before SDK initialization when the profile cannot be resolved: %j', async (env, reason) => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', [], env, home);
+    await waitFor(() => h!.child.exitCode !== null, { label: 'configuration failure' });
+
+    expect(h.child.exitCode).toBe(1);
+    expect(readLog(h).some(entry => entry.initialize || entry.argv)).toBe(false);
+    expect(h.stdout + h.stderr).not.toContain('secret-must-not-be-logged');
+    expect(h.stdout + h.stderr).toContain(reason);
+  });
+
+  it('prints a command that reproduces the failed configuration query', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    h = spawnRunner('happy', ['--dsh-profile', 'custom-profile', '--bridge-patch', `${home}/it's overlay.yml`], {
+      DSH_HOME: join(home, 'custom dsh'), FAKE_DSH_CONFIG_ERROR: 'query failed',
+    }, home);
+    await waitFor(() => h!.child.exitCode !== null, { label: 'configuration failure' });
+    const command = /run this to see the error: (.+)/.exec(h.stderr)?.[1];
+    expect(command).toBeDefined();
+
+    // Without the runner's DSH_HOME, the printed command must carry everything itself.
+    const { DSH_HOME: _, ...ambient } = process.env;
+    const rerunLog = join(home, 'rerun.jsonl');
+    spawnSync('sh', ['-c', command!], { cwd: tmpdir(), env: { ...ambient, FAKE_DSH_LOG: rerunLog } });
+    const { argv, dshHome } = readLog(h).find(entry => entry.dump).dump;
+    expect(readJsonLines(rerunLog).find(entry => entry.dump)?.dump).toMatchObject({ argv, dshHome });
+  });
+});

@@ -1,0 +1,82 @@
+/**
+ * Working-directory path helpers, kept dependency-light so the CLI entrypoint
+ * can import them without dragging in the daemon graph (worker-pool, PTY, …).
+ */
+import { existsSync, statSync, mkdirSync, realpathSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { t, type Locale } from '../i18n/index.js';
+import { expandHomePath } from '../utils/working-dir.js';
+
+/** `~` / `~/x` / `~x` → under the home dir (delegates to utils/working-dir's
+ *  expandHomePath; this is the name the daemon-side callers import). A
+ *  call-time wrapper, not a `const` alias, so a partial mock of the source
+ *  module cannot break this module's load. */
+export function expandHome(p: string): string {
+  return expandHomePath(p);
+}
+
+/**
+ * Validate a user-supplied path for `/cd` and `/oncall bind`. Trust model is
+ * "owner explicitly chose a directory" — the daemon already runs CLI prompts
+ * with full filesystem access, so an allowlist would be theater. We only do
+ * the typo guards: exists and is a directory.
+ *
+ * Auto-create is opt-in (`opts.autoCreate`): only commands where the owner is
+ * explicitly typing a fresh path right now (`/cd`, `/oncall bind`) pass it —
+ * a missing path gets `mkdir -p` and `created: true` so the caller can tell
+ * the user. Every other call site (stored/derived paths at trigger time,
+ * dashboard writes, repo cards) keeps the exists-check as its typo guard —
+ * silently materializing an empty dir there would mask a stale or mistyped
+ * path instead of surfacing it.
+ */
+export function validateWorkingDir(
+  input: string,
+  locale?: Locale,
+  opts?: { autoCreate?: boolean },
+): { ok: true; resolvedPath: string; created?: boolean } | { ok: false; error: string; path: string } {
+  const resolvedPath = resolve(expandHome(input));
+  if (!existsSync(resolvedPath)) {
+    if (!opts?.autoCreate) {
+      return { ok: false, path: resolvedPath, error: t('cmd.cd.dir_not_exist', { path: resolvedPath }, locale) };
+    }
+    try {
+      mkdirSync(resolvedPath, { recursive: true });
+      return { ok: true, resolvedPath, created: true };
+    } catch (e: any) {
+      return { ok: false, path: resolvedPath, error: t('cmd.cd.cannot_create', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
+    }
+  }
+  let isDir = false;
+  try { isDir = statSync(resolvedPath).isDirectory(); } catch (e: any) {
+    return { ok: false, path: resolvedPath, error: t('cmd.cd.cannot_read', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
+  }
+  if (!isDir) {
+    return { ok: false, path: resolvedPath, error: t('cmd.cd.not_a_directory', { path: resolvedPath }, locale) };
+  }
+  return { ok: true, resolvedPath };
+}
+
+/**
+ * Resolve a caller-chosen directory against an admin-configured root: the
+ * core-only `options.connectorWorkingDirectory` and a webhook's `workingDir`
+ * under the connector's `target.workingDirRoot`. Neither caller is trusted with
+ * the directory itself, so this containment check is the only thing standing
+ * between a caller and an arbitrary directory: the root and the candidate are
+ * both resolved with realpath (symlinks followed) and the candidate must be the
+ * root itself or lie below it. Returns the directory to run in, or undefined
+ * when the candidate does not exist, escapes the root, or is not a usable
+ * directory.
+ */
+export function resolveNativeGatewayWorkingDirectory(root: string, candidate: string, locale?: Locale): string | undefined {
+  try {
+    const realRoot = realpathSync(root);
+    const realCandidate = realpathSync(candidate);
+    const fromRoot = relative(realRoot, realCandidate);
+    const escapesRoot = fromRoot === '..' || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot);
+    if (escapesRoot) return undefined;
+    const validated = validateWorkingDir(realCandidate, locale);
+    return validated.ok ? validated.resolvedPath : undefined;
+  } catch {
+    return undefined;
+  }
+}

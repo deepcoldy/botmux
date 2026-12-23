@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "declaration": true,
+    "declarationMap": false,
+    "emitDeclarationOnly": true,
+    "noCheck": false,
+    "noEmit": false,
+    "outDir": "./dist/types",
+    "rootDir": "../..",
+    "sourceMap": false,
+    "tsBuildInfoFile": "./dist/native-gateway-sdk.tsbuildinfo"
+  },
+  "include": ["src/**/*.ts"]
+}

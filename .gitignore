@@ -1,0 +1,62 @@
+node_modules
+.worktrees/
+.pnpm-store/
+dist/
+# 编译版单文件二进制（bun build --compile，每个 ~170MB）。CI 与发版都往这里写，
+# `bun run use:here --binary` 也默认在这里找 host-arch 产物。
+dist-bin/
+# Per-run Bun test duration checkpoints and merged CI artifacts.
+/artifacts/bun-shard-*.json
+/artifacts/bun-shards/
+/artifacts/busy-input-16/
+packages/workflow-core/dist/
+packages/workflow-core/.packs/
+data/
+log/
+.DS_Store
+.idea/
+*.tsbuildinfo
+.env
+.npmrc
+docs/superpowers/
+docs/specs/
+storageState.json
+midscene_run/
+.midscene/
+.codex
+.claude/
+.codegraph/
+.antigravitycli/
+.cjadk/
+.trae/
+# magic / 妙笔发布 token 与 app 映射（含密钥，绝不提交）
+.magic-token
+.magic-apps.json
+docs-site/.magic-token
+
+# Playwright MCP verification artifacts
+.playwright-mcp/
+dashboard-substitute*.png
+
+# Desktop packaging generated raster assets
+build/icon.png
+src/desktop/assets/*.png
+
+# 内网独立仓 / 网关配置：各自有独立 git 仓，含内网部署信息，
+# 绝不并入这个公开仓。防 `git add .` 误提交。
+# 必须用 `/` 锚定到仓库根：不锚定的 `platform/` 会连 `src/platform/`（隧道绑定、
+# 设备注册这些正经源码）一起吃掉——已跟踪的文件不受影响，但**新增**文件会被
+# 静默忽略，`git add` 只报一行提示，很容易漏提交。
+/platform/
+/mcp-gateway/
+.gdpa
+
+# OMO 计划产物（.omo/ 计划、草稿、证据），绝不提交
+.omo/
+# no-mistakes 评测代理产物（coverage/profile、stdout/stderr、manifest），本地留存
+.no-mistakes/
+test-bots.json
+
+# tmux 客户端调试日志（曾被误提交）
+tmux-client-*.log
+build/native-desktop/

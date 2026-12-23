@@ -1,0 +1,131 @@
+[
+  {
+    "name": "scalar CAST conversion",
+    "error": "Code: 6. DB::Exception: Cannot parse string 'SYNTH_CAST_VALUE' as Int32 while executing CAST(sample_value, Int32)",
+    "absent": [
+      "SYNTH_CAST_VALUE"
+    ]
+  },
+  {
+    "name": "custom throwIf unquoted",
+    "error": "Code: 395. DB::Exception: SYNTH_THROW_MESSAGE while executing throwIf(sample_flag)",
+    "absent": [
+      "SYNTH_THROW_MESSAGE"
+    ]
+  },
+  {
+    "name": "custom Unicode throwIf",
+    "error": "DB::Exception: 合成中文隐私值甲 while executing throwIf(sample_flag)",
+    "absent": [
+      "合成中文隐私值甲"
+    ]
+  },
+  {
+    "name": "parseDateTime unquoted",
+    "error": "Cannot parse input: SYNTH_DATE_VALUE while executing parseDateTime(sample_value)",
+    "absent": [
+      "SYNTH_DATE_VALUE"
+    ]
+  },
+  {
+    "name": "toDate numeric datetime",
+    "error": "Cannot parse input: 2099-07-19T12:34:56Z while executing toDate(sample_value)",
+    "absent": [
+      "2099",
+      "07-19",
+      "12:34:56"
+    ]
+  },
+  {
+    "name": "IN numeric literal echo",
+    "error": "Cannot compare sample_amount String with Float64 value 31.75 in (31.75, 42)",
+    "absent": [
+      "31.75",
+      "42"
+    ]
+  },
+  {
+    "name": "comparison and new type diagnostic",
+    "error": "There is no supertype for types String, Float64 because some of them are String and some of them are not",
+    "absent": []
+  },
+  {
+    "name": "three quote styles",
+    "error": "Cannot parse 'SYNTH_SINGLE' with \"SYNTH_DOUBLE\" and `SYNTH_BACKTICK`",
+    "absent": [
+      "SYNTH_SINGLE",
+      "SYNTH_DOUBLE",
+      "SYNTH_BACKTICK"
+    ]
+  },
+  {
+    "name": "numeric hex and UUID",
+    "error": "Cannot parse 0xdecafbad abcdef0123456789 12345678-1234-4234-8234-123456789abc -31.75e+2",
+    "absent": [
+      "decafbad",
+      "abcdef0123456789",
+      "12345678",
+      "31.75"
+    ]
+  },
+  {
+    "name": "first sentence and stack",
+    "error": "Cannot parse input. SYNTH_SECOND_SENTENCE Stack trace: SYNTH_STACK\nSYNTH_NEWLINE",
+    "absent": [
+      "SYNTH_SECOND_SENTENCE",
+      "Stack",
+      "SYNTH_STACK",
+      "SYNTH_NEWLINE"
+    ]
+  },
+  {
+    "name": "SQL literal is not an identifier",
+    "error": "Cannot parse SYNTH_LITERAL_WORD SYNTH_COMMENT_WORD SYNTH_BLOCK_WORD at sample_value",
+    "absent": [
+      "SYNTH_LITERAL_WORD",
+      "SYNTH_COMMENT_WORD",
+      "SYNTH_BLOCK_WORD"
+    ]
+  },
+  {
+    "name": "nested comment and dollar literal",
+    "error": "Cannot parse SYNTH_NESTED SYNTH_DOLLAR at sample_value",
+    "absent": [
+      "SYNTH_NESTED",
+      "SYNTH_DOLLAR"
+    ]
+  },
+  {
+    "name": "current SQL context only",
+    "error": "Unknown identifier previous_field while executing current_field",
+    "absent": [
+      "previous_field"
+    ]
+  },
+  {
+    "name": "unterminated escaped quote",
+    "error": "Cannot parse 'SYNTH_UNCLOSED\\'STILL_PRIVATE",
+    "absent": [
+      "SYNTH_UNCLOSED",
+      "STILL_PRIVATE"
+    ]
+  },
+  {
+    "name": "numeric sentence ending",
+    "error": "Cannot parse 7. String SYNTH_NEXT_SENTENCE",
+    "absent": [
+      "7",
+      "String",
+      "SYNTH_NEXT_SENTENCE"
+    ]
+  },
+  {
+    "name": "Unicode sentence ending",
+    "error": "合成值。String SYNTH_NEXT_SENTENCE",
+    "absent": [
+      "合成值",
+      "String",
+      "SYNTH_NEXT_SENTENCE"
+    ]
+  }
+]
