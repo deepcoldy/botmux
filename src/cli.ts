@@ -292,7 +292,7 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
@@ -18784,6 +18784,7 @@ async function cmdSend(
                 sessionId: sid,
                 cliId,
                 planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
