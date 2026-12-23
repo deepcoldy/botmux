@@ -121,6 +121,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   dispatchProtocolApplicationContext: async () => '',
   secretaryV2ApplicationContext: async () => '',
   buildTopicThreadContext: () => '',
+  groupContextReadPolicy: () => 'strict',
   zeroPromptTaskContent: (text: string) => text,
   tr: (key: string) => key,
   localeForBot: () => 'zh-CN',
