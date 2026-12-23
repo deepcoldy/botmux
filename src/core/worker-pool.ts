@@ -239,6 +239,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { triggerEnvDigest } from '../services/trigger-env.js';
 import { mayRestoreWriteAdmission } from '../adapters/backend/destroy-result.js';
 import { config } from '../config.js';
+import { unifiedBinding } from '../secretary-v2/unified.js';
 import { archiveUndeliveredReply, shellQuoteDisplayDir } from '../services/undelivered-reply-archive.js';
 import { readGlobalConfig, readSessionTempConfig, configuredProtectedMcpEnvKeys } from '../global-config.js';
 import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
@@ -27350,6 +27351,7 @@ function sendWorkerInputUnmetered(
   // Preserve the bot queue marker on followed replies. Their continuation
   // independently forces serial delivery and still excludes bot type-ahead.
   const explicitSerialInput = !!opts.queueAfterActiveTurn
+    || (ds.chatType === 'p2p' && unifiedBinding(config.session.dataDir, ds.larkAppId)?.dmChatId === ds.chatId)
     || !!opts.trustedCaller?.taskContinuation
     || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
   const activeTurnQueue = shouldQueueAfterActiveTurn(ds, {
