@@ -3712,6 +3712,7 @@ function applyCompanionOptions(argv: string[]): void {
 }
 
 let watchdogStart = false;
+let persistentAutostartEpoch: number | undefined;
 
 async function cmdStart(): Promise<void> {
   // Snapshot the macOS autostart launch-target epoch at the earliest possible
@@ -3720,7 +3721,7 @@ async function cmdStart(): Promise<void> {
   // the epoch in that window. The claim must predate that advancement, or the
   // stale-epoch guard reads the already-new epoch and cannot tell this in-flight
   // start apart from the newer writer (same-version/dev overlap regression).
-  const autostartClaimEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  const autostartClaimEpoch = persistentAutostartEpoch ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
   // FIRST STATEMENT, before any await or dependency probe: those run as child
   // processes and would inherit the marker. See consumeAutostartUnitMarker.
   const bootHookStart = consumeAutostartUnitMarker();
@@ -4250,7 +4251,7 @@ async function cmdRestart(): Promise<void> {
   // verification and the restart/health-gate below can outlast a newer
   // upgrade+refresh. A late read would observe the advanced epoch and disable
   // the stale-epoch guard for this in-flight same-version/dev restart.
-  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  const restartAutostartEpoch = persistentAutostartEpoch ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
   const allowEmpty = process.argv.includes('--allow-empty');
   applyCompanionOptions(process.argv.slice(3));
   const { refreshPersistedEnv, readFailureFallback } = prepareRestartDriverContext();
@@ -5079,6 +5080,19 @@ async function runFleetMutationCommand(command: FleetCommand, run: () => Promise
   }
 }
 
+async function runPersistentFleetCommand(run: () => Promise<void>): Promise<void> {
+  // Capture before copying or re-exec. A carried epoch can only make the
+  // autostart guard stricter; an injected future value cannot advance it.
+  const current = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  const carried = Number(process.env.BOTMUX_PERSISTENT_CLAIM_EPOCH);
+  delete process.env.BOTMUX_PERSISTENT_CLAIM_EPOCH;
+  persistentAutostartEpoch = Number.isSafeInteger(carried) && carried >= 0 ? Math.min(current, carried) : current;
+  const { runFromPersistentRuntime } = await import('./cli/deployment-command.js');
+  const code = await runFromPersistentRuntime(join(PKG_ROOT, 'dist', 'cli.js'), process.argv.slice(2), { claimEpoch: persistentAutostartEpoch });
+  if (code === null) await run();
+  else process.exitCode = code;
+}
+
 async function cmdStatus(): Promise<void> {
   const sandbox = detectSandboxContext();
   if (sandbox.hostProcessesHidden) {
@@ -5111,6 +5125,9 @@ async function cmdStatus(): Promise<void> {
     return;
   }
   console.log(formatSupervisorStatusHeader(status));
+  if (status.runtimeFiles?.status === 'missing') {
+    console.error('❌ 运行文件缺失，现有进程存活但新会话无法启动：' + status.runtimeFiles.paths.join(', '));
+  }
   if (status.rows.length === 0) {
     console.log('  （无已配置机器人）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
@@ -27329,7 +27346,7 @@ switch (command) {
     }
     break;
   }
-  case 'start':   await runFleetMutationCommand('start', cmdStart); break;
+  case 'start':   await runFleetMutationCommand('start', () => runPersistentFleetCommand(cmdStart)); break;
   case '__watchdog': await cmdWatchdog(); break;
   case 'serve':   await cmdServe(process.argv.slice(3)); break;
   case 'dingtalk':
@@ -27366,7 +27383,7 @@ switch (command) {
   case 'start-bot': await runFleetMutationCommand('start-bot', () => cmdStartBot(process.argv.slice(3))); break;
   case 'stop-bot': await runFleetMutationCommand('stop-bot', () => cmdStopBot(process.argv.slice(3))); break;
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
-  case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
+  case 'restart': await runFleetMutationCommand('restart', () => runPersistentFleetCommand(cmdRestart)); break;
   case 'logs':    await cmdLogs(); break;
   case 'bytedcli-audit': {
     const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');

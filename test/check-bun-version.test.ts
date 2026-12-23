@@ -74,7 +74,7 @@ describe('wiring', () => {
 
   it('the compile script checks too (CI and docs call it directly, not via `bun run build:bun`)', () => {
     const src = readFileSync(join(REPO, 'scripts', 'build-bun-binary.mjs'), 'utf-8');
-    expect(src).toContain("import { warnIfBunVersionDrifts } from './check-bun-version.mjs'");
+    expect(src).toMatch(/import\s*\{[^}]*\bwarnIfBunVersionDrifts\b[^}]*\}\s*from\s*['"]\.\/check-bun-version\.mjs['"]/);
     expect(src).toMatch(/async function main\(\) \{[\s\S]*?warnIfBunVersionDrifts\(\);[\s\S]*?parseArgs/);
   });
 });
