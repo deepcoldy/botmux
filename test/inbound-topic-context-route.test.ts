@@ -413,6 +413,27 @@ describe('inbound topic context & bare-@mention (real daemon routes)', () => {
     expect(ds.topicContextHintPending?.turnId).toBe(text.messageId);
   });
 
+  it('does not arm the topic-hint witness for a dormant raw passthrough reentry (literal command, hint never delivered)', async () => {
+    const ds = seedActiveTopicSession();
+    const followupHint = t('prompt.topic_context_followup', undefined, 'zh');
+    const inbound = makeInbound({
+      rootId: ROOT,
+      parentId: ROOT,
+      threadId: THREAD,
+      text: '顺便看下模型配置',
+    });
+    // The upstream classifier re-enters a dormant raw command; the literal
+    // `/model` goes through pendingRawInput / passthrough, NOT promptContent.
+    inbound.ctx.dormantRawPassthroughReentry = { cmd: '/model', commandContent: '/model doubao' };
+
+    await handleThreadReply(inbound.data, inbound.ctx);
+
+    // The ordinary follow-up topic hint was never delivered on this raw turn, so
+    // the dedup witness must not be armed (otherwise the next real @ is suppressed).
+    expect(ds.topicContextHintPending).toBeUndefined();
+    expect(String(mocks.sendWorkerInput.mock.calls[0]?.[1]?.content ?? '')).not.toContain(followupHint);
+  });
+
   it('emits bare-mention topic guidance on bare @Bot in an active topic even when dedup is armed', async () => {
     const ds = seedActiveTopicSession();
     ds.topicContextHintPending = { turnId: 'om_prev_unsettled', at: Date.now() };

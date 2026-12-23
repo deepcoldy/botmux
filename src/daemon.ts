@@ -36951,7 +36951,12 @@ async function handleThreadReplyAdmittedInner(
       || !!crossChatOrigin
       || !!ctx.completionProposalContinuation
       || !!ctx.cascadeBodyReentry
-      || !!ctx.effortTaskReentry,
+      || !!ctx.effortTaskReentry
+      // A dormant raw passthrough reentry delivers the literal command via
+      // pendingRawInput / passthrough and never sends the ordinary prompt that
+      // carries the topic hint. Suppress the hint so it does not arm the
+      // consecutive-trigger witness for a hint that was never delivered.
+      || !!ctx.dormantRawPassthroughReentry,
     locale: localeForBot(larkAppId),
   });
   const baseQuoteAndBotContext = threadTopicContextResult.topicHint + quoteHint + threadTopicContextResult.bareMentionHint + botSenderPrefix + reportHint;
