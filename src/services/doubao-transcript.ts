@@ -765,11 +765,13 @@ const DOUBAO_EXPORT_TOOL_STATUS_RE = new RegExp('^(?:'
   + '|读取文件指定范围内容'
   // File-operation blocks render `<Verb> file <basename>` with NOTHING after
   // the name (same operation_type→verb table 2 Write / 3 Edit / 5 Replace in
-  // the 2.41.1 chat bundle; Write/Edit confirmed in exports). The tail is a
-  // single path token: whitespace or clause punctuation means the line is
-  // prose continuation, not a bare status, so it must not match. File names
-  // containing spaces are proven by the exact args-derived anchor instead.
-  + '|(?:Write|Edit|Replace) file [^\\s。！？!?，；：、,;]{1,200}'
+  // the 2.41.1 chat bundle; Write/Edit confirmed in exports). The renderer
+  // takes `file_name || path.split(/[\\/]/).pop()`, so the tail is a basename
+  // with no `/` or `\\` separator. It is also a single path token: whitespace
+  // or clause punctuation means the line is prose continuation, not a bare
+  // status, so it must not match. File names containing spaces are proven by
+  // the exact args-derived anchor instead.
+  + '|(?:Write|Edit|Replace) file [^\\s。！？!?，；：、,;/\\\\]{1,200}'
   + ')$', 'u');
 const SENTENCE_END_RE = /[。！？!?]$/u;
 const ASCII_DOT_END_RE = /\.$/u;

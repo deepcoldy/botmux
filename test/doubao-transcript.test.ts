@@ -322,7 +322,9 @@ describe('Doubao export recovery authority', () => {
     // Independent review P1: the file-op tail is a single basename token, never
     // prose continuation. These answer paragraphs must survive even when the
     // slot is anchor-less (old journal / missing path), with positive controls
-    // proving the real bare statuses still strip.
+    // proving the real bare statuses still strip. Re-review P2: the renderer
+    // emits only the basename (`file_name || path.split(/[\\/]/).pop()`), so a
+    // tail carrying either path separator is not a real status either.
     const prose = [
       'Write file deep.txt because I saved it',
       'Write file x.txt. 这是说明',
@@ -330,6 +332,10 @@ describe('Doubao export recovery authority', () => {
       'Write file x.txt，继续说明',
       'Replace file some long filename here with spaces',
       'Edit file notes.md and then run the build',
+      // Path-shaped tails are never the renderer's basename output.
+      'Write file src/a.ts',
+      'Edit file /tmp/a.ts',
+      'Replace file dir\\a.ts',
     ];
     for (const paragraph of prose) {
       const exported = `${paragraph}\n\n真正的回答`;
