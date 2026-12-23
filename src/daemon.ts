@@ -145,9 +145,11 @@ import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readPeerCrossRef } from './services/peer-cross-ref-store.js';
 import { botsInfoObjectEntries, isBotsInfoNameEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { readBotsInfoJson } from './services/bots-info-cache.js';
-import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Maintenance, secretaryBoardContextForTurn, syncSecretaryGroupTitles } from './secretary-v2/host.js';
+import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Maintenance, secretaryBoardContextForTurn, secretaryInboundFor, syncSecretaryGroupTitles } from './secretary-v2/host.js';
 import { createSecretaryV2Deps, secretaryFactsForInbound, secretaryFactsForLiveTurn } from './secretary-v2/daemon-wiring.js';
 import { getBinding as getSecretaryV2Binding } from './secretary-v2/bindings.js';
+import { SecretaryRequests, dispatchSecretaryInput, secretaryIdentityAnomaly, secretaryInput, secretaryLabel, unifiedBinding, type SecretaryDelivery } from './secretary-v2/unified.js';
+import { ensureInboxBaseline } from './secretary-v2/inbox-store.js';
 import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/cli.js';
 import { SecretaryV2Error } from './secretary-v2/types.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
@@ -5569,7 +5571,7 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    const pendingReaction = ds.session.substitutePersonalBridge === true
+    const pendingReaction = triggerMessageId.startsWith('secretary_') || ds.session.substitutePersonalBridge === true
       ? undefined
       : startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
     if (!pendingReaction) return;
@@ -12266,6 +12268,26 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   if (!claimProof && !lineageProof) {
     return jsonRes(res, 403, { ok: false, error: 'secretary_origin_unproven' });
   }
+  if (body.action === 'reply.public') {
+    const turnId = frozenOrigin.identityTurnId ?? frozenOrigin.turnId;
+    const binding = unifiedBinding(config.session.dataDir, ds.larkAppId);
+    if (!binding || ds.chatType !== 'p2p' || ds.chatId !== binding.dmChatId || typeof body.text !== 'string'
+      || typeof body.requestId !== 'string' || turnId !== `secretary_${body.requestId}`) {
+      return jsonRes(res, 403, { ok: false, error: 'secretary_public_request_mismatch' });
+    }
+    const requests = new SecretaryRequests(config.session.dataDir, binding);
+    const isLive = () => {
+      const record = secretaryInboundFor(ds.larkAppId, turnId);
+      return findActiveBySessionId(sessionId) === ds && sameTurnAsFrozen(ds.managedTurnOrigin)
+        && isolatedDispatchOutputSinkAllowed(ds) && !!record && requests.matchesSource(turnId, record);
+    };
+    try {
+      const messageId = await requests.publish(body.requestId, body.text, secretaryDelivery(ds.larkAppId), isLive);
+      return jsonRes(res, 200, { ok: true, messageId });
+    } catch {
+      return jsonRes(res, 409, { ok: false, error: 'secretary_public_unconfirmed_check_request' });
+    }
+  }
   const hostFields = new Set(['sessionId', 'originCapability', 'originTurnId', 'originDispatchAttempt']);
   let action: ReturnType<typeof normalizeSecretaryV2Action>;
   try { action = normalizeSecretaryV2Action(Object.fromEntries(Object.entries(body).filter(([key]) => !hostFields.has(key)))); }
@@ -12279,6 +12301,15 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
     if (current !== liveDs || current.larkAppId !== selfDaemonLarkAppId) return null;
     // 绑定到证明时的那一次尝试：capability 每回合/每次尝试轮换，变了就是另一个回合。
     if (!sameTurnAsFrozen(current.managedTurnOrigin)) return null;
+    const originId = frozenOrigin.identityTurnId ?? frozenOrigin.turnId;
+    let verifiedSource: string | undefined;
+    if (originId?.startsWith('secretary_')) {
+      const binding = unifiedBinding(config.session.dataDir, current.larkAppId);
+      const record = secretaryInboundFor(current.larkAppId, originId);
+      if (!binding || current.chatType !== 'p2p' || current.chatId !== binding.dmChatId || !record
+        || !new SecretaryRequests(config.session.dataDir, binding).matchesSource(originId, record)) return null;
+      verifiedSource = record.chatId;
+    }
     return secretaryFactsForLiveTurn({
       larkAppId: current.larkAppId,
       sessionId,
@@ -12290,6 +12321,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
         return binding?.status === 'on' ? binding.dmChatId : undefined;
       })(),
       crossChatFollowedChatId: turnId => {
+        if (turnId.startsWith('secretary_')) return turnId === originId ? verifiedSource : undefined;
         const origin = (current.session.replyTargets?.[turnId] as { crossChatOrigin?: { followedChatId?: string } } | undefined)?.crossChatOrigin
           ?? (current.session.turnReplyContexts?.[turnId] as { crossChatOrigin?: { followedChatId?: string } } | undefined)?.crossChatOrigin;
         return typeof origin?.followedChatId === 'string' ? origin.followedChatId : undefined;
@@ -12316,6 +12348,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   try {
     const result = await executeSecretaryV2Action({
       deps: createSecretaryV2Deps(ds.larkAppId, config.session.dataDir),
+      sessionChatId: ds.chatId,
       liveFacts,
     }, action);
     if (action.action === 'task.new' || action.action === 'task.update' || action.action === 'task.reopen' || action.action === 'node.attach') {
@@ -35400,6 +35433,65 @@ function decideLivePrincipalLaneReference(args: {
 
 export const __testOnly_decideLivePrincipalLaneReference = decideLivePrincipalLaneReference;
 
+function secretaryDelivery(appId: string): SecretaryDelivery {
+  const deps = createSecretaryV2Deps(appId, config.session.dataDir);
+  return {
+    ...deps,
+    canOperate: (openId, unionId) => !deps.assistantMode && deps.canOperate(openId, unionId),
+    topicRoot: async messageId => {
+      const detail = await getMessageDetail(appId, messageId, { userCardContent: false, timeoutMs: 5000 });
+      const item = detail?.items?.find((entry: { message_id?: string }) => entry.message_id === messageId);
+      if (!item || item.deleted !== false || !item.chat_id) return null;
+      return { chatId: item.chat_id, threadId: item.thread_id || undefined, rootId: item.root_id || undefined };
+    },
+    reply: (source, body, kind, uuid, beforeWrite) => replyMessage(appId, source.messageId, body, kind,
+      !!source.topicId, uuid, { chatId: source.chatId }, { singleAttempt: true, beforeWrite, requireExactText: kind === 'text' }),
+    update: (id, card, beforeWrite) => updateMessage(appId, id, card, { beforeWrite }),
+  };
+}
+
+function noteSecretaryProgress(ds: DaemonSession, turnId: string, phase: 'working' | 'failed' | 'terminal' | 'cancelled'): void {
+  if (!turnId.startsWith('secretary_')) return;
+  if (phase === 'terminal' && ds.backgroundTaskPinnedTurnIds?.includes(turnId)) return;
+  try {
+    const binding = unifiedBinding(config.session.dataDir, ds.larkAppId);
+    if (!binding || binding.dmChatId !== ds.chatId || ds.chatType !== 'p2p') return;
+    const requests = new SecretaryRequests(config.session.dataDir, binding);
+    void requests.progress(turnId.slice('secretary_'.length), phase, secretaryDelivery(ds.larkAppId))
+      .catch(() => logger.warn(`[secretary] progress unavailable turn=${turnId}`));
+  } catch { logger.warn('[secretary] progress binding unavailable'); }
+}
+
+async function handleSecretaryInput(data: any, ctx: RoutingContext): Promise<boolean> {
+  const appId = ctx.larkAppId;
+  const dataDir = config.session.dataDir;
+  if (getBot(appId).config.assistantMode) return false;
+  let binding;
+  try { binding = unifiedBinding(dataDir, appId); }
+  catch { logger.warn('[secretary] invalid bindings, skipping shared routing'); return false; }
+  if (!binding) return false;
+  const mentioned = messageMentionsBot(data.message, appId, getBot(appId).botOpenId);
+  // open_id 已匹配绑定主人但 union_id 缺失/冲突：身份第二因子异常。不能静默落入
+  // 旧群会话而切换回信策略；在绑定私聊明确提示并消费这条事件（fail-closed）。
+  if (secretaryIdentityAnomaly(binding, data, ctx, mentioned)) {
+    logger.warn(`[secretary] owner identity anomaly (union factor missing/conflict), rejecting unified intake app=${appId}`);
+    try {
+      await sendMessage(appId, binding.dmChatId,
+        '秘书核验到这条消息的身份信息不完整或不一致，为避免走错会话已暂停处理。请在与我的私聊里重新发送，或检查该应用的用户身份授权。');
+    } catch (error) {
+      logger.warn(`[secretary] identity-anomaly notice failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return true;
+  }
+  const input = secretaryInput(binding, data, ctx, mentioned);
+  if (!input || isKnownPeerBot(dataDir, appId, binding.ownerOpenId)) return false;
+  return dispatchSecretaryInput(dataDir, binding, input, {
+    ...secretaryDelivery(appId), sessions: activeSessions, deliver: handleThreadReply,
+    notify: (chatId, result) => sendMessage(appId, chatId, result),
+    onCardError: requestId => logger.warn(`[secretary] card unavailable request=${requestId}`),
+  });
+}
+
 async function handlePrincipalLaneLiveMessage(
   data: any,
   ctx: RoutingContext,
@@ -35773,6 +35865,13 @@ async function handleThreadReplyAdmittedInner(
 ): Promise<void> {
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const turnInputOrder = nextTurnInputOrder();
+  if (ctx.secretaryOrigin) {
+    const binding = unifiedBinding(config.session.dataDir, ctx.larkAppId);
+    if (binding?.revision !== ctx.secretaryOrigin.revision || binding.dmChatId !== ctx.chatId
+      || getBot(ctx.larkAppId).config.assistantMode || !canOperate(ctx.larkAppId, undefined, binding.ownerOpenId, binding.ownerUnionId)) {
+      throw new Error('secretary_binding_changed');
+    }
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
   noteInboundSenderUnionId(ctx.larkAppId, data); // see handleNewTopicAdmitted
@@ -36063,13 +36162,17 @@ async function handleThreadReplyAdmittedInner(
   const openingTraceName = !inputSession && ctxChatId && ctxChatType === 'group' && !ctx.crossChatThreadFollowUp
     && needsGroupNameForTraceScope(getBot(larkAppId).config.defaultOncall)
     ? resolveGroupChatNameForOncallTrace(larkAppId, ctxChatId, ctxChatType) : undefined;
-  const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
+  const source = ctx.secretaryOrigin;
+  const boardData = source && source.chatId !== ctxChatId ? { ...data, message: {
+    ...data.message, chat_id: source.chatId, chat_type: 'group', thread_id: source.threadId, root_id: source.topicId,
+  } } : data;
+  const initialCodexAppApplicationContext = (source ? secretaryLabel(source, ctxChatId) : '') + vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
       ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession,
         inputSession?.session.chatDisplayName ?? (openingTraceName && await openingTraceName)))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
-    + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
+    + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, boardData, zeroInjection);
   const taskText = ctx.substituteTrigger?.promptText ?? stripCrossPrincipalAsToken(parsed.content).text;
   let workflowPrompt: string | undefined;
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) {
@@ -36588,7 +36691,7 @@ async function handleThreadReplyAdmittedInner(
         allowForeignBotSteer: !botToBotSerialInputEnabled,
       },
     );
-    durablePrimaryActiveTurnSteer = !!steerTrustedCaller
+    durablePrimaryActiveTurnSteer = !ctx.secretaryOrigin && !!steerTrustedCaller
       && !dsPre.adoptedFrom
       && !dsPre.initConfig?.adoptMode
       && !dsPre.session.principalLane
@@ -36629,7 +36732,7 @@ async function handleThreadReplyAdmittedInner(
         human: parsed.senderType === 'user' && !isForeignBot && !ctx.crossChatThreadFollowUp,
       });
       const nativeTopicChanged = !ctx.crossChatThreadFollowUp && fillNativeTopicId(dsPre.session, scope, parsed.threadId);
-      if (!ctx.completionProposalContinuation && !ctx.crossChatThreadFollowUp) {
+      if (!ctx.completionProposalContinuation && !ctx.crossChatThreadFollowUp && !parsed.messageId.startsWith('secretary_')) {
         dsPre.session.quoteTargetId = parsed.messageId;
         dsPre.session.quoteTargetSenderOpenId = callerOpenId;
         dsPre.session.quoteTargetSenderIsBot = isForeignBot;
@@ -36648,6 +36751,7 @@ async function handleThreadReplyAdmittedInner(
         postAt,
       );
       beginReplyTargetTurn(dsPre, replyRootId, parsed.messageId, new Date().toISOString(), {
+        ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
         quoteOnly: substituteReplyMode === 'quote',
         substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
         senderOpenId: callerOpenId,
@@ -37082,7 +37186,7 @@ async function handleThreadReplyAdmittedInner(
     // quoteTargetId changes every inbound message (always a new message_id), so
     // — unlike lastCallerOpenId — persist unconditionally. Powers `botmux send`'s
     // default chat-scope quote chain + --mention-back.
-    if (!ctx.completionProposalContinuation && !ctx.crossChatThreadFollowUp) {
+    if (!ctx.completionProposalContinuation && !ctx.crossChatThreadFollowUp && !parsed.messageId.startsWith('secretary_')) {
       ds.session.quoteTargetId = parsed.messageId;
       ds.session.quoteTargetSenderOpenId = callerOpenId;
       ds.session.quoteTargetSenderIsBot = isForeignBot;
@@ -37112,6 +37216,7 @@ async function handleThreadReplyAdmittedInner(
       ? buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), undefined)
       : buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, undefined, existingPostAt);
     beginReplyTargetTurn(ds, replyRootId, parsed.messageId, new Date().toISOString(), {
+      ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
       quoteOnly: substituteReplyMode === 'quote',
       substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
       senderOpenId: callerOpenId,
@@ -37170,7 +37275,7 @@ async function handleThreadReplyAdmittedInner(
   // the PTY/TUI queue gate). The thread-reply auto-create branch has
   // ds === undefined (the opening turn is being born, no active turn to cut
   // into), so the group gate must not suppress its opening steer fact.
-  const steerPolicy = resolveThreadReplyCodexAppSteerPolicy(ds, threadTrustedCaller, {
+  const steerPolicy = ctx.secretaryOrigin ? {} : resolveThreadReplyCodexAppSteerPolicy(ds, threadTrustedCaller, {
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
     humanSender: parsed.senderType === 'user',
@@ -37609,7 +37714,7 @@ async function handleThreadReplyAdmittedInner(
     session.creatorOpenId = senderOId;
     session.ownerUnionId = ownerUnionId;
     session.lastCallerOpenId = senderOId;
-    session.quoteTargetId = parsed.messageId;
+    session.quoteTargetId = parsed.messageId.startsWith('secretary_') ? undefined : parsed.messageId;
     session.quoteTargetSenderOpenId = senderOId;
     session.quoteTargetSenderIsBot = isForeignBot;
     session.lastMessageAt = new Date(now).toISOString();
@@ -37726,7 +37831,12 @@ async function handleThreadReplyAdmittedInner(
       : 'thread';
     const autoCreatePostAt = prepared?.postParticipantMentions ?? collectPostAtMentions(data?.message, ctx.forwardSeedData?.message);
     const autoCreateWindow = buildTurnParticipants(larkAppId, senderOId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, autoCreateSender?.name, autoCreatePostAt);
-    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), {
+      ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
+      quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+      substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId: senderOId, participants: autoCreateWindow.participants,
+      participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId,
+    });
     sessionStore.updateSession(newDs.session);
     const registration = await claimNewDaemonSession(activeSessions, newDs);
     if (!registration.accepted) {
@@ -37872,7 +37982,7 @@ async function handleThreadReplyAdmittedInner(
   // Daemon-side hint: divert an already-known different principal before IPC.
   // The worker remains authoritative and hands a raced rejection back through
   // onOrdinaryImInputRejected; both paths converge on the same durable record.
-  const serialGroupInput = isSerialGroupInput(ds, threadTrustedCaller);
+  const serialGroupInput = !!ctx.secretaryOrigin || isSerialGroupInput(ds, threadTrustedCaller);
   //
   // Gated by the experimental XPI switch (default OFF). Off ⇒ fall through to
   // the existing-owner route below, i.e. deliver the message like any other —
@@ -42354,6 +42464,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
       notifyInternalWorkerNativeReceipt(ds.larkAppId, ds.session.sessionId, receipt.turnId);
       workflowMainWake.onInputAccepted(ds.session.sessionId, receipt.turnId);
+      noteSecretaryProgress(ds, receipt.turnId, 'working');
       try {
         const restored = ds.session.deploymentContinuation;
         const authority = deploymentContinuationAuthority(ds);
@@ -42388,8 +42499,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onPromptSubmittedInput(ds, turnId, context) {
       if (ds.session.workerGeneration !== context.workerGeneration) return;
       workflowMainWake.onInputAccepted(ds.session.sessionId, turnId);
+      noteSecretaryProgress(ds, turnId, 'working');
     },
     async onTurnTerminal(ds, terminal, context) {
+      if (ds.session.workerGeneration === context.workerGeneration) {
+        noteSecretaryProgress(ds, terminal.turnId, terminal.status === 'completed' ? 'terminal' : terminal.status === 'cancelled' ? 'cancelled' : 'failed');
+      }
       settleGroupJoinStatusForTerminal(ds, terminal.turnId, terminal.status, context.workerGeneration);
       workflowMainWake.onTurnEnded(ds.session.sessionId, terminal.turnId);
       if((ds.session as sessionStore.InternalTaskSession).internalTask && ds.workerGeneration===context.workerGeneration&&isInternalWorkerNativeStopProof(terminal))notifyInternalWorkerSlotStopped(ds.larkAppId,ds.session.sessionId,terminal.turnId,context.workerGeneration,'native_terminal');
@@ -44283,6 +44398,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           () => cardActionPluginGateway.dispatch(data, appId),
         );
       },
+      handleSecretaryInput,
       handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
       handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
@@ -45682,6 +45798,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const secretaryV2SweepTimer = setInterval(sweepSecretaryV2, 10 * 60_000);
   secretaryV2SweepTimer.unref?.();
   sweepSecretaryV2();
+  try {
+    const dataDir = config.session.dataDir;
+    const binding = unifiedBinding(dataDir, cfg.larkAppId);
+    if (binding && !cfg.assistantMode && canOperate(cfg.larkAppId, undefined, binding.ownerOpenId, binding.ownerUnionId)) {
+      ensureInboxBaseline({ dataDir, secretaryAppId: cfg.larkAppId, ownerUnionId: binding.ownerUnionId }, binding.revision);
+    }
+  } catch { logger.warn('[secretary] inbox baseline unavailable'); }
 
   // Secretary v2：waiting_you 无人回复时逐级 @ 主人（话题 → 群主时间线 → 私聊），每 2 分钟扫一次。
   let escalatingSecretaryV2 = false;

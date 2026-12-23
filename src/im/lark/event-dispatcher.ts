@@ -4408,6 +4408,7 @@ function hostedRoutingTurnSource(): Pick<RoutingContext, 'turnSourceRef'> {
  *  per message and hands it to the daemon's session handlers, so the
  *  daemon never has to re-derive it. */
 export interface RoutingContext {
+  secretaryOrigin?: import('../../secretary-v2/unified.js').SecretaryOrigin;
   chatId: string;
   /** message_id of the inbound message that triggered this routing. */
   messageId: string;
@@ -6432,6 +6433,10 @@ async function dispatchHumanMessageViaHandlersInner(
     if (!await authorizeExternalActor()) return;
     if (!claimTopicLeaseForDispatch(payload, appId)) return;
     const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
+    if (!preflight && await handlers.handleSecretaryInput?.(payload.data, payload.ctx)) {
+      completed = true;
+      return;
+    }
     if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
       completed = true;
@@ -7058,6 +7063,7 @@ export interface EventHandlers {
     sender: { openId?: string; unionId?: string; appId?: string };
     content?: string;
   }) => boolean;
+  handleSecretaryInput?: (data: any, ctx: RoutingContext) => Promise<boolean>;
   /** Optional live principal-lane adapter. It runs after dispatcher trust and
    * message-shape gates but before the legacy chat-anchor serializer. Returning
    * false preserves the legacy path byte-for-byte. */

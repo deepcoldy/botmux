@@ -328,7 +328,9 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
   it('freezes the Codex App policy before thread admission and forwards it at the live-worker boundary', () => {
     const source = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
     const reply = source.slice(source.indexOf('async function handleThreadReplyAdmittedInner('));
-    expect(reply).toMatch(/const steerPolicy\s*=\s*resolveThreadReplyCodexAppSteerPolicy\(ds,\s*threadTrustedCaller,/);
+    // 共用秘书的合成回合显式关闭 Codex App steer（三元的 {} 支）；其余回合仍
+    // 必须以 ds + threadTrustedCaller 调用同一策略解析器，护栏不变。
+    expect(reply).toMatch(/const steerPolicy\s*=\s*(?:ctx\.secretaryOrigin\s*\?\s*\{\}\s*:\s*)?resolveThreadReplyCodexAppSteerPolicy\(ds,\s*threadTrustedCaller,/);
     expect(reply).toMatch(/accepted\s*=\s*sendWorkerInput\(ds,\s*cliInput,\s*parsed\.messageId,\s*\{[\s\S]{0,1500}?\.\.\.steerPolicy,/);
   });
 

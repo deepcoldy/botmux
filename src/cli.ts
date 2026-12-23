@@ -14624,7 +14624,7 @@ async function cmdSend(
     console.error(`botmux send refused for a managed VC turn: ${managedQuoteError}`);
     process.exit(2);
   }
-  const noQuote = rest.includes('--no-quote');
+  const noQuote = rest.includes('--no-quote') || !!originTurnId?.startsWith('secretary_');
   // @ hard-gate: every reply must explicitly choose one of these.
   const mentionBack = rest.includes('--mention-back');
   const noMention = rest.includes('--no-mention');
@@ -14793,6 +14793,41 @@ async function cmdSend(
     }
   }
   if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
+  const secretaryRequest = originTurnId?.startsWith('secretary_') ? originTurnId.slice('secretary_'.length) : undefined;
+  const publicRequests = sendPlan.invocation.flags['--secretary-public'];
+  if (publicRequests && (!secretaryRequest || publicRequests.length !== 1 || publicRequests[0] !== secretaryRequest
+    || isSlashSend || asChoice || urgent.requested || attention.requested || durableCoordinationPrimary)) {
+    throw new Error('secretary_public_request_mismatch');
+  }
+  const secretaryRedirect = originSessionId !== sid || s.chatId !== originSession?.chatId || s.chatType !== 'p2p'
+    || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
+  // 个人助理模式保持会话隔离、不启用秘书共用会话：绑定私聊里的原有跨群 send
+  // 必须照旧放行，不能套用「秘书主会话禁止改投」。
+  const secretaryAppIdForGuard = originSession?.larkAppId ?? s.larkAppId;
+  // 个人助理模式的权威事实源是磁盘上的 live bots.json：普通无 send-cred 的 CLI
+  // 路径不会 registerBot，内存 getBot 会抛 "Bot not registered"。lookupCliLiveBotConfig
+  // 直接 loadBotConfigs()，在该路径也能读到 assistantMode；读不到才按非助理处理。
+  let secretaryAssistantMode = false;
+  try {
+    const liveLookup = lookupCliLiveBotConfig(secretaryAppIdForGuard);
+    secretaryAssistantMode = liveLookup.status === 'loaded' && liveLookup.live?.assistantMode === true;
+  } catch { secretaryAssistantMode = false; }
+  // 既有 secretary_ 请求一旦产生就始终保留来源绑定/改投约束，即使之后模式切到
+  // assistantMode；只有不带 secretary_ 的普通助理发送才豁免跨群改投限制。
+  const secretaryGuardNeeded = secretaryRequest !== undefined
+    || (originSession?.chatType === 'p2p' && secretaryRedirect && !secretaryAssistantMode);
+  if (secretaryGuardNeeded) {
+    const { getBinding } = await import('./secretary-v2/bindings.js');
+    const binding = getBinding(sendDataDir, secretaryAppIdForGuard);
+    if (secretaryRequest !== undefined || binding?.status === 'on' && binding.dmChatId === originSession?.chatId) {
+      if (binding?.status !== 'on' || secretaryRedirect || s.chatId !== binding.dmChatId
+        || secretaryRequest !== undefined && (effectiveResponseKind !== 'final' || !noMention || customCardRequested
+          || asVoice || images.length || videos.length || files.length || diff.requested || preview)) {
+        console.error('秘书主会话禁止改投。群请求请按本次来源说明发送纯文本 final，使用 --no-mention。');
+        process.exit(2);
+      }
+    }
+  }
   const privateIntakes = new OncallPrivateIntakeStore(resolveDataDir());
   const privateOncallIntake = s.chatType === 'p2p' ? privateIntakes.find(s.larkAppId, s.chatId, s.rootMessageId) : undefined;
   const privateOrigin = originSession?.chatType === 'p2p' && originSession.larkAppId
@@ -14984,6 +15019,9 @@ async function cmdSend(
   }
   const catchupAdvanced = preCatchupTurnId !== (originTurnId ?? currentTurnId)
     || preCatchupDispatchAttempt !== originDispatchAttempt;
+  if (catchupAdvanced && (secretaryRequest !== undefined || originTurnId?.startsWith('secretary_'))) {
+    throw new Error('secretary_origin_changed');
+  }
   // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
   const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
     dataDir: resolveDataDir(),
@@ -15770,6 +15808,19 @@ async function cmdSend(
     console.error('botmux send refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
     process.exit(2);
   }
+  let publicOrigin: import('./secretary-v2/unified.js').SecretaryOrigin | undefined;
+  // 既有 secretary_ 请求始终走草稿/公开转换，不因当前 assistantMode 切换而豁免。
+  if (secretaryRequest !== undefined) {
+    const { SecretaryRequests } = await import('./secretary-v2/unified.js');
+    const { getBinding } = await import('./secretary-v2/bindings.js');
+    const binding = getBinding(sendDataDir, s.larkAppId);
+    if (binding?.status !== 'on' || binding.dmChatId !== s.chatId || originTurnId !== currentTurnId || preparedText !== undefined
+      || customCard || completionProposalVisible || /<at\b|```/i.test(content)) throw new Error('secretary_preview_requires_plain_text');
+    const requests = new SecretaryRequests(sendDataDir, binding);
+    content = stripTrailingOaiMemoryCitation(content);
+    if (publicRequests) publicOrigin = requests.publicTarget(secretaryRequest, content);
+    if (!publicOrigin) content = requests.preview(secretaryRequest, content);
+  }
   const currentTurnCrossChatOrigin = currentTurnId
     ? crossChatOriginForSend({
         replyContext: s.turnReplyContexts?.[currentTurnId],
@@ -16087,13 +16138,13 @@ async function cmdSend(
           mode: 'lark-im',
           larkAppId: appId,
           sessionId: sid,
-          chatId: overrideChatId ?? s.chatId,
+          chatId: publicOrigin?.chatId ?? overrideChatId ?? s.chatId,
           sessionRootMessageId: s.rootMessageId,
           sessionScope: s.scope,
           resultDelivery: scheduledResultTargets,
           topLevel: sendTopLevel,
           into: sendInto,
-          explicitQuote,
+          explicitQuote: publicOrigin?.messageId ?? explicitQuote,
           noQuote,
           quoteTargetId: explicitQuote
             ?? (selectedReplyContext ? turnBoundQuoteTarget : frozenTurnDispatch?.quoteTargetId)
@@ -17620,7 +17671,7 @@ async function cmdSend(
     return uploadLarkFile(...args);
   };
   // Effective target chat for top-level mode (defaults to session's chat)
-  const targetChatId = overrideChatId ?? s.chatId;
+  const targetChatId = publicOrigin?.chatId ?? overrideChatId ?? s.chatId;
   // Chat-scope sessions (普通群整群一会话) post to chatId without
   // reply_in_thread, otherwise Lark would force every reply into a fresh
   // topic — defeating the whole point of chat-scope routing.
@@ -17634,7 +17685,9 @@ async function cmdSend(
   const sendTarget = !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
     ? frozenTurnReplyTarget
     : resolveSendTarget({ into: sendInto, topLevel: sendTopLevel, chatScope: isChatScope, chatId: targetChatId, rootMessageId: s.rootMessageId, replyTargetRootId: turnReplyTarget?.rootMessageId, replyTargetTurnId: turnReplyTarget?.turnId, replyTargetQuoteOnly: turnReplyTarget?.quoteOnly, currentTurnId });
-  resolveActualDeliveredTargetForLedger = () => deferredTopicRootMessageIdForOutput
+  resolveActualDeliveredTargetForLedger = () => publicOrigin
+    ? publicOrigin.topicId ? { mode: 'thread', rootMessageId: publicOrigin.topicId } : { mode: 'plain', chatId: publicOrigin.chatId }
+    : deferredTopicRootMessageIdForOutput
     ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
     : sendTarget;
 
@@ -17880,8 +17933,8 @@ async function cmdSend(
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
       terminalCarrier,
-      targetChatId,
-      targetRootMessageId: deferredTopicRootMessageIdForOutput
+      targetChatId: publicOrigin?.chatId ?? targetChatId,
+      targetRootMessageId: publicOrigin?.topicId ?? deferredTopicRootMessageIdForOutput
         ?? (sendTarget.mode === 'plain' ? undefined : sendTarget.rootMessageId),
       targetSessionId: sid,
       crossChatFollowThread,
@@ -17975,6 +18028,19 @@ async function cmdSend(
     // `dispatchPrimaryMessage` may call replyMessage directly for a quote, so
     // fence immediately before preparing/performing that primary effect too.
     revalidateVcMeetingManagedSend();
+    if (publicOrigin) {
+      if (msgType !== 'text' || currentTurnId !== `secretary_${publicOrigin.requestId}`) throw new Error('secretary_public_turn_invalid');
+      await fenceScheduledProviderWrite();
+      const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
+      const response = await postCurrentSessionDaemonRoute({
+        path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
+        body: { action: 'reply.public', requestId: publicOrigin.requestId, text: content },
+      });
+      const receipt = await response.json() as { ok?: boolean; messageId?: string; error?: string };
+      if (!response.ok || !receipt.ok || !receipt.messageId) throw new Error(receipt.error ?? 'secretary_no_receipt');
+      primaryQuotedId = publicOrigin.messageId;
+      return receipt.messageId;
+    }
     const proposedOutput = {
       targetChatId,
       ...(effectiveQuoteTargetId ? { quoteTargetId: effectiveQuoteTargetId } : {}),
@@ -18664,7 +18730,9 @@ async function cmdSend(
       console.error(`botmux send: --layout 不作用于纯${pureFileSend ? '文件' : '视频'}消息，本次已忽略`);
       replyLayout = undefined;
     }
-    if (customCard && !customFinal) {
+    if (publicOrigin) {
+      messageId = await dispatchPrimary(content, 'text', false, undefined, content, 'non_patchable');
+    } else if (customCard && !customFinal) {
       messageId = await dispatchPrimary(JSON.stringify(customCard), 'interactive', false, undefined, text, 'non_patchable');
     } else if (isSlashSend) {
       // --slash: deliver the command as a single-line plain-`text` message so the
@@ -19244,7 +19312,7 @@ async function cmdSend(
           platformAppId: appId,
           platformMessageId: messageId,
           chatId: targetChatId,
-          topicRootId: sendTarget.mode === 'thread' ? sendTarget.rootMessageId : s.rootMessageId,
+          topicRootId: publicOrigin ? publicOrigin.topicId ?? publicOrigin.messageId : sendTarget.mode === 'thread' ? sendTarget.rootMessageId : s.rootMessageId,
           dispatchAttempt: originDispatchAttempt,
           content: text,
           cliId: s.cliId,

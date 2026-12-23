@@ -74,7 +74,7 @@ function makeWorld(): World {
     localBotOpenIdInChat: async () => ({ local: false as const }),
     sessionGroupOrigin: () => undefined,
     chatName: async chatId => `name-${chatId}`,
-    canOperate: () => false,
+    canOperate: openId => openId === OWNER_OPEN,
     messageText: () => '',
   };
   ensureNodeInStore(ctx, { kind: 'group', chatId: GROUP, name: '任务群' });
@@ -111,6 +111,17 @@ function ownerSays(world: World, chatId: string, topicId?: string, at: number | 
 const sweep = (world: World, at: number) => runSecretaryV2Escalations(world.deps, { thresholds, now: at });
 
 describe('secretary v2 waiting_you escalation', () => {
+  it('stops escalation on operator revocation without consuming the due reminder', async () => {
+    const world = makeWorld();
+    const ref = newTask(world, findNodeId(world, TOPIC)!);
+    markWaiting(world, ref, T0);
+    world.deps.canOperate = () => false;
+    await sweep(world, T0 + 31 * MIN);
+    expect(world.sends).toHaveLength(0);
+    world.deps.canOperate = openId => openId === OWNER_OPEN;
+    expect((await sweep(world, T0 + 32 * MIN)).sent).toEqual([ref]);
+  });
+
   it('topic task escalates topic → group main → DM once each, then stops', async () => {
     const world = makeWorld();
     const ref = newTask(world, findNodeId(world, TOPIC)!);
