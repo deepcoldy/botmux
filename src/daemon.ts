@@ -124,7 +124,7 @@ import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
 import { botActorOwnerAuditLine, hasConfiguredBotOwnerAttestation, resolveConfiguredBotOwnerActor, sameVerifiedBotActorOwner } from './core/bot-actor-owner-actor.js';
-import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver } from './core/ask-broker.js';
+import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver, listPendingAsks } from './core/ask-broker.js';
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
@@ -749,6 +749,7 @@ import {
   getDaemonStreamingCardUsageSnapshot,
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
+  streamingStatusCardSuppressed,
   sessionAcceptsDirectCommand,
   scheduleActiveRuntimePatch,
   postTurnStartingCard,
@@ -790,7 +791,7 @@ import {
   rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
-import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
 import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
@@ -8598,6 +8599,26 @@ function autoCompactEligible(ds: DaemonSession): boolean {
   return isAutoCompactEligible(autoCompactSnapshot(ds));
 }
 
+const ABANDONED_ASK_MS = 24 * 60 * 60_000;
+
+/** An ask card of this session still waits for its answer. A deadline ask stops
+ *  holding once its deadline passes: the broker settles the live timer, but a
+ *  restored host-managed ask that never started its delivery timer can stay
+ *  listed past its deadline, so the gate must not wait on it forever. One with
+ *  no deadline may never get an answer: a later message from a person, or a
+ *  day, ends the wait. */
+function awaitsAskAnswer(ds: DaemonSession, now = Date.now()): boolean {
+  const parsedDurableHumanAt = ds.session.lastHumanMessageAt ? Date.parse(ds.session.lastHumanMessageAt) : 0;
+  const durableHumanAt = Number.isFinite(parsedDurableHumanAt) ? parsedDurableHumanAt : 0;
+  // Ordinary startup restore leaves the runtime-only numeric field absent.
+  // Honor both clocks so a later human message cannot be forgotten at restart.
+  const lastHumanAt = Math.max(ds.lastHumanMessageAt ?? 0, durableHumanAt);
+  return listPendingAsks().some(ask => ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId
+    && (ask.deadlineAt !== 0
+      ? ask.deadlineAt > now
+      : (now - ask.createdAt < ABANDONED_ASK_MS && lastHumanAt <= ask.createdAt)));
+}
+
 function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot {
   const effectiveCliId = ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
   const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
@@ -8607,7 +8628,15 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
     workerReady: ds.workerReady === true,
     cliReady: ds.cliReady === true,
     idle: ds.lastScreenStatus === 'idle',
-    streamCardSettled: !ds.streamCardPending,
+    // Only posting the live card clears the pending mark, so a turn that posts
+    // none (cards off for the bot or chat) would keep it for good.
+    streamCardSettled: !ds.streamCardPending
+      || streamingStatusCardSuppressed(ds, ds.streamCardPendingTurnId)
+      || (ds.streamCardPendingConfigSuppressed === true && ds.streamCardId !== CARD_POSTING_SENTINEL),
+    turnStarting: idleAutoCompactTurnStarting(ds),
+    idleCompactInFlight: idleAutoCompactInFlight(ds),
+    pendingAsk: awaitsAskAnswer(ds),
+    awaitingAuthorization: authorizationContinuationHolds(ds),
     transferring: isSessionTransferring(ds),
     // A quota fallback switch owns the session through its commit point (the
     // held terminal is settled and the old CLI is retired before the
