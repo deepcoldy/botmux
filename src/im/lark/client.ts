@@ -1302,7 +1302,11 @@ export async function resolveUnionIdFromOpenIdStrict(
       ...(typeof res?.code === 'number' ? { code: res.code } : {}),
     };
   } catch (error) {
-    const code = getLarkErrorCode(error);
+    let code = getLarkErrorCode(error);
+    // 裸 HTTP 429 可能没有飞书业务码（网关 / 限流层直接拒绝）。把它归入频控业务码，
+    // 否则上层包装成普通 Error 后 isLarkFrequencyLimited 既读不到 code 也读不到 status，
+    // 会把限频误降级成单群失败、继续扫描后续群。
+    if (code === undefined && larkHttpStatus(error) === 429) code = LARK_CODE_FREQUENCY_LIMITED;
     if (classifyContactErrorCode(code)
         || code === LARK_CODE_APP_SCOPE_MISSING
         || code === LARK_CODE_USER_SCOPE_MISSING) {
@@ -1314,6 +1318,12 @@ export async function resolveUnionIdFromOpenIdStrict(
       ...(typeof code === 'number' ? { code } : {}),
     };
   }
+}
+
+/** 从 axios / SDK / 裸 Error 形态里取 HTTP 状态码（与 isLarkFrequencyLimited 同口径）。 */
+function larkHttpStatus(error: unknown): number | undefined {
+  const e = error as { response?: { status?: number; statusCode?: number }; status?: number; statusCode?: number } | null | undefined;
+  return e?.response?.status ?? e?.response?.statusCode ?? e?.status ?? e?.statusCode;
 }
 
 /** 用户资料（名字+头像）查询缓存：key = appId:idType:id。字符串值 = 确定性
