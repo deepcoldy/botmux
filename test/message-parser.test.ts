@@ -14,6 +14,7 @@ import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, 
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
 import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
+import { QODER_REASONING_EFFORTS } from '../src/services/qoder-model-catalog.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -1507,6 +1508,29 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
       expect(line).toMatch(/^sid: a1b2c3d4 · (?:上下文|Context) /);
       expect(extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }))).toBe('正文内容');
     }
+  });
+
+  // Qoder 全档位都要认：auto/ultracode 不在通用档位里，且 ultracode 不能被 ultra 前缀抢先匹配。
+  it.each(QODER_REASONING_EFFORTS)('strips a Qoder compact footer effort %s in the unsigned fallback', effort => {
+    const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
+      markdown: '正文内容', brand: '', locale: 'zh', recipientOpenId: 'ou_test', executionDurationMs: 6000,
+      usage: { context: { usedTokens: 100 }, tokens: null, model: 'qoder-model', reasoningEffort: effort as any },
+      presentation: replyFooterPresentation({ replyFooterCompact: true, replyFooterSession: true }, 'a1b2c3d4'),
+    }), 'message');
+    const line = JSON.parse(card).body.elements.find((el: any) => el.element_id === 'botmux_reply_footer').content
+      .replace(/<\/?font[^>]*>/g, '').replace(REPLY_CARD_FOOTER_MARKER, '');
+    expect(extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }))).toBe('正文内容');
+  });
+
+  it.each([
+    'sid: a1b2c3d4 · 上下文 100 · **m** auto please review this',
+    'sid: a1b2c3d4 · 上下文 100 · **m** ultracode is fast',
+  ])('keeps a bold prose segment that only looks like a new effort: %s', line => {
+    const card = { elements: [
+      [{ tag: 'text', text: '第一段正文' }],
+      [{ tag: 'text', text: `${line}${'⁣'.repeat(12)}` }],
+    ] };
+    expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${line}`);
   });
 
   it.each(['\u2063\u2063接口改造\u2063\u2063\n', 'sid: abc\n', '⏱ 6s\n'])('keeps text that puts a structured mention on its own line: %j', text => {

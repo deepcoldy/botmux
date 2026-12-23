@@ -208,8 +208,9 @@ export function startsWithReplyFooterSessionName(line: string): boolean {
 const PERCENT = String.raw`(?:100|\d{1,2})%`;
 const TOKENS = String.raw`\d+(?:\.\d)?[KMB]?`;
 const CONTEXT_USAGE_RE = new RegExp(`^(?:上下文|Context) ${TOKENS}(?:/${TOKENS})?(?: \\(${PERCENT}\\))?`);
-// 推理强度只认已知档位（精简页脚已缩写）；分不清是模型名还是正文加粗的，如没有推理强度，不认。
-const EFFORT = '(?:none|off|min|low|med|high|xhigh|max|ultra)(?:（已选）|（最近执行）| \\(selected\\)| \\(last run\\))?';
+// 推理强度只认各 CLI 目录的已知档位（Qoder 的 auto/ultracode 也在内；精简页脚把 medium→med、minimal→min）；
+// 词尾边界防止 ultra 抢先匹配 ultracode 这类前缀。分不清档位的正文加粗仍整行保留。
+const EFFORT = '(?:ultracode|auto|none|off|min|low|med|high|xhigh|max|ultra)(?:（已选）|（最近执行）| \\(selected\\)| \\(last run\\))?(?![\\p{L}\\p{N}])';
 const AFTER_CONTEXT_USAGE = [
   new RegExp(`^5h ${PERCENT}`),
   new RegExp(`^7d ${PERCENT}`),
