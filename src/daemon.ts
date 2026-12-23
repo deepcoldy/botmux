@@ -8602,12 +8602,17 @@ function autoCompactEligible(ds: DaemonSession): boolean {
 
 const ABANDONED_ASK_MS = 24 * 60 * 60_000;
 
-/** An ask card of this session still waits for its answer. One with no deadline
- *  may never get it: a later message from a person, or a day, ends the wait. */
+/** An ask card of this session still waits for its answer. A deadline ask stops
+ *  holding once its deadline passes: the broker settles the live timer, but a
+ *  restored host-managed ask that never started its delivery timer can stay
+ *  listed past its deadline, so the gate must not wait on it forever. One with
+ *  no deadline may never get an answer: a later message from a person, or a
+ *  day, ends the wait. */
 function awaitsAskAnswer(ds: DaemonSession, now = Date.now()): boolean {
   return listPendingAsks().some(ask => ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId
     && (ask.deadlineAt !== 0
-      || (now - ask.createdAt < ABANDONED_ASK_MS && (ds.lastHumanMessageAt ?? 0) <= ask.createdAt)));
+      ? ask.deadlineAt > now
+      : (now - ask.createdAt < ABANDONED_ASK_MS && (ds.lastHumanMessageAt ?? 0) <= ask.createdAt)));
 }
 
 function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot {

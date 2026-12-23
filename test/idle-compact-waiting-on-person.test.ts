@@ -211,6 +211,20 @@ describe.each(cards)('idle auto-compact while waiting on a person (%s)', (_label
     expect(blockers(ds)).toEqual(['pending_ask']);
   });
 
+  it('a deadline ask whose deadline passed no longer holds even before the broker settles it', () => {
+    // Date is faked but timers are real, so the 60m timeout has not fired; the
+    // ask is still listed as pending while its absolute deadline is in the past.
+    const ds = idleSession();
+    setCardDispatcher({ send: async () => ({ messageId: 'om_card' }), onSettle: () => {} });
+    void registerAsk({
+      larkAppId: APP, chatId: CHAT, rootMessageId: 'om_root', sessionId: ds.session.sessionId, timeoutMs: 60 * MIN,
+      questions: [{ prompt: 'ship it?', options: [{ key: 'yes', label: 'yes' }], multiSelect: false }],
+    });
+    expect(blockers(ds)).toEqual(['pending_ask']);
+    vi.setSystemTime(T0 + 61 * MIN);
+    expect(blockers(ds)).toEqual([]);
+  });
+
   it('another session\'s waits and background tasks do not hold it back', () => {
     const ds = idleSession();
     const other = idleSession('other001-0000-0000-0000-000000000000');
