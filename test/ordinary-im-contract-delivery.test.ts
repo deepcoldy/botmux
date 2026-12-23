@@ -9,6 +9,8 @@ import { sameWorker, contractTerminalStatus } from '../src/services/session-cont
 import { loadWorkerPoolFunction, loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { decideOrdinaryImRejectionAction } from '../src/services/queued-activation-reconcile.js';
+import { t } from '../src/i18n/index.js';
 
 const stores: SessionContractStore[] = [];
 const directories: string[] = [];
@@ -42,6 +44,7 @@ function fixture() {
   ds.worker = worker;
   const pending = new Map();
   const failures = vi.fn();
+  const reports = vi.fn();
   const env: Record<string, any> = {
     pendingOrdinaryImDeliveries: pending, controllerForSession: () => controller,
     ensurePrincipalLaneInboundTurnBinding: vi.fn(), workerIpcBootstrapStates: new WeakMap(),
@@ -49,12 +52,13 @@ function fixture() {
     logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }, tag: () => 'receipt',
     getBot: () => ({ config: {} }),
     failOrdinaryImDelivery: failures, recordWorkerCommittedTurn: vi.fn(),
+    decideOrdinaryImRejectionAction, reportOrdinaryTurnUndelivered: reports,
   };
   env.assistantLiveInputAdmission = loadWorkerPoolFunction('assistantLiveInputAdmission', env);
   for (const name of ['ordinaryImDeliveryKey', 'clearOrdinaryImDelivery', 'clearOrdinaryImDeliveryTimer',
     'retryOrFailOrdinaryImDelivery', 'sendOrdinaryImDeliveryAttempt', 'sendOrdinaryImDeliveryTracked',
     'acknowledgeOrdinaryImDeliveryReceipt', 'completeOrdinaryImDelivery', 'completeWorkerOrdinaryImDelivery',
-    'settleOrdinaryImDeliveriesForWorker']) {
+    'settleOrdinaryImDeliveriesForWorker', 'rejectOrdinaryImDelivery']) {
     env[name] = loadWorkerPoolFunction(name, env);
   }
   const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: eventScope });
@@ -67,18 +71,131 @@ function fixture() {
     handleLegacyWorkerMessage: async (message: any) => {
       if (message.type === 'turn_input_received') env.acknowledgeOrdinaryImDeliveryReceipt(ds, message.turnId, 1);
       if (message.type === 'turn_input_committed') env.completeOrdinaryImDelivery(ds, message.turnId, 1);
+      if (message.type === 'turn_input_rejected') await env.rejectOrdinaryImDelivery(ds, message.turnId, 1, message);
     },
   };
   const handle = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleWorkerMessage', gatewayEnv);
-  const receipt = (type: string, command = wire.at(-1)) => {
+  const receipt = (type: string, command = wire.at(-1), sourceBinding = binding) => {
     const execution = command.sessionCommand?.execution;
     if (execution) eventScope.rememberExecution(execution);
-    return eventScope.run(binding, () => metadata({ type, turnId: command.turnId }), execution);
+    return eventScope.run(sourceBinding, () => metadata({ type, turnId: command.turnId }), execution);
   };
-  return { ds, store, controller, producer, eventScope, binding, worker, wire, pending, failures, env, handle, receipt };
+  return { ds, store, controller, producer, eventScope, binding, worker, wire, pending, failures, reports, env, handle, receipt };
 }
 
 describe('ordinary IM delivery through the strict session contract', () => {
+  it.each(['thread', 'chat'] as const)('routes the unconfirmed outcome through the original %s reply target', async scope => {
+    const s = fixture(); const turnId = 'om_routed_failure';
+    s.ds.scope = scope; s.ds.session.rootMessageId = 'om_original_root';
+    const send = vi.fn(async () => 'om_notice');
+    Object.assign(s.env, { requireCallbacks: () => ({ sessionReply: send }),
+      isMeetingDrivenTurn: () => false, isSilentScheduledTurn: () => false,
+      botLocale: () => 'zh', tr: t });
+    s.env.reportOrdinaryTurnUndelivered = loadWorkerPoolFunction('reportOrdinaryTurnUndelivered', s.env);
+    s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+    await s.handle({ ...s.receipt('turn_input_rejected'), reason: 'execution_reconciliation_required' });
+    expect(send).toHaveBeenCalledExactlyOnceWith(scope === 'thread' ? 'om_original_root' : s.ds.chatId,
+      expect.any(String), 'text', s.ds.larkAppId, turnId);
+    expect(s.worker.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['queued', 'submitting', 'reconciling'] as const)(
+    'settles an unconfirmed restart rejection visibly once without replay (%s)', async phase => {
+      const s = fixture(); const turnId = 'om_restart_unconfirmed';
+      s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+      s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'init', prompt: 'question', turnId });
+      await s.handle(s.receipt('turn_input_received'));
+      const execution = s.wire.at(-1).sessionCommand.execution;
+      // The actual worker gate closes as soon as writing begins, including
+      // when no native receipt ever arrives before the backend exits.
+      s.eventScope.recordSubmission(turnId);
+      if (phase !== 'queued') {
+        s.store.bindQueuedExecution(s.controller.ref, execution, s.binding.runtime!);
+        s.store.apply(s.controller.ref, { type: 'execution_phase', runtime: s.binding.runtime!, execution, phase: 'submitting' }, 'write');
+        if (phase === 'reconciling') {
+          s.store.apply(s.controller.ref, { type: 'runtime_lost', runtime: s.binding.runtime!, confirmed: false, reason: 'cli_exit' }, 'exit');
+          s.store.markUnresolvedExecutions(s.controller.ref, s.binding.runtime!);
+        }
+      }
+      const nextRuntime = s.controller.reserveBinding('replacement-binding', s.producer);
+      s.controller.bindRuntime('replacement-binding', s.producer,
+        { backend: 'tmux', physicalId: '222:start', proof: 'process_start' });
+      const replacement = s.eventScope.beginRuntime();
+      s.eventScope.assign(replacement.bindingId, nextRuntime);
+      expect(s.eventScope.canSubmit(turnId)).toBe(false);
+      const reject = { ...s.receipt('turn_input_rejected', s.wire.at(-1), replacement), reason: 'execution_reconciliation_required' };
+      await s.handle(reject);
+      await s.handle({ ...s.receipt('turn_input_rejected', s.wire.at(-1), replacement), reason: reject.reason });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(s.reports).toHaveBeenCalledExactlyOnceWith(s.ds, turnId,
+        'worker_rejected:execution_reconciliation_required', 'worker.input_execution_unconfirmed');
+      expect(s.pending.size).toBe(0);
+      expect(s.worker.send).toHaveBeenCalledTimes(1);
+      expect(s.store.execution(s.controller.ref, execution.executionId)?.phase).toBe(phase);
+    },
+  );
+
+  it.each(['accepted', 'running', 'waiting_input', 'blocked', 'succeeded', 'failed', 'cancelled'] as const)(
+    'quietly settles a duplicate refusal with exact persisted evidence (%s)', async phase => {
+      const s = fixture(); const turnId = 'om_restart_confirmed';
+      s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+      s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+      const execution = s.wire.at(-1).sessionCommand.execution;
+      s.store.bindQueuedExecution(s.controller.ref, execution, s.binding.runtime!);
+      s.store.apply(s.controller.ref, { type: 'execution_phase', runtime: s.binding.runtime!, execution, phase }, 'confirmed');
+      expect(s.store.execution(s.controller.ref, execution.executionId)?.phase).toBe(phase);
+      await s.handle({ ...s.receipt('turn_input_rejected'), reason: 'execution_reconciliation_required' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(s.reports).not.toHaveBeenCalled();
+      expect(s.pending.size).toBe(0);
+      expect(s.worker.send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['missing', 'another_execution', 'read_failure'] as const)(
+    'does not silence an unconfirmed input using unrelated or unavailable evidence (%s)', async kind => {
+      const s = fixture(); const turnId = 'om_restart_evidence';
+      s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+      s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+      const record = [...s.pending.values()][0];
+      const originalExecution = record.message.sessionCommand.execution;
+      if (kind === 'missing') delete record.message.sessionCommand.execution;
+      if (kind === 'another_execution') {
+        const other = s.controller.admitInput(turnId, undefined, 'different-admission');
+        s.store.bindQueuedExecution(s.controller.ref, other, s.binding.runtime!);
+        s.store.apply(s.controller.ref, { type: 'execution_phase', runtime: s.binding.runtime!, execution: other, phase: 'accepted' }, 'other');
+        expect(s.store.execution(s.controller.ref, other.executionId)?.phase).toBe('accepted');
+        expect(s.store.execution(s.controller.ref, originalExecution.executionId)?.phase).toBe('queued');
+      }
+      if (kind === 'read_failure') {
+        vi.spyOn(s.store, 'execution').mockImplementationOnce(() => { throw new Error('read failed'); });
+      }
+      // Call the actual settlement function after the event gateway has
+      // identified the delivery; the lookup-failure case must reach its read.
+      await s.env.rejectOrdinaryImDelivery(s.ds, turnId, 1, { reason: 'execution_reconciliation_required' });
+      expect(s.reports).toHaveBeenCalledTimes(1);
+      expect(s.pending.size).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(s.worker.send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps a replacement delivery intact when a rejection names the retired generation', async () => {
+    const s = fixture(); const turnId = 'om_replacement';
+    s.env.failOrdinaryImDelivery = loadWorkerPoolFunction('failOrdinaryImDelivery', s.env);
+    s.ds.workerGeneration = s.ds.session.workerGeneration = 2;
+    s.controller.bindWorker(2);
+    s.env.sendOrdinaryImDeliveryTracked(s.ds, { type: 'message', content: 'question', turnId });
+    const record = [...s.pending.values()][0];
+    await s.env.rejectOrdinaryImDelivery(s.ds, turnId, 1, { reason: 'execution_reconciliation_required' });
+    expect([...s.pending.values()]).toEqual([record]);
+    expect(s.reports).not.toHaveBeenCalled();
+    s.env.completeOrdinaryImDelivery(s.ds, turnId, 2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.worker.send).toHaveBeenCalledTimes(1);
+  });
+
   it('runs the accepted input callback once after the scoped receipt, before commit', async () => {
     const s = fixture();
     s.env.activeSessionsRegistry = new Map([[activeSessionKey(s.ds), s.ds]]);
