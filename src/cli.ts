@@ -89,7 +89,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
-import { validateWorkingDir } from './core/working-dir.js';
+import { validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { resumeFailureMessage } from './cli/resume-error.js';
 import {
@@ -1498,6 +1498,8 @@ export interface CredentialSourceOptions {
   /** Explicit UI seams; production always observes the real terminal. */
   terminalContext?: { stdinIsTTY: boolean | undefined; stdoutIsTTY: boolean | undefined };
   chooseSource?: (items: readonly { label: string; separator?: boolean }[]) => Promise<number | null>;
+  /** Only first-run/add-bot flows opt into the isolated fixed-directory default. */
+  newBotWorkspaceDefault?: boolean;
 }
 
 export async function obtainCredentials(
@@ -1862,14 +1864,21 @@ async function promptBotConfig(
     const raw = await ask(rl, t('setup.dir.scan_prompt'));
     workingDir = raw.trim() || '~';
   } else {
-    // 存在性校验循环——运行时 daemon 对无效 defaultWorkingDir 只会静默回退
-    // 弹卡，setup 阶段必须挡住。留空默认 ~（一定存在，回车即通过）。
+    // 首次安装/新建 Bot 的固定目录留空时使用独立 workspace（仅此默认值自动
+    // 创建）；重配保留旧默认 ~。显式目录仍须已存在，扫描根语义不变。
     for (;;) {
-      const dir = (await ask(rl, t('setup.dir.default_prompt'))).trim() || '~';
-      if (ensureBotDefaultWorkingDirExists({ defaultWorkingDir: dir })) {
+      const input = await ask(rl, t(options.newBotWorkspaceDefault
+        ? 'setup.dir.default_prompt_workspace'
+        : 'setup.dir.default_prompt'));
+      const { workingDir: dir, validation } = validateNewBotWorkingDir(
+        input,
+        options.newBotWorkspaceDefault ? 'fixed' : undefined,
+      );
+      if (validation.ok) {
         defaultWorkingDir = dir;
         break;
       }
+      console.log(`\n❌ ${validation.error}`);
     }
   }
 
@@ -2549,6 +2558,14 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, err instanceof Error ? err.message : String(err));
       return;
     }
+    const newBotDir = validateNewBotWorkingDir(
+      cmd.flags.defaultWorkingDir?.trim(),
+      cmd.flags.workingDir?.trim() ? undefined : 'fixed',
+    );
+    if (!newBotDir.validation.ok) {
+      failSetupScripted(cmd.json, `目录不存在或不是目录: ${newBotDir.validation.path}。请先创建，未写入配置。`);
+      return;
+    }
     const draft = buildLocalBotRecord({
       displayName: cmd.flags.name,
       name: cmd.flags.name,
@@ -2557,7 +2574,7 @@ export async function cmdSetupScripted(
       cliLaunchMode: cliChoice.cliLaunchMode,
       cliPathOverride: cmd.flags.cliPath?.trim(),
       workingDir: cmd.flags.workingDir?.trim(),
-      defaultWorkingDir: cmd.flags.defaultWorkingDir?.trim() || (cmd.flags.workingDir?.trim() ? undefined : '~'),
+      defaultWorkingDir: cmd.flags.workingDir?.trim() ? cmd.flags.defaultWorkingDir?.trim() : newBotDir.workingDir,
       model: cmd.flags.model,
       backendType: cmd.flags.backend?.trim(),
       lang: cmd.flags.lang?.trim(),
@@ -3541,7 +3558,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
       }
 
       console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot') });
+      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot'), newBotWorkspaceDefault: true });
       rl.close();
       if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
       if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3607,7 +3624,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     }
     console.log(`\n当前机器人: ${existingBot.larkAppId} (${existingBot.cliId ?? 'claude-code'})`);
     console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot') });
+    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot'), newBotWorkspaceDefault: true });
     rl.close();
     if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
     if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3632,7 +3649,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
   } else {
     // --- Fresh install ---
-    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run') });
+    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run'), newBotWorkspaceDefault: true });
     if (isDingtalkSetupHandoff(written)) await handOffToDingtalk();
     else if (isWecomSetupHandoff(written)) await handOffToWecom(written);
   }

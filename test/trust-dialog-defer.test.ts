@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm } from '../src/core/cli-startup-blocker.js';
+import { inspectClaudeFolderTrustDialog } from '../src/core/claude-trust-dialog.js';
 import { isCodexFamilyCliId } from '../src/adapters/cli/types.js';
 
 const workerSource = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
@@ -41,8 +42,26 @@ const TRUST_WITH_RESTRICTED_OPTION = [
   '  2. Open restricted',
 ].join('\n');
 
+const CLAUDE_HOME_NO = [
+  'Trust this folder?',
+  '/Users/macos',
+  'Files here can run code without asking. Learn more',
+  '❯ No, exit',
+  '  Yes, I trust this folder',
+  'enter to confirm · esc to cancel',
+].join('\n');
+const CLAUDE_HOME_YES = CLAUDE_HOME_NO.replace('❯ No, exit', '  No, exit').replace('  Yes, I trust this folder', '❯ Yes, I trust this folder');
+const CLAUDE_ORDINARY_YES = [
+  'Quick safety check: Is this a project you created or one you trust?',
+  '/workspace/repo',
+  '❯ 1. Yes, I trust this folder',
+  '  2. No, exit',
+].join('\n');
+
 // The handler's free variables, injected as globals for the eval'd copy.
 let trustHandledValue = false;
+let claudePendingValue = false;
+let claudeExplicitlyDenied = false;
 let restrictedGateHandledValue = false;
 let restrictedArmedValue = false;
 let authoritativeScreen = RESTRICTED_GATE;
@@ -55,6 +74,11 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
     configurable: true,
     get: () => trustHandledValue,
     set: (v: boolean) => { trustHandledValue = v; },
+  });
+  Object.defineProperty(globalThis, 'claudeTrustConfirmPending', {
+    configurable: true,
+    get: () => claudePendingValue,
+    set: (v: boolean) => { claudePendingValue = v; },
   });
   Object.defineProperty(globalThis, 'restrictedFolderGateHandled', {
     configurable: true,
@@ -69,6 +93,13 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
   // Use the real, tested screen matchers / cli guard rather than stubs.
   g.codexRestrictedGateOptionPresent = codexRestrictedGateOptionPresent;
   g.codexRestrictedGateReadyToConfirm = codexRestrictedGateReadyToConfirm;
+  g.inspectClaudeFolderTrustDialog = inspectClaudeFolderTrustDialog;
+  g.hasExplicitClaudeFolderTrustDenial = () => claudeExplicitlyDenied;
+  g.homedir = () => '/Users/macos';
+  g.realpathSync = (path: string) => path;
+  g.activeClaudeStateJsonPath = '/tmp/test-claude.json';
+  g.cliAdapter = { claudeStateJsonPath: '/tmp/test-claude.json' };
+  g.CLAUDE_HOME_TRUST_RECHECK_MS = 150;
   g.isCodexFamilyCliId = isCodexFamilyCliId;
   // Evidence-authority gates the production timer consults before sending.
   g.backendScreenEvidenceIsAuthoritativeForMutation = () => mutationAuthoritative;
@@ -121,6 +152,8 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     trustHandledValue = false;
+    claudePendingValue = false;
+    claudeExplicitlyDenied = false;
     restrictedGateHandledValue = false;
     restrictedArmedValue = false;
     authoritativeScreen = RESTRICTED_GATE;
@@ -425,5 +458,255 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     vi.runAllTimers();
     expect(restrictedGateHandledValue).toBe(false);
     expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+});
+
+describe('Claude home-folder trust confirmation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    trustHandledValue = false;
+    claudePendingValue = false;
+    claudeExplicitlyDenied = false;
+    restrictedGateHandledValue = false;
+    restrictedArmedValue = false;
+    authoritativeScreen = CLAUDE_HOME_NO;
+    mutationAuthoritative = true;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function installClaude(backend: unknown, config: Record<string, unknown> = {}, workflow = false): void {
+    installGlobals(backend, workflow, 'claude-code');
+    (globalThis as Record<string, unknown>).lastInitConfig = {
+      cliId: 'claude-code', workingDir: '/Users/macos', ...config,
+    };
+  }
+
+  it('confirms an ordinary dialog from the authoritative viewport without sending Down', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
+    authoritativeScreen = CLAUDE_ORDINARY_YES;
+    const handler = extractTrustHandler();
+    expect(handler('Yes, I trust this folder')).toBe(true);
+    vi.advanceTimersByTime(399);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('moves the reversed home default with Down, recaptures, then confirms Yes', () => {
+    const sendSpecialKeys = vi.fn((key: string) => {
+      if (key === 'Down') authoritativeScreen = CLAUDE_HOME_YES;
+    });
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    expect(handler(CLAUDE_HOME_NO)).toBe(true);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(claudePendingValue).toBe(true);
+    expect(trustHandledValue).toBe(false);
+    vi.advanceTimersByTime(149);
+    expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+    expect(claudePendingValue).toBe(false);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('does not treat an operator-selected HOME Yes before the first timer as our own Down', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_YES;
+    const handler = extractTrustHandler();
+    expect(handler(CLAUDE_HOME_YES)).toBe(true);
+    vi.advanceTimersByTime(550);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    expect(claudePendingValue).toBe(false);
+    expect(trustHandledValue).toBe(false);
+  });
+
+  it('does not confirm when the HOME dialog is replaced by an ordinary folder after Down', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(400);
+    authoritativeScreen = CLAUDE_ORDINARY_YES;
+    vi.advanceTimersByTime(150);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(trustHandledValue).toBe(false);
+  });
+
+  it('fails closed without Enter when Down does not move the selection', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(550);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(trustHandledValue).toBe(false);
+    expect(claudePendingValue).toBe(false);
+  });
+
+  it('fails closed when the operator leaves the dialog after Down', () => {
+    const sendSpecialKeys = vi.fn(() => { authoritativeScreen = '❯ Ask Claude anything'; });
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(550);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(trustHandledValue).toBe(false);
+  });
+
+  it('does not navigate a non-home dialog whose default is No', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
+    authoritativeScreen = CLAUDE_HOME_NO.replace('/Users/macos', '/workspace/repo');
+    const handler = extractTrustHandler();
+    handler('Yes, I trust this folder');
+    vi.runAllTimers();
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    expect(trustHandledValue).toBe(false);
+  });
+
+  it('never auto-confirms an explicitly denied folder', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    claudeExplicitlyDenied = true;
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    expect(handler(CLAUDE_HOME_NO)).toBe(false);
+    vi.runAllTimers();
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    expect(claudePendingValue).toBe(false);
+  });
+
+  it('rechecks an explicit denial after Down and withholds Enter', () => {
+    const sendSpecialKeys = vi.fn((key: string) => {
+      if (key === 'Down') {
+        authoritativeScreen = CLAUDE_HOME_YES;
+        claudeExplicitlyDenied = true;
+      }
+    });
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(550);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(trustHandledValue).toBe(false);
+  });
+
+  it.each([
+    [{ adoptMode: true }],
+    [{ existingAppServerEndpoint: 'http://app-server' }],
+    [{ sharedServer: { transport: 'agy-connect' } }],
+  ])('leaves externally owned sessions alone: %j', config => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys }, config);
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    expect(handler(CLAUDE_HOME_NO)).toBe(false);
+    vi.runAllTimers();
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('leaves a workflow trust decision to its owner', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys }, {}, true);
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    expect(handler(CLAUDE_HOME_NO)).toBe(false);
+    vi.runAllTimers();
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not send the post-Down Enter after a generation change', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(400);
+    authoritativeScreen = CLAUDE_HOME_YES;
+    (globalThis as Record<string, unknown>).cliSpawnGeneration = 1;
+    vi.advanceTimersByTime(150);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+  });
+
+  it('does not send the post-Down Enter into a replacement backend', () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    installClaude({ sendSpecialKeys: first });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(400);
+    authoritativeScreen = CLAUDE_HOME_YES;
+    (globalThis as Record<string, unknown>).backend = { sendSpecialKeys: second };
+    vi.advanceTimersByTime(150);
+    expect(first.mock.calls).toEqual([['Down']]);
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it('swallows repeated frames across both phases and sends exactly Down then Enter', () => {
+    const sendSpecialKeys = vi.fn((key: string) => {
+      if (key === 'Down') authoritativeScreen = CLAUDE_HOME_YES;
+    });
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    expect(handler(CLAUDE_HOME_NO)).toBe(true);
+    expect(handler(CLAUDE_HOME_NO)).toBe(false);
+    vi.advanceTimersByTime(400);
+    expect(handler(CLAUDE_HOME_YES)).toBe(false);
+    vi.advanceTimersByTime(150);
+    handler(CLAUDE_HOME_YES);
+    vi.runAllTimers();
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+  });
+
+  it('refuses to send Down from non-authoritative or remote screen evidence', () => {
+    for (const config of [{ backendType: 'remote-runner' }, {}]) {
+      const sendSpecialKeys = vi.fn();
+      installClaude({ sendSpecialKeys }, config);
+      mutationAuthoritative = 'backendType' in config;
+      authoritativeScreen = CLAUDE_HOME_NO;
+      const handler = extractTrustHandler();
+      handler(CLAUDE_HOME_NO);
+      vi.advanceTimersByTime(400);
+      expect(sendSpecialKeys).not.toHaveBeenCalled();
+      expect(claudePendingValue).toBe(false);
+      vi.clearAllTimers();
+    }
+  });
+
+  it('keeps a stale timer from clearing a newer generation pending latch', () => {
+    const oldSend = vi.fn();
+    const newSend = vi.fn((key: string) => {
+      if (key === 'Down') authoritativeScreen = CLAUDE_HOME_YES;
+    });
+    installClaude({ sendSpecialKeys: oldSend });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(40);
+    claudePendingValue = false; // teardown for the replaced generation
+    (globalThis as Record<string, unknown>).cliSpawnGeneration = 1;
+    (globalThis as Record<string, unknown>).backend = { sendSpecialKeys: newSend };
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(360); // old timer fires at t=400
+    expect(claudePendingValue).toBe(true);
+    expect(handler(CLAUDE_HOME_NO)).toBe(false);
+    vi.advanceTimersByTime(550);
+    expect(oldSend).not.toHaveBeenCalled();
+    expect(newSend.mock.calls).toEqual([['Down'], ['Enter']]);
   });
 });

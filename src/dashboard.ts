@@ -285,6 +285,7 @@ import {
 } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
+import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
@@ -8086,15 +8087,6 @@ const server = createServer(async (req, res) => {
           message: `所选 Agent 当前无法启动：${availability.reason ?? '本地启动依赖不可用'}。请先在 dashboard 所在机器安装后重试。`,
         });
       }
-      // 工作目录: 留空 → '~'; 在 daemon 主机上校验目录确实存在 (对齐 setup 的
-      // ensureBotWorkingDirsExist). 失败 fail-fast, 让用户在扫码前就改对.
-      const workingDir = typeof parsed.workingDir === 'string' && parsed.workingDir.trim()
-        ? parsed.workingDir.trim()
-        : '~';
-      const bad = invalidWorkingDirs({ workingDir });
-      if (bad.length > 0) {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${bad.join(', ')}` });
-      }
       // 目录模式: 'fixed' → defaultWorkingDir（直接启动）；'card' → workingDir（弹卡）。
       // 缺省不传按 'card' 处理，兼容不带该字段的旧客户端。
       const dirModeRaw = typeof parsed.dirMode === 'string' ? parsed.dirMode.trim() : '';
@@ -8102,6 +8094,18 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_dir_mode', message: 'dirMode 必须是 fixed 或 card' });
       }
       const dirMode = dirModeRaw === 'fixed' ? 'fixed' as const : dirModeRaw === 'card' ? 'card' as const : undefined;
+      // 仅新建 fixed 的空值使用可自动创建的独立 workspace；card 空值仍扫描 ~，
+      // 显式路径保持原有的存在性校验，不改变存量 Bot 的运行时回落。
+      const directory = validateNewBotWorkingDir(
+        typeof parsed.workingDir === 'string' ? parsed.workingDir : undefined,
+        // 克隆最终采用源 Bot 目录；这里只做旧式存在性检查，绝不创建会被
+        // cloneBotConfig 覆盖的默认 workspace。
+        typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim() ? undefined : dirMode,
+      );
+      if (!directory.validation.ok) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${directory.validation.path}` });
+      }
+      const workingDir = directory.workingDir;
       const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
       const appName = typeof parsed.appName === 'string' && parsed.appName.trim() ? parsed.appName.trim() : undefined;
       if (appName && Array.from(appName).length > 64) {

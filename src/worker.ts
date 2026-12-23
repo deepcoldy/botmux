@@ -270,7 +270,8 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
-import { updateClaudeStateFile } from './core/claude-folder-trust.js';
+import { hasExplicitClaudeFolderTrustDenial, updateClaudeStateFile } from './core/claude-folder-trust.js';
+import { inspectClaudeFolderTrustDialog } from './core/claude-trust-dialog.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
   antigravityRestartTurnOpen,
@@ -6902,7 +6903,7 @@ function probeStartupBlocker(source: string): CliStartupBlocker | null {
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return null;
   let screen = '';
   try { screen = captureBackendScreen(be); } catch { return null; }
-  const blocker = detectCliStartupBlocker(screen);
+  const blocker = detectCliStartupBlocker(screen, lastInitConfig?.cliId);
   const current = startupBlocker?.generation === cliSpawnGeneration ? startupBlocker : null;
   if (!blocker) {
     if (current) current.visible = false;
@@ -9367,7 +9368,7 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   }
   // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。宽度用于区分窄屏
   // 占位符被右边界截断与宽屏真人输入了一个未闭合引号。
-  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport, renderCols))) {
+  if (preferBackend && viewport && (detectCliStartupBlocker(viewport, lastInitConfig?.cliId) || openCode2ComposerHasDraft(viewport, renderCols))) {
     return { viewport, promptVisible: false, blocked: true };
   }
   return { viewport, promptVisible: visible(viewport) };
@@ -9414,7 +9415,7 @@ function armFirstWriteLivenessRecheck(): void {
       return;
     }
     const screen = firstWriteScreen();
-    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport))) {
+    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport, lastInitConfig?.cliId))) {
       promptSeenAtMs = 0;
       if (pastHardCap && screen.blocked) notifyFirstWriteHeldPastHardCap();
       schedule(FIRST_WRITE_HELD_POLL_MS);
@@ -9486,7 +9487,7 @@ function argvFirstTurnTypeAheadBooted(supportsTypeAhead: boolean): boolean {
     hasReadyPattern: !!cliAdapter.readyPattern,
     hasStartupPendingPattern: !!cliAdapter.startupPendingPattern,
     composerVisible: promptVisible,
-    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport)),
+    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport, lastInitConfig?.cliId)),
     firstWriteConfirmed: firstWriteLivenessConfirmed,
   });
 }
@@ -36263,6 +36264,14 @@ function maybeRestoreCodexTuiAsyncQuestion(): void {
 //               intact in a single PTY chunk.
 const TRUST_DIALOG_PATTERN = /Yes, I trust this folder|Yes, continue|Trust and continue/;
 let trustHandled = false;
+// Claude Code needs an authoritative-screen check before every key. A pending
+// latch covers both the initial check and the post-Down recheck; unlike
+// trustHandled it is released after a failed check so a later frame can retry.
+let claudeTrustConfirmPending = false;
+// Effective state path for this spawn (including per-bot CLAUDE_CONFIG_DIR
+// redirection), used to honour an existing explicit folder-trust denial.
+let activeClaudeStateJsonPath: string | undefined;
+const CLAUDE_HOME_TRUST_RECHECK_MS = 150;
 // Codex ≥0.177 "Folder access / Open restricted" gate for an explicitly
 // untrusted cwd/git-root (the trust override is deliberately withheld). Its
 // default Enter opens restricted WITHOUT granting trust; handled once per gen.
@@ -36978,7 +36987,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
   // its Hooks review menu.
   // A workflow reports an interactive trust dialog to its owner as blocked.
   // A scheduled Enter could accept it before the pool receives that notice.
-  if (lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
+  if (lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
 
   // Checked before the trust latch: the migration picker follows the trust
   // dialog on a first launch. Observation only — the chunk is not consumed.
@@ -37040,6 +37049,85 @@ function handleVisibleStartupInteraction(data: string): boolean {
       } catch {
         // tmux session exited etc.: a stray Enter is meaningless; ignore.
       }
+    }, 400);
+    return true;
+  }
+  // Claude Code's home-folder trust dialog deliberately selects "No, exit".
+  // A PTY chunk only arms this path: every key is authorised by a fresh,
+  // authoritative viewport inspection. The home form gets Down, then a second
+  // capture must prove that Yes is really selected before Enter is sent.
+  if (lastInitConfig?.cliId === 'claude-code' && stripped.includes('Yes, I trust this folder')) {
+    if (claudeTrustConfirmPending) return false;
+    const cfgAtSchedule = lastInitConfig;
+    const backendAtSchedule = backend;
+    const generationAtSchedule = cliSpawnGeneration;
+    const stateJsonPath = activeClaudeStateJsonPath ?? cliAdapter?.claudeStateJsonPath;
+    const canonicalPath = (path: string): string => {
+      try { return realpathSync(path); } catch { return path; }
+    };
+    const dialogContext = {
+      workingDir: canonicalPath(cfgAtSchedule.workingDir),
+      homeDir: canonicalPath(homedir()),
+    };
+    if (!backendAtSchedule || hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath)) return false;
+    claudeTrustConfirmPending = true;
+    log('Claude folder-trust dialog detected; verifying the selected row before any key');
+    const current = () => backend === backendAtSchedule && cliSpawnGeneration === generationAtSchedule;
+    const explicitlyDenied = () => hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath);
+    const inspectCurrentDialog = (phase: 'initial' | 'postDown') => {
+      if (!current() || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint
+        || lastInitConfig?.sharedServer || isWorkflowWorker() || explicitlyDenied()) return null;
+      // Historical ZMX scrollback and remote snapshots cannot authorise input.
+      if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return null;
+      if (!backendScreenEvidenceIsAuthoritativeForMutation()) return null;
+      try {
+        return inspectClaudeFolderTrustDialog(captureBackendScreen(backendAtSchedule), { ...dialogContext, phase });
+      } catch {
+        return null;
+      }
+    };
+    const sendKey = (key: 'Down' | 'Enter'): boolean => {
+      if (!current()) return false;
+      try {
+        invalidatePromptReadinessEvidence();
+        if ('sendSpecialKeys' in backendAtSchedule) {
+          return (backendAtSchedule as any).sendSpecialKeys(key) !== false;
+        }
+        backendAtSchedule.write(key === 'Down' ? '\x1b[B' : '\r');
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const confirmHomeSelection = () => {
+      if (!current()) return;
+      claudeTrustConfirmPending = false;
+      const dialog = inspectCurrentDialog('postDown');
+      if (dialog?.action !== 'enter') {
+        log('Claude home-folder trust selection did not move to Yes; leaving the dialog for the operator');
+        return;
+      }
+      trustHandled = true;
+      sendKey('Enter');
+    };
+    setTimeout(() => {
+      if (!current()) return;
+      const dialog = inspectCurrentDialog('initial');
+      if (!dialog) {
+        claudeTrustConfirmPending = false;
+        return;
+      }
+      if (dialog.action === 'enter') {
+        claudeTrustConfirmPending = false;
+        trustHandled = true;
+        sendKey('Enter');
+        return;
+      }
+      if (!sendKey('Down')) {
+        claudeTrustConfirmPending = false;
+        return;
+      }
+      setTimeout(confirmHomeSelection, CLAUDE_HOME_TRUST_RECHECK_MS);
     }, 400);
     return true;
   }
@@ -53392,6 +53480,9 @@ async function spawnCliBody(
 
     }
   }
+  activeClaudeStateJsonPath = cliAdapter.claudeDataDir
+    ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
+    : undefined;
   const perBotInjectEnv = cfg.substituteReadOnly
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
@@ -60778,6 +60869,8 @@ function killCli(opts: {
   herdrWebCursor = null;
   altBufferActive = false;
   trustHandled = false;
+  claudeTrustConfirmPending = false;
+  activeClaudeStateJsonPath = undefined;
   restrictedFolderGateHandled = false;
   restrictedGateConfirmPending = false;
   codexUpdateDialogGuard.reset();

@@ -2556,6 +2556,7 @@ export const messages: Record<string, string> = {
   'setup.dir.repo_picker_hint': '新话题先弹卡片，从扫描到的 git 仓库中选一个再启动',
   'setup.dir.scan_prompt': '仓库扫描根目录（卡片会列出其下的 git 仓库，逗号分隔多个）[~]: ',
   'setup.dir.default_prompt': '默认工作目录（新话题直接在此目录启动）[~]: ',
+  'setup.dir.default_prompt_workspace': '默认工作目录（新话题直接在此目录启动）[~/botmux-workspace，缺失时自动创建]: ',
 
   'setup.owner.title': '管理员 (owner)',
   'setup.owner.help_1': '必填。至少一个能操作机器人的管理员，多个值用逗号分隔。',

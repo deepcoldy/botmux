@@ -65,6 +65,36 @@ describe('detectCliStartupBlocker', () => {
     }
   });
 
+  it('classifies both Claude folder-trust wordings as Claude, including the reversed home dialog', () => {
+    const legacy = [
+      'Quick safety check: Is this a project you created or one you trust?',
+      '❯ 1. Yes, I trust this folder',
+      '  2. No, exit',
+    ].join('\n');
+    const home = [
+      'Trust this folder?',
+      '/Users/macos',
+      'This is your home folder, so Yes lasts for this session only.',
+      '❯ No, exit',
+      '  Yes, I trust this folder',
+    ].join('\n');
+    for (const screen of [legacy, home]) {
+      expect(detectCliStartupBlocker(screen, 'claude-code')).toEqual({ kind: 'folder_trust', rule: 'claude-folder-trust' });
+    }
+  });
+
+  it('disambiguates identical Claude and Antigravity trust wording by the actual CLI', () => {
+    const screen = [
+      'Trust this folder?',
+      '/workspace/repo',
+      '❯ Yes, I trust this folder',
+      '  No, exit',
+    ].join('\n');
+    expect(detectCliStartupBlocker(screen, 'claude-code')).toEqual({ kind: 'folder_trust', rule: 'claude-folder-trust' });
+    expect(detectCliStartupBlocker(screen, 'antigravity')).toEqual({ kind: 'folder_trust', rule: 'antigravity-folder-trust' });
+    expect(detectCliStartupBlocker(screen)).toBeNull();
+  });
+
   it('does not fire on the Claude Code composer those questions lead to', () => {
     expect(detectCliStartupBlocker(fixture('claude-2.1.310-composer.txt'))).toBeNull();
   });
