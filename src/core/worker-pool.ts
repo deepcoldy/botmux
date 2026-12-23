@@ -17120,6 +17120,19 @@ export function hasCurrentDurableRawInputDispatch(ds: DaemonSession, turnId: str
   return generation !== undefined && ds.durableRawInputDispatches?.get(turnId) === generation;
 }
 
+/** Whether prompt_ready has dequeued this exact durable turn but has not yet
+ * reached the worker-IPC acceptance boundary. A stale worker/generation entry
+ * is immediately inert; the prompt_ready finally removes it after the pending
+ * preparation settles. */
+export function hasCurrentDurableRawInputPreparation(ds: DaemonSession, turnId: string): boolean {
+  const preparation = ds.durableRawInputPreparation;
+  return preparation?.durablePrimary === true
+    && preparation.turnId === turnId
+    && !!ds.worker && !ds.worker.killed
+    && ds.workerGeneration === preparation.workerGeneration
+    && ds.session.workerGeneration === preparation.workerGeneration;
+}
+
 /** The worker reported writing this turn's input. Only the first report
  *  counts: a replayed or duplicate start must not move the fence later. */
 export function noteRawInputStarted(ds: DaemonSession, turnId: string): void {
@@ -37544,6 +37557,7 @@ function setupWorkerHandlers(
           const durableRaw = ds.pendingRawDurablePrimary === true;
           ds.pendingRawTurnId = undefined;
           ds.pendingRawDurablePrimary = undefined;
+          ds.pendingRawInputForkAccepted = undefined;
           // Input buffered while the repo card was pending rides on the SAME
           // IPC: worker message handlers run concurrently (async handlers
           // don't serialize), so a separate `message` IPC could write into
@@ -37569,6 +37583,14 @@ function setupWorkerHandlers(
             holding: true,
           };
           ds.rawInputFence = dispatchFence;
+          // Publish the durable preparing identity before the FIRST await. It
+          // bridges pending → accepted without claiming that IPC was accepted.
+          // Identity-based cleanup prevents an old preparation from clearing a
+          // newer generation's entry after an overlapping async settle.
+          const durablePreparation: DaemonSession['durableRawInputPreparation'] = durableRaw && rawTurnId
+            ? { turnId: rawTurnId, workerGeneration, durablePrimary: true }
+            : undefined;
+          if (durablePreparation) ds.durableRawInputPreparation = durablePreparation;
           try {
             if (rawTurnId) await requireCallbacks().prepareRawInputTurn?.(ds, rawTurnId);
             if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
@@ -37667,6 +37689,9 @@ function setupWorkerHandlers(
               }, followUp.turnId, { codexAppInputAccepted: !!followUpCodexAppInput });
             }
           } finally {
+            if (durablePreparation && ds.durableRawInputPreparation === durablePreparation) {
+              ds.durableRawInputPreparation = undefined;
+            }
             if (ds.rawInputFence === dispatchFence) ds.rawInputFence = undefined;
           }
         }

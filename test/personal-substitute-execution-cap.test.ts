@@ -98,6 +98,7 @@ describe('personal bridge execution cap after full command classification', () =
       isRemoteBackendSession: () => false,
       hasQueuedActivationAdmissionGate: () => false,
       hasCurrentDurableRawInputDispatch: () => false,
+      hasCurrentDurableRawInputPreparation: () => false,
       fastToggleUnsupportedBackend: () => false,
       framedChatCompactBusy: () => false,
       shouldColdResumeDormantPassthrough: () => false,

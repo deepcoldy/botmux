@@ -540,6 +540,20 @@ export interface DaemonSession {
    *  Used only to retain same-turn IPC acceptance evidence after the one-shot
    *  buffer dequeues; never projected as native/provider submission proof. */
   pendingRawDurablePrimary?: true;
+  /** The fork owning this exact pending raw turn reached terminal `accepted`.
+   *  A same-turn durable retry may cold-resume an orphaned buffer only when this
+   *  is set; a deferred or still-preparing fork retains ownership and must not
+   *  be raced by a second fork. In-memory only, like the raw buffer itself. */
+  pendingRawInputForkAccepted?: true;
+  /** A durable raw command dequeued by prompt_ready but not yet accepted by
+   *  worker IPC. Published before the first preparation await so a same-turn
+   *  Inbox retry waits instead of falling through to live delivery. This is
+   *  in-flight identity only, never accepted/native/provider commit evidence. */
+  durableRawInputPreparation?: {
+    turnId: string;
+    workerGeneration: number;
+    durablePrimary: true;
+  };
   /** Bounded in-memory turn → worker-generation history for durable raw IPC
    *  accepts. Unlike pendingRawInput, this survives prompt_ready dequeue so an
    *  Inbox retry cannot type the same command into the same live worker twice. */

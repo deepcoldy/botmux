@@ -83,6 +83,7 @@ const mocks = vi.hoisted(() => {
       return { session: draft, result, rows };
     }),
     updateSession: vi.fn((session: any) => { sessions.set(session.sessionId, session); }),
+    updateSessionPid: vi.fn(),
     getSession: vi.fn((sessionId: string) => sessions.get(sessionId)),
     listSessionsStrict: vi.fn(() => [...sessions.values()]),
     mutateOwnedSessionsAtomically: vi.fn((ids: string[], mutate: (fresh: Map<string, any>) => unknown) => {
@@ -143,6 +144,7 @@ vi.mock('../src/services/session-store.js', async () => {
     createSession: mocks.createSession,
     createSessionWithOwnedMutation: mocks.createSessionWithOwnedMutation,
     updateSession: mocks.updateSession,
+    updateSessionPid: mocks.updateSessionPid,
     getSession: mocks.getSession,
     getOwnedSession: mocks.getSession,
     listSessionsStrict: mocks.listSessionsStrict,
@@ -202,6 +204,7 @@ vi.mock('../src/core/next-step-io.js', () => {
 });
 
 import { mkdirSync, readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { sessionKey } from '../src/core/types.js';
@@ -218,7 +221,17 @@ import {
   __testOnly_resolveXpiHumanOpenId as resolveXpiHumanOpenId,
   __testOnly_restoreSessionsAndScheduleStartupRecovery as restoreSessionsAndScheduleStartupRecovery,
 } from '../src/daemon.js';
-import { getActiveSessionsRegistry, setActiveSessionsRegistry, stampIdleSinceAt } from '../src/core/worker-pool.js';
+import {
+  getActiveSessionsRegistry,
+  setActiveSessionsRegistry,
+  stampIdleSinceAt,
+  initWorkerPool,
+  __testOnly_setupWorkerHandlers,
+  __testOnly_setSuspendBackingVerifier,
+  suspendWorker,
+  hasCurrentDurableRawInputDispatch,
+  hasCurrentDurableRawInputPreparation,
+} from '../src/core/worker-pool.js';
 import {
   applyIdleAutoCompactSetting,
   runIdleAutoCompactSweep,
@@ -300,6 +313,24 @@ function makeCtx(anchor: string, messageId: string): any {
     anchor,
     larkAppId: APP,
   };
+}
+
+function makeFakeIpcWorker(pid = 12345): any {
+  const worker = new EventEmitter() as any;
+  worker.killed = false;
+  worker.connected = true;
+  worker.pid = pid;
+  worker.send = vi.fn(() => true);
+  worker.kill = vi.fn();
+  worker.stdout = new EventEmitter();
+  worker.stderr = new EventEmitter();
+  return worker;
+}
+
+function rawWrites(worker: any, content?: string): any[] {
+  return worker.send.mock.calls
+    .map((call: any[]) => call[0])
+    .filter((message: any) => message?.type === 'raw_input' && (content === undefined || message.content === content));
 }
 
 function seedThreadSession(anchor: string, title: string): DaemonSession {
@@ -3589,6 +3620,201 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
     expect(ds.pendingRawInput).toBe(command);
     expect(ds.pendingRawTurnId).toBe(turnId);
+  });
+
+  it('serializes a same-turn durable retry through preparing and then accepted raw IPC evidence', async () => {
+    vi.useFakeTimers();
+    let releasePrepare: (() => void) | undefined;
+    try {
+      const anchor = 'om_thread_dormant_goal_prepare_window';
+      const turnId = `${anchor}_input`;
+      const command = '/goal this exact command must run once';
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      ds.session.cliId = 'claude-code';
+      ds.session.sessionLifecycle = 'suspended';
+      ds.session.suspendedColdResume = true;
+      ds.workerGeneration = 4;
+      ds.session.workerGeneration = 4;
+      const worker = makeFakeIpcWorker();
+      let announcePrepare!: () => void;
+      const prepareStarted = new Promise<void>(resolve => { announcePrepare = resolve; });
+      initWorkerPool({
+        sessionReply: vi.fn(async () => 'om_probe_card'),
+        getSessionWorkingDir: () => '/tmp',
+        getActiveCount: () => 1,
+        closeSession: vi.fn(),
+        prepareRawInputTurn: async () => {
+          announcePrepare();
+          await new Promise<void>(resolve => { releasePrepare = resolve; });
+        },
+      });
+      setActiveSessionsRegistry(activeSessions);
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, _resume: unknown, options: any) => {
+        target.worker = worker;
+        target.workerGeneration = 5;
+        target.session.workerGeneration = 5;
+        target.session.sessionLifecycle = 'active';
+        target.session.suspendedColdResume = undefined;
+        target.workerReady = true;
+        options.onAdmission?.('accepted');
+        return true;
+      });
+      const event = makeEventData(turnId, command, anchor);
+      const first = makeCtx(anchor, turnId);
+      first.durablePrimaryDispatch = { attempt: 1, signal: new AbortController().signal };
+      first.queuePostAdmissionOutput = vi.fn();
+      await handleThreadReply(event, first);
+      expect(ds.pendingRawInput).toBe(command);
+
+      __testOnly_setupWorkerHandlers(ds, worker);
+      worker.emit('message', { type: 'prompt_ready' });
+      await prepareStarted;
+      expect(ds.pendingRawInput).toBeUndefined();
+      expect(ds.rawInputFence?.holding).toBe(true);
+      expect(hasCurrentDurableRawInputPreparation(ds, turnId)).toBe(true);
+      expect(hasCurrentDurableRawInputDispatch(ds, turnId)).toBe(false);
+
+      const preparingRetry = makeCtx(anchor, turnId);
+      preparingRetry.durablePrimaryDispatch = { attempt: 2, signal: new AbortController().signal };
+      await handleThreadReply(event, preparingRetry);
+      expect(preparingRetry.ingressAdmission?.retryReason).toBe('raw passthrough is preparing CLI turn identity');
+      expect(rawWrites(worker, command)).toHaveLength(0);
+
+      releasePrepare?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.durableRawInputPreparation).toBeUndefined();
+      expect(rawWrites(worker, command)).toHaveLength(1);
+      expect(hasCurrentDurableRawInputDispatch(ds, turnId)).toBe(true);
+
+      const acceptedRetry = makeCtx(anchor, turnId);
+      acceptedRetry.durablePrimaryDispatch = { attempt: 3, signal: new AbortController().signal };
+      await handleThreadReply(event, acceptedRetry);
+      expect(acceptedRetry.ingressAdmission?.admitted).toBe(true);
+      expect(acceptedRetry.ingressAdmission?.retryReason).toBeUndefined();
+      expect(rawWrites(worker, command)).toHaveLength(1);
+    } finally {
+      releasePrepare?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['synchronous rejected', 'deferred then rejected'] as const)('keeps %s with fork=true unadmitted and clears its exact raw turn', async admissionTiming => {
+    vi.useFakeTimers();
+    try {
+      const anchor = `om_thread_dormant_goal_${admissionTiming.replaceAll(' ', '_')}`;
+      const turnId = `${anchor}_input`;
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      ds.session.sessionLifecycle = 'suspended';
+      ds.session.suspendedColdResume = true;
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((_target: any, _input: unknown, _resume: unknown, options: any) => {
+        admissionOptions = options;
+        if (admissionTiming === 'deferred then rejected') options.marginalReclaimScheduled = true;
+        options.onAdmission?.(admissionTiming === 'deferred then rejected' ? 'deferred' : 'rejected');
+        return true;
+      });
+      const ctx = makeCtx(anchor, turnId);
+      ctx.durablePrimaryDispatch = { attempt: 1, signal: new AbortController().signal };
+      ctx.queuePostAdmissionOutput = vi.fn();
+      const handling = handleThreadReply(makeEventData(turnId, '/goal rejected despite boolean true', anchor), ctx);
+      if (admissionTiming === 'deferred then rejected') {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(admissionOptions).toBeDefined();
+        admissionOptions.onAdmission('rejected');
+      }
+      await handling;
+
+      expect({
+        pendingRawInput: ds.pendingRawInput,
+        pendingRawTurnId: ds.pendingRawTurnId,
+        pendingRawInputForkAccepted: ds.pendingRawInputForkAccepted,
+        admitted: ctx.ingressAdmission?.admitted,
+      }).toEqual({
+        pendingRawInput: undefined,
+        pendingRawTurnId: undefined,
+        pendingRawInputForkAccepted: undefined,
+        admitted: false,
+      });
+      expect(repliedText()).not.toContain(admittedNotice());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cold-resumes the exact accepted raw buffer after suspend and writes it once on the replacement worker', async () => {
+    vi.useFakeTimers();
+    try {
+      initWorkerPool({
+        sessionReply: vi.fn(async () => 'om_probe_card'),
+        getSessionWorkingDir: () => '/tmp',
+        getActiveCount: () => 1,
+        closeSession: vi.fn(),
+      });
+      setActiveSessionsRegistry(activeSessions);
+      __testOnly_setSuspendBackingVerifier(() => true);
+      const anchor = 'om_thread_dormant_goal_suspend_before_ready';
+      const turnId = `${anchor}_input`;
+      const command = '/goal survive a manual suspend';
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      ds.session.cliId = 'claude-code';
+      ds.session.sessionLifecycle = 'suspended';
+      ds.session.suspendedColdResume = true;
+      ds.initConfig = { backendType: 'tmux' };
+      const workers: any[] = [];
+      mocks.forkWorker.mockImplementation((target: any, _input: unknown, _resume: unknown, options: any) => {
+        const worker = makeFakeIpcWorker(12345 + workers.length);
+        workers.push(worker);
+        target.worker = worker;
+        target.workerGeneration = (target.workerGeneration ?? 4) + 1;
+        target.session.workerGeneration = target.workerGeneration;
+        target.session.sessionLifecycle = 'active';
+        target.session.suspendedColdResume = undefined;
+        target.initConfig = { backendType: 'tmux' };
+        target.workerReady = true;
+        options?.onAdmission?.('accepted');
+        return true;
+      });
+      const event = makeEventData(turnId, command, anchor);
+      const first = makeCtx(anchor, turnId);
+      first.durablePrimaryDispatch = { attempt: 1, signal: new AbortController().signal };
+      await handleThreadReply(event, first);
+      const firstWorker = workers[0];
+      __testOnly_setupWorkerHandlers(ds, firstWorker);
+      expect(ds.pendingRawInput).toBe(command);
+      expect(ds.pendingRawInputForkAccepted).toBe(true);
+
+      expect(suspendWorker(ds, 'manual_suspend')).toBe(true);
+      expect(ds.worker).toBeNull();
+      firstWorker.emit('message', { type: 'prompt_ready' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rawWrites(firstWorker, command)).toHaveLength(0);
+
+      const retry = makeCtx(anchor, turnId);
+      retry.durablePrimaryDispatch = { attempt: 2, signal: new AbortController().signal };
+      await handleThreadReply(event, retry);
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(2);
+      expect(retry.ingressAdmission?.retryReason).toBeUndefined();
+      expect(retry.ingressAdmission?.admitted).toBe(true);
+      expect(ds.pendingRawInput).toBe(command);
+
+      const replacementWorker = workers[1];
+      expect(replacementWorker).not.toBe(firstWorker);
+      __testOnly_setupWorkerHandlers(ds, replacementWorker);
+      replacementWorker.emit('message', { type: 'prompt_ready' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(rawWrites(firstWorker, command)).toHaveLength(0);
+      expect(rawWrites(replacementWorker, command)).toHaveLength(1);
+      expect(rawWrites(firstWorker, command).length + rawWrites(replacementWorker, command).length).toBe(1);
+      expect(ds.durableRawInputPreparation).toBeUndefined();
+      expect(hasCurrentDurableRawInputDispatch(ds, turnId)).toBe(true);
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+      vi.useRealTimers();
+    }
   });
 
   it('clears the raw buffer and stays unadmitted when a dormant refork is rejected', async () => {

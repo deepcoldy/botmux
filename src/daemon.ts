@@ -720,6 +720,7 @@ import {
   codexAppCleanInputAcceptedForSession,
   hasQueuedActivationAdmissionGate,
   hasCurrentDurableRawInputDispatch,
+  hasCurrentDurableRawInputPreparation,
   sendPromptCacheKeepalive,
   sendWorkerSessionInput,
   killWorker,
@@ -38204,16 +38205,33 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingRawInputEnqueuedAt = undefined;
         ds.pendingRawTurnId = undefined;
         ds.pendingRawDurablePrimary = undefined;
+        ds.pendingRawInputForkAccepted = undefined;
       };
       ds.pendingRawInput = dormantRaw.commandContent;
       ds.pendingRawInputEnqueuedAt = Date.now();
       ds.pendingRawTurnId = parsed.messageId;
       ds.pendingRawDurablePrimary = ctx.durablePrimaryDispatch ? true : undefined;
+      ds.pendingRawInputForkAccepted = undefined;
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, parsed.messageId);
       const forkOptions = primaryAdmission?.options ?? {};
       let rawForkOwned = false;
+      let rawForkTerminalAccepted = false;
+      let rawForkTerminalRejected = false;
       observeForkAdmission(forkOptions, admission => {
-        if (admission === 'accepted' || admission === 'deferred') rawForkOwned = true;
+        if (admission === 'accepted') {
+          rawForkTerminalAccepted = true;
+          rawForkOwned = true;
+          if (ds.pendingRawTurnId === parsed.messageId) ds.pendingRawInputForkAccepted = true;
+        } else if (admission === 'deferred') {
+          if (!rawForkTerminalAccepted) rawForkOwned = true;
+        } else if (!rawForkTerminalAccepted) {
+          // forkWorker's boolean only says the request was handled. A terminal
+          // rejection can accompany `true` (or follow marginal deferral), and
+          // owns neither a worker nor this raw buffer.
+          rawForkTerminalRejected = true;
+          rawForkOwned = false;
+          clearRawBuffer();
+        }
         reforkTurn?.onForkAdmission(admission);
       });
       let rawReforkAccepted = false;
@@ -38232,11 +38250,11 @@ async function handleThreadReplyAdmittedInner(
         primaryAdmission?.markForkReturned();
         await primaryAdmission?.waitIfMarginal();
       } catch (error) {
-        if (!rawForkOwned) clearRawBuffer();
+        if (!rawForkOwned || rawForkTerminalRejected) clearRawBuffer();
         reforkTurn?.releaseIdleCompactArmIfUnadmitted();
         throw error;
       }
-      if (!rawReforkAccepted) {
+      if (!rawReforkAccepted || rawForkTerminalRejected) {
         clearRawBuffer();
         reforkTurn?.releaseIdleCompactArm();
         return;
@@ -38843,7 +38861,12 @@ function shouldColdResumeDormantPassthrough(
   cmd: string,
   larkAppId: string,
   cliId: string,
+  opts?: { replayAcceptedPendingRawTurnId?: string },
 ): boolean {
+  const replayAcceptedPendingRaw = opts?.replayAcceptedPendingRawTurnId !== undefined
+    && ds.pendingRawInput !== undefined
+    && ds.pendingRawTurnId === opts.replayAcceptedPendingRawTurnId
+    && ds.pendingRawInputForkAccepted === true;
   return deriveSessionPhase(ds) === 'dormant'
     && (!ds.worker || ds.worker.killed)
     && !ds.pendingRepo
@@ -38858,7 +38881,7 @@ function shouldColdResumeDormantPassthrough(
     && !ds.session.xpiSharedCwdAdmissionGroupId
     && !isSessionTransferring(ds)
     && !hasQueuedActivationAdmissionGate(ds)
-    && ds.pendingRawInput === undefined
+    && (ds.pendingRawInput === undefined || replayAcceptedPendingRaw)
     && ds.pendingFollowUpInput === undefined
     && coldStartPassthroughCommands(larkAppId, cliId).has(cmd);
 }
@@ -39374,19 +39397,35 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           return true;
         }
         const deliveryContent = capPersonalBridgeExecutionText(ctx, commandContent);
+        const durablePendingRaw = !!ctx.durablePrimaryDispatch
+          && ds.pendingRawInput !== undefined
+          && ds.pendingRawTurnId === parsed.messageId;
         // A durable-primary retry can arrive while the first accepted raw
         // refork is still waiting for prompt_ready. Never type a second copy
-        // into the now-live worker; leave the original buffer as the sole owner.
-        if (ctx.durablePrimaryDispatch
-          && ds.pendingRawInput !== undefined
-          && ds.pendingRawTurnId === parsed.messageId) {
-          retryDurablePrimaryIngress(ctx, 'raw passthrough is still waiting for CLI readiness');
+        // into a live worker. A missing worker is different: only a buffer whose
+        // fork reached accepted may be cold-resumed below; deferred/preparing
+        // forks still own their input and must not be raced by another fork.
+        if (durablePendingRaw && ds.worker && !ds.worker.killed) {
+          const sameGeneration = ds.workerGeneration === ds.session.workerGeneration;
+          retryDurablePrimaryIngress(ctx, sameGeneration
+            ? 'raw passthrough is still waiting for CLI readiness'
+            : 'raw passthrough worker generation is changing');
           return true;
         }
-        // pendingRawInput is one-shot and dequeues before worker IPC. Retain a
-        // separate same-generation accept marker so a later Inbox attempt cannot
-        // type the command again. This says nothing about native/provider commit
-        // and deliberately does not set inputReachedWorker.
+        if (durablePendingRaw && ds.pendingRawInputForkAccepted !== true) {
+          retryDurablePrimaryIngress(ctx, 'raw passthrough fork admission is still pending');
+          return true;
+        }
+        // pendingRawInput dequeues before worker IPC. The preparing identity
+        // closes that await window without claiming IPC/native acceptance.
+        if (ctx.durablePrimaryDispatch
+          && hasCurrentDurableRawInputPreparation(ds, parsed.messageId)) {
+          retryDurablePrimaryIngress(ctx, 'raw passthrough is preparing CLI turn identity');
+          return true;
+        }
+        // Retain a separate same-generation accept marker so a later Inbox
+        // attempt cannot type the command again. This says nothing about
+        // native/provider commit and deliberately does not set inputReachedWorker.
         if (ctx.durablePrimaryDispatch
           && ds.pendingRawInput === undefined
           && ds.worker && !ds.worker.killed
@@ -39395,7 +39434,12 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           logger.info(`[${tag(ds)}] Suppressed duplicate durable raw passthrough ${parsed.messageId.slice(0, 12)}`);
           return true;
         }
-        if (shouldColdResumeDormantPassthrough(ds, cmd, larkAppId, passthroughCliId)) {
+        const replayAcceptedPendingRaw = durablePendingRaw
+          && (!ds.worker || ds.worker.killed)
+          && ds.pendingRawInputForkAccepted === true;
+        if (shouldColdResumeDormantPassthrough(ds, cmd, larkAppId, passthroughCliId, replayAcceptedPendingRaw
+          ? { replayAcceptedPendingRawTurnId: parsed.messageId }
+          : undefined)) {
           const blockedWakeReply = blockedPassthroughCommandReply(
             cmd,
             getBot(larkAppId).config,
@@ -39406,12 +39450,15 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
             await invocationDeps.sessionReply(anchor, blockedWakeReply, 'text', larkAppId);
             return true;
           }
+          // An orphaned exact-turn buffer remains the byte-for-byte authority;
+          // configuration changes between attempts must not reshape its content.
+          const rawCommandContent = replayAcceptedPendingRaw ? ds.pendingRawInput! : deliveryContent;
           const reentryCtx: RoutingContext = {
             ...ctx,
-            dormantRawPassthroughReentry: { cmd, commandContent: deliveryContent },
+            dormantRawPassthroughReentry: { cmd, commandContent: rawCommandContent },
           };
           await handleThreadReplyAdmitted(data, reentryCtx, undefined, {
-            parsed: { ...parsed, content: deliveryContent },
+            parsed: { ...parsed, content: rawCommandContent },
             resources,
             ...(botSteerRequested === true ? { botSteerRequested: true as const } : {}),
           });

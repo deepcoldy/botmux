@@ -61,6 +61,24 @@ describe('dormant raw passthrough eligibility', () => {
   it('does not widen non-cold-start passthrough commands', () => {
     expect(shouldResume(dormantSession(), '/model', 'cli_test', 'codex')).toBe(false);
   });
+
+  it('allows an orphaned pending buffer only for its exact accepted durable turn', () => {
+    const ds = dormantSession();
+    ds.pendingRawInput = '/goal exact accepted bytes';
+    ds.pendingRawTurnId = 'om_exact_turn';
+    ds.pendingRawInputForkAccepted = true;
+    expect(shouldResume(ds, '/goal', 'cli_test', 'codex')).toBe(false);
+    expect(shouldResume(ds, '/goal', 'cli_test', 'codex', {
+      replayAcceptedPendingRawTurnId: 'om_other_turn',
+    })).toBe(false);
+    expect(shouldResume(ds, '/goal', 'cli_test', 'codex', {
+      replayAcceptedPendingRawTurnId: 'om_exact_turn',
+    })).toBe(true);
+    ds.pendingRawInputForkAccepted = undefined;
+    expect(shouldResume(ds, '/goal', 'cli_test', 'codex', {
+      replayAcceptedPendingRawTurnId: 'om_exact_turn',
+    })).toBe(false);
+  });
 });
 
 function executeScope(overrides: Record<string, unknown> = {}) {
@@ -99,6 +117,7 @@ function executeScope(overrides: Record<string, unknown> = {}) {
     passthroughRequiresArgsReply: () => undefined,
     hasQueuedActivationAdmissionGate: () => false,
     hasCurrentDurableRawInputDispatch: () => false,
+    hasCurrentDurableRawInputPreparation: () => false,
     fastToggleUnsupportedBackend: () => false,
     framedChatCompactBusy: () => false,
     shouldColdResumeDormantPassthrough: () => true,
