@@ -717,6 +717,8 @@ export interface AntigravityEligibilityRecoveryOptions {
 }
 
 interface InternalArmedWrite<TItem> extends AntigravityEligibilityArmedWrite<TItem> {
+  /** Worker-lifetime unique identity for turn-less writes; content alone is not one. */
+  writeSequence: number;
   turnStarted: boolean;
 }
 
@@ -724,6 +726,7 @@ function logicalTurnKey(write: {
   originTurnId?: string;
   turnId?: string;
   dispatchAttempt?: number;
+  writeSequence?: number;
   submittedContent: string;
 }): string {
   const baseTurnId = write.originTurnId ?? write.turnId;
@@ -736,7 +739,7 @@ function logicalTurnKey(write: {
     .update(normalizeLineEndings(write.submittedContent), 'utf8')
     .digest('hex')
     .slice(0, 16);
-  return `content:${digest}`;
+  return `content:${digest}#${write.writeSequence ?? 0}`;
 }
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_TURN_KEYS): void {
@@ -774,6 +777,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
   private awaitingDaemonRestartTurn: { readonly turnId?: string; readonly originTurnId?: string } | undefined;
   private readonly attemptsByTurnKey = new Map<string, number>();
   private readonly notifiedTurnKeys = new Set<string>();
+  private nextWriteSequence = 1;
   private windowRestartTimestamps: number[] = [];
 
   constructor(opts: AntigravityEligibilityRecoveryOptions = {}) {
@@ -789,6 +793,7 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
     this.awaitingDaemonRestartTurn = undefined;
     this.armedWrite = {
       ...write,
+      writeSequence: this.nextWriteSequence++,
       turnStarted: false,
     };
   }
@@ -1144,9 +1149,25 @@ export class AntigravityEligibilityDaemonRecovery<
     req: AntigravityEligibilityDaemonRecoveryRequest<TPayload>,
     cb: AntigravityEligibilityDaemonRecoveryCallbacks<TPayload>,
   ): boolean {
-    if (this.active && !this.active.cancelled) return false;
+    // Ownership and authoritative completion outrank every refusal/compensation
+    // path. A late recovery for an already settled turn must be a clean no-op,
+    // even when another recovery currently owns the single restart slot.
     if (!cb.isStillOwned()) return false;
     if (req.turnId && cb.hasOriginalTurnEvidence?.(req.turnId, req.originTurnId ?? req.turnId)) return false;
+    if (this.active && !this.active.cancelled) {
+      const sameLogicalTurn = this.active.originTurnId === (req.originTurnId ?? req.turnId);
+      // A repeated observation of the same logical turn is already covered by
+      // the active episode. A different turn refused here still needs its own
+      // compensation; silently returning false would drop it after supersession.
+      if (!sameLogicalTurn && req.turnId) {
+        cb.notifyFallbackFailure({
+          turnId: req.turnId,
+          attempts: Math.max(0, req.attempt - 1),
+          reason: 'restart_ineligible',
+        });
+      }
+      return false;
+    }
     if (!cb.canStartRestart()) {
       if (req.turnId) {
         cb.notifyFallbackFailure({

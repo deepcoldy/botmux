@@ -16394,7 +16394,12 @@ function maybeRecoverAntigravityEligibilityFailure(
     antigravityEligibilityRecoveryEvalDepth += 1;
     try {
       codexBridgeDrainAndMaybeEmit({ signalIdle: false });
-    } catch { /* best-effort */ } finally {
+    } catch (error) {
+      // A failed evidence refresh cannot prove non-delivery. Keep the write armed
+      // for the next clean read instead of evaluating stale transcript flags.
+      log(`Antigravity eligibility evidence drain failed; deferring recovery: ${error instanceof Error ? error.message : String(error)}`);
+      return 'none';
+    } finally {
       antigravityEligibilityRecoveryEvalDepth -= 1;
     }
   }
@@ -16454,55 +16459,61 @@ function maybeRecoverAntigravityEligibilityFailure(
       + `category=${decision.category}, attempt=${decision.attempt}/${decision.maxAttempts}, `
       + `delayMs=${decision.delayMs}, replayEligible=${decision.replayEligible})`,
     );
+    const publishRecovery = (): void => {
+      antigravityEligibilityRecovery.markAwaitingDaemonRestart(decision.delayMs, {
+        turnId: decision.turnId,
+        originTurnId: decision.originTurnId,
+      });
+      clearAntigravityEligibilityHoldFallbackTimer();
+      const holdFallbackMs = Math.max(0, decision.delayMs) + 5_050;
+      antigravityEligibilityHoldFallbackTimer = setTimeout(() => {
+        antigravityEligibilityHoldFallbackTimer = undefined;
+        if (cliRestartInProgress || closeRequested || !backend) return;
+        if (!antigravityEligibilityRecovery.isAwaitingDaemonRestart()) {
+          if (!isPromptReady) idleDetector?.fireIdle();
+          void flushPending();
+        }
+      }, holdFallbackMs);
+      antigravityEligibilityHoldFallbackTimer.unref?.();
+      send({
+        type: 'antigravity_eligibility_recovery',
+        ...(decision.turnId ? { turnId: decision.turnId } : {}),
+        ...(decision.originTurnId ? { originTurnId: decision.originTurnId } : {}),
+        attempt: decision.attempt,
+        maxAttempts: decision.maxAttempts,
+        delayMs: decision.delayMs,
+        category: decision.category,
+        replayEligible: decision.replayEligible,
+        ...(decision.noReplay ? { noReplay: true } : {}),
+      });
+    };
     if (decision.durable && decision.turnId) {
+      // Durable already has a retryable failed-turn record before recovery is
+      // admitted. Ordinary replay/noReplay must publish recovery FIRST: a worker
+      // exit between the two IPCs would otherwise lose the compensation owner.
       emitTurnTerminal(decision.turnId, 'failed', 'antigravity_eligibility_failed', decision.dispatchAttempt);
-    } else if (decision.replayEligible && decision.turnId) {
-      send({
-        type: 'turn_input_superseded',
-        turnId: decision.turnId,
-        reason: 'antigravity_eligibility_recovery',
-        rememberTerminal: false,
-      });
-    } else if (decision.turnId) {
-      send({
-        type: 'turn_input_superseded',
-        turnId: decision.turnId,
-        reason: 'structured_pre_start_expired',
-        rememberTerminal: false,
-      });
-      send({
-        type: 'user_notify',
-        kind: 'structured_turn_not_collected',
-        turnId: decision.turnId,
-        ...(decision.dispatchAttempt !== undefined ? { dispatchAttempt: decision.dispatchAttempt } : {}),
-        message: t('worker.antigravity_eligibility_no_replay_restarting', { cliName: cliName() }),
-      });
-    }
-    antigravityEligibilityRecovery.markAwaitingDaemonRestart(decision.delayMs, {
-      turnId: decision.turnId,
-      originTurnId: decision.originTurnId,
-    });
-    clearAntigravityEligibilityHoldFallbackTimer();
-    const holdFallbackMs = Math.max(0, decision.delayMs) + 5_050;
-    antigravityEligibilityHoldFallbackTimer = setTimeout(() => {
-      antigravityEligibilityHoldFallbackTimer = undefined;
-      if (cliRestartInProgress || closeRequested || !backend) return;
-      if (!antigravityEligibilityRecovery.isAwaitingDaemonRestart()) {
-        if (!isPromptReady) idleDetector?.fireIdle();
-        void flushPending();
+      publishRecovery();
+    } else {
+      publishRecovery();
+      if (decision.replayEligible && decision.turnId) {
+        send({
+          type: 'turn_input_superseded',
+          turnId: decision.turnId,
+          reason: 'antigravity_eligibility_recovery',
+          rememberTerminal: false,
+        });
+      } else if (decision.turnId) {
+        send({
+          type: 'turn_input_superseded',
+          turnId: decision.turnId,
+          reason: 'structured_pre_start_expired',
+          rememberTerminal: false,
+        });
+        // The daemon owns the noReplay "restart admitted" notice. Sending it
+        // here would contradict a synchronous refusal (for example, another
+        // recovery already occupying this session's single restart slot).
       }
-    }, holdFallbackMs);
-    antigravityEligibilityHoldFallbackTimer.unref?.();
-    send({
-      type: 'antigravity_eligibility_recovery',
-      ...(decision.turnId ? { turnId: decision.turnId } : {}),
-      ...(decision.originTurnId ? { originTurnId: decision.originTurnId } : {}),
-      attempt: decision.attempt,
-      maxAttempts: decision.maxAttempts,
-      delayMs: decision.delayMs,
-      category: decision.category,
-      replayEligible: decision.replayEligible,
-    });
+    }
     return 'recovering';
   }
 

@@ -3519,6 +3519,8 @@ export type WorkerToDaemonBase =
       delayMs: number;
       category: import('./services/antigravity-eligibility-recovery.js').AntigravityEligibilityErrorCategory;
       replayEligible: boolean;
+      /** Heal-only recovery: daemon announces the restart only after admission. */
+      noReplay?: boolean;
     }
   | {
       type: 'antigravity_eligibility_recovery_cancel';

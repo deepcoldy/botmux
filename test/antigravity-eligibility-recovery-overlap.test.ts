@@ -38,7 +38,9 @@ async function setup() {
     spawnedAt: Date.now(), lastMessageAt: 1000,
     lastCliInput: 'original request', lastUserPrompt: 'original request', lastCliInputTurnId: 'om_orig',
     activeInteractiveTurn: {
-      turnId: 'om_orig', caller: { requestUserOpenId: 'ou_owner', source: 'user_message' }, userPrompt: 'original request',
+      turnId: 'om_orig', caller: {
+        requestUserOpenId: 'ou_owner', requestLarkAppId: app, senderType: 'user', source: 'user_message',
+      }, userPrompt: 'original request',
     },
   };
   pool.setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
@@ -49,16 +51,35 @@ async function setup() {
 async function flush() {
   for (let i = 0; i < 10; i++) await Promise.resolve();
 }
-async function arm(h: Awaited<ReturnType<typeof setup>>, replayEligible = true) {
+async function arm(h: Awaited<ReturnType<typeof setup>>, replayEligible = true, expectActive = true) {
   h.worker.emit('message', {
     type: 'turn_input_superseded', turnId: 'om_orig', reason: 'antigravity_eligibility_recovery', rememberTerminal: false,
   });
   h.worker.emit('message', {
     type: 'antigravity_eligibility_recovery', turnId: 'om_orig', originTurnId: 'om_orig',
     attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible,
+    ...(!replayEligible ? { noReplay: true } : {}),
   });
   await flush();
-  expect(h.ds.antigravityEligibilityRecovery?.isActive()).toBe(true);
+  expect(h.ds.antigravityEligibilityRecovery?.isActive() ?? false).toBe(expectActive);
+}
+
+function setCurrentTurn(h: Awaited<ReturnType<typeof setup>>, turnId: string): void {
+  const input = `request for ${turnId}`;
+  h.ds.lastCliInput = input;
+  h.ds.lastUserPrompt = input;
+  h.ds.lastCliInputTurnId = turnId;
+  h.ds.session.lastCliInput = input;
+  h.ds.session.lastUserPrompt = input;
+  h.ds.session.lastCliInputTurnId = turnId;
+  h.ds.activeInteractiveTurn = {
+    turnId,
+    caller: {
+      requestUserOpenId: 'ou_owner', requestLarkAppId: h.ds.larkAppId,
+      senderType: 'user', source: 'user_message',
+    },
+    userPrompt: input,
+  };
 }
 
 afterEach(() => { vi.useRealTimers(); });
@@ -105,6 +126,9 @@ describe('Antigravity eligibility recovery overlap settlement', () => {
     vi.useFakeTimers();
     const h = await setup();
     await arm(h, false);
+    // Admission itself publishes exactly one noReplay restart notice.
+    expect(h.replies).toHaveLength(1);
+    h.replies.length = 0;
     await vi.advanceTimersByTimeAsync(2_000);
     await flush();
     const restart = h.sent.find(m => m.type === 'restart');
@@ -128,5 +152,104 @@ describe('Antigravity eligibility recovery overlap settlement', () => {
     expect(h.ds.antigravityEligibilityRecovery?.isActive()).toBe(false);
     expect(h.sent).toEqual([]);
     expect(h.session.lastFailedTurn).toBeUndefined();
+  });
+
+  it('compensates when the worker exits after recovery admission but before supersession', async () => {
+    vi.useFakeTimers();
+    const h = await setup();
+    h.worker.emit('message', {
+      type: 'antigravity_eligibility_recovery', turnId: 'om_orig', originTurnId: 'om_orig',
+      attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible: true,
+    });
+    await flush();
+    expect(h.ds.antigravityEligibilityRecovery?.isActive()).toBe(true);
+    h.worker.emit('exit', 1, null);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flush();
+    expect(h.replies.length > 0 || h.session.lastFailedTurn !== undefined).toBe(true);
+  });
+
+  it('does not compensate a completed second turn refused by an active first recovery', async () => {
+    vi.useFakeTimers();
+    const h = await setup();
+    await arm(h);
+    setCurrentTurn(h, 'om_second');
+    h.worker.emit('message', {
+      type: 'turn_terminal', sessionId: h.session.sessionId, turnId: 'om_second', status: 'completed',
+    });
+    h.worker.emit('message', {
+      type: 'antigravity_eligibility_recovery', turnId: 'om_second', originTurnId: 'om_second',
+      attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible: true,
+    });
+    await flush();
+    expect(h.ds.antigravityEligibilityRecovery?.activeTurnId()).toBe('om_orig');
+    expect(h.session.lastFailedTurn).toBeUndefined();
+    expect(h.replies).toEqual([]);
+    expect(h.sent.filter(m => m.type === 'antigravity_eligibility_recovery_cancel')).toEqual([
+      expect.objectContaining({ turnId: 'om_second' }),
+    ]);
+  });
+
+  it('does not compensate completed evidence when replay caller provenance is unusable', async () => {
+    vi.useFakeTimers();
+    const h = await setup();
+    h.ds.activeInteractiveTurn.caller = {
+      requestUserOpenId: 'ou_foreign_bot', requestLarkAppId: h.ds.larkAppId, senderType: 'bot',
+    };
+    h.worker.emit('message', {
+      type: 'turn_terminal', sessionId: h.session.sessionId, turnId: 'om_orig', status: 'completed',
+    });
+    h.worker.emit('message', {
+      type: 'antigravity_eligibility_recovery', turnId: 'om_orig', originTurnId: 'om_orig',
+      attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible: true,
+    });
+    await flush();
+    expect(h.session.lastFailedTurn).toBeUndefined();
+    expect(h.replies).toEqual([]);
+    expect(h.sent).toEqual([
+      expect.objectContaining({ type: 'antigravity_eligibility_recovery_cancel', turnId: 'om_orig' }),
+    ]);
+  });
+
+  it('publishes only fallback when noReplay recovery is refused by an active episode', async () => {
+    vi.useFakeTimers();
+    const h = await setup();
+    await arm(h);
+    setCurrentTurn(h, 'om_second');
+    h.worker.emit('message', {
+      type: 'antigravity_eligibility_recovery', turnId: 'om_second', originTurnId: 'om_second',
+      attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible: false, noReplay: true,
+    });
+    h.worker.emit('message', {
+      type: 'turn_input_superseded', turnId: 'om_second', reason: 'structured_pre_start_expired', rememberTerminal: false,
+    });
+    await flush();
+    // Exactly one fallback result; no additional "restart admitted" notice.
+    expect(h.replies).toHaveLength(1);
+    expect(h.ds.antigravityEligibilityRecovery?.activeTurnId()).toBe('om_orig');
+    expect(h.sent).toEqual([
+      expect.objectContaining({ type: 'antigravity_eligibility_recovery_cancel', turnId: 'om_second' }),
+    ]);
+  });
+
+  it('refuses replay when the original caller cannot be preserved as a trusted principal', async () => {
+    vi.useFakeTimers();
+    const h = await setup();
+    h.ds.activeInteractiveTurn.caller = {
+      requestUserOpenId: 'ou_foreign_bot',
+      requestLarkAppId: h.ds.larkAppId,
+      senderType: 'bot',
+    };
+    await arm(h, true, false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flush();
+    const restart = h.sent.find(m => m.type === 'restart');
+    if (restart) {
+      h.worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+      await flush();
+    }
+    expect(h.sent.filter(m => m.type === 'message')).toEqual([]);
+    expect(h.sent.map(m => m.type)).toContain('antigravity_eligibility_recovery_cancel');
+    expect(h.replies.length > 0 || h.session.lastFailedTurn !== undefined).toBe(true);
   });
 });

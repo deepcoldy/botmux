@@ -631,6 +631,24 @@ describe('AntigravityEligibilityRecoveryController state machine', () => {
     expect(controller.evaluate(baseObs({ logState: state }))).toEqual({ action: 'none' });
   });
 
+  it('does not share a permanent budget between distinct turn-less writes with identical text', () => {
+    const clock = createFakeClock();
+    const controller = new AntigravityEligibilityRecoveryController<{ id: string }>({
+      maxRestartsPerTurn: 1,
+      now: clock.now,
+    });
+    for (const id of ['first', 'second']) {
+      controller.armWrite({
+        item: { id }, submittedContent: 'continue', cliSpawnGeneration: 1,
+        webSubmitGen: 0, rawGen: 0, interruptGen: 0, preWriteInputSeq: 0,
+        writeStartedAtMs: clock.now(), noReplay: true, durable: false,
+        hasQueuedActivationToken: false,
+      });
+      expect(controller.evaluate(baseObs({ logState: nativeFailure('continue') })).action)
+        .toBe('request_recovery');
+    }
+  });
+
   it('enforces the sliding-window restart cap and separates restart_ineligible from activation_unsettled', () => {
     const clock = createFakeClock();
     const controller = new AntigravityEligibilityRecoveryController<{ id: string }>({
@@ -976,6 +994,47 @@ describe('AntigravityEligibilityDaemonRecovery deterministic fake-clock orchestr
     expect(cancellations).toEqual(['authoritative_evidence', 'authoritative_evidence']);
     expect(fallbacks).toEqual([]);
   });
+
+  it('compensates a different unfinished turn, but never one with authoritative evidence, while another recovery is active', () => {
+    const clock = createFakeClock();
+    let completedTurnId: string | undefined;
+    const recovery = new AntigravityEligibilityDaemonRecovery<{ prompt: string }, number>({
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+    });
+    const fallbacks: unknown[] = [];
+    const callbacks = {
+      isStillOwned: () => true,
+      hasManualIntervention: () => false,
+      hasOriginalTurnEvidence: (turnId?: string) => turnId === completedTurnId,
+      canStartRestart: () => true,
+      requestRestart: () => ({ started: true, attemptId: 'att-active' }),
+      replayTurn: () => ({ accepted: true }),
+      notifyFallbackFailure: (info: unknown) => fallbacks.push(info),
+    };
+    const first = {
+      turnId: 'om_first', originTurnId: 'om_first', attempt: 1, maxAttempts: 2,
+      delayMs: 1_000, replayEligible: true, replayPayload: { prompt: 'first' }, startedAtLastMessageAt: 1,
+    } as const;
+    expect(recovery.schedule(first, callbacks)).toBe(true);
+    clock.advanceBy(1_000);
+    expect(recovery.isActive()).toBe(true);
+
+    expect(recovery.schedule({
+      ...first, turnId: 'om_second', originTurnId: 'om_second', replayPayload: { prompt: 'second' },
+    }, callbacks)).toBe(false);
+    expect(fallbacks).toEqual([{ turnId: 'om_second', attempts: 0, reason: 'restart_ineligible' }]);
+    // The first recovery remains owned; refusing the second cannot cancel it.
+    expect(recovery.activeTurnId()).toBe('om_first');
+
+    completedTurnId = 'om_completed';
+    expect(recovery.schedule({
+      ...first, turnId: completedTurnId, originTurnId: completedTurnId, replayPayload: { prompt: 'already done' },
+    }, callbacks)).toBe(false);
+    // Late recovery for completed work is a clean no-op, never compensation.
+    expect(fallbacks).toEqual([{ turnId: 'om_second', attempts: 0, reason: 'restart_ineligible' }]);
+    expect(recovery.activeTurnId()).toBe('om_first');
+  });
 });
 
 describe('Antigravity adapter isSessionBusy grace and transcript-open cancellation on Eligibility Check', () => {
@@ -1221,6 +1280,12 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
       delayMs: 2_000,
       replayEligible: true,
     }));
+    // A crash between these two IPCs must leave the daemon with a recovery
+    // owner that can compensate the original turn on worker exit.
+    const recoveryIndex = h.sentMessages.findIndex(m => m.type === 'antigravity_eligibility_recovery');
+    const supersededIndex = h.sentMessages.findIndex(m => m.type === 'turn_input_superseded');
+    expect(recoveryIndex).toBeGreaterThanOrEqual(0);
+    expect(recoveryIndex).toBeLessThan(supersededIndex);
 
     // Non-submit Web terminal Ctrl+C while awaiting daemon restart notifies daemon to cancel backoff.
     (h.scope.noteWebTerminalInput as any)('\x03', false);
@@ -1228,6 +1293,24 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
       type: 'terminal_input',
       submitted: false,
     }));
+  });
+
+  it('fails closed when the evidence drain throws and can recover on a later clean read', () => {
+    const h = createWorkerHarness();
+    const item = { content: 'ping', turnId: 'om_drain_error', noReplay: false };
+    h.queue.mark('om_drain_error', 'ping', h.clock.now());
+    (h.scope.armAntigravityEligibilityTurn as any)(item, 'ping', 'om_drain_error', false);
+    h.writeLog([INPUT_LINE('ping'), NOT_SENDING_LINE('EOF')]);
+    h.scope.codexBridgeFallbackActive = () => true;
+    h.scope.codexBridgeDrainAndMaybeEmit = () => { throw new Error('synthetic bridge read failure'); };
+
+    expect((h.scope.maybeRecoverAntigravityEligibilityFailure as any)('pre_start_expiry')).toBe('none');
+    expect(h.sentMessages).toEqual([]);
+    expect(h.controller.armedTurnIdentity()?.turnId).toBe('om_drain_error');
+    expect(h.scope.antigravityEligibilityRecoveryEvalDepth).toBe(0);
+
+    h.scope.codexBridgeDrainAndMaybeEmit = () => {};
+    expect((h.scope.maybeRecoverAntigravityEligibilityFailure as any)('pre_start_expiry')).toBe('recovering');
   });
 
   it('does not recurse when the recovery drain re-enters ingest→prune→recovery', () => {
@@ -1340,7 +1423,7 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
     expect((h.scope.maybeRecoverAntigravityEligibilityFailure as any)('prompt_ready')).toBe('recovering');
   });
 
-  it('emits failed turn_terminal for durable turns and non-replayed notice for noReplay turns while requesting CLI heal restart', () => {
+  it('emits durable failure immediately but leaves noReplay restart admission notices to the daemon', () => {
     const hd = createWorkerHarness();
     const durableItem = { content: 'run job', turnId: 'om_dur_1', dispatchAttempt: 2, noReplay: false };
     hd.queue.mark('om_dur_1', 'run job', hd.clock.now(), 2);
@@ -1366,15 +1449,13 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
     hn.writeLog([INPUT_LINE('once'), NOT_SENDING_LINE('EOF')]);
 
     expect((hn.scope.maybeRecoverAntigravityEligibilityFailure as any)('prompt_ready')).toBe('recovering');
-    expect(hn.sentMessages).toContainEqual(expect.objectContaining({
-      type: 'user_notify',
-      kind: 'structured_turn_not_collected',
-      turnId: 'om_nr_1',
-      message: expect.stringContaining('worker.antigravity_eligibility_no_replay_restarting'),
-    }));
+    expect(hn.sentMessages.filter(m => m.type === 'user_notify'
+      && typeof m.message === 'string'
+      && m.message.includes('worker.antigravity_eligibility_no_replay_restarting'))).toEqual([]);
     expect(hn.sentMessages).toContainEqual(expect.objectContaining({
       type: 'antigravity_eligibility_recovery',
       replayEligible: false,
+      noReplay: true,
     }));
   });
 
@@ -1811,7 +1892,7 @@ async function setupDaemonEligibilityScenario() {
     lastCliInputTurnId: 'om_orig_1',
     activeInteractiveTurn: {
       turnId: 'om_orig_1',
-      caller: { requestUserOpenId: 'ou_owner', source: 'user_message' },
+      caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: app, senderType: 'user', source: 'user_message' },
       userPrompt: 'check order status',
     },
   };
@@ -2004,7 +2085,7 @@ describe('Daemon worker-pool Eligibility Check recovery + SessionContract v2 rep
     });
     vi.advanceTimersByTime(5_000);
     await h1.flush();
-    expect(h1.sent).toHaveLength(0);
+    expect(h1.sent.filter(m => m.type === 'restart' || m.type === 'message')).toEqual([]);
     expect(h1.replies.length).toBeGreaterThanOrEqual(1);
 
     // 2. Replay preserves ds.session.lastAttachments and ds.session.lastLocalImages even without lastFailedTurn.

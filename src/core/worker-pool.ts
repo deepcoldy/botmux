@@ -37858,7 +37858,6 @@ function setupWorkerHandlers(
           : undefined;
         const capturedCaller = capturedTurnId
           ? failedTurnCaller(ds, capturedTurnId, { includeRecordedCaller: true })
-            ?? (ds.activeInteractiveTurn?.turnId === capturedTurnId ? ds.activeInteractiveTurn.caller : undefined)
           : undefined;
         // Capture replay AND retry-compensation facts independently. noReplay and
         // durable turns still need an exact failed-turn record if their promised
@@ -37875,7 +37874,7 @@ function setupWorkerHandlers(
               ...(capturedCaller ? { caller: { ...capturedCaller } } : {}),
             }
           : undefined;
-        const canReplayCapturedTurn = Boolean(msg.replayEligible && capturedPayload);
+        const canReplayCapturedTurn = Boolean(msg.replayEligible && capturedPayload?.caller);
         const initialEligibilityFailure = capturedTurnId && failedTurnForAttachments?.turnId === capturedTurnId
           && failedTurnForAttachments.errorCode === 'antigravity_eligibility_failed'
           ? { turnId: capturedTurnId!, failedAt: failedTurnForAttachments.failedAt }
@@ -37933,6 +37932,31 @@ function setupWorkerHandlers(
             }
           }
           return false;
+        };
+
+        const deliverRecoveryNotice = (notifyTurnId: string | undefined, text: string): void => {
+          void (async () => {
+            if (notifyTurnId && ownsLifecycleMutation()) {
+              try {
+                if (await retireReplyCardDisplay(
+                  ds,
+                  { turnId: notifyTurnId, message: text },
+                  (body, type, uuid, beforeWrite) => scopedReply(body, type, notifyTurnId, { uuid, beforeWrite }),
+                  ownsLifecycleMutation,
+                )) {
+                  return;
+                }
+              } catch { /* fall back to sendTurnNotice */ }
+              if (!ownsLifecycleMutation()) return;
+            }
+            await sendTurnNotice(
+              ds,
+              { kind: 'user_notify', turnId: fallbackTurnId(ds, notifyTurnId), msgType: 'text', content: text },
+              ownsLifecycleMutation,
+            );
+          })().catch((err: any) => {
+            logger.warn(`[${t}] Failed to deliver Antigravity eligibility recovery notice: ${err?.message ?? err}`);
+          });
         };
 
         const notifyFallbackFailure = (info: {
@@ -37993,28 +38017,16 @@ function setupWorkerHandlers(
               : info.attempts <= 0
                 ? tr('worker.antigravity_eligibility_restart_unavailable', { cliName: cliLabel }, loc)
                 : tr('worker.antigravity_eligibility_exhausted', { cliName: cliLabel, attempts: info.attempts }, loc);
-          void (async () => {
-            if (notifyTurnId && ownsLifecycleMutation()) {
-              try {
-                if (await retireReplyCardDisplay(
-                  ds,
-                  { turnId: notifyTurnId, message: text },
-                  (body, type, uuid, beforeWrite) => scopedReply(body, type, notifyTurnId, { uuid, beforeWrite }),
-                  ownsLifecycleMutation,
-                )) {
-                  return;
-                }
-              } catch { /* fall back to sendTurnNotice */ }
-              if (!ownsLifecycleMutation()) return;
-            }
-            await sendTurnNotice(
-              ds,
-              { kind: 'user_notify', turnId: fallbackTurnId(ds, notifyTurnId), msgType: 'text', content: text },
-              ownsLifecycleMutation,
-            );
-          })().catch((err: any) => {
-            logger.warn(`[${t}] Failed to deliver Antigravity eligibility recovery fallback notice: ${err?.message ?? err}`);
-          });
+          deliverRecoveryNotice(notifyTurnId, text);
+        };
+
+        const releaseRefusedWorkerHold = (): void => {
+          if (!capturedTurnId || !ownsLifecycleMutation() || ds.worker !== worker) return;
+          try {
+            worker.send({ type: 'antigravity_eligibility_recovery_cancel', turnId: capturedTurnId } satisfies DaemonToWorker);
+          } catch (error) {
+            logger.warn(`[${t}] Failed to release refused Antigravity recovery hold: ${String(error)}`);
+          }
         };
 
         // If the worker expected daemon-mediated replay for this turn, but a
@@ -38022,17 +38034,23 @@ function setupWorkerHandlers(
         // input is missing), retire the superseded turn with a clear notice
         // instead of silently dropping it or restarting over the newer turn.
         if (msg.replayEligible && capturedTurnId && !canReplayCapturedTurn) {
-          notifyFallbackFailure({
-            turnId: capturedTurnId,
-            attempts: Math.max(0, msg.attempt - 1),
-            reason: ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== capturedTurnId
-              ? 'superseded'
-              : 'restart_ineligible',
-          });
+          // Missing replay provenance must not turn an already completed turn
+          // into a failure. This early refusal is outside recovery.schedule(),
+          // so it needs the same authoritative-evidence fence explicitly.
+          if (!hasOriginalTurnEvidence(capturedTurnId, msg.originTurnId ?? capturedTurnId)) {
+            notifyFallbackFailure({
+              turnId: capturedTurnId,
+              attempts: Math.max(0, msg.attempt - 1),
+              reason: ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== capturedTurnId
+                ? 'superseded'
+                : 'restart_ineligible',
+            });
+          }
+          releaseRefusedWorkerHold();
           break;
         }
 
-        recovery.schedule(
+        const scheduled = recovery.schedule(
           {
             turnId: capturedTurnId,
             originTurnId: msg.originTurnId ?? capturedTurnId,
@@ -38057,10 +38075,12 @@ function setupWorkerHandlers(
             },
             replayTurn: (payload, originTurnId) => {
               if (!ds.worker || ds.worker.killed || ds.worker !== worker) return { accepted: false };
+              const caller = payload.caller;
+              // Never manufacture a principal for an automatic replay. The
+              // capture path has already required a daemon-authenticated caller;
+              // missing/foreign/cross-chat provenance must stay manual-only.
+              if (!caller) return { accepted: false };
               const retryTurnId = `agy-elig-${randomUUID()}`;
-              const caller = payload.caller ?? (payload.sourceTurnId
-                ? failedTurnCaller(ds, payload.sourceTurnId, { includeRecordedCaller: true })
-                : undefined);
               const recoveredCaller: TrustedCaller | undefined = caller
                 ? { ...caller, source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' }
                 : undefined;
@@ -38153,6 +38173,22 @@ function setupWorkerHandlers(
             },
           },
         );
+        if (!scheduled) {
+          releaseRefusedWorkerHold();
+        } else if (msg.noReplay && capturedTurnId) {
+          // The worker requests recovery before superseding its local input.
+          // Announce the promised heal-only restart only after the daemon has
+          // actually admitted it; refusal has already produced fallback above.
+          const text = tr('worker.antigravity_eligibility_no_replay_restarting', { cliName: cliLabel }, loc);
+          logger.warn(`[${t}] Worker user_notify: ${text}`);
+          emitSessionLifecycleHook(ds, 'session.requires_attention', {
+            reason: 'user_notify',
+            message: text,
+          });
+          if (!managedAuxUiSuppressed(capturedTurnId, undefined)) {
+            deliverRecoveryNotice(capturedTurnId, text);
+          }
+        }
         break;
       }
 
@@ -39231,7 +39267,7 @@ function setupWorkerHandlers(
             ds.antigravityRotation = undefined;
           }
         }
-        if (noteIdleAutoCompactDirectInput(ds)) {
+        if (msg.submitted && noteIdleAutoCompactDirectInput(ds)) {
           try { sessionStore.updateSession(ds.session); }
           catch (err) { logger.warn(`[${tag(ds)}] idle auto-compact direct-input save failed: ${err instanceof Error ? err.message : String(err)}`); }
         }
