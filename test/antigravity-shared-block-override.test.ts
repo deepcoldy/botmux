@@ -170,6 +170,19 @@ describe('Antigravity shared adopt refusal customization priority', () => {
     expect(input.replies[0]).not.toContain('CUSTOM_REFUSAL');
   });
 
+  it('keeps an explicit empty-string override (suppress) instead of falling back', async () => {
+    // t() renders an empty override as ''; the priority operator must be ??
+    // (nullish), not ||, so '' is preserved rather than replaced by the default.
+    setPromptOverrideResolver((key) => (key === LEGACY_KEY ? '' : undefined));
+    const input = blockedFixture();
+
+    await startAntigravitySharedConversationSession(conversation, input.ds, input.deps, APP_ID, input.sourceBinding);
+
+    expect(harness.forkWorker).not.toHaveBeenCalled();
+    expect(input.replies).toHaveLength(1);
+    expect(input.replies[0]).toBe('');
+  });
+
   it('resolves the legacy override in the active locale', async () => {
     setDefaultLocale('en');
     setPromptOverrideResolver((key, loc) => (key === LEGACY_KEY && loc === 'en' ? 'CUSTOM_REFUSAL_EN' : undefined));
