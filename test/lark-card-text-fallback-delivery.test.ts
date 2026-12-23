@@ -152,6 +152,7 @@ import {
   initWorkerPool,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
   __testOnly_deliverFinalOutputWithOutputControl as deliverFinalOutputWithOutputControl,
+  __testOnly_deliverDirectFinalOutputWithJournal as deliverDirectFinalOutputWithJournal,
 } from '../src/core/worker-pool.js';
 import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
@@ -252,6 +253,16 @@ async function deliverAndWait(
     invoke((owned, messageId) => resolve({ owned, messageId }));
   });
   return pumpUntilSettled(settled, options);
+}
+
+async function drivePromise<T>(promise: Promise<T>, maxSteps = 120): Promise<T> {
+  let done = false;
+  void promise.then(() => { done = true; }, () => { done = true; });
+  for (let i = 0; i < maxSteps && !done; i++) {
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks(1_000);
+  }
+  return promise;
 }
 
 describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text fallback', () => {
@@ -1274,6 +1285,186 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         journal.close();
         (config.session as any).dataDir = prevDir;
         rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each(['legacy', 'unified'] as const)('direct %s restart keeps an earlier uncertain card out of text fallback', async mode => {
+      botConfigState.replyCardMode = mode;
+      const output = { sessionId: `sid-direct-restart-${mode}`, turnId: `om_direct_restart_${mode}`, lastUuid: `lu_direct_restart_${mode}`, content: 'Direct restart answer.' };
+      const snapshot = outputSnapshot('cli_test', output);
+      const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
+      const committed: string[] = [];
+      const firstJournal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      let recoveryJournal: OutputDeliveryJournal | undefined;
+      try {
+        let alive = true;
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string) => {
+            expect(kind).toBe('interactive');
+            committed.push('om_card_committed_before_timeout');
+            alive = false;
+            throw { isAxiosError: true, code: 'ETIMEDOUT', message: 'crash after possible card commit' };
+          },
+          getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+        });
+        const first = await drivePromise(deliverDirectFinalOutputWithJournal(
+          makeDs({ sessionOverrides: { sessionId: output.sessionId } }),
+          { type: 'final_output', ...output }, 'direct-restart-1', firstJournal, sink, () => alive,
+        ));
+        expect(first.owned).toBe(false);
+        firstJournal.close();
+        await vi.advanceTimersByTimeAsync(6_000);
+        await flushMicrotasks(1_000);
+
+        const run2Kinds: string[] = [];
+        recoveryJournal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string) => {
+            run2Kinds.push(kind);
+            if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'clean rejection after restart' } } };
+            committed.push('om_forbidden_direct_restart_text');
+            return 'om_forbidden_direct_restart_text';
+          },
+          getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+        });
+        const second = await drivePromise(deliverDirectFinalOutputWithJournal(
+          makeDs({ sessionOverrides: { sessionId: output.sessionId } }),
+          { type: 'final_output', ...output }, 'direct-restart-2', recoveryJournal, sink, () => true,
+        ));
+        expect(second.owned).toBe(false);
+        expect(run2Kinds).toEqual(['interactive']);
+        expect(committed).toEqual(['om_card_committed_before_timeout']);
+        expect(recoveryJournal.read(snapshot.id)?.state).toBe('blocked');
+      } finally {
+        firstJournal.close();
+        recoveryJournal?.close();
+      }
+    });
+
+    it.each(['legacy', 'unified'] as const)('direct %s restart replays frozen text instead of issuing a new card', async mode => {
+      botConfigState.replyCardMode = mode;
+      const output = { sessionId: `sid-direct-text-${mode}`, turnId: `om_direct_text_${mode}`, lastUuid: `lu_direct_text_${mode}`, content: 'Direct frozen text answer.' };
+      const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
+      const committed: string[] = [];
+      const firstJournal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      let recoveryJournal: OutputDeliveryJournal | undefined;
+      let frozenTextUuid = '';
+      try {
+        let alive = true;
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string, _app: string, _turn: string, opts: any) => {
+            if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'card rejected before text' } } };
+            committed.push('om_text_committed_before_lost_ack');
+            frozenTextUuid = opts.uuid;
+            alive = false;
+            throw { isAxiosError: true, code: 'ECONNRESET', message: 'text committed, ACK lost' };
+          },
+          getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+        });
+        const first = await drivePromise(deliverDirectFinalOutputWithJournal(
+          makeDs({ sessionOverrides: { sessionId: output.sessionId } }),
+          { type: 'final_output', ...output }, 'direct-text-1', firstJournal, sink, () => alive,
+        ));
+        expect(first.owned).toBe(false);
+        expect(frozenTextUuid).not.toBe('');
+        firstJournal.close();
+        await vi.advanceTimersByTimeAsync(6_000);
+        await flushMicrotasks(1_000);
+
+        const run2Kinds: string[] = [];
+        const run2Uuids: string[] = [];
+        recoveryJournal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string, _app: string, _turn: string, opts: any) => {
+            run2Kinds.push(kind);
+            run2Uuids.push(opts.uuid);
+            if (kind === 'interactive') {
+              committed.push('om_forbidden_card_after_restart');
+              return 'om_forbidden_card_after_restart';
+            }
+            committed.push('om_text_replayed_after_restart');
+            return 'om_text_replayed_after_restart';
+          },
+          getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+        });
+        const second = await drivePromise(deliverDirectFinalOutputWithJournal(
+          makeDs({ sessionOverrides: { sessionId: output.sessionId } }),
+          { type: 'final_output', ...output }, 'direct-text-2', recoveryJournal, sink, () => true,
+        ));
+        expect(second).toEqual({ owned: true, messageId: 'om_text_replayed_after_restart' });
+        expect(run2Kinds).toEqual(['text']);
+        expect(run2Uuids).toEqual([frozenTextUuid]);
+        expect(committed).toEqual(['om_text_committed_before_lost_ack', 'om_text_replayed_after_restart']);
+      } finally {
+        firstJournal.close();
+        recoveryJournal?.close();
+      }
+    });
+
+    it('serializes an in-flight direct text fallback with an explicit ledger retry', async () => {
+      botConfigState.replyCardMode = 'unified';
+      const output = { sessionId: 'sid-direct-race', turnId: 'om_direct_race', lastUuid: 'lu_direct_race', content: 'Automatic bridge B' };
+      const explicitText = 'Explicit authoritative A';
+      const ds = makeDs({ sessionOverrides: { sessionId: output.sessionId } });
+      await expect(updateTurnReplyCard(ds, output.turnId, {
+        kind: 'final', text: explicitText,
+        card: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: explicitText }] } }),
+        source: 'explicit',
+      }, async () => { throw { response: { status: 400, data: { code: 230099, msg: 'explicit card rejected' } } }; })).rejects.toBeDefined();
+
+      const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
+      const committed: string[] = [];
+      let releaseText!: (messageId: string) => void;
+      let textStarted = false;
+      let sentTextBody = '';
+      try {
+        initWorkerPool({
+          sessionReply: async (_root: string, body: string, kind: string) => {
+            if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'explicit card rejected on replay' } } };
+            textStarted = true;
+            sentTextBody = body;
+            return await new Promise<string>(resolve => {
+              releaseText = messageId => { committed.push(messageId); resolve(messageId); };
+            });
+          },
+          getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+        });
+        const automatic = deliverDirectFinalOutputWithJournal(ds, { type: 'final_output', ...output }, 'direct-race', journal, sink, () => true);
+        for (let i = 0; i < 120 && !textStarted; i++) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          await flushMicrotasks(1_000);
+        }
+        expect(textStarted).toBe(true);
+
+        let explicitDispatched = false;
+        const explicit = ledger.execute(
+          { larkAppId: 'cli_test', sessionId: output.sessionId, turnId: output.turnId },
+          'final', explicitText,
+          async () => {
+            explicitDispatched = true;
+            committed.push('om_explicit_retry_card');
+            return 'om_explicit_retry_card';
+          },
+          { fenced: true, providerUuid: 'brc_explicit_retry', reuseExistingFinal: true },
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        await flushMicrotasks(1_000);
+        expect(explicitDispatched).toBe(false);
+
+        releaseText('om_direct_serialized_text');
+        const automaticResult = await drivePromise(automatic);
+        const explicitResult = await drivePromise(explicit);
+        expect(automaticResult).toEqual({ owned: true, messageId: 'om_direct_serialized_text' });
+        expect(explicitResult.messageId).toBe('om_direct_serialized_text');
+        expect(explicitDispatched).toBe(false);
+        expect(committed).toEqual(['om_direct_serialized_text']);
+        expect(sentTextBody).toContain(explicitText);
+        expect(sentTextBody).not.toContain(output.content);
+      } finally {
+        ledger.close();
+        journal.close();
       }
     });
   });

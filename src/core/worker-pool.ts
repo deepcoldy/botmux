@@ -6114,30 +6114,38 @@ function deliverReadonlyTaskContinuationPending(
     content: pending.content,
     lastUuid: `readonly:${state.leaseId}:${state.currentTurnId}:${state.currentDispatchAttempt ?? ''}`,
   };
+  const onFinalDelivered = (owned: boolean, messageId?: string): void => {
+    if (!owned || !messageId) {
+      failReadonlyTaskContinuationVisible(
+        ds.session, state.currentTurnId, state.currentDispatchAttempt, workerGeneration!,
+        owned
+          ? 'readonly_continuation_final_delivery_unproven'
+          : 'readonly_continuation_final_delivery_failed',
+      );
+      return;
+    }
+    if (pending.kind === 'completed') {
+      completeReadonlyTaskContinuation(
+        ds.session, state.currentTurnId, state.currentDispatchAttempt,
+        messageId, workerGeneration!,
+      );
+    } else {
+      finishReadonlyTaskContinuationAwaitUser(
+        ds.session, state.currentTurnId, state.currentDispatchAttempt,
+        messageId, workerGeneration!,
+      );
+    }
+  };
+  const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+  const directSink = directJournal.sink(ds.session.sessionId, state.currentTurnId);
+  if (directSink?.kind === 'im') {
+    void deliverDirectFinalOutputWithJournal(ds, finalMessage, tag(ds), directJournal, directSink, stillOwnsDelivery)
+      .then(({ owned, messageId }) => onFinalDelivered(owned, messageId));
+    return;
+  }
   deliverFinalOutput(
     ds, finalMessage, tag(ds), 0,
-    (owned, messageId) => {
-      if (!owned || !messageId) {
-        failReadonlyTaskContinuationVisible(
-          ds.session, state.currentTurnId, state.currentDispatchAttempt, workerGeneration!,
-          owned
-            ? 'readonly_continuation_final_delivery_unproven'
-            : 'readonly_continuation_final_delivery_failed',
-        );
-        return;
-      }
-      if (pending.kind === 'completed') {
-        completeReadonlyTaskContinuation(
-          ds.session, state.currentTurnId, state.currentDispatchAttempt,
-          messageId, workerGeneration!,
-        );
-      } else {
-        finishReadonlyTaskContinuationAwaitUser(
-          ds.session, state.currentTurnId, state.currentDispatchAttempt,
-          messageId, workerGeneration!,
-        );
-      }
-    },
+    onFinalDelivered,
     stillOwnsDelivery,
     frozenReplyContextForTurn(ds, state.currentTurnId).target,
   );
@@ -6153,6 +6161,27 @@ function deliverReadonlyTaskContinuationWarningPending(
       && !!current.pendingWarning
       && current.warningDispatched !== true;
   };
+  const onWarningDelivered = (owned: boolean, messageId?: string): void => {
+    if (owned && messageId) {
+      completeReadonlyTaskContinuationWarning(ds.session, state.leaseId, messageId);
+    } else {
+      failReadonlyTaskContinuationWarningDelivery(ds.session, state.leaseId);
+    }
+  };
+  const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+  const directSink = directJournal.sink(ds.session.sessionId, state.logicalTurnId);
+  if (directSink?.kind === 'im') {
+    const warningMessage: Extract<WorkerToDaemon, { type: 'final_output' }> = {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: state.logicalTurnId,
+      content: readonlyTaskContinuationWarning(state),
+      lastUuid: `readonly-warning:${state.leaseId}`,
+    };
+    void deliverDirectFinalOutputWithJournal(ds, warningMessage, tag(ds), directJournal, directSink, stillOwnsWarning)
+      .then(({ owned, messageId }) => onWarningDelivered(owned, messageId));
+    return;
+  }
   deliverFinalOutput(
     ds,
     {
@@ -6164,13 +6193,7 @@ function deliverReadonlyTaskContinuationWarningPending(
     },
     tag(ds),
     0,
-    (owned, messageId) => {
-      if (owned && messageId) {
-        completeReadonlyTaskContinuationWarning(ds.session, state.leaseId, messageId);
-      } else {
-        failReadonlyTaskContinuationWarningDelivery(ds.session, state.leaseId);
-      }
-    },
+    onWarningDelivered,
     stillOwnsWarning,
     frozenReplyContextForTurn(ds, state.logicalTurnId).target,
   );
@@ -34554,10 +34577,18 @@ function setupWorkerHandlers(
                   ? !!await deliverFinalOutputWithOutputControl(ds, msg, t,
                       { ...outputControl, owns: () => outputControl.owns() && ownsNativeDelivery() },
                       outputControl.record.sink.kind === 'im' ? outputControl.record.sink.context.target : preview.settledEntry.replyTarget)
-                  : await new Promise<boolean>(resolve => {
-                    deliverFinalOutput(ds, msg, t, 0, (owned, _messageId, withdrawn) => resolve(owned || !!withdrawn),
-                      ownsNativeDelivery, preview.settledEntry.replyTarget);
-                  });
+                  : await (async () => {
+                      const directJournal = journal ?? outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+                      const baseSink = directJournal.sink(ds.session.sessionId, finalOutputPolicyTurnId(msg));
+                      if (baseSink?.kind === 'im') {
+                        const sink = { ...baseSink, context: { ...baseSink.context, target: preview.settledEntry.replyTarget ?? baseSink.context.target } };
+                        return (await deliverDirectFinalOutputWithJournal(ds, msg, t, directJournal, sink, ownsNativeDelivery)).owned;
+                      }
+                      return await new Promise<boolean>(resolve => {
+                        deliverFinalOutput(ds, msg, t, 0, (owned, _messageId, withdrawn) => resolve(owned || !!withdrawn),
+                          ownsNativeDelivery, preview.settledEntry.replyTarget);
+                      });
+                    })();
               if (!owned) return false;
 
               // Re-read after the asynchronous external delivery. A concurrent
@@ -34750,16 +34781,16 @@ function setupWorkerHandlers(
           markMessageListenerRunPreviewRunning(msg.turnId);
         }
         if (!outputControl) {
-          const directJournal = journal ?? (ds.initConfig?.finalOutputHandoff?.admitNew
-            ? outputDeliveryJournal(config.session.dataDir, ds.larkAppId) : undefined);
-          const directSink = msg.sessionId === ds.session.sessionId
-            ? directJournal?.sink(msg.sessionId, policyTurnId) : undefined;
-          if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, finalOutput)) {
+          const directJournal = journal ?? outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+          const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
+            ? directJournal.sink(ds.session.sessionId, policyTurnId) : undefined;
+          const directFinalOutput = msg.sessionId ? finalOutput : { ...finalOutput, sessionId: ds.session.sessionId };
+          if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, directFinalOutput)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
             // cold recovery use, rather than a receipt-less suppression that
             // would leave their required-reply display pending forever.
-            const snapshot = outputSnapshot(ds.larkAppId, finalOutput);
+            const snapshot = outputSnapshot(ds.larkAppId, directFinalOutput);
             const record = directJournal!.accept(snapshot, directSink);
             if (record.state !== 'settled' && record.state !== 'rejected') {
               const owner = directJournal!.newOwner();
@@ -34773,7 +34804,12 @@ function setupWorkerHandlers(
           if (sessionController && ownsWorkerSession() && !isSessionTransferring(ds) && !sessionController.currentAuthority()) {
             reportUndeliveredFinal(msg, 'superseded_runtime');
           }
-          deliverFinalOutputWithShutdownDrain(ds, finalOutput, t, ownsLifecycleMutation, answerPersisted);
+          if (directSink?.kind === 'im') {
+            void deliverDirectFinalOutputWithJournal(ds, directFinalOutput, t, directJournal, directSink, ownsLifecycleMutation)
+              .then(({ owned }) => answerPersisted(owned));
+            return undefined;
+          }
+          deliverFinalOutputWithShutdownDrain(ds, directFinalOutput, t, ownsLifecycleMutation, answerPersisted);
           return undefined;
         }
         try {
@@ -46314,6 +46350,45 @@ function finalOutputPersistAck(
   };
 }
 
+/**
+ * Direct/V1 IM finals use the same durable authority as V2: accepting the row
+ * starts recovery ownership, the nested TurnSendLedger serializes explicit
+ * sends, and frozen fallback transports survive a lost ACK or daemon restart.
+ * The caller keeps its existing acknowledgement semantics through the mapped
+ * result instead of invoking the unstructured delivery primitive directly.
+ */
+async function deliverDirectFinalOutputWithJournal(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+  t: string,
+  journal: OutputDeliveryJournal,
+  sink: Extract<OutputSink, { kind: 'im' }>,
+  isStillOwned: () => boolean,
+): Promise<{ owned: boolean; messageId?: string }> {
+  let outcome: { owned: boolean; messageId?: string } = { owned: false };
+  try {
+    const normalized = msg.sessionId ? msg : { ...msg, sessionId: ds.session.sessionId };
+    const record = journal.accept(outputSnapshot(ds.larkAppId, normalized), sink);
+    const coordinator = new OutputDeliveryCoordinator(journal);
+    await coordinator.deliver(record, {
+      owns: isStillOwned,
+      process: (stored, control) => deliverFinalOutputWithOutputControl(
+        ds, normalized, t, control,
+        stored.sink.kind === 'im' ? stored.sink.context.target : sink.context.target,
+      ),
+      settled: settled => { outcome = { owned: true, ...(settled.receipt?.messageId ? { messageId: settled.receipt.messageId } : {}) }; },
+      rejected: () => { outcome = { owned: false }; },
+      error: error => {
+        outcome = { owned: false };
+        logger.warn(`[${t}] Direct final remains durable in output journal: ${String(error)}`);
+      },
+    });
+  } catch (error) {
+    logger.warn(`[${t}] Direct final journal admission/delivery failed: ${String(error)}`);
+  }
+  return outcome;
+}
+
 function deliverFinalOutputWithShutdownDrain(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -49205,6 +49280,7 @@ function deliverFinalOutput(
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
 export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
+export const __testOnly_deliverDirectFinalOutputWithJournal = deliverDirectFinalOutputWithJournal;
 export const __testOnly_setupWorkerHandlers = setupWorkerHandlers;
 export const __testOnly_reserveWorkerGeneration = reserveWorkerGeneration;
 export const __testOnly_bindPreparedGroupContextWorker = bindPreparedGroupContextWorker;
