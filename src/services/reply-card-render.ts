@@ -1,6 +1,6 @@
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
-import { normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { normalizeReplyFooter, normalizeReplyFooterExtra, replyFooterTemplateRequirements, type ReplyFooterPreferences } from './reply-footer.js';
 
 /** Display decisions and measured timing are separate from native usage facts. */
 export interface ReplyCardPresentation {
@@ -11,6 +11,8 @@ export interface ReplyCardPresentation {
   sessionName?: string;
   /** Host-selected, credential-free console entry, frozen for delivery retries. */
   consoleUrl?: string;
+  /** Sanitized per-reply custom footer text (`botmux send --footer-extra`). */
+  footerExtra?: string;
   timing?: ReplyCardTiming;
 }
 export interface ReplyCardTiming {
@@ -57,7 +59,9 @@ export function replyFooterPresentation(
   footerPreferences: ReplyFooterPreferences, sessionId: unknown, sessionName?: unknown,
 ): ReplyCardPresentation {
   const presentation: ReplyCardPresentation = { footerPreferences };
-  if (footerPreferences.replyFooterSession !== true) return presentation;
+  const wantsSession = footerPreferences.replyFooterSession === true
+    || replyFooterTemplateRequirements(footerPreferences.replyFooterTemplate).needsSession;
+  if (!wantsSession) return presentation;
   const shortSessionId = replyFooterShortSessionId(sessionId);
   if (shortSessionId) presentation.shortSessionId = shortSessionId;
   const name = normalizeReplyFooterSessionName(sessionName);
@@ -76,6 +80,14 @@ export const REPLY_FOOTER_SESSION_NAME_DELIMITER = '\u2063\u2063';
 // 结果和本来没有名字的页脚逐字节一致。
 const SESSION_NAME_SEGMENT_RE = /( · )?(?:(?<!\u2063)|(?<!\u2063{5})(?<=\u2063{4}))\u2063\u2063(?!\u2063)[^\u2063<>]+\u2063\u2063(?: \(sid: ([^)]*)\)| (?=\u2063{4})|(?=\u2063{4}|[^\u2063]|$))( · | ·(?=\u2063{4}(?!\u2063)))?/g;
 const SESSION_NAME_SEGMENT_PROBE_RE = new RegExp(SESSION_NAME_SEGMENT_RE.source);
+// Fail-closed net for the one shape the structural regex cannot split —
+// adjacent duplicate placeholders (`{session}{session}` render as
+// `⁣⁣name⁣⁣⁣⁣name⁣⁣`, four delimiters between names). It requires two or more
+// directly-adjacent segments, so the deliberately-excluded long invisible
+// prefix / carrier shapes (a single name after a 5+ U+2063 run) are untouched.
+// The whole run is collapsed to one replacement instead of `sid: xsid: x`.
+const RESIDUAL_SESSION_RUN_RE = /(?:( · | \| ))?\u2063\u2063(?!\s)[^⁣<>]+?\u2063\u2063(?:\u2063\u2063(?!\s)[^⁣<>]+?\u2063\u2063)+/g;
+const RESIDUAL_SESSION_RUN_PROBE_RE = /\u2063\u2063(?!\s)[^⁣<>]+?\u2063\u2063(?:\u2063\u2063(?!\s)[^⁣<>]+?\u2063\u2063)+/;
 
 const sidSegment = (shortSessionId: string) => `sid: ${shortSessionId}`;
 
@@ -99,9 +111,10 @@ export function repairReplyFooterSessionName(content: string): string {
       `${name}${REPLY_FOOTER_SESSION_NAME_DELIMITER} ${run.length >= 14 ? run.slice(2) : run}`);
 }
 
-/** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。 */
+/** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。
+ *  残余 run 探针覆盖结构正则拆不开的紧邻重复段，避免门控误判为「无名字」而放行。 */
 export function hasReplyFooterSessionName(content: string): boolean {
-  return SESSION_NAME_SEGMENT_PROBE_RE.test(content);
+  return SESSION_NAME_SEGMENT_PROBE_RE.test(content) || RESIDUAL_SESSION_RUN_PROBE_RE.test(content);
 }
 
 /** 出口兜底：卡片要发到本会话所在群和话题以外时，把页脚元素里的会话名换成短 ID
@@ -117,11 +130,21 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     if (!node || typeof node !== 'object') return;
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
-      const next = repairReplyFooterSessionName(record.content).replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined, after: string | undefined) => {
-        const shortId = id ?? fallbackShortSessionId;
-        if (shortId) return `${sep ?? ''}${sidSegment(shortId)}${after ?? ''}`;
-        return sep && after ? after : '';
-      });
+const shortId = fallbackShortSessionId;
+      // Order: repair carrier/delimiter mis-linking (#6000), then collapse
+      // adjacent duplicate runs (`{session}{session}`) before the structural
+      // regex (which can mis-split their fused delimiters with a moved carrier).
+      // The non-whitespace name guard keeps this off the footer separator /
+      // signature-marker / timing bridge. Single-name shapes reach the
+      // structural pass (master #6008 after-capture).
+      const next = repairReplyFooterSessionName(record.content)
+        .replace(RESIDUAL_SESSION_RUN_RE, (_m, sep: string | undefined) =>
+          (shortId ? `${sep ?? ''}${sidSegment(shortId)}` : ''))
+        .replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined, after: string | undefined) => {
+          const resolvedId = id ?? shortId;
+          if (resolvedId) return `${sep ?? ''}${sidSegment(resolvedId)}${after ?? ''}`;
+          return sep && after ? after : '';
+        });
       if (next !== record.content) { record.content = next; changed = true; }
     }
     for (const value of Object.values(record)) visit(value);
@@ -269,8 +292,11 @@ export function normalizeReplyCardPresentation(value: unknown): ReplyCardPresent
   }
   if (out.executionDurationMs !== undefined && timing.executionInProgress === true) out.executionInProgress = true;
   const consoleUrl = normalizeReplyConsoleUrl(raw.consoleUrl);
+  const footerExtra = normalizeReplyFooterExtra(raw.footerExtra);
   return { ...replyFooterPresentation(normalizeReplyFooter(raw.footerPreferences), raw.shortSessionId, raw.sessionName),
-    ...(consoleUrl ? { consoleUrl } : {}), ...(Object.keys(out).length ? { timing: out } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(footerExtra ? { footerExtra } : {}),
+    ...(Object.keys(out).length ? { timing: out } : {}) };
 }
 
 /** Use only observed native starts/completions. Never count queue time as execution. */

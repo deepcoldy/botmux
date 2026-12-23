@@ -1529,7 +1529,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -9111,13 +9111,38 @@ async function submitQueuedMessage(
     message.messageId,
   );
   if (!isCurrent()) { rollbackReplyContext(); return false; }
+  // The awaits above (sender lookup, turn receipt, trusted-caller resolution)
+  // can cross a revocation. Re-check the human talk grant on the same predicate
+  // as the command handler immediately before IPC; a denial here is provably
+  // pre-dispatch, so the handler releases the reservation. Bot senders were
+  // authorized through evaluateBotTalk inside admission and are not re-judged
+  // by the human canTalk predicate.
+  if (message.senderType === 'user'
+    && !canTalk(ds.larkAppId, ds.chatId, message.senderId, undefined, message.senderUnionId, ds.chatType)) {
+    rollbackReplyContext();
+    return false;
+  }
   // Intentionally omit codexAppSteerable. The omission is frozen in the ledger
   // and carried across runner recovery; user-written text cannot enable it.
-  if (!sendWorkerInput(ds, input, message.messageId, {
-    notifyRejection: false,
-    ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
-    trustedCaller,
-  })) { rollbackReplyContext(); return false; }
+  // throwOnSendError lets a transport exception (which may have reached the
+  // worker) surface as an unknown outcome instead of a provable rejection: the
+  // command handler then keeps the durable reservation for recovery. The send
+  // layer has already rolled back its accepted dispatch ledger; roll back the
+  // outer reply/quote metadata too so a thrown handoff leaves no half state,
+  // then rethrow so quota settlement still treats the outcome as unknown.
+  let sent: boolean;
+  try {
+    sent = sendWorkerInput(ds, input, message.messageId, {
+      notifyRejection: false,
+      throwOnSendError: true,
+      ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
+      trustedCaller,
+    });
+  } catch (error) {
+    rollbackReplyContext();
+    throw error;
+  }
+  if (!sent) { rollbackReplyContext(); return false; }
   ds.session.lastCallerOpenId = message.senderId;
   beginNewTurn(ds, text, message.messageId);
   rememberLastCliInput(ds, text, input, message.messageId);
@@ -9174,11 +9199,14 @@ const commandDeps: CommandHandlerDeps = {
         senderAppId: larkStampedBotSender ? message.senderAppId : undefined,
         promptContent: content,
         resolvePrompt,
-        ...(deferredQuota === 'codex-app-btw' ? { codexAppBtwQuota: true as const } : {}),
+        ...(deferredQuota === 'codex-app-btw' || deferredQuota === 'codex-app-queue' ? { codexAppBtwQuota: true as const } : {}),
       },
     );
   },
 };
+
+/** Test seam: drive the real command admission wiring for deferred quota modes. */
+export const __testOnly_commandAdmitTaskPrompt = commandDeps.admitTaskPrompt;
 
 /** Bind every reply produced by one slash-command invocation to the routing
  * decision already made for its inbound Lark message. Commands return before

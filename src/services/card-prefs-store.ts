@@ -1,4 +1,4 @@
-import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -377,7 +377,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
  */
 export async function updateBotCardPrefs(
   larkAppId: string,
-  patch: Partial<BotCardPrefs>,
+  patch: Partial<Omit<BotCardPrefs, 'replyFooterTemplate'>> & { replyFooterTemplate?: string | null },
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   const visibilityWrite = patch.disableStreamingCard !== undefined
     || patch.hideClosedCardWorkingDir !== undefined || patch.hideClosedCardResumeCommand !== undefined;
@@ -400,7 +400,7 @@ export async function updateBotCardPrefs(
 
 async function updateBotCardPrefsInternal(
   larkAppId: string,
-  patch: Partial<BotCardPrefs>,
+  patch: Partial<Omit<BotCardPrefs, 'replyFooterTemplate'>> & { replyFooterTemplate?: string | null },
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -469,6 +469,12 @@ async function updateBotCardPrefsInternal(
     if (isCardCostCurrency(val)) entry[key] = val;
     else delete entry[key];
   };
+  const applyFooterTemplate = (entry: any, val: string | null | undefined) => {
+    if (val === undefined) return;
+    const normalized = val === null ? undefined : normalizeReplyFooterTemplate(val);
+    if (normalized) entry.replyFooterTemplate = normalized;
+    else delete entry.replyFooterTemplate;
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -486,6 +492,7 @@ async function updateBotCardPrefsInternal(
     for (const key of REPLY_FOOTER_KEYS) {
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
+    applyFooterTemplate(entry, patch.replyFooterTemplate);
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -697,6 +704,11 @@ async function updateBotCardPrefsInternal(
   // Sync in-memory config so live card builders / routing react without a restart.
   for (const key of REPLY_FOOTER_KEYS) {
     if (patch[key] !== undefined) bot.config[key] = patch[key] === REPLY_FOOTER_DEFAULTS[key] ? undefined : patch[key];
+  }
+  if (patch.replyFooterTemplate !== undefined) {
+    bot.config.replyFooterTemplate = patch.replyFooterTemplate === null
+      ? undefined
+      : normalizeReplyFooterTemplate(patch.replyFooterTemplate);
   }
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {
