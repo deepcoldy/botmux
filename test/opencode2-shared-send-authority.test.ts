@@ -122,6 +122,29 @@ describe('OpenCode 2 shared-service send authority', () => {
     expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
   }, 60_000);
 
+  it('keeps a visible live ancestor turn authoritative when unrelated native identities conflict', () => {
+    const world = makeWorld();
+    seedPersistedSessionRows(world.dataDir, 'cli_agy', {
+      sid_agy: {
+        sessionId: 'sid_agy', status: 'active', cliId: 'antigravity',
+        cliSessionId: '278299f3-8715-4d67-b7e6-35d28d2f4f74',
+        sharedServer: { transport: 'agy-connect', serverFile: '/tmp/agy.json', home: '/tmp/agy' },
+      },
+    });
+    const procStart = readProcessStartIdentity(process.pid);
+    expect(procStart).toBeTruthy();
+    // The spawned CLI is a direct child of this test process, so this marker is
+    // visible through real ancestry rather than the shared-service fallback.
+    world.writeMarker(process.pid, {
+      sessionId: 'sid_current', turnId: 'om_current_live_turn', procStart,
+    });
+    const sent = world.run({ ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74' });
+    expect(sent.result.status, String(sent.result.stderr)).toBe(0);
+    expect(sent.requests.map(request => request.path)).toEqual([
+      '/open-apis/im/v1/messages/om_current_live_topic/reply',
+    ]);
+  }, 60_000);
+
   it('rejects final without a unique live turn and performs no provider write or final ledger write', () => {
     const world = makeWorld();
     const cases: Array<[string, () => void]> = [
