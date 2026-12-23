@@ -24,6 +24,7 @@ function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolea
     activeSessions: new Map([['queue-session', ds]]), activeSessionKey: () => 'queue-session',
     config: { session: { dataDir: '/unused' } }, isKnownPeerBot: () => false,
     senderIsBotTriState: (type: string | undefined) => type === 'bot' ? true : type === 'user' ? false : undefined,
+    canTalk: () => true,
     resolveSender: async () => ({ openId: message.senderId }),
     getBot: () => ({ botName: 'source', botOpenId: 'ou_bot' }),
     buildFollowUpCliInput: () => 'queued input', sessionPromptInjection: () => undefined,
@@ -89,5 +90,99 @@ describe('/queue preserves the exact dispatch sender', () => {
       sourceAppId: 'cli_source', tools: ['bytedcli'], resolveUnionId,
     })).toBeUndefined();
     expect(resolveUnionId).not.toHaveBeenCalled();
+  });
+});
+
+// The /queue outcome contract: a revocation landing in one of the async
+// preparation awaits must still block the final IPC, and an uncertain
+// transport failure must propagate (not be swallowed into a provable reject).
+describe('/queue final authorization and uncertain-send outcome', () => {
+  function outcomeFixture(options: {
+    revokeDuring?: 'resolve' | 'note' | 'trusted';
+    sendBehavior?: 'delivered' | 'hard-false' | 'uncertain-after-observe';
+  } = {}) {
+    let talkAllowed = true;
+    const ds: any = {
+      larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'thread', worker: { killed: false },
+      session: { sessionId: 'queue-session', rootMessageId: 'om_topic', chatId: 'oc_chat',
+        workerGeneration: 1, cliSessionId: 'native-thread' },
+    };
+    const message: any = { messageId: 'om_queued', senderId: 'ou_alice', senderType: 'user',
+      senderUnionId: 'un_alice', rootId: 'om_topic', threadId: 'omt_thread', mentions: [] };
+    const sendWorkerInput = vi.fn((_ds: any, _payload: unknown, _id: string, opts: any = {}) => {
+      if (options.sendBehavior === 'hard-false') return false;
+      if (options.sendBehavior === 'uncertain-after-observe') {
+        // The physical send observed the peer but the transport then failed.
+        // The real helper rethrows only when the caller opts into the signal.
+        if (opts.throwOnSendError === true) throw new Error('transport uncertain after peer read');
+        return false;
+      }
+      return true;
+    });
+    const canTalk = vi.fn(() => talkAllowed);
+    const scope = {
+      activeSessions: new Map([['queue-session', ds]]),
+      activeSessionKey: () => 'queue-session',
+      config: { session: { dataDir: '/unused' } },
+      isKnownPeerBot: () => false,
+      senderIsBotTriState: (type: string | undefined) => type === 'user' ? false : undefined,
+      canTalk,
+      resolveSender: async () => {
+        if (options.revokeDuring === 'resolve') talkAllowed = false;
+        return { openId: message.senderId };
+      },
+      getBot: () => ({ botName: 'source', botOpenId: 'ou_bot' }),
+      buildFollowUpCliInput: () => 'queued input',
+      sessionPromptInjection: () => undefined,
+      beginReplyTargetTurn,
+      noteTurnReceived: async () => {
+        if (options.revokeDuring === 'note') talkAllowed = false;
+      },
+      trustedCallerForInboundTurn: async () => {
+        if (options.revokeDuring === 'trusted') talkAllowed = false;
+        return { senderType: 'user', requestLarkAppId: 'cli_source', requestUserOpenId: 'ou_alice' };
+      },
+      sendWorkerInput,
+      beginNewTurn: () => {}, rememberLastCliInput: () => {}, markSessionActivity: () => {},
+      sessionStore: { updateSession: vi.fn() },
+    };
+    const submit = new Function('scope', `with(scope) { ${code}; return submitQueuedMessage; }`)(scope);
+    return {
+      ds, message, canTalk, sendWorkerInput,
+      submit: () => submit(ds, message, 'queued task', undefined),
+    };
+  }
+
+  it.each(['resolve', 'note', 'trusted'] as const)(
+    'rechecks talk immediately before IPC when revoked during the %s await',
+    async revokeDuring => {
+      const f = outcomeFixture({ revokeDuring });
+      expect(await f.submit()).toBe(false);
+      expect(f.sendWorkerInput).not.toHaveBeenCalled();
+      // The final human talk check must actually have run.
+      expect(f.canTalk).toHaveBeenCalledWith(
+        'cli_source', 'oc_chat', 'ou_alice', undefined, 'un_alice', undefined,
+      );
+      expect(f.ds.session.replyTargets?.om_queued).toBeUndefined();
+    },
+  );
+
+  it('propagates an uncertain transport failure with throwOnSendError and rolls back reply metadata', async () => {
+    const f = outcomeFixture({ sendBehavior: 'uncertain-after-observe' });
+    // Seed the quote slot so rollback has a previous value to restore.
+    f.ds.session.quoteTargetId = 'om_previous_quote';
+    await expect(f.submit()).rejects.toThrow(/transport uncertain/);
+    expect(f.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(f.sendWorkerInput.mock.calls[0][3]).toMatchObject({ throwOnSendError: true });
+    // The throw must not leave the quote/reply half-state behind.
+    expect(f.ds.session.quoteTargetId).toBe('om_previous_quote');
+    expect(f.ds.session.replyTargets?.om_queued).toBeUndefined();
+    expect(f.ds.session.turnReplyContexts?.om_queued).toBeUndefined();
+  });
+
+  it('still returns false for a provable pre-IPC rejection so the quota is released', async () => {
+    const f = outcomeFixture({ sendBehavior: 'hard-false' });
+    expect(await f.submit()).toBe(false);
+    expect(f.sendWorkerInput).toHaveBeenCalledTimes(1);
   });
 });

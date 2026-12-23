@@ -89,7 +89,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
-import { validateWorkingDir } from './core/working-dir.js';
+import { validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { resumeFailureMessage } from './cli/resume-error.js';
 import {
@@ -1498,6 +1498,8 @@ export interface CredentialSourceOptions {
   /** Explicit UI seams; production always observes the real terminal. */
   terminalContext?: { stdinIsTTY: boolean | undefined; stdoutIsTTY: boolean | undefined };
   chooseSource?: (items: readonly { label: string; separator?: boolean }[]) => Promise<number | null>;
+  /** Only first-run/add-bot flows opt into the isolated fixed-directory default. */
+  newBotWorkspaceDefault?: boolean;
 }
 
 export async function obtainCredentials(
@@ -1862,14 +1864,21 @@ async function promptBotConfig(
     const raw = await ask(rl, t('setup.dir.scan_prompt'));
     workingDir = raw.trim() || '~';
   } else {
-    // 存在性校验循环——运行时 daemon 对无效 defaultWorkingDir 只会静默回退
-    // 弹卡，setup 阶段必须挡住。留空默认 ~（一定存在，回车即通过）。
+    // 首次安装/新建 Bot 的固定目录留空时使用独立 workspace（仅此默认值自动
+    // 创建）；重配保留旧默认 ~。显式目录仍须已存在，扫描根语义不变。
     for (;;) {
-      const dir = (await ask(rl, t('setup.dir.default_prompt'))).trim() || '~';
-      if (ensureBotDefaultWorkingDirExists({ defaultWorkingDir: dir })) {
+      const input = await ask(rl, t(options.newBotWorkspaceDefault
+        ? 'setup.dir.default_prompt_workspace'
+        : 'setup.dir.default_prompt'));
+      const { workingDir: dir, validation } = validateNewBotWorkingDir(
+        input,
+        options.newBotWorkspaceDefault ? 'fixed' : undefined,
+      );
+      if (validation.ok) {
         defaultWorkingDir = dir;
         break;
       }
+      console.log(`\n❌ ${validation.error}`);
     }
   }
 
@@ -2549,6 +2558,14 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, err instanceof Error ? err.message : String(err));
       return;
     }
+    const newBotDir = validateNewBotWorkingDir(
+      cmd.flags.defaultWorkingDir?.trim(),
+      cmd.flags.workingDir?.trim() ? undefined : 'fixed',
+    );
+    if (!newBotDir.validation.ok) {
+      failSetupScripted(cmd.json, `目录不存在或不是目录: ${newBotDir.validation.path}。请先创建，未写入配置。`);
+      return;
+    }
     const draft = buildLocalBotRecord({
       displayName: cmd.flags.name,
       name: cmd.flags.name,
@@ -2557,7 +2574,7 @@ export async function cmdSetupScripted(
       cliLaunchMode: cliChoice.cliLaunchMode,
       cliPathOverride: cmd.flags.cliPath?.trim(),
       workingDir: cmd.flags.workingDir?.trim(),
-      defaultWorkingDir: cmd.flags.defaultWorkingDir?.trim() || (cmd.flags.workingDir?.trim() ? undefined : '~'),
+      defaultWorkingDir: cmd.flags.workingDir?.trim() ? cmd.flags.defaultWorkingDir?.trim() : newBotDir.workingDir,
       model: cmd.flags.model,
       backendType: cmd.flags.backend?.trim(),
       lang: cmd.flags.lang?.trim(),
@@ -3541,7 +3558,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
       }
 
       console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot') });
+      let newBot = await promptBotConfig(rl, { ...sourceOptions('add-bot'), newBotWorkspaceDefault: true });
       rl.close();
       if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
       if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3607,7 +3624,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
     }
     console.log(`\n当前机器人: ${existingBot.larkAppId} (${existingBot.cliId ?? 'claude-code'})`);
     console.log(`\n── ${t('setup.menu.add_bot')} ──\n`);
-    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot') });
+    let newBot = await promptBotConfig(rl, { ...sourceOptions('env-add-bot'), newBotWorkspaceDefault: true });
     rl.close();
     if (isDingtalkSetupHandoff(newBot)) return handOffToDingtalk();
     if (isWecomSetupHandoff(newBot)) return handOffToWecom(newBot);
@@ -3632,7 +3649,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
 
   } else {
     // --- Fresh install ---
-    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run') });
+    const written = await writeSingleBotConfig(initialBots, { isFirstStep: true, ...sourceOptions('first-run'), newBotWorkspaceDefault: true });
     if (isDingtalkSetupHandoff(written)) await handOffToDingtalk();
     else if (isWecomSetupHandoff(written)) await handOffToWecom(written);
   }
@@ -8980,6 +8997,26 @@ function findDaemon(larkAppId?: string): DaemonDescriptorLite | null {
 /** Prefer the resident daemon's incremental transcript cache. Older/offline
  * daemons and isolated environments fall back to the local reader; either path
  * degrades to explicit unavailable facts without blocking the reply. */
+/** Merge bot-level cardFooterExtension segments into a send usage snapshot.
+ *  Shared by the legacy `/usage` IPC branch and the offline transcript fallback
+ *  so an old daemon response without extensionSegments is still enriched.
+ *  Cache-only/non-blocking and best-effort; a cold producer leaves the snapshot
+ *  untouched (so a current daemon's already-present segments are preserved). */
+function mergeSendBotExtension(snapshot: CardUsageSnapshot, larkAppId: string | undefined): CardUsageSnapshot {
+  try {
+    if (!larkAppId) return snapshot;
+    const bot = getBot(larkAppId);
+    if (!bot) return snapshot;
+    return mergeCardFooterExtensionSegments(
+      snapshot,
+      { larkAppId, cliId: bot.config.cliId, botName: bot.config.name },
+      bot.config.cardFooterExtension,
+    ) as CardUsageSnapshot;
+  } catch {
+    return snapshot;
+  }
+}
+
 async function readCardUsageSnapshotForSend(
   session: SessionData,
   larkAppId: string,
@@ -8989,6 +9026,17 @@ async function readCardUsageSnapshotForSend(
     ...(session.model?.trim() ? { model: session.model.trim() } : {}),
     ...(session.reasoningEffort?.trim() ? { reasoningEffort: session.reasoningEffort.trim() } : {}),
   };
+  // Resolve footer policy once; both the legacy `/usage` IPC branch and the
+  // offline fallback must apply the same leakage projection / extras gating.
+  const footerPolicy = larkAppId
+    ? resolveReplyFooterPolicy(resolveReplyFooterPreferences(larkAppId))
+    : resolveReplyFooterPolicy();
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer'
+    || (footerPolicy.usage && footerPolicy.templateReqs.needsContext);
+  const showFooterTokens = footerPolicy.tokens;
+  const showFooterExtras = footerPolicy.usage && footerPolicy.templateReqs.needsExtras;
+  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+
   let daemonPort: number | undefined;
   try {
     daemonPort =
@@ -9007,7 +9055,25 @@ async function readCardUsageSnapshotForSend(
       if (response.ok) {
         const body = await response.json() as { usage?: unknown };
         const normalized = normalizeCardUsageSnapshot(body.usage);
-        if (normalized) return { ...configuredRuntime, ...normalized };
+        if (normalized) {
+          // A current daemon already projected + merged extensions. Its
+          // extensionSegments are authoritative: if the raw payload carried the
+          // field (even an empty array), do NOT let a warm CLI-side producer
+          // cache overwrite them. Only a missing field means a legacy daemon,
+          // which we enrich locally. Then re-project through the same gate as
+          // the offline fallback so a legacy `/usage` response cannot leak
+          // context/quota or drop `{extension}`. Runtime identity is preserved.
+          const daemonProvidedExtension = daemonUsageHasExtensionField(body.usage);
+          const withExtension = daemonProvidedExtension
+            ? normalized
+            : mergeSendBotExtension(normalized, larkAppId || session.larkAppId);
+          return projectSendUsageSnapshot(withExtension, configuredRuntime, {
+            fullUsage: showFooterUsage,
+            includeTokens: showFooterTokens && Boolean(withExtension.tokens),
+            includeCost: costDisplay !== 'off' && Boolean(withExtension.cost),
+            includeExtras: showFooterExtras,
+          });
+        }
       }
     } catch {
       // No host secret, old daemon, timeout, or transient IPC failure: use the
@@ -9018,11 +9084,11 @@ async function readCardUsageSnapshotForSend(
   // Old/offline daemon fallback. Sandboxed panes receive these per-bot values
   // explicitly from the worker because bots.json is intentionally unreadable.
   // This send path renders into the reply-card FOOTER, so usage metrics only
-  // surface under `usageDisplay: 'footer'`; when `costDisplay` is enabled,
-  // session cost still surfaces on the footer without leaking context/quota.
-  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer';
-  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
-  if (!showFooterUsage && costDisplay === 'off') {
+  // surface under `usageDisplay: 'footer'`; when `costDisplay`,
+  // `replyFooterTokens`, or `replyFooterTemplate` requests specific metrics,
+  // session cost and/or cumulative tokens still surface without leaking hidden
+  // context/quota.
+  if (!showFooterUsage && costDisplay === 'off' && !showFooterTokens && !showFooterExtras) {
     return configuredRuntime;
   }
 
@@ -9085,13 +9151,21 @@ async function readCardUsageSnapshotForSend(
       pricing: botPricing,
       preferTranscriptCost: true,
     });
+    // Mirror the daemon snapshot reader: merge bot-level cardFooterExtension
+    // segments so the offline/old-daemon fallback can render `{extension}` (and
+    // the default extension row). Cache-only/non-blocking; best-effort.
+    const mergedWithExtension = mergeSendBotExtension(merged, resolvedLarkAppId ?? larkAppId);
     if (!showFooterUsage) {
       return {
         ...configuredRuntime,
-        ...(merged.cost ? { cost: merged.cost } : {}),
+        ...selectFooterUsageFields(mergedWithExtension, {
+          includeTokens: showFooterTokens && Boolean(mergedWithExtension.tokens),
+          includeCost: costDisplay !== 'off' && Boolean(mergedWithExtension.cost),
+          includeExtras: showFooterExtras,
+        }),
       };
     }
-    return { ...configuredRuntime, ...merged };
+    return { ...configuredRuntime, ...mergedWithExtension };
   } catch {
     return configuredRuntime;
   }
@@ -9920,6 +9994,7 @@ const SEND_HELP_BODY = [
   '       --layout result|progress|risk|blocked|handoff',
   '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
   '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
+  '       --footer-extra <文本>           可选；向本条回复页脚追加单行自定义信息（模板中对应 {extra}，≤128 字）',
   '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
   '       --completion-proposal-file <path>  仅限标准 final；附一个 requester-only 的二选一可选后续动作',
   '       --expected-link <url>           要求最终渲染正文原样包含该 URL（可重复）；缺失时在任何外部副作用前拒发',
@@ -12777,7 +12852,7 @@ import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFoote
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
-import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
+import { normalizeReplyFooterExtra, parseReplyFooterEnv, projectSendUsageSnapshot, REPLY_FOOTER_EXTRA_MAX_CHARS, resolveReplyFooterPolicy, selectFooterUsageFields } from './services/reply-footer.js';
 import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
@@ -12785,8 +12860,9 @@ import { loadCompanionSecret } from './dashboard/companion-api.js';
 import { applyCompanionStartupOptions } from './cli/companion-startup-options.js';
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
-import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
+import { daemonUsageHasExtensionField, normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
+import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
 import { sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
@@ -13024,7 +13100,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--chat-id', '--into']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -14266,6 +14342,16 @@ async function cmdSend(
   }
   if (flagPresentButValueMissing(rest, '--plugin-card-action')) {
     console.error('botmux send: --plugin-card-action 需要 plugin id');
+    process.exit(2);
+  }
+  if (flagPresentButValueMissing(rest, '--footer-extra')) {
+    console.error('botmux send: --footer-extra 需要文本参数');
+    process.exit(2);
+  }
+  const footerExtraRaw = argValue(rest, '--footer-extra');
+  const footerExtra = footerExtraRaw !== undefined ? normalizeReplyFooterExtra(footerExtraRaw) : undefined;
+  if (footerExtraRaw !== undefined && !footerExtra) {
+    console.error(`botmux send: --footer-extra 无效或超出长度上限（≤${REPLY_FOOTER_EXTRA_MAX_CHARS} 字符）`);
     process.exit(2);
   }
   if (flagPresentButValueMissing(rest, '--completion-proposal-file', true)) {
@@ -18351,8 +18437,9 @@ async function cmdSend(
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
       const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-      return replyRenderSnapshot = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+      const trimmed = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
+      return replyRenderSnapshot = footerExtra ? { ...trimmed, footerExtra } : trimmed;
     };
     // Keep an exact requester's notification visible when recipient footers are hidden.
     const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0

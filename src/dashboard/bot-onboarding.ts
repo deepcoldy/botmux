@@ -62,6 +62,7 @@ import { writeScopeImportFile } from '../utils/lark-scope-catalog.js';
 import { errorMessage } from '../utils/error-message.js';
 import { buildLocalBotRecord, reallocateLocalBotId } from '../setup/local-bot.js';
 import { checkCliAvailability } from '../setup/cli-availability.js';
+import { validateNewBotWorkingDir } from '../core/working-dir.js';
 import { invalidWorkingDirs } from '../utils/working-dir.js';
 import {
   HostedEnrollmentError,
@@ -2222,6 +2223,21 @@ export class BotOnboardingManager {
 
   private async run(id: string, input: BotOnboardingInput = {}, signal?: AbortSignal): Promise<void> {
     if (this.isCancelled(id)) return;
+    // Fill only the NEW blank fixed default before any remote app/credential
+    // work. Explicit paths keep their existing per-flow validation, and clones
+    // use their source config without creating an unused default workspace.
+    if (!input.cloneSourceAppId && input.dirMode === 'fixed' && !input.workingDir?.trim()) {
+      const directory = validateNewBotWorkingDir(input.workingDir, input.dirMode);
+      if (!directory.validation.ok) {
+        this.patch(id, {
+          status: 'failed',
+          error: 'invalid_working_dir',
+          message: `目录不存在或不是目录: ${directory.validation.path}`,
+        });
+        return;
+      }
+      input = { ...input, workingDir: directory.workingDir };
+    }
     if (input.registrationMode === 'local') {
       await this.runLocal(id, input);
       return;
@@ -2392,8 +2408,8 @@ export class BotOnboardingManager {
       return;
     }
 
-    // CLI / 工作目录 / model 来自前端表单 (dashboard 已用 resolveCliId +
-    // invalidWorkingDirs 校验过). 留空回退到 setup 同款默认: claude-code / '~'.
+    // CLI / 工作目录 / model 来自前端表单。run() 已填充 fixed 空值；
+    // card/旧调用方空值仍是扫描根 ~，显式路径沿用各入口原有校验。
     let cliId: CliId = input.cliId ?? 'claude-code';
     let workingDir = input.workingDir?.trim() || '~';
     let bot: Record<string, any> = {

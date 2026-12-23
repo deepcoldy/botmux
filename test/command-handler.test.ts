@@ -1302,6 +1302,68 @@ describe('DAEMON_COMMANDS set', () => {
   });
 });
 
+describe('/queue prompt admission', () => {
+  it.each(['allowed', 'denied', 'replaced', 'revoked', 'refused', 'unsupported', 'empty'] as const)('checks the actual queued text before dispatch (%s)', async scenario => {
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: scenario === 'unsupported' ? 'codex' : 'codex-app' }),
+      worker: { killed: false } as DaemonSession['worker'],
+    });
+    const text = scenario === 'empty' ? '' : 'first line\n/restart';
+    const message = makeLarkMessage('/queue ' + text, { senderType: 'user' });
+    const admitTaskPrompt = vi.fn(async () => {
+      if (scenario === 'revoked') vi.mocked(canTalk).mockReturnValueOnce(false);
+      if (scenario === 'replaced') ds.worker = { killed: false } as DaemonSession['worker'];
+      return scenario !== 'denied';
+    });
+    const quota = await import('../src/services/codex-app-btw-quota.js');
+    const settle = vi.spyOn(quota, 'settleCodexAppBtwQuota').mockResolvedValue(true);
+    const submitQueuedMessage = vi.fn(async () => scenario !== 'refused');
+    const deps = { ...makeDeps(ds), admitTaskPrompt, submitQueuedMessage };
+    await handleCommand('/queue', ROOT_ID, message, deps, LARK_APP_ID);
+    if (scenario === 'unsupported' || scenario === 'empty') {
+      expect(admitTaskPrompt).not.toHaveBeenCalled();
+    } else {
+      expect(admitTaskPrompt).toHaveBeenCalledExactlyOnceWith({
+        larkAppId: LARK_APP_ID, anchor: ROOT_ID, content: text, deferredQuota: 'codex-app-queue',
+        message: { ...message, chatId: CHAT_ID, chatType: ds.chatType },
+      });
+    }
+    if (scenario === 'allowed' || scenario === 'refused' || scenario === 'replaced' || scenario === 'revoked') {
+      expect(settle).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, message.messageId, scenario === 'allowed' ? 'answered' : 'released');
+    } else {
+      expect(settle).not.toHaveBeenCalled();
+    }
+    settle.mockRestore();
+    if (scenario === 'allowed' || scenario === 'refused') {
+      expect(submitQueuedMessage).toHaveBeenCalledExactlyOnceWith(ds, message, text, undefined);
+    } else {
+      expect(submitQueuedMessage).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the reservation unsettled when dispatch throws an uncertain transport error', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: 'codex-app' }),
+      worker: { killed: false } as DaemonSession['worker'],
+    });
+    const message = makeLarkMessage('/queue keep this text', { senderType: 'user' });
+    const admitTaskPrompt = vi.fn(async () => true);
+    const quota = await import('../src/services/codex-app-btw-quota.js');
+    const settle = vi.spyOn(quota, 'settleCodexAppBtwQuota').mockResolvedValue(true);
+    // throwOnSendError surfaces a possibly-delivered transport failure as a rejection.
+    const submitQueuedMessage = vi.fn(async () => {
+      throw new Error('transport uncertain after peer read');
+    });
+    const deps = { ...makeDeps(ds), admitTaskPrompt, submitQueuedMessage };
+    await handleCommand('/queue', ROOT_ID, message, deps, LARK_APP_ID);
+    // Unknown outcome must not be refunded: the receipt stays active for recovery.
+    expect(settle).not.toHaveBeenCalled();
+    settle.mockRestore();
+    expect(deps.sessionReply.mock.calls[0]?.[0]).toBe(ROOT_ID);
+    expect(typeof deps.sessionReply.mock.calls[0]?.[1]).toBe('string');
+  });
+});
+
 describe('/list-slash-command config dir discovery', () => {
   beforeEach(() => {
     vi.mocked(discoverSlashCommandsForAdapter).mockClear();
