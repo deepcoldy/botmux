@@ -16476,6 +16476,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     codexBrowser: cardPrefs.codexBrowser,
     codexBrowserAutoApproveOrigins: cardPrefs.codexBrowserAutoApproveOrigins,
     writableTerminalLinkInCard: cardPrefs.writableTerminalLinkInCard,
+    sessionHistoryLinkInCard: cardPrefs.sessionHistoryLinkInCard,
     goalStatusCard: cardPrefs.goalStatusCard,
     followUpReply: cardPrefs.followUpReply,
     foldBackgroundUpdates: cardPrefs.foldBackgroundUpdates,
@@ -16754,6 +16755,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinStatusCardBody?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
+    sessionHistoryLinkInCard?: unknown;
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
     chatManagerEnabled?: unknown;
     chatManagerSharedTopic?: unknown;
@@ -16782,6 +16784,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinStatusCardBody?: string;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
+    sessionHistoryLinkInCard?: boolean;
     regularGroupReplyMode?: ChatReplyMode; regularGroupMentionMode?: 'always' | 'topic' | 'never' | 'ambient';
     docSubscribeDefaultMode?: 'mention-only' | 'all';
     chatManagerEnabled?: boolean;
@@ -16891,6 +16894,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }
   if (typeof body.replyCardShowTools === 'boolean') patch.replyCardShowTools = body.replyCardShowTools;
   if (typeof body.writableTerminalLinkInCard === 'boolean') patch.writableTerminalLinkInCard = body.writableTerminalLinkInCard;
+  if (typeof body.sessionHistoryLinkInCard === 'boolean') patch.sessionHistoryLinkInCard = body.sessionHistoryLinkInCard;
   if (typeof body.goalStatusCard === 'boolean') patch.goalStatusCard = body.goalStatusCard;
   if (typeof body.followUpReply === 'boolean') patch.followUpReply = body.followUpReply;
   if (body.foldBackgroundUpdates !== undefined) {

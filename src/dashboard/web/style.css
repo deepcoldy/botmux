@@ -37678,10 +37678,37 @@ a.dboard-step-node:hover { border-color: var(--accent); background: var(--accent
 .dboard-step-node-index { margin-right: 4px; color: var(--faint); font-family: var(--mono); font-size: var(--fs-11); }
 .dboard-step-node-status { color: var(--muted); font-size: var(--fs-11); white-space: nowrap; }
 .dboard-step-node-note { grid-column: 1 / -1; color: var(--fg-2); font-size: var(--fs-12); line-height: var(--lh-body); overflow-wrap: anywhere; }
-.dboard-close-reason { display: grid; gap: 6px; margin: 12px 0; color: var(--fg-2); font-size: var(--fs-13); }
+/* 关闭任务弹窗：表单行的左右留白必须与同卡片的 .confirm-modal-title /
+   .confirm-modal-message / .confirm-modal-footer 对齐到 var(--sp-5)；
+   纵向节奏沿用 .confirm-modal-input-row 的「左右 sp-5、底部 sp-4」。 */
+.dboard-close-reason {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0 var(--sp-5) var(--sp-4);
+  color: var(--fg-2);
+  font-size: var(--fs-13);
+}
 .dboard-close-reason input { width: 100%; min-width: 0; box-sizing: border-box; }
-.dboard-close-children { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; color: var(--fg); font-size: var(--fs-13); line-height: var(--lh-body); cursor: pointer; }
-.dboard-close-children input { flex: none; width: auto; margin-top: 3px; }
+.dboard-close-children {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 0 var(--sp-5) var(--sp-4);
+  color: var(--fg);
+  font-size: var(--fs-13);
+  line-height: var(--lh-body);
+  cursor: pointer;
+}
+.dboard-close-children input { flex: none; width: auto; margin: 3px 0 0; }
+/* 错误行同时带 .confirm-modal-message（自带 sp-4 上下内边距）：这里去掉顶部
+   内边距，避免与上一表单行的底部 sp-4 叠加成 32px；底部保留 sp-4 与按钮行分隔。
+   横向仍继承 .confirm-modal-message 的 sp-5，保持左缘对齐。 */
+.dboard-close-reason ~ .dboard-error-line {
+  padding-top: 0;
+  padding-bottom: var(--sp-4);
+}
 @media (max-width: 520px) {
   .dboard-steps { padding: 10px; }
   .dboard-steps-list { grid-template-columns: minmax(0, 1fr); gap: 0; margin-left: 3px; border-left: 2px solid var(--border-soft); }

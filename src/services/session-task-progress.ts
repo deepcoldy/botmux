@@ -253,7 +253,8 @@ interface SubagentRecord {
   codexSettlement?: { turnId?: string; atMs?: number };
   /** Timestamp lower bound for the current launch/resume generation. */
   generationStartedAtMs?: number;
-  /** Lets an untimestamped resume still reject the previous generation's notice. */
+  /** Lets an untimestamped resume still reject the previous generation's notice,
+   *  and keeps a Claude child that settled in an earlier turn off later cards. */
   lastSettledAtMs?: number;
   /** One-based launch/resume generation; internal to Claude folding. */
   generation?: number;
@@ -363,7 +364,10 @@ function settleClaudeTaskNotification(state: NativeSubagentFoldState, entry: any
     && notifiedAtMs < item.generationStartedAtMs) return;
   item.state = outcome;
   observations.set(notice.fingerprint, generation);
-  if (notifiedAtMs !== undefined) item.lastSettledAtMs = notifiedAtMs;
+  // 只认真实结算时间戳；没有时间戳时保持未知（undefined），由边界过滤 fail-open 保留，
+  // 不能把 resume 下界当成完成时刻，否则会把本轮内才到达的无时间戳完成误过滤。
+  const settledAtMs = eventTimeMs(entry);
+  if (settledAtMs !== undefined) item.lastSettledAtMs = settledAtMs;
 }
 
 /** SendMessage can revive a stopped Agent under its durable agentId. Reopen the
@@ -377,6 +381,11 @@ function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
     item.state = 'running';
     item.generation = (item.generation ?? 1) + 1;
     item.generationStartedAtMs = eventTimeMs(entry) ?? item.lastSettledAtMs;
+    // 旧代际的完成时刻只属于上一轮：已移交 generationStartedAtMs 做代际/时间守卫，
+    // 这里清空。否则恢复后收到一条没有时间戳的新完成通知时，settle 不会刷新该时刻，
+    // 旧时刻会被本轮边界误判为「上一轮已结束」而把本轮新完成的子任务隐藏。
+    // 无时间戳的新结算保持未知并 fail-open 保留；不能用 resume 下界冒充完成时刻。
+    item.lastSettledAtMs = undefined;
   }
 }
 
@@ -433,6 +442,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         if (!existing) continue;
         if (block.is_error === true) {
           existing.state = 'failed';
+          existing.lastSettledAtMs = eventTimeMs(entry);
           continue;
         }
         const agentId = ackAgentIds.get(id) ?? structuredAgentId;
@@ -444,6 +454,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           continue;
         }
         existing.state = 'done';
+        existing.lastSettledAtMs = eventTimeMs(entry);
       }
     }
     return;
@@ -682,12 +693,18 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   }
 }
 
-function finalizeSubagentFold(state: NativeSubagentFoldState, turnReceivedAtMs?: number): TaskProgressChildItem[] {
+/** 各 CLI 判断子任务「是否在本轮之前就已结束」用的边界。 */
+interface SubagentTurnBoundary { turnReceivedAtMs?: number; turnStartedAtMs?: number }
+
+function finalizeSubagentFold(state: NativeSubagentFoldState, { turnReceivedAtMs, turnStartedAtMs }: SubagentTurnBoundary = {}): TaskProgressChildItem[] {
   const list = [...state.items.values()].filter(item => {
     if (item.state === 'running') return true;
     // A new Feishu card can precede the native turn boundary in the transcript.
     if (state.kind === 'antigravity') {
       return turnReceivedAtMs === undefined || item.agySettledByMs === undefined || item.agySettledByMs >= turnReceivedAtMs;
+    }
+    if (state.kind === 'claude') {
+      return turnStartedAtMs === undefined || item.lastSettledAtMs === undefined || item.lastSettledAtMs >= turnStartedAtMs;
     }
     if (state.kind !== 'codex') return true;
     const settled = item.codexSettlement;
@@ -801,6 +818,7 @@ export function readSessionNativeSubagents(q: {
   larkAppId?: string;
   fresh?: boolean;
   turnReceivedAtMs?: number;
+  turnStartedAtMs?: number;
 }): TaskProgressChildItem[] {
   if (q.cliId === 'qodercli') return [];
   const resolved = resolveTodoSessionTranscript(q);
@@ -829,17 +847,17 @@ export function readSessionNativeSubagents(q: {
       });
       if (!cursor || scanError) {
         subagentFileCache.delete(path);
-        return readColdSubagents(path, st, kind, q.turnReceivedAtMs);
+        return readColdSubagents(path, st, kind, q);
       }
       cached.offset = cursor.newOffset;
     }
-    return enrichNativeSubagentTodos(path, kind, finalizeSubagentFold(cached.fold, q.turnReceivedAtMs));
+    return enrichNativeSubagentTodos(path, kind, finalizeSubagentFold(cached.fold, q));
   }
 
-  return enrichNativeSubagentTodos(path, kind, readColdSubagents(path, st, kind, q.turnReceivedAtMs));
+  return enrichNativeSubagentTodos(path, kind, readColdSubagents(path, st, kind, q));
 }
 
-function readColdSubagents(path: string, st: Stats, kind: TodoDialect, turnReceivedAtMs?: number): TaskProgressChildItem[] {
+function readColdSubagents(path: string, st: Stats, kind: TodoDialect, boundary: SubagentTurnBoundary): TaskProgressChildItem[] {
   const fold = newSubagentFoldState(kind);
   let scanError = false;
   const cursor = scanJsonlFromOffset(path, 0, {
@@ -856,7 +874,7 @@ function readColdSubagents(path: string, st: Stats, kind: TodoDialect, turnRecei
     if (oldest !== undefined) subagentFileCache.delete(oldest);
   }
   subagentFileCache.set(path, { dev: st.dev, ino: st.ino, offset: cursor.newOffset, fold });
-  return finalizeSubagentFold(fold, turnReceivedAtMs);
+  return finalizeSubagentFold(fold, boundary);
 }
 
 function foldSubagentJsonLine(fold: NativeSubagentFoldState, line: string): void {
@@ -995,6 +1013,8 @@ export function readSessionTaskProgress(opts: {
   fresh?: boolean;
   turnReceivedAtMs?: number;
   planSinceMs?: number | null;
+  /** Claude: steps and children that finished before this belong to an earlier turn. */
+  turnStartedAtMs?: number;
 }): SessionTaskProgressSnapshot {
   const todos = opts.planSinceMs === null ? null : readSessionOpenTodos({
     cliId: opts.cliId,
@@ -1003,7 +1023,7 @@ export function readSessionTaskProgress(opts: {
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-  }, opts.planSinceMs);
+  }, opts.planSinceMs ?? opts.turnStartedAtMs);
 
   const subtopics = opts.dataDir && opts.localAppIds
     ? collectDispatchedSubtopicProgress({
@@ -1024,6 +1044,7 @@ export function readSessionTaskProgress(opts: {
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
     turnReceivedAtMs: opts.turnReceivedAtMs,
+    turnStartedAtMs: opts.turnStartedAtMs,
   });
 
   return {
