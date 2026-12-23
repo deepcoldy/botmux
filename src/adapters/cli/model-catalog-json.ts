@@ -76,6 +76,31 @@ function parseBackendVariants(metadata: unknown): DebugModelCapabilities['backen
 const MODEL_NAME_PHRASE_MARKER = /[ ·•\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 /**
+ * Normalize a CLI-reported human model label. It is presentation-only: the slug
+ * remains the authoritative persistence / `--model` value. Dirty catalog rows
+ * (surrounding whitespace, control bytes, ANSI escapes, Unicode line
+ * separators) must not leak into picker labels or card Markdown, so escape
+ * sequences are removed and whitespace/control characters are folded. Returns
+ * `''` when nothing usable remains.
+ */
+export function sanitizeCatalogDisplayName(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value
+    // Strip complete OSC and CSI escape sequences before deleting the raw
+    // control bytes, otherwise their printable intermediates (`[31m`) remain.
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    // Control / line-break whitespace becomes a normal space so adjacent words
+    // are not concatenated when the bytes are removed.
+    .replace(/[\t\n\v\f\r\u0085\u2028\u2029]/g, ' ')
+    // Remove every remaining C0 / DEL / C1 control byte.
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    // Fold runs of whitespace (including NBSP) and trim the ends.
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * TraeX uses `config_name` for both custom-model labels and standard-catalog
  * routing aliases. Promote only an unmistakably phrase-like custom name over a
  * machine-like slug; standard aliases such as `gpt-6.2-astra-ap` must not
@@ -86,6 +111,24 @@ function preferredConfigNameLabel(slug: string, value: unknown): string {
   if (!configName || configName === slug) return '';
   return MODEL_NAME_PHRASE_MARKER.test(configName) && !MODEL_NAME_PHRASE_MARKER.test(slug)
     ? configName : '';
+}
+
+/**
+ * Resolve the presentation label for one catalog row.
+ *
+ * `display_name` is Codex's dedicated human-readable field (standard rows such
+ * as `gpt-5.5-…` → `GPT-5.5`, and custom Flux rows → the user's name), so a
+ * clean value that is not merely the slug wins. Catalogs that only carry
+ * TraeX's overloaded `config_name` fall back to the conservative phrase
+ * heuristic from PR #5964. The returned label is never the launch value.
+ */
+function resolveCatalogDisplayName(slug: string, record: {
+  display_name?: unknown;
+  config_name?: unknown;
+}): string {
+  const displayName = sanitizeCatalogDisplayName(record.display_name);
+  if (displayName && displayName !== slug) return displayName;
+  return preferredConfigNameLabel(slug, record.config_name);
 }
 
 export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] {
@@ -103,6 +146,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     if (typeof entry !== 'object' || entry === null) continue;
     const record = entry as {
       slug?: unknown;
+      display_name?: unknown;
       config_name?: unknown;
       visibility?: unknown;
       service_tiers?: unknown;
@@ -115,7 +159,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     const visibility = record.visibility;
     if (typeof slug !== 'string' || slug.length === 0) continue;
     if (visibility !== 'list') continue;
-    const displayName = preferredConfigNameLabel(slug, record.config_name);
+    const displayName = resolveCatalogDisplayName(slug, record);
     const serviceTiers = Array.isArray(record.service_tiers)
       ? record.service_tiers
         .map(tier => (typeof tier === 'object' && tier !== null

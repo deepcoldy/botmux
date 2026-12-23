@@ -4,7 +4,7 @@ import { reasoningEffortsForCliModel } from '../../services/codex-reasoning-effo
 import { isCodexServiceTier, type CodexServiceTier } from '../../services/codex-service-tier.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField } from './field-controls.js';
-import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, type ModelCapabilities } from './bot-defaults.js';
+import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, catalogModelLabels, type ModelCapabilities } from './bot-defaults.js';
 
 type Props = {
   chatId: string;
@@ -117,6 +117,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
     <small className="group-default-models-cli">CLI：{props.cliId === 'antigravity' ? 'Antigravity' : props.cliId === 'codex' ? 'Codex' : props.cliId === 'onlyloops' ? 'OnlyLoops' : props.cliId === 'linbo' ? 'Linbo' : 'Claude'}（跟随 Agent 配置）</small>
     <div className="group-default-models-field"><span>模型</span>
       <ModelPickerField value={settings.model ?? ''} onChange={changeModel} options={options}
+        modelLabels={catalogModelLabels(options, modelCapabilities, props.cliId)}
         disabled={props.disabled || saving} busy={detecting} dataInput={`${id}-model`}
         ariaLabel={`${props.botName} 模型`} defaultLabel={`继承 Agent 模型${props.botModel ? `（${props.botModel}）` : ''}`}
         customLabel="自定义模型…" includeDefault menuClassName="bd-field-menu"

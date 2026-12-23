@@ -152,3 +152,37 @@ it('R19: 群默认模型行把 API 的 claudePickerReplace 接到 strictCatalogu
   expect(values).toContain('settings-model');
   await act(async () => renderer.unmount());
 });
+
+it('Codex display_name 透传到群默认模型下拉，但选中与保存值仍是原始 slug', async () => {
+  const fluxSlug = 'flux-7f7bb751-19f8-46ff-914d-7c393e2e19bb';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.includes('/models?')) {
+      return new Response(JSON.stringify({
+        models: ['gpt-5.5-2026-04-24', fluxSlug],
+        source: 'live',
+        modelCapabilities: [
+          { slug: 'gpt-5.5-2026-04-24', displayName: 'GPT-5.5', serviceTiers: [] },
+          { slug: fluxSlug, displayName: 'Flux 创意增强 Pro', serviceTiers: [] },
+        ],
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ options: [{ id: 'codex', label: 'Codex', modelChoices: [] }] }), { status: 200 });
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(GroupDefaultModelsRow, { ...props }));
+    await Promise.resolve();
+  });
+  const picker = renderer.root.findByType(ModelPickerField);
+  expect(picker.props.modelLabels).toMatchObject({
+    'gpt-5.5-2026-04-24': 'GPT-5.5',
+    [fluxSlug]: 'Flux 创意增强 Pro',
+  });
+  const menu = picker.findByType(DropdownMenu);
+  const fluxOption = (menu.props.options as Array<{ value: string; label: string }>)
+    .find(o => o.value === fluxSlug);
+  expect(fluxOption?.label).toBe('Flux 创意增强 Pro');
+  await act(async () => menu.props.onChange(fluxSlug));
+  expect(renderer.root.findByType(ModelPickerField).props.value).toBe(fluxSlug);
+  await act(async () => renderer.unmount());
+});

@@ -8,6 +8,7 @@ import {
   detectModelsViaExec,
   parseDebugModelCapabilitiesJson,
   parseDebugModelsJson,
+  sanitizeCatalogDisplayName,
 } from '../src/adapters/cli/model-catalog-json.js';
 import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
 
@@ -183,6 +184,126 @@ describe('parseDebugModelCapabilitiesJson', () => {
       reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       defaultReasoningEffort: 'medium',
     }]);
+  });
+});
+
+describe('parseDebugModelCapabilitiesJson display_name (Codex / Codex App)', () => {
+  it('透传 Codex 标准模型的 display_name，slug 仍是唯一启动值', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('gpt-5.5-2026-04-24'), display_name: 'GPT-5.5' },
+      { ...modelEntry('gpt-5.4-pro-2026-03-05'), display_name: 'GPT-5.4 Pro' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'gpt-5.5-2026-04-24', displayName: 'GPT-5.5', serviceTiers: [] },
+      { slug: 'gpt-5.4-pro-2026-03-05', displayName: 'GPT-5.4 Pro', serviceTiers: [] },
+    ]);
+    // 持久化 / CLI 实参只用原始 slug，display_name 绝不进入 slug 列表。
+    expect(parseDebugModelsJson(input)).toEqual([
+      'gpt-5.5-2026-04-24',
+      'gpt-5.4-pro-2026-03-05',
+    ]);
+  });
+
+  it('为自定义 Flux UUID 模型读取人类可读 display_name', () => {
+    const fluxSlug = 'flux-7f7bb751-19f8-46ff-914d-7c393e2e19bb';
+    const input = REAL_SHAPE([{ ...modelEntry(fluxSlug), display_name: 'Flux 创意增强 Pro' }]);
+    const caps = parseDebugModelCapabilitiesJson(input);
+    expect(caps).toEqual([{ slug: fluxSlug, displayName: 'Flux 创意增强 Pro', serviceTiers: [] }]);
+    expect(parseDebugModelsJson(input)).toEqual([fluxSlug]);
+  });
+
+  it('接受不含短语标记的单 token 标准名（GPT-5.5），不像 config_name 那样保守过滤', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('gpt-5.5-2026-04-24'), display_name: 'GPT-5.5' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)[0]?.displayName).toBe('GPT-5.5');
+  });
+
+  it('display_name 与 config_name 同时存在时以专用 display_name 为准', () => {
+    const input = REAL_SHAPE([
+      {
+        ...modelEntry('route-id'),
+        display_name: 'Human Display Name',
+        config_name: 'AgentPlan · GPT-6.2 Sol',
+      },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'route-id', displayName: 'Human Display Name', serviceTiers: [] },
+    ]);
+  });
+
+  it('display_name 缺失时回退到 TraeX config_name 短语启发式（#5964 兼容）', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('flux-route-id'), config_name: ' AgentPlan · GPT-6.2 Sol ' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'flux-route-id', displayName: 'AgentPlan · GPT-6.2 Sol', serviceTiers: [] },
+    ]);
+  });
+
+  it.each([
+    ['字段缺失', undefined],
+    ['空字符串', ''],
+    ['纯空白', '   \n\t '],
+    ['纯控制字符', '\u0000\u001b\u007f'],
+    ['非字符串', 42],
+    ['布尔值', true],
+  ])('display_name 为%s时不产生 displayName（回退 slug）', (_label, value) => {
+    const input = REAL_SHAPE([{ ...modelEntry('plain-slug'), display_name: value }]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'plain-slug', serviceTiers: [] },
+    ]);
+  });
+
+  it('清洗后与 slug 相同则回退 slug，不把 slug 重复当显示名', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('flux-x'), display_name: '  flux-x  ' },
+      { ...modelEntry('other'), display_name: 'other' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'flux-x', serviceTiers: [] },
+      { slug: 'other', serviceTiers: [] },
+    ]);
+  });
+
+  it('display_name 不可用时仍可回退到合规的 config_name 短语名', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('route-cn'), display_name: '   ', config_name: '智能体方案' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)[0]?.displayName).toBe('智能体方案');
+  });
+
+  it('规范化前后空白、控制字符、ANSI 转义与 Unicode 行分隔符', () => {
+    expect(sanitizeCatalogDisplayName('  GPT-5.5  ')).toBe('GPT-5.5');
+    expect(sanitizeCatalogDisplayName('GPT\u0000-5.6\u001b[31m Sol\u001b[0m')).toBe('GPT-5.6 Sol');
+    expect(sanitizeCatalogDisplayName('Line1\u2028Line2')).toBe('Line1 Line2');
+    expect(sanitizeCatalogDisplayName('A\tB\nC')).toBe('A B C');
+    expect(sanitizeCatalogDisplayName('x\u0085y')).toBe('x y');
+    // OSC 窗口标题：BEL 终止与 ST(ESC \\) 终止两种真实形态都要整体剥掉。
+    expect(sanitizeCatalogDisplayName('\u001b]0;title\u0007GPT-6')).toBe('GPT-6');
+    expect(sanitizeCatalogDisplayName('GPT-6\u001b]0;title\u001b\\')).toBe('GPT-6');
+    expect(sanitizeCatalogDisplayName('\u0000\u001b')).toBe('');
+    expect(sanitizeCatalogDisplayName(undefined)).toBe('');
+    expect(sanitizeCatalogDisplayName(123)).toBe('');
+
+    const input = REAL_SHAPE([
+      { ...modelEntry('m-ansi'), display_name: '\u001b[32mFlash\u001b[0m Pro' },
+      { ...modelEntry('m-sep'), display_name: 'A\u2029B' },
+    ]);
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'm-ansi', displayName: 'Flash Pro', serviceTiers: [] },
+      { slug: 'm-sep', displayName: 'A B', serviceTiers: [] },
+    ]);
+  });
+
+  it('脏 display_name 不会把控制字符写进能力对象', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('dirty'), display_name: 'Bad\u0000Name\u0007' },
+    ]);
+    const raw = JSON.stringify(parseDebugModelCapabilitiesJson(input));
+    expect(raw).not.toContain('\u0000');
+    expect(raw).not.toContain('\u0007');
+    expect(parseDebugModelCapabilitiesJson(input)[0]?.displayName).toBe('BadName');
   });
 });
 
