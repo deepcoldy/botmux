@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   beginDashboardRoute,
   createDashboardRouteState,
@@ -6,6 +6,53 @@ import {
 } from '../src/dashboard/web/route-lifecycle.js';
 import { findDashboardRoute } from '../src/dashboard/web/dashboard-routes.js';
 import type { DashboardRouteRenderer } from '../src/dashboard/web/dashboard-routes.js';
+
+const pageMocks = vi.hoisted(() => ({
+  overviewDispose: vi.fn(),
+  whiteboardsDispose: vi.fn(),
+  settingsDispose: vi.fn(),
+  skillsDispose: vi.fn(),
+  groupsDispose: vi.fn(),
+  rolesDispose: vi.fn(),
+  roleProfilesDispose: vi.fn(),
+  v3Dispose: vi.fn(),
+  insightsDispose: vi.fn(),
+  pluginDispose: vi.fn(),
+}));
+
+vi.mock('../src/dashboard/web/overview-page.js', () => ({
+  renderOverviewPage: vi.fn(() => pageMocks.overviewDispose),
+}));
+vi.mock('../src/dashboard/web/whiteboards-page.js', () => ({
+  renderWhiteboardsPage: vi.fn(() => pageMocks.whiteboardsDispose),
+}));
+vi.mock('../src/dashboard/web/settings-page.js', () => ({
+  renderSettingsPage: vi.fn(() => pageMocks.settingsDispose),
+}));
+vi.mock('../src/dashboard/web/skills-page.js', () => ({
+  renderSkillsPage: vi.fn(() => pageMocks.skillsDispose),
+}));
+vi.mock('../src/dashboard/web/groups-page.js', () => ({
+  renderGroupsPage: vi.fn(() => pageMocks.groupsDispose),
+}));
+vi.mock('../src/dashboard/web/roles-page.js', () => ({
+  renderRolesPage: vi.fn(() => pageMocks.rolesDispose),
+  renderRoleProfilesPage: vi.fn(() => pageMocks.roleProfilesDispose),
+}));
+vi.mock('../src/dashboard/web/v3-page.js', () => ({
+  renderV3RunsPage: vi.fn(() => pageMocks.v3Dispose),
+}));
+vi.mock('../src/dashboard/web/insights-page.js', () => ({
+  renderInsightsPage: vi.fn(() => pageMocks.insightsDispose),
+}));
+vi.mock('../src/dashboard/web/plugin-page.js', () => ({
+  renderPluginPage: vi.fn(() => pageMocks.pluginDispose),
+}));
+
+afterEach(() => {
+  vi.clearAllMocks();
+  vi.resetModules();
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -134,45 +181,18 @@ describe('dashboard route lifecycle', () => {
 
   it('dashboard route registry preserves React page disposers', async () => {
     vi.resetModules();
-    const overviewDispose = vi.fn();
-    const whiteboardsDispose = vi.fn();
-    const settingsDispose = vi.fn();
-    const skillsDispose = vi.fn();
-    const groupsDispose = vi.fn();
-    const rolesDispose = vi.fn();
-    const roleProfilesDispose = vi.fn();
-    const v3Dispose = vi.fn();
-    const insightsDispose = vi.fn();
-    const pluginDispose = vi.fn();
-
-    vi.doMock('../src/dashboard/web/overview-page.js', () => ({
-      renderOverviewPage: vi.fn(() => overviewDispose),
-    }));
-    vi.doMock('../src/dashboard/web/whiteboards-page.js', () => ({
-      renderWhiteboardsPage: vi.fn(() => whiteboardsDispose),
-    }));
-    vi.doMock('../src/dashboard/web/settings-page.js', () => ({
-      renderSettingsPage: vi.fn(() => settingsDispose),
-    }));
-    vi.doMock('../src/dashboard/web/skills-page.js', () => ({
-      renderSkillsPage: vi.fn(() => skillsDispose),
-    }));
-    vi.doMock('../src/dashboard/web/groups-page.js', () => ({
-      renderGroupsPage: vi.fn(() => groupsDispose),
-    }));
-    vi.doMock('../src/dashboard/web/roles-page.js', () => ({
-      renderRolesPage: vi.fn(() => rolesDispose),
-      renderRoleProfilesPage: vi.fn(() => roleProfilesDispose),
-    }));
-    vi.doMock('../src/dashboard/web/v3-page.js', () => ({
-      renderV3RunsPage: vi.fn(() => v3Dispose),
-    }));
-    vi.doMock('../src/dashboard/web/insights-page.js', () => ({
-      renderInsightsPage: vi.fn(() => insightsDispose),
-    }));
-    vi.doMock('../src/dashboard/web/plugin-page.js', () => ({
-      renderPluginPage: vi.fn(() => pluginDispose),
-    }));
+    const {
+      overviewDispose,
+      whiteboardsDispose,
+      settingsDispose,
+      skillsDispose,
+      groupsDispose,
+      rolesDispose,
+      roleProfilesDispose,
+      v3Dispose,
+      insightsDispose,
+      pluginDispose,
+    } = pageMocks;
 
     const routes = await import('../src/dashboard/web/dashboard-routes.js');
     const root = {} as HTMLElement;
@@ -210,15 +230,5 @@ describe('dashboard route lifecycle', () => {
     const pluginRender = await routes.findDashboardRoute('#/plugins')!.load();
     expect(pluginRender(root)).toBe(pluginDispose);
     await expect(routes.preloadDashboardRoute('#/plugin-owned/route')).resolves.toBe(false);
-
-    vi.doUnmock('../src/dashboard/web/overview-page.js');
-    vi.doUnmock('../src/dashboard/web/whiteboards-page.js');
-    vi.doUnmock('../src/dashboard/web/settings-page.js');
-    vi.doUnmock('../src/dashboard/web/skills-page.js');
-    vi.doUnmock('../src/dashboard/web/groups-page.js');
-    vi.doUnmock('../src/dashboard/web/roles-page.js');
-    vi.doUnmock('../src/dashboard/web/v3-page.js');
-    vi.doUnmock('../src/dashboard/web/insights-page.js');
-    vi.doUnmock('../src/dashboard/web/plugin-page.js');
   });
 });

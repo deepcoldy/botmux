@@ -663,6 +663,26 @@ export function resolveSendTarget(opts: {
   return { mode: 'thread', rootMessageId: opts.rootMessageId };
 }
 
+/** Whether a send landed where this turn was asked. An explicit `--into` /
+ * `--chat-id` / `--top-level` may still name that very place: a shared group
+ * session answers each topic by naming its root. The turn's own message is a
+ * member of its topic, so replying to it lands there too. Any other message id
+ * is unproven and counts as elsewhere. */
+export function sendReachesTurnConversation(opts: {
+  own: SessionReplyTarget;
+  sent: SessionReplyTarget;
+  chatId: string;
+  turnId?: string;
+}): boolean {
+  const { own, sent } = opts;
+  if (sent.mode === 'thread') {
+    return own.mode === 'thread'
+      && (sent.rootMessageId === own.rootMessageId || sent.rootMessageId === opts.turnId);
+  }
+  if (own.mode === 'thread') return false;
+  return sent.mode === 'plain' ? sent.chatId === opts.chatId : replyTargetKey(sent) === replyTargetKey(own);
+}
+
 let finalOutputOriginRecorder: ((
   ds: DaemonSession,
   turnId: string,

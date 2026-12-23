@@ -203,7 +203,7 @@ function defaultFormState(): OnboardingFormState {
     appName: '',
     cliId: DEFAULT_CLI_OPTION.id,
     dirMode: 'fixed',
-    workingDir: '~',
+    workingDir: '',
     model: '',
     autoAvoidApproval: true,
   };

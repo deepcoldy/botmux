@@ -350,6 +350,18 @@ if (process.env.BOTMUX_TEST_NATIVE_COT_BARRIER) {
     return new Response(JSON.stringify(body), { status: ok ? 200 : 409 });
   });
 }
+if (process.env.BOTMUX_TEST_CARD_ANSWERED) {
+  __setLoopbackTransportForTests(async (url, init) => {
+    const path = new URL(url).pathname;
+    // Other routes stay unavailable, as with no daemon at all.
+    if (!path.endsWith('/reply-card-answered')) return new Response('{}', { status: 503 });
+    console.log('CAPTURE_CARD_ANSWERED=' + String(init.body));
+    // The send's own record must already be on disk: a kill here loses nothing.
+    console.log('CAPTURE_RECORD_WRITTEN=' + fs.existsSync(`${process.env.SESSION_DATA_DIR}/turn-sends/${process.env.BOTMUX_SESSION_ID}.jsonl`));
+    if (process.env.BOTMUX_TEST_CARD_ANSWERED === 'throw') throw new Error('injected daemon failure');
+    return new Response(JSON.stringify({ ok: true }), { status: process.env.BOTMUX_TEST_CARD_ANSWERED === '1' ? 200 : 404 });
+  });
+}
 if (process.env.BOTMUX_TEST_FEEDBACK_LEASE_DAEMON) {
   // A read-isolated CLI: its Seatbelt policy denies the shared lease directory
   // (EPERM), so the send lease must come from the session's daemon. The

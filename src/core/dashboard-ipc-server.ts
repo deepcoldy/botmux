@@ -379,7 +379,7 @@ import { findConfigField, applyConfigField, applyPerBotEnvChange, applyBotSessio
 import { defaultReplyDeliveryFor, effectiveReplyDelivery, openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from './reply-delivery.js';
 import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery, type FeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
 import { isResolvableReviewerEntry, validateReviewerEntries, type FeedbackReviewerWarnings } from '../services/feedback-policy.js';
-import { prepareReplyCardNativeThinking, replyCardDispatchAttempt } from './turn-reply-card.js';
+import { prepareReplyCardNativeThinking, repaintAnsweredReplyCard, replyCardDispatchAttempt } from './turn-reply-card.js';
 import { recordRelayedTurnDelivery, RELAYED_TURN_DELIVERY_MAX_BYTES, RELAYED_TURN_DELIVERY_ROUTE } from './relayed-turn-delivery.js';
 import {
   createTurnReplyQuotaTracker,
@@ -1908,7 +1908,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3800,6 +3800,34 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-ready', async (req, res, p
   // The CLI persists this with the barrier; absent (older daemon) means the
   // answer card keeps showing progress.
   return jsonRes(res, 200, { ok: true, nativeThinkingVisible: nativeThinkingVisible === true });
+});
+
+/** An answer reached the chat after its turn's card had settled: repaint that card.
+ * The turn is over, so it is not compared with the current one; the card's durable
+ * mark, written by the sender, decides whether there is anything to correct. */
+ipcRoute('POST', '/api/sessions/:sessionId/reply-card-answered', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds || ds.session.status === 'closed' || ds.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  }
+  const turnId = body?.expectedTurnId;
+  const attempt = body?.dispatchAttempt;
+  if (typeof turnId !== 'string' || !turnId
+    || (attempt !== undefined && (!Number.isSafeInteger(attempt) || Number(attempt) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_turn' });
+  }
+  try {
+    await repaintAnsweredReplyCard(ds, { turnId, dispatchAttempt: attempt as number | undefined },
+      () => findActiveBySessionId(params.sessionId) === ds);
+    return jsonRes(res, 200, { ok: true });
+  } catch (error) {
+    // The card keeps its pending mark; the startup sweep retries it.
+    logger.warn(`[reply-card] late answer: ${error instanceof Error ? error.message : String(error)}`);
+    return jsonRes(res, 502, { ok: false, error: 'repaint_failed' });
+  }
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, params) => {

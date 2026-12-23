@@ -437,7 +437,7 @@ export function partitionBunTestFiles(files, readSource = file => readFileSync(f
  * This lives in the runner's selection path so the invariant is enforced by
  * the Bun runner itself — it cannot be bypassed when the guard suite file
  * `test/vitest-only-allowlist.test.ts` is deleted OR itself becomes deferred
- * (e.g. a future edit adds a `vi.hoisted` call to the guard).
+ * (e.g. a future edit adds a `vi.doMock` call to the guard).
  *
  * @param {readonly string[]} deferredPaths paths the selector flagged deferred
  * @param {readonly string[]} allowlistPaths contents of test/vitest-only-allowlist.json

@@ -21,7 +21,7 @@ import {
   type QueuedCardCommand,
 } from '../src/core/card-command-queue.js';
 import { streamingCardCommandDigest } from '../src/im/lark/streaming-card-buttons.js';
-import { claudeAdvisorNoteFor, streamingCardCommandButtonsFor } from '../src/core/worker-pool.js';
+import { claudeAdvisorNoteFor, streamingCardCommandButtonsFor, buildWritableTerminalCard } from '../src/core/worker-pool.js';
 import { resetClaudeAdvisorReceiptCache } from '../src/services/claude-advisor-note.js';
 
 const app = 'card-command-queue-app';
@@ -85,6 +85,22 @@ function deps(overrides: Partial<CardCommandDrainDeps> = {}) {
 }
 
 describe('queued live-card command', () => {
+  it('marks a writable session card busy when a queued card command is the only live work', () => {
+    const ds = fixture();
+    ds.lastScreenStatus = 'idle';
+    ds.workerPort = 12_345;
+    ds.workerToken = 'write-token';
+    queueCardCommand(ds, click(ds));
+
+    const card = JSON.parse(buildWritableTerminalCard(ds)!);
+    const close = card.elements.filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .find((button: any) => button.value?.action === 'close');
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.value.visibility).toBe('private');
+    expect(close.confirm).toBeDefined();
+  });
+
   it('waits through the turn and is typed once at the settled boundary', () => {
     const ds = fixture();
     queueCardCommand(ds, click(ds));

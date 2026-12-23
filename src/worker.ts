@@ -271,7 +271,8 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
-import { updateClaudeStateFile } from './core/claude-folder-trust.js';
+import { hasExplicitClaudeFolderTrustDenial, updateClaudeStateFile } from './core/claude-folder-trust.js';
+import { inspectClaudeFolderTrustDialog } from './core/claude-trust-dialog.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
 import {
   antigravityRestartTurnOpen,
@@ -751,7 +752,17 @@ import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from '
 import { KimiActivityObserver } from './services/kimi-cot.js';
 import { findAntigravityConversationIdByPid, findAttestedAntigravityConversationId } from './services/antigravity-discovery.js';
 import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
-import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type AntigravityNativeQuotaRefusal } from './services/antigravity-native-quota.js';
+import {
+  AntigravityNativeQuotaLog,
+  AntigravityTurnWriteWatermarks,
+  antigravityTurnWriteKey,
+  currentAntigravityNativeExecutorEpisode,
+  currentAntigravityNativeExecutorError,
+  currentAntigravityNativeQuota,
+  evaluateAntigravityExecutorErrorSettlement,
+  type AntigravityNativeExecutorError,
+  type AntigravityNativeQuotaRefusal,
+} from './services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
 import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import { doubaoTransport, verifyDoubaoTransport } from './services/doubao-transport.js';
@@ -6903,7 +6914,7 @@ function probeStartupBlocker(source: string): CliStartupBlocker | null {
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return null;
   let screen = '';
   try { screen = captureBackendScreen(be); } catch { return null; }
-  const blocker = detectCliStartupBlocker(screen);
+  const blocker = detectCliStartupBlocker(screen, lastInitConfig?.cliId);
   const current = startupBlocker?.generation === cliSpawnGeneration ? startupBlocker : null;
   if (!blocker) {
     if (current) current.visible = false;
@@ -9368,7 +9379,7 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   }
   // 首个 idle 之后出现的弹窗和人工草稿不能被页脚或硬超时放行。宽度用于区分窄屏
   // 占位符被右边界截断与宽屏真人输入了一个未闭合引号。
-  if (preferBackend && viewport && (detectCliStartupBlocker(viewport) || openCode2ComposerHasDraft(viewport, renderCols))) {
+  if (preferBackend && viewport && (detectCliStartupBlocker(viewport, lastInitConfig?.cliId) || openCode2ComposerHasDraft(viewport, renderCols))) {
     return { viewport, promptVisible: false, blocked: true };
   }
   return { viewport, promptVisible: visible(viewport) };
@@ -9415,7 +9426,7 @@ function armFirstWriteLivenessRecheck(): void {
       return;
     }
     const screen = firstWriteScreen();
-    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport))) {
+    if (screen.blocked || (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport, lastInitConfig?.cliId))) {
       promptSeenAtMs = 0;
       if (pastHardCap && screen.blocked) notifyFirstWriteHeldPastHardCap();
       schedule(FIRST_WRITE_HELD_POLL_MS);
@@ -9487,7 +9498,7 @@ function argvFirstTurnTypeAheadBooted(supportsTypeAhead: boolean): boolean {
     hasReadyPattern: !!cliAdapter.readyPattern,
     hasStartupPendingPattern: !!cliAdapter.startupPendingPattern,
     composerVisible: promptVisible,
-    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport)),
+    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport, lastInitConfig?.cliId)),
     firstWriteConfirmed: firstWriteLivenessConfirmed,
   });
 }
@@ -16118,11 +16129,54 @@ let rawInputWriteGeneration = 0;
 let lastWrittenCliInputWebSubmitGen = 0;
 let lastWrittenCliInputRawGen = 0;
 let lastWrittenCliInputSpawnGen = 0;
+let lastWrittenCliInputAtMs = 0;
+let lastWrittenAntigravityLogInputSequence: number | undefined;
+let lastWrittenAntigravityLogGeneration: number | undefined;
 let lastWrittenAntigravityTranscriptAnchor: AntigravityTranscriptWriteBoundary | undefined;
+
+const consumedAntigravityExecutorErrorKeys = new Set<string>();
+const MAX_CONSUMED_ANTIGRAVITY_EXECUTOR_ERROR_KEYS = 64;
+// Per-open-turn write watermarks so a type-ahead successor does not overwrite
+// the head owner's own sequence/clock boundary (R7 #2). Bounded in the ledger.
+const antigravityTurnWriteWatermarks = new AntigravityTurnWriteWatermarks();
+
+function rememberConsumedAntigravityExecutorErrorKey(key: string): void {
+  if (consumedAntigravityExecutorErrorKeys.has(key)) {
+    consumedAntigravityExecutorErrorKeys.delete(key);
+  }
+  consumedAntigravityExecutorErrorKeys.add(key);
+  while (consumedAntigravityExecutorErrorKeys.size > MAX_CONSUMED_ANTIGRAVITY_EXECUTOR_ERROR_KEYS) {
+    const oldest = consumedAntigravityExecutorErrorKeys.values().next().value;
+    if (oldest === undefined) break;
+    consumedAntigravityExecutorErrorKeys.delete(oldest);
+  }
+}
 
 function resetAntigravityNativeQuotaLog(): void {
   antigravityNativeQuotaLog?.reset();
   antigravityNativeQuotaLog = undefined;
+  lastWrittenAntigravityLogInputSequence = undefined;
+  lastWrittenAntigravityLogGeneration = undefined;
+  consumedAntigravityExecutorErrorKeys?.clear();
+}
+
+function antigravityExecutorErrorLogEligible(): boolean {
+  return cliAdapter?.id === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !isRemoteBackendType(effectiveBackendType)
+    && lastInitConfig?.adoptMode !== true
+    && !lastInitConfig?.sharedServer
+    && !lastInitConfig?.existingAppServerEndpoint;
+}
+
+function sampleAntigravityNativeLogInputSequence(): { inputSequence: number; logGeneration: number } | undefined {
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return undefined;
+  antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
+  const state = antigravityNativeQuotaLog.read();
+  return {
+    inputSequence: state.inputSequence,
+    logGeneration: antigravityNativeQuotaLog.logGeneration,
+  };
 }
 
 /** Exact worker-written input belonging to the current Antigravity turn, or
@@ -16149,6 +16203,49 @@ function readAntigravityNativeQuota(): AntigravityNativeQuotaRefusal | undefined
   antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
   const state = antigravityNativeQuotaLog.read();
   return currentAntigravityNativeQuota(state, currentAntigravityWrittenInput());
+}
+
+/** Read a non-quota `agent executor error:` correlated strictly to an input
+ *  written by THIS worker process (never replaying historical log errors after
+ *  a restart or direct terminal override). */
+function readAntigravityNativeExecutorError(): AntigravityNativeExecutorError | undefined {
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return undefined;
+  const writtenInput = currentAntigravityWrittenInput();
+  if (writtenInput === undefined) return undefined;
+  antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
+  const state = antigravityNativeQuotaLog.read();
+  return currentAntigravityNativeExecutorError(state, writtenInput);
+}
+
+/** Read the native log exactly once and derive both the correlated executor
+ *  error and quota refusal from that same immutable snapshot. The quiet-tick
+ *  settlement must not call the two readers separately: an external agy write
+ *  between the reads could mix an old retryable error with a newer quota/cancel
+ *  state and settle a torn combination. */
+function readAntigravityNativeExecutorSnapshot(): {
+  executorError?: AntigravityNativeExecutorError;
+  /** Episode tied to the latest logged input but not text-matching the latest
+   *  WRITTEN input (a newer type-ahead write whose HandleUserInput is not yet
+   *  flushed). Routed to an owner-scoped ambiguous closure, never a strict fail. */
+  unverifiedExecutorError?: AntigravityNativeExecutorError;
+  quota?: AntigravityNativeQuotaRefusal;
+  observedAtMs: number;
+} {
+  const observedAtMs = Date.now();
+  if (!antigravityExecutorErrorLogEligible() || !sessionId) return { observedAtMs };
+  const writtenInput = currentAntigravityWrittenInput();
+  if (writtenInput === undefined) return { observedAtMs };
+  antigravityNativeQuotaLog ??= new AntigravityNativeQuotaLog(sessionId);
+  const state = antigravityNativeQuotaLog.read();
+  const episode = currentAntigravityNativeExecutorEpisode(state, writtenInput);
+  const executorError = episode?.exact === true ? episode.error : undefined;
+  const unverifiedExecutorError = episode && episode.exact === false ? episode.error : undefined;
+  const quotaSupported = cliAdapter?.id === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !isRemoteBackendType(effectiveBackendType)
+    && supportsAntigravityReadyFooterQuota(lastInitConfig?.cliVersion);
+  const quota = quotaSupported ? currentAntigravityNativeQuota(state, writtenInput) : undefined;
+  return { executorError, unverifiedExecutorError, quota, observedAtMs };
 }
 
 /** Resolve the live Antigravity transcript strictly through double-birth-checked
@@ -17092,6 +17189,21 @@ function observeAntigravityFooterBackgroundTasks(screen: string | undefined): vo
     ? Math.max(0, tasksOnly - accountedAntigravityFooterDaemons(tasksOnly, { observe: false }))
     : tasksOnly;
   antigravityFooterBackgroundTasks = effectiveTasksOnly + (parsedSubagents ?? 0);
+  // R9 #2: passive screen updates are an independent observation point. A task or
+  // subagent that starts and finishes between two quiet ticks would otherwise
+  // leave no persistent owner evidence once the count returns to zero. Latch the
+  // active head owner here too, so a later unattributed executor error cannot
+  // claim the main turn after the background episode ends.
+  if ((tasksAndSubagents ?? 0) > 0 || (parsedSubagents ?? 0) > 0) {
+    try {
+      const passiveOwner = typeof codexBridgeQueue !== 'undefined'
+        ? codexBridgeQueue.peek().find(turn => turn.started && turn.finalText === undefined)
+        : undefined;
+      if (passiveOwner && typeof antigravityOwnerBackgroundObserved !== 'undefined') {
+        antigravityOwnerBackgroundObserved.add(passiveOwner);
+      }
+    } catch { /* latching is best-effort; quiet-tick evidence remains */ }
+  }
   let subagentCleared = false;
   if (parsedSubagents !== undefined) {
     const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
@@ -19106,6 +19218,13 @@ let piSpawnStartedAtMs: number | undefined;
 let piPendingSessionFile: string | undefined;
 let piPendingSessionAttachMode: 'fresh-empty' | 'baseline-existing' | undefined;
 let piPendingSessionOffset: number | undefined;
+type NcaTranscriptFloorEvidence = {
+  sessionId: string;
+  path: string;
+  offset: number;
+  fileIdentity: string;
+};
+let ncaPendingTranscriptFloor: NcaTranscriptFloorEvidence | undefined;
 let piSessionPersistencePending: string | undefined;
 /** Prevents re-entrant rotation checks while the outgoing path is being drained. */
 let piRotationReconciling = false;
@@ -19742,8 +19861,28 @@ function noteCliInputWritten(
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
   lastWrittenCliInputSpawnGen = cliSpawnGeneration;
+  lastWrittenCliInputAtMs = Date.now();
+  const antigravityLogWatermark = sampleAntigravityNativeLogInputSequence();
+  lastWrittenAntigravityLogInputSequence = antigravityLogWatermark?.inputSequence;
+  lastWrittenAntigravityLogGeneration = antigravityLogWatermark?.logGeneration;
   lastWrittenAntigravityTranscriptAnchor = antigravityAnchor;
-  if (item.turnId) writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
+  if (item.turnId) {
+    // Keep the head owner's own write boundary even after a type-ahead successor
+    // overwrites the global latest-write watermark (R7 #2). typeof-guarded so
+    // source-slice harnesses that do not bind the ledger keep working.
+    if (typeof antigravityTurnWriteWatermarks !== 'undefined') {
+      antigravityTurnWriteWatermarks.note({
+        turnId: item.turnId,
+        ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
+        ...(antigravityLogWatermark?.inputSequence !== undefined
+          ? { preWriteInputSequence: antigravityLogWatermark.inputSequence } : {}),
+        ...(antigravityLogWatermark?.logGeneration !== undefined
+          ? { preWriteLogGeneration: antigravityLogWatermark.logGeneration } : {}),
+        writtenAtMs: lastWrittenCliInputAtMs,
+      });
+    }
+    writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
+  }
   if (restoredUnsentInputs.delete(item) && restoredUnsentInputs.size === 0) {
     const unsentPath = unsentInputJournalPath();
     if (unsentPath) try { settleTakenUnsentInputs(unsentPath); } catch { /* next take reports it */ }
@@ -26374,6 +26513,9 @@ function codexBridgeStartTimer(): void {
             ? (() => { const sid = traexSessionIdFromRolloutPath(path!); return !!sid && traexHistorySidOwnedByCurrentPid(sid); })()
             : true;
         if (path && attachOk) {
+          const ncaFloorEvidence = structuredBridgeIs('nca')
+            && ncaPendingTranscriptFloor?.sessionId === codexBridgePendingSessionId
+            ? ncaPendingTranscriptFloor : undefined;
           if (codexAdoptPendingPid && (lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'traex')) {
             const discoveredSessionId = structuredBridgeIs('traex')
               ? traexSessionIdFromRolloutPath(path)
@@ -26383,7 +26525,11 @@ function codexBridgeStartTimer(): void {
           codexBridgePendingSessionId = undefined;
           codexAdoptPendingPid = undefined;
           const mode = codexBridgeUsesSplitLiveAttach() ? 'split-live' : piPendingSessionAttachMode ?? 'fresh-empty';
-          codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
+          if (structuredBridgeIs('nca')) {
+            codexBridgeAttach(path, mode, ncaFloorEvidence?.offset, ncaFloorEvidence);
+          } else {
+            codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
+          }
           piPendingSessionFile = undefined;
           piPendingSessionAttachMode = undefined;
           piPendingSessionOffset = undefined;
@@ -26631,8 +26777,30 @@ function mtrBridgeIngest(): void {
   }
 }
 
-function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset = 0): void {
+function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset?: number, ncaFloorEvidence?: NcaTranscriptFloorEvidence): void {
   if (nativeSessionForkPending()) return;
+  let ncaFloorMatches = false;
+  if (mode === 'fresh-empty' && structuredBridgeIs('nca') && ncaFloorEvidence) {
+    try {
+      const stats = statSync(rolloutPath, { throwIfNoEntry: false });
+      ncaFloorMatches = ncaFloorEvidence.sessionId === basename(dirname(rolloutPath))
+        && ncaFloorEvidence.path === rolloutPath
+        && Number.isSafeInteger(ncaFloorEvidence.offset) && ncaFloorEvidence.offset >= 0
+        && !!stats && `${stats.dev}:${stats.ino}` === ncaFloorEvidence.fileIdentity;
+    } catch { ncaFloorMatches = false; }
+  }
+  if (ncaFloorMatches && ncaFloorEvidence) freshOffset = ncaFloorEvidence.offset;
+  if (mode === 'fresh-empty' && structuredBridgeIs('nca')
+    && bridgeSpecFor(lastInitConfig?.cliId)?.requiresPositiveFreshAttachFloor?.(rolloutPath) === true
+    && (!ncaFloorMatches || !ncaFloorEvidence || ncaFloorEvidence.offset <= 0)) {
+    // A rebuilt v2 log starts with copied history. A positive number alone is
+    // not proof: it must name this exact path and still-current file identity.
+    codexBridgePendingSessionId = basename(dirname(rolloutPath));
+    codexBridgeStartTimer();
+    log(`NCA rebuilt v2 attach deferred until an admission-proven floor is available: ${rolloutPath}`);
+    return;
+  }
+  if (structuredBridgeIs('nca')) ncaPendingTranscriptFloor = undefined;
   let scheduledRecoveryUsed = false;
   if (typeof restoreScheduledTaskAnchorsOnce === 'function') restoreScheduledTaskAnchorsOnce('structured');
   structuredBridgeDriverState = undefined;
@@ -26666,11 +26834,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
   if (structuredBridgeIs('codex')) codexServiceTierTracker.bind(rolloutPath);
   if (mode === 'fresh-empty') {
-    // Brand-new session OR late-attach right after first submit. Either
-    // way we want to ingest from offset 0 — pending turns marked before
-    // attach are still in the queue, so the user_message that just landed
-    // (or is about to land) will fingerprint-match them.
-    codexBridgeOffset = freshOffset;
+    // Brand-new sessions start at zero; a late attach may instead carry the
+    // current admission's proven floor. Pending turns marked before attach are
+    // still in the queue, so their user record can fingerprint-match them.
+    codexBridgeOffset = freshOffset ?? 0;
     codexBridgePendingTail = '';
     codexBridgeBaselineDone = true;
     structuredBridgeRecoveryAttempted = true;
@@ -27951,10 +28118,25 @@ function noteTraexProcessFileSource(pid: number): void {
  *  remembers the sid so the 1s poller can keep retrying. */
 function codexBridgeNotifyCliSessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number;
+    transcriptFloorOffset?: number; transcriptFloorPath?: string; transcriptFloorFileIdentity?: string } = {},
 ): void {
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
+  const ncaTranscriptFloorOffset = structuredBridgeIs('nca')
+    && typeof options.transcriptFloorOffset === 'number'
+    && Number.isSafeInteger(options.transcriptFloorOffset) && options.transcriptFloorOffset >= 0
+    ? options.transcriptFloorOffset : undefined;
+  const ncaTranscriptFloorEvidence: NcaTranscriptFloorEvidence | undefined = structuredBridgeIs('nca')
+    && ncaTranscriptFloorOffset !== undefined && !!options.transcriptFloorPath
+    && !!options.transcriptFloorFileIdentity
+    ? { sessionId: cliSessionId, path: options.transcriptFloorPath,
+      offset: ncaTranscriptFloorOffset, fileIdentity: options.transcriptFloorFileIdentity }
+    : undefined;
+  if (structuredBridgeIs('nca')
+    && (ncaTranscriptFloorEvidence || codexBridgePendingSessionId !== cliSessionId)) {
+    ncaPendingTranscriptFloor = ncaTranscriptFloorEvidence;
+  }
   if (!codexBridgeFallbackActive()) return;
   if (structuredBridgeIs('opencode') || structuredBridgeIs('opencode2')) {
     if (openCodeBridgeSource && openCodeBridgeSource.sessionId !== cliSessionId) {
@@ -28191,7 +28373,13 @@ function codexBridgeNotifyCliSessionId(
         emitReadyCodexTurns();
         codexBridgeDetachFile();
         codexBridgePendingSessionId = undefined;
-        codexBridgeAttach(next, 'fresh-empty');
+        // A v1→v2 rebuilt log already contains pre-migration turns before the
+        // admission-proven group floor. Start there; codexBridgeAttach keeps a
+        // rebuilt path pending if this proof is absent or invalid.
+        codexBridgeAttach(next, 'fresh-empty', ncaTranscriptFloorOffset, ncaTranscriptFloorEvidence);
+      } else {
+        // No attach will consume this admission proof on the current path.
+        ncaPendingTranscriptFloor = undefined;
       }
     }
     if (!structuredBridgeIs('antigravity')) return;
@@ -28362,10 +28550,12 @@ function codexBridgeNotifyCliSessionId(
   });
   if (path) {
     codexBridgePendingSessionId = undefined;
-    codexBridgeAttach(
-      path,
-      codexBridgeUsesSplitLiveAttach() ? 'split-live' : 'fresh-empty',
-    );
+    const attachMode = codexBridgeUsesSplitLiveAttach() ? 'split-live' : 'fresh-empty';
+    if (structuredBridgeIs('nca')) {
+      codexBridgeAttach(path, attachMode, ncaTranscriptFloorOffset, ncaTranscriptFloorEvidence);
+    } else {
+      codexBridgeAttach(path, attachMode);
+    }
   } else {
     codexBridgePendingSessionId = cliSessionId;
     codexBridgeStartTimer();
@@ -29348,6 +29538,13 @@ const antigravityBackgroundReplyPreview = new AntigravityBackgroundReplyPreview(
 );
 let antigravityQuietHeldCandidateKey: string | undefined;
 const antigravityQuietFooterTaskHolds = new WeakMap<CodexPendingTurn, { settledUuid?: string }>();
+// Persistent per-owner record of positive background task/subagent evidence
+// observed at any point in the owner's open window. Unlike the current-count
+// holds, it is NOT cleared when the footer count returns to zero, so a later
+// unattributed executor error cannot claim the main turn after the background
+// episode ends (R7 #1 conservative attribution gate). The set is weak: entries
+// are collected with their queue-turn object once the turn drains.
+const antigravityOwnerBackgroundObserved = new WeakSet<CodexPendingTurn>();
 // Direct-send workers have no queue turn object (`codexBridgeMarkPendingTurn`
 // returns undefined outside bridge fallback). Key the same per-turn latch by the
 // stable active-turn identity (cliSpawnGeneration:turnId:dispatchAttempt).
@@ -29619,9 +29816,26 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     if (footerTasksBelongToTurn && (footerTaskCount ?? effectiveInconclusiveTasks) > 0) {
       antigravityQuietFooterTaskHolds.set(owner, { settledUuid: state.backgroundWorkSettledUuid });
     }
+    // Persistent owner-attributed background latch: record ANY positive task or
+    // subagent evidence for this owner, and keep it after the count returns to
+    // zero so a later unattributed executor error cannot claim the main turn.
+    const ownerHasPositiveBackgroundEvidence = footerTasksBelongToTurn
+      && ((footerTaskCount ?? effectiveInconclusiveTasks) > 0
+        || (parsedSubagents ?? 0) > 0
+        || (parsedSubagents === undefined && hasSubagentHold));
+    if (ownerHasPositiveBackgroundEvidence
+      && typeof antigravityOwnerBackgroundObserved !== 'undefined') {
+      antigravityOwnerBackgroundObserved.add(owner);
+    }
   }
   // 未知/遮挡帧不是任务归零证据；等待属于当前 owner 的新鲜零计数。
   const heldForFooterTasks = !!owner && footerTasksBelongToTurn && antigravityQuietFooterTaskHolds.has(owner);
+  const reconcileOrphanedPendingForQuietSettlement = (): boolean => transcriptWorkPending
+    && !blockedByFooterWorkEvidence
+    && !heldForFooterTasks
+    && !((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)
+    && typeof reconcileAntigravityBridgePendingWithSummaryDb === 'function'
+    && reconcileAntigravityBridgePendingWithSummaryDb();
   // 没有正文时仍维护 owner 的任务证据：任务可以先于正文出现，也可能在前台
   // 工具调用取消旧候选后转由 transcript 跟踪，不能留下屏幕侧旧锁存。
   if (!candidate) {
@@ -29630,6 +29844,205 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityQuietCandidateAgeKey = undefined;
     antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
+    // Retain write watermarks only for live open queue turns (plus the latest
+    // written identity in the pre-mark window), so a long type-ahead FIFO cannot
+    // evict the head owner's boundary and settled entries do not accumulate.
+    if (typeof antigravityTurnWriteWatermarks !== 'undefined'
+      && typeof antigravityTurnWriteKey === 'function') {
+      const activeWatermarkKeys = new Set<string>();
+      for (const turn of codexBridgeQueue.peek()) {
+        activeWatermarkKeys.add(antigravityTurnWriteKey(turn.turnId, turn.dispatchAttempt));
+      }
+      if (lastWrittenCliInput?.turnId) {
+        activeWatermarkKeys.add(antigravityTurnWriteKey(
+          lastWrittenCliInput.turnId, lastWrittenCliInput.dispatchAttempt));
+      }
+      antigravityTurnWriteWatermarks.pruneToActive(activeWatermarkKeys);
+    }
+    if (
+      owner
+      && typeof readAntigravityNativeExecutorError === 'function'
+      && typeof evaluateAntigravityExecutorErrorSettlement === 'function'
+    ) {
+      const logSnapshot = typeof readAntigravityNativeExecutorSnapshot === 'function'
+        ? readAntigravityNativeExecutorSnapshot()
+        : { executorError: readAntigravityNativeExecutorError(), quota: undefined, observedAtMs: Date.now() };
+      // Prefer the exact episode; fall back to the unverified cross-write episode
+      // (A errored, B written but its HandleUserInput not yet logged). The latter
+      // is forced non-exact below so it can only close ambiguous/unverified.
+      const strictExecutorError = logSnapshot.executorError;
+      const executorError = strictExecutorError ?? logSnapshot.unverifiedExecutorError;
+      const episodeTextExact = Boolean(strictExecutorError);
+      if (executorError) {
+        const adoptMode = lastInitConfig?.adoptMode === true;
+        const ownerMatchesWrittenTurn = typeof lastWrittenCliInput !== 'undefined'
+          && lastWrittenCliInput?.turnId === owner.turnId
+          && lastWrittenCliInput.dispatchAttempt === owner.dispatchAttempt
+          && episodeTextExact;
+        // Use the HEAD owner's own per-turn write boundary, not the global
+        // latest-write watermark (which a type-ahead successor may have
+        // overwritten). Fall back to the globals for harnesses/restored rows.
+        const ownerWatermark = typeof antigravityTurnWriteWatermarks !== 'undefined'
+          ? antigravityTurnWriteWatermarks.get(owner.turnId, owner.dispatchAttempt)
+          : undefined;
+        const ownerMinInputSequence = ownerWatermark?.preWriteInputSequence
+          ?? (typeof lastWrittenAntigravityLogInputSequence === 'number'
+            ? lastWrittenAntigravityLogInputSequence : undefined);
+        const ownerMinLogGeneration = ownerWatermark?.preWriteLogGeneration
+          ?? (typeof lastWrittenAntigravityLogGeneration === 'number'
+            ? lastWrittenAntigravityLogGeneration : undefined);
+        const ownerWrittenAtMs = ownerWatermark?.writtenAtMs
+          ?? (typeof lastWrittenCliInputAtMs === 'number' && lastWrittenCliInputAtMs > 0
+            ? lastWrittenCliInputAtMs : undefined);
+        // A different, still-open turn after the head is the type-ahead
+        // successor that owns the current latest write. Exclude passed/
+        // superseded remnants that are waiting on their own abort.
+        const queueSuccessorAhead = codexBridgeQueue.peek().some(turn =>
+          turn !== owner
+          && turn.turnId !== owner.turnId
+          && turn.finalText === undefined
+          && turn.passedBySuccessor !== true);
+        // R8: the successor may already be the authoritative latest written
+        // input while its bridge queue mark / durable enqueue is still in flight
+        // (noteCliInputWritten runs before codexBridgeMarkPendingTurn). Detect it
+        // from the write identity using the same generation guards
+        // currentAntigravityWrittenInput applies, so the ambiguous closure stays
+        // reachable and the old head cannot wedge the FIFO in that window.
+        const latestWriteGenerationValid = !!lastWrittenCliInput
+          && webTerminalSubmitGeneration <= lastWrittenCliInputWebSubmitGen
+          && rawInputWriteGeneration <= lastWrittenCliInputRawGen
+          && lastWrittenCliInputSpawnGen === cliSpawnGeneration;
+        const writtenSuccessorAhead = latestWriteGenerationValid
+          && lastWrittenCliInput?.turnId !== undefined
+          && lastWrittenCliInput.turnId !== owner.turnId;
+        const newerOpenTurnAhead = queueSuccessorAhead || writtenSuccessorAhead;
+        const backgroundActivityObserved = typeof antigravityOwnerBackgroundObserved !== 'undefined'
+          && antigravityOwnerBackgroundObserved.has(owner);
+        const hasQuotaRefusal = Boolean(logSnapshot.quota);
+        const programStatusBlocked = !!idleDetector?.programStatusBlock();
+        const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
+        const reconciledOrphanedPending = reconcileOrphanedPendingForQuietSettlement();
+        const backgroundWorkHolds = (transcriptWorkPending && !reconciledOrphanedPending)
+          || blockedByFooterWorkEvidence
+          || heldForFooterTasks
+          || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
+        const idleObserved = Boolean(
+          isPromptReady
+          || (screen && typeof isAntigravityIdleComposerScreen === 'function' && isAntigravityIdleComposerScreen(screen)),
+        );
+        const markers = typeof readSendMarkers === 'function' ? readSendMarkers() : [];
+        const hasDeliveredFinalMarker = typeof hasDeliveredFinalBridgeMarker === 'function'
+          && typeof bridgeGateInputForTurn === 'function'
+          && typeof attributableExplicitReplyMarkersForTurnWindow === 'function'
+          && (() => {
+            const gateInput = bridgeGateInputForTurn(sessionId, owner, {
+              markTimeMs: owner.markTimeMs,
+              isLocal: owner.isLocal,
+              isScheduled: owner.isScheduled,
+              forwardLocalFinal: zeroPromptTerminalSync(),
+              finalText: owner.finalText,
+              terminalStatus: owner.terminalStatus,
+              terminalErrorCode: owner.terminalErrorCode,
+            }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
+            const ownExplicit = attributableExplicitReplyMarkersForTurnWindow(
+              owner.turnId, gateInput, undefined, markers, adoptMode,
+            );
+            return hasDeliveredFinalBridgeMarker(gateInput, ownExplicit);
+          })();
+        const decision = evaluateAntigravityExecutorErrorSettlement({
+          executorError,
+          consumedEpisodeKeys: consumedAntigravityExecutorErrorKeys,
+          hasQuotaRefusal,
+          adoptMode,
+          restoredFromJournal: owner.restoredFromJournal === true,
+          ownerMatchesWrittenTurn,
+          ...(ownerMinInputSequence !== undefined
+            ? { minInputSequence: ownerMinInputSequence }
+            : {}),
+          ...(ownerMinLogGeneration !== undefined
+            ? { minLogGeneration: ownerMinLogGeneration }
+            : {}),
+          ...(ownerWrittenAtMs !== undefined
+            ? { writtenAtMs: ownerWrittenAtMs }
+            : {}),
+          observedAtMs: logSnapshot.observedAtMs ?? Date.now(),
+          hasProvisionalFinal: false,
+          hasDeliveredFinalMarker,
+          screenBusy: busy === true,
+          programStatusBlocked,
+          programStatusHeldWorking,
+          backgroundWorkHolds,
+          idleObserved,
+          backgroundActivityObserved,
+          newerOpenTurnAhead,
+        });
+        if (decision.settle === 'completed_delivered') {
+          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+          structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
+          antigravityObservedWorkingOwner = undefined;
+          antigravityInterruptedFallbackWatchdog.observe(undefined);
+          antigravityFooterSubagents = 0;
+          antigravityHeldForFooterSubagents = false;
+          log(`Settling Antigravity turn ${owner.turnId.substring(0, 8)} as completed after trailing native executor error `
+            + `because an explicit final reply was already delivered (${decision.error.errorCode}, episode=${decision.error.nativeEpisodeKey})`);
+          codexBridgeQueue.ingest([{
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}:delivered`,
+            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            kind: 'assistant_final',
+            text: '',
+            sourceSessionId: owner.sourceSessionId,
+            sourceTurnId: owner.sourceTurnId,
+            terminalStatus: 'completed',
+          }]);
+          emitReadyCodexTurns();
+        } else if (decision.settle === 'failed') {
+          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+          structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
+          antigravityObservedWorkingOwner = undefined;
+          antigravityInterruptedFallbackWatchdog.observe(undefined);
+          antigravityFooterSubagents = 0;
+          antigravityHeldForFooterSubagents = false;
+          log(`Settling Antigravity turn ${owner.turnId.substring(0, 8)} as failed from native executor error `
+            + `(${decision.error.errorCode}, retryable=${decision.error.retryable}, episode=${decision.error.nativeEpisodeKey})`);
+          codexBridgeQueue.ingest([{
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}`,
+            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            kind: 'turn_aborted',
+            text: '',
+            sourceSessionId: owner.sourceSessionId,
+            sourceTurnId: owner.sourceTurnId,
+            terminalStatus: 'failed',
+            terminalErrorCode: decision.error.errorCode,
+            terminalRetryable: decision.error.retryable,
+            terminalErrorSummary: decision.error.summary,
+          }]);
+          emitReadyCodexTurns();
+        } else if (decision.settle === 'ambiguous_unverified') {
+          // The head owner cannot be positively attributed to this episode
+          // (a type-ahead successor is the latest writer). Close it as
+          // outcome-unverified WITHOUT auto-retry so the FIFO advances, and
+          // consume the episode so the successor does not replay a possibly
+          // foreign error as its own provider failure (R7 #2/#1 boundary).
+          rememberConsumedAntigravityExecutorErrorKey(decision.error.nativeEpisodeKey);
+          structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
+          antigravityObservedWorkingOwner = undefined;
+          antigravityInterruptedFallbackWatchdog.observe(undefined);
+          log(`Closing Antigravity turn ${owner.turnId.substring(0, 8)} as ambiguous/unverified `
+            + `behind a type-ahead successor (episode=${decision.error.nativeEpisodeKey}); FIFO advances`);
+          codexBridgeQueue.ingest([{
+            uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:${decision.error.nativeEpisodeKey}:unverified`,
+            timestampMs: decision.error.occurredAtMs ?? Date.now(),
+            kind: 'turn_aborted',
+            text: '',
+            sourceSessionId: owner.sourceSessionId,
+            sourceTurnId: owner.sourceTurnId,
+            terminalStatus: 'ambiguous',
+            terminalErrorCode: 'antigravity_attribution_unverified',
+          }]);
+          emitReadyCodexTurns();
+        }
+      }
+    }
     return;
   }
   const now = Date.now();
@@ -29660,12 +30073,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   }
   const programStatusBlocked = !!idleDetector?.programStatusBlock();
   const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
-  const reconciledOrphanedPending = transcriptWorkPending
-    && !blockedByFooterWorkEvidence
-    && !heldForFooterTasks
-    && !((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)
-    && typeof reconcileAntigravityBridgePendingWithSummaryDb === 'function'
-    && reconcileAntigravityBridgePendingWithSummaryDb();
+  const reconciledOrphanedPending = reconcileOrphanedPendingForQuietSettlement();
   const backgroundWorkHolds = (transcriptWorkPending && !reconciledOrphanedPending)
     || blockedByFooterWorkEvidence || heldForFooterTasks
     || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn);
@@ -31551,12 +31959,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       );
       continue;
     }
-    if (turn.terminalStatus && turn.terminalStatus !== 'completed' && turn.terminalErrorSummary) {
-      // The provider's error summary, for the failure record (masked there).
+    if (
+      turn.terminalStatus
+      && turn.terminalStatus !== 'completed'
+      && (turn.terminalErrorSummary || turn.terminalRetryable !== undefined)
+    ) {
+      // The provider's sanitized error summary and retryability.
       emitTurnTerminal(
         turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
         nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-        undefined, undefined, turn.terminalErrorSummary,
+        turn.terminalRetryable, undefined, turn.terminalErrorSummary,
       );
       continue;
     }
@@ -31669,6 +32081,7 @@ function stopCodexBridge(): void {
   antigravityCotReaderSessionId = undefined;
   stopKimiActivityObserver();
   codexBridgePendingSessionId = undefined;
+  ncaPendingTranscriptFloor = undefined;
   antigravityPendingRebind = false;
   antigravityAuthoritativeSession = undefined;
   codexBridgeUnprovenSession = undefined;
@@ -33509,6 +33922,10 @@ async function writeAdoptMessage(
           adoptRotationStartMs: inputDeliveryEvidence.writeStartedAtMs({
             turnId, dispatchAttempt, cliGeneration: cliSpawnGeneration,
           }),
+          transcriptFloorOffset: result.transcriptFloorOffset,
+          ...(result.transcriptFloorPath !== undefined ? { transcriptFloorPath: result.transcriptFloorPath } : {}),
+          ...(result.transcriptFloorFileIdentity !== undefined
+            ? { transcriptFloorFileIdentity: result.transcriptFloorFileIdentity } : {}),
         });
       }
       if (result?.submitted === true && adoptStructuredBridgeTurnId) {
@@ -36264,6 +36681,25 @@ function maybeRestoreCodexTuiAsyncQuestion(): void {
 //               intact in a single PTY chunk.
 const TRUST_DIALOG_PATTERN = /Yes, I trust this folder|Yes, continue|Trust and continue/;
 let trustHandled = false;
+// Claude Code needs an authoritative-screen check before every key. A pending
+// latch covers both the initial check and the post-Down recheck; unlike
+// trustHandled it is released after a failed check so a later frame can retry.
+let claudeTrustConfirmPending = false;
+// Set once our Down was delivered for the reversed No-first dialog. A later
+// Yes capture is then the expected result of our own key, so it is verified with
+// post-Down semantics even if the first 150ms repaint missed. Cleared on Enter
+// success, generation teardown, or a screen that no longer matches the dialog.
+let claudeTrustAwaitYes = false;
+// Effective state path for this spawn (including per-bot CLAUDE_CONFIG_DIR
+// redirection), used to honour an existing explicit folder-trust denial.
+let activeClaudeStateJsonPath: string | undefined;
+const CLAUDE_HOME_TRUST_RECHECK_MS = 150;
+// Bounded re-capture budget for one arm. A local TUI repaint is normally a few
+// tens of ms; the first evaluation is at 400ms (key-handler readiness), and
+// these 150ms ticks cover slow repaints, partial frames and one-off capture
+// failures (~3s). Every tick re-validates generation/authority/folder/denial, so
+// a wrong screen never authorises a key. A later qualifying frame can re-arm.
+const CLAUDE_TRUST_MAX_TICKS = 20;
 // Codex ≥0.177 "Folder access / Open restricted" gate for an explicitly
 // untrusted cwd/git-root (the trust override is deliberately withheld). Its
 // default Enter opens restricted WITHOUT granting trust; handled once per gen.
@@ -36979,7 +37415,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
   // its Hooks review menu.
   // A workflow reports an interactive trust dialog to its owner as blocked.
   // A scheduled Enter could accept it before the pool receives that notice.
-  if (lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
+  if (lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint || lastInitConfig?.sharedServer || isWorkflowWorker()) return false;
 
   // Checked before the trust latch: the migration picker follows the trust
   // dialog on a first launch. Observation only — the chunk is not consumed.
@@ -37042,6 +37478,131 @@ function handleVisibleStartupInteraction(data: string): boolean {
         // tmux session exited etc.: a stray Enter is meaningless; ignore.
       }
     }, 400);
+    return true;
+  }
+  // Claude Code 2.1.357's new "Trust this folder?" dialog deliberately selects
+  // "No, exit" first for every folder (HOME, empty dir and git repo alike).
+  // A PTY chunk only arms this path: every key is authorised by a fresh,
+  // authoritative viewport inspection. The reversed form gets Down, then a
+  // second capture must prove that Yes is really selected before Enter is sent.
+  if (lastInitConfig?.cliId === 'claude-code' && stripped.includes('Yes, I trust this folder')) {
+    if (claudeTrustConfirmPending) return false;
+    const cfgAtSchedule = lastInitConfig;
+    const backendAtSchedule = backend;
+    const generationAtSchedule = cliSpawnGeneration;
+    const stateJsonPath = activeClaudeStateJsonPath ?? cliAdapter?.claudeStateJsonPath;
+    const canonicalPath = (path: string): string => {
+      try { return realpathSync(path); } catch { return path; }
+    };
+    const dialogContext = {
+      workingDir: canonicalPath(cfgAtSchedule.workingDir),
+      homeDir: canonicalPath(homedir()),
+    };
+    if (!backendAtSchedule || hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath)) return false;
+    claudeTrustConfirmPending = true;
+    log('Claude folder-trust dialog detected; verifying the selected row before any key');
+    const current = () => backend === backendAtSchedule && cliSpawnGeneration === generationAtSchedule;
+    const explicitlyDenied = () => hasExplicitClaudeFolderTrustDenial(cfgAtSchedule.workingDir, stateJsonPath);
+    // 'retry' = a transient capture failure worth re-capturing; 'stop' = a stable
+    // ownership/authority gate that will not recover within this generation.
+    type ClaudeInspectResult = ReturnType<typeof inspectClaudeFolderTrustDialog> | 'retry' | 'stop';
+    const inspectCurrentDialog = (phase: 'initial' | 'postDown'): ClaudeInspectResult => {
+      if (!current() || lastInitConfig?.adoptMode || lastInitConfig?.existingAppServerEndpoint
+        || lastInitConfig?.sharedServer || isWorkflowWorker() || explicitlyDenied()) return 'stop';
+      // Historical ZMX scrollback and remote snapshots cannot authorise input.
+      if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return 'stop';
+      if (!backendScreenEvidenceIsAuthoritativeForMutation()) return 'stop';
+      let rawScreen: string;
+      try {
+        rawScreen = captureBackendScreen(backendAtSchedule);
+      } catch {
+        // A one-off capture-pane failure must not permanently drop a static dialog.
+        return 'retry';
+      }
+      // A blank / ANSI-only (e.g. clear-screen) capture is a transient redraw
+      // gap, not evidence the dialog is gone: retry and preserve the Down phase.
+      if (!rawScreen || !stripAnsiScreenText(rawScreen).trim()) return 'retry';
+      return inspectClaudeFolderTrustDialog(rawScreen, { ...dialogContext, phase });
+    };
+    const sendKey = (key: 'Down' | 'Enter'): boolean => {
+      if (!current()) return false;
+      try {
+        invalidatePromptReadinessEvidence();
+        if ('sendSpecialKeys' in backendAtSchedule) {
+          return (backendAtSchedule as any).sendSpecialKeys(key) !== false;
+        }
+        // write() may report backpressure/failure via false; propagate it so a
+        // failed delivery is not treated as handled.
+        return backendAtSchedule.write(key === 'Down' ? '\x1b[B' : '\r') !== false;
+      } catch {
+        return false;
+      }
+    };
+    // Latch trustHandled ONLY after Enter is confirmed delivered. On failure the
+    // arm is released while awaiting-Yes is retained, so a later trust frame
+    // re-verifies and retries instead of being blocked by a permanent latch.
+    const deliverEnter = (): boolean => {
+      const ok = sendKey('Enter');
+      if (ok) {
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        trustHandled = true;
+      } else {
+        claudeTrustConfirmPending = false;
+      }
+      return ok;
+    };
+    // Bounded re-capture loop. Every tick re-runs generation/authority/folder/
+    // denial checks. `wait`/`retry` keep the Down phase; `absent`/`hold` reset
+    // it because the screen is definitively not the actionable dialog.
+    const trustTick = (attempt: number): void => {
+      if (!current()) return;
+      const phase = claudeTrustAwaitYes ? 'postDown' : 'initial';
+      const result = inspectCurrentDialog(phase);
+      const keepWaiting = () => {
+        if (attempt + 1 < CLAUDE_TRUST_MAX_TICKS) {
+          setTimeout(() => trustTick(attempt + 1), CLAUDE_HOME_TRUST_RECHECK_MS);
+        } else {
+          // Budget exhausted: release the arm but KEEP await-Yes so a later
+          // qualifying frame re-arms into post-Down semantics.
+          claudeTrustConfirmPending = false;
+          log('Claude trust dialog not actionable within the recheck window; waiting for a later frame');
+        }
+      };
+      if (result === 'retry') {
+        keepWaiting();
+        return;
+      }
+      if (result === 'stop') {
+        // Stable ownership/authority gate: release the arm; a later frame can re-arm.
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        return;
+      }
+      if (result.kind === 'wait') {
+        keepWaiting();
+        return;
+      }
+      if (result.kind === 'hold' || result.kind === 'absent') {
+        claudeTrustConfirmPending = false;
+        claudeTrustAwaitYes = false;
+        return;
+      }
+      if (result.kind === 'action') {
+        if (result.action === 'enter') {
+          deliverEnter();
+          return;
+        }
+        if (!sendKey('Down')) {
+          claudeTrustConfirmPending = false;
+          claudeTrustAwaitYes = false;
+          return;
+        }
+        claudeTrustAwaitYes = true;
+        setTimeout(() => trustTick(0), CLAUDE_HOME_TRUST_RECHECK_MS);
+      }
+    };
+    setTimeout(() => trustTick(0), 400);
     return true;
   }
   if (!TRUST_DIALOG_PATTERN.test(stripped)) return false;
@@ -39760,6 +40321,9 @@ async function runAmbiguousSubmissionTransaction<T>(
 type VerifiableSubmissionResult = void | {
   submitted: boolean;
   cliSessionId?: string;
+  transcriptFloorOffset?: number;
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   ownershipProven?: boolean;
   unprovenCliSessionId?: string;
   proveConsumed?: () => { cliSessionId?: string } | undefined;
@@ -39796,6 +40360,15 @@ async function settleVerifiableSubmissionForJournal(
       && typeof recheck.cliSessionId === 'string'
     ) {
       result.cliSessionId = recheck.cliSessionId;
+    }
+    if (typeof recheck === 'object' && recheck && typeof recheck.transcriptFloorOffset === 'number'
+      && Number.isSafeInteger(recheck.transcriptFloorOffset) && recheck.transcriptFloorOffset >= 0) {
+      result.transcriptFloorOffset = recheck.transcriptFloorOffset;
+    }
+    if (typeof recheck === 'object' && recheck && typeof recheck.transcriptFloorPath === 'string'
+      && typeof recheck.transcriptFloorFileIdentity === 'string') {
+      result.transcriptFloorPath = recheck.transcriptFloorPath;
+      result.transcriptFloorFileIdentity = recheck.transcriptFloorFileIdentity;
     }
     // The positive ownership proof decides whether the later history match may
     // become a native input consumption receipt; a settled result must keep it.
@@ -42497,6 +43070,12 @@ function scheduleSubmitFailureNotify(
             {
               source: 'deferred-recheck',
               ...(cliSessionId ? { cliSessionId } : {}),
+              ...(settlement.transcriptFloorOffset !== undefined
+                ? { transcriptFloorOffset: settlement.transcriptFloorOffset } : {}),
+              ...(settlement.transcriptFloorPath !== undefined
+                ? { transcriptFloorPath: settlement.transcriptFloorPath } : {}),
+              ...(settlement.transcriptFloorFileIdentity !== undefined
+                ? { transcriptFloorFileIdentity: settlement.transcriptFloorFileIdentity } : {}),
               ...(settlement.ownershipProven === true ? { ownershipProven: true } : {}),
               ...(settlement.unprovenCliSessionId
                 ? { unprovenCliSessionId: settlement.unprovenCliSessionId }
@@ -42530,6 +43109,11 @@ function scheduleSubmitFailureNotify(
               persistCliSessionId(cliSessionId);
               if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId, {
                 adoptRotationStartMs: activityBaselineMs,
+                transcriptFloorOffset: settlement.transcriptFloorOffset,
+                ...(settlement.transcriptFloorPath !== undefined
+                  ? { transcriptFloorPath: settlement.transcriptFloorPath } : {}),
+                ...(settlement.transcriptFloorFileIdentity !== undefined
+                  ? { transcriptFloorFileIdentity: settlement.transcriptFloorFileIdentity } : {}),
               });
             }
             void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
@@ -43331,7 +43915,14 @@ function observeQueuedActivationReceipt(
               applyAuthoritativeAntigravitySessionId(cliSessionId, preserveLiveTurn ? { preserveLiveTurn: true } : {});
             } else {
               persistCliSessionId(cliSessionId);
-              if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
+              if (codexBridgeFallbackActive()) {
+                if (proof.transcriptFloorOffset === undefined) codexBridgeNotifyCliSessionId(cliSessionId);
+                else codexBridgeNotifyCliSessionId(cliSessionId, {
+                  transcriptFloorOffset: proof.transcriptFloorOffset,
+                  transcriptFloorPath: proof.transcriptFloorPath,
+                  transcriptFloorFileIdentity: proof.transcriptFloorFileIdentity,
+                });
+              }
             }
             void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
           }
@@ -46959,7 +47550,12 @@ async function flushPending(): Promise<void> {
           // First successful Codex submit also reveals the rollout path.
           // Late-attach now so subsequent assistant_final events get
           // attributed to this turn.
-          if (codexBridgeActive) codexBridgeNotifyCliSessionId(result.cliSessionId);
+          if (codexBridgeActive) codexBridgeNotifyCliSessionId(result.cliSessionId, {
+            transcriptFloorOffset: result.transcriptFloorOffset,
+            ...(result.transcriptFloorPath !== undefined ? { transcriptFloorPath: result.transcriptFloorPath } : {}),
+            ...(result.transcriptFloorFileIdentity !== undefined
+              ? { transcriptFloorFileIdentity: result.transcriptFloorFileIdentity } : {}),
+          });
         }
       } else if (result?.unprovenCliSessionId && codexBridgeActive) {
         codexBridgeNoteUnprovenCliSessionId(result.unprovenCliSessionId, {
@@ -53404,6 +54000,9 @@ async function spawnCliBody(
 
     }
   }
+  activeClaudeStateJsonPath = cliAdapter.claudeDataDir
+    ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
+    : undefined;
   const perBotInjectEnv = cfg.substituteReadOnly
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
@@ -60790,6 +61389,9 @@ function killCli(opts: {
   herdrWebCursor = null;
   altBufferActive = false;
   trustHandled = false;
+  claudeTrustConfirmPending = false;
+  claudeTrustAwaitYes = false;
+  activeClaudeStateJsonPath = undefined;
   restrictedFolderGateHandled = false;
   restrictedGateConfirmPending = false;
   codexUpdateDialogGuard.reset();

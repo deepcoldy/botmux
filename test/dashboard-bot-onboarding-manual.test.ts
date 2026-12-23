@@ -72,6 +72,32 @@ describe('BotOnboardingManager manual App ID / App Secret onboarding', () => {
     expect(statSync(botsJsonPath).mode & 0o777).toBe(0o600);
   });
 
+  it('persists the isolated workspace for a blank fixed directory', async () => {
+    const previousHome = process.env.HOME;
+    try {
+      process.env.HOME = tmpDir;
+      const mgr = new BotOnboardingManager({
+        botsJsonPath,
+        validateCredentials: async () => ({ ok: true }),
+        detectUnusableOwners: async () => [],
+        startBotLive: async () => ({ ok: true }),
+      });
+      const job = mgr.start({
+        registrationMode: 'manual', brand: 'feishu', appId: 'cli_defaultws1',
+        appSecret: 'secret', allowedUsers: ['owner@example.com'], cliId: 'riff', workingDir: '', dirMode: 'fixed',
+      });
+      await job.done;
+      expect(mgr.get(job.id)?.status, JSON.stringify(mgr.get(job.id))).toBe('completed');
+      const persisted = JSON.parse(readFileSync(botsJsonPath, 'utf-8'));
+      expect(persisted[0]).toMatchObject({ defaultWorkingDir: '~/botmux-workspace' });
+      expect(persisted[0].workingDir).toBeUndefined();
+      expect(existsSync(join(tmpDir, 'botmux-workspace'))).toBe(true);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
+  });
+
   it('persists brand="lark" and Lark console links for international Lark apps', async () => {
     const mgr = new BotOnboardingManager({
       botsJsonPath,
