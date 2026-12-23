@@ -3194,7 +3194,7 @@ export const zh = {
   'settings.groupNamePrefixDisabled': '当前未设置前缀；/group 将沿用原群名。',
   'settings.groupNamePrefixSave': '保存前缀',
   'settings.groupOwnerNotice': '建群后 @ 群主提醒',
-  'settings.groupOwnerNoticeHelp': '默认开启：新群建好后，创建群的 Bot 会在群里 @ 群主发一条「群已创建，后续进展将在本群同步。」（团队群延后转让群主时是一条单独的 @）。关闭后所有建群入口（/group、botmux create-group、Dashboard 建群、会议监听群等）都不再发这条提醒，群主转让、拉人、设管理员照常。命令行：botmux create-group owner-notice off；配置文件：~/.botmux/config.json 的 "groupOwnerNotice": false。下一次建群即生效，无需重启。',
+  'settings.groupOwnerNoticeHelp': '默认开启：新群建好后，创建群的 Bot 会在群里 @ 群主发一条「群已创建，后续进展将在本群同步。」（团队群延后转让群主时是一条单独的 @）；私聊「每条消息建专属群」（p2pMode=group）的建群开场消息也会 @ 发起人。关闭后所有建群入口（/group、botmux create-group、Dashboard 建群、会议监听群、私聊建专属群等）都不再发任何 @ 提醒：专属群开场消息仍会发送，只是去掉 @ 标签的纯文本，并继续作为群内回复锚点。群主转让、拉人、设管理员照常。命令行：botmux create-group owner-notice off；配置文件：~/.botmux/config.json 的 "groupOwnerNotice": false。下一次建群即生效，无需重启。',
   'settings.saving': '保存中…',
   'settings.saved': '已保存',
   'settings.saveFailed': '保存失败',

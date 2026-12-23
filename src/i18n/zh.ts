@@ -3459,10 +3459,14 @@ export const messages: Record<string, string> = {
   // ─── 会话群模式（p2pMode=group）───────────────────────────────────────────
   'sg.placeholder_untitled': '新会话',
   'sg.intro': '发起的私聊会话：',
+  // groupOwnerNotice=false 时去掉 <at> 主语，改用不依赖主语的被动句式，
+  // 保证无 @ 形态下中文仍然语法自然（默认开启时仍用上面的原句，逐字不变）。
+  'sg.intro_no_mention': '本次会话由私聊发起：',
   'sg.intro_no_text': '（非文本消息）',
   // 原消息已转发到群里（就在这条上面），所以引言只负责点明来历，不再复述正文——
   // 图片 / 文件 / 合并转发消息本来就复述不了。
   'sg.intro_forwarded': '从私聊发起了本次会话，原消息已转发到本群（见上 ⬆️）。',
+  'sg.intro_forwarded_no_mention': '本次会话由私聊发起，原消息已转发到本群（见上 ⬆️）。',
   'sg.receipt': '✅ 已为本次会话创建专属群，后续请在群里继续：{link}',
   'sg.birth_failed': '⚠️ 建群失败（{error}），本次会话回退为私聊话题。',
   'sg.collab_failed': '⚠️ 协作群启动失败（{reason}），本次会话未开工。',
