@@ -259,6 +259,7 @@ import {
   getConfiguredOwnerOpenId,
   getOwnerOpenId,
   getStrictOwnerOpenId,
+  ownerUnionIdVerdict,
   getBotBrand,
   getDashboardAdminOpenIds,
   findOncallChat,
@@ -1027,6 +1028,15 @@ import { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentit
 import { BYTEDCLI_RENEWAL_SWEEP_MS, renewExpiringBytedcliIdentities } from './core/bytedcli-identity-renewal.js';
 import type { IdentityStorageModel } from './core/lark-tool-binding.js';
 import { getLarkToolDelegation, rememberLarkToolDelegation } from './core/lark-tool-delegation.js';
+import {
+  mintOwnerReadDelegation,
+  verifyWorkerOwnerReadDelegation,
+  ownerReadDelegationEnabledForWorker,
+  rememberOwnerReadTurnDelegation,
+  ownerReadDelegationAuditLine,
+  type OwnerReadTurnIdentity,
+  type SignedOwnerReadDelegation,
+} from './core/owner-read-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
 import { noteSessionPrincipal, sessionPrincipalOpenId } from './core/session-principal.js';
@@ -46276,6 +46286,86 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   });
   setDecisionCardService(decisionBoard);
 
+  async function mintSuperAgentOwnerRead(input: {
+    routerAppId: string;
+    routerSessionId?: string;
+    routerTurnId: string;
+    ticketId: string;
+    turnId: string;
+    workerAppId: string;
+    workerChatId: string;
+    workerThreadRoot?: string;
+    requesterOpenId?: string;
+    requesterIsOwner?: boolean;
+  }): Promise<SignedOwnerReadDelegation | undefined> {
+    const policy = readGlobalConfig().ownerReadDelegation;
+    if (!ownerReadDelegationEnabledForWorker(policy, input.workerAppId)) return;
+    if (input.requesterIsOwner === false) return;
+    let routerOwnerOpenId: string | undefined;
+    try { routerOwnerOpenId = getOwnerOpenId(input.routerAppId); } catch { routerOwnerOpenId = undefined; }
+    if (!routerOwnerOpenId) return;
+    return mintOwnerReadDelegation({
+      secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir),
+      config: policy,
+      routerAppId: input.routerAppId,
+      ...(input.routerSessionId ? { routerSessionId: input.routerSessionId } : {}),
+      routerTurnId: input.routerTurnId,
+      ticketId: input.ticketId,
+      turnId: input.turnId,
+      workerAppId: input.workerAppId,
+      workerChatId: input.workerChatId,
+      ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+      requesterOpenId: input.requesterOpenId,
+      routerOwnerOpenId,
+      resolveUnionId: (appId, openId) => resolveUnionIdFromOpenId(appId, openId),
+    });
+  }
+
+  async function verifySuperAgentWorkerOwnerRead(input: {
+    workerAppId: string;
+    raw: unknown;
+    ticketId?: string;
+    turnId: string;
+    workerChatId: string;
+    workerThreadRoot?: string;
+  }): Promise<OwnerReadTurnIdentity | undefined> {
+    const policy = readGlobalConfig().ownerReadDelegation;
+    if (!policy?.enabled) return;
+    let ownerOpenId: string | undefined;
+    try { ownerOpenId = getOwnerOpenId(input.workerAppId); } catch { ownerOpenId = undefined; }
+    const result = await verifyWorkerOwnerReadDelegation({
+      secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir),
+      config: policy,
+      raw: input.raw,
+      workerAppId: input.workerAppId,
+      ticketId: input.ticketId ?? '',
+      turnId: input.turnId,
+      workerChatId: input.workerChatId,
+      ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+      workerOwnerOpenId: ownerOpenId,
+      workerOwnerUnionMatches: async unionId => {
+        if (!ownerOpenId) return false;
+        const verdict = ownerUnionIdVerdict(input.workerAppId, ownerOpenId, unionId);
+        if (verdict === 'match') return true;
+        if (verdict === 'mismatch') return false;
+        try { return (await resolveUnionIdFromOpenId(input.workerAppId, ownerOpenId)) === unionId; } catch { return false; }
+      },
+    });
+    if (!result.ok) {
+      logger.info(ownerReadDelegationAuditLine({
+        route: 'worker-deliver', appId: input.workerAppId, sessionId: '-', turnId: input.turnId,
+        result: `refused:${result.reason}`,
+      }));
+      return;
+    }
+    logger.info(ownerReadDelegationAuditLine({
+      route: 'worker-deliver', appId: input.workerAppId, sessionId: '-', turnId: input.turnId,
+      owner: result.identity.ownerOpenId, source: 'delegated',
+      managedProfileAppId: result.identity.managedProfileAppId, result: 'accepted',
+    }));
+    return result.identity;
+  }
+
   // Super-Agent 全局路由服务（默认关闭；只有 superAgent.enabled === true 时才激活入站拦截与懒建库）
   const superAgent = createSuperAgentService({
     larkAppId: cfg.larkAppId,
@@ -46283,6 +46373,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     getConfig: () => getBot(cfg.larkAppId).config.superAgent,
     isOwnerOpenId: openId => !!openId && getDashboardAdminOpenIds(cfg.larkAppId).includes(openId),
     getRouterOwnerOpenId: () => getDashboardAdminOpenIds(cfg.larkAppId)[0],
+    mintOwnerReadDelegation: mintSuperAgentOwnerRead,
     // 私聊对任意人开放（p2pOpen 或未配白名单的 open 模式）时，Super-Agent 的 DM 面
     // 与管理 CLI 必须再叠加 Owner 闸，防止非 Owner 私聊看到/操作全局工单。
     isDmOpenToEveryone: () => {
@@ -46327,21 +46418,38 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       await sendUserMessage(cfg.larkAppId, owner, content, 'text', undefined, { timeoutMs: 10_000 });
       return true;
     },
-    deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
-      larkAppId: cfg.larkAppId,
-      chatId: input.chatId,
-      turnId: input.turnId,
-      prompt: input.prompt,
-      announcement: { texts: [], images: [] },
-      attachments: [],
-      ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
-      sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
-      ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
-      ...(input.resumeSessionId ? { resumeClosedSessionId: input.resumeSessionId } : {}),
-      ...(input.workingDir ? { workingDir: input.workingDir } : {}),
-    }, activeSessions, refreshCliVersion, {
-      prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
-    })),
+    deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, async () => {
+      const ownerReadIdentity = input.ownerReadDelegation
+        ? await verifySuperAgentWorkerOwnerRead({
+            workerAppId: cfg.larkAppId,
+            raw: input.ownerReadDelegation,
+            ticketId: input.ticketId,
+            turnId: input.turnId,
+            workerChatId: input.chatId,
+            ...(input.threadRootId ? { workerThreadRoot: input.threadRootId } : {}),
+          })
+        : undefined;
+      return deliverOwnerBatchTurn({
+        larkAppId: cfg.larkAppId,
+        chatId: input.chatId,
+        turnId: input.turnId,
+        prompt: input.prompt,
+        announcement: { texts: [], images: [] },
+        attachments: [],
+        ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
+        sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
+        ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
+        ...(input.resumeSessionId ? { resumeClosedSessionId: input.resumeSessionId } : {}),
+        ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+        ...(ownerReadIdentity ? { ownerReadDelegation: ownerReadIdentity } : {}),
+      }, activeSessions, refreshCliVersion, {
+        prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
+        // Always bind (undefined clears any stale entry for this exact turn), so a
+        // re-delivery without a verified delegation cannot reuse an earlier one.
+        bindOwnerReadDelegation: (session, turnId) => rememberOwnerReadTurnDelegation(
+          config.session.dataDir, session.session.sessionId, turnId, ownerReadIdentity),
+      });
+    }),
     deliverLocalRouterTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
       chatId: input.chatId,

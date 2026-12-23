@@ -45,6 +45,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
+import { clearOwnerReadTurnDelegations } from './owner-read-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
@@ -1568,6 +1569,7 @@ export function clearSessionIdentityIfUnchanged(
 export function clearAllSessionIdentities(sessionDataDir: string, sessionId: string): void {
   forgetBytedcliSessionPolicyReader(sessionDataDir, sessionId);
   clearLarkToolDelegations(sessionDataDir, sessionId);
+  clearOwnerReadTurnDelegations(sessionDataDir, sessionId);
   forgetProvenIdentityContent(sessionDataDir, sessionId);
   for (const tool of Object.keys(IDENTITY_ENV_KEYS) as TriggerUserAuthTool[]) {
     try { rmSync(join(sessionIdentityDataDir(sessionDataDir, sessionId), `${tool}.env`), { force: true }); }
