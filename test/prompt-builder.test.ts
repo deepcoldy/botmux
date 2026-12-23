@@ -2777,6 +2777,26 @@ describe('dsh official runner reminder parity with codex-app', () => {
     expect(cold.dshFollowUpDelivery).toMatchObject({ runtime: 'official', reminder: runnerReminder });
   });
 
+  it('XML-shaped 自定义 reminder 文本不会破坏 provenance 或 legacy 重绑', () => {
+    const customTui = 'Use <draft> literally; --response-kind final BOTMUX_NOTHING_TO_SEND';
+    setPromptOverrideResolver((key, locale) => locale === 'zh' && key === 'ai.followup.reminder' ? customTui : undefined);
+    for (const legacy of [false, true]) {
+      mockBotConfig.dshRuntime = 'tui';
+      const input = buildFollowUpCliInput('XML-shaped 自定义', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+      if (legacy) delete input.dshFollowUpDelivery;
+      mockBotConfig.dshRuntime = 'official';
+      const ds = {
+        larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+        session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+      } as unknown as DaemonSession;
+      const cold = prepareFollowUpReforkInput(ds, input);
+      const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+      expect(cold.content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+      expect(cold.content).not.toContain(customTui);
+      expect(cold.content).toContain(wbTranscriptTail);
+    }
+  });
+
   it('旧自定义 TUI 文案已下线且无白板旁证时仍按 provenance 重绑', () => {
     const oldCustomTui = 'RETIRED_TUI_CUSTOM BOTMUX_NOTHING_TO_SEND';
     setPromptOverrideResolver((key, locale) => locale === 'zh' && key === 'ai.followup.reminder' ? oldCustomTui : undefined);

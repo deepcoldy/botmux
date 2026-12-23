@@ -2813,24 +2813,30 @@ function resolveFollowUpAttentionSupport(
   });
 }
 
-export function buildFollowUpBlocks(
+type FollowUpBlocksResult = {
+  blocks: Array<{ key: FollowUpBlockKey; text: string }>;
+  dshFollowUpDelivery?: CliTurnPayload['dshFollowUpDelivery'];
+};
+
+function buildFollowUpBlocksResult(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
   hookMode = false,
-): Array<{ key: FollowUpBlockKey; text: string }> {
+): FollowUpBlocksResult {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
     const zeroInput = buildZeroPromptInput(content, opts?.attachments);
     const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
     if (hookMode && stewardBlock) {
-      return [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }];
+      return { blocks: [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }] };
     }
-    return [{
+    return { blocks: [{
       key: 'userMessage',
       text: stewardBlock ? `${stewardBlock}\n\n${zeroInput}` : zeroInput,
-    }];
+    }] };
   }
   const blocks: Array<{ key: FollowUpBlockKey; text: string }> = [];
+  let dshDeliveryReminder: string | undefined;
   const session = sessionStore.getSession(sessionId);
   // replyDelivery=transcript（core/reply-delivery.ts）：最终回复由 daemon 从转写自动
   // 转发，续轮不再注入 <botmux_reminder>；noTransport 优先（HTTP 虚拟会话照旧走
@@ -2969,6 +2975,9 @@ export function buildFollowUpBlocks(
           ? 'ai.followup.reminder_no_resend'
           : 'ai.followup.reminder';
     const reminder = t(reminderKey, undefined, opts?.locale);
+    if (roleCliId === 'dsh' && dshRuntime === 'tui' && !noTransport && !isDutyTurn(opts?.turnId)) {
+      dshDeliveryReminder = reminder;
+    }
     blocks.push({ key: 'reminder', text: `<botmux_reminder>${reminder}</botmux_reminder>` });
   } else if (dshOfficialChat && !transcript && !opts?.omitReminder && opts?.cliId !== 'mira') {
     // dsh 官方 runner 自动回传 final：不能注入「必须 botmux send」的标准提醒
@@ -2976,6 +2985,7 @@ export function buildFollowUpBlocks(
     // BOTMUX_NOTHING_TO_SEND 静默契约（worker 只抑制纯哨兵 final）。改用
     // runner-auto 专用提醒：保留 addressed 应答与无关哨兵，去掉 send 必填。
     const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, opts?.locale);
+    dshDeliveryReminder = runnerReminder;
     blocks.push({ key: 'reminder', text: `<botmux_reminder>${runnerReminder}</botmux_reminder>` });
   }
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
@@ -3048,14 +3058,35 @@ export function buildFollowUpBlocks(
   const mentionBlock = bare ? '' : renderMentionBlock(opts?.mentions);
   if (mentionBlock) blocks.push({ key: 'mentions', text: mentionBlock });
 
-  return blocks;
+  const dshFollowUpDelivery: CliTurnPayload['dshFollowUpDelivery'] = !hookMode
+    && roleCliId === 'dsh' && dshDeliveryReminder
+    ? {
+        runtime: dshRuntime === 'tui' ? 'tui' : 'official',
+        reminder: dshDeliveryReminder,
+        ...(whiteboardBlock ? {
+          whiteboardTail: t(dshRuntime === 'tui'
+            ? 'ai.whiteboard.block_tail_send'
+            : 'ai.whiteboard.block_tail_transcript', undefined, opts?.locale),
+        } : {}),
+      }
+    : undefined;
+  return { blocks, ...(dshFollowUpDelivery ? { dshFollowUpDelivery } : {}) };
 }
 
-export function buildFollowUpContent(
+export function buildFollowUpBlocks(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
-): string {
+  hookMode = false,
+): Array<{ key: FollowUpBlockKey; text: string }> {
+  return buildFollowUpBlocksResult(content, sessionId, opts, hookMode).blocks;
+}
+
+function buildFollowUpContentResult(
+  content: string,
+  sessionId: string,
+  opts?: FollowUpOpts,
+): { content: string; dshFollowUpDelivery?: CliTurnPayload['dshFollowUpDelivery'] } {
   opts = { ...opts, promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
   // 同 buildFollowUpCliInput 的 locale 兜底：public 入口自保，调用点漏传时
   // 按该 bot 配置的语言渲染（buildRefork* 外层也有同构兜底）。
@@ -3069,7 +3100,7 @@ export function buildFollowUpContent(
     // service-user 早退绕过 buildFollowUpBlocks，需在此补齐同一条 Dashboard
     // 回查提示（EBSD 等 service-user envelope CLI 没有 Codex App sidecar）。
     const sessionHistoryHint = followUpSessionHistoryHint(sessionStore.getSession(sessionId), opts, noTransport);
-    return buildServiceUserPrompt(
+    return { content: buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       renderResponseStyleBlock(opts.locale, {
         noTransport,
@@ -3077,9 +3108,21 @@ export function buildFollowUpContent(
       }),
       noTransport || opts.cliId === 'mira' ? undefined : feishuReplyPresentationGuidance(opts.locale),
       sessionHistoryHint || undefined,
-    );
+    ) };
   }
-  return buildFollowUpBlocks(content, sessionId, opts).map((b) => b.text).join('\n\n');
+  const result = buildFollowUpBlocksResult(content, sessionId, opts);
+  return {
+    content: result.blocks.map((b) => b.text).join('\n\n'),
+    ...(result.dshFollowUpDelivery ? { dshFollowUpDelivery: result.dshFollowUpDelivery } : {}),
+  };
+}
+
+export function buildFollowUpContent(
+  content: string,
+  sessionId: string,
+  opts?: FollowUpOpts,
+): string {
+  return buildFollowUpContentResult(content, sessionId, opts).content;
 }
 
 function buildServiceUserPrompt(
@@ -3705,10 +3748,13 @@ function buildFollowUpCliInputUnmarked(
     }
     // 首字节 `!`/`/`、同指纹并发轮、写盘失败或超限（>8k）→ 回退完整 inline。
   }
-  const legacyContent = buildFollowUpContent(content, sessionId, opts);
+  const legacyResult = buildFollowUpContentResult(content, sessionId, opts);
+  const legacyContent = legacyResult.content;
   if ((opts?.cliId !== 'codex-app' && !codexRpcStructured) || opts.isAdoptMode) {
     return finalizeCliTurnInput(
-      { content: legacyContent, ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}) },
+      { content: legacyContent,
+        ...(legacyResult.dshFollowUpDelivery ? { dshFollowUpDelivery: legacyResult.dshFollowUpDelivery } : {}),
+        ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}) },
       content,
       opts,
     );
@@ -3784,6 +3830,7 @@ function buildFollowUpCliInputUnmarked(
     });
   return finalizeCliTurnInput({
     content: legacyContent,
+    ...(legacyResult.dshFollowUpDelivery ? { dshFollowUpDelivery: legacyResult.dshFollowUpDelivery } : {}),
     ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
     codexAppInput: structuredInput,
   }, content, opts);
@@ -3794,8 +3841,7 @@ export function buildFollowUpCliInput(
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  const input = { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true as const };
-  return stampDshFollowUpDelivery(input, sessionId, opts);
+  return { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true };
 }
 
 /**
@@ -4017,19 +4063,35 @@ function topLevelPromptXmlBlocks(header: string): PromptXmlBlock[] | undefined {
   const blocks: PromptXmlBlock[] = [];
   const stack: Array<{ name: string; start: number; innerStart: number }> = [];
   const tagPattern = /<(\/?)([A-Za-z_][\w-]*)(?:\s[^<>]*?)?(\/?)>/g;
-  for (const match of header.matchAll(tagPattern)) {
+  while (true) {
+    const match = tagPattern.exec(header);
+    if (!match) break;
     const [, closingSlash, name, selfClosingSlash] = match;
     if (closingSlash) {
       const open = stack.pop();
       if (!open || open.name !== name) return undefined;
       if (stack.length === 0) {
         blocks.push({
-          name, start: open.start, end: match.index! + match[0].length,
+          name, start: open.start, end: match.index + match[0].length,
           inner: header.slice(open.innerStart, match.index),
         });
       }
     } else if (!selfClosingSlash) {
-      stack.push({ name, start: match.index!, innerStart: match.index! + match[0].length });
+      const innerStart = match.index + match[0].length;
+      if (stack.length === 0 && (name === 'botmux_reminder' || name === 'whiteboard')) {
+        // These two builder-owned blocks may contain arbitrary customized text.
+        // Their inner XML-shaped prose is data; only the matching close matters.
+        const close = `</${name}>`;
+        const closeAt = header.indexOf(close, innerStart);
+        if (closeAt < 0) return undefined;
+        blocks.push({
+          name, start: match.index, end: closeAt + close.length,
+          inner: header.slice(innerStart, closeAt),
+        });
+        tagPattern.lastIndex = closeAt + close.length;
+      } else {
+        stack.push({ name, start: match.index, innerStart });
+      }
     }
   }
   return stack.length === 0 ? blocks : undefined;
@@ -4050,47 +4112,6 @@ function matchingDshWhiteboardTail(
   const closing = '\n</whiteboard>';
   return dshWhiteboardTailCandidates(locale).find(candidate =>
     candidate.tail.length > 0 && block.endsWith(`${candidate.tail}${closing}`));
-}
-
-function captureDshFollowUpDelivery(
-  content: string,
-  runtime: 'official' | 'tui',
-  locale: Locale,
-): CliTurnPayload['dshFollowUpDelivery'] | undefined {
-  const userEnvelopeAt = content.indexOf('<user_message>');
-  if (userEnvelopeAt < 0) return undefined;
-  const header = content.slice(0, userEnvelopeAt);
-  const blocks = topLevelPromptXmlBlocks(header);
-  if (!blocks) return undefined;
-  const reminders = blocks.filter(block => block.name === 'botmux_reminder'
-    && block.inner.includes('BOTMUX_NOTHING_TO_SEND'));
-  if (reminders.length !== 1) return undefined;
-  const reminder = reminders[0]!;
-  const whiteboard = blocks.find(block => block.name === 'whiteboard'
-    && block.start === reminder.end + 2 && header.slice(reminder.end, block.start) === '\n\n');
-  const whiteboardTail = whiteboard
-    ? matchingDshWhiteboardTail(header.slice(whiteboard.start, whiteboard.end), locale)?.tail
-    : undefined;
-  return { runtime, reminder: reminder.inner, ...(whiteboardTail ? { whiteboardTail } : {}) };
-}
-
-function stampDshFollowUpDelivery(
-  input: CliTurnPayload,
-  sessionId: string,
-  opts?: FollowUpOpts,
-): CliTurnPayload {
-  try {
-    const session = sessionStore.getSession(sessionId);
-    const cliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
-    if (cliId !== 'dsh') return input;
-    const liveRuntime = opts?.larkAppId ? getBot(opts.larkAppId).config.dshRuntime : undefined;
-    const runtime = (frozenSessionDshRuntime(sessionId) ?? liveRuntime) === 'tui' ? 'tui' : 'official';
-    const locale = opts?.locale ?? localeForBot(opts?.larkAppId);
-    const delivery = captureDshFollowUpDelivery(input.content, runtime, locale);
-    return delivery ? { ...input, dshFollowUpDelivery: delivery } : input;
-  } catch {
-    return input;
-  }
 }
 
 /** Pure whole-payload transform shared by cold-fork preparation and live queued

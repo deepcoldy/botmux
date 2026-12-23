@@ -8326,6 +8326,88 @@ describe('Codex App clean-input feature gate', () => {
     expect(tailEntry.cliInput.content).toBe(original);
   });
 
+  it('keeps legacy official direct-route payloads without initConfig when live config is TUI', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, hasHistory: true });
+    ds.session.cliId = 'dsh';
+    ds.session.codexAppDispatchLedger = [{ dispatchId: 'old', turnId: 'turn-old', state: 'prepared', content: 'old' }];
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', tr('ai.whiteboard.block_tail_transcript', undefined, 'zh'), '</whiteboard>', '',
+      '<user_message>', 'LEGACY_OFFICIAL_DIRECT', '</user_message>',
+    ].join('\n');
+
+    forkWorker(ds, { content: original, isFollowUp: true }, { resume: true, turnId: 'turn-legacy-official' });
+
+    const sent = vi.mocked(worker.send).mock.calls.at(-1)?.[0];
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(sent).toMatchObject({ type: 'message', content: original, turnId: 'turn-legacy-official' });
+  });
+
+  it('uses persisted TUI provenance for a legacy direct-route worker without initConfig', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'official', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, hasHistory: true });
+    ds.session.cliId = 'dsh';
+    ds.session.codexAppDispatchLedger = [{ dispatchId: 'old', turnId: 'turn-old', state: 'prepared', content: 'old' }];
+    const standardReminder = tr('ai.followup.reminder', undefined, 'zh');
+    const sendTail = tr('ai.whiteboard.block_tail_send', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${standardReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', sendTail, '</whiteboard>', '',
+      '<user_message>', 'LEGACY_TUI_PROVENANCE_DIRECT', '</user_message>',
+    ].join('\n');
+
+    forkWorker(ds, {
+      content: original, isFollowUp: true,
+      dshFollowUpDelivery: { runtime: 'tui', reminder: standardReminder, whiteboardTail: sendTail },
+    }, { resume: true, turnId: 'turn-legacy-tui' });
+
+    const sent = vi.mocked(worker.send).mock.calls.at(-1)?.[0];
+    expect(sent.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(sent.content).toContain(sendTail);
+    expect(sent.content).not.toContain(tr('ai.followup.reminder_runner_auto', undefined, 'zh'));
+  });
+
+  it('preserves dsh delivery provenance behind a real protected-DNS pending queue', async () => {
+    standaloneBinaryMock.mockReturnValue(true);
+    collectProtectedHttpEgressPoliciesMock.mockReturnValue([{
+      pluginId: 'fixture-plugin', capabilityId: 'fixture.actor-write',
+      policy: {
+        id: 'fixture.write.v1',
+        targets: [{ scheme: 'https' as const, host: 'fixture.internal.example', port: 443,
+          denyRoutes: [{ methods: ['POST'], path: '/v1/items/update' }] }],
+      },
+      policyDigest: 'd'.repeat(64),
+    }]);
+    let finishLookup!: (addresses: string[][]) => void;
+    resolveProtectedHttpEgressTargetsMock.mockReturnValue(new Promise(resolve => { finishLookup = resolve; }));
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const ds = makeDs({ hasHistory: true });
+    ds.session.cliId = 'dsh';
+    forkWorker(ds, 'DSH_DNS_OPENING', { turnId: 'om_dsh_dns_open' });
+    const reminder = 'RETIRED_DNS_TUI BOTMUX_NOTHING_TO_SEND';
+    const input = {
+      content: `<botmux_reminder>${reminder}</botmux_reminder>\n\n<user_message>\nDNS_TAIL\n</user_message>`,
+      isFollowUp: true as const,
+      dshFollowUpDelivery: { runtime: 'tui' as const, reminder },
+    };
+    const admissions: string[] = [];
+    forkWorker(ds, input, { resume: true, turnId: 'om_dsh_dns_tail' }, {
+      onAdmission: admission => admissions.push(admission),
+    });
+
+    const queued = ds.session.queuedActivationTail?.find(entry => entry.turnId === 'om_dsh_dns_tail');
+    expect(queued?.cliInput.dshFollowUpDelivery).toEqual(input.dshFollowUpDelivery);
+    finishLookup([['10.20.30.41']]);
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(1));
+    const worker = forkMock.mock.results[0]!.value;
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    await vi.waitFor(() => expect(admissions).toContain('accepted'));
+  });
+
   it('preserves non-dsh declaration compensation on protected double-fork tails', () => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
     const worker = makeFakeWorker();
