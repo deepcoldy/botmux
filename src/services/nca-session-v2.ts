@@ -1,5 +1,5 @@
 import { basename, dirname } from 'node:path';
-import { closeSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 
@@ -27,7 +27,10 @@ function commits(r: RecordV2 | undefined, group: string, first: number, count: n
 export function hasRebuiltHeader(path: string, session: string): boolean {
   let fd: number | undefined;
   try {
-    fd = openSync(path, 'r');
+    // Match scanJsonlFromOffset: O_NONBLOCK + fstat so a transcript path swapped
+    // to a FIFO/device cannot block the bridge tick or be read as a regular log.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) return false;
     const buf = Buffer.alloc(64 * 1024);
     const lines = buf.toString('utf8', 0, readSync(fd, buf, 0, buf.length, 0)).split('\n');
     if (lines.length < 4) return false;

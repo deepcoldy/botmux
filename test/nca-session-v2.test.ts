@@ -1,4 +1,5 @@
 import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -108,5 +109,17 @@ describe('v2 session bridge', () => {
       + group(['turn/end', { turn: 'T', status: 'completed' }]).all);
     const final = drainNcaTranscript(file, 0).events.at(-1);
     expect(final).toMatchObject({ kind: 'assistant_final', text: '' });
+  });
+
+  it('does not block or accept a rebuilt header path swapped to a FIFO', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-bridge-fifo-'));
+    dirs.push(dir);
+    const fifo = join(dir, 'session.v2.jsonl');
+    try {
+      execFileSync('mkfifo', [fifo]);
+    } catch {
+      return; // mkfifo unavailable on this platform; the regular-file path is covered elsewhere
+    }
+    expect(hasRebuiltHeader(fifo, basename(dir))).toBe(false);
   });
 });
