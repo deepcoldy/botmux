@@ -365,8 +365,32 @@ function seedIsolatedCodexHomeLocked(
 
   let seedConfig = false;
   if (configToWrite !== null) {
-    atomicWriteFileSync(cfgDst, configToWrite, { mode: 0o600, followTargetSymlink: false });
-    seedConfig = true;
+    // Publish config.toml only if still absent via staged file + atomic linkSync
+    // (mirrors seedIsolatedCodexAgents): a concurrent explicit resync or operator
+    // edit that landed while we prepared must never be overwritten by our older
+    // first-provisioning snapshot.
+    const stagedCfg = join(codexHome, `.${CODEX_CONFIG_FILE}.${randomUUID()}.seed`);
+    try {
+      atomicWriteFileSync(stagedCfg, configToWrite, { mode: 0o600, followTargetSymlink: false });
+      try {
+        linkSync(stagedCfg, cfgDst);
+        seedConfig = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    } finally {
+      try { unlinkSync(stagedCfg); } catch { /* best-effort staging cleanup */ }
+    }
+    if (!seedConfig) {
+      // Another writer (e.g. an explicit resync) created config.toml before our
+      // atomic link landed. Drop any initial marker we just created and stop so
+      // this stale first-provisioning attempt does not add host instructions on
+      // top of the winning config.
+      if (createdInitialMarker !== null) {
+        clearRegularSeedMarker(markerPath, createdInitialMarker.attemptId);
+      }
+      return codexHome;
+    }
   }
   const configExistsNow = !targetAbsent || seedConfig;
   const existingMarker = readPendingSeedMarker(markerPath);
