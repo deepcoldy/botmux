@@ -1612,6 +1612,69 @@ describe('BotOnboardingManager', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('dirMode=fixed with a blank directory persists the new isolated workspace', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-onboard-default-home-'));
+    const previousHome = process.env.HOME;
+    try {
+      process.env.HOME = home;
+      const manager = new BotOnboardingManager({
+        botsJsonPath: join(home, 'bots.json'),
+        registerApp: async () => ({ ok: true, appId: 'cli_x', appSecret: 's', brand: 'feishu' }),
+        validateCredentials: async () => ({ ok: true }),
+        automateOpenPlatform: async () => autoOk(),
+        renderQrDataUrl: () => 'data:image/svg+xml;base64,qr',
+      });
+      const job = manager.start({ registrationMode: 'sdk', cliId: 'codex', workingDir: '', dirMode: 'fixed' });
+      await job.done;
+      expect(job.id).toBeTruthy();
+      expect(existsSync(join(home, 'botmux-workspace'))).toBe(true);
+      batchGetIdMock.mockResolvedValueOnce({
+        code: 0,
+        data: { user_list: [{ email: 'admin@corp.com', user_id: 'ou_admin' }] },
+      });
+      expect((await manager.submitOwner(job.id, ['admin@corp.com'])).ok).toBe(true);
+      const bots = JSON.parse(readFileSync(join(home, 'bots.json'), 'utf-8'));
+      expect(bots[0]).toMatchObject({ larkAppId: 'cli_x', defaultWorkingDir: '~/botmux-workspace' });
+      expect(bots[0].workingDir).toBeUndefined();
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('does not create the new default workspace for a fixed blank clone', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-onboard-clone-blank-home-'));
+    const previousHome = process.env.HOME;
+    const botsJsonPath = join(home, 'bots.json');
+    const source = [{
+      larkAppId: 'cli_source', larkAppSecret: 'source-secret', cliId: 'codex', workingDir: '~', custom: { keep: true },
+    }];
+    const before = JSON.stringify(source, null, 2);
+    writeFileSync(botsJsonPath, before);
+    try {
+      process.env.HOME = home;
+      const manager = new BotOnboardingManager({
+        botsJsonPath,
+        registerApp: async () => ({ ok: true, appId: 'cli_clone_target', appSecret: 's', brand: 'feishu' }),
+        validateCredentials: async () => ({ ok: true }),
+        automateOpenPlatform: async () => autoOk(),
+        renderQrDataUrl: () => 'data:image/svg+xml;base64,qr',
+      });
+      const job = manager.start({
+        registrationMode: 'sdk', cloneSourceAppId: 'cli_source', workingDir: '', dirMode: 'fixed',
+      });
+      await job.done;
+      expect(manager.get(job.id)?.status).toBe('needs_owner');
+      expect(existsSync(join(home, 'botmux-workspace'))).toBe(false);
+      expect(readFileSync(botsJsonPath, 'utf8')).toBe(before);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('surfaces the second (open-platform) QR and finishes with a permission summary', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-onboard-'));
     const gate = deferred<void>();

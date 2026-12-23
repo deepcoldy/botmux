@@ -2829,6 +2829,8 @@ export type CodexAppDeliverySink =
  * prepared recovery fails closed and requires exact generation fencing.
  */
 export interface CodexAppDispatchLedgerEntry {
+  /** Last worker swept while this dispatch was prepared. Never a signal target. */
+  sweptWorker?: { pid: number; pidProcStart: string; generation: number; thread: string };
   dispatchId: string;
   turnId: string;
   /** Links a queued activation journal to the exact accepted FIFO item. */
@@ -2890,6 +2892,14 @@ export interface CliTurnPayload {
    *  once-per-process declarations without changing the live slim payload.
    *  Workers never consume this marker as instruction or authority. */
   isFollowUp?: true;
+  /** Daemon-owned dsh delivery provenance for exact cross-runtime replay.
+   * Stores the rendered source blocks so later customization edits cannot make
+   * the persisted contract unrecognizable. Never consumed by the worker. */
+  dshFollowUpDelivery?: {
+    runtime: 'official' | 'tui';
+    reminder: string;
+    whiteboardTail?: string;
+  };
   /** Read-only observation from prompt assembly. Only a real start can advance it. */
   compactRole?: Readonly<NonNullable<Session['compactRoleReceipt']>>;
   /** Per-turn metadata moved out of `content` into a prompt-ctx sidecar under

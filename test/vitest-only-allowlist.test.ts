@@ -35,10 +35,14 @@ const deferredFiles = scanVitestOnlyTestFiles(testFiles);
 
 describe('checked-in Vitest-only allowlist', () => {
   it('exactly matches the files selected by the real Bun deferral logic', () => {
-    // Fail closed if collection itself breaks; an empty scan must never look green.
+    // Fail closed if test-file collection itself breaks; an empty test universe
+    // must never look green (an empty deferred set is now the valid goal).
     expect(testFiles.length).toBeGreaterThan(500);
-    expect(deferredFiles.length).toBeGreaterThan(0);
     const allowlist = JSON.parse(readFileSync(ALLOWLIST_URL, 'utf8')) as string[];
+    // Empty is the completed migration state, not a collection failure; the
+    // independent file-count floor above and selector behavior suites remain
+    // responsible for rejecting a scanner that silently discovers nothing.
+    expect(deferredFiles).toHaveLength(allowlist.length);
 
     const violations = validateVitestOnlyAllowlist({ allowlist, testFiles, deferredFiles });
     expect(formatVitestOnlyAllowlistViolations(violations)).toEqual([]);

@@ -142,6 +142,7 @@ async function submitQueuedFollowUp(h: ReturnType<typeof harness>, messageId: st
   const submit = daemonEntry('submitQueuedMessage', {
     activeSessions: new Map([['session-key', h.ds]]), activeSessionKey: () => 'session-key',
     senderIsBotTriState: () => false, isKnownPeerBot: () => false,
+    canTalk: () => true,
     config: h.scope.config, resolveSender: async () => ({ name: 'Alice' }),
     getBot: () => ({ config: { botName: 'source', botOpenId: 'ou_bot' } }),
     buildFollowUpCliInput: () => 'queued-input', sessionPromptInjection: () => undefined,

@@ -665,10 +665,22 @@ export function buildSessionCard(
   runtimeDisplayName?: string,
   sessionSandbox?: SandboxMode,
   modelPin?: CardUsageSnapshot['modelPin'],
+  closeBusy?: SessionCloseBusyState,
+  /** Pin operator-only delivery intent onto close callbacks. Public static
+   *  fallback cards omit this and remain patchable in place. */
+  visibility?: 'private',
+  /** A noncanonical auxiliary card uses the direct close handler. Routing is
+   *  independent of whether close feedback is public or private. */
+  closeRoute?: 'direct-auxiliary',
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const effectiveCliId = cliId ?? 'claude-code';
-  const actionBase = { root_id: rootId, session_id: sessionId, cli_id: effectiveCliId };
+  const actionBase = {
+    root_id: rootId,
+    session_id: sessionId,
+    cli_id: effectiveCliId,
+    ...(visibility ? { visibility } : {}),
+  };
   const actions: any[] = [];
   if (terminalUrl) {
     actions.push(urlButton(
@@ -700,7 +712,14 @@ export function buildSessionCard(
   if (adoptMode) {
     actions.push(callbackButton(t('card.btn.disconnect', undefined, locale), 'danger', { action: 'disconnect', ...actionBase }));
   } else {
-    actions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+    actions.push(callbackButton(
+      t('card.btn.close_session', undefined, locale),
+      'danger',
+      { action: 'close', ...actionBase,
+        ...(closeRoute === 'direct-auxiliary' ? { auxiliary_card: '1' } : {}),
+        ...(closeBusy ? { confirm_busy: '1' } : {}) },
+      closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+    ));
   }
   if (modelPin && !adoptMode) actions.push(callbackButton('解除话题固定', 'default', {
     action: 'session_model_unpin', ...actionBase, expected_pin_set_at: modelPin.setAt,
@@ -1671,6 +1690,9 @@ export function buildStreamingCard(
   moreActionsPinned?: boolean,
   /** Display policy is kept separate from native usage facts. */
   footerPreferences?: ReplyFooterPreferences,
+  /** A close guard's live busy snapshot can include work not visible in the
+   *  screen label (for example daemon-buffered input on an idle screen). */
+  closeBusyOverride?: SessionCloseBusyState,
 ): string {
   const { sessionId, historyUrl } = typeof session === 'string' ? { sessionId: session, historyUrl: undefined } : session;
   const effectiveCliId = cliId ?? 'claude-code';
@@ -1686,7 +1708,7 @@ export function buildStreamingCard(
   const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
-  const closeBusy = streamingCloseBusyState(status, silentIdle);
+  const closeBusy = closeBusyOverride ?? streamingCloseBusyState(status, silentIdle);
 
   const elements: any[] = [];
 
@@ -2224,6 +2246,7 @@ export function buildPrivateSnapshotCard(
   locale?: Locale,
   usageLimit?: CliUsageLimitState,
   runtimeDisplayName?: string,
+  closeBusy?: SessionCloseBusyState,
 ): string {
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
@@ -2273,7 +2296,12 @@ export function buildPrivateSnapshotCard(
       ),
     );
   }
-  actions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+  actions.push(callbackButton(
+    t('card.btn.close_session', undefined, locale),
+    'danger',
+    { action: 'close', ...actionBase, ...(closeBusy ? { confirm_busy: '1' } : {}) },
+    closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+  ));
   elements.push({ tag: 'action', actions });
   elements.push({
     tag: 'note',

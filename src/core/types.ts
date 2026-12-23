@@ -614,6 +614,10 @@ export interface DaemonSession {
   streamCardTurnGeneration?: number;
   /** Exact newest turn awaiting its own streaming card. In-memory only. */
   streamCardPendingTurnId?: string;
+  /** Stable bot/chat card-off configuration captured by advancePendingStreamingCardTurn
+   *  for this same pending turn. Prevents a later config toggle from reviving a
+   *  cardless past turn; an actual card POST sentinel still closes the gate. */
+  streamCardPendingConfigSuppressed?: boolean;
   /** In-memory proof of the last streaming card this daemon itself published
    * (successful POST behind the publication fence, or a verified PATCH of the
    * persisted current card). Recorded only by worker-pool publication paths —

@@ -11,12 +11,13 @@
  *   - Refuses missing/unreadable `--files-from`, empty target lists, invalid
  *     paths (non-unit-test or path traversal), or missing files on disk so a
  *     broken gate can never silently pass green.
- *   - Refuses missing, malformed, empty, or stale entries in
+ *   - Refuses missing, malformed, or stale entries in
  *     `test/vitest-only-allowlist.json` when running `--vitest-only-allowlist`.
+ *     The completed empty allowlist is valid and explicitly passes with no tests.
  *   - Chunks long `--files-from` lists by both count and byte length to prevent
  *     OS argv overflow while keeping normal targeted runs in one Vitest call.
- *   - Passes `--passWithNoTests=false` on every invocation so zero matched tests
- *     always fails the step.
+ *   - Passes `--passWithNoTests=false` whenever tests are expected so zero
+ *     matched tests fails the step; only the completed empty allowlist opts out.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -245,7 +246,7 @@ export function runVitestTargeted(
     const shard = options.shard ?? { index: 1, count: 1 };
     const table = timings ?? loadShardTimings(join(cwd, 'test/shard-timings.json'));
     const plan = planShards(allowlist, table, shard.count)[shard.index - 1];
-    if (plan.files.length === 0) {
+    if (plan.files.length === 0 && allowlist.length > 0) {
       throw new Error(`refusing to pass with 0 allowlist Vitest files in shard ${shard.index}/${shard.count}`);
     }
     log(
@@ -261,7 +262,7 @@ export function runVitestTargeted(
       'run',
       '--project',
       'unit',
-      '--passWithNoTests=false',
+      allowlist.length === 0 ? '--passWithNoTests=true' : '--passWithNoTests=false',
       `--shard=${shard.index}/${shard.count}`,
       ...options.extraArgs,
     ];
