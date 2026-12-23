@@ -312,7 +312,9 @@ export function buildInboundTopicContext(input: InboundTopicContextInput): Inbou
     if (input.scope === 'thread') {
       const topicHint = buildTopicThreadContext(locale);
       const bareHint = input.bareSelfMention
-        ? `${t('prompt.bare_mention_topic', undefined, locale)}\n`
+        ? (input.hasQuoteHint
+          ? `${t('prompt.bare_mention_quoted', undefined, locale)}\n`
+          : `${t('prompt.bare_mention_topic', undefined, locale)}\n`)
         : '';
       return resultOf(
         input.bareSelfMention ? 'first_turn_topic_bare_mention' : 'first_turn_topic',
@@ -350,11 +352,37 @@ export function buildInboundTopicContext(input: InboundTopicContextInput): Inbou
 
   // 2. Active thread-scope session inside an existing topic.
   if (input.hasActiveSession && existingTopicReply && input.scope === 'thread') {
+    // The "others may have posted unmentioned messages since your last reply"
+    // claim is only true in a verified multi-human group topic with prior CLI
+    // history. DM topics, verified 1-human/1-bot solo groups, and the opening
+    // window before any history must not receive that multi-person wording.
+    const multiPersonFollowup = input.chatType === 'group'
+      && !input.soloSession
+      && input.sessionHasPriorHistory === true;
+
     if (input.bareSelfMention) {
+      // A quote of a specific non-root reply already has its own `botmux quoted`
+      // pointer; prefer the quoted guidance, matching every other scope/policy.
+      if (input.hasQuoteHint) {
+        return resultOf(
+          'quoted_bare_mention',
+          '',
+          `${t('prompt.bare_mention_quoted', undefined, locale)}\n`,
+          false,
+        );
+      }
+      if (multiPersonFollowup) {
+        return resultOf(
+          'subsequent_topic_bare_mention',
+          '',
+          `${t('prompt.bare_mention_topic_followup', undefined, locale)}\n`,
+          true,
+        );
+      }
       return resultOf(
         'subsequent_topic_bare_mention',
         '',
-        `${t('prompt.bare_mention_topic_followup', undefined, locale)}\n`,
+        `${t('prompt.bare_mention_topic', undefined, locale)}\n`,
         true,
       );
     }
@@ -362,12 +390,7 @@ export function buildInboundTopicContext(input: InboundTopicContextInput): Inbou
     // Subsequent explicit @mention with text in a multi-member group topic:
     // remind the CLI that unmentioned messages from people or other bots may
     // have been posted since its last reply, deduplicated across rapid bursts.
-    if (
-      input.explicitlyMentionedThisBot
-      && input.chatType === 'group'
-      && !input.soloSession
-      && input.sessionHasPriorHistory === true
-    ) {
+    if (input.explicitlyMentionedThisBot && multiPersonFollowup) {
       if (input.topicHintAlreadyIssued) {
         return resultOf('none', '', '', false, true);
       }

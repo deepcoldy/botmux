@@ -598,6 +598,54 @@ describe('buildInboundTopicContext — bare @mention handling under normal polic
     expect(res.bareMentionHint).toContain('botmux history');
   });
 
+  it('does not claim other members may have spoken on bare @ in DM / solo / opening-without-history (P2 regression)', () => {
+    const nonMultiPerson: Array<[string, Partial<InboundTopicContextInput>]> = [
+      ['p2p DM', { chatType: 'p2p' }],
+      ['verified solo group', { soloSession: true }],
+      ['opening window without prior history', { sessionHasPriorHistory: false }],
+    ];
+    for (const [label, override] of nonMultiPerson) {
+      const res = buildInboundTopicContext(baseInput({
+        hasActiveSession: true,
+        sessionHasPriorHistory: true,
+        bareSelfMention: true,
+        ...override,
+      }));
+      expect(res.kind, label).toBe('subsequent_topic_bare_mention');
+      // The multi-person follow-up wording and its history pointer must not leak.
+      expect(res.bareMentionHint, `${label}: no other-members claim`).not.toContain('其他成员');
+      expect(res.bareMentionHint, `${label}: no since-last-reply claim`).not.toContain('自你上次回复以来');
+      expect(res.bareMentionHint, `${label}: no unrestricted history nudge`).not.toContain('botmux history');
+      // The topic-aware guidance remains.
+      expect(res.bareMentionHint, label).toContain('话题');
+      expect(res.emittedTopicHint, label).toBe(true);
+    }
+  });
+
+  it('prefers quoted guidance when a bare @ in an active/fresh thread quotes a non-root reply (P3 regression)', () => {
+    const active = buildInboundTopicContext(baseInput({
+      hasActiveSession: true,
+      sessionHasPriorHistory: true,
+      parentId: 'om_mid_reply',
+      hasQuoteHint: true,
+      bareSelfMention: true,
+    }));
+    expect(active.kind).toBe('quoted_bare_mention');
+    expect(active.emittedTopicHint).toBe(false);
+    expect(active.bareMentionHint).toContain('被引用');
+    expect(active.bareMentionHint).not.toContain('其他成员');
+
+    const fresh = buildInboundTopicContext(baseInput({
+      hasActiveSession: false,
+      parentId: 'om_mid_reply',
+      hasQuoteHint: true,
+      bareSelfMention: true,
+    }));
+    expect(fresh.kind).toBe('first_turn_topic_bare_mention');
+    expect(fresh.topicHint).toContain('botmux history');
+    expect(fresh.bareMentionHint).toContain('被引用');
+  });
+
   it('emits quoted_bare_mention on a main-timeline quote bare @ without falsely claiming topic history', () => {
     const res = buildInboundTopicContext(baseInput({
       scope: 'chat',
