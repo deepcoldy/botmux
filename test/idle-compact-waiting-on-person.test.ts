@@ -49,13 +49,17 @@ function screen(ds: DaemonSession, status: 'idle' | 'working', at: number): void
   ds.lastScreenStatus = status;
   stampIdleSinceAt(ds, prev, at);
 }
-function sweep(ds: DaemonSession, at: number): number {
+function sweep(
+  ds: DaemonSession,
+  at: number,
+  persist: (target: DaemonSession) => void = target => { saved = structuredClone(target.session); },
+): number {
   vi.setSystemTime(at);
   const compact = vi.fn(() => true);
   runIdleAutoCompactSweep([ds], {
     now: () => at, supported: () => true,
     blockers: d => autoCompactBlockers(__testOnly_autoCompactSnapshot(d)),
-    contextTokens: () => 150_000, persist: d => { saved = structuredClone(d.session); }, compact, notify: () => {}, log: line => log.push(line),
+    contextTokens: () => 150_000, persist, compact, notify: () => {}, log: line => log.push(line),
   });
   return compact.mock.calls.length;
 }
@@ -160,6 +164,24 @@ describe.each(cards)('idle auto-compact while waiting on a person (%s)', (_label
     expect(sweep(restarted, T0 + 75 * MIN)).toBe(1);
   });
 
+  it('retries a wait-state save that failed before the store rolled back', () => {
+    const ds = idleSession();
+    waits[1]!.begin(ds);
+    let writes = 0;
+    expect(sweep(ds, T0 + MIN, () => { writes += 1; throw new Error('loadForWrite failed'); })).toBe(0);
+    expect(ds.session.idleAutoCompact!.waitingOnPerson).toBeUndefined();
+    expect(sweep(ds, T0 + 2 * MIN, target => { writes += 1; saved = structuredClone(target.session); })).toBe(0);
+    expect(writes).toBe(2);
+    expect(saved!.idleAutoCompact!.waitingOnPerson).toBe(true);
+
+    // The authorization ended while this daemon was down. The restored durable
+    // wait still starts a fresh idle stretch instead of compacting the old one.
+    const restarted = afterRestart();
+    keepWarm(restarted, T0 + 60 * MIN);
+    expect(sweep(restarted, T0 + 60 * MIN)).toBe(0);
+    expect(sweep(restarted, T0 + 115 * MIN)).toBe(1);
+  });
+
   it('changing the idle minutes does not forget a wait, running or over', () => {
     const ds = idleSession();
     const end = waits[1]!.begin(ds);
@@ -171,6 +193,21 @@ describe.each(cards)('idle auto-compact while waiting on a person (%s)', (_label
     keepWarm(ds, T0 + 59 * MIN);
     expect(sweep(ds, T0 + 59 * MIN)).toBe(0);
     expect(sweep(ds, T0 + 60 * MIN)).toBe(1);
+  });
+
+  it('off and back on preserves a wait that began while the feature was enabled', () => {
+    const ds = idleSession();
+    const end = waits[1]!.begin(ds);
+    expect(sweep(ds, T0 + MIN)).toBe(0);
+    expect(ds.session.idleAutoCompact!.waitingOnPerson).toBe(true);
+    applyIdleAutoCompactSetting(ds.session, { enabled: false });
+    expect(ds.session.idleAutoCompact!.waitingOnPerson).toBe(true);
+    end();
+    applyIdleAutoCompactSetting(ds.session, { enabled: true });
+    keepWarm(ds, T0 + 60 * MIN);
+    expect(sweep(ds, T0 + 60 * MIN)).toBe(0);
+    expect(sweep(ds, T0 + 114 * MIN)).toBe(0);
+    expect(sweep(ds, T0 + 115 * MIN)).toBe(1);
   });
 
   it('an ask with no deadline stops holding it back once someone has sent something else since', () => {
@@ -187,6 +224,22 @@ describe.each(cards)('idle auto-compact while waiting on a person (%s)', (_label
     expect(blockers(ds)).toEqual([]);
     expect(sweep(ds, T0 + 59 * MIN)).toBe(0);
     expect(sweep(ds, T0 + 60 * MIN)).toBe(1);
+  });
+
+  it('a later durable human message still releases a no-deadline ask after an ordinary restore', () => {
+    const ds = idleSession();
+    waits[0]!.begin(ds);
+    expect(sweep(ds, T0 + MIN)).toBe(0);
+    ds.lastHumanMessageAt = T0 + 2 * MIN;
+    ds.session.lastHumanMessageAt = new Date(T0 + 2 * MIN).toISOString();
+    expect(sweep(ds, T0 + 3 * MIN)).toBe(0);
+    expect(saved!.lastHumanMessageAt).toBe(ds.session.lastHumanMessageAt);
+
+    // restoreActiveSessions rebuilds the runtime-only numeric field as absent;
+    // the durable Session timestamp survives and must carry the same decision.
+    const restarted = afterRestart();
+    expect(restarted.lastHumanMessageAt).toBeUndefined();
+    expect(blockers(restarted)).toEqual([]);
   });
 
   it('an ask with no deadline stops holding it back after a day', () => {

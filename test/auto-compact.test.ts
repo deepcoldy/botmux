@@ -1317,6 +1317,7 @@ describe('auto-compact blocker transient classification', () => {
   const transient: AutoCompactBlocker[] = [
     'stream_card_pending',
     'turn_starting',
+    'idle_compact_in_flight',
     'transferring',
     'protected_mutation',
     'pending_turns',
@@ -1363,6 +1364,7 @@ describe('auto-compact blocker transient classification', () => {
       idle: false,
       streamCardSettled: false,
       turnStarting: true,
+      idleCompactInFlight: true,
       pendingAsk: true,
       awaitingAuthorization: true,
       transferring: true,
@@ -1431,6 +1433,7 @@ describe('isAutoCompactEligible', () => {
     ['idle', false],
     ['streamCardSettled', false],
     ['turnStarting', true],
+    ['idleCompactInFlight', true],
     ['pendingAsk', true],
     ['awaitingAuthorization', true],
     ['transferring', true],

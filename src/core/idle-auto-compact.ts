@@ -272,13 +272,16 @@ export function applyIdleAutoCompactSetting(
   if (prev?.handledIdleSince !== undefined) next.handledIdleSince = prev.handledIdleSince;
   // Tries already spent on this stretch stay spent across a toggle.
   if (prev?.retry) next.retry = prev.retry;
+  // A wait on a person belongs to the conversation, not to the enable switch.
+  // Preserve it across off → on so re-enabling after the wait cannot compact an
+  // already-due old stretch before a full post-wait idle interval has passed.
+  if (prev?.waitingOnPerson) next.waitingOnPerson = true;
+  if (prev?.waitEndedAt !== undefined) next.waitEndedAt = prev.waitEndedAt;
   if (change.enabled && prev?.enabled) {
     // Re-affirming "on" (stale card, minutes change) keeps the live bookkeeping.
     if (prev.idleSince !== undefined) next.idleSince = prev.idleSince;
     if (prev.inFlight) next.inFlight = prev.inFlight;
     if (prev.armed) next.armed = prev.armed;
-    if (prev.waitingOnPerson) next.waitingOnPerson = true;
-    if (prev.waitEndedAt !== undefined) next.waitEndedAt = prev.waitEndedAt;
   }
   session.idleAutoCompact = next;
   return next;
@@ -1249,9 +1252,24 @@ export function runIdleAutoCompactSweep(
       }
       // Read on every sweep, not only when due: the end of a wait must be seen.
       const blockers = deps.blockers(ds);
+      const previousWaitingOnPerson = current()!.waitingOnPerson === true;
+      const previousWaitEndedAt = current()!.waitEndedAt;
       if (trackWaitOnPerson(current()!, blockers.some(blocker => WAITS_ON_PERSON.has(blocker)), now)) {
+        try { deps.persist(ds); }
+        catch (error) {
+          // Some store failures (notably loadForWrite) do not restore the live
+          // row. Roll back this transition ourselves so the next sweep retries
+          // the write instead of treating the unsaved in-memory state as saved.
+          const setting = current();
+          if (setting) {
+            if (previousWaitingOnPerson) setting.waitingOnPerson = true;
+            else delete setting.waitingOnPerson;
+            if (previousWaitEndedAt !== undefined) setting.waitEndedAt = previousWaitEndedAt;
+            else delete setting.waitEndedAt;
+          }
+          throw error;
+        }
         if (!current()!.waitingOnPerson) deps.log(`[idle-compact] ${id} no longer waiting on a person; the idle time starts over`);
-        deps.persist(ds);
       }
       const decision = decideIdleAutoCompact(ds, current()!, {
         now,

@@ -12,7 +12,7 @@ import {
   applyIdleAutoCompactSetting, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep,
 } from '../src/core/idle-auto-compact.js';
 import { advancePendingStreamingCardTurn } from '../src/core/streaming-card-post-slot.js';
-import { stampIdleSinceAt } from '../src/core/worker-pool.js';
+import { CARD_POSTING_SENTINEL, stampIdleSinceAt } from '../src/core/worker-pool.js';
 import { __testOnly_autoCompactSnapshot } from '../src/daemon.js';
 import { registerBot } from '../src/bot-registry.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -81,6 +81,29 @@ describe('automatic compaction when the turn posts no live card', () => {
     expect(blockers(ds)).toEqual([]);
     expect(sweep(ds, T0 + 54 * MIN)).toBe(0);
     expect(sweep(ds, T0 + 55 * MIN)).toBe(1);
+  });
+
+  it.each([
+    ['disableStreamingCard', { disableStreamingCard: true }, { disableStreamingCard: false }],
+    ['noCardChats', { noCardChats: [CHAT] }, { noCardChats: [] }],
+  ])('enabling cards later does not resurrect a finished cardless turn (%s)', (_label, before, after) => {
+    bot(before);
+    const ds = makeDs();
+    finishedTurn(ds);
+    expect(blockers(ds)).toEqual([]);
+    bot(after);
+    expect(blockers(ds)).toEqual([]);
+    expect(sweep(ds, T0 + 55 * MIN)).toBe(1);
+  });
+
+  it('a real card POST started after re-enabling still holds the gate', () => {
+    bot({ disableStreamingCard: true });
+    const ds = makeDs();
+    finishedTurn(ds);
+    bot({ disableStreamingCard: false });
+    ds.streamCardId = CARD_POSTING_SENTINEL;
+    expect(blockers(ds)).toEqual(['stream_card_pending']);
+    expect(sweep(ds, T0 + 55 * MIN)).toBe(0);
   });
 
   it('a live card that is still to be posted keeps holding it back', () => {

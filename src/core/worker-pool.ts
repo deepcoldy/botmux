@@ -156,6 +156,7 @@ import {
   type StreamingCardPostErrorDisposition,
   type StreamingCardPostSlot,
 } from './streaming-card-post-slot.js';
+import { streamingCardConfigSuppressed } from './streaming-card-config.js';
 import {
   activateFoldedStartingCardHealth,
   activateStartingCardHealth,
@@ -3435,9 +3436,7 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
-    const cfg = getBot(ds.larkAppId).config;
-    return cfg.disableStreamingCard === true
-      || (!!ds.chatId && !!cfg.noCardChats?.includes(ds.chatId))
+    return streamingCardConfigSuppressed(ds)
       // Per-turn substitute gate — see streamingCardDisabledFor in turn-reaction-receipt.ts.
       // Callers with a turnId (screen updates) get an exact per-turn answer.
       || isSubstituteTurn(ds, turnId);
