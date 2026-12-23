@@ -196,10 +196,38 @@ describe('run-vitest-targeted argument parsing, validation, and chunking', () =>
       },
     ]);
 
+    // A non-empty allowlist with an accidentally empty shard still fails closed.
+    expect(() => runVitestTargeted(['--vitest-only-allowlist', '--shard=3/3', '--dry-run'], {
+      cwd: dir,
+      log: () => {},
+    })).toThrow(/0 allowlist Vitest files/);
+
     // Fails closed when an allowlist file is missing from disk.
     writeRel(dir, 'test/vitest-only-allowlist.json', '["test/a.test.ts","test/missing.test.ts"]\n');
     expect(() => runVitestTargeted(['--vitest-only-allowlist', '--dry-run'], { cwd: dir, log: () => {} }))
       .toThrow(/missing Vitest-only allowlist file/);
+  });
+
+  it('executes the completed empty allowlist with an explicit no-tests success only in that mode', () => {
+    const dir = makeTempDir('vitest-empty-allowlist-exec-');
+    writeRel(dir, 'test/vitest-only-allowlist.json', '[]\n');
+    const calls: Array<{ args: string[]; env?: Record<string, string | undefined> }> = [];
+    const logs: string[] = [];
+
+    expect(runVitestTargeted(['--vitest-only-allowlist', '--shard=2/2'], {
+      cwd: dir,
+      log: (msg) => logs.push(msg),
+      spawnVitest: (args, _cwd, env) => {
+        calls.push({ args, env });
+        return 0;
+      },
+    })).toBe(0);
+    expect(calls).toEqual([{
+      args: ['run', '--project', 'unit', '--passWithNoTests=true', '--shard=2/2'],
+      env: { [VITEST_ONLY_ALLOWLIST_ENV]: '1' },
+    }]);
+    expect(logs.join('\n')).toContain('Shard 2/2: 0/0 allowlist file(s)');
+    expect(logs.join('\n')).toContain('(0 allowlist file(s)) passed');
   });
 
   it('exits non-zero via CLI on an empty target file and passes on a real unit test and allowlist dry-run', () => {
