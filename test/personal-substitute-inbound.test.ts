@@ -16,6 +16,8 @@ import {
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
+import { classifySlash } from '../src/core/command-router.js';
+import { parseWorkflowGrillTrigger, buildWorkflowGrillPrompt } from '../src/im/lark/workflow-slash-command.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const legacy = {
@@ -953,5 +955,56 @@ describe('PR #6013 long inbound text keeps full text for safety classification',
     const prompt = captured[0]!.substituteTrigger.promptText as string;
     expect(Array.from(prompt)).toHaveLength(CAP);
     expect(prompt).toMatch(/^L+$/u);
+  });
+
+  async function deliverLongCommand(text: string, modePatch: Record<string, unknown>) {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const events: any[] = [];
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(modePatch), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (data, ctx) => {
+        events.push(data);
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: { dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const msg = message({
+      eventId: `long-cmd-${events.length}`,
+      chatType: 'p2p', chatMode: 'direct', mentions: [],
+      text,
+    });
+    await deliver(msg, { pluginId: 'bridge', self: { userId: 'owner-user' } });
+    expect(events).toHaveLength(1);
+    return parseEventMessage(events[0]!).parsed.content as string;
+  }
+
+  it('caps the routed /goal cold-start command content that becomes raw_input', async () => {
+    const routed = await deliverLongCommand('/goal ' + 'G'.repeat(CAP + 6000), { dmRequirePrefix: false });
+    // The synthetic event is the source of commandContent -> pendingRawInput -> raw_input.
+    expect(Array.from(routed)).toHaveLength(CAP);
+    const decision = classifySlash({
+      text: routed, context: 'chat', phase: 'none',
+      passthrough: new Set(['/goal']), coldStartPassthrough: new Set(['/goal']),
+      senderIsBot: false, acceptSlashFromBots: false, cliId: 'claude',
+    });
+    expect(decision.kind).toBe('passthrough');
+    if (decision.kind === 'passthrough') {
+      expect(decision.delivery).toBe('cold_start');
+      expect(Array.from(decision.content).length).toBeLessThanOrEqual(CAP);
+    }
+  });
+
+  it('caps the /workflow new goal before prompt expansion', async () => {
+    const routed = await deliverLongCommand('/workflow new ' + 'W'.repeat(CAP + 6000), { dmRequirePrefix: false });
+    expect(Array.from(routed)).toHaveLength(CAP);
+    const trigger = parseWorkflowGrillTrigger(routed);
+    expect(trigger?.kind).toBe('goal');
+    if (trigger?.kind === 'goal') {
+      expect(Array.from(trigger.goal).length).toBeLessThanOrEqual(CAP);
+      const prompt = buildWorkflowGrillPrompt(trigger.goal);
+      // User goal bounded; only the fixed workflow wrapper may add overhead.
+      expect(Array.from(prompt).length).toBeLessThanOrEqual(CAP + 256);
+    }
   });
 });

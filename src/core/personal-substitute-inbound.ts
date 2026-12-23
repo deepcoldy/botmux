@@ -430,7 +430,19 @@ export function createPersonalSubstituteInboundDelivery(
       const messageId = message.openMessageId ?? message.providerMessageId;
       const chatId = admission.chatId;
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
-      const data = personalSubstituteInboundLarkEvent(message);
+      // Admission/dedup/signature/pause classification above ran on the full text.
+      // Cap only the copy that enters daemon routing: the command lane feeds
+      // /goal pendingRawInput (raw_input worker payload), /workflow prompt
+      // expansion and resume delivery, none of which pass through the
+      // promptText cap below. The full text survives in personalEvidence.gateText
+      // for the post-async policy revalidation. Reuse the original reference
+      // for the common short case so no extra allocation is needed.
+      const routedText = truncateInboundTextForModel(
+        message.text,
+        PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+      );
+      const routedMessage = routedText === message.text ? message : { ...message, text: routedText };
+      const data = personalSubstituteInboundLarkEvent(routedMessage);
       const topic = message.chatMode === 'topic';
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
       const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;
