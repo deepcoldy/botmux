@@ -59,6 +59,8 @@ const receive = callback({ recordDeploymentContinuation, failedTurnCaller, deplo
     recordWakeAcceptance(): void {}
   },
   notifyInternalWorkerNativeReceipt: () => {},
+  // 秘书共用会话的进度卡是与续跑/快照无关的旁路，切片回调新增调用后在此打桩。
+  noteSecretaryProgress: () => {},
 });
 function receipt(turnId: string) {
   receive(ds, { type: 'native_input_consumed', ordinaryInteractive: true, turnId,

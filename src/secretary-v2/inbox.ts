@@ -151,7 +151,7 @@ export interface InboxScanDeps {
   appId: string;
   selfOpenId(): string | undefined;
   chatName(chatId: string): Promise<string | null>;
-  listAuthorizedCandidateChats?(): Promise<AuthorizedCandidateChat[]>;
+  listAuthorizedCandidateChats?(signal?: AbortSignal): Promise<AuthorizedCandidateChat[]>;
   scanChatMessages(chatId: string, limit: number): Promise<any[]>;
   checkChatAccess(chatId: string): Promise<boolean>;
   readGroupPolicy(chatId: string): GroupContextPolicySnapshot;
@@ -182,7 +182,7 @@ export async function collectAuthorizedInboxGroups(input: {
 
   if (deps.listAuthorizedCandidateChats) {
     try {
-      for (const chat of await deps.listAuthorizedCandidateChats()) {
+      for (const chat of await deps.listAuthorizedCandidateChats(input.signal)) {
         if (!chat?.chatId || chat.chatId === binding.dmChatId || !GROUP_CHAT_ID_PATTERN.test(chat.chatId)) continue;
         candidateMap.set(chat.chatId, { ...(chat.name ? { name: chat.name } : {}) });
       }

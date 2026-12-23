@@ -14801,9 +14801,20 @@ async function cmdSend(
   }
   const secretaryRedirect = originSessionId !== sid || s.chatId !== originSession?.chatId || s.chatType !== 'p2p'
     || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
-  if (secretaryRequest !== undefined || (originSession?.chatType === 'p2p' && secretaryRedirect)) {
+  // 个人助理模式保持会话隔离、不启用秘书共用会话：绑定私聊里的原有跨群 send
+  // 必须照旧放行，不能套用「秘书主会话禁止改投」。
+  const secretaryAppIdForGuard = originSession?.larkAppId ?? s.larkAppId;
+  // 注意：cmdSend 后面（oncall 段）有一个同名的局部 `const { getBot } = await
+  // import(...)`，会在整个函数作用域遮蔽顶层导入；这里在其声明之前不能直接引用
+  // getBot（TDZ），故用独立名字动态导入读取 assistantMode。
+  let secretaryAssistantMode = false;
+  try {
+    const { getBot: getBotConfigForGuard } = await import('./bot-registry.js');
+    secretaryAssistantMode = getBotConfigForGuard(secretaryAppIdForGuard)?.config?.assistantMode === true;
+  } catch { secretaryAssistantMode = false; }
+  if (!secretaryAssistantMode && (secretaryRequest !== undefined || (originSession?.chatType === 'p2p' && secretaryRedirect))) {
     const { getBinding } = await import('./secretary-v2/bindings.js');
-    const binding = getBinding(sendDataDir, originSession?.larkAppId ?? s.larkAppId);
+    const binding = getBinding(sendDataDir, secretaryAppIdForGuard);
     if (secretaryRequest !== undefined || binding?.status === 'on' && binding.dmChatId === originSession?.chatId) {
       if (binding?.status !== 'on' || secretaryRedirect || s.chatId !== binding.dmChatId
         || secretaryRequest !== undefined && (effectiveResponseKind !== 'final' || !noMention || customCardRequested
@@ -15794,7 +15805,7 @@ async function cmdSend(
     process.exit(2);
   }
   let publicOrigin: import('./secretary-v2/unified.js').SecretaryOrigin | undefined;
-  if (secretaryRequest !== undefined) {
+  if (secretaryRequest !== undefined && !secretaryAssistantMode) {
     const { SecretaryRequests } = await import('./secretary-v2/unified.js');
     const { getBinding } = await import('./secretary-v2/bindings.js');
     const binding = getBinding(sendDataDir, s.larkAppId);

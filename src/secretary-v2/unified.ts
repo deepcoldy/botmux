@@ -45,6 +45,42 @@ export function unifiedBinding(dataDir: string, appId: string) {
   return binding?.status === 'on' ? binding : null;
 }
 
+/**
+ * Classify the sender identity for the unified intake.
+ * - `other`: open_id is not the bound owner → leave the legacy route untouched.
+ * - `owner`: app-scoped open_id matches AND the (present) union_id matches.
+ * - `anomaly`: open_id matches the bound owner but the union factor is missing
+ *   or conflicts. The event is signed by Feishu, so this is not a stranger;
+ *   silently dropping it into the legacy group session would switch reply
+ *   policy without consent. Callers must fail closed (visible notice + consume).
+ */
+export type SecretaryOwnerIdentity = 'other' | 'owner' | 'anomaly';
+export function classifySecretaryOwner(binding: SecretaryBinding, sender: any): SecretaryOwnerIdentity {
+  const senderId = sender?.sender_id ?? sender?.id;
+  const openId = typeof senderId?.open_id === 'string' ? senderId.open_id : undefined;
+  if (openId !== binding.ownerOpenId) return 'other';
+  const unionId = typeof senderId?.union_id === 'string' ? senderId.union_id : '';
+  if (unionId && unionId !== binding.ownerUnionId) return 'anomaly';
+  if (!unionId) return 'anomaly';
+  return 'owner';
+}
+
+/**
+ * True only when an open_id-matching owner event is otherwise a secretary
+ * candidate (bound DM text, or a text @-mention in a group/topic) but carries
+ * a missing/conflicting union factor. Used to fail closed before legacy routing.
+ */
+export function secretaryIdentityAnomaly(binding: SecretaryBinding, data: any, ctx: RoutingContext, mentioned: boolean): boolean {
+  if (binding.status !== 'on' || ctx.larkAppId !== binding.secretaryAppId) return false;
+  const sender = data?.sender;
+  const message = data?.message;
+  if (sender?.sender_type !== 'user' || message?.message_type !== 'text') return false;
+  if (message?.chat_id !== ctx.chatId || message?.message_id !== ctx.messageId) return false;
+  const candidate = ctx.chatType === 'p2p' ? ctx.chatId === binding.dmChatId : mentioned;
+  if (!candidate) return false;
+  return classifySecretaryOwner(binding, sender) === 'anomaly';
+}
+
 function needsPrivateReview(text: string): boolean {
   if (!text.trim() || Buffer.byteLength(text) > 16_000) return true;
   const normalized = text.normalize('NFKC').replace(/[\s\p{Cf}]/gu, '');

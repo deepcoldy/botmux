@@ -148,7 +148,7 @@ import { readBotsInfoJson } from './services/bots-info-cache.js';
 import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Maintenance, secretaryBoardContextForTurn, secretaryInboundFor, syncSecretaryGroupTitles } from './secretary-v2/host.js';
 import { createSecretaryV2Deps, secretaryFactsForInbound, secretaryFactsForLiveTurn } from './secretary-v2/daemon-wiring.js';
 import { getBinding as getSecretaryV2Binding } from './secretary-v2/bindings.js';
-import { SecretaryRequests, dispatchSecretaryInput, secretaryInput, secretaryLabel, unifiedBinding, type SecretaryDelivery } from './secretary-v2/unified.js';
+import { SecretaryRequests, dispatchSecretaryInput, secretaryIdentityAnomaly, secretaryInput, secretaryLabel, unifiedBinding, type SecretaryDelivery } from './secretary-v2/unified.js';
 import { ensureInboxBaseline } from './secretary-v2/inbox-store.js';
 import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/cli.js';
 import { SecretaryV2Error } from './secretary-v2/types.js';
@@ -35470,7 +35470,20 @@ async function handleSecretaryInput(data: any, ctx: RoutingContext): Promise<boo
   try { binding = unifiedBinding(dataDir, appId); }
   catch { logger.warn('[secretary] invalid bindings, skipping shared routing'); return false; }
   if (!binding) return false;
-  const input = secretaryInput(binding, data, ctx, messageMentionsBot(data.message, appId, getBot(appId).botOpenId));
+  const mentioned = messageMentionsBot(data.message, appId, getBot(appId).botOpenId);
+  // open_id 已匹配绑定主人但 union_id 缺失/冲突：身份第二因子异常。不能静默落入
+  // 旧群会话而切换回信策略；在绑定私聊明确提示并消费这条事件（fail-closed）。
+  if (secretaryIdentityAnomaly(binding, data, ctx, mentioned)) {
+    logger.warn(`[secretary] owner identity anomaly (union factor missing/conflict), rejecting unified intake app=${appId}`);
+    try {
+      await sendMessage(appId, binding.dmChatId,
+        '秘书核验到这条消息的身份信息不完整或不一致，为避免走错会话已暂停处理。请在与我的私聊里重新发送，或检查该应用的用户身份授权。');
+    } catch (error) {
+      logger.warn(`[secretary] identity-anomaly notice failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return true;
+  }
+  const input = secretaryInput(binding, data, ctx, mentioned);
   if (!input || isKnownPeerBot(dataDir, appId, binding.ownerOpenId)) return false;
   return dispatchSecretaryInput(dataDir, binding, input, {
     ...secretaryDelivery(appId), sessions: activeSessions, deliver: handleThreadReply,

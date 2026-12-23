@@ -190,6 +190,25 @@ describe('secretary v2 turn injection', () => {
     expect(world.sends).toMatchObject([{ chatId: GROUP, topicId: TOPIC, text: `请更新任务 ${ref} 的进展。` }]);
   });
 
+  it('keeps full ledger write semantics in assistant mode even from the bound DM session', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.deps.assistantMode = true;
+    const runShared = (facts: SecretaryTurnFacts, action: SecretaryV2Action) => executeSecretaryV2Action({
+      deps: world.deps, sessionChatId: DM, liveFacts: () => facts,
+    }, action);
+    // 隔离模式不套用共用会话的固定标题 / 禁备注限制。
+    const groupTask = await runShared(ownerFacts(GROUP, TOPIC), {
+      action: 'task.new', title: '助理模式群任务标题', assignee: EXEC_APP, note: '助理模式备注',
+    });
+    expect(groupTask.text).toContain('助理模式群任务标题');
+    const ref = String(groupTask.data!.ref);
+    expect(await codeOf(runShared(ownerFacts(DM), { action: 'task.update', ref, note: '助理模式补充备注' }))).toBe('ok');
+    // 自定义催办文案保留，不被固定模板替换。
+    await runShared(scheduleFacts(), { action: 'nudge', ref, text: '助理模式自定义催办' });
+    expect(world.sends).toMatchObject([{ chatId: GROUP, topicId: TOPIC, text: '助理模式自定义催办' }]);
+  });
+
   it('injects nothing for an unbound bot, a stranger, or an unrecognized bot', async () => {
     const world = makeWorld(makeDataDir());
     expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).toBe('');

@@ -52,7 +52,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       return { messages: result.messages, verifiedThread: result.verifiedThread };
     },
     listGroupMessages: (chatId, limit) => listChatMessages(larkAppId, chatId, limit),
-    listAuthorizedCandidateChats: async () => (await listChats(larkAppId)).map(chat => ({
+    listAuthorizedCandidateChats: async (signal) => (await listChats(larkAppId, signal)).map(chat => ({
       chatId: chat.chatId,
       ...(chat.name ? { name: chat.name } : {}),
       ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),

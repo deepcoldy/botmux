@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,9 +19,11 @@ import {
   SECRETARY_V2_ROUTE,
 } from '../src/secretary-v2/cli.js';
 import {
+  collectAuthorizedInboxGroups,
   readGroupContextPolicyFromStore,
   type AuthorizedCandidateChat,
   type GroupContextPolicySnapshot,
+  type InboxScanDeps,
 } from '../src/secretary-v2/inbox.js';
 import { loadInboxCursors } from '../src/secretary-v2/inbox-store.js';
 import { bindingsFilePath, boardDirFor, disableBinding, enableBinding } from '../src/secretary-v2/bindings.js';
@@ -709,6 +711,35 @@ describe('secretary v2 on-demand topic listing, paginated read, and cursor monot
     });
     expect(await codeOf(run(world, ownerFacts(DM), { action: 'read', chat: GROUP_UNTRACKED, topic: TOPIC_1 })))
       .toBe('secretary_topic_provenance_unverified');
+  });
+});
+
+describe('secretary v2 inbox prompt deadline cancellation', () => {
+  it('forwards the abort signal to candidate enumeration and starts no scans after abort', async () => {
+    const dataDir = makeDataDir();
+    const binding = enableBinding(dataDir, { secretaryAppId: APP, ownerUnionId: OWNER_UNION, ownerOpenId: OWNER_OPEN, dmChatId: DM });
+    const ctx = { dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION };
+    const state = { nodes: {} } as unknown as Parameters<typeof collectAuthorizedInboxGroups>[0]['state'];
+    const scan = vi.fn(async () => []);
+    const lister = vi.fn(async (signal?: AbortSignal) => {
+      expect(signal).toBeDefined();
+      signal?.throwIfAborted();
+      return [{ chatId: GROUP_A, name: 'A' }];
+    });
+    const deps: InboxScanDeps = {
+      appId: APP,
+      selfOpenId: () => SELF_OPEN,
+      chatName: async () => 'A',
+      listAuthorizedCandidateChats: lister,
+      scanChatMessages: scan,
+      checkChatAccess: async () => true,
+      readGroupPolicy: () => ({ policy: 'normal' }),
+    };
+    const ac = new AbortController();
+    ac.abort();
+    await expect(collectAuthorizedInboxGroups({ ctx, binding, state, deps, signal: ac.signal })).rejects.toThrow();
+    expect(lister).toHaveBeenCalledWith(ac.signal);
+    expect(scan).not.toHaveBeenCalled();
   });
 });
 

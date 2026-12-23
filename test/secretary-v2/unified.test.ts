@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { boardDirFor, disableBinding, enableBinding } from '../../src/secretary-v2/bindings.js';
-import { SecretaryRequests, dispatchSecretaryInput, secretaryInput, unifiedBinding, type SecretaryDelivery } from '../../src/secretary-v2/unified.js';
+import { SecretaryRequests, classifySecretaryOwner, dispatchSecretaryInput, secretaryIdentityAnomaly, secretaryInput, unifiedBinding, type SecretaryDelivery } from '../../src/secretary-v2/unified.js';
 import type { SecretaryBinding } from '../../src/secretary-v2/types.js';
 import { __testOnly_dispatchHumanMessageViaHandlers, type RoutingContext } from '../../src/im/lark/event-dispatcher.js';
 import { beginReplyTargetTurn } from '../../src/core/reply-target.js';
@@ -188,6 +188,39 @@ describe('owner intake', () => {
     expect(secretaryInput(binding, data, ctx, true)).toBeNull();
     disableBinding(dataDir, owner);
     expect(unifiedBinding(dataDir, owner.secretaryAppId)).toBeNull();
+  });
+});
+
+describe('owner identity factor classification', () => {
+  const ownerSender = (over: Record<string, unknown> = {}) => ({
+    sender_type: 'user',
+    sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId, ...over },
+  });
+
+  it('classifies matching open_id + union as owner and a different open_id as other', () => {
+    expect(classifySecretaryOwner(binding, ownerSender())).toBe('owner');
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: 'ou_stranger' }))).toBe('other');
+  });
+
+  it('flags a missing or conflicting union factor as anomaly (fail closed, not legacy)', () => {
+    expect(classifySecretaryOwner(binding, ownerSender({ union_id: undefined }))).toBe('anomaly');
+    expect(classifySecretaryOwner(binding, ownerSender({ union_id: '' }))).toBe('anomaly');
+    expect(classifySecretaryOwner(binding, ownerSender({ union_id: 'on_other' }))).toBe('anomaly');
+  });
+
+  it('detects anomaly only for an otherwise-eligible owner candidate in DM or @ group', () => {
+    const dmCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, chatType: 'p2p', messageId: 'om_dm', scope: 'chat', anchor: owner.dmChatId };
+    const dmData = { sender: ownerSender({ union_id: undefined }), message: { message_id: 'om_dm', chat_id: owner.dmChatId, chat_type: 'p2p', message_type: 'text' } };
+    expect(secretaryIdentityAnomaly(binding, dmData, dmCtx, false)).toBe(true);
+
+    const groupCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: 'oc_group', chatType: 'group', messageId: 'om_g', scope: 'chat', anchor: 'oc_group' };
+    const groupData = { sender: ownerSender({ union_id: 'on_other' }), message: { message_id: 'om_g', chat_id: 'oc_group', chat_type: 'group', message_type: 'text' } };
+    expect(secretaryIdentityAnomaly(binding, groupData, groupCtx, true)).toBe(true);
+    // Not @-mentioned in a group → not a candidate → legacy path stays neutral.
+    expect(secretaryIdentityAnomaly(binding, groupData, groupCtx, false)).toBe(false);
+    // A different open_id is never an anomaly (must stay on the legacy path).
+    const strangerData = { sender: ownerSender({ open_id: 'ou_x', union_id: undefined }), message: groupData.message };
+    expect(secretaryIdentityAnomaly(binding, strangerData, groupCtx, true)).toBe(false);
   });
 });
 

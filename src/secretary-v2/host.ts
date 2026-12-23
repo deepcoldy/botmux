@@ -99,8 +99,8 @@ export interface SecretaryV2HostDeps {
   /** 话题历史；`verifiedThread` 只有经原生 thread 容器读到时才为 true。 */
   listTopicMessages(chatId: string, topicId: string, limit: number): Promise<{ messages: any[]; verifiedThread: boolean }>;
   listGroupMessages(chatId: string, limit: number): Promise<any[]>;
-  /** 可选：列出机器人当前所在且状态正常的群（用于无台账节点的跨群 inbox 发现）。 */
-  listAuthorizedCandidateChats?(): Promise<AuthorizedCandidateChat[]>;
+  /** 可选：列出机器人当前所在且状态正常的群（用于无台账节点的跨群 inbox 发现）。signal 用于提示预算超时后取消分页。 */
+  listAuthorizedCandidateChats?(signal?: AbortSignal): Promise<AuthorizedCandidateChat[]>;
   /** 可选：按游标分页读取群或原生话题历史（供按需翻页读原文与新增计数）。 */
   listMessagesPage?(input: {
     chatId: string;
@@ -241,7 +241,7 @@ function makeInboxScanDeps(deps: SecretaryV2HostDeps, binding: SecretaryBinding)
     selfOpenId: () => deps.selfOpenId(),
     chatName: chatId => deps.chatName(chatId),
     ...(deps.listAuthorizedCandidateChats
-      ? { listAuthorizedCandidateChats: () => deps.listAuthorizedCandidateChats!() }
+      ? { listAuthorizedCandidateChats: (signal?: AbortSignal) => deps.listAuthorizedCandidateChats!(signal) }
       : {}),
     scanChatMessages: async (chatId, limit) => {
       if (!active()) err('secretary_turn_stale', 'inbox access changed');
@@ -1031,7 +1031,9 @@ export async function executeSecretaryV2Action(
   const deps = run.deps;
   const by = byFor(run.token);
   const turnId = run.token.turnId;
-  const shared = c.sessionChatId === run.binding.dmChatId;
+  // 只有真正启用共用会话（非个人助理隔离模式）且动作发生在绑定私聊时，才套用
+  // 共用会话的公开写入限制；assistantMode 保留原有台账自由写入语义。
+  const shared = !deps.assistantMode && c.sessionChatId === run.binding.dmChatId;
   const publicTarget = (chatId: string) => shared && chatId !== run.binding.dmChatId;
   const guardText = (chatId: string) => {
     if (publicTarget(chatId)) err('secretary_out_of_scope', 'shared session cannot write free text to public tasks');
