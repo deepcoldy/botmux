@@ -99,6 +99,7 @@ import {
   findAuthenticatedAncestorSessionContext,
   findLiveSharedServerSessionMarkerContext,
   resolveSessionContext,
+  resolveAmbientSessionCliId,
   resolveSharedServerActiveSessionId,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
@@ -14170,17 +14171,24 @@ async function cmdSend(
     : undefined;
   const ancestorOpencode2Matches = ancestorOpencode2Session?.cliId === 'opencode2'
     && ancestorOpencode2Session.cliSessionId === opencodeNativeSessionId;
+  const ambientIdentity = opencodeNativeSessionId && inheritedSessionId
+    && !sharedServerIdentity?.opencode2Matched
+    ? resolveAmbientSessionCliId(sendDataDir, inheritedSessionId)
+    : undefined;
   const opencode2NativeDecisionRequired = !!opencodeNativeSessionId
     && (sharedServerIdentity?.opencode2Detected === true
       || sharedServerIdentity?.conflicted === true
-      || ancestorOpencode2Matches);
+      || ancestorOpencode2Matches
+      || ambientIdentity?.conflicted
+      || ambientIdentity?.cliId === 'opencode2');
   // If a binding changes between the early context lookup and this send-time
   // lookup, never splice the two sessions together. A conflict has no ambient
   // fallback; otherwise the latest unique hit (or the early matching hit) wins.
   const nativeAuthoritativeSessionId = opencode2NativeDecisionRequired
     && !sharedServerIdentity?.conflicted
+    && !ambientIdentity?.conflicted
     ? sharedServerIdentity?.opencode2Matched
-      ? sharedServerIdentity.sessionId
+      ? sharedServerIdentity.opencode2SessionId
       : ancestorOpencode2Matches ? ancestorCtx?.sessionId : undefined
     : undefined;
   // A confirmed or ambiguous OpenCode 2 identity must never fall back to stale
@@ -14189,9 +14197,6 @@ async function cmdSend(
   const fallbackEnvSessionId = opencode2NativeDecisionRequired
     ? undefined
     : process.env.BOTMUX_SESSION_ID;
-  const inferredSessionId = opencode2NativeDecisionRequired
-    ? (liveMarkerCtx?.sessionId || nativeAuthoritativeSessionId)
-    : ancestorCtx?.sessionId;
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
@@ -14211,11 +14216,30 @@ async function cmdSend(
       sharedServerIdentity,
     );
   }
+  const expectedOpencode2LiveSessionId = sharedServerIdentity
+    && !sharedServerIdentity.lookupFailed
+    && sharedServerIdentity.opencode2Matched
+    ? sharedServerIdentity.opencode2SessionId
+    : !sharedServerIdentity?.conflicted && !ambientIdentity?.conflicted && ancestorOpencode2Matches
+      ? ancestorCtx?.sessionId
+      : undefined;
+  const nativeLiveMarkerSessionId = expectedOpencode2LiveSessionId
+    && liveMarkerCtx?.sessionId === expectedOpencode2LiveSessionId
+    ? expectedOpencode2LiveSessionId
+    : undefined;
+  const inferredSessionId = opencode2NativeDecisionRequired
+    ? (nativeLiveMarkerSessionId ?? nativeAuthoritativeSessionId)
+    : ancestorCtx?.sessionId;
+  if (opencode2NativeDecisionRequired && expectedOpencode2LiveSessionId
+    && liveMarkerCtx?.sessionId && liveMarkerCtx.sessionId !== expectedOpencode2LiveSessionId) {
+    console.error('botmux send refused: OpenCode native session and live marker session disagree');
+    process.exit(2);
+  }
   if (opencode2NativeDecisionRequired
     && argValue(rest, '--response-kind') === 'final'
-    && (!liveMarkerCtx?.sessionId || !liveMarkerCtx.turnId)) {
-    // Session-only native inference is useful for read-only commands, but a
-    // final without a fresh unique live turn would bypass turn-send deduping.
+    && (!nativeLiveMarkerSessionId || !liveMarkerCtx?.turnId)) {
+    // A final must bind the expected native session's fresh live turn. Merely
+    // finding another session's marker cannot authorize a turn-less send.
     console.error('botmux send refused: OpenCode shared session has no unique live turn marker');
     process.exit(2);
   }

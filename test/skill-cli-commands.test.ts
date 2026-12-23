@@ -1168,6 +1168,53 @@ describe('botmux skill under the doubao sbox shell (no BOTMUX_SESSION_ID)', () =
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('# Deploy');
   });
+
+  it('does not reopen stale opencode2 env after native loss, conflict, or store failure', () => {
+    const nativeId = 'ses_currentBBBBBBBBBBBBBBBB';
+    const env = { BOTMUX_SESSION_ID: 's1', OPENCODE_SESSION_ID: nativeId };
+    seedPersistedSessionRows(dataDir, 'cli_capture_a', {
+      s1: { sessionId: 's1', status: 'active', cliId: 'opencode2', cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA' },
+      s2: { sessionId: 's2', status: 'closed', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    const missing = runSkillSessionCommand(['list', '--json'], env);
+    expect(missing.code).toBe(2);
+    expect(missing.stdout).toBe('');
+    expect(missing.stderr).toContain('missing BOTMUX_SESSION_ID');
+
+    seedPersistedSessionRows(dataDir, 'cli_capture_a', {
+      s2: { sessionId: 's2', status: 'active', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    seedPersistedSessionRows(dataDir, 'cli_capture_b', {
+      s3: { sessionId: 's3', status: 'active', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    const duplicated = runSkillSessionCommand(['list', '--json'], env);
+    expect(duplicated.code).toBe(2);
+    expect(duplicated.stdout).toBe('');
+
+    seedPersistedSessionRows(dataDir, 'cli_capture_b', {
+      s3: { sessionId: 's3', status: 'closed', cliId: 'opencode2', cliSessionId: nativeId },
+    });
+    const corrupt = join(dataDir, 'session-stores', 'cli_z_corrupt');
+    mkdirSync(corrupt, { recursive: true });
+    writeFileSync(join(corrupt, 'sessions.db'), 'not a sqlite database');
+    const unreadable = runSkillSessionCommand(['list', '--json'], env);
+    expect(unreadable.code).toBe(2);
+    expect(unreadable.stdout).toBe('');
+    expect(unreadable.stderr).toContain('missing BOTMUX_SESSION_ID');
+  });
+
+  it('preserves explicit OpenCode v1 env when no active opencode2 binding exists', () => {
+    const nativeId = 'ses_currentBBBBBBBBBBBBBBBB';
+    seedPersistedSessionRows(dataDir, 'cli_capture_a', {
+      s1: { sessionId: 's1', status: 'active', cliId: 'opencode', cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA' },
+      s2: { sessionId: 's2', status: 'closed', cliId: 'opencode', cliSessionId: nativeId },
+    });
+    const result = runSkillSessionCommand(['show', 'deploy'], {
+      BOTMUX_SESSION_ID: 's1', OPENCODE_SESSION_ID: nativeId,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('# Deploy');
+  });
 });
 
 describe('resolveSessionId gating (recording lookup, no store)', () => {
@@ -1309,6 +1356,12 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
     expect(resolveSessionId({
       BOTMUX_SESSION_ID: 's-v1', OPENCODE_SESSION_ID: ocSid,
     }, v1)).toBe('s-v1');
+
+    const vanished = vi.fn(() => undefined);
+    const opencode2Ambient = vi.fn(() => ({ cliId: 'opencode2' as const, conflicted: false }));
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, vanished, opencode2Ambient)).toBeUndefined();
 
     const ambiguous = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? ['s-a', 's-b'] : undefined);
     expect(resolveSessionId({

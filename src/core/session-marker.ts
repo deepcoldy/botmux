@@ -16,7 +16,7 @@ import {
   darwinReadParentPid,
 } from '../utils/darwin-libproc.js';
 import { logger } from '../utils/logger.js';
-import { findActiveSessionIdsByCliSessionId } from '../services/session-store.js';
+import { findActiveSessionIdsByCliSessionId, readSessionRowCopiesAcrossStores } from '../services/session-store.js';
 import type { TrustedCaller } from '../types.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
@@ -858,8 +858,12 @@ export function extractOpencodeSessionIdFromEnv(
 export interface SharedServerActiveSessionResolution {
   sessionId?: string;
   conflicted: boolean;
+  /** Any store read failed; native evidence is incomplete even if a row matched. */
+  lookupFailed: boolean;
   /** True only when OPENCODE_SESSION_ID maps to one active opencode2 row. */
   opencode2Matched: boolean;
+  /** The unique opencode2 owner, retained even if another native id conflicts. */
+  opencode2SessionId?: string;
   /** Includes ambiguous opencode2 bindings, which must not fall back to env. */
   opencode2Detected: boolean;
 }
@@ -898,7 +902,9 @@ export function resolveSharedServerActiveSessionId(
   }
   let resolved: string | undefined;
   let conflicted = false;
+  let lookupFailed = false;
   let opencode2Matched = false;
+  let opencode2SessionId: string | undefined;
   let opencode2Detected = false;
   for (const candidate of candidates) {
     let matches: readonly string[];
@@ -907,6 +913,7 @@ export function resolveSharedServerActiveSessionId(
       matches = typeof result === 'string' ? [result] : result ?? [];
     } catch {
       conflicted = true;
+      lookupFailed = true;
       continue;
     }
     if (candidate.cliId === 'opencode2' && matches.length > 0) opencode2Detected = true;
@@ -916,13 +923,41 @@ export function resolveSharedServerActiveSessionId(
       continue;
     }
     const matched = matches[0]!;
-    if (candidate.cliId === 'opencode2') opencode2Matched = true;
+    if (candidate.cliId === 'opencode2') {
+      opencode2Matched = true;
+      opencode2SessionId = matched;
+    }
     // Fail closed if a shared service inherited another CLI's native identity
     // that maps to a different active botmux session.
     if (resolved !== undefined && matched !== resolved) conflicted = true;
     else resolved = matched;
   }
-  return { sessionId: resolved, conflicted, opencode2Matched, opencode2Detected };
+  return { sessionId: resolved, conflicted, lookupFailed, opencode2Matched, opencode2SessionId, opencode2Detected };
+}
+
+export interface AmbientSessionCliIdResolution {
+  cliId?: string;
+  conflicted: boolean;
+}
+
+/** Classify an inherited BOTMUX_SESSION_ID without letting a missing native
+ * binding hide that the ambient row itself is known opencode2. All copies must
+ * agree and every store must be readable; otherwise the identity is unusable. */
+export function resolveAmbientSessionCliId(
+  dataDir: string | undefined,
+  sessionId: string,
+): AmbientSessionCliIdResolution {
+  try {
+    const { matches, unreadableStores } = readSessionRowCopiesAcrossStores(sessionId, dataDir);
+    if (unreadableStores > 0 || matches.some(session => typeof session.cliId !== 'string' || !session.cliId)) {
+      return { conflicted: true };
+    }
+    const cliIds = new Set(matches.map(session => session.cliId));
+    if (cliIds.size > 1) return { conflicted: true };
+    return { cliId: cliIds.size === 1 ? matches[0]!.cliId : undefined, conflicted: false };
+  } catch {
+    return { conflicted: true };
+  }
 }
 
 /**
@@ -967,10 +1002,16 @@ export function resolveSessionContext(
   const sharedServerIdentity = extractOpencodeSessionIdFromEnv(env)
     ? resolveSharedServerActiveSessionId(dataDir, env)
     : undefined;
-  if (sharedServerIdentity && (sharedServerIdentity.opencode2Detected || sharedServerIdentity.conflicted)) {
-    const { sessionId, conflicted, opencode2Matched } = sharedServerIdentity;
-    if (conflicted || !opencode2Matched || !sessionId) return null;
-    return findLiveSessionMarkerBySessionId(dataDir, sessionId) ?? { sessionId };
+  const ambientIdentity = sharedServerIdentity && !sharedServerIdentity.opencode2Matched && envSessionId
+    ? resolveAmbientSessionCliId(dataDir, envSessionId)
+    : undefined;
+  if (sharedServerIdentity && (sharedServerIdentity.opencode2Detected
+    || sharedServerIdentity.conflicted
+    || ambientIdentity?.conflicted
+    || ambientIdentity?.cliId === 'opencode2')) {
+    const { conflicted, opencode2Matched, opencode2SessionId } = sharedServerIdentity;
+    if (conflicted || ambientIdentity?.conflicted || !opencode2Matched || !opencode2SessionId) return null;
+    return findLiveSessionMarkerBySessionId(dataDir, opencode2SessionId) ?? { sessionId: opencode2SessionId };
   }
   // Read-isolated macOS sessions cannot read the shared PID-marker directory.
   // Their exact per-session capability carve-out carries one atomically rotated

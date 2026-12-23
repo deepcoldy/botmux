@@ -11,6 +11,7 @@ import { workflowSessionKind } from '../../workflows/session-kind.js';
 import { findActiveSessionIdsByCliSessionId } from '../../services/session-store.js';
 import {
   extractOpencodeSessionIdFromEnv,
+  resolveAmbientSessionCliId,
   resolveSharedServerActiveSessionId,
 } from '../session-marker.js';
 
@@ -38,6 +39,10 @@ export type CliSessionIdLookup = (opts: {
   requireSharedServerTransport?: string;
 }) => string | readonly string[] | undefined;
 
+export type AmbientSessionCliIdLookup = (
+  sessionId: string,
+) => ReturnType<typeof resolveAmbientSessionCliId>;
+
 /**
  * Resolve the owning botmux session for a skill invocation.
  *
@@ -52,6 +57,7 @@ export type CliSessionIdLookup = (opts: {
 export function resolveSessionId(
   env: Record<string, string | undefined>,
   lookup: CliSessionIdLookup = findActiveSessionIdsByCliSessionId,
+  ambientLookup: AmbientSessionCliIdLookup = sessionId => resolveAmbientSessionCliId(undefined, sessionId),
 ): string | undefined {
   const explicit = env.BOTMUX_SESSION_ID?.trim();
   const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
@@ -83,7 +89,19 @@ export function resolveSessionId(
     ...(requireSharedServerTransport !== undefined ? { requireSharedServerTransport } : {}),
   }));
 
-  if (opencodeSessionId && shared.conflicted) return undefined;
+  let ambientIdentity: ReturnType<AmbientSessionCliIdLookup> | undefined;
+  if (opencodeSessionId && explicit && !shared.opencode2Matched) {
+    try {
+      ambientIdentity = ambientLookup(explicit);
+    } catch {
+      return undefined;
+    }
+  }
+  if (opencodeSessionId && (shared.conflicted
+    || ambientIdentity?.conflicted
+    || ambientIdentity?.cliId === 'opencode2')) {
+    return undefined;
+  }
   if (shared.opencode2Detected) {
     // A fresh per-invocation OpenCode 2 identity outranks stale ambient env,
     // but never outranks an ambiguous or partially unreadable identity set.
@@ -665,6 +683,11 @@ export function runSkillSessionCommand(
   // native conversation id and expose it through the canonical env so manifest
   // lookup and downstream helpers observe the same session identity.
   const resolvedSessionId = resolveSessionId(env);
+  if (!resolvedSessionId && extractOpencodeSessionIdFromEnv(env)) {
+    // A native OpenCode decision that failed must not silently reopen the
+    // stale service-start env through built-ins or manifest lookup below.
+    return { code: 2, stdout: '', stderr: 'missing BOTMUX_SESSION_ID\n' };
+  }
   if (resolvedSessionId && resolvedSessionId !== env.BOTMUX_SESSION_ID) {
     env = { ...env, BOTMUX_SESSION_ID: resolvedSessionId };
   }

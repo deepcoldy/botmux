@@ -1098,6 +1098,35 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
     })).toBeNull();
   });
 
+  it('rejects a vanished native binding for known opencode2 ambient while preserving v1 env', () => {
+    const env = { OPENCODE_SESSION_ID: OPENCODE_SID };
+    seedPersistedSessionRows(dir, 'cli_oc2_a', {
+      'sid-ambient': {
+        sessionId: 'sid-ambient', status: 'active', cliId: 'opencode2', cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA',
+      },
+      'sid-current': {
+        sessionId: 'sid-current', status: 'active', cliId: 'opencode2', cliSessionId: OPENCODE_SID,
+      },
+    });
+    expect(resolveSessionContext(dir, 'sid-ambient', 1, undefined, env)).toEqual({ sessionId: 'sid-current' });
+    seedPersistedSessionRows(dir, 'cli_oc2_a', {
+      'sid-current': {
+        sessionId: 'sid-current', status: 'closed', cliId: 'opencode2', cliSessionId: OPENCODE_SID,
+      },
+    });
+    expect(resolveSessionContext(dir, 'sid-ambient', 1, undefined, env)).toBeNull();
+
+    seedPersistedSessionRows(dir, 'cli_oc2_a', {
+      'sid-ambient': {
+        sessionId: 'sid-ambient', status: 'active', cliId: 'opencode', cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA',
+      },
+      'sid-current': {
+        sessionId: 'sid-current', status: 'closed', cliId: 'opencode', cliSessionId: OPENCODE_SID,
+      },
+    });
+    expect(resolveSessionContext(dir, 'sid-ambient', 1, undefined, env)).toEqual({ sessionId: 'sid-ambient' });
+  });
+
   it('does not fall back to ambient env when the OpenCode identity store is unreadable', () => {
     seedPersistedSessionRows(dir, 'cli_oc2_a', {
       'sid-oc2': {

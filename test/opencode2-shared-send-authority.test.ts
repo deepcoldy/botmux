@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
-import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { mutatePersistedSessionRow, seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { spawnSyncTsScript, spawnTsEval } from './helpers/ts-runner.js';
 
 const SEND_CAPTURE = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
@@ -21,26 +21,29 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function makeWorld() {
+function makeWorld(cliId: 'opencode' | 'opencode2' = 'opencode2') {
   const root = mkdtempSync(join(tmpdir(), 'botmux-oc2-send-authority-'));
   roots.push(root);
   const dataDir = join(root, 'data');
   mkdirSync(dataDir, { recursive: true });
   const botsConfig = join(root, 'bots.json');
   writeFileSync(botsConfig, JSON.stringify([
-    { larkAppId: 'cli_ambient', larkAppSecret: 'fake-a', cliId: 'opencode2', replyCardMode: 'legacy' },
-    { larkAppId: 'cli_current', larkAppSecret: 'fake-b', cliId: 'opencode2', replyCardMode: 'legacy' },
+    { larkAppId: 'cli_ambient', larkAppSecret: 'fake-a', cliId, replyCardMode: 'legacy' },
+    { larkAppId: 'cli_current', larkAppSecret: 'fake-b', cliId, replyCardMode: 'legacy' },
   ]));
   seedPersistedSessionRows(dataDir, 'cli_ambient', {
     sid_ambient: {
-      sessionId: 'sid_ambient', status: 'active', cliId: 'opencode2', cliSessionId: NATIVE_AMBIENT,
+      sessionId: 'sid_ambient', status: 'active', cliId, cliSessionId: NATIVE_AMBIENT,
       larkAppId: 'cli_ambient', chatId: 'oc_ambient', rootMessageId: 'om_root_ambient',
       scope: 'thread', chatType: 'group', workingDir: root,
+      turnReplyContexts: {
+        om_ambient_live_turn: { target: { mode: 'thread', rootMessageId: 'om_ambient_live_topic' } },
+      },
     },
   });
   seedPersistedSessionRows(dataDir, 'cli_current', {
     sid_current: {
-      sessionId: 'sid_current', status: 'active', cliId: 'opencode2', cliSessionId: NATIVE_CURRENT,
+      sessionId: 'sid_current', status: 'active', cliId, cliSessionId: NATIVE_CURRENT,
       larkAppId: 'cli_current', chatId: 'oc_current', rootMessageId: 'om_root_current',
       scope: 'thread', chatType: 'group', workingDir: root,
       turnReplyContexts: {
@@ -143,6 +146,55 @@ describe('OpenCode 2 shared-service send authority', () => {
     expect(sent.requests.map(request => request.path)).toEqual([
       '/open-apis/im/v1/messages/om_current_live_topic/reply',
     ]);
+  }, 60_000);
+
+  it('rejects a vanished native binding for known opencode2 ambient but preserves v1 behavior', () => {
+    const world = makeWorld();
+    world.writeMarker(world.first.pid!, world.liveTurnMarker(world.firstStart));
+    mutatePersistedSessionRow(world.dataDir, 'cli_current', 'sid_current', row => { row.status = 'closed'; });
+    const refused = world.run({
+      BOTMUX_SESSION_ID: 'sid_ambient',
+      BOTMUX_LARK_APP_ID: 'cli_ambient',
+      BOTMUX_CHAT_ID: 'oc_ambient',
+      BOTMUX_ROOT_MESSAGE_ID: 'om_root_ambient',
+      BOTMUX_TURN_ID: 'om_ambient_stale_turn',
+    });
+    expect(refused.result.status, String(refused.result.stderr)).toBe(2);
+    expect(refused.requests).toEqual([]);
+    expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
+    expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_current.jsonl'))).toBe(false);
+
+    const v1 = makeWorld('opencode');
+    mutatePersistedSessionRow(v1.dataDir, 'cli_current', 'sid_current', row => { row.status = 'closed'; });
+    const allowed = v1.run({
+      BOTMUX_SESSION_ID: 'sid_ambient',
+      BOTMUX_LARK_APP_ID: 'cli_ambient',
+      BOTMUX_CHAT_ID: 'oc_ambient',
+      BOTMUX_ROOT_MESSAGE_ID: 'om_root_ambient',
+      BOTMUX_TURN_ID: 'om_ambient_stale_turn',
+    });
+    expect(allowed.result.status, String(allowed.result.stderr)).toBe(0);
+    expect(allowed.requests.map(request => request.path)).toEqual([
+      '/open-apis/im/v1/messages/om_root_ambient/reply',
+    ]);
+  }, 90_000);
+
+  it('rejects when the unique native session and live ancestor marker name different sessions', () => {
+    const world = makeWorld();
+    const procStart = readProcessStartIdentity(process.pid);
+    expect(procStart).toBeTruthy();
+    world.writeMarker(process.pid, {
+      sessionId: 'sid_ambient', turnId: 'om_ambient_live_turn', procStart,
+    });
+    const sent = world.run({
+      BOTMUX_SESSION_ID: 'sid_ambient',
+      BOTMUX_LARK_APP_ID: 'cli_ambient',
+      BOTMUX_TURN_ID: 'om_ambient_live_turn',
+    });
+    expect(sent.result.status, String(sent.result.stderr)).toBe(2);
+    expect(sent.requests).toEqual([]);
+    expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
+    expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_current.jsonl'))).toBe(false);
   }, 60_000);
 
   it('rejects final without a unique live turn and performs no provider write or final ledger write', () => {
