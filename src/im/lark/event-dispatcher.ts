@@ -12061,11 +12061,21 @@ export function createLarkEventDispatcherRuntime(
       if (privateIngress && data?.message?.chat_type !== 'p2p') data = { ...data, __oncallPrivateGroupIngress: true };
       // 断线补收的旧消息不交给输入捕获：等待中的绑定可能是之后才建的，旧话不能替人确认。
       // 已经当成普通消息处理过的，重推时也不再捕获：那一轮里才登记的提问不能拿它当回答。
+      // 捕获的终态拒绝（绑定权威失效/消息冲突）由捕获子系统持有：既不能回落成无关 Worker
+      // 提问，也不能让它同步抛出把整群补收钉在 60s 重试里；与私聊折叠、primary 认领消费者同口径。
       if (!runtimeOptions.enqueuePrimary && !privateIngress && data?.__durableRecovery?.ingressGap !== true
-          && !hasClaimedMessage(larkAppId, data?.message?.message_id ?? '')
-          && handlers.captureHumanInput?.(data)) {
-        if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
-        return;
+          && !hasClaimedMessage(larkAppId, data?.message?.message_id ?? '')) {
+        let captured = false;
+        try {
+          captured = handlers.captureHumanInput?.(data) === true;
+        } catch (error) {
+          if (!isInputCaptureTerminalRejection(error)) throw error;
+          captured = true;
+        }
+        if (captured) {
+          if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
+          return;
+        }
       }
       // Dedupe by message_id (stable across re-pushes / event_id re-mints /
       // daemon restarts), persisted so the 6h re-push tier or a restart can't

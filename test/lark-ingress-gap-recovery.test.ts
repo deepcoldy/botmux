@@ -2887,6 +2887,52 @@ describe('重启后必补扫一遍', () => {
     expect(answers).toEqual(['om_restart_answer']);
   });
 
+  it('新鲜补收消息命中失效绑定的终态捕获拒绝：单条隔离，不钉住整群断点', async () => {
+    const chatId = 'oc_restart_terminal_capture';
+    const { createInputCaptureRuntime } = await import('../src/core/plugins/input-capture/runtime.js');
+    const { createInputCaptureStore } = await import('../src/core/plugins/input-capture/store.js');
+    const { captureInboundText } = await import('../src/im/lark/input-capture.js');
+    cleanups.push(() => rmSync(join(config.session.dataDir, 'input-capture-v1'), { recursive: true, force: true }));
+    let sessionAlive = true;
+    let runtime: any;
+    const bot = newBot({ extraHandlers: {
+      captureHumanInput: (data: any) => captureInboundText(data, runtime, () => false),
+    } as any });
+    runtime = createInputCaptureRuntime({
+      larkAppId: bot.appId, store: createInputCaptureStore(config.session.dataDir, bot.appId),
+      session: (id: string) => sessionAlive
+        ? { sessionId: id, larkAppId: bot.appId, chatId, anchor: chatId, ownerOpenId: USER, active: true, scope: 'chat', chatType: 'group' }
+        : undefined,
+      pluginEnabled: () => true, canTalk: () => true, deliver: async () => {},
+    });
+    net.chats.set(bot.appId, [{ chatId }]);
+    runtime.register('sess_dead', { pluginId: 'p', requestId: 'confirm-delete', providerRef: 'r' });
+    stoppedProcess(bot)();
+    // 重启后绑定对应的 CLI 会话没有恢复进 activeSessions：捕获按权威失效抛终态拒绝。
+    sessionAlive = false;
+    const message = { id: 'om_restart_terminal', chatId, at: STOPPED + 1_000, mentions: [bot.openId], text: '确认删除' };
+    net.history.set(chatId, [row(message)]);
+    restart(bot);
+    await drain();
+    // 终态拒绝被单条吞掉：这一遍正常收口，断点清除，不再每 60s 永久重试。
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+    // 终态消息不能回落成无关 Worker 提问。
+    expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('新鲜补收消息的非终态捕获错误仍然失败整遍并保留断点，不被误吞', async () => {
+    const chatId = 'oc_restart_capture_transient';
+    const bot = newBot({ extraHandlers: { captureHumanInput: () => { throw new Error('transient capture boom'); } } as any });
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const message = { id: 'om_restart_transient', chatId, at: STOPPED + 1_000, mentions: [bot.openId] };
+    net.history.set(chatId, [row(message)]);
+    restart(bot);
+    await drain();
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(turnIds(bot)).toEqual([]);
+  });
+
   function unionOnlyMember(bot: Bot) {
     getBot(bot.appId).resolvedAllowedUsers = [USER];
     applyPlatformTeamSync(config.session.dataDir, {
