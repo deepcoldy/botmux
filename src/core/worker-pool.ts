@@ -37934,13 +37934,13 @@ function setupWorkerHandlers(
           return false;
         };
 
-        const deliverRecoveryNotice = (notifyTurnId: string | undefined, text: string): void => {
+        const deliverRecoveryNotice = (notifyTurnId: string | undefined, text: string, dispatchAttempt?: number): void => {
           void (async () => {
             if (notifyTurnId && ownsLifecycleMutation()) {
               try {
                 if (await retireReplyCardDisplay(
                   ds,
-                  { turnId: notifyTurnId, message: text },
+                  { turnId: notifyTurnId, dispatchAttempt, message: text },
                   (body, type, uuid, beforeWrite) => scopedReply(body, type, notifyTurnId, { uuid, beforeWrite }),
                   ownsLifecycleMutation,
                 )) {
@@ -38017,7 +38017,7 @@ function setupWorkerHandlers(
               : info.attempts <= 0
                 ? tr('worker.antigravity_eligibility_restart_unavailable', { cliName: cliLabel }, loc)
                 : tr('worker.antigravity_eligibility_exhausted', { cliName: cliLabel, attempts: info.attempts }, loc);
-          deliverRecoveryNotice(notifyTurnId, text);
+          deliverRecoveryNotice(notifyTurnId, text, msg.dispatchAttempt);
         };
 
         const releaseRefusedWorkerHold = (): void => {
@@ -38175,7 +38175,7 @@ function setupWorkerHandlers(
         );
         if (!scheduled) {
           releaseRefusedWorkerHold();
-        } else if (msg.noReplay && capturedTurnId) {
+        } else if (msg.announceNoReplayRestart && capturedTurnId) {
           // The worker requests recovery before superseding its local input.
           // Announce the promised heal-only restart only after the daemon has
           // actually admitted it; refusal has already produced fallback above.
@@ -38185,8 +38185,8 @@ function setupWorkerHandlers(
             reason: 'user_notify',
             message: text,
           });
-          if (!managedAuxUiSuppressed(capturedTurnId, undefined)) {
-            deliverRecoveryNotice(capturedTurnId, text);
+          if (!managedAuxUiSuppressed(capturedTurnId, msg.dispatchAttempt)) {
+            deliverRecoveryNotice(capturedTurnId, text, msg.dispatchAttempt);
           }
         }
         break;

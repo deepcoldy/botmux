@@ -58,7 +58,7 @@ async function arm(h: Awaited<ReturnType<typeof setup>>, replayEligible = true, 
   h.worker.emit('message', {
     type: 'antigravity_eligibility_recovery', turnId: 'om_orig', originTurnId: 'om_orig',
     attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible,
-    ...(!replayEligible ? { noReplay: true } : {}),
+    ...(!replayEligible ? { announceNoReplayRestart: true } : {}),
   });
   await flush();
   expect(h.ds.antigravityEligibilityRecovery?.isActive() ?? false).toBe(expectActive);
@@ -218,7 +218,7 @@ describe('Antigravity eligibility recovery overlap settlement', () => {
     setCurrentTurn(h, 'om_second');
     h.worker.emit('message', {
       type: 'antigravity_eligibility_recovery', turnId: 'om_second', originTurnId: 'om_second',
-      attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible: false, noReplay: true,
+      attempt: 1, maxAttempts: 2, delayMs: 2_000, category: 'transport_eof', replayEligible: false, announceNoReplayRestart: true,
     });
     h.worker.emit('message', {
       type: 'turn_input_superseded', turnId: 'om_second', reason: 'structured_pre_start_expired', rememberTerminal: false,

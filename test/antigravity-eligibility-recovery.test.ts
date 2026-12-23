@@ -1425,7 +1425,7 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
 
   it('emits durable failure immediately but leaves noReplay restart admission notices to the daemon', () => {
     const hd = createWorkerHarness();
-    const durableItem = { content: 'run job', turnId: 'om_dur_1', dispatchAttempt: 2, noReplay: false };
+    const durableItem = { content: 'run job', turnId: 'om_dur_1', dispatchAttempt: 2, noReplay: true };
     hd.queue.mark('om_dur_1', 'run job', hd.clock.now(), 2);
     (hd.scope.armAntigravityEligibilityTurn as any)(durableItem, 'run job', 'om_dur_1', true);
     hd.writeLog([INPUT_LINE('run job'), NOT_SENDING_LINE('EOF')]);
@@ -1437,14 +1437,14 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
       code: 'antigravity_eligibility_failed',
       attempt: 2,
     }]);
-    expect(hd.sentMessages).toContainEqual(expect.objectContaining({
-      type: 'antigravity_eligibility_recovery',
-      replayEligible: false,
-    }));
+    const durableRecovery = hd.sentMessages.find(m => m.type === 'antigravity_eligibility_recovery');
+    expect(durableRecovery).toMatchObject({ replayEligible: false, dispatchAttempt: 2 });
+    expect(durableRecovery).not.toHaveProperty('announceNoReplayRestart');
+    expect(hd.sentMessages.filter(m => m.type === 'user_notify')).toEqual([]);
 
     const hn = createWorkerHarness();
-    const nrItem = { content: 'once', turnId: 'om_nr_1', noReplay: true };
-    hn.queue.mark('om_nr_1', 'once', hn.clock.now());
+    const nrItem = { content: 'once', turnId: 'om_nr_1', noReplay: true, dispatchAttempt: 2 };
+    hn.queue.mark('om_nr_1', 'once', hn.clock.now(), 2);
     (hn.scope.armAntigravityEligibilityTurn as any)(nrItem, 'once', 'om_nr_1', false);
     hn.writeLog([INPUT_LINE('once'), NOT_SENDING_LINE('EOF')]);
 
@@ -1455,7 +1455,8 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
     expect(hn.sentMessages).toContainEqual(expect.objectContaining({
       type: 'antigravity_eligibility_recovery',
       replayEligible: false,
-      noReplay: true,
+      announceNoReplayRestart: true,
+      dispatchAttempt: 2,
     }));
   });
 
@@ -1797,6 +1798,47 @@ describe('Worker Eligibility Check recovery wiring and race probes', () => {
       '? for shortcuts                                          auto · Gemini 3.8 Pro · high',
     ].join('\n');
     expect(detectAntigravityEligibilityFailureScreen(screenWithScrollbackProse)?.detail).toContain('EOF');
+  });
+
+  it('keeps durable noReplay silent and preserves attempt-scoped managed suppression across real worker→pool IPC', async () => {
+    vi.useFakeTimers();
+    const makeRecovery = (durable: boolean) => {
+      const h = createWorkerHarness();
+      const item = { content: 'check order status', turnId: 'om_orig_1', dispatchAttempt: 2, noReplay: true };
+      h.queue.mark('om_orig_1', 'check order status', h.clock.now(), 2);
+      (h.scope.armAntigravityEligibilityTurn as any)(item, 'check order status', 'om_orig_1', durable);
+      h.writeLog([INPUT_LINE('check order status'), NOT_SENDING_LINE('EOF')]);
+      expect((h.scope.maybeRecoverAntigravityEligibilityFailure as any)('prompt_ready')).toBe('recovering');
+      const recovery = h.sentMessages.find(m => m.type === 'antigravity_eligibility_recovery');
+      expect(recovery).toMatchObject({ replayEligible: false, dispatchAttempt: 2 });
+      return recovery!;
+    };
+
+    const durableRecovery = makeRecovery(true);
+    const ordinaryRecovery = makeRecovery(false);
+    expect(durableRecovery).not.toHaveProperty('announceNoReplayRestart');
+    expect(ordinaryRecovery).toMatchObject({ announceNoReplayRestart: true, dispatchAttempt: 2 });
+
+    const deliver = async (recovery: Record<string, any>, opts: { durable: boolean; managed: boolean }) => {
+      const h = await setupDaemonEligibilityScenario();
+      if (opts.managed) h.ds.suppressedFinalOutputTurns = new Map([['om_orig_1', 2]]);
+      if (opts.durable) {
+        h.worker.emit('message', {
+          type: 'turn_terminal', sessionId: h.ds.session.sessionId, turnId: 'om_orig_1',
+          status: 'failed', errorCode: 'antigravity_eligibility_failed', dispatchAttempt: 2,
+        });
+        await h.flush();
+        h.replies.length = 0; // Isolate the later admission notice from durable failure settlement.
+      }
+      h.worker.emit('message', recovery);
+      await h.flush();
+      return h.replies.length;
+    };
+
+    expect(await deliver(durableRecovery, { durable: true, managed: false })).toBe(0);
+    expect(await deliver(durableRecovery, { durable: true, managed: true })).toBe(0);
+    expect(await deliver(ordinaryRecovery, { durable: false, managed: true })).toBe(0);
+    expect(await deliver(ordinaryRecovery, { durable: false, managed: false })).toBe(1);
   });
 });
 

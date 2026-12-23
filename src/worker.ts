@@ -16484,7 +16484,8 @@ function maybeRecoverAntigravityEligibilityFailure(
         delayMs: decision.delayMs,
         category: decision.category,
         replayEligible: decision.replayEligible,
-        ...(decision.noReplay ? { noReplay: true } : {}),
+        ...(decision.noReplay && !decision.durable ? { announceNoReplayRestart: true } : {}),
+        ...(decision.dispatchAttempt !== undefined ? { dispatchAttempt: decision.dispatchAttempt } : {}),
       });
     };
     if (decision.durable && decision.turnId) {
