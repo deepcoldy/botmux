@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -682,10 +682,10 @@ describe('real CLI send into a running reply card', () => {
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
           replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
-      await setGroupContextSettings('oc_test', { enabled: true, mode: 'history' as const }, dataDir);
+      await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
         epoch: groupContextEpoch(key.sessionId, 'native_reply', cliId, key.turnId) };
-      writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
+      writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: '', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
       bindGroupContextDelivery(binding, dataDir);
       const store = new TurnReplyCardStore(dataDir);
       // Bun 1.5 clears mock histories as sibling concurrent tests start. Keep
@@ -718,16 +718,7 @@ describe('real CLI send into a running reply card', () => {
       }
       expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, binding.epoch, dataDir)).toEqual([]);
       expect(confirmGroupContextDelivery(binding, dataDir)).toBe(true);
-      if (responseKind !== 'progress') {
-        const journal = openDatabaseSyncOrThrow(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`));
-        try {
-          const published = journal.prepare('SELECT seq FROM messages WHERE message_id = ? ORDER BY revision DESC LIMIT 1')
-            .get(merged ? 'om_original_card' : 'om_separate_message') as { seq: number };
-          expect(published).toBeDefined();
-          expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, binding.epoch, dataDir)).toEqual([published.seq]);
-          expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, 'another-native', dataDir)).toEqual([]);
-        } finally { journal.close(); }
-      } else expect(getDeliveredGroupContextSeqs(binding.appId, binding.chatId, binding.sessionId, binding.epoch, dataDir)).toEqual([]);
+      expect(existsSync(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`))).toBe(false);
       if (!merged && responseKind !== null) {
         expect(projectGroupContextCard(requests[0].body.content)?.kind).toBe(responseKind === 'progress' ? 'runtime' : 'conversation');
         const purposeMarker = '\u2063'.repeat(responseKind === 'progress' ? 12 : 13);
@@ -757,13 +748,7 @@ describe('real CLI send into a running reply card', () => {
           expect(sendCalls).toBe(1);
           return;
         }
-        const journal = openDatabaseSyncOrThrow(join(dataDir, 'group-context', `${key.larkAppId}.sqlite`));
-        try {
-          const published = journal.prepare('SELECT text, card_content_version FROM messages WHERE message_id = ? ORDER BY revision DESC LIMIT 1').get('om_original_card') as { text: string; card_content_version: number };
-          expect(published).toMatchObject({ card_content_version: 1 });
-          expect(published.text).toContain('Hello! 这是完整答复。');
-          expect(published.text).not.toMatch(/README\.md|处理中|执行过程/);
-        } finally { journal.close(); }
+        expect(projectGroupContextCard(requests[0].body.content)?.kind).toBe('conversation');
         await store.update(key, { kind: 'terminal', phase: 'completed', durationMs: 1200 }, io);
         expect(sendCalls).toBe(1);
         expect(store.read(key)).toMatchObject({ messageId: 'om_original_card', finalDelivered: true, phase: 'completed' });

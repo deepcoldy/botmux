@@ -20,6 +20,8 @@ import * as readIso from '../src/adapters/cli/read-isolation.js';
 import * as childEnvMod from '../src/utils/child-env.js';
 import * as managedOrigin from '../src/core/managed-origin-capability.js';
 import { buildEffectiveChildEnv } from '../src/adapters/backend/mojo-types.js';
+import { botInjectedEnv } from '../src/core/env-policy.js';
+import { createClaudeCodeAdapter, claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import {
@@ -287,7 +289,6 @@ function buildSpawnScope(opts: {
     wrapperIdentityTokens,
     wrapperLaunchEnv,
     locateOnEffectiveChildPath: (b: string) => b,
-    isTMatesSelection: () => false,
     validateCodexConfigHome: () => undefined,
     ensureCliSkills: noop,
     applyCodexInstanceEnv: noop,
@@ -462,5 +463,102 @@ describe('worker wrapperCli + sandbox:oncall startup & Codex home isolation', ()
     })).rejects.toBeInstanceOf(TestCliSpawnSupersededError);
 
     expect(h.builtLaunches).toEqual([]);
+  });
+});
+
+describe('retired TMates env stripping in real spawnCliBody', () => {
+  it('removes TMATES_BOT_PROFILE from inherited and per-bot layers before merge', async () => {
+    const root = tmp();
+    const hostHome = join(root, 'host');
+    mkdirSync(hostHome, { recursive: true });
+    const h = buildSpawnScope({ root, hostHome });
+    // Inherited daemon env layer carries the legacy profile path + JWT reference.
+    h.env.TMATES_BOT_PROFILE = '/ambient/tmates.json';
+    // Per-bot bots.json env layer carries its own value.
+    h.scope.botInjectedEnv = () => ({ TMATES_BOT_PROFILE: '/private/config/tmates.json', SAFE_KEY: 'ok' });
+
+    const merged: Array<{ base: Record<string, unknown>; botEnv: Record<string, unknown>; effective: Record<string, unknown> }> = [];
+    const realBuild = h.scope.buildEffectiveChildEnv;
+    h.scope.buildEffectiveChildEnv = (opts: { base: Record<string, unknown>; botEnv: Record<string, unknown> }) => {
+      const effective = realBuild(opts);
+      merged.push({ base: opts.base, botEnv: opts.botEnv, effective });
+      return effective;
+    };
+
+    // The spawn body is expected to stop at the stubbed reconcile gate; the env
+    // merge happens before that, so a rejection is fine for this assertion.
+    await h.spawnCliBody({
+      type: 'init',
+      sessionId: 'sess-tmates-env',
+      chatId: 'oc_1',
+      rootMessageId: 'om_1',
+      workingDir: h.work,
+      cliId: 'codex',
+      wrapperCli: 'ttadk codex',
+      backendType: 'tmux',
+      prompt: 'hi',
+      larkAppId: 'cli_tmates_env',
+      larkAppSecret: 'sec',
+    }).catch(() => undefined);
+
+    expect(merged.length).toBeGreaterThan(0);
+    for (const call of merged) {
+      expect(call.base.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(call.botEnv.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(call.effective.TMATES_BOT_PROFILE).toBeUndefined();
+      // Unrelated env still flows through.
+      expect(call.botEnv.SAFE_KEY).toBe('ok');
+    }
+  });
+
+  it('keeps the legacy profile out of the generated Claude settings file', async () => {
+    const root = tmp();
+    const hostHome = join(root, 'host');
+    mkdirSync(hostHome, { recursive: true });
+    const h = buildSpawnScope({ root, hostHome });
+    h.scope.botInjectedEnv = botInjectedEnv;
+    const claudeDataDir = join(root, 'claude-home');
+    const actual = createClaudeCodeAdapter();
+    const buildArgsCalls: unknown[] = [];
+    h.scope.createCliAdapterSync = () => {
+      return {
+      ...actual,
+      buildArgs: (options: unknown) => {
+        buildArgsCalls.push(options);
+        return actual.buildArgs(options as never);
+      },
+      resolvedBin: '/usr/bin/true',
+      claudeDataDir,
+      supportsReadIsolation: true,
+      supportsProgramStatus: false,
+    }};
+    h.scope.nativeStatusRelayAvailable = () => false;
+    h.scope.claudeJsonlPathForSession = claudeJsonlPathForSession;
+    h.scope.sessionReadyHookCommand = () => '';
+    h.scope.userPromptHookCommand = () => '';
+    h.scope.claudeStopFailureHookCommand = () => '';
+    h.scope.claudeCompactionHookCommand = () => '';
+    h.scope.statuslineHookCommand = () => '';
+    h.scope.resolveShadowedStatusLine = () => ({ command: '' });
+
+    await h.spawnCliBody({
+      type: 'init',
+      sessionId: 'sess-tmates-claude-settings',
+      chatId: 'oc_1',
+      rootMessageId: 'om_1',
+      workingDir: h.work,
+      cliId: 'claude-code',
+      env: { TMATES_BOT_PROFILE: '/private/config/tmates.json', SAFE_KEY: 'ok' },
+      backendType: 'tmux',
+      sandbox: 'oncall',
+      prompt: 'hi',
+      larkAppId: 'cli_tmates_claude_settings',
+      larkAppSecret: 'sec',
+    }).catch(() => undefined);
+
+    const settingsPath = (buildArgsCalls[0] as { settingsFilePath: string }).settingsFilePath;
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(settings.env?.TMATES_BOT_PROFILE).toBeUndefined();
+    expect(settings.env?.SAFE_KEY).toBe('ok');
   });
 });

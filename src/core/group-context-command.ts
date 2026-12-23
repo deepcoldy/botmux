@@ -4,37 +4,21 @@ import {
   setGroupContextSettings,
   type GroupContextSettings,
 } from '../services/group-context-settings-store.js';
-import {
-  readGroupContextRecallStatus,
-  type GroupContextRecallStatus,
-} from '../services/group-context-health.js';
 
-export type GroupContextSlashAction = 'on' | 'off' | 'status';
+export type GroupContextSlashAction = 'on' | 'on-demand' | 'strict' | 'off' | 'status';
 
 export type GroupContextSlashParseResult =
   | { ok: true; action: GroupContextSlashAction }
   | { ok: false; error: 'usage' }
   | { ok: false; error: 'unexpected_arguments'; detail: string };
 
-export type GroupContextRecallState =
-  | 'subscribed'
-  | 'update_submitted'
-  | 'session_unavailable'
-  | 'unknown';
-
-export interface GroupContextRecallDiagnostic {
-  state: GroupContextRecallState;
-  stale: boolean;
-}
-
 export type GroupContextSlashResult =
-  | { kind: 'status'; settings: GroupContextSettings; recall: GroupContextRecallDiagnostic }
+  | { kind: 'status'; settings: GroupContextSettings }
   | {
       kind: 'updated';
       enabled: boolean;
       changed: boolean;
       settings: GroupContextSettings;
-      recall?: GroupContextRecallDiagnostic;
     }
   | {
       kind: 'error';
@@ -43,6 +27,7 @@ export type GroupContextSlashResult =
         | 'unexpected_arguments'
         | 'invalid_chat'
         | 'chat_lookup_failed'
+        | 'settings_changed'
         | 'group_required'
         | 'no_owner'
         | 'not_admin';
@@ -60,33 +45,8 @@ export interface GroupContextSlashInput {
 
 export interface GroupContextSlashDeps {
   dataDir: string;
+  currentAllowedUsers?: () => readonly string[];
   getChatMode(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'>;
-  readRecallStatus?: (appId: string, dataDir?: string) => GroupContextRecallStatus;
-}
-
-function recallDiagnostic(
-  appId: string,
-  dataDir: string,
-  readRecallStatus?: GroupContextSlashDeps['readRecallStatus'],
-): GroupContextRecallDiagnostic {
-  try {
-    const status = (readRecallStatus ?? readGroupContextRecallStatus)(appId, dataDir);
-    // `covered` alone is deliberately insufficient: verification requires the
-    // health service's exact subscribed verdict and its current covered bit.
-    // Never carry its free-form reason into user-visible output.
-    if (status.reason === 'subscribed' && status.covered) {
-      return { state: 'subscribed', stale: false };
-    }
-    if (status.reason === 'update_submitted' || status.updateSubmitted) {
-      return { state: 'update_submitted', stale: status.stale };
-    }
-    if (status.reason === 'session_unavailable') {
-      return { state: 'session_unavailable', stale: status.stale };
-    }
-    return { state: 'unknown', stale: status.stale };
-  } catch {
-    return { state: 'unknown', stale: false };
-  }
 }
 
 export function parseGroupContextSlashCommand(content: string): GroupContextSlashParseResult {
@@ -97,7 +57,7 @@ export function parseGroupContextSlashCommand(content: string): GroupContextSlas
   if (tokens.length > 1) {
     return { ok: false, error: 'unexpected_arguments', detail: tokens.slice(1).join(' ') };
   }
-  if (action !== 'on' && action !== 'off' && action !== 'status') {
+  if (action !== 'on' && action !== 'on-demand' && action !== 'strict' && action !== 'off' && action !== 'status') {
     return { ok: false, error: 'usage' };
   }
   return { ok: true, action };
@@ -128,6 +88,9 @@ export async function runGroupContextSlashCommand(
     return { kind: 'error', error: 'not_admin' };
   }
 
+  const current = getGroupContextSettings(input.larkAppId, input.chatId, deps.dataDir);
+  const senderId = input.senderId;
+  const stillAdmin = () => (deps.currentAllowedUsers?.() ?? input.resolvedAllowedUsers).includes(senderId);
   let mode: ChatMode | 'unknown';
   try {
     mode = await deps.getChatMode(input.larkAppId, input.chatId);
@@ -137,29 +100,36 @@ export async function runGroupContextSlashCommand(
   if (mode === 'unknown') return { kind: 'error', error: 'chat_lookup_failed' };
   if (mode === 'p2p') return { kind: 'error', error: 'group_required' };
 
-  const current = getGroupContextSettings(input.larkAppId, input.chatId, deps.dataDir);
   if (parsed.action === 'status') {
+    if (!stillAdmin()) return { kind: 'error', error: 'not_admin' };
     return {
       kind: 'status',
-      settings: current,
-      recall: recallDiagnostic(input.larkAppId, deps.dataDir, deps.readRecallStatus),
+      settings: getGroupContextSettings(input.larkAppId, input.chatId, deps.dataDir),
     };
   }
 
-  const enabled = parsed.action === 'on';
-  // A fresh opt-in gets the count-only progress mode by default. An already
-  // enabled group (including legacy records without an explicit mode) keeps its
-  // existing effective mode on an idempotent `on`; do not silently migrate it.
-  const patch: Partial<GroupContextSettings> = { enabled };
-  if (enabled && !current.enabled) patch.mode = 'progress';
-  const settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir);
+  const enabled = parsed.action !== 'off';
+  const patch = enabled ? { enabled, allowHistoryLookup: parsed.action !== 'strict' } : { enabled };
+  const revoked = new Error('not_admin');
+  const stale = new Error('settings_changed');
+  let settings: GroupContextSettings;
+  try {
+    settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir, {
+      beforeWrite(previous) {
+        if (!stillAdmin()) throw revoked;
+        if (previous.enabled !== current.enabled || previous.allowHistoryLookup !== current.allowHistoryLookup
+          || previous.progressGeneration !== current.progressGeneration) throw stale;
+      },
+    });
+  } catch (error) {
+    if (error === revoked) return { kind: 'error', error: 'not_admin' };
+    if (error === stale) return { kind: 'error', error: 'settings_changed' };
+    throw error;
+  }
   return {
     kind: 'updated',
     enabled,
-    changed: current.enabled !== enabled,
+    changed: current.enabled !== enabled || !!current.allowHistoryLookup !== !!settings.allowHistoryLookup,
     settings,
-    ...(enabled
-      ? { recall: recallDiagnostic(input.larkAppId, deps.dataDir, deps.readRecallStatus) }
-      : {}),
   };
 }
