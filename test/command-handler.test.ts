@@ -927,7 +927,8 @@ import { syncHostedOAuthTransport } from '../src/im/lark/hosted/hosted-oauth-cli
 import { generateAuthUrl, getTokenStatus, resolveUserToken, resolveOAuthRedirectUri, listAuthorizedUsers, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES } from '../src/utils/user-token.js';
 import { DocSubscriptionPermissionError, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../src/im/lark/doc-comment.js';
 import { putDocSubscription, removeDocSubscription, listAllDocSubscriptions, getDocSubscription } from '../src/services/doc-subs-store.js';
-import { bindOncall, getOncallStatus } from '../src/services/oncall-store.js';
+import { bindOncall, unbindOncall, getOncallStatus } from '../src/services/oncall-store.js';
+import { BotMemoryError } from '../src/services/bot-memory.js';
 import {
   findVcMeetingPreparationByChat,
   getVcMeetingPreparation,
@@ -14249,6 +14250,44 @@ describe('handleCommand', () => {
       expect(bindOncall).not.toHaveBeenCalled();
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('路径不是目录');
+    });
+
+    it.each(['bind', 'unbind'] as const)(
+      'replies with a retryable hint when /oncall %s hits BotMemoryError lock_timeout',
+      async sub => {
+        vi.mocked(existsSync).mockReturnValue(true);
+        const lockTimeout = new BotMemoryError(409, 'lock_timeout');
+        if (sub === 'bind') vi.mocked(bindOncall).mockRejectedValueOnce(lockTimeout);
+        else vi.mocked(unbindOncall).mockRejectedValueOnce(lockTimeout);
+        const deps = makeDeps(makeDaemonSession());
+        const command = sub === 'bind' ? '/oncall bind /home/testuser/projects/foo' : '/oncall unbind';
+
+        await handleCommand('/oncall', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+
+        // Exactly one receipt: the retryable hint. Never the success text, and
+        // never the generic failure receipt that a non-BotMemoryError would get.
+        const replies = vi.mocked(deps.sessionReply).mock.calls;
+        expect(replies).toHaveLength(1);
+        const replyContent = replies[0]![1] as string;
+        expect(replyContent).toContain('请稍后再试');
+        expect(replyContent).not.toContain('已绑定 oncall');
+        expect(replyContent).not.toContain('已解除 oncall 绑定');
+        expect(replyContent).not.toMatch(/绑定失败|解绑失败/);
+      },
+    );
+
+    it('maps a non-lock BotMemoryError to the existing failure receipt with its code', async () => {
+      vi.mocked(unbindOncall).mockRejectedValueOnce(new BotMemoryError(500, 'state_write_failed'));
+      const deps = makeDeps(makeDaemonSession());
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
+
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      const replyContent = replies[0]![1] as string;
+      expect(replyContent).toContain('解绑失败');
+      expect(replyContent).toContain('state_write_failed');
+      expect(replyContent).not.toContain('已解除 oncall 绑定');
     });
   });
 

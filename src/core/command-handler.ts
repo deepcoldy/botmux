@@ -179,6 +179,7 @@ import {
   removeVcMeetingPreparationsForApp,
 } from '../services/vc-meeting-preparations-store.js';
 import { bindOncall, unbindOncall, getOncallStatus } from '../services/oncall-store.js';
+import { BotMemoryError } from '../services/bot-memory.js';
 import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
   applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
@@ -7999,6 +8000,18 @@ export async function handleCommand(
         const appId = larkAppId ?? ds?.larkAppId;
         const chatId = ds?.chatId;
 
+        // Bot Memory's around-coordinator can make these writes throw
+        // BotMemoryError (e.g. 409 lock_timeout) while the wiki lock is held by
+        // an in-flight compile. Surface it as a retryable chat receipt instead
+        // of unwinding to the command handler's log-only outer catch (#5680).
+        // Nothing was committed in that case, so retrying is always safe.
+        const replyOncallMemoryError = async (action: 'bind' | 'unbind', err: BotMemoryError): Promise<void> => {
+          logger.warn(`[${logTag}] /oncall ${action} bot-memory error app=${appId} chat=${chatId} status=${err.status} code=${err.code}`);
+          await sessionReply(rootId, err.code === 'lock_timeout'
+            ? t('cmd.oncall.memory_busy', undefined, loc)
+            : t(action === 'bind' ? 'cmd.oncall.bind_failed' : 'cmd.oncall.unbind_failed', { reason: err.code }, loc));
+        };
+
         if (!appId || !chatId) {
           await sessionReply(rootId, t('cmd.oncall.need_group', undefined, loc));
           break;
@@ -8032,7 +8045,14 @@ export async function handleCommand(
             break;
           }
           const resolvedPath = validation.resolvedPath;
-          const result = await bindOncall(appId, chatId, target);
+          let result: Awaited<ReturnType<typeof bindOncall>>;
+          try {
+            result = await bindOncall(appId, chatId, target);
+          } catch (err) {
+            if (!(err instanceof BotMemoryError)) throw err;
+            await replyOncallMemoryError('bind', err);
+            break;
+          }
           if (!result.ok) {
             if (result.reason === 'bot_not_in_config') {
               await sessionReply(rootId, t('cmd.oncall.bind_failed_no_bot', undefined, loc));
@@ -8058,7 +8078,14 @@ export async function handleCommand(
         }
 
         if (sub === 'unbind' || sub === '解绑') {
-          const result = await unbindOncall(appId, chatId);
+          let result: Awaited<ReturnType<typeof unbindOncall>>;
+          try {
+            result = await unbindOncall(appId, chatId);
+          } catch (err) {
+            if (!(err instanceof BotMemoryError)) throw err;
+            await replyOncallMemoryError('unbind', err);
+            break;
+          }
           if (!result.ok) {
             await sessionReply(rootId, t('cmd.oncall.unbind_failed', { reason: result.reason }, loc));
             break;
