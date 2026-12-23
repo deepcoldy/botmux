@@ -88,6 +88,10 @@ export type SubmitRecheckResult = boolean | {
   /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** With `submitted: false`: the CLI may still hold this input in its own
+   *  queue. Weak evidence, only good for postponing the verdict: it neither
+   *  confirms this submit nor says anything about resending it. */
+  maybeQueued?: boolean;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -1447,6 +1451,7 @@ export interface CliAdapter {
    *  listing a path absent on this host is a no-op. Missing/empty → nothing extra
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
+
 
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch

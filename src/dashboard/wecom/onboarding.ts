@@ -1,14 +1,13 @@
-import { isTMatesSelection } from '../../adapters/tmates/selection.js';
 import { ensureHc } from '../../setup/ensure-hc.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join, resolve, dirname } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock } from '../../utils/file-lock.js';
-import { expandHomePath } from '../../utils/working-dir.js';
+import { validateNewBotWorkingDir } from '../../core/working-dir.js';
 import { resolveCliSelection } from '../../setup/cli-selection.js';
 import { checkCliAvailability } from '../../setup/cli-availability.js';
 import { commitWecomConfiguration, parseWecomConfig, readWecomConfigSnapshot, readWecomCredentialFile, type WecomConfig } from '../../im/wecom/config/config.js';
@@ -243,6 +242,21 @@ export async function allocateWecomCorePort(deps: {
   }
   throw new Error('wecom_core_port_unavailable');
 }
+export function resolveWecomOnboardingWorkingDir(raw: Record<string, unknown>): { workingDir: string; dirMode: 'fixed' | 'card' } {
+  if (raw.dirMode !== undefined && !['fixed', 'card'].includes(String(raw.dirMode))) {
+    throw new Error('wecom_invalid_dir_mode');
+  }
+  const dirMode = raw.dirMode === 'card' ? 'card' as const : 'fixed' as const;
+  const directory = validateNewBotWorkingDir(
+    typeof raw.workingDir === 'string' ? raw.workingDir : undefined,
+    dirMode,
+  );
+  if (!directory.validation.ok) throw new Error('wecom_working_directory_unavailable');
+  // Wecom persists the existing absolute-path form; the fixed blank default is
+  // the only path that validateNewBotWorkingDir may have created.
+  return { workingDir: directory.validation.resolvedPath, dirMode };
+}
+
 /** Run all local validation before contacting the platform or accepting credentials. */
 export async function preflightWecomOnboarding(raw: Record<string, unknown>): Promise<Input> {
   // Reject removed backend spellings before probing a CLI or preparing hc. The
@@ -252,7 +266,7 @@ export async function preflightWecomOnboarding(raw: Record<string, unknown>): Pr
     throw new Error('wecom_invalid_backend');
   }
   const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
-  if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
+  if (!checkCliAvailability(selection).available) {
     throw new Error('wecom_cli_unavailable');
   }
   let backend: 'hc' | 'tmux' = requestedBackend;
@@ -260,23 +274,13 @@ export async function preflightWecomOnboarding(raw: Record<string, unknown>): Pr
     backend = 'hc';
   }
   if (backend === 'hc' && !(await ensureHc()).ok) throw new Error('wecom_backend_unavailable');
-  const workingDir = resolve(expandHomePath(typeof raw.workingDir === 'string' && raw.workingDir.trim() ? raw.workingDir.trim() : '~'));
-  try {
-    if (!statSync(workingDir).isDirectory()) {
-      throw new Error();
-    }
-  } catch {
-    throw new Error('wecom_working_directory_unavailable');
-  }
+  const { workingDir, dirMode } = resolveWecomOnboardingWorkingDir(raw);
   const appName = typeof raw.appName === 'string' ? raw.appName.trim() : '';
   if (appName.length > 64 || /[\x00-\x1f]/.test(appName)) {
     throw new Error('wecom_invalid_display_name');
   }
   if (raw.model !== undefined && (typeof raw.model !== 'string' || raw.model.length > 200 || /[\x00-\x1f]/.test(raw.model))) {
     throw new Error('wecom_invalid_model');
-  }
-  if (raw.dirMode !== undefined && !['fixed', 'card'].includes(String(raw.dirMode))) {
-    throw new Error('wecom_invalid_dir_mode');
   }
   if (raw.mode !== undefined && raw.mode !== 'qr' && raw.mode !== 'manual') {
     throw new Error('wecom_invalid_onboarding_mode');
@@ -289,7 +293,7 @@ export async function preflightWecomOnboarding(raw: Record<string, unknown>): Pr
     backend,
     workingDir,
     model: typeof raw.model === 'string' ? raw.model.trim() || undefined : undefined,
-    dirMode: raw.dirMode === 'card' ? 'card' : 'fixed',
+    dirMode,
     mode: raw.mode === 'manual' ? 'manual' : 'qr',
     port: await allocateWecomCorePort(),
   };

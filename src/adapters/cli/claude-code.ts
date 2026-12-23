@@ -28,7 +28,8 @@ import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
 import { buildAuditedClaudeHooks } from '../hook-installer.js';
-import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
+import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult } from './types.js';
+import { createClaudeQueuedSubmitProbe } from '../../services/claude-queued-submit.js';
 import {
   CLAUDE_STRIPPED_INVISIBLE_RE,
   findJsonlContainingFingerprint,
@@ -1596,7 +1597,13 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           : { submitted };
         return failureReason ? { ...result, failureReason } : result;
       };
-      const recheck = (): boolean => {
+      const probeQueuedSubmit = createClaudeQueuedSubmitProbe({
+        writtenAtMs: Date.now(),
+        contentMatches: content => normaliseTranscriptFingerprintCandidateSet(content)
+          .candidates.some(submitPayloadMatches),
+      });
+      let queuedLooks = 0;
+      const recheck = (): SubmitRecheckResult => {
         if (!submitFullContent) return false;
         // Latest pid → path; covers post-failure rotations (/clear, /resume).
         if (pty.cliPid && pty.cliCwd) {
@@ -1623,6 +1630,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // the agent's next step when it is still running.
         const searchPath = currentPath ?? pty.claudeJsonlPath;
         if (!searchPath) return false;
+        const queued = probeQueuedSubmit(searchPath);
+        if (queued === 'absorbed') return true;
+        // The fan-out reads every recently written transcript, and a queue can
+        // hold for many rechecks: past the first few, run it every sixth time.
+        if (queued === 'queued') {
+          queuedLooks += 1;
+          if (queuedLooks > 3 && queuedLooks % 6 !== 0) return { submitted: false, maybeQueued: true };
+        }
         const matched = findJsonlAcrossProjectsRoot(searchPath, submitFullContent, {
           minMtimeMs: submitSearchMinMtime,
           minEventTimestampMs: submitSearchMinMtime,
@@ -1631,7 +1646,8 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           includeQueuedCommandAttachments: true,
           candidateMatcher: submitPayloadMatches,
         });
-        return !!matched;
+        if (matched) return true;
+        return queued === 'queued' ? { submitted: false, maybeQueued: true } : false;
       };
       const unconfirmed = () => ({ ...buildResult(false), recheck });
       // Transport delimiters are not user input. Sanitizers can remove the

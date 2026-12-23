@@ -2021,6 +2021,7 @@ const RELAY_FLAGS_VAL = new Set([
   '--as',
   '--layout',
   '--plugin-card-action',
+  '--footer-extra',
 ]);
 
 /** Read-only session tools a sandbox may ask the host to run for it. The

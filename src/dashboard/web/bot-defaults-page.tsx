@@ -84,7 +84,7 @@ import { afterNextPaint } from './deferred-task.js';
 import { BotMemoryPanel } from './bot-memory-panel.js';
 import { BotSectionRail, useSectionRail } from './bot-section-rail.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
-import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, REPLY_FOOTER_TEMPLATE_MAX_CHARS, normalizeReplyFooter, normalizeReplyFooterTemplate } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
@@ -966,9 +966,13 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     if (submittedPatch && !Object.hasOwn(submittedPatch, key)) delete footer[key];
     else footer[key] ??= REPLY_FOOTER_DEFAULTS[key];
   }
+  const replyFooterTemplate = submittedPatch && !Object.hasOwn(submittedPatch, 'replyFooterTemplate')
+    ? bot.replyFooterTemplate
+    : footer.replyFooterTemplate;
   return {
     ...bot,
     ...footer,
+    replyFooterTemplate,
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
@@ -998,6 +1002,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
     writableTerminalLinkInCard: body.writableTerminalLinkInCard,
+    sessionHistoryLinkInCard: body.sessionHistoryLinkInCard ?? bot.sessionHistoryLinkInCard,
     goalStatusCard: body.goalStatusCard,
     followUpReply: body.followUpReply,
     foldBackgroundUpdates: body.foldBackgroundUpdates,
@@ -6676,9 +6681,7 @@ export function BotAgentSection(props: {
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
-  const options = providerOf(bot) === 'lark' && !bot.apiOnly
-    ? cliState.options : cliState.options.filter(option => option.id !== 'tmates');
-  const cliOptions = botCliDisplayOptions(options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
+  const cliOptions = botCliDisplayOptions(cliState.options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
   const dynamicSkillOptions = [
     { value: 'dynamic', label: tr('botDefaults.skillInjectionDynamic') },
   ];
@@ -6932,6 +6935,7 @@ export function BotAgentSection(props: {
           modelSettings={autoModelSettings} capabilities={detectedModels?.modelCapabilities}
           timeoutSeconds={autoTimeoutSeconds} cooldownSeconds={autoCooldownSeconds}
           candidates={modelCandidates.filter(candidate => candidate.toLowerCase() !== 'auto')}
+          modelLabels={modelLabels}
           busy={agentBusy} onModels={models => {
             const current = autoDraftRef.current;
             const settings = Object.fromEntries(models.filter(Boolean).map(model => {
@@ -11837,8 +11841,13 @@ export function CardBehaviorSection(props: {
   const reactionEmojisAvailable = bot.receivedReactionEmoji !== undefined && bot.doneReactionEmoji !== undefined;
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
+  const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  // Sync the template draft only when the *saved* template changes. Keeping it
+  // out of the boolean refresh effect preserves an unsaved draft when another
+  // footer toggle is saved and the row is refreshed.
+  useEffect(() => { setFooterTemplateDraft(bot.replyFooterTemplate ?? ''); }, [bot.replyFooterTemplate]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
   const [costDisplay, setCostDisplay] = useState<'off' | 'usd' | 'cny'>(bot.costDisplay ?? 'off');
@@ -12377,7 +12386,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
-                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;
@@ -12391,6 +12400,64 @@ export function CardBehaviorSection(props: {
                 const previous = showTiming; setShowTiming(checked);
                 void savePatch({ showReplyTiming: checked }, 'showReplyTiming', () => setShowTiming(previous));
               }} />
+            {supports('replyFooterTemplate') && (
+              <div className="bd-field" style={{ marginTop: 8 }}>
+                <FieldTitle help={tr('botDefaults.replyFooterTemplateHelp')}>{tr('botDefaults.replyFooterTemplate')}</FieldTitle>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4 }}>
+                  <input
+                    type="text"
+                    className="bd-input"
+                    data-input="replyFooterTemplate"
+                    aria-label={tr('botDefaults.replyFooterTemplate')}
+                    maxLength={REPLY_FOOTER_TEMPLATE_MAX_CHARS}
+                    placeholder={tr('botDefaults.replyFooterTemplatePlaceholder')}
+                    value={footerTemplateDraft}
+                    disabled={busy !== null}
+                    style={{ flex: 1, minWidth: 0 }}
+                    onChange={event => setFooterTemplateDraft(event.currentTarget.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    data-action="save-replyFooterTemplate"
+                    disabled={busy !== null || (footerTemplateDraft.trim() !== '' && !normalizeReplyFooterTemplate(footerTemplateDraft))}
+                    onClick={() => {
+                      const previous = footerPrefs;
+                      const previousDraft = footerPrefs.replyFooterTemplate ?? '';
+                      const next = footerTemplateDraft.trim() === '' ? null : (normalizeReplyFooterTemplate(footerTemplateDraft) ?? null);
+                      setFooterPrefs(next ? { ...footerPrefs, replyFooterTemplate: next } : (() => { const { replyFooterTemplate: _omitted, ...rest } = footerPrefs; return rest; })());
+                      setFooterTemplateDraft(next ?? '');
+                      void savePatch({ replyFooterTemplate: next }, 'replyFooterTemplate', () => {
+                        setFooterPrefs(previous);
+                        setFooterTemplateDraft(previousDraft);
+                      });
+                    }}
+                  >
+                    {tr('botDefaults.replyFooterTemplateSave')}
+                  </button>
+                  {footerPrefs.replyFooterTemplate && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      data-action="clear-replyFooterTemplate"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        const previous = footerPrefs;
+                        const { replyFooterTemplate: _omitted, ...rest } = footerPrefs;
+                        setFooterPrefs(rest);
+                        setFooterTemplateDraft('');
+                        void savePatch({ replyFooterTemplate: null }, 'replyFooterTemplate', () => {
+                          setFooterPrefs(previous);
+                          setFooterTemplateDraft(previous.replyFooterTemplate ?? '');
+                        });
+                      }}
+                    >
+                      {tr('botDefaults.replyFooterTemplateReset')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
@@ -12498,6 +12565,14 @@ export function CardBehaviorSection(props: {
                 void savePatch({ writableTerminalLinkInCard: checked }, 'writable', () => setWritableLink(previous));
               }}
             />
+            {providerOf(bot) === 'lark' && <ToggleRow
+              checked={bot.sessionHistoryLinkInCard === true}
+              disabled={busy !== null}
+              dataAction="toggle-session-history-link"
+              title={tr('botDefaults.sessionHistoryLink')}
+              help={tr('botDefaults.sessionHistoryLinkHelp')}
+              onChange={checked => void savePatch({ sessionHistoryLinkInCard: checked }, 'session-history-link')}
+            />}
             <ToggleRow
               checked={replyActions}
               disabled={busy !== null}
@@ -14160,6 +14235,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedWorkerApp = current?.defaultWorkerAppId ?? '';
   const savedGlobalChatsKey = JSON.stringify(current?.globalChatIds ?? []);
   const savedExcludedChatsKey = JSON.stringify(current?.excludedChatIds ?? []);
+  const savedFinalOnlyOriginChatsKey = JSON.stringify(current?.finalOnlyOriginChats ?? []);
   const savedInlineTickets = String(current?.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets);
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
@@ -14173,6 +14249,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [defaultWorkerAppId, setDefaultWorkerAppId] = useState(savedWorkerApp);
   const [globalChatIds, setGlobalChatIds] = useState<string[]>(() => current?.globalChatIds ?? []);
   const [excludedChatIds, setExcludedChatIds] = useState<string[]>(() => current?.excludedChatIds ?? []);
+  const [finalOnlyOriginChats, setFinalOnlyOriginChats] = useState<string[]>(() => current?.finalOnlyOriginChats ?? []);
   const [maxInlineTickets, setMaxInlineTickets] = useState(savedInlineTickets);
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
@@ -14186,6 +14263,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const workerBotPickerId = useId();
   const globalChatsPickerId = useId();
   const excludedChatsPickerId = useId();
+  const finalOnlyOriginChatsPickerId = useId();
 
   useEffect(() => {
     setRouterSessionMode(savedRouterMode);
@@ -14196,6 +14274,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setDefaultWorkerAppId(savedWorkerApp);
     setGlobalChatIds(JSON.parse(savedGlobalChatsKey) as string[]);
     setExcludedChatIds(JSON.parse(savedExcludedChatsKey) as string[]);
+    setFinalOnlyOriginChats(JSON.parse(savedFinalOnlyOriginChatsKey) as string[]);
     setMaxInlineTickets(savedInlineTickets);
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
@@ -14203,7 +14282,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
-    savedGlobalChatsKey, savedExcludedChatsKey, savedInlineTickets, savedMaxHandbacks,
+    savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
     savedStickyMs, savedRouterPrompt,
   ]);
 
@@ -14223,6 +14302,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   function buildPayload(): Record<string, unknown> {
     const cleanGlobalChats = [...new Set(globalChatIds.map(s => s.trim()).filter(Boolean))];
     const cleanExcludedChats = [...new Set(excludedChatIds.map(s => s.trim()).filter(Boolean))];
+    const cleanFinalOnlyOriginChats = [...new Set(finalOnlyOriginChats.map(s => s.trim()).filter(Boolean))];
     return {
       enabled: true,
       routerSessionMode,
@@ -14231,6 +14311,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       includeDm,
       ...(cleanGlobalChats.length > 0 ? { globalChatIds: cleanGlobalChats } : {}),
       ...(cleanExcludedChats.length > 0 ? { excludedChatIds: cleanExcludedChats } : {}),
+      ...(cleanFinalOnlyOriginChats.length > 0 ? { finalOnlyOriginChats: cleanFinalOnlyOriginChats } : {}),
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
@@ -14243,7 +14324,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const noRouterHome = '__superagent_auto_router_home__';
   const noWorkerChat = '__superagent_no_worker_chat__';
   const knownChatIds = new Set((chats ?? []).map(chat => chat.chatId));
-  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds].filter(id => id && !knownChatIds.has(id)))]
+  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds, ...finalOnlyOriginChats].filter(id => id && !knownChatIds.has(id)))]
     .map(chatId => ({ chatId }));
   const allGroupOptions = [...(chats ?? []), ...extraChatEntries];
   const routerHomeOptions = [{ chatId: noRouterHome, name: tr('botDefaults.superAgentRouterHomeAuto') }, ...allGroupOptions];
@@ -14405,6 +14486,23 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               emptyLabel={tr('botDefaults.stewardChatEmpty')}
               selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
               onChange={value => setExcludedChatIds(Array.isArray(value) ? value : [])}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentFinalOnlyChatsHelp')}>{tr('botDefaults.superAgentFinalOnlyChats')}</FieldTitle>
+            <SearchableGroupPicker
+              id={finalOnlyOriginChatsPickerId}
+              label={tr('botDefaults.superAgentFinalOnlyChats')}
+              groups={allGroupOptions}
+              value={finalOnlyOriginChats}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setFinalOnlyOriginChats(Array.isArray(value) ? value : [])}
             />
           </div>
 

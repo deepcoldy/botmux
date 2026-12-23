@@ -529,7 +529,8 @@ describe('restoreUsageLimitRuntimeState', () => {
     expect(ds.usageLimit.retryReady).toBe(true);
     expect(persistStreamCardStateMock).toHaveBeenCalledWith(ds);
     expect(buildStreamingCard).toHaveBeenCalledWith(
-      SESSION_ID,
+      // 首参为 { sessionId, historyUrl } 包装；本夹具开关关，historyUrl 为 undefined。
+      expect.objectContaining({ sessionId: SESSION_ID }),
       'om_root',
       '',
       't',

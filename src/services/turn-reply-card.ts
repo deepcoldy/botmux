@@ -223,6 +223,11 @@ export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>):
   return ['completed', 'failed', 'cancelled', 'ambiguous', 'superseded'].includes(record.phase);
 }
 
+/** Task-progress boundary of this card's own turn; admission time until it starts. */
+export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'startedAtMs' | 'createdAtMs'>): number {
+  return record.startedAtMs ?? record.createdAtMs;
+}
+
 export interface TurnReplyCardTransport {
   render(record: TurnReplyCardRecord): string;
   /** Daemon recovery reads the current broker snapshot while holding the store write lock. */

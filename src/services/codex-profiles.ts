@@ -1,6 +1,6 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { opendir } from 'node:fs/promises';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -144,34 +144,67 @@ export async function probeCodexProfileCapability(cfg: ProfileLaunch, frozenHome
 }
 const MAX_FILE_BYTES = 256 * 1024;
 /** No symlinks, no devices/FIFOs, bounded reads, and never expose parser error snippets. */
-function readToml(home: string, name: string): Record<string, unknown> {
+function readProfileFile(home: string, name: string, limit: number, excludeLogin = false): Buffer {
   if (realpathSync(home) !== home) fail('home_changed');
   const directory = lstatSync(home);
   const file = join(home, name);
   const before = lstatSync(file);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) fail('unsafe_file');
-  if (before.size > MAX_FILE_BYTES) fail('file_too_large');
+  if (before.size > limit) fail('file_too_large');
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.ino !== before.ino || stat.dev !== before.dev || stat.size > MAX_FILE_BYTES) fail('file_changed');
-    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    if (!stat.isFile() || stat.ino !== before.ino || stat.dev !== before.dev || stat.size > limit) fail('file_changed');
+    if (excludeLogin) {
+      // An absent login is valid. A login symlink must resolve, and its target
+      // must not be the catalog we opened, even under a different name.
+      const loginPath = join(home, 'auth.json');
+      const entry = lstatSync(loginPath, { throwIfNoEntry: false });
+      const login = entry?.isSymbolicLink() ? statSync(loginPath) : entry;
+      if (login && stat.dev === login.dev && stat.ino === login.ino) fail('invalid_catalog');
+    }
+    const buffer = Buffer.alloc(stat.size + 1);
     let size = 0;
     while (size < buffer.length) {
       const n = readSync(fd, buffer, size, buffer.length - size, null);
       if (!n) break;
       size += n;
     }
-    if (size > MAX_FILE_BYTES) fail('file_too_large');
+    if (size !== stat.size) fail('file_changed');
     const after = lstatSync(file);
     const directoryAfter = lstatSync(home);
     if (fstatSync(fd).mtimeMs !== stat.mtimeMs || after.ino !== stat.ino || after.dev !== stat.dev
         || after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) fail('file_changed');
     if (directoryAfter.ino !== directory.ino || directoryAfter.dev !== directory.dev
         || realpathSync(home) !== home) fail('home_changed');
-    try { return parse(buffer.subarray(0, size).toString('utf8')); } catch { return fail('invalid_toml'); }
+    return buffer.subarray(0, size);
   } finally { closeSync(fd); }
 }
+function readToml(home: string, name: string): Record<string, unknown> {
+  const source = readProfileFile(home, name, MAX_FILE_BYTES);
+  try { return parse(source.toString('utf8')); } catch { return fail('invalid_toml'); }
+}
+
+/** A file profile and its optional adjacent catalog, with the scanner's file protections. */
+export function readCodexFileProfile(cfg: ProfileLaunch, name: string) {
+  if (!normalizeCodexProfile(name)) return fail('invalid_name');
+  assertCodexProfileRuntime(cfg);
+  const source = resolveCodexProfileHome(cfg);
+  const home = safeHome(source);
+  const config = readToml(home, `${name}.config.toml`);
+  const path = config.model_catalog_json;
+  let catalog: Buffer | undefined;
+  if (path !== undefined) {
+    if (typeof path !== 'string' || ![source, home].includes(dirname(resolve(source, path)))
+        || !path.endsWith('.json') || basename(path).toLowerCase() === 'auth.json') return fail('invalid_catalog');
+    catalog = readProfileFile(home, basename(path), 8 * 1024 * 1024, true);
+    try {
+      if (!Array.isArray(JSON.parse(catalog.toString('utf8'))?.models)) return fail('invalid_catalog');
+    } catch { return fail('invalid_catalog'); }
+  }
+  return { home, config, catalog };
+}
+
 function safeHome(home: string): string {
   const stat = lstatSync(home);
   if (!stat.isDirectory() || stat.isSymbolicLink()) fail('unsafe_home');

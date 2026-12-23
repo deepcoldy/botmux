@@ -47,12 +47,23 @@ export function normalizeCardUsageQuota(value: unknown): StatuslineQuota | undef
 }
 
 /** cardFooterExtension 段：只收非空字符串，段数与长度按 daemon 侧上限再截一次。 */
-function normalizeExtensionSegments(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
+function normalizeExtensionSegments(value: unknown): string[] | undefined {  if (!Array.isArray(value)) return undefined;
   const out = value
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0 && [...v].length <= MAX_SEGMENT_CHARS)
     .slice(0, MAX_SEGMENTS);
   return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Whether a raw daemon `/usage` payload explicitly carried the
+ * `extensionSegments` key (including an empty array). The normalizer drops empty
+ * arrays, so this inspects the raw payload: when the daemon spoke, its segments
+ * are authoritative and a warm CLI-side producer cache must not overwrite them.
+ * Only a missing key means a legacy daemon and the CLI may enrich locally.
+ */
+export function daemonUsageHasExtensionField(rawUsage: unknown): boolean {
+  return !!rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage)
+    && Object.prototype.hasOwnProperty.call(rawUsage, 'extensionSegments');
 }
 
 /** 会话累计费用段：仅收合法币种（usd | cny）与正有限金额。 */
