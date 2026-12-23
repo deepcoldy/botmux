@@ -359,29 +359,35 @@ const PI_VALUE_OPTIONS = new Set([
  *  only, so boolean clusters like `-nt`/`-ne` are not mistaken for `-n`. */
 const PI_SHORT_VALUE_OPTIONS = new Set(['n', 't', 'xt']);
 
-/** oh-my-pi's LONG value options (from `omp --help`). OMP is a distinct CLI
- *  with its own arity: notably `--cwd`, `--plugin-dir`, and `-r/--resume` take a
- *  value (Pi's `--resume` is boolean and Pi has no `--cwd`/`--plugin-dir`).
- *  Most OMP options use `--opt=<value>`, but the bare `--opt <value>` form is
- *  also accepted for these, so the scanner must skip the following token. */
+/** oh-my-pi's REQUIRED-value long options. This mirrors the authoritative
+ *  `STRING_SETTERS` keys in @oh-my-pi/pi-coding-agent v18.10.1
+ *  `src/cli/flag-tables.ts` (whose parseArgs consumes the separate successor
+ *  unconditionally, even if flag-looking) PLUS the hardcoded `--profile` /
+ *  `--alias` branches in args.ts. `--extension`/`--hook` are code-loaders and
+ *  are extracted first; they are omitted here. `--plan` is a plain STRING_SETTER
+ *  in the launch parser (consumes a flag-looking successor too); the
+ *  EXTENSION_SHADOWABLE special case only affects the bootstrap/subcommand
+ *  helper, not parseArgs. Keep this set in sync when OMP is upgraded. */
 const OMP_VALUE_OPTIONS = new Set([
-  'model', 'smol', 'slow', 'plan', 'goal', 'prewalk-into', 'plan-yolo-into',
-  'provider', 'api-key', 'system-prompt', 'system-prompt-template',
-  'append-system-prompt', 'profile', 'alias', 'cwd', 'mode', 'config', 'add-dir',
-  'resume', 'session-dir', 'models', 'tools', 'thinking', 'service-tier', 'hook',
-  'skills', 'export', 'max-time', 'approval-mode', 'plugin-dir',
-]);
+  '--cwd', '--config', '--add-dir', '--mode', '--fork', '--provider', '--model',
+  '--smol', '--slow', '--goal', '--plan', '--prewalk-into', '--plan-yolo-into',
+  '--max-time', '--service-tier', '--api-key', '--system-prompt',
+  '--system-prompt-template', '--append-system-prompt', '--provider-session-id',
+  '--prompt-cache-key', '--session-dir', '--models', '--tools', '--thinking',
+  '--export', '--trusted-extension', '--plugin-dir', '--skills', '--approval-mode',
+  // Hardcoded unconditional value branches in parseArgs:
+  '--profile', '--alias',
+].map((f) => f.slice(2)));
 
-/** OMP short REQUIRED-value options. `-r/--resume` is optional-value and handled
- *  separately via OMP_OPTIONAL_VALUE_SHORT; `-e` is handled as a code loader. */
-const OMP_SHORT_VALUE_OPTIONS = new Set<string>([]);
-
-/** OMP options whose value is OPTIONAL. `--resume`/`-r` takes an id/path but
- *  with no value it means "open the picker"; the real parser does NOT consume a
- *  following flag-looking token (one starting with `-`) as its value, so a
- *  subsequent `--extension=…` / `--extension …` is parsed as its own flag. */
-const OMP_OPTIONAL_VALUE_LONG = new Set(['resume']);
+/** OMP options whose value is OPTIONAL. `--resume`/`-r`/`--session` take an
+ *  id/path but with no value mean "open the picker"; the real parser does NOT
+ *  consume a following flag-looking token (it sets the value to undefined and
+ *  continues). Per flag-tables OPTIONAL_FLAGS. */
+const OMP_OPTIONAL_VALUE_LONG = new Set(['resume', 'session']);
 const OMP_OPTIONAL_VALUE_SHORT = new Set(['r']);
+/** OMP has no REQUIRED short value options: `-e` is a code-loader (handled
+ *  separately) and `-r` is optional-value (above). */
+const OMP_SHORT_VALUE_OPTIONS = new Set<string>();
 
 /** Code-loading long flags that must be extracted (not merely arity-skipped).
  *  `--extension` is common to Pi and OMP; OMP additionally loads `--hook`

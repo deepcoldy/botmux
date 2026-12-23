@@ -3507,6 +3507,27 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--hook', './x.mjs'], { flavor: 'pi' })).toEqual([]);
   });
 
+  it('does not mistake a required option literal value for a OMP --hook loader', () => {
+    // Real OMP parseArgs treats the --hook=... token as the preceding required
+    // option's literal value (hooks=[]). The extractor must skip it and not
+    // reject the launch.
+    const literalCases = [
+      ['--prompt-cache-key', '--hook=cache-key'],
+      ['--provider-session-id', '--hook=cache-key'],
+      ['--fork', '--hook=fork-id'],
+      ['--prompt-cache-key', '--hook', 'cache-key'],
+    ];
+    for (const argv of literalCases) {
+      expect(extractAllPiExtensionArgvPaths(argv, { flavor: 'omp' })).toEqual([]);
+      expect(resolveVerifiedPiExtensionRoots(argv, { flavor: 'omp' })).toEqual([]);
+    }
+    // Negative control: a DIRECT --hook is still a real code loader and rejected.
+    expect(() => resolveVerifiedPiExtensionRoots(['--hook', './evil.mjs'], { flavor: 'omp' }))
+      .toThrow(/Unsupported --extension\/--hook/);
+    expect(() => resolveVerifiedPiExtensionRoots(['--hook=./evil.mjs'], { flavor: 'omp' }))
+      .toThrow(/Unsupported --extension\/--hook/);
+  });
+
   it('does not accept a RELATIVE bundled-source extension path (worker vs child cwd differ)', () => {
     // A relative path that resolves against the worker cwd to the bundled source
     // must not be auto-accepted: the Pi child resolves it against cfg.workingDir.
