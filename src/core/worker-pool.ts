@@ -14256,10 +14256,34 @@ export function requestSessionRestart(
       if (!restartCwd || existsSync(restartCwd)) {
         destroyLivePaneBeforeRestart(ds);
       }
-      forkWorker(ds, '', {
+      let forkRejected = false;
+      let forkSettledSync = false;
+      const forked = forkWorker(ds, '', {
         resume: ds.hasHistory,
         restartAttemptId: attemptId,
+      }, {
+        // We only observe admission to settle the restart coordinator. Passing
+        // our own onAdmission otherwise makes forkWorker treat the caller as
+        // owning settlement and skip settleResumeImportWithoutCallback, leaving a
+        // pending managed resume-import unrolled-back on a rejected restart.
+        preserveResumeImportSettlement: true,
+        onAdmission: outcome => {
+          if (outcome !== 'rejected') return;
+          forkRejected = true;
+          if (forkSettledSync) {
+            restartCoordinator.resolve(ds.session.sessionId, attemptId, 'failed');
+          }
+        },
       });
+      forkSettledSync = true;
+      // forkWorker's contract is boolean; an explicit `false` is the rejection
+      // signal. Compare against `false` (not a truthiness check) so loose test
+      // doubles that default to `undefined` do not read as a real rejection.
+      if (forkRejected || forked === false) {
+        throw new Error(forkRejected
+          ? 'Execution capacity fork rejected during restart'
+          : 'Failed to fork worker during restart');
+      }
     } catch (error) {
       handleRestartStartFailure(error);
       pendingRestartTraeHome.delete(attemptId);
