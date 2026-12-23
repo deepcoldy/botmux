@@ -134,7 +134,7 @@ describe('progress-only group context', () => {
   });
 
   it.each([{ incomplete: true, body: '' }, { incomplete: false, body: 'undelivered' }])(
-    'does not advance contradictory empty snapshots on a receipt without dispatch: %o', async snapshot => {
+    'rejects contradictory verifiedEmpty snapshots on a receipt without dispatch: %o', async snapshot => {
       await establish();
       const binding = { ...room, sessionId: 'session', turnId: 'om_1', workerGeneration: 1,
         epoch: groupContextEpoch('session', 'native', 'codex', 'om_1') };
@@ -142,8 +142,32 @@ describe('progress-only group context', () => {
         progress: { scope: key.scope, generation: readGroupProgress(dataDir, key)!.generation, advance: true,
           verifiedEmpty: true, base: { id: 'om_0', time: start }, time: start + 1 } });
       groupContextForPrompt(binding);
-      expect(confirmNativeGroupContextTurn({ ...binding, nativeSessionId: 'native', cliId: 'codex' })).toBe(true);
+      // A contradictory "empty" snapshot fails closed: the receipt is not
+      // accepted and the progress cursor must not advance.
+      expect(confirmNativeGroupContextTurn({ ...binding, nativeSessionId: 'native', cliId: 'codex' })).toBe(false);
       expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+    });
+
+  it('rejects a verifiedEmpty snapshot that still carries sequences', async () => {
+    await establish();
+    const binding = { ...room, sessionId: 'session', turnId: 'om_9', workerGeneration: 1,
+      epoch: groupContextEpoch('session', 'native', 'codex', 'om_9') };
+    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [1], throughSeq: 1, incomplete: false,
+      progress: { scope: key.scope, generation: readGroupProgress(dataDir, key)!.generation, advance: true,
+        verifiedEmpty: true, base: { id: 'om_0', time: start }, time: start + 9 } });
+    expect(confirmNativeGroupContextTurn({ ...binding, nativeSessionId: 'native', cliId: 'codex' })).toBe(false);
+    expect(readGroupProgress(dataDir, key)?.confirmed_id).toBe('om_0');
+  });
+
+  it.each(['false', 1, 'true '])(
+    'rejects a non-boolean verifiedEmpty marker at write/parse: %p', async marker => {
+      await establish();
+      const dir = dataDir;
+      const bad = { appId: room.appId, chatId: room.chatId, turnId: 'om_bad', createdAt: Date.now(),
+        epoch: groupContextEpoch('session', 'native', 'codex', 'om_bad'),
+        body: '', includedSeqs: [], throughSeq: 0, incomplete: false,
+        progress: { scope: key.scope, generation: 'G', advance: true, verifiedEmpty: marker } };
+      expect(() => writePreparedGroupContext(bad as never, dir)).toThrow(/verifiedEmpty/);
     });
 
   it('requires an actual worker reservation before accepting a silent terminal receipt', async () => {
@@ -172,10 +196,27 @@ describe('progress-only group context', () => {
     expect(commitGroupContextDispatchIntoPayload(payload, empty.binding)).toBeUndefined();
     expect(payload.content).toBe(question);
     expect(JSON.stringify(payload.codexAppInput)).not.toContain(stale);
+    // A bare/hook system block also lacks a <user_message> envelope; the reserved
+    // system tag is still cleaned while surrounding prose is preserved.
     const bridge = { content: `请解释 ${stale} 的含义` };
-    const original = bridge.content;
     expect(commitGroupContextDispatchIntoPayload(bridge, empty.binding)).toBeUndefined();
-    expect(bridge.content).toBe(original);
+    expect(bridge.content).not.toContain('<shared_group_context>');
+    expect(bridge.content).toContain('请解释');
+    expect(bridge.content).toContain('的含义');
+  });
+
+  it('cleans a stale bare/hook system progress block that has no user_message wrapper', async () => {
+    await establish();
+    network.list.mockResolvedValueOnce([message(0), message(1)]);
+    const empty = await prepare(1);
+    const staleSystem = '<shared_group_context>本群顶层新增 3 条，最早 12:00。可按需查阅本群原文。</shared_group_context>';
+    // Mirrors buildFollowUpBlocks hook/bare output: groupHistory joined without
+    // a <user_message> envelope.
+    const payload = { content: `${staleSystem}\n继续处理` };
+    expect(commitGroupContextDispatchIntoPayload(payload, empty.binding)).toBeUndefined();
+    expect(payload.content).not.toContain('shared_group_context');
+    expect(payload.content).not.toContain('新增 3 条');
+    expect(payload.content).toContain('继续处理');
   });
 
   it('offers lookup without injecting or caching bodies and revokes pending receipts on disable', async () => {

@@ -22,6 +22,14 @@ export interface ProgressSnapshot {
   time: number;
 }
 
+/** Strict runtime check for the verifiedEmpty marker. Rows come from JSON, so a
+ *  malformed/legacy value may be the string "false" or another truthy value; only
+ *  the boolean true denotes a legitimate verified-empty interval. */
+export function isVerifiedEmptyMarker(progress: unknown): boolean {
+  return !!progress && typeof progress === 'object'
+    && (progress as { verifiedEmpty?: unknown }).verifiedEmpty === true;
+}
+
 interface ProgressRow {
   generation: string;
   gen_seq: number;
