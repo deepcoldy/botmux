@@ -77,6 +77,7 @@ import { freezeCodexCleanupLaunch } from './core/codex-cleanup-launch.js';
 import { FROZEN_NETWORK_POLICY_HINT, hostDnsServers, mergeProtectedHttpEgressNetworkPolicy, networkPolicySupportError, protectedHttpEgressCliSupportError } from './core/sandbox-network-policy.js';
 import { networkProxyLaunchError } from './core/sandbox-network-proxy.js';
 import {
+  PROTECTED_MCP_SECRET_FD_ENV,
   protectedMcpContainmentActive,
   protectedMcpHomeDenyPaths,
   protectedMcpHomePaths,
@@ -51399,6 +51400,16 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = sandboxMode !== 'off';
+  if (cliAdapter.executesOutsideWorker) {
+    // Provisioning always supplies a policy with the internal FD redaction.
+    const mcp = cfg.protectedMcpPolicy;
+    const hasProtectedMcp = mcp && (mcp.capabilities.length > 0 || mcp.protectedHomePaths.length > 0
+      || mcp.redactEnv.some(key => key !== PROTECTED_MCP_SECRET_FD_ENV));
+    if (sandboxRequested || cfg.readIsolation || hasProtectedMcp || cfg.protectedHttpEgressPolicy
+      || cfg.bytedcliContainment || runtimePlugin || cfg.envPolicy?.mode === 'strict') {
+      throw new Error(`${cliAdapter.id} cannot enforce the worker's execution isolation in its external host`);
+    }
+  }
   if (runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)) {
     // Two execution layers around one CLI conflict (mounts, env, process
     // tree). Refuse rather than silently drop either isolation.
@@ -64516,7 +64527,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
+  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {

@@ -37,6 +37,7 @@ import { createKiroCliAdapter } from './kiro-cli.js';
 import { createRiffAdapter } from './riff.js';
 import { createReasonixAdapter } from './reasonix.js';
 import { createDshAdapter } from './dsh.js';
+import { createDshWebAdapter } from './dsh-web.js';
 import { createDshTuiAdapter } from './dsh-tui.js';
 import { createMojoAdapter } from './mojo.js';
 import { createMinimaxAdapter } from './minimax.js';
@@ -96,6 +97,7 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   // The adapter itself launches a bundled Node runner; `dsh` (the CLI) is
   // its real second-stage dependency.
   dsh: 'dsh',
+  'dsh-web': undefined,
   // PTY-driven TUI variant of dsh. Selected via the bot's dshRuntime='tui'
   // toggle, not directly from the CLI dropdown (absent from CLI_ID_CHOICES).
   'dsh-tui': 'dsh-tui',
@@ -185,6 +187,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   reasonix: [],
   dsh: [],
   'dsh-tui': [],
+  'dsh-web': [],
   mojo: [],
   minimax: [],
   'remote-runner': [],
@@ -452,8 +455,20 @@ export function resolveEffectiveCliId(
   return (cliId === 'dsh' && dshRuntime === 'tui' ? 'dsh-tui' : cliId) as CliId;
 }
 
+const nativeSessionWebAdapters = new Map<string, () => CliAdapter>([['dsh-web', createDshWebAdapter]]);
+
+export function hasNativeSessionWeb(cliId: string | undefined): boolean {
+  return !!cliId && nativeSessionWebAdapters.has(cliId.toLowerCase());
+}
+
+export function nativeSessionWebAdapter(cliId: string | undefined): CliAdapter | undefined {
+  return cliId ? nativeSessionWebAdapters.get(cliId.toLowerCase())?.() : undefined;
+}
+
 /** Synchronous version for use in worker process. */
 export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): CliAdapter {
+  const nativeWeb = nativeSessionWebAdapter(id);
+  if (nativeWeb) return nativeWeb;
   switch (id.toLowerCase() as CliId) {
     case 'claude-code': return createClaudeCodeAdapter(pathOverride, opts?.configDir || undefined);
     case 'seed': return createSeedAdapter(pathOverride);

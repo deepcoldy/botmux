@@ -5825,6 +5825,20 @@ const server = createServer(async (req, res) => {
         return dashboardControlJson(res, 400, { ok: false, error: terminalControlMatch.error });
       }
       const sessionId = terminalControlMatch.sessionId;
+      const nativeTarget = url.searchParams.get('target') === 'native';
+      const nativeRow = aggregator.getSession(sessionId)?.nativeSessionWeb === true;
+      if (nativeTarget || nativeRow) {
+        if (req.method !== 'POST' || terminalControlMatch.action !== 'takeover') {
+          return dashboardControlJson(res, 409, { ok: false, error: 'terminal_external_only' });
+        }
+        if (requestIdentity.terminalCapability === 'readonly') {
+          return dashboardControlJson(res, 403, { ok: false, error: 'terminal_operation_forbidden' });
+        }
+        const owner = aggregator.ownerOf(sessionId);
+        if (!owner) return dashboardControlJson(res, 404, { ok: false, error: 'unknown_session' });
+        const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sessionId)}/write-link?target=native`, { method: 'GET' });
+        return dashboardControlJson(res, upstream.status, await upstream.json());
+      }
       const availability = terminalControlAvailability(sessionId);
       if (!availability.ok) {
         return dashboardControlJson(res, availability.status, { ok: false, error: availability.error });
@@ -8830,7 +8844,8 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/write-link`, { method: 'GET' });
+      const target = url.searchParams.get('target') === 'preferred' ? '?target=preferred' : '';
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/write-link${target}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
       return;
