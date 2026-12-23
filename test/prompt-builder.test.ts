@@ -128,11 +128,12 @@ vi.mock('../src/core/worker-pool.js', () => ({
 
 import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
 import { getActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { updateSession } from '../src/services/session-store.js';
 import { validateMentionDecision } from '../src/services/send-policy.js';
 import { config } from '../src/config.js';
 import { buildExternalEventApplicationContext, buildExternalEventCodexAppContexts, buildExternalEventDataContext, buildExternalEventVisibleText, buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
-import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
+import { setBotLookup, setDefaultLocale, setPromptOverrideResolver, t } from '../src/i18n/index.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { BOTMUX_SHELL_HINTS, buildBotmuxShellHints, buildBotmuxSystemPromptText, feishuReplyPresentationGuidance, needsFollowUpSessionIdMarker } from '../src/adapters/cli/shared-hints.js';
 import { defaultReplyDeliveryFor } from '../src/core/reply-delivery.js';
@@ -2412,6 +2413,8 @@ describe('dsh official runner reminder parity with codex-app', () => {
     mockBotConfig.replyDelivery = 'send';
     mockGetSession.mockReset();
     vi.mocked(getActiveSessionsRegistry).mockReturnValue(undefined);
+    setPromptOverrideResolver(undefined);
+    vi.mocked(updateSession).mockReset();
   });
 
   const followOpts = (extra: Record<string, unknown> = {}) => ({
@@ -2634,8 +2637,8 @@ describe('dsh official runner reminder parity with codex-app', () => {
     mockBotConfig.dshRuntime = 'official';
     const attachments = [{ type: 'image' as const, path: '/tmp/dsh-replay.png', name: 'dsh-replay.png' }];
     const quotedContext = [
-      '<related_topics>', '<whiteboard id="quoted">', wbTranscriptTail, '</whiteboard>',
-      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '</related_topics>',
+      '<related_topics>', `<botmux_reminder>${runnerReminder}</botmux_reminder>`,
+      '<whiteboard id="quoted">', wbTranscriptTail, '</whiteboard>', '</related_topics>',
     ].join('\n');
     const built = buildFollowUpCliInput('恢复上一轮', SID, followOpts({
       whiteboardId: 'wb_dsh', attachments, displayText: '恢复上一轮', relatedTopics: quotedContext,
@@ -2732,5 +2735,119 @@ describe('dsh official runner reminder parity with codex-app', () => {
       session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
     } as unknown as DaemonSession;
     expect(prepareFollowUpReforkInput(ds, silent).content).not.toContain('<botmux_reminder>');
+  });
+
+  it('真实轮次无 whiteboard 时，嵌套引用的 reminder+whiteboard 不参与重绑', () => {
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const quotedContext = [
+      '<related_topics>', `<botmux_reminder>${runnerReminder}</botmux_reminder>`,
+      '<whiteboard id="quoted">', wbTranscriptTail, '</whiteboard>', '</related_topics>',
+    ].join('\n');
+    mockBotConfig.dshRuntime = 'official';
+    const input = buildFollowUpCliInput('真实轮次无白板', SID, followOpts({ relatedTopics: quotedContext }));
+    mockBotConfig.dshRuntime = 'tui';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    const prefix = cold.content.slice(0, cold.content.indexOf(quotedContext));
+    expect(prefix).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(prefix).not.toContain(runnerReminder);
+    expect(cold.content).toContain(quotedContext);
+  });
+
+  it('自定义 TUI reminder 缺少 response-kind 字样时仍按持久化来源重绑 official', () => {
+    const customTui = 'CUSTOM_TUI_DELIVERY BOTMUX_NOTHING_TO_SEND';
+    setPromptOverrideResolver((key, locale) => locale === 'zh' && key === 'ai.followup.reminder' ? customTui : undefined);
+    mockBotConfig.dshRuntime = 'tui';
+    const input = buildFollowUpCliInput('自定义 TUI 契约', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    expect(input.content).toContain(customTui);
+    expect(input.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: customTui });
+    mockBotConfig.dshRuntime = 'official';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    expect(cold.content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(cold.content).not.toContain(customTui);
+    expect(cold.content).toContain(wbTranscriptTail);
+    expect(cold.dshFollowUpDelivery).toMatchObject({ runtime: 'official', reminder: runnerReminder });
+  });
+
+  it('旧自定义 TUI 文案已下线且无白板旁证时仍按 provenance 重绑', () => {
+    const oldCustomTui = 'RETIRED_TUI_CUSTOM BOTMUX_NOTHING_TO_SEND';
+    setPromptOverrideResolver((key, locale) => locale === 'zh' && key === 'ai.followup.reminder' ? oldCustomTui : undefined);
+    mockBotConfig.dshRuntime = 'tui';
+    const input = buildFollowUpCliInput('无白板旧自定义', SID, followOpts());
+    setPromptOverrideResolver(undefined);
+    expect(input.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: oldCustomTui });
+    mockBotConfig.dshRuntime = 'official';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    expect(cold.content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(cold.content).not.toContain(oldCustomTui);
+  });
+
+  it('等待期间编辑多行自定义尾注后，仍按持久化原文精确重绑', () => {
+    const overrides: Record<string, string> = {
+      'ai.whiteboard.block_tail_transcript': 'OLD_CUSTOM_TRANSCRIPT_FIRST\nOLD_CUSTOM_TRANSCRIPT_SECOND',
+    };
+    setPromptOverrideResolver((key, locale) => locale === 'zh' ? overrides[key] : undefined);
+    mockBotConfig.dshRuntime = 'official';
+    const input = buildFollowUpCliInput('旧自定义尾注', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    expect(input.dshFollowUpDelivery?.whiteboardTail).toBe(overrides['ai.whiteboard.block_tail_transcript']);
+    overrides['ai.whiteboard.block_tail_transcript'] = 'NEW_CUSTOM_TRANSCRIPT_TAIL';
+    overrides['ai.whiteboard.block_tail_send'] = 'NEW_CUSTOM_SEND_TAIL';
+    mockBotConfig.dshRuntime = 'tui';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    expect(cold.content).toContain('NEW_CUSTOM_SEND_TAIL');
+    expect(cold.content).not.toContain('OLD_CUSTOM_TRANSCRIPT_FIRST');
+    expect(cold.content).not.toContain('OLD_CUSTOM_TRANSCRIPT_SECOND');
+    expect(cold.dshFollowUpDelivery?.whiteboardTail).toBe('NEW_CUSTOM_SEND_TAIL');
+  });
+
+  it('official-target 持久化写失败会回滚所有引用，随后重试可成功落盘', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    const live = buildFollowUpCliInput('写失败重试', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const tuiCold = prepareFollowUpReforkInput(ds, live);
+    const tailEntry = {
+      id: 'tail-retry', order: 1, userPrompt: '写失败重试', cliInput: tuiCold, turnId: 'turn-retry',
+    };
+    ds.lastCliInput = tuiCold.content;
+    ds.session.lastCliInput = tuiCold.content;
+    ds.session.queuedActivationInput = tuiCold;
+    ds.session.queuedActivationTail = [tailEntry];
+    mockBotConfig.dshRuntime = 'official';
+    vi.mocked(updateSession).mockImplementationOnce(() => { throw new Error('ADVERSARIAL_STORE_DOWN'); });
+
+    expect(() => prepareFollowUpReforkInput(ds, tuiCold)).toThrow('ADVERSARIAL_STORE_DOWN');
+    expect(ds.lastCliInput).toBe(tuiCold.content);
+    expect(ds.session.lastCliInput).toBe(tuiCold.content);
+    expect(ds.session.queuedActivationInput).toBe(tuiCold);
+    expect(ds.session.queuedActivationTail[0]).toBe(tailEntry);
+    expect(tailEntry.cliInput).toBe(tuiCold);
+
+    const official = prepareFollowUpReforkInput(ds, tuiCold);
+    expect(vi.mocked(updateSession)).toHaveBeenCalledTimes(2);
+    expect(official.dshFollowUpDelivery?.runtime).toBe('official');
+    expect(ds.lastCliInput).toBe(official.content);
+    expect(ds.session.lastCliInput).toBe(official.content);
+    expect(ds.session.queuedActivationInput).toBe(official);
+    expect(tailEntry.cliInput).toBe(official);
   });
 });

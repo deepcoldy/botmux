@@ -228,6 +228,7 @@ vi.mock('../src/core/session-manager.js', async (importOriginal) => {
     ensureSessionWhiteboard: vi.fn(),
     persistStreamCardState: vi.fn(),
     prepareFollowUpReforkInput: actual.prepareFollowUpReforkInput,
+    rebindDshFollowUpDeliveryForRuntime: actual.rebindDshFollowUpDeliveryForRuntime,
   };
 });
 
@@ -8259,6 +8260,89 @@ describe('Codex App clean-input feature gate', () => {
         cliInput: expect.objectContaining({ content: original }),
       }),
     ]);
+  });
+
+  it('rebinds an official-source payload when the protected live worker already runs TUI', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true });
+    ds.initConfig = { cliId: 'dsh', dshRuntime: 'tui' } as any;
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const standardReminder = tr('ai.followup.reminder', undefined, 'zh');
+    const sendTail = tr('ai.whiteboard.block_tail_send', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', tr('ai.whiteboard.block_tail_transcript', undefined, 'zh'), '</whiteboard>', '',
+      '<user_message>', 'OFFICIAL_SOURCE_FOR_TUI_WORKER', '</user_message>',
+    ].join('\n');
+    Object.assign(ds.session, {
+      cliId: 'dsh', queuedActivationPending: true, queuedActivationToken: 'opening-token',
+      queuedActivationInput: { content: 'OPENING_N' }, queuedActivationTurnId: 'turn-opening',
+    });
+
+    forkWorker(ds, { content: original, isFollowUp: true }, { resume: true, turnId: 'turn-tui-follower' });
+
+    const staged = ds.session.queuedActivationTail?.[0]?.cliInput;
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(staged?.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(staged?.content).toContain(sendTail);
+    expect(staged?.content).not.toContain(runnerReminder);
+    expect(staged?.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: standardReminder });
+  });
+
+  it('rebinds a persisted official tail during promotion into the live TUI worker', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, hasHistory: true });
+    ds.initConfig = { cliId: 'dsh', dshRuntime: 'tui' } as any;
+    ds.session.cliId = 'dsh';
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const standardReminder = tr('ai.followup.reminder', undefined, 'zh');
+    const transcriptTail = tr('ai.whiteboard.block_tail_transcript', undefined, 'zh');
+    const sendTail = tr('ai.whiteboard.block_tail_send', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', transcriptTail, '</whiteboard>', '',
+      '<user_message>', 'PERSISTED_OFFICIAL_TAIL', '</user_message>',
+    ].join('\n');
+    const tailEntry = {
+      id: 'tail-dsh-tui', order: 1, userPrompt: original, turnId: 'turn-dsh-tail',
+      cliInput: {
+        content: original, isFollowUp: true as const,
+        dshFollowUpDelivery: { runtime: 'official' as const, reminder: runnerReminder, whiteboardTail: transcriptTail },
+      },
+    };
+    ds.session.queuedActivationTail = [tailEntry];
+
+    expect(promoteQueuedActivationTail(ds)).toBe(true);
+
+    const sent = vi.mocked(worker.send).mock.calls.at(-1)?.[0];
+    expect(sent).toMatchObject({ type: 'message', turnId: 'turn-dsh-tail' });
+    expect(sent.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(sent.content).toContain(sendTail);
+    expect(sent.content).not.toContain(runnerReminder);
+    expect(ds.session.queuedActivationInput?.content).toBe(sent.content);
+    expect(ds.session.queuedActivationInput?.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: standardReminder });
+    expect(tailEntry.cliInput.content).toBe(original);
+  });
+
+  it('preserves non-dsh declaration compensation on protected double-fork tails', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true });
+    Object.assign(ds.session, {
+      cliId: 'codex', queuedActivationPending: true, queuedActivationToken: 'opening-token',
+      queuedActivationInput: { content: 'OPENING_N' }, queuedActivationTurnId: 'turn-opening',
+    });
+    const original = '<user_message>\nCODEX_DOUBLE_FORK_DECLARATIONS\n</user_message>';
+
+    forkWorker(ds, { content: original, isFollowUp: true }, { resume: true, turnId: 'turn-codex-follower' });
+
+    const staged = ds.session.queuedActivationTail?.[0]?.cliInput.content;
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(staged).toContain(`<session_id>${ds.session.sessionId}</session_id>`);
+    expect(staged).toContain('<botmux_formatting>');
+    expect(staged).toContain(original);
   });
 
   it('rejects a gated non-Codex double-fork when exact-tail persistence fails', () => {

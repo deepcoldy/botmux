@@ -3794,7 +3794,8 @@ export function buildFollowUpCliInput(
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  return { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true };
+  const input = { ...buildFollowUpCliInputUnmarked(content, sessionId, opts), isFollowUp: true as const };
+  return stampDshFollowUpDelivery(input, sessionId, opts);
 }
 
 /**
@@ -4003,73 +4004,177 @@ function insertReforkDeclarations(content: string, declarations: readonly string
   return `${rendered}\n\n${content}`;
 }
 
-/**
- * Rebind only the transport-owned parts of a persisted dsh follow-up when the
- * cold fork will run the other runtime. Ordinary delivery reminders carry the
- * silence sentinel; an adjacent whiteboard disambiguates the real block from
- * quoted context. No-transport/duty reminders deliberately carry neither that
- * token nor `--response-kind final`, so special and omit-reminder turns stay exact.
- * Everything from `<user_message>` onward is outside the rewrite boundary.
- */
-function rebindDshFollowUpDeliveryForRefork(
+type PromptXmlBlock = {
+  name: string;
+  start: number;
+  end: number;
+  inner: string;
+};
+
+/** Parse only top-level XML blocks in the generated prompt header. Nested
+ * role/summary/related-topic examples are data, never delivery-contract blocks. */
+function topLevelPromptXmlBlocks(header: string): PromptXmlBlock[] | undefined {
+  const blocks: PromptXmlBlock[] = [];
+  const stack: Array<{ name: string; start: number; innerStart: number }> = [];
+  const tagPattern = /<(\/?)([A-Za-z_][\w-]*)(?:\s[^<>]*?)?(\/?)>/g;
+  for (const match of header.matchAll(tagPattern)) {
+    const [, closingSlash, name, selfClosingSlash] = match;
+    if (closingSlash) {
+      const open = stack.pop();
+      if (!open || open.name !== name) return undefined;
+      if (stack.length === 0) {
+        blocks.push({
+          name, start: open.start, end: match.index! + match[0].length,
+          inner: header.slice(open.innerStart, match.index),
+        });
+      }
+    } else if (!selfClosingSlash) {
+      stack.push({ name, start: match.index!, innerStart: match.index! + match[0].length });
+    }
+  }
+  return stack.length === 0 ? blocks : undefined;
+}
+
+function dshWhiteboardTailCandidates(locale: Locale): Array<{ tail: string; runtime: 'official' | 'tui' }> {
+  const locales: Locale[] = [...new Set([locale, 'zh' as const, 'en' as const])];
+  return locales.flatMap(item => [
+    { tail: t('ai.whiteboard.block_tail_send', undefined, item), runtime: 'tui' as const },
+    { tail: t('ai.whiteboard.block_tail_transcript', undefined, item), runtime: 'official' as const },
+  ]);
+}
+
+function matchingDshWhiteboardTail(
+  block: string,
+  locale: Locale,
+): { tail: string; runtime: 'official' | 'tui' } | undefined {
+  const closing = '\n</whiteboard>';
+  return dshWhiteboardTailCandidates(locale).find(candidate =>
+    candidate.tail.length > 0 && block.endsWith(`${candidate.tail}${closing}`));
+}
+
+function captureDshFollowUpDelivery(
   content: string,
+  runtime: 'official' | 'tui',
+  locale: Locale,
+): CliTurnPayload['dshFollowUpDelivery'] | undefined {
+  const userEnvelopeAt = content.indexOf('<user_message>');
+  if (userEnvelopeAt < 0) return undefined;
+  const header = content.slice(0, userEnvelopeAt);
+  const blocks = topLevelPromptXmlBlocks(header);
+  if (!blocks) return undefined;
+  const reminders = blocks.filter(block => block.name === 'botmux_reminder'
+    && block.inner.includes('BOTMUX_NOTHING_TO_SEND'));
+  if (reminders.length !== 1) return undefined;
+  const reminder = reminders[0]!;
+  const whiteboard = blocks.find(block => block.name === 'whiteboard'
+    && block.start === reminder.end + 2 && header.slice(reminder.end, block.start) === '\n\n');
+  const whiteboardTail = whiteboard
+    ? matchingDshWhiteboardTail(header.slice(whiteboard.start, whiteboard.end), locale)?.tail
+    : undefined;
+  return { runtime, reminder: reminder.inner, ...(whiteboardTail ? { whiteboardTail } : {}) };
+}
+
+function stampDshFollowUpDelivery(
+  input: CliTurnPayload,
+  sessionId: string,
+  opts?: FollowUpOpts,
+): CliTurnPayload {
+  try {
+    const session = sessionStore.getSession(sessionId);
+    const cliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
+    if (cliId !== 'dsh') return input;
+    const liveRuntime = opts?.larkAppId ? getBot(opts.larkAppId).config.dshRuntime : undefined;
+    const runtime = (frozenSessionDshRuntime(sessionId) ?? liveRuntime) === 'tui' ? 'tui' : 'official';
+    const locale = opts?.locale ?? localeForBot(opts?.larkAppId);
+    const delivery = captureDshFollowUpDelivery(input.content, runtime, locale);
+    return delivery ? { ...input, dshFollowUpDelivery: delivery } : input;
+  } catch {
+    return input;
+  }
+}
+
+/** Pure whole-payload transform shared by cold-fork preparation and live queued
+ * activation promotion. Persistence/reference updates stay at those call sites. */
+export function rebindDshFollowUpDeliveryForRuntime(
+  input: CliTurnPayload,
   targetRuntime: 'official' | 'tui',
   locale: Locale,
-): string {
-  const userEnvelopeAt = content.indexOf('<user_message>');
-  if (userEnvelopeAt < 0) return content;
-  const header = content.slice(0, userEnvelopeAt);
-  const reminderPattern = /<botmux_reminder>([\s\S]*?)<\/botmux_reminder>/g;
-  const deliveryReminders = [...header.matchAll(reminderPattern)]
-    .filter(match => match[1]?.includes('BOTMUX_NOTHING_TO_SEND'));
-  const followedByWhiteboard = deliveryReminders.filter(match =>
-    header.slice(match.index! + match[0].length).startsWith('\n\n<whiteboard'));
-  const match = followedByWhiteboard.length === 1
-    ? followedByWhiteboard[0]!
-    : deliveryReminders.length === 1 ? deliveryReminders[0]! : undefined;
-  if (!match) return content;
-  const sourceRuntime = match[1]!.includes('--response-kind final') ? 'tui' : 'official';
-  if (sourceRuntime === targetRuntime) return content;
+): CliTurnPayload {
+  const userEnvelopeAt = input.content.indexOf('<user_message>');
+  if (userEnvelopeAt < 0) return input;
+  const header = input.content.slice(0, userEnvelopeAt);
+  const blocks = topLevelPromptXmlBlocks(header);
+  if (!blocks) return input;
+  const reminders = blocks.filter(block => block.name === 'botmux_reminder'
+    && block.inner.includes('BOTMUX_NOTHING_TO_SEND'));
+  if (reminders.length !== 1) return input;
+  const reminderBlock = reminders[0]!;
+  const whiteboard = blocks.find(block => block.name === 'whiteboard'
+    && block.start === reminderBlock.end + 2 && header.slice(reminderBlock.end, block.start) === '\n\n');
+  const provenance = input.dshFollowUpDelivery;
+  const whiteboardText = whiteboard ? header.slice(whiteboard.start, whiteboard.end) : undefined;
+  const matchedTail = whiteboardText ? matchingDshWhiteboardTail(whiteboardText, locale) : undefined;
+
+  let sourceRuntime = provenance?.runtime;
+  if (!sourceRuntime) {
+    const locales: Locale[] = [...new Set([locale, 'zh' as const, 'en' as const])];
+    if (locales.some(item => reminderBlock.inner === t('ai.followup.reminder_runner_auto', undefined, item))) {
+      sourceRuntime = 'official';
+    } else if (locales.some(item => [
+      'ai.followup.reminder', 'ai.followup.reminder_hook', 'ai.followup.reminder_no_resend',
+    ].some(key => reminderBlock.inner === t(key, undefined, item)))) {
+      sourceRuntime = 'tui';
+    } else if (reminderBlock.inner.includes('--response-kind final')) {
+      sourceRuntime = 'tui';
+    } else if (matchedTail) {
+      sourceRuntime = matchedTail.runtime;
+    } else {
+      return input;
+    }
+  }
+  if (sourceRuntime === targetRuntime) return input;
 
   const reminderKey = targetRuntime === 'official'
     ? 'ai.followup.reminder_runner_auto'
     : resolveConditionalLine('ai.followup.reminder_no_resend', config.noVisibleOutputHint)
       ? 'ai.followup.reminder_no_resend'
       : 'ai.followup.reminder';
-  const reminder = `<botmux_reminder>${t(reminderKey, undefined, locale)}</botmux_reminder>`;
-  const reminderAt = match.index!;
-  const reminderEnd = reminderAt + match[0].length;
-  let nextHeader = `${header.slice(0, reminderAt)}${reminder}${header.slice(reminderEnd)}`;
+  const reminderText = t(reminderKey, undefined, locale);
+  const reminder = `<botmux_reminder>${reminderText}</botmux_reminder>`;
+  const targetTail = t(targetRuntime === 'official'
+    ? 'ai.whiteboard.block_tail_transcript'
+    : 'ai.whiteboard.block_tail_send', undefined, locale);
+  let nextHeader = `${header.slice(0, reminderBlock.start)}${reminder}${header.slice(reminderBlock.end)}`;
+  let reboundWhiteboard = false;
 
-  // The real whiteboard immediately follows its delivery reminder. Restrict the
-  // tail rewrite to that adjacent block: role/summary/related-topic context may
-  // quote same-shaped examples and must stay byte-identical. Match complete
-  // rendered tails in current and fallback locales, including multiline overrides.
-  if (header.slice(reminderEnd).startsWith('\n\n<whiteboard')) {
-    const locales: Locale[] = [...new Set([locale, 'zh' as const, 'en' as const])];
-    const priorTails = new Set(locales.flatMap(item => [
-      t('ai.whiteboard.block_tail_send', undefined, item),
-      t('ai.whiteboard.block_tail_transcript', undefined, item),
-    ]));
-    const targetTail = t(targetRuntime === 'official'
-      ? 'ai.whiteboard.block_tail_transcript'
-      : 'ai.whiteboard.block_tail_send', undefined, locale);
-    const whiteboardAt = reminderEnd + 2;
-    const whiteboardCloseAt = header.indexOf('</whiteboard>', whiteboardAt);
-    if (whiteboardCloseAt >= 0) {
-      const whiteboardEnd = whiteboardCloseAt + '</whiteboard>'.length;
-      const block = header.slice(whiteboardAt, whiteboardEnd);
-      const closing = '\n</whiteboard>';
-      const bodyEnd = block.length - closing.length;
-      for (const priorTail of priorTails) {
-        if (!priorTail || !block.slice(0, bodyEnd).endsWith(priorTail)) continue;
-        const rebound = `${block.slice(0, bodyEnd - priorTail.length)}${targetTail}${closing}`;
-        nextHeader = `${header.slice(0, reminderAt)}${reminder}\n\n${rebound}${header.slice(whiteboardEnd)}`;
-        break;
-      }
+  if (whiteboard && whiteboardText) {
+    const closing = '\n</whiteboard>';
+    const priorTail = provenance?.whiteboardTail ?? matchedTail?.tail;
+    let rebound: string | undefined;
+    if (priorTail && whiteboardText.endsWith(`${priorTail}${closing}`)) {
+      rebound = `${whiteboardText.slice(0, whiteboardText.length - priorTail.length - closing.length)}${targetTail}${closing}`;
+    } else {
+      // Legacy payloads have no saved tail. Once the real top-level whiteboard
+      // is proven, its contract tail is the final structural line; new payloads
+      // use provenance above and therefore also support multiline custom tails.
+      const bodyEnd = whiteboardText.length - closing.length;
+      const tailLineAt = whiteboardText.lastIndexOf('\n', bodyEnd - 1);
+      if (tailLineAt >= 0) rebound = `${whiteboardText.slice(0, tailLineAt + 1)}${targetTail}${closing}`;
+    }
+    if (rebound) {
+      nextHeader = `${header.slice(0, reminderBlock.start)}${reminder}\n\n${rebound}${header.slice(whiteboard.end)}`;
+      reboundWhiteboard = true;
     }
   }
-  return `${nextHeader}${content.slice(userEnvelopeAt)}`;
+  return {
+    ...input,
+    content: `${nextHeader}${input.content.slice(userEnvelopeAt)}`,
+    dshFollowUpDelivery: {
+      runtime: targetRuntime,
+      reminder: reminderText,
+      ...(reboundWhiteboard ? { whiteboardTail: targetTail } : {}),
+    },
+  };
 }
 
 /** Keep every payload sidecar and every durable reference pointed at the exact
@@ -4077,10 +4182,14 @@ function rebindDshFollowUpDeliveryForRefork(
 function updateReforkInputContent(
   ds: DaemonSession,
   input: CliTurnPayload,
-  content: string,
+  upgraded: CliTurnPayload,
 ): CliTurnPayload {
-  if (content === input.content) return input;
-  const upgraded = { ...input, content };
+  if (upgraded === input) return input;
+  const content = upgraded.content;
+  const previousDsLast = ds.lastCliInput;
+  const previousSessionLast = ds.session.lastCliInput;
+  const previousQueued = ds.session.queuedActivationInput;
+  const tailUpdates: Array<{ entry: NonNullable<typeof ds.session.queuedActivationTail>[number]; input: CliTurnPayload }> = [];
   if (ds.lastCliInput === input.content) ds.lastCliInput = content;
   let sessionChanged = false;
   if (ds.session.lastCliInput === input.content) {
@@ -4093,11 +4202,20 @@ function updateReforkInputContent(
   }
   for (const entry of ds.session.queuedActivationTail ?? []) {
     if (entry.cliInput === input) {
+      tailUpdates.push({ entry, input: entry.cliInput });
       entry.cliInput = upgraded;
       sessionChanged = true;
     }
   }
-  if (sessionChanged) sessionStore.updateSession(ds.session);
+  try {
+    if (sessionChanged) sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.lastCliInput = previousDsLast;
+    ds.session.lastCliInput = previousSessionLast;
+    ds.session.queuedActivationInput = previousQueued;
+    for (const update of tailUpdates) update.entry.cliInput = update.input;
+    throw error;
+  }
   return upgraded;
 }
 
@@ -4112,23 +4230,28 @@ function updateReforkInputContent(
  * which a piecemeal rebuild would drop. `isFollowUp` excludes openings and raw
  * native commands; registry-only provider input is exact provider control text.
  */
-export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayload): CliTurnPayload {
+export function prepareFollowUpReforkInput(
+  ds: DaemonSession,
+  input: CliTurnPayload,
+  opts?: { targetDshRuntime?: 'official' | 'tui' },
+): CliTurnPayload {
   if (input.isFollowUp !== true || ds.adoptedFrom || input.linkRefs?.presentation === 'registry-only') return input;
   const bot = getBot(ds.larkAppId);
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
   if (zeroPromptInjectionForBot(ds.larkAppId, cliId, sessionPromptInjection(ds))) return input;
-  const dshRuntime = cliId === 'dsh' ? (bot.config.dshRuntime === 'tui' ? 'tui' as const : 'official' as const) : undefined;
+  const dshRuntime = cliId === 'dsh'
+    ? opts?.targetDshRuntime ?? (bot.config.dshRuntime === 'tui' ? 'tui' as const : 'official' as const)
+    : undefined;
   const effectiveCliId = dshRuntime ? resolveEffectiveCliId(cliId, dshRuntime) : cliId;
   const adapter = createCliAdapterSync(effectiveCliId, sessionCliPathOverride(ds.session, bot.config));
-  // This is a cold fork: the next worker reads live dshRuntime, regardless of
-  // the stopped worker's old init. Rebind before the official adapter's
-  // injectsSessionContext early return, which otherwise preserves the old TUI
-  // reminder and skips all durable reference updates.
-  let content = dshRuntime
-    ? rebindDshFollowUpDeliveryForRefork(input.content, dshRuntime, localeForBot(ds.larkAppId))
-    : input.content;
+  // Cold forks use live config. A protected double-fork that will route into an
+  // existing worker passes that worker's frozen runtime explicitly instead.
+  const reboundInput = dshRuntime
+    ? rebindDshFollowUpDeliveryForRuntime(input, dshRuntime, localeForBot(ds.larkAppId))
+    : input;
+  let content = reboundInput.content;
   if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') {
-    return updateReforkInputContent(ds, input, content);
+    return updateReforkInputContent(ds, input, reboundInput);
   }
 
   const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
@@ -4162,7 +4285,8 @@ export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayl
   // in its structured header. Cold-fork replaces that header block with the
   // complete declaration, never a same-shaped block inside the user body.
   if (formatting && hasHeaderFormatting) content = content.replace(formattingPattern, () => formatting);
-  return updateReforkInputContent(ds, input, content);
+  const upgraded = content === reboundInput.content ? reboundInput : { ...reboundInput, content };
+  return updateReforkInputContent(ds, input, upgraded);
 }
 
 /**
