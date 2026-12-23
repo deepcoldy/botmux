@@ -426,6 +426,7 @@ export const messages: Record<string, string> = {
   'card.topic_start.choose_model': '选择模型',
   'card.topic_start.default_model': '沿用默认模型',
   'card.topic_start.pinned_model': '沿用话题指定的模型 · {model}',
+  'card.topic_start.raw_model': '沿用开场命令指定的模型',
   'card.topic_start.model_changed': '所选模型已不可用。请重新选择，或发送 /repo 刷新卡片。',
   'card.topic_start.confirm': '确认并启动',
   'card.topic_start.create_worktree': '确认、创建 worktree 并启动',

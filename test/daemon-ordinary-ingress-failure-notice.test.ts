@@ -208,6 +208,7 @@ import { EventEmitter } from 'node:events';
 
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { truncateUtf8Bytes } from '../src/im/lark/session-model-picker.js';
 import { sessionKey } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -3482,7 +3483,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(card).toBeDefined();
     const elements = JSON.parse(String(card?.[2])).body.elements[0].elements;
     expect(elements).toContainEqual(expect.objectContaining({
-      tag: 'div', text: { tag: 'plain_text', content: expect.stringContaining(mocks.dataDir) },
+      tag: 'div', text: { tag: 'plain_text', content: expect.stringContaining(truncateUtf8Bytes(mocks.dataDir, 100)) },
     }));
     expect(elements).toContainEqual(expect.objectContaining({ name: 'topic_start_model', tag: 'select_static' }));
     const names = elements.map((element: { name?: string }) => element.name);

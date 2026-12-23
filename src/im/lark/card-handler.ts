@@ -19,7 +19,7 @@ import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels, authorizeSessionPinModel } from './session-model-picker.js';
-import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget } from './topic-start-card.js';
+import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget, topicStartRawInputSelectsModel } from './topic-start-card.js';
 import { canSaveClaudeSessionSettings, claudeAdvisorControl, sessionUsesClaudeCode, setSessionClaudeAdvisor, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 import { applyPendingClaudeAdvisor, forgetClaudeAdvisorApplyAttempt } from '../../core/claude-advisor-apply.js';
 /**
@@ -801,6 +801,7 @@ type RepoCommitContext = Parameters<typeof commitRepoSelection>[0];
 
 interface TopicStartCommit {
   model?: string;
+  rawModelCommand?: boolean;
   modelStillAllowed: () => boolean;
 }
 
@@ -865,7 +866,8 @@ async function confirmTopicStart(
   }
 
   const chosenModel = input('topic_start_model');
-  const model = chosenModel && chosenModel !== TOPIC_START_DEFAULT ? chosenModel : undefined;
+  const rawModelCommand = topicStartRawInputSelectsModel(ds.pendingRawInput);
+  const model = !rawModelCommand && chosenModel && chosenModel !== TOPIC_START_DEFAULT ? chosenModel : undefined;
   const branch = worktree ? input('topic_start_branch') || undefined : undefined;
   let modelStillAllowed = () => true;
   ds.pendingRepoCommitInFlight = true;
@@ -883,7 +885,7 @@ async function confirmTopicStart(
     ds.pendingRepoCommitInFlight = false;
   }
   if (!current()) return notice('card.repo.toast_stale_picker');
-  const topicStart: TopicStartCommit = { model, modelStillAllowed };
+  const topicStart: TopicStartCommit = { model, rawModelCommand, modelStillAllowed };
   if (worktree) return startRepoCardWorktree(ctx, worktreePaths, projects, { branch, topicStart });
 
   if (!directory?.ok) return notice('card.topic_start.path_required', 'error');
@@ -1482,7 +1484,9 @@ export async function commitRepoSelection(
                 name: dirLabel,
                 modelChoice: topicStart.model
                   ? t('card.topic_start.confirmed_model', { model: topicStart.model }, locTarget)
-                  : topicStartInheritedModelLabel(ds.session.modelPin?.model, locTarget),
+                  : topicStart.rawModelCommand
+                    ? t('card.topic_start.raw_model', undefined, locTarget)
+                    : topicStartInheritedModelLabel(ds.session.modelPin?.model, locTarget),
               }, locTarget)
             : t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget);
           await sessionReply(

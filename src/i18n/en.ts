@@ -423,6 +423,7 @@ export const messages: Record<string, string> = {
   'card.topic_start.choose_model': 'Select a model',
   'card.topic_start.default_model': 'Use the default model',
   'card.topic_start.pinned_model': 'Keep the topic model · {model}',
+  'card.topic_start.raw_model': 'Use the model from the opening command',
   'card.topic_start.model_changed': 'This model is no longer available. Choose another or send /repo to refresh the card.',
   'card.topic_start.confirm': 'Confirm and start',
   'card.topic_start.create_worktree': 'Confirm, create worktree and start',

@@ -505,6 +505,7 @@ import {
 import { hasProtectedSessionMutationOwnership } from './core/session-mutation-guard.js';
 import { delay } from './utils/timing.js';
 import { BoundedMap } from './utils/bounded-map.js';
+import { lastRepoScan } from './core/repo-scan-cache.js';
 import { checkAllowedChatGroupsConfig } from './services/allowed-chat-groups.js';
 import type { CliTurnPayload, CrossPrincipalInterruption, CrossPrincipalInterruptionDeliveryAudit, CrossPrincipalInterruptionMessage, PrincipalLaneQueuedTurn, Session, TrustedCaller, VcMeetingImTurnOrigin, TurnParticipant, LarkMention } from './types.js';
 import { ensureCjkFontsInstalled } from './utils/font-installer.js';
@@ -5267,12 +5268,6 @@ async function resolveGroupChatNameForOncallTrace(
   }
 }
 
-// Cache last /repo scan results per chat for /repo <number> fallback.
-// Bounded: this is a transient picker cache keyed by chatId (unbounded over a
-// long-lived daemon's chat set), so cap it instead of retaining one
-// ProjectInfo[] per chat forever.
-const lastRepoScan: Map<string, import('./services/project-scanner.js').ProjectInfo[]> =
-  new BoundedMap(500);
 const cliVersionCache = new Map<string, { version: string; lastCheckAt: number }>();
 const VERSION_CHECK_INTERVAL = 60_000; // cache 1 min
 
@@ -33784,7 +33779,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     pendingTurnId: replyAnchorId,
     ...(scope === 'thread' && replyAnchorId !== anchor ? { openingDisplayTurnId: replyAnchorId } : {}),
     pendingTrustedCaller: trustedCaller,
-    pendingCodexAppText: codexAppVisibleText,
+    pendingCodexAppText: isBareForceTopic && !codexAppVisibleText.trim() ? undefined : codexAppVisibleText,
     pendingAcceptedInput: ctx.acceptedInput,
     pendingCodexAppApplicationContext: codexAppApplicationContext || undefined,
     pendingCodexAppMessageContext: codexAppMessageContext,

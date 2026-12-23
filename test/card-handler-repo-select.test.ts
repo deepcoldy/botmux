@@ -200,7 +200,8 @@ import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { sessionKey } from '../src/core/types.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
-import { buildTopicStartCard, TOPIC_START_DEFAULT } from '../src/im/lark/topic-start-card.js';
+import { buildTopicStartCard, TOPIC_START_DEFAULT, topicStartRawInputSelectsModel } from '../src/im/lark/topic-start-card.js';
+import { REPO_SELECT_CARD_MAX_BYTES } from '../src/im/lark/card-limits.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ProjectInfo } from '../src/services/project-scanner.js';
@@ -405,6 +406,57 @@ describe('topic startup form', () => {
       name: basename(dir), modelChoice: t('card.topic_start.default_model', undefined, loc),
     }, loc), undefined, APP_ID);
     expect(ds.session.modelPin).toBeUndefined();
+  });
+
+  it('startup model selection does not conflict with a preserved raw /model command', async () => {
+    expect(topicStartRawInputSelectsModel('/model other')).toBe(true);
+    expect(topicStartRawInputSelectsModel('/modelpin other')).toBe(false);
+    const ds = pendingTopic();
+    ds.pendingRawInput = '/model other';
+    ds.session.pendingRepoSetup!.rawInput = '/model other';
+    const bot = getBot(APP_ID);
+    bot.config = { ...bot.config, customModels: ['choose-me'], customModelsOnly: true };
+    vi.mocked(getBot).mockReturnValue(bot);
+    const { deps } = makeDeps(ds);
+    let conflictingLaunch = false;
+    vi.mocked(forkWorker).mockImplementationOnce(runtime => {
+      conflictingLaunch = runtime.session.modelPin?.model === 'choose-me'
+        && runtime.pendingRawInput === '/model other';
+      return true;
+    });
+    await handleCardAction(submit(ds, { topic_start_path: tmpdir(), topic_start_model: 'choose-me' }), deps, APP_ID);
+    expect(forkWorker).toHaveBeenCalledOnce();
+    expect(conflictingLaunch).toBe(false);
+    expect(ds.session.modelPin?.model).not.toBe('choose-me');
+    const form = JSON.parse(buildTopicStartCard({
+      rootId: ROOT_ID, sessionId: ds.session.sessionId, projects: [], defaultDir: tmpdir(),
+      models: ['choose-me'], rawModelCommand: true, locale: 'en',
+    }));
+    const elements = form.body.elements[0].elements;
+    expect(elements.some((element: any) => element.name === 'topic_start_model')).toBe(false);
+    expect(elements).toContainEqual(expect.objectContaining({
+      tag: 'markdown', content: t('card.topic_start.raw_model', undefined, 'en'),
+    }));
+  });
+
+  it('keeps an escaped-path startup form within the repository-card byte budget', async () => {
+    const projects = Array.from({ length: 50 }, (_, index) => ({
+      name: `${'n'.repeat(90)}${index}`,
+      path: `/${'p'.repeat(450)}${'\\'.repeat(50)}${index}`,
+      branch: 'main', type: 'repo' as const,
+    }));
+    const models = Array.from({ length: 50 }, (_, index) => `model-${index}-${'m'.repeat(80)}`);
+    const json = buildTopicStartCard({
+      rootId: ROOT_ID, sessionId: 'size-session', projects, defaultDir: tmpdir(),
+      models, modelLabels: Object.fromEntries(models.map(model => [model, `Native ${'L'.repeat(90)}`])),
+      locale: 'en',
+    });
+    expect(Buffer.byteLength(json)).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
+    const elements = JSON.parse(json).body.elements[0].elements;
+    expect(elements.some((element: any) => element.name === 'topic_start_path')).toBe(true);
+    expect(elements.some((element: any) => element.name === 'topic_start_submit')).toBe(true);
+    expect(elements.some((element: any) => element.name === 'topic_start_repo'
+      || element.name === 'topic_start_model')).toBe(true);
   });
 
   it('leaves the topic waiting when the card is stale or the model disappeared', async () => {

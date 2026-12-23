@@ -1,3 +1,5 @@
+import { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
+export { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
 import { messageDeliveryCliSupported, type DeliveryCardRow } from '../../core/message-delivery.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
@@ -2686,7 +2688,7 @@ function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | und
  *  it, the API envelope adds its own overhead, and non-ASCII project names cost
  *  more bytes than characters. 80 KB still lists several hundred projects — far
  *  past what anyone scrolls — and the overflow stays reachable by name. */
-export const REPO_SELECT_CARD_MAX_BYTES = 80_000;
+// Value shared with topic-start-card; the historical public export remains above.
 
 /** Repo selection card, capped at REPO_SELECT_CARD_MAX_BYTES.
  *

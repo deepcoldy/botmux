@@ -116,6 +116,14 @@ export function restoreQueuedActivationRawInput(ds: DaemonSession): void {
   ds.pendingRawTurnId = ds.session.queuedActivationRawTurnId ?? ds.session.queuedActivationTurnId;
 }
 
+function restoredEmptyBareCodexOpening(setup: PendingRepoSetup): boolean {
+  return setup.mode === 'picker' && setup.requiresConfirmation === true
+    && setup.codexAppText === '' && !setup.prompt.trim() && !setup.rawInput
+    && !setup.acceptedInput && (setup.attachments?.length ?? 0) === 0
+    && !setup.codexAppApplicationContext && !setup.codexAppMessageContext
+    && !setup.substituteTrigger;
+}
+
 export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   const setup = ds.session.pendingRepoSetup;
   if (!setup || ds.session.queuedActivationPending) return false;
@@ -124,7 +132,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingPromptEnqueuedAt = undefined;
   ds.pendingRawInput = setup.rawInput;
   ds.pendingRawInputEnqueuedAt = undefined;
-  ds.pendingCodexAppText = setup.codexAppText;
+  ds.pendingCodexAppText = restoredEmptyBareCodexOpening(setup) ? undefined : setup.codexAppText;
   ds.pendingAcceptedInput = setup.acceptedInput ? structuredClone(setup.acceptedInput) : undefined;
   if (ds.pendingAcceptedInput) ds.pendingTrustedCaller = ds.pendingAcceptedInput.trustedCaller;
   ds.pendingCodexAppApplicationContext = setup.codexAppApplicationContext;

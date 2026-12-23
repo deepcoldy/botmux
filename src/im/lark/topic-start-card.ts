@@ -14,6 +14,7 @@ import { repoPickerScanOptions } from '../../global-config.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
 import { scanMultipleProjects, type ProjectInfo } from '../../services/project-scanner.js';
 import { logger } from '../../utils/logger.js';
+import { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 import { cardHeader, plainText } from './card-primitives.js';
 import { deleteMessage } from './client.js';
 import { sanitizeCardModelLabel, sessionModelPickerData, truncateUtf8Bytes } from './session-model-picker.js';
@@ -38,6 +39,12 @@ export function topicStartCanChooseModel(ds: TopicStartModelSession): boolean {
     && botAcceptsLaunchModel(target);
 }
 
+/** A native opening `/model` is already an explicit model choice. The startup
+ * form must not pin a second value that the preserved raw command then undoes. */
+export function topicStartRawInputSelectsModel(rawInput: string | undefined): boolean {
+  return /^\/model(?:\s|$)/i.test(rawInput?.trim() ?? '');
+}
+
 export function topicStartInheritedModelLabel(pinnedModel: string | undefined, loc: Locale): string {
   return pinnedModel
     ? t('card.topic_start.pinned_model', { model: pinnedModel }, loc)
@@ -53,6 +60,7 @@ export function buildTopicStartCard(options: {
   models?: readonly string[];
   modelLabels?: Readonly<Record<string, string>>;
   pinnedModel?: string;
+  rawModelCommand?: boolean;
   locale: Locale;
 }): string {
   const { projects, defaultDir, selectedPath, locale: loc } = options;
@@ -63,15 +71,10 @@ export function buildTopicStartCard(options: {
   const defaultDirectory = defaultDir
     ? { text: plainText(t('card.topic_start.default_dir', { path: truncateUtf8Bytes(defaultDir, 100) }, loc)), value: TOPIC_START_DEFAULT }
     : undefined;
-  const repositoryOptions = repoOptions(projects, defaultDirectory ? 49 : 50);
-  const directories = defaultDirectory ? [defaultDirectory, ...repositoryOptions] : repositoryOptions;
-  const worktrees = repoOptions(projects.filter(p => p.type === 'repo'), 50);
-  const models = limitModelOptions(options.models ?? [], options.pinnedModel, true);
-  const modelLabel = topicStartInheritedModelLabel(options.pinnedModel, loc);
-  const select = (name: string, label: string, values: typeof directories, initial?: string) => ({
-    tag: 'select_static', name, width: 'fill', placeholder: plainText(label), options: values,
-    ...(initial ? { initial_option: initial } : {}),
-  });
+  const allModels = options.rawModelCommand ? [] : limitModelOptions(options.models ?? [], options.pinnedModel, true);
+  const modelLabel = options.rawModelCommand
+    ? t('card.topic_start.raw_model', undefined, loc)
+    : topicStartInheritedModelLabel(options.pinnedModel, loc);
   const submit = (worktree: boolean) => ({
     tag: 'button',
     name: worktree ? 'topic_start_worktree' : TOPIC_START_ACTION,
@@ -83,42 +86,68 @@ export function buildTopicStartCard(options: {
       ...(worktree ? { worktree: 'true' } : {}),
     },
   });
-  const manualPath = selectedPath && !directories.some(option => option.value === selectedPath) ? selectedPath : undefined;
-  const elements = [
-    ...(repositoryOptions.length ? [select('topic_start_repo', t('card.topic_start.choose_repo', undefined, loc), directories,
-      selectedPath && !manualPath ? selectedPath : defaultDirectory?.value)]
-      : defaultDirectory ? [{ tag: 'div', text: defaultDirectory.text }] : []),
-    {
-      tag: 'input', name: 'topic_start_path', width: 'fill',
-      placeholder: plainText(t('card.topic_start.manual_path', undefined, loc)),
-      ...(manualPath ? { default_value: manualPath } : {}),
-    },
-    ...(models.length ? [select('topic_start_model', t('card.topic_start.choose_model', undefined, loc), [
-      { text: plainText(modelLabel), value: TOPIC_START_DEFAULT },
-      ...models.map(model => ({
-        text: plainText(truncateUtf8Bytes(sanitizeCardModelLabel(options.modelLabels?.[model]) ?? model, 100)),
-        value: model,
-      })),
-    ], TOPIC_START_DEFAULT)] : [{ tag: 'markdown', content: modelLabel }]),
-    submit(false),
-    ...(worktrees.length ? [
-      { tag: 'hr' },
+  const worktreeProjects = projects.filter(p => p.type === 'repo');
+  let repoLimit = defaultDirectory ? 49 : 50;
+  let worktreeLimit = 50;
+  let modelLimit = allModels.length;
+  const render = (): string => {
+    const repositoryOptions = repoOptions(projects, repoLimit);
+    const directories = defaultDirectory ? [defaultDirectory, ...repositoryOptions] : repositoryOptions;
+    const worktrees = repoOptions(worktreeProjects, worktreeLimit);
+    const models = allModels.slice(0, modelLimit);
+    const select = (name: string, label: string, values: typeof directories, initial?: string) => ({
+      tag: 'select_static', name, width: 'fill', placeholder: plainText(label), options: values,
+      ...(initial ? { initial_option: initial } : {}),
+    });
+    const manualPath = selectedPath && !directories.some(option => option.value === selectedPath) ? selectedPath : undefined;
+    const elements = [
+      ...(repositoryOptions.length ? [select('topic_start_repo', t('card.topic_start.choose_repo', undefined, loc), directories,
+        selectedPath && !manualPath ? selectedPath : defaultDirectory?.value)]
+        : defaultDirectory ? [{ tag: 'div', text: defaultDirectory.text }] : []),
       {
-        tag: 'multi_select_static', name: 'topic_start_worktree_repos', width: 'fill',
-        placeholder: plainText(t('card.repo.placeholder_worktree_multi', undefined, loc)), options: worktrees,
+        tag: 'input', name: 'topic_start_path', width: 'fill',
+        placeholder: plainText(t('card.topic_start.manual_path', undefined, loc)),
+        ...(manualPath ? { default_value: manualPath } : {}),
       },
-      {
-        tag: 'input', name: 'topic_start_branch', width: 'fill',
-        placeholder: plainText(t('card.repo.worktree_branch_placeholder', undefined, loc)),
-      },
-      submit(true),
-    ] : []),
-  ];
-  return JSON.stringify({
-    schema: '2.0', config: { update_multi: true, width_mode: 'default' },
-    header: cardHeader(t('card.topic_start.title', undefined, loc), 'blue'),
-    body: { elements: [{ tag: 'form', name: 'topic_start', elements }] },
-  });
+      ...(models.length ? [select('topic_start_model', t('card.topic_start.choose_model', undefined, loc), [
+        { text: plainText(modelLabel), value: TOPIC_START_DEFAULT },
+        ...models.map(model => ({
+          text: plainText(truncateUtf8Bytes(sanitizeCardModelLabel(options.modelLabels?.[model]) ?? model, 100)),
+          value: model,
+        })),
+      ], TOPIC_START_DEFAULT)] : [{ tag: 'markdown', content: modelLabel }]),
+      submit(false),
+      ...(worktrees.length ? [
+        { tag: 'hr' },
+        {
+          tag: 'multi_select_static', name: 'topic_start_worktree_repos', width: 'fill',
+          placeholder: plainText(t('card.repo.placeholder_worktree_multi', undefined, loc)), options: worktrees,
+        },
+        {
+          tag: 'input', name: 'topic_start_branch', width: 'fill',
+          placeholder: plainText(t('card.repo.worktree_branch_placeholder', undefined, loc)),
+        },
+        submit(true),
+      ] : []),
+    ];
+    return JSON.stringify({
+      schema: '2.0', config: { update_multi: true, width_mode: 'default' },
+      header: cardHeader(t('card.topic_start.title', undefined, loc), 'blue'),
+      body: { elements: [{ tag: 'form', name: 'topic_start', elements }] },
+    });
+  };
+  let json = render();
+  while (Buffer.byteLength(json) > REPO_SELECT_CARD_MAX_BYTES) {
+    // Preserve the manual path and ordinary confirm at every step. Worktree
+    // choices go first, then repository options, then model choices as a last
+    // resort. Re-measure the complete JSON so escaped path bytes are included.
+    if (worktreeLimit > 0) worktreeLimit = Math.floor(worktreeLimit / 2);
+    else if (repoLimit > 1) repoLimit = Math.max(1, Math.floor(repoLimit / 2));
+    else if (modelLimit > 0) modelLimit = Math.floor(modelLimit / 2);
+    else break;
+    json = render();
+  }
+  return json;
 }
 
 const posting = new WeakSet<DaemonSession>();
@@ -146,7 +175,8 @@ export async function publishTopicStartCard(
     );
     const recent = recentRepoChoices(ds, projects);
     const ordered = [...new Map([...recent, ...projects].map(project => [project.path, project])).values()];
-    const cfg = topicStartCanChooseModel(ds)
+    const rawModelCommand = topicStartRawInputSelectsModel(ds.pendingRawInput);
+    const cfg = !rawModelCommand && topicStartCanChooseModel(ds)
       ? await sessionModelPickerData(ds, { includeLoad: false }).catch(() => undefined)
       : undefined;
     if (!current()) return;
@@ -156,7 +186,8 @@ export async function publishTopicStartCard(
       defaultDir: validateWorkingDir(cwd, loc).ok ? cwd : undefined,
       selectedPath: options?.selectedPath,
       models: cfg?.canApply() ? cfg.models : undefined,
-      modelLabels: cfg?.modelLabels, pinnedModel: ds.session.modelPin?.model, locale: loc,
+      modelLabels: cfg?.modelLabels, pinnedModel: ds.session.modelPin?.model,
+      rawModelCommand, locale: loc,
     }), 'interactive', ds.larkAppId);
     if (!messageId) throw new Error('empty card message id');
     if (!current()) {
@@ -165,6 +196,7 @@ export async function publishTopicStartCard(
     }
     persistPendingRepoCardMessageId(ds, messageId);
     ds.repoCardMessageId = messageId;
+    ds.topicStartRepoChoices = ordered;
     if (oldCard && oldCard !== messageId) withdraw(oldCard);
     announcePendingRepoSession(ds);
   } catch (err) {
