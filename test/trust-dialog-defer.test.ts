@@ -565,14 +565,30 @@ describe('Claude home-folder trust confirmation', () => {
     expect(trustHandledValue).toBe(false);
   });
 
-  it('does not navigate a non-home dialog whose default is No', () => {
+  it('moves the reversed default with Down and confirms Yes for a non-home folder', () => {
+    // Real Claude Code 2.1.357 renders the No-first form for normal folders too.
+    const sendSpecialKeys = vi.fn((key: string) => {
+      if (key === 'Down') authoritativeScreen = CLAUDE_HOME_YES.replace('/Users/macos', '/workspace/repo');
+    });
+    installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
+    authoritativeScreen = CLAUDE_HOME_NO.replace('/Users/macos', '/workspace/repo');
+    const handler = extractTrustHandler();
+    handler('Yes, I trust this folder');
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    vi.advanceTimersByTime(150);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('sends Down for a non-home reversed dialog but withholds Enter if Yes is not proven', () => {
     const sendSpecialKeys = vi.fn();
     installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
     authoritativeScreen = CLAUDE_HOME_NO.replace('/Users/macos', '/workspace/repo');
     const handler = extractTrustHandler();
     handler('Yes, I trust this folder');
-    vi.runAllTimers();
-    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(550);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
     expect(trustHandledValue).toBe(false);
   });
 

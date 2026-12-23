@@ -37052,10 +37052,11 @@ function handleVisibleStartupInteraction(data: string): boolean {
     }, 400);
     return true;
   }
-  // Claude Code's home-folder trust dialog deliberately selects "No, exit".
+  // Claude Code 2.1.357's new "Trust this folder?" dialog deliberately selects
+  // "No, exit" first for every folder (HOME, empty dir and git repo alike).
   // A PTY chunk only arms this path: every key is authorised by a fresh,
-  // authoritative viewport inspection. The home form gets Down, then a second
-  // capture must prove that Yes is really selected before Enter is sent.
+  // authoritative viewport inspection. The reversed form gets Down, then a
+  // second capture must prove that Yes is really selected before Enter is sent.
   if (lastInitConfig?.cliId === 'claude-code' && stripped.includes('Yes, I trust this folder')) {
     if (claudeTrustConfirmPending) return false;
     const cfgAtSchedule = lastInitConfig;
@@ -37099,12 +37100,12 @@ function handleVisibleStartupInteraction(data: string): boolean {
         return false;
       }
     };
-    const confirmHomeSelection = () => {
+    const confirmPostDownSelection = () => {
       if (!current()) return;
       claudeTrustConfirmPending = false;
       const dialog = inspectCurrentDialog('postDown');
       if (dialog?.action !== 'enter') {
-        log('Claude home-folder trust selection did not move to Yes; leaving the dialog for the operator');
+        log('Claude trust selection did not move to Yes; leaving the dialog for the operator');
         return;
       }
       trustHandled = true;
@@ -37127,7 +37128,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
         claudeTrustConfirmPending = false;
         return;
       }
-      setTimeout(confirmHomeSelection, CLAUDE_HOME_TRUST_RECHECK_MS);
+      setTimeout(confirmPostDownSelection, CLAUDE_HOME_TRUST_RECHECK_MS);
     }, 400);
     return true;
   }

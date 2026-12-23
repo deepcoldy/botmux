@@ -64,6 +64,34 @@ describe('inspectClaudeFolderTrustDialog', () => {
     expect(inspectClaudeFolderTrustDialog(withAssurance, homeInitial)).toEqual({ action: 'down', home: true });
   });
 
+  // Real Claude Code 2.1.357 capture in a NON-home directory (an empty dir and
+  // a git repo both render this). The reversed No-first default is not
+  // HOME-specific; gating Down on cwd===HOME would strand every normal folder.
+  const NONHOME_REVERSED = [
+    '     Trust this folder?',
+    '       /workspace/repo',
+    '     Files here can run code without asking. Learn more',
+    '',
+    '       ❯ No, exit',
+    '         Yes, I trust this folder',
+    '',
+    '       enter to confirm · esc to cancel',
+  ].join('\n');
+  const nonHomeInitial: ClaudeFolderTrustContext = {
+    workingDir: '/workspace/repo', homeDir: '/Users/macos', phase: 'initial',
+  };
+  const nonHomePostDown: ClaudeFolderTrustContext = { ...nonHomeInitial, phase: 'postDown' };
+  const NONHOME_YES = NONHOME_REVERSED.replace('❯ No, exit', '  No, exit').replace('  Yes, I trust this folder', '❯ Yes, I trust this folder');
+
+  it('navigates the reversed new dialog for a non-home folder and verifies Yes after Down', () => {
+    expect(inspectClaudeFolderTrustDialog(NONHOME_REVERSED, nonHomeInitial)).toEqual({ action: 'down', home: false });
+    expect(inspectClaudeFolderTrustDialog(NONHOME_YES, nonHomePostDown)).toEqual({ action: 'enter', home: false });
+    // Post-Down must not confirm while No is still highlighted.
+    expect(inspectClaudeFolderTrustDialog(NONHOME_REVERSED, nonHomePostDown)).toBeNull();
+    // A folder mismatch still fails closed.
+    expect(inspectClaudeFolderTrustDialog(NONHOME_REVERSED.replace('/workspace/repo', '/workspace/other'), nonHomeInitial)).toBeNull();
+  });
+
   it('never authorises a post-Down Enter for a different ordinary-directory dialog', () => {
     expect(inspectClaudeFolderTrustDialog(ORDINARY, { ...ordinaryInitial, phase: 'postDown' })).toBeNull();
     expect(inspectClaudeFolderTrustDialog(HOME_YES.replace('/Users/macos', '/Users/other'), homePostDown)).toBeNull();

@@ -5,10 +5,12 @@ export interface ClaudeFolderTrustContext {
    *  same path; text that merely resembles another folder's dialog fails closed. */
   workingDir: string;
   /** Canonical OS home directory. HOME identity is a launch fact, not optional
-   *  marketing/help text which some Claude builds omit from the viewport. */
+   *  marketing/help text which some Claude builds omit from the viewport. It is
+   *  also used to keep the conservative early-Yes refusal on the HOME form. */
   homeDir: string;
-  /** HOME starts conservatively: only No→Down is accepted initially. Enter is
-   *  unlocked solely by the post-Down capture proving Yes on that same dialog. */
+  /** The new "Trust this folder?" form defaults to No-first for every folder in
+   *  2.1.357. initial accepts only the structurally-proven No→Down move; Enter
+   *  is unlocked solely by the post-Down capture proving Yes on that same dialog. */
   phase: 'initial' | 'postDown';
 }
 
@@ -86,8 +88,10 @@ export function inspectClaudeFolderTrustDialog(
   const home = context.workingDir === context.homeDir;
 
   if (context.phase === 'postDown') {
-    return home && shape.newTitle && rows.selectedYes === rows.yes
-      ? { action: 'enter', home: true }
+    // The post-Down capture must prove Yes is highlighted on this exact folder
+    // and title. The reversed No-first form is not HOME-specific in 2.1.357.
+    return shape.newTitle && rows.selectedYes === rows.yes
+      ? { action: 'enter', home }
       : null;
   }
   if (rows.selectedYes === rows.yes) {
@@ -97,8 +101,12 @@ export function inspectClaudeFolderTrustDialog(
     if (home && shape.newTitle) return null;
     return { action: 'enter', home };
   }
-  if (home && shape.newTitle && rows.selectedNo === rows.no && rows.no + 1 === rows.yes) {
-    return { action: 'down', home: true };
+  // Claude Code 2.1.357 renders the new "Trust this folder?" form with "No,
+  // exit" first and highlighted for every folder (empty dir, git repo and $HOME
+  // alike). The adjacency + selection guards identify that reversed shape, so
+  // HOME identity is not what authorises the Down; the post-Down Yes recheck is.
+  if (shape.newTitle && rows.selectedNo === rows.no && rows.no + 1 === rows.yes) {
+    return { action: 'down', home };
   }
   return null;
 }
