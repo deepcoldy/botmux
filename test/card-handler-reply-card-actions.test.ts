@@ -117,6 +117,13 @@ vi.mock('../src/core/worker-pool.js', () => ({
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
   sessionAcceptsDirectCommand: (...args: any[]) => sessionAcceptsDirectCommandMock(...args),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
+  // sessionCloseBusyNow reads the same live-evidence helpers when the menu /
+  // write-link card attaches its native busy confirm. The explicit mock must
+  // provide them (Bun and Vitest both reject a missing named mock export).
+  hasPendingOrdinaryImInput: vi.fn(() => false),
+  hasUnsettledAcceptedInput: vi.fn(() => false),
+  rawInputSettled: vi.fn(() => true),
+  sessionHasLiveWorkAfterTerminal: vi.fn(() => false),
   withActiveSessionKeyLock: vi.fn(async (_m: any, _k: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
   substituteCardControlFor: vi.fn(() => undefined),
