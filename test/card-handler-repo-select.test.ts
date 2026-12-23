@@ -3131,6 +3131,29 @@ describe('repo select card — working-directory recovery', () => {
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.workingDir).toBe('/repos/alpha');
     });
+
+    it('reports the post-gate blocking owner when a recovery card move loses the mutation gate race', async () => {
+      const ds = makeRecoveryDs();
+      const { deps, sessionReply } = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      const holder = withBotTurnMutation(APP_ID, async () => {
+        await gateHeld;
+        ds.session.principalLaneQueuedTurns = [{ turnId: 'om_recovery_raced' } as any];
+      });
+
+      const pending = handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
+      await Promise.resolve();
+      releaseGate();
+      await Promise.all([holder, pending]);
+
+      expect(repliedText(sessionReply)).toContain('排队中的消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
+      expect(killWorker).not.toHaveBeenCalled();
+      expect(ds.workingDir).toBe(GONE);
+      expect(ds.workingDirRecovery?.path).toBe(GONE);
+    });
   });
 
   it('toggling the worktree picker mode keeps the recovery form', async () => {
