@@ -229,4 +229,186 @@ describe('Antigravity shared-server predecessor park / redrive', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('settles a shared-server turn ending with a one-shot schedule(DurationSeconds) timer and dispatches queued B without overlap', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-shared-timer-'));
+    try {
+      const transcriptPath = join(dir, 'transcript.jsonl');
+      const timerId = 'conv-1/task-2';
+      const records = [
+        userInput('A', 0, 0),
+        {
+          type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: 1,
+          created_at: new Date(500).toISOString(),
+          tool_calls: [{ name: 'schedule', args: { DurationSeconds: 360, Prompt: 'Check pipeline' } }],
+        },
+        {
+          type: 'GENERIC', source: 'MODEL', status: 'RUNNING', step_index: 2,
+          created_at: new Date(600).toISOString(),
+          content: `Tool is running as a background task with task id: ${timerId}\nTask Description: Timer: 6m, Prompt: Check pipeline\n`,
+        },
+        plannerFinal('Waiting 6m to re-check pipeline.', 3, 1000),
+      ];
+      writeFileSync(transcriptPath, `${records.map(r => JSON.stringify(r)).join('\n')}\n`);
+      let drained = drainAntigravityTranscript(transcriptPath, 0, {}, {
+        sharedServerMode: true, flushTrailingFinal: false,
+      });
+      expect(hasAntigravityPendingTasks(drained.state)).toBe(false);
+      expect(drained.state.oneShotScheduleTaskIds).toEqual([timerId]);
+
+      const queue = new CodexBridgeQueue();
+      queue.mark('turn-A', 'A', 0);
+      queue.ingest(drained.events);
+      const adapter = createCliAdapterSync('antigravity', '/bin/agy');
+      const writeInput = vi.fn(async (_pty: unknown, _content: string, ctx?: { beforeSubmit?: () => boolean }) => {
+        if (ctx?.beforeSubmit?.() === false) {
+          return { submitted: false, submissionDisposition: 'untouched' as const };
+        }
+        return { submitted: true };
+      });
+      const detector = new IdleDetector(adapter, undefined, {
+        programStatusExternalTurnsAfterFirstReady: true,
+      });
+
+      const h = workerSubmitHarness();
+      const queuedB = { turnId: 'turn-B', dispatchAttempt: 1, content: 'B' };
+      h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, queuedB);
+      const scope: Record<string, any> = h.scope;
+      const timerFooterScreen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks';
+      Object.assign(scope, {
+        lastInitConfig: { cliId: 'antigravity', cliSessionId: 'conv-1', sharedServer: SHARED },
+        cliAdapter: { ...adapter, writeInput, busyPattern: /esc to cancel/i, readyPattern: /\? for shortcuts/i },
+        idleDetector: detector,
+        isPromptReady: false,
+        promptReadinessRevision: 0,
+        effectiveBackendType: 'tmux',
+        isRemoteBackendType: () => false,
+        cliSpawnGeneration: 7,
+        backend: {},
+        structuredBridgeDriverState: drained.state,
+        antigravityBridgeState: () => scope.structuredBridgeDriverState,
+        hasAntigravityPendingTasks,
+        hasUnresolvedAntigravitySharedPredecessor,
+        antigravityFooterSubagents: 0,
+        codexBridgeQueue: queue,
+        codexBridgeRolloutPath: transcriptPath,
+        codexBridgeOffset: drained.newOffset,
+        codexBridgePendingTail: '',
+        codexBridgeFallbackActive: () => true,
+        antigravityFooterTurnBaseline: {
+          cliSpawnGeneration: 7,
+          turnId: 'turn-A',
+          dispatchAttempt: undefined,
+          count: 0,
+          lastCount: 1,
+          preExistingDaemonCap: 0,
+          observedCurrentPending: false,
+          sawIncrease: true,
+          bridgeTurnObserved: true,
+          observedTurnDaemonIds: [timerId],
+        },
+        resolveAntigravityProofTranscriptPath: () => undefined,
+        resolveAntigravityTranscriptPath: () => undefined,
+        armAntigravityCotForTurn: vi.fn(),
+        recordStructuredInput: vi.fn(),
+        acknowledgeTurnInputCommitted: vi.fn(),
+        structuredTurnsWithSubmitNotice: new Set<string>(),
+        parseScheduledTurnId: () => undefined,
+        automaticScheduledInputTask: () => undefined,
+        scheduledAdmissionWasStopped: () => false,
+        scheduledAdmissionWasLiteralInvalidated: () => false,
+        cancelScheduledAdmissionRetry: vi.fn(),
+        scheduleScheduledAdmissionRetry: vi.fn(),
+        discardUnwrittenScheduledInput: vi.fn(),
+        requestScheduledWriteAdmission: vi.fn(async () => 'allow'),
+        restoreSessionRenameReadiness: vi.fn(),
+        beginCliWriteCycle: vi.fn(() => {
+          scope.isPromptReady = false;
+          detector.reset({ inputCycle: true });
+        }),
+        resolvePtyInputPolicy,
+        traexAutoModelInputHold: () => false,
+        codexAppRuntimeTypeAheadReady: () => false,
+        screen: timerFooterScreen,
+        captureAntigravityFooterScreen: () => timerFooterScreen,
+        captureBackendScreen: () => timerFooterScreen,
+        busyProbeRegion: (text: string) => text,
+        stripAnsiScreenText: (text: string) => text,
+        isAntigravityInterruptedScreen: () => false,
+        isAntigravityIdleComposerScreen: () => true,
+        parseAntigravityFooterEvidence: () => ({ counts: { subagents: 0, tasks: 1 }, visibleCounts: { subagents: 0, tasks: 1 } }),
+        parseAntigravityFooterCounts: () => ({ subagents: 0, tasks: 1 }),
+        parseAntigravityFooterSubagents: () => 0,
+        parseAntigravityFooterBackgroundTasks: () => 1,
+        antigravityHeldForFooterSubagents: false,
+        antigravityFooterTaskEvidenceForActiveTurn: () => true,
+        antigravityQuietFooterTaskHolds: new Map(),
+        antigravityInterruptedFallbackWatchdog: { observe: () => false },
+        shouldDeferAntigravityQuietFinalForProgramStatus: () => false,
+        shouldFireIdleAfterAntigravityQuietFlush,
+        STALE_PROGRAM_STATUS_QUIET_MS: 1000,
+        emitReadyCodexTurns: vi.fn(),
+        antigravityBackgroundReplyPreview: { hasUnacknowledgedText: () => false },
+        codexBridgeIngest: (options: any) => {
+          const next = drainAntigravityTranscript(transcriptPath, scope.codexBridgeOffset, scope.structuredBridgeDriverState, {
+            sharedServerMode: true,
+            flushTrailingFinal: options?.flushAntigravityTrailingFinal === true,
+            expectedTrailingFinal: options?.expectedAntigravityTrailingFinal,
+          });
+          scope.codexBridgeOffset = next.newOffset;
+          scope.structuredBridgeDriverState = next.state;
+          queue.ingest(next.events);
+          options?.onDrainedEvents?.(next.events);
+        },
+        antigravitySharedPredecessorRedrive: null,
+        antigravityQuietCandidateKey: drained.state.provisionalFinal?.uuid,
+        antigravityQuietCandidateCompleteOffset: drained.newOffset,
+        antigravityQuietCandidateFirstSeenAtMs: Date.now() - 5_000,
+        antigravityQuietCandidateAgeKey: drained.state.provisionalFinal?.uuid,
+        antigravityQuietCandidateAgeOffset: drained.newOffset,
+      });
+
+      scope.recordAntigravityTurnDaemonsOnBaseline = loadWorkerFunction('recordAntigravityTurnDaemonsOnBaseline', scope);
+      scope.syncAntigravityBaselineTurnDaemons = loadWorkerFunction('syncAntigravityBaselineTurnDaemons', scope);
+      scope.accountedAntigravityFooterDaemons = loadWorkerFunction('accountedAntigravityFooterDaemons', scope);
+      scope.antigravitySharedPredecessorUnresolved = loadWorkerFunction('antigravitySharedPredecessorUnresolved', scope);
+      scope.armAntigravitySharedPredecessorRedrive = loadWorkerFunction('armAntigravitySharedPredecessorRedrive', scope);
+      scope.clearAntigravitySharedPredecessorRedrive = loadWorkerFunction('clearAntigravitySharedPredecessorRedrive', scope);
+      scope.antigravitySharedPredecessorRedriveIsCurrent = loadWorkerFunction('antigravitySharedPredecessorRedriveIsCurrent', scope);
+      scope.transferAntigravitySharedPredecessorRedrive = loadWorkerFunction('transferAntigravitySharedPredecessorRedrive', scope);
+      scope.releaseAntigravitySharedPredecessorRedrive = loadWorkerFunction('releaseAntigravitySharedPredecessorRedrive', scope);
+      scope.refreshAntigravitySharedPredecessorParkAfterHeadChange = loadWorkerFunction(
+        'refreshAntigravitySharedPredecessorParkAfterHeadChange', scope,
+      );
+      scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', scope);
+      scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', scope);
+      scope.flushPending = loadWorkerFunction('flushPending', scope);
+      const quietTick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+
+      detector.onIdle(() => {
+        scope.isPromptReady = true;
+        void scope.flushPending();
+      });
+
+      // Early OSC idle while Turn A's provisional final hasn't flushed yet parks B for redrive.
+      detector.adoptPromptReady();
+      detector.observeProgramStatus({ state: 'working' });
+      detector.observeProgramStatus({ state: 'idle' });
+      await Promise.resolve();
+      expect(writeInput).not.toHaveBeenCalled();
+
+      // Quiet tick sees footer=1 fully accounted for by timerId -> flushes Turn A,
+      // clears unresolved predecessor, and immediately dispatches queued B!
+      quietTick();
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      expect(hasUnresolvedAntigravitySharedPredecessor(scope.structuredBridgeDriverState)).toBe(false);
+      expect(scope.antigravitySharedServerBusy()).toBe(false);
+      expect(writeInput).toHaveBeenCalledTimes(1);
+      expect(scope.pendingMessages).toEqual([]);
+      expect(scope.structuredBridgeDriverState.oneShotScheduleTaskIds).toEqual([timerId]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

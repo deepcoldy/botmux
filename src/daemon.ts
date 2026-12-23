@@ -720,6 +720,8 @@ import {
   type WorkerForkAdmission,
   codexAppCleanInputAcceptedForSession,
   hasQueuedActivationAdmissionGate,
+  hasCurrentDurableRawInputDispatch,
+  hasCurrentDurableRawInputPreparation,
   sendPromptCacheKeepalive,
   sendWorkerSessionInput,
   killWorker,
@@ -36680,7 +36682,7 @@ async function handleThreadReplyAdmittedInner(
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const quotaSenderOpenId = threadSenderOpenId;
   // PR-3b-2 gate 接入（thread-reply 普通消息路径）：enforceMessageQuotaForCliInput 之前。
-  if (!prepared?.quotaChecked && !ctx.personalBridgeInbound) {
+  if (!prepared?.quotaChecked && !ctx.personalBridgeInbound && !ctx.dormantRawPassthroughReentry) {
     const gateChatId = ctxChatId ?? data?.message?.chat_id;
     const gateTalk = (isBotSenderType || isForeignBot)
       ? evaluateBotTalk(larkAppId, gateChatId, quotaSenderOpenId, threadSenderUnionId, threadTeamTrustAppId)
@@ -36759,6 +36761,7 @@ async function handleThreadReplyAdmittedInner(
     && !ctx.completionProposalContinuation
     && !ctx.crossChatThreadFollowUp
     && !ctx.messageListener
+    && !ctx.dormantRawPassthroughReentry
     && !threadCommandPrompt
     && await tryDispatchSuperAgentInbound(ctx, {
       larkAppId,
@@ -37013,7 +37016,10 @@ async function handleThreadReplyAdmittedInner(
     // recompute from BOTH data and ctx.forwardSeedData or the seed's post @s vanish
     // on the double-race (matches the new-topic path's collectPostAtMentions args).
     const existingPostAt = prepared?.postParticipantMentions ?? collectPostAtMentions(data?.message, ctx.forwardSeedData?.message);
-    const existingWindow = buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, undefined, existingPostAt);
+    const existingWindow = ctx.dormantRawPassthroughReentry
+      // Raw passthrough has no @-mention window, exactly like live delivery.
+      ? buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), undefined)
+      : buildTurnParticipants(larkAppId, callerOpenId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, undefined, existingPostAt);
     beginReplyTargetTurn(ds, replyRootId, parsed.messageId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
       substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
@@ -37834,7 +37840,7 @@ async function handleThreadReplyAdmittedInner(
   // refork branches below (same parsed.messageId turn identity); undispatched
   // early-return turns never record. Raw `data.message.content` rides along so
   // post-message inline `at` nodes count the same as `mentions[]` entries.
-  {
+  if (!ctx.dormantRawPassthroughReentry) {
     const selfBotForMention = getBot(larkAppId);
     recordTurnExplicitMention(ds, parsed.messageId, messageMentionsBot(
       { mentions: parsed.mentions, content: data?.message?.content },
@@ -37845,6 +37851,31 @@ async function handleThreadReplyAdmittedInner(
 
   // codexAppSteerable was computed ONCE above (R5-B1-1), before every admission /
   // fork branch; reuse that frozen value for the live-worker / worker-null split.
+
+  // A concurrent external start can make the worker live while this re-entry is
+  // preparing. Keep the command literal in that race too; never fall through to
+  // the ordinary XML prompt builders. Durable-primary retries instead, because
+  // live passthrough IPC does not carry this Inbox attempt's submission fence.
+  if (ctx.dormantRawPassthroughReentry && ds.worker && !ds.worker.killed) {
+    if (ctx.durablePrimaryDispatch) {
+      retryDurablePrimaryIngress(ctx, 'raw passthrough refork raced a live worker');
+    } else {
+      const raw = ctx.dormantRawPassthroughReentry;
+      deliverPassthroughToExistingSession(ds, raw.cmd, raw.commandContent, anchor, larkAppId, {
+        messageId: parsed.messageId,
+        sourceChatId: data?.message?.chat_id,
+        replyRootId,
+        senderOpenId: threadSenderOpenId,
+        senderIsBot: isForeignBot,
+        substitute: !!substituteTrigger,
+        substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+        substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
+        inThread: !!parsed.threadId,
+        onDelivered: () => markIngressAdmitted(ctx),
+      });
+    }
+    return;
+  }
 
   // Send message to worker via IPC
   if (ds.worker && !ds.worker.killed) {
@@ -38169,6 +38200,93 @@ async function handleThreadReplyAdmittedInner(
       scheduleUsageLimitPersistenceRetry(ds);
       throw error;
     }
+    // A cold-start-capable passthrough reuses every ordinary admission fence
+    // above, but its input is NOT an ordinary follow-up prompt. Boot the native
+    // session with an empty init prompt and let prompt_ready send the literal
+    // command through the established pendingRawInput path.
+    const dormantRaw = ctx.dormantRawPassthroughReentry;
+    if (dormantRaw) {
+      const hadPriorCliInput = !!(ds.lastCliInput ?? ds.session.lastCliInput);
+      const openingResume = ds.hasHistory
+        && !(isInitialUserTurnPending(ds) && !hadPriorCliInput);
+      const clearRawBuffer = (): void => {
+        if (ds.pendingRawTurnId !== parsed.messageId) return;
+        ds.pendingRawInput = undefined;
+        ds.pendingRawInputEnqueuedAt = undefined;
+        ds.pendingRawTurnId = undefined;
+        ds.pendingRawDurablePrimary = undefined;
+        ds.pendingRawInputForkAccepted = undefined;
+      };
+      ds.pendingRawInput = dormantRaw.commandContent;
+      ds.pendingRawInputEnqueuedAt = Date.now();
+      ds.pendingRawTurnId = parsed.messageId;
+      ds.pendingRawDurablePrimary = ctx.durablePrimaryDispatch ? true : undefined;
+      ds.pendingRawInputForkAccepted = undefined;
+      const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, parsed.messageId);
+      const forkOptions = primaryAdmission?.options ?? {};
+      let rawForkOwned = false;
+      let rawForkTerminalAccepted = false;
+      let rawForkTerminalRejected = false;
+      observeForkAdmission(forkOptions, admission => {
+        if (admission === 'accepted') {
+          rawForkTerminalAccepted = true;
+          rawForkOwned = true;
+          if (ds.pendingRawTurnId === parsed.messageId) ds.pendingRawInputForkAccepted = true;
+        } else if (admission === 'deferred') {
+          if (!rawForkTerminalAccepted) rawForkOwned = true;
+        } else if (!rawForkTerminalAccepted) {
+          // forkWorker's boolean only says the request was handled. A terminal
+          // rejection can accompany `true` (or follow marginal deferral), and
+          // owns neither a worker nor this raw buffer.
+          rawForkTerminalRejected = true;
+          rawForkOwned = false;
+          clearRawBuffer();
+        }
+        reforkTurn?.onForkAdmission(admission);
+      });
+      let rawReforkAccepted = false;
+      try {
+        rawReforkAccepted = forkWorker(ds, '', {
+          resume: openingResume,
+          turnId: parsed.messageId,
+          ...(ctx.durablePrimaryDispatch
+            ? {
+                dispatchAttempt: ctx.durablePrimaryDispatch.attempt,
+                durablePrimaryInbox: true as const,
+              }
+            : {}),
+        }, forkOptions);
+        reforkTurn?.markForkReturned(rawReforkAccepted);
+        primaryAdmission?.markForkReturned();
+        await primaryAdmission?.waitIfMarginal();
+      } catch (error) {
+        if (!rawForkOwned || rawForkTerminalRejected) clearRawBuffer();
+        reforkTurn?.releaseIdleCompactArmIfUnadmitted();
+        throw error;
+      }
+      if (!rawReforkAccepted || rawForkTerminalRejected) {
+        clearRawBuffer();
+        reforkTurn?.releaseIdleCompactArm();
+        return;
+      }
+
+      // Match startInitialPassthroughSession and live raw delivery: fork /
+      // worker admission owns this ingress attempt. Native slash writes do not
+      // emit the ordinary durable-primary provider commit (and commands such as
+      // /model may not produce a provider turn at all), so never wait for that
+      // receipt, invent inputReachedWorker evidence, or retry a command that
+      // prompt_ready may already have delivered.
+      markIngressAdmitted(ctx);
+      // Match ordinary refork ordering: a failed fork must not poison the next
+      // resume decision with lastCliInput for a command that never launched.
+      rememberLastCliInput(ds, dormantRaw.commandContent, dormantRaw.commandContent, parsed.messageId);
+      sessionStore.updateSession(ds.session);
+      if (ownsInitialStartClaim()) {
+        retainInitialStartClaim = !(await releaseQueuedActivationReservation(ds));
+      }
+      return;
+    }
+
     // Wrap the user message in the same `<user_message>` / `<session_id>` /
     // `<botmux_reminder>` envelope as live-worker turns. Without this, the
     // initial prompt that worker queues for the freshly-spawned CLI is the
@@ -38745,6 +38863,39 @@ function framedChatCompactBusy(
   return !ds.cliReady || !sessionAcceptsDirectCommand(ds);
 }
 
+/** Narrow eligibility for turning an existing-session passthrough into an
+ * ordinary-admission raw refork. Opening/queued/adopt/principal lanes own
+ * different FIFO or spawn contracts and keep their legacy rejection here. */
+function shouldColdResumeDormantPassthrough(
+  ds: DaemonSession,
+  cmd: string,
+  larkAppId: string,
+  cliId: string,
+  opts?: { replayAcceptedPendingRawTurnId?: string },
+): boolean {
+  const replayAcceptedPendingRaw = opts?.replayAcceptedPendingRawTurnId !== undefined
+    && ds.pendingRawInput !== undefined
+    && ds.pendingRawTurnId === opts.replayAcceptedPendingRawTurnId
+    && ds.pendingRawInputForkAccepted === true;
+  return deriveSessionPhase(ds) === 'dormant'
+    && (!ds.worker || ds.worker.killed)
+    && !ds.pendingRepo
+    && !ds.worktreeCreating
+    && !ds.pendingRepoCommitInFlight
+    && !ds.session.queued
+    && !ds.initialStartPending
+    && !ds.crashDiagnosticParked
+    && !ds.adoptedFrom
+    && !ds.initConfig?.adoptMode
+    && !ds.session.principalLane
+    && !ds.session.xpiSharedCwdAdmissionGroupId
+    && !isSessionTransferring(ds)
+    && !hasQueuedActivationAdmissionGate(ds)
+    && (ds.pendingRawInput === undefined || replayAcceptedPendingRaw)
+    && ds.pendingFollowUpInput === undefined
+    && coldStartPassthroughCommands(larkAppId, cliId).has(cmd);
+}
+
 export interface ThreadSlashContext {
   getOpeningSnapshot?: () => Session['cliLaunchSnapshot'];
   trustedCaller?: TrustedCaller;
@@ -38778,6 +38929,10 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   const { ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent, routingChatId, chatType, chatId, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, getThreadSender, botSteerRequested } = slash;
   ctx.acceptedInput = undefined;
   if (ctx.effortTaskReentry) return false;
+  // The first pass already ran every slash/collab/grant guard. Let the ordinary
+  // body continue with its quota/ownership/refork chain without classifying the
+  // same literal command again (which would recurse into the dormant branch).
+  if (ctx.dormantRawPassthroughReentry) return false;
   // Intercept daemon commands
   // acceptSlashFromBots gate (mirror of the new-topic path): a bot sender's
   // slash is only routed as a command when this bot opts in (default on); when
@@ -39251,7 +39406,75 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
-        deliverPassthroughToExistingSession(ds, cmd, capPersonalBridgeExecutionText(ctx, commandContent), anchor, larkAppId, {
+        const deliveryContent = capPersonalBridgeExecutionText(ctx, commandContent);
+        const durablePendingRaw = !!ctx.durablePrimaryDispatch
+          && ds.pendingRawInput !== undefined
+          && ds.pendingRawTurnId === parsed.messageId;
+        // A durable-primary retry can arrive while the first accepted raw
+        // refork is still waiting for prompt_ready. Never type a second copy
+        // into a live worker. A missing worker is different: only a buffer whose
+        // fork reached accepted may be cold-resumed below; deferred/preparing
+        // forks still own their input and must not be raced by another fork.
+        if (durablePendingRaw && ds.worker && !ds.worker.killed) {
+          const sameGeneration = ds.workerGeneration === ds.session.workerGeneration;
+          retryDurablePrimaryIngress(ctx, sameGeneration
+            ? 'raw passthrough is still waiting for CLI readiness'
+            : 'raw passthrough worker generation is changing');
+          return true;
+        }
+        if (durablePendingRaw && ds.pendingRawInputForkAccepted !== true) {
+          retryDurablePrimaryIngress(ctx, 'raw passthrough fork admission is still pending');
+          return true;
+        }
+        // pendingRawInput dequeues before worker IPC. The preparing identity
+        // closes that await window without claiming IPC/native acceptance.
+        if (ctx.durablePrimaryDispatch
+          && hasCurrentDurableRawInputPreparation(ds, parsed.messageId)) {
+          retryDurablePrimaryIngress(ctx, 'raw passthrough is preparing CLI turn identity');
+          return true;
+        }
+        // Retain a separate same-generation accept marker so a later Inbox
+        // attempt cannot type the command again. This says nothing about
+        // native/provider commit and deliberately does not set inputReachedWorker.
+        if (ctx.durablePrimaryDispatch
+          && ds.pendingRawInput === undefined
+          && ds.worker && !ds.worker.killed
+          && hasCurrentDurableRawInputDispatch(ds, parsed.messageId)) {
+          markIngressAdmitted(ctx);
+          logger.info(`[${tag(ds)}] Suppressed duplicate durable raw passthrough ${parsed.messageId.slice(0, 12)}`);
+          return true;
+        }
+        const replayAcceptedPendingRaw = durablePendingRaw
+          && (!ds.worker || ds.worker.killed)
+          && ds.pendingRawInputForkAccepted === true;
+        if (shouldColdResumeDormantPassthrough(ds, cmd, larkAppId, passthroughCliId, replayAcceptedPendingRaw
+          ? { replayAcceptedPendingRawTurnId: parsed.messageId }
+          : undefined)) {
+          const blockedWakeReply = blockedPassthroughCommandReply(
+            cmd,
+            getBot(larkAppId).config,
+            ds,
+            passthroughTransport,
+          );
+          if (blockedWakeReply) {
+            await invocationDeps.sessionReply(anchor, blockedWakeReply, 'text', larkAppId);
+            return true;
+          }
+          // An orphaned exact-turn buffer remains the byte-for-byte authority;
+          // configuration changes between attempts must not reshape its content.
+          const rawCommandContent = replayAcceptedPendingRaw ? ds.pendingRawInput! : deliveryContent;
+          const reentryCtx: RoutingContext = {
+            ...ctx,
+            dormantRawPassthroughReentry: { cmd, commandContent: rawCommandContent },
+          };
+          await handleThreadReplyAdmitted(data, reentryCtx, undefined, {
+            parsed: { ...parsed, content: rawCommandContent },
+            resources,
+            ...(botSteerRequested === true ? { botSteerRequested: true as const } : {}),
+          });
+          return true;
+        }
+        deliverPassthroughToExistingSession(ds, cmd, deliveryContent, anchor, larkAppId, {
           messageId: parsed.messageId,
           sourceChatId: data?.message?.chat_id,
           replyRootId,
