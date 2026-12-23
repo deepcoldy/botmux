@@ -105,7 +105,10 @@ export function reconcilePreparedWorker(s: Session, controller: SessionControlle
     || caller?.senderType !== 'user' || caller.source !== undefined || caller.requestLarkAppId !== s.larkAppId
     || !caller.requestUserOpenId || caller.requestUserOpenId !== entry.requesterOpenId
     || codexAppRecoveryCaller(s, ref.appId, id)?.requestUserOpenId !== caller.requestUserOpenId) return;
-  const executions = store.executions(ref, id);
+  // Inspect EVERY dispatch attempt of the turn: executions(ref, id) defaults
+  // dispatchAttempt to undefined and would hide numeric retries whose output or
+  // delivery already settled the turn. Any second attempt rejects the claim.
+  const executions = store.executionsForTurn(ref, id);
   const [execution] = executions;
   if (executions.length !== 1 || execution.ref.dispatchAttempt !== undefined || !['submitting', 'accepted', 'running', 'reconciling'].includes(execution.phase)
     || execution.terminal || execution.output || execution.deliveries.length || execution.cancelRequested

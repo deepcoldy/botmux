@@ -551,4 +551,21 @@ describe('Codex App daemon restore', () => {
       expect(fixture.recover()).toBeUndefined();
     } });
   });
+
+  it('refuses when a numeric dispatch attempt of the same turn already produced output or delivery', () => {
+    turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      const fixture = preparedFixture(f);
+      // The first (undefined-attempt) execution is still running; a retry
+      // attempt 1 already finalized and delivered before the restart.
+      const retry = f.store.admitExecution(f.ref, TURN, 1);
+      expect(retry.ref.dispatchAttempt).toBe(1);
+      f.store.rememberResultDelivery(
+        f.ref, TURN, 1,
+        { availability: 'final', completeness: 'final', content: 'already delivered answer' },
+        { channel: 'im', status: 'delivered', messages: [{ messageId: 'om_delivered_once', kind: 'primary' }] },
+      );
+      expect(f.store.executionsForTurn(f.ref, TURN)).toHaveLength(2);
+      expect(fixture.recover()).toBeUndefined();
+    } });
+  });
 });
