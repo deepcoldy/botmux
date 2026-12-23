@@ -14252,42 +14252,41 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('路径不是目录');
     });
 
-    it.each(['bind', 'unbind'] as const)(
-      'replies with a retryable hint when /oncall %s hits BotMemoryError lock_timeout',
-      async sub => {
-        vi.mocked(existsSync).mockReturnValue(true);
-        const lockTimeout = new BotMemoryError(409, 'lock_timeout');
-        if (sub === 'bind') vi.mocked(bindOncall).mockRejectedValueOnce(lockTimeout);
-        else vi.mocked(unbindOncall).mockRejectedValueOnce(lockTimeout);
-        const deps = makeDeps(makeDaemonSession());
-        const command = sub === 'bind' ? '/oncall bind /home/testuser/projects/foo' : '/oncall unbind';
+    it.each([
+      { action: 'bind', code: 'lock_timeout' },
+      { action: 'unbind', code: 'lock_timeout' },
+      { action: 'bind', code: 'state_write_failed' },
+      { action: 'unbind', code: 'state_write_failed' },
+    ] as const)('maps /oncall $action BotMemoryError($code) to the stable receipt key (#5680)', async ({ action, code }) => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const failure = new BotMemoryError(code === 'lock_timeout' ? 409 : 500, code);
+      if (action === 'bind') vi.mocked(bindOncall).mockRejectedValueOnce(failure);
+      else vi.mocked(unbindOncall).mockRejectedValueOnce(failure);
+      const deps = makeDeps(makeDaemonSession());
+      const command = action === 'bind' ? '/oncall bind /home/testuser/projects/foo' : '/oncall unbind';
 
-        await handleCommand('/oncall', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
 
-        // Exactly one receipt: the retryable hint. Never the success text, and
-        // never the generic failure receipt that a non-BotMemoryError would get.
-        const replies = vi.mocked(deps.sessionReply).mock.calls;
-        expect(replies).toHaveLength(1);
-        const replyContent = replies[0]![1] as string;
-        expect(replyContent).toContain('请稍后再试');
-        expect(replyContent).not.toContain('已绑定 oncall');
-        expect(replyContent).not.toContain('已解除 oncall 绑定');
-        expect(replyContent).not.toMatch(/绑定失败|解绑失败/);
-      },
-    );
+      // Exactly one receipt, generated from the same i18n table so the test
+      // pins the error-code -> message-key mapping rather than wording.
+      const expected = code === 'lock_timeout'
+        ? t('cmd.oncall.lock_timeout', undefined, 'zh')
+        : t(action === 'bind' ? 'cmd.oncall.bind_failed' : 'cmd.oncall.unbind_failed', { reason: code }, 'zh');
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(expected);
+      expect(replies[0]![1]).not.toContain('已绑定 oncall');
+      expect(replies[0]![1]).not.toContain('已解除 oncall 绑定');
+    });
 
-    it('maps a non-lock BotMemoryError to the existing failure receipt with its code', async () => {
-      vi.mocked(unbindOncall).mockRejectedValueOnce(new BotMemoryError(500, 'state_write_failed'));
+    it('does not map a non-BotMemoryError into the oncall receipt (outer log-only catch keeps its semantics)', async () => {
+      vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('boom'));
       const deps = makeDeps(makeDaemonSession());
 
       await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
-
-      const replies = vi.mocked(deps.sessionReply).mock.calls;
-      expect(replies).toHaveLength(1);
-      const replyContent = replies[0]![1] as string;
-      expect(replyContent).toContain('解绑失败');
-      expect(replyContent).toContain('state_write_failed');
-      expect(replyContent).not.toContain('已解除 oncall 绑定');
+      // The structural guard must not swallow ordinary errors into a receipt;
+      // handleCommand's outer catch logs them without a chat reply.
+      expect(vi.mocked(deps.sessionReply)).not.toHaveBeenCalled();
     });
   });
 

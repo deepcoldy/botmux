@@ -179,7 +179,7 @@ import {
   removeVcMeetingPreparationsForApp,
 } from '../services/vc-meeting-preparations-store.js';
 import { bindOncall, unbindOncall, getOncallStatus } from '../services/oncall-store.js';
-import { BotMemoryError } from '../services/bot-memory.js';
+import { oncallBotMemoryFailureReceipt, isBotMemoryError } from './oncall-command-receipt.js';
 import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
   applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
@@ -8002,15 +8002,15 @@ export async function handleCommand(
 
         // Bot Memory's around-coordinator can make these writes throw
         // BotMemoryError (e.g. 409 lock_timeout) while the wiki lock is held by
-        // an in-flight compile. Surface it as a retryable chat receipt instead
-        // of unwinding to the command handler's log-only outer catch (#5680).
-        // Nothing was committed in that case, so retrying is always safe.
-        const replyOncallMemoryError = async (action: 'bind' | 'unbind', err: BotMemoryError): Promise<void> => {
-          logger.warn(`[${logTag}] /oncall ${action} bot-memory error app=${appId} chat=${chatId} status=${err.status} code=${err.code}`);
-          await sessionReply(rootId, err.code === 'lock_timeout'
-            ? t('cmd.oncall.memory_busy', undefined, loc)
-            : t(action === 'bind' ? 'cmd.oncall.bind_failed' : 'cmd.oncall.unbind_failed', { reason: err.code }, loc));
-        };
+        // an in-flight compile. Surface it as a chat receipt instead of
+        // unwinding to the command handler's log-only outer catch (#5680).
+        // The discriminator is structural on purpose: importing the
+        // bot-memory class at runtime would pull its coordinator-registration
+        // side effect into this shared module and break partially-mocked
+        // command tests. lock_timeout is outcome-unknown — a post-commit
+        // reservation release can time out after the bots.json rename — so the
+        // receipt points the user at /oncall status rather than claiming the
+        // write did not land.
 
         if (!appId || !chatId) {
           await sessionReply(rootId, t('cmd.oncall.need_group', undefined, loc));
@@ -8049,8 +8049,9 @@ export async function handleCommand(
           try {
             result = await bindOncall(appId, chatId, target);
           } catch (err) {
-            if (!(err instanceof BotMemoryError)) throw err;
-            await replyOncallMemoryError('bind', err);
+            if (!isBotMemoryError(err)) throw err;
+            logger.warn(`[${logTag}] /oncall bind bot-memory error app=${appId} chat=${chatId} code=${err.code}`);
+            await sessionReply(rootId, oncallBotMemoryFailureReceipt('bind', err, loc));
             break;
           }
           if (!result.ok) {
@@ -8082,8 +8083,9 @@ export async function handleCommand(
           try {
             result = await unbindOncall(appId, chatId);
           } catch (err) {
-            if (!(err instanceof BotMemoryError)) throw err;
-            await replyOncallMemoryError('unbind', err);
+            if (!isBotMemoryError(err)) throw err;
+            logger.warn(`[${logTag}] /oncall unbind bot-memory error app=${appId} chat=${chatId} code=${err.code}`);
+            await sessionReply(rootId, oncallBotMemoryFailureReceipt('unbind', err, loc));
             break;
           }
           if (!result.ok) {
