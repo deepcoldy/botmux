@@ -53443,15 +53443,16 @@ async function spawnCliBody(
   // initial-prompt extension is allowed via its session-owned roots (authorized
   // through sessionOwnedReadonlyRoots below). The verified array feeds fs-policy
   // verified roots and the Darwin RO carve.
+  const piExtensionFlavor: 'pi' | 'omp' = cfg.cliId === 'oh-my-pi' ? 'omp' : 'pi';
   const piExtensionVerifiedRoots: string[] =
     cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
       ? resolveVerifiedPiExtensionRoots(args, {
           daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
-          // A persistent reattach does not spawn a new Pi process with these
-          // rebuilt argv (the live pane keeps its extension/profile); do not let
-          // the fresh-launch extension guard block recovery re-wiring. A lost
-          // pane cold-spawns in a later generation with the flag false.
+          // Early root derivation is prediction-based and must not block
+          // recovery wiring; the authoritative fresh-spawn gate re-validates
+          // strictly via validateFreshLaunch (see backend.spawn below).
           strict: !willReattachPersistent,
+          flavor: piExtensionFlavor,
         })
       : [];
   // Darwin scratch builds its profile WITHOUT the fs-policy rule set, so the
@@ -56996,6 +56997,22 @@ async function spawnCliBody(
           reasoningEffort: launchReasoningEffort,
           retryPaneAgentStart: opts.retryPaneAgentStart,
           resumeCliSessionId: resolveHerdrResumeCliSessionId(effectiveResume, cfg.forkSession, nativeResumeTarget),
+          // Authoritative fresh-spawn gate: the early extension pass is
+          // prediction-based (lenient for a predicted reattach). A backend may
+          // authoritatively downgrade that prediction to a real fresh spawn
+          // (e.g. Zellij probe finds the session missing); re-run STRICT
+          // validation on the final CLI argv at the actual fresh branch so an
+          // unvetted --extension can never ride a new process. Attach never
+          // invokes this (it ignores bin/args).
+          ...(cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi' ? {
+            validateFreshLaunch: () => {
+              resolveVerifiedPiExtensionRoots(args, {
+                daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
+                strict: true,
+                flavor: piExtensionFlavor,
+              });
+            },
+          } : {}),
         });
         // Re-bind the inherited grid to the replacement instance so identity
         // checks (read-only pin fallback, follower broadcast) resolve against

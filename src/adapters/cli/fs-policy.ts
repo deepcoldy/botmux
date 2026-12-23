@@ -2076,6 +2076,11 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       ...(ctx.mandatoryDenyPaths ?? []),
       ...(ctx.protectedDenyPaths ?? []),
       ...finalDenyPaths,
+      // The loaded bots config is a non-pierceable crown-jewel mandatory deny
+      // (pushed as a rule below, but not part of ctx.mandatoryDenyPaths); if a
+      // custom layout places it inside the extension carve root it must not be
+      // re-opened by the last carve allow.
+      ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
     ],
   );
   if (verifiedDenyConflicts.length > 0) {
@@ -2222,11 +2227,6 @@ export function compileToSeatbelt(policy: FsPolicy): string {
   for (const re of policy.writeRegexes.filter(re => !re.includes('/$bunfs'))) {
     lines.push(`(allow file-write* (regex #"${escSbRegex(re)}"))`);
   }
-  // Deny regexes are security constraints, not host binds: keep virtual ones.
-  for (const re of (policy.denyRegexes ?? [])) {
-    lines.push(`(deny file-read* (regex #"${escSbRegex(re)}"))`);
-    lines.push(`(deny file-write* (regex #"${escSbRegex(re)}"))`);
-  }
   for (const path of allowHostPaths(policy.finalReadOnlyPaths)) {
     lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
@@ -2243,6 +2243,14 @@ export function compileToSeatbelt(policy: FsPolicy): string {
   for (const path of allowHostPaths(policy.finalReadOnlyCarvePaths)) {
     lines.push(`(allow file-read* (subpath "${escSb(path)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(path)}"))`);
+  }
+  // Mandatory deny REGEXES are non-pierceable credential/config constraints.
+  // Emit them AFTER the last read carve so a whole-subtree carve allow cannot
+  // override a regex-matched secret (Seatbelt last-match-wins). They are
+  // security constraints, not host binds: virtual paths are retained.
+  for (const re of (policy.denyRegexes ?? [])) {
+    lines.push(`(deny file-read* (regex #"${escSbRegex(re)}"))`);
+    lines.push(`(deny file-write* (regex #"${escSbRegex(re)}"))`);
   }
   // Unlink pins are denies; retain virtual entries.
   for (const p of (policy.pinnedDirs ?? [])) lines.push(`(deny file-write-unlink (literal "${escSb(p)}"))`);

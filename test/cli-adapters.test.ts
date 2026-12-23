@@ -3454,6 +3454,36 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--version', '--extension', '/a.js'])).toEqual(['/a.js']);
   });
 
+  it('uses the OMP option table: --plugin-dir/--cwd/-r consume a value shaped like an extension', () => {
+    // OMP has value-taking --plugin-dir, --cwd and -r/--resume (Pi's --resume is
+    // boolean and Pi has no --cwd/--plugin-dir). Their value may itself look
+    // like --extension=... and must not be scanned as an extension flag.
+    for (const argv of [
+      ['--plugin-dir', '--extension=assets'],
+      ['--cwd', '--extension=assets'],
+      ['--resume', '--extension=assets'],
+      ['-r', '--extension=assets'],
+    ]) {
+      expect(extractAllPiExtensionArgvPaths(argv, { flavor: 'omp' })).toEqual([]);
+      expect(resolveVerifiedPiExtensionRoots(argv, { flavor: 'omp' })).toEqual([]);
+    }
+    // Equals-form OMP options stay attached (no next-token skip needed).
+    expect(extractAllPiExtensionArgvPaths(['--cwd=/tmp', '--extension', '/a.js'], { flavor: 'omp' })).toEqual(['/a.js']);
+    // On the PI table, --resume is boolean: the following token is scanned, so
+    // a real --extension after it is still found (flavor-specific arity).
+    expect(extractAllPiExtensionArgvPaths(['--resume', '--extension', '/a.js'], { flavor: 'pi' })).toEqual(['/a.js']);
+    // A genuine OMP extension is still extracted.
+    expect(extractAllPiExtensionArgvPaths(['--plugin-dir', '/p', '-e', '/x.js'], { flavor: 'omp' })).toEqual(['/x.js']);
+  });
+
+  it('does not accept a RELATIVE bundled-source extension path (worker vs child cwd differ)', () => {
+    // A relative path that resolves against the worker cwd to the bundled source
+    // must not be auto-accepted: the Pi child resolves it against cfg.workingDir.
+    expect(() => resolveVerifiedPiExtensionRoots([
+      '--extension', 'src/adapters/cli/pi-turn-boundary-extension.mjs',
+    ])).toThrow(/Unsupported --extension/);
+  });
+
   it('guard rejects the -e / dash-value bypass shapes instead of silently dropping them', () => {
     // These previously bypassed the guard because the extractor ignored `-e` and
     // dash-prefixed separated values.

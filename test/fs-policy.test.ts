@@ -2856,6 +2856,37 @@ describe('verified extension carve vs explicit deny precedence', () => {
     expect(compileToSeatbelt(policy)).toContain(`(allow file-read* (subpath "${extRoot}"))`);
   });
 
+  it('refuses when the loaded bots config sits inside the extension carve root', () => {
+    const cfgPath = `${extRoot}/bots.json`;
+    try {
+      buildFsPolicy(ctx({
+        verifiedReadonlyRoots: [extRoot],
+        loadedBotsConfigPath: cfgPath,
+        larkTransportEnabled: true,
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(cfgPath);
+    }
+  });
+
+  it('emits mandatory deny regexes AFTER the final carve allow so regex secrets stay denied', () => {
+    // A mandatory credential regex that can match inside the carve subtree must
+    // win under Seatbelt last-match-wins, even though the whole carve is allowed.
+    const regex = `^${extRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/secret-.*$`;
+    const policy = buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      mandatoryDenyRegexes: [regex],
+    }));
+    const sbpl = compileToSeatbelt(policy);
+    const carveIdx = sbpl.lastIndexOf(`(allow file-read* (subpath "${extRoot}"))`);
+    const regexDenyIdx = sbpl.lastIndexOf(`(deny file-read* (regex #"`);
+    expect(carveIdx).toBeGreaterThanOrEqual(0);
+    expect(regexDenyIdx).toBeGreaterThan(carveIdx);
+  });
+
   it('still emits the carve through the broad internal HOME authority seal (the non-secret extension exception)', () => {
     // No user/mandatory/protected deny covers the root: the internal authority
     // seal is the broad ~/.botmux deny that the carve is designed to pierce.

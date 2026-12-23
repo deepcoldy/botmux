@@ -359,6 +359,22 @@ const PI_VALUE_OPTIONS = new Set([
  *  only, so boolean clusters like `-nt`/`-ne` are not mistaken for `-n`. */
 const PI_SHORT_VALUE_OPTIONS = new Set(['n', 't', 'xt']);
 
+/** oh-my-pi's LONG value options (from `omp --help`). OMP is a distinct CLI
+ *  with its own arity: notably `--cwd`, `--plugin-dir`, and `-r/--resume` take a
+ *  value (Pi's `--resume` is boolean and Pi has no `--cwd`/`--plugin-dir`).
+ *  Most OMP options use `--opt=<value>`, but the bare `--opt <value>` form is
+ *  also accepted for these, so the scanner must skip the following token. */
+const OMP_VALUE_OPTIONS = new Set([
+  'model', 'smol', 'slow', 'plan', 'goal', 'prewalk-into', 'plan-yolo-into',
+  'provider', 'api-key', 'system-prompt', 'system-prompt-template',
+  'append-system-prompt', 'profile', 'alias', 'cwd', 'mode', 'config', 'add-dir',
+  'resume', 'session-dir', 'models', 'tools', 'thinking', 'service-tier', 'hook',
+  'skills', 'export', 'max-time', 'approval-mode', 'plugin-dir',
+]);
+
+/** OMP short value options: `-r/--resume <id>` (and `-e`, handled separately). */
+const OMP_SHORT_VALUE_OPTIONS = new Set(['r']);
+
 /** Extract EVERY `--extension <path>` / `--extension=<path>` / `-e <path>` /
  *  `-e<path>` value from the FINAL argv. The argv is the single source of truth
  *  for what Pi/OMP will actually open, so policy/Darwin grants must be derived
@@ -376,7 +392,13 @@ const PI_SHORT_VALUE_OPTIONS = new Set(['n', 't', 'xt']);
  *    not misread as an extension flag.
  *  - A standalone `--` ends option parsing: tokens after it are positional
  *    (message / @file), so a later `--extension` is text, not a flag. */
-export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[] {
+export function extractAllPiExtensionArgvPaths(
+  args: readonly string[],
+  options: { flavor?: 'pi' | 'omp' } = {},
+): string[] {
+  const flavor = options.flavor === 'omp' ? 'omp' : 'pi';
+  const valueLongOptions = flavor === 'omp' ? OMP_VALUE_OPTIONS : PI_VALUE_OPTIONS;
+  const valueShortOptions = flavor === 'omp' ? OMP_SHORT_VALUE_OPTIONS : PI_SHORT_VALUE_OPTIONS;
   const out: string[] = [];
   let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
@@ -401,14 +423,14 @@ export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[
       }
       // Other long option in separate-value form: skip its value token so a
       // value shaped like an option is not scanned as one. `--opt=value` has
-      // nothing separate to skip.
-      if (eq === -1 && PI_VALUE_OPTIONS.has(name) && i + 1 < args.length) {
+      // nothing separate to skip. The table is CLI-flavor specific.
+      if (eq === -1 && valueLongOptions.has(name) && i + 1 < args.length) {
         i++;
       }
       continue;
     }
     if (arg.startsWith('-') && arg.length > 1) {
-      // `-e` separate / `-e<path>` / `-e=<path>` attached.
+      // `-e` separate / `-e<path>` / `-e=<path>` attached (both Pi and OMP).
       if (arg === '-e') {
         const value = args[i + 1];
         if (value !== undefined) { out.push(value); i++; }
@@ -420,8 +442,9 @@ export function extractAllPiExtensionArgvPaths(args: readonly string[]): string[
         if (value) out.push(value);
         continue;
       }
-      // Exact separate-value short options (`-n x`, `-t x`, `-xt x`).
-      if (PI_SHORT_VALUE_OPTIONS.has(arg.slice(1)) && i + 1 < args.length) {
+      // Exact separate-value short options for this flavor (`-n/-t/-xt` on Pi,
+      // `-r` on OMP). Exact-token match so boolean clusters are untouched.
+      if (valueShortOptions.has(arg.slice(1)) && i + 1 < args.length) {
         i++;
       }
       // Other short flags / boolean clusters (`-nt`, `-ne`, `-h`, `-v`): no
@@ -483,8 +506,14 @@ export interface ResolvePiExtensionRootsOptions {
    *  launches. Set false for a persistent reattach: no new Pi process loads the
    *  rebuilt argv (the live pane keeps its own extension/profile), so an
    *  unrecognized extra must not block re-wiring recovery. Verified roots are
-   *  still returned best-effort. */
+   *  still returned best-effort. NOTE: a predicted reattach can still downgrade
+   *  to a real fresh spawn, so the actual fresh-launch boundary must re-run a
+   *  strict validation (see validateFreshLaunch in SpawnOpts); this flag only
+   *  governs the early root-derivation pass. */
   strict?: boolean;
+  /** Which Pi-family CLI's option syntax to parse for arity-aware value
+   *  skipping. `pi` (default) and `oh-my-pi` have different value options. */
+  flavor?: 'pi' | 'omp';
 }
 
 export function resolveVerifiedPiExtensionRoots(
@@ -492,7 +521,7 @@ export function resolveVerifiedPiExtensionRoots(
   options: ResolvePiExtensionRootsOptions = {},
 ): string[] {
   const strict = options.strict !== false;
-  const distinct = [...new Set(extractAllPiExtensionArgvPaths(args))];
+  const distinct = [...new Set(extractAllPiExtensionArgvPaths(args, { flavor: options.flavor }))];
   const roots: string[] = [];
   const unsupported: string[] = [];
   const bundledSource = bundledSourceTurnBoundaryPath();
@@ -508,8 +537,11 @@ export function resolveVerifiedPiExtensionRoots(
     // Dev/source runs load the botmux-bundled source boundary directly (the
     // compiled build materializes a verified hash copy above). It is owned by
     // botmux and already covered by the install-root grant, so it is allowed but
-    // yields no verified root.
-    if (bundledSource && resolve(extPath) === resolve(bundledSource)) {
+    // yields no verified root. Only an ABSOLUTE path may match: a relative path
+    // is resolved against the WORKER cwd here, but the child resolves it against
+    // cfg.workingDir (or the scratch clone cwd), which can be a different file.
+    // Botmux's own injected path is always absolute (import.meta.url-derived).
+    if (isAbsolute(extPath) && bundledSource && resolve(extPath) === resolve(bundledSource)) {
       continue;
     }
     unsupported.push(extPath);
