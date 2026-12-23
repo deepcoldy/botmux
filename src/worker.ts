@@ -767,6 +767,11 @@ import {
   type AntigravityNativeExecutorError,
   type AntigravityNativeQuotaRefusal,
 } from './services/antigravity-native-quota.js';
+import {
+  AntigravityEligibilityRecoveryController,
+  AntigravityNativeEligibilityLog,
+  type AntigravityEligibilityDecision,
+} from './services/antigravity-eligibility-recovery.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
 import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import { doubaoTransport, verifyDoubaoTransport } from './services/doubao-transport.js';
@@ -3118,7 +3123,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
-    || msg.type === 'turn_input_superseded') {
+    || msg.type === 'turn_input_superseded' || msg.type === 'antigravity_eligibility_recovery'
+    || msg.type === 'antigravity_eligibility_recovery_cancel') {
     delete context.scope.execution;
     delete context.scope.runtime;
     delete context.scope.operationId;
@@ -6105,6 +6111,12 @@ function observeAuthoritativeStructuredTurnStart(
   // match: if the CLI crashes before full confirmation, carryOver must not lose it.
   if (!turn.isLocal && (!watchedActivation || evidence?.exactUserInputMatch === true)) {
     inflightInputs.onTurnStarted(turn.turnId);
+    if (typeof antigravityEligibilityRecovery !== 'undefined') {
+      antigravityEligibilityRecovery.noteTurnStarted(turn.turnId);
+    }
+    if (typeof cancelAntigravityEligibilityRecoveryForEvidence === 'function') {
+      cancelAntigravityEligibilityRecoveryForEvidence(turn.turnId, 'start');
+    }
   }
   if (evidence?.exactUserInputMatch === true
     && isAuthoritativeStructuredTranscriptTurn(turn)
@@ -7556,6 +7568,23 @@ function noteWebTerminalInput(data: string, submits = terminalInputSubmits(data)
   webTerminalInputGeneration++;
   webTerminalInputBackendScreenRevision = backendScreenRevision;
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+  const isPassiveTerminalSequence = /^(?:\x1b\[<(?:64|65);[0-9]+;[0-9]+[mM]|\x1b\[[IO])+$/.test(data);
+  if (submits || data.includes('\x03') || (data.length > 0 && !isPassiveTerminalSequence)) {
+    if (typeof antigravityEligibilityWebInputGen === 'number') {
+      antigravityEligibilityWebInputGen += 1;
+    }
+    if (typeof antigravityEligibilityRecovery !== 'undefined'
+      && antigravityEligibilityRecovery.isAwaitingDaemonRestart()) {
+      if (typeof releaseAntigravityEligibilityRestartHold === 'function') {
+        releaseAntigravityEligibilityRestartHold(false);
+      } else {
+        antigravityEligibilityRecovery.clearAwaitingDaemonRestart();
+      }
+      if (!submits) {
+        try { send({ type: 'terminal_input', submitted: false, at: lastWebTerminalInputAtMs }); } catch { /* ignore */ }
+      }
+    }
+  }
   if ((submits || data.includes('\x03')) && typeof supersedeBackgroundAuthorityHold === 'function') {
     supersedeBackgroundAuthorityHold(data.includes('\x03') ? 'superseded_by_interrupt' : 'superseded_by_local_turn');
   }
@@ -16134,6 +16163,18 @@ const usageLimitTracker = createUsageLimitTracker<RuntimeScreenStatus>({
 
 const antigravityQuotaState = createAntigravityQuotaStateMachine();
 let antigravityNativeQuotaLog: AntigravityNativeQuotaLog | undefined;
+let antigravityNativeEligibilityLog: AntigravityNativeEligibilityLog | undefined;
+const antigravityEligibilityRecovery = new AntigravityEligibilityRecoveryController<PendingCliInput>();
+let antigravityEligibilityInterruptGen = 0;
+let antigravityEligibilityWebInputGen = 0;
+let antigravityEligibilityHoldFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+/** Synchronous re-entrancy depth for `maybeRecoverAntigravityEligibilityFailure`.
+ *  The pre-start-expiry trigger runs inside `pruneExpiredStructuredHeadsAndEmit`,
+ *  which itself runs inside `codexBridgeIngest`; the recovery drain re-enters
+ *  `codexBridgeIngest`. Without this fence the chain
+ *  ingest → prune → maybeRecover → drain → ingest … overflows the stack on a
+ *  normal Antigravity bridge turn even when no eligibility error exists. */
+let antigravityEligibilityRecoveryEvalDepth = 0;
 let activeTransientRateLimit: { scope: string; state: CliUsageLimitState } | undefined;
 let lastUsageLimitCaptureTurn: { turnId: string; dispatchAttempt?: number } | undefined;
 let bytedcliColdSandboxGeneration: number | undefined;
@@ -16191,6 +16232,377 @@ function sampleAntigravityNativeLogInputSequence(): { inputSequence: number; log
     inputSequence: state.inputSequence,
     logGeneration: antigravityNativeQuotaLog.logGeneration,
   };
+}
+
+function clearAntigravityEligibilityHoldFallbackTimer(): void {
+  if (antigravityEligibilityHoldFallbackTimer !== undefined) {
+    clearTimeout(antigravityEligibilityHoldFallbackTimer);
+    antigravityEligibilityHoldFallbackTimer = undefined;
+  }
+}
+
+function releaseAntigravityEligibilityRestartHold(redriveReady = false): void {
+  clearAntigravityEligibilityHoldFallbackTimer();
+  if (typeof antigravityEligibilityRecovery === 'undefined') return;
+  const wasHolding = antigravityEligibilityRecovery.isAwaitingDaemonRestart();
+  antigravityEligibilityRecovery.clearAwaitingDaemonRestart();
+  if (wasHolding && redriveReady && !cliRestartInProgress && !closeRequested) {
+    idleDetector?.reset();
+    queueMicrotask(() => {
+      if (cliRestartInProgress || closeRequested) return;
+      if (!isPromptReady) idleDetector?.fireIdle();
+      void flushPending();
+    });
+  }
+}
+
+function resetAntigravityNativeEligibilityLog(): void {
+  clearAntigravityEligibilityHoldFallbackTimer();
+  antigravityNativeEligibilityLog?.reset();
+  antigravityNativeEligibilityLog = undefined;
+  antigravityEligibilityRecovery.onProcessReset();
+}
+
+function isAntigravityTerminalEligibilitySession(): boolean {
+  return cliAdapter?.id === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !isRemoteBackendType(effectiveBackendType);
+}
+
+function isAntigravityEligibilityAutoRestartEligible(): boolean {
+  return isAntigravityTerminalEligibilitySession()
+    && !lastInitConfig?.adoptMode
+    && !lastInitConfig?.executionCapacityObservation
+    && !lastInitConfig?.existingAppServerEndpoint
+    && !lastInitConfig?.sharedServer
+    && !codexAutoUpgrade;
+}
+
+function readAntigravityNativeEligibilityLog() {
+  if (
+    !isAntigravityTerminalEligibilitySession()
+    || lastInitConfig?.adoptMode
+    || lastInitConfig?.sharedServer?.transport === 'agy-connect'
+    || !sessionId
+  ) {
+    return undefined;
+  }
+  antigravityNativeEligibilityLog ??= new AntigravityNativeEligibilityLog(sessionId);
+  const expectedCid = inputDeliveryObservedCliSessionId
+    ?? lastSpawnEffectiveCliSessionId
+    ?? lastInitConfig?.cliSessionId;
+  return antigravityNativeEligibilityLog.read(Date.now(), expectedCid);
+}
+
+function armAntigravityEligibilityTurn(
+  item: PendingCliInput,
+  submittedContent: string,
+  bridgeTurnId: string | undefined,
+  durableWrite: boolean,
+): void {
+  if (!isAntigravityTerminalEligibilitySession()) return;
+  const preWriteInputSeq = readAntigravityNativeEligibilityLog()?.inputSequence ?? 0;
+  antigravityEligibilityRecovery.armWrite({
+    item,
+    turnId: item.turnId,
+    originTurnId: item.eligibilityRecoveryOriginTurnId ?? item.turnId,
+    bridgeTurnId,
+    dispatchAttempt: item.dispatchAttempt,
+    submittedContent,
+    cliSpawnGeneration,
+    webSubmitGen: antigravityEligibilityWebInputGen,
+    rawGen: rawInputWriteGeneration,
+    interruptGen: antigravityEligibilityInterruptGen,
+    preWriteInputSeq,
+    writeStartedAtMs: Date.now(),
+    noReplay: item.noReplay === true,
+    durable: durableWrite,
+    hasQueuedActivationToken: !!item.queuedActivationToken,
+  });
+}
+
+function clearAntigravityEligibilityQuarantineAndSubmitChain(
+  turnId: string | undefined,
+  dispatchAttempt: number | undefined,
+): void {
+  if (turnId && typeof submitFailureChains?.cancel === 'function') {
+    submitFailureChains.cancel({
+      turnId,
+      dispatchAttempt,
+      cliGeneration: cliSpawnGeneration,
+    });
+  }
+  const quarantine = typeof currentInputDeliveryQuarantine === 'function'
+    ? currentInputDeliveryQuarantine()
+    : undefined;
+  if (
+    quarantine
+    && (!turnId || quarantine.turnId === turnId)
+    && quarantine.dispatchAttempt === dispatchAttempt
+    && typeof releaseInputDeliveryQuarantine === 'function'
+  ) {
+    releaseInputDeliveryQuarantine(quarantine, 'antigravity eligibility check failure');
+  }
+}
+
+function retireUnstartedAntigravityEligibilityMark(
+  turnId: string | undefined,
+  bridgeTurnId: string | undefined,
+  dispatchAttempt: number | undefined,
+  opts: { retireAttribution: boolean },
+): void {
+  const targetTurnId = turnId ?? bridgeTurnId;
+  const dropped = targetTurnId
+    ? codexBridgeQueue.dropPendingTurn(targetTurnId, dispatchAttempt, false)
+    : null;
+  if (dropped) {
+    try { checkpointStructuredBridgeRecovery(); } catch { /* best-effort */ }
+  }
+  if (opts.retireAttribution && (dropped || turnId)) {
+    retireStructuredTurnAttribution([dropped ?? { turnId: turnId!, dispatchAttempt }]);
+  }
+}
+
+function antigravityEligibilityTerminalNotice(
+  decision: Extract<AntigravityEligibilityDecision<PendingCliInput>, { action: 'terminal_failure' }>,
+): string {
+  if (decision.reason === 'non_transient') {
+    return t('worker.antigravity_eligibility_non_transient', { cliName: cliName() });
+  }
+  if (decision.reason === 'restart_ineligible') {
+    return t('worker.antigravity_eligibility_restart_ineligible', { cliName: cliName() });
+  }
+  if (decision.reason === 'activation_unsettled') {
+    return t('worker.antigravity_eligibility_activation_unsettled', { cliName: cliName() });
+  }
+  return t('worker.antigravity_eligibility_exhausted', {
+    cliName: cliName(),
+    attempts: decision.attemptsUsed,
+  });
+}
+
+function maybeRecoverAntigravityEligibilityFailure(
+  trigger: 'prompt_ready' | 'pre_start_expiry',
+): 'none' | 'recovering' | 'terminal' {
+  // Re-entrant call from the recovery-triggered drain: the drain re-enters
+  // codexBridgeIngest → pruneExpiredStructuredHeadsAndEmit → this function.
+  // Evaluate only the outermost frame, otherwise the chain recurses until the
+  // stack overflows (normal Antigravity bridge turns have no eligibility error
+  // but still arm a write and hit the drain).
+  if (antigravityEligibilityRecoveryEvalDepth > 0) return 'none';
+  if (!isAntigravityTerminalEligibilitySession()) return 'none';
+  if (antigravityEligibilityRecovery.isAwaitingDaemonRestart()) return 'none';
+  const armedId = antigravityEligibilityRecovery.armedTurnIdentity();
+  if (!armedId) return 'none';
+  // Fence only while the adapter write itself is still in flight; do NOT fence
+  // on the outer `isFlushing` mutex so post-`settleSubmission` re-drives inside
+  // `flushPending()` (`redriveRejectedStructuredReady()`) can evaluate cleanly
+  // on non-bridge backends before `isPromptReady` latches.
+  const submissionInFlight = typeof cliSubmissionInFlight !== 'undefined' && cliSubmissionInFlight !== null;
+  if (submissionInFlight) return 'none';
+
+  if (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive()
+    && typeof codexBridgeDrainAndMaybeEmit === 'function') {
+    // Hold the re-entrancy fence across the drain: the drain can synchronously
+    // re-enter codexBridgeIngest → pruneExpired… → maybeRecover…, whose top
+    // guard then short-circuits. Reset in finally so a throw never wedges it.
+    antigravityEligibilityRecoveryEvalDepth += 1;
+    try {
+      codexBridgeDrainAndMaybeEmit({ signalIdle: false });
+    } catch (error) {
+      // A failed evidence refresh cannot prove non-delivery. Keep the write armed
+      // for the next clean read instead of evaluating stale transcript flags.
+      log(`Antigravity eligibility evidence drain failed; deferring recovery: ${error instanceof Error ? error.message : String(error)}`);
+      return 'none';
+    } finally {
+      antigravityEligibilityRecoveryEvalDepth -= 1;
+    }
+  }
+
+  const targetTurnId = armedId.turnId ?? armedId.bridgeTurnId;
+  const matchingBridgeTurn = targetTurnId
+    ? codexBridgeQueue.peek().find(turn =>
+      turn.turnId === targetTurnId && turn.dispatchAttempt === armedId.dispatchAttempt)
+    : undefined;
+  const transcriptStarted = Boolean(
+    matchingBridgeTurn && (matchingBridgeTurn.started || matchingBridgeTurn.finalText !== undefined),
+  );
+  const hasFinalSendEvidence = Boolean(
+    (matchingBridgeTurn && structuredTurnHasFinalSendEvidence(matchingBridgeTurn))
+    || (armedId.turnId
+      && armedId.turnId === currentBotmuxTurnId
+      && armedId.dispatchAttempt === currentBotmuxDispatchAttempt
+      && currentTurnHasFinalEvidence()),
+  );
+
+  const logState = readAntigravityNativeEligibilityLog();
+
+  const decision = antigravityEligibilityRecovery.evaluate({
+    cliSpawnGeneration,
+    webSubmitGen: antigravityEligibilityWebInputGen,
+    rawGen: rawInputWriteGeneration,
+    interruptGen: antigravityEligibilityInterruptGen,
+    submissionInFlight,
+    cliRestartInProgress,
+    closeRequested,
+    fatalWorkerErrorPending,
+    autoRestartEligible: isAntigravityEligibilityAutoRestartEligible(),
+    hasUnsettledQueuedActivation: typeof queuedActivationReceipts?.size === 'function'
+      && queuedActivationReceipts.size() > 0,
+    transcriptStarted,
+    hasFinalSendEvidence,
+    logState,
+  });
+
+  if (decision.action === 'none') return 'none';
+
+  clearAntigravityEligibilityQuarantineAndSubmitChain(
+    decision.turnId ?? decision.bridgeTurnId,
+    decision.dispatchAttempt,
+  );
+  retireUnstartedAntigravityEligibilityMark(
+    decision.turnId,
+    decision.bridgeTurnId,
+    decision.dispatchAttempt,
+    { retireAttribution: true },
+  );
+  inflightInputs.retire(decision.item);
+
+  if (decision.action === 'request_recovery') {
+    log(
+      `Antigravity Eligibility Check transient failure detected (${trigger}, source=${decision.source}, `
+      + `category=${decision.category}, attempt=${decision.attempt}/${decision.maxAttempts}, `
+      + `delayMs=${decision.delayMs}, replayEligible=${decision.replayEligible})`,
+    );
+    const publishRecovery = (): void => {
+      antigravityEligibilityRecovery.markAwaitingDaemonRestart(decision.delayMs, {
+        turnId: decision.turnId,
+        originTurnId: decision.originTurnId,
+      });
+      clearAntigravityEligibilityHoldFallbackTimer();
+      const holdFallbackMs = Math.max(0, decision.delayMs) + 5_050;
+      antigravityEligibilityHoldFallbackTimer = setTimeout(() => {
+        antigravityEligibilityHoldFallbackTimer = undefined;
+        if (cliRestartInProgress || closeRequested || !backend) return;
+        if (!antigravityEligibilityRecovery.isAwaitingDaemonRestart()) {
+          if (!isPromptReady) idleDetector?.fireIdle();
+          void flushPending();
+        }
+      }, holdFallbackMs);
+      antigravityEligibilityHoldFallbackTimer.unref?.();
+      send({
+        type: 'antigravity_eligibility_recovery',
+        ...(decision.turnId ? { turnId: decision.turnId } : {}),
+        ...(decision.originTurnId ? { originTurnId: decision.originTurnId } : {}),
+        attempt: decision.attempt,
+        maxAttempts: decision.maxAttempts,
+        delayMs: decision.delayMs,
+        category: decision.category,
+        replayEligible: decision.replayEligible,
+        ...(decision.noReplay && !decision.durable ? { announceNoReplayRestart: true } : {}),
+        ...(decision.dispatchAttempt !== undefined ? { dispatchAttempt: decision.dispatchAttempt } : {}),
+      });
+    };
+    if (decision.durable && decision.turnId) {
+      // Durable already has a retryable failed-turn record before recovery is
+      // admitted. Ordinary replay/noReplay must publish recovery FIRST: a worker
+      // exit between the two IPCs would otherwise lose the compensation owner.
+      emitTurnTerminal(decision.turnId, 'failed', 'antigravity_eligibility_failed', decision.dispatchAttempt);
+      publishRecovery();
+    } else {
+      publishRecovery();
+      if (decision.replayEligible && decision.turnId) {
+        send({
+          type: 'turn_input_superseded',
+          turnId: decision.turnId,
+          reason: 'antigravity_eligibility_recovery',
+          rememberTerminal: false,
+        });
+      } else if (decision.turnId) {
+        send({
+          type: 'turn_input_superseded',
+          turnId: decision.turnId,
+          reason: 'structured_pre_start_expired',
+          rememberTerminal: false,
+        });
+        // The daemon owns the noReplay "restart admitted" notice. Sending it
+        // here would contradict a synchronous refusal (for example, another
+        // recovery already occupying this session's single restart slot).
+      }
+    }
+    return 'recovering';
+  }
+
+  log(
+    `Antigravity Eligibility Check terminal failure (${trigger}, source=${decision.source}, `
+    + `reason=${decision.reason}, category=${decision.category}, attempts=${decision.attemptsUsed})`,
+  );
+  if (decision.durable && decision.turnId) {
+    emitTurnTerminal(decision.turnId, 'failed', 'antigravity_eligibility_failed', decision.dispatchAttempt);
+  } else {
+    if (decision.turnId) {
+      send({
+        type: 'turn_input_superseded',
+        turnId: decision.turnId,
+        reason: 'structured_pre_start_expired',
+        rememberTerminal: false,
+      });
+    }
+    if (!decision.alreadyNotified) {
+      send({
+        type: 'user_notify',
+        kind: 'structured_turn_not_collected',
+        ...(decision.turnId ? { turnId: decision.turnId } : {}),
+        ...(decision.dispatchAttempt !== undefined ? { dispatchAttempt: decision.dispatchAttempt } : {}),
+        message: antigravityEligibilityTerminalNotice(decision),
+      });
+    }
+  }
+  return 'terminal';
+}
+
+function cancelAntigravityEligibilityRecoveryForEvidence(
+  turnId: string,
+  evidence: 'start' | 'final' | 'terminal',
+): void {
+  if (!isAntigravityTerminalEligibilitySession()) return;
+  const awaiting = antigravityEligibilityRecovery.awaitingDaemonRestartTurnIdentity();
+  if (!awaiting || (awaiting.turnId !== turnId && awaiting.originTurnId !== turnId)) return;
+  const cancelTurnId = awaiting.turnId ?? turnId;
+  const originTurnId = awaiting.originTurnId ?? turnId;
+  // Release the worker hold before publishing the cancellation so a late native
+  // edge cannot leave flushPending wedged behind an already-finished turn.
+  releaseAntigravityEligibilityRestartHold(true);
+  send({
+    type: 'antigravity_eligibility_recovery_cancel',
+    turnId: cancelTurnId,
+    originTurnId,
+    evidence,
+  });
+}
+
+function noteAntigravityEligibilityInterrupt(expectedTurnId?: string): void {
+  if (expectedTurnId === undefined) {
+    antigravityEligibilityInterruptGen += 1;
+    antigravityEligibilityRecovery.clearArmedWrite();
+    releaseAntigravityEligibilityRestartHold(true);
+    return;
+  }
+  const armedId = antigravityEligibilityRecovery.armedTurnIdentity();
+  const awaitingId = antigravityEligibilityRecovery.awaitingDaemonRestartTurnIdentity();
+  if (
+    armedId?.turnId === expectedTurnId
+    || armedId?.originTurnId === expectedTurnId
+    || awaitingId?.turnId === expectedTurnId
+    || awaitingId?.originTurnId === expectedTurnId
+    || currentBotmuxTurnId === expectedTurnId
+  ) {
+    antigravityEligibilityInterruptGen += 1;
+    if (armedId?.turnId === expectedTurnId || armedId?.originTurnId === expectedTurnId) {
+      antigravityEligibilityRecovery.clearArmedWrite();
+    }
+    releaseAntigravityEligibilityRestartHold(true);
+  }
 }
 
 /** Exact worker-written input belonging to the current Antigravity turn, or
@@ -31270,6 +31682,11 @@ function structuredTurnHasFinalSendEvidence(turn: CodexPendingTurn): boolean {
  *  methods must never do this mutation invisibly: every removal funnels
  *  through this helper and drains ready output in the same call stack. */
 function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
+  // A recovery-triggered drain synchronously re-enters ingest → prune. The
+  // outer prune owns the whole settlement: skipping only inner maybeRecover
+  // would let generic pre-start expiry settle the turn before the outer frame
+  // can apply the more specific Eligibility Check decision.
+  if (antigravityEligibilityRecoveryEvalDepth > 0) return false;
   // A slow adapter receipt can outlive STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
   // while writeInput still owns the exact mark. Expiring it here would retire a
   // live turn before armInputDeliveryQuarantine() can attach its deferred
@@ -31296,6 +31713,9 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
   if (typeof holdStructuredStartLeasesWhileTraexNativeContinuation === 'function') {
     holdStructuredStartLeasesWhileTraexNativeContinuation();
   }
+  const eligibilityRecoveryOutcome = typeof maybeRecoverAntigravityEligibilityFailure === 'function'
+    ? maybeRecoverAntigravityEligibilityFailure('pre_start_expiry')
+    : 'none';
   let fenceCurrentRpcEngine = false;
   const settledByTerminal = new Set<CodexPendingTurn>();
   const displayRetirements: CodexPendingTurn[] = [];
@@ -31412,7 +31832,16 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
       notifyUncollectedStructuredTurns(turnsNeedingNotice);
     },
   );
-  if (dropped.length === 0) return false;
+  if (dropped.length === 0) {
+    if (eligibilityRecoveryOutcome === 'terminal') {
+      redriveRejectedStructuredReady();
+      return true;
+    }
+    if (eligibilityRecoveryOutcome === 'recovering') {
+      return true;
+    }
+    return false;
+  }
   log(`${source}: expired ${dropped.length} structured head(s) without transcript start (${dropped.map(turn => turn.turnId).join(', ')})`);
   // The notice handler already retires its reply card. Only emit a separate
   // display edge for inputs whose own prior notice suppressed this one.
@@ -42067,6 +42496,14 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // Reject the heuristic and re-arm IdleDetector so the later transcript-final
   // fireIdle() can drive the real ready edge.
   releaseInterruptedStructuredBridgeOnFirstPrompt();
+  if (typeof antigravityEligibilityRecovery !== 'undefined' && antigravityEligibilityRecovery.isAwaitingDaemonRestart()) {
+    log('Ignoring prompt-ready while awaiting Antigravity eligibility recovery restart');
+    return;
+  }
+  if (typeof maybeRecoverAntigravityEligibilityFailure === 'function'
+    && maybeRecoverAntigravityEligibilityFailure('prompt_ready') === 'recovering') {
+    return;
+  }
   if (hasStructuredLifecycleBlock() && !spawnArgvInitialPromptBusy) {
     // Grok is lifecycle-blocking, but its FIRST ready is still a pre-execution
     // composer / idle-detector edge while the argv-baked prompt is running.
@@ -45009,6 +45446,7 @@ async function flushPending(): Promise<void> {
   // old CLI. Never let a new flush (including one triggered by the old
   // backend's idle/task-done callback) write across that restart boundary.
   if (cliRestartInProgress) return;
+  if (typeof antigravityEligibilityRecovery !== 'undefined' && antigravityEligibilityRecovery.isAwaitingDaemonRestart()) return;
   if (initialInputOwnershipPending) return;
   if (shouldHoldCodexRunnerInput(codexRunnerFreshness) && !pendingCodexUpgradeSteer()) return;
   // Static type-ahead support and the terminal startup timeout cannot prove
@@ -46630,6 +47068,10 @@ async function flushPending(): Promise<void> {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
           ownWriteBusy: true,
         });
+        if (!reuseCodexRpcPreparation && !isTypeAhead && typedIntoComposer
+          && typeof armAntigravityEligibilityTurn === 'function') {
+          armAntigravityEligibilityTurn(item, submittedText, bridgeTurnId, durableWrite);
+        }
         if (claudeBridgeActive && idleDetector) {
           const start = !isTypeAhead ? currentClaudePtyStartEvidence() : undefined;
           idleDetector.noteClaudePtyWrite(start && start.head.turnId === item.turnId
@@ -47582,6 +48024,9 @@ async function flushPending(): Promise<void> {
           );
           structuredTurnsWithSubmitNotice.add(bridgeTurnId);
         }
+        if (typeof antigravityEligibilityRecovery !== 'undefined') {
+          antigravityEligibilityRecovery.clearArmedWrite();
+        }
         log(`writeInput threw: ${err?.message ?? err}`);
         if (blockedBeforeWrite && submissionBackend) {
           // This exact item is known not to have touched the PTY. Keep its
@@ -47850,6 +48295,9 @@ async function flushPending(): Promise<void> {
           codexAppReadyAuthority,
           codexAppLivenessHandle,
         );
+        if ((result.failureReason || recoveryFailureReason) && typeof antigravityEligibilityRecovery !== 'undefined') {
+          antigravityEligibilityRecovery.clearArmedWrite();
+        }
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
           deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
           if (deliveryQuarantine) inflightInputs.forget(item);
@@ -48375,6 +48823,7 @@ function sendToPty(
      *  path's `atMostOnce → noReplay` for a keyed follow-up delivered to a LIVE
      *  worker via `type: 'message'` (codex #776 round-8; turn-level PR #71). */
     atMostOnce?: true;
+    eligibilityRecoveryOriginTurnId?: string;
     taskContinuation?: import('./types.js').TaskContinuationDispatchMarker;
     enqueuedAt?: number;
   } = {},
@@ -48422,6 +48871,7 @@ function sendToPty(
     ...(opts.durablePrimaryInbox ? { durablePrimaryInbox: true } : {}),
     ...(opts.linkRefMode ? { linkRefMode: opts.linkRefMode } : {}),
     ...(opts.atMostOnce ? { noReplay: true } : {}),
+    ...(opts.eligibilityRecoveryOriginTurnId ? { eligibilityRecoveryOriginTurnId: opts.eligibilityRecoveryOriginTurnId } : {}),
     ...(opts.taskContinuation ? { taskContinuation: opts.taskContinuation } : {}),
     ...(opts.vcMeetingImTurnOrigin
       ? { vcMeetingImTurnOrigin: opts.vcMeetingImTurnOrigin }
@@ -50837,6 +51287,7 @@ async function spawnCliBody(
     cfg.protectedMcpPolicy,
   );
   resetAntigravityNativeQuotaLog();
+  if (typeof resetAntigravityNativeEligibilityLog === 'function') resetAntigravityNativeEligibilityLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
   localAttestedCliProcess = undefined;
@@ -60632,6 +61083,7 @@ async function spawnCliBody(
       if (typeof clearRunnerIdleRecovery === 'function') clearRunnerIdleRecovery();
     }
     if (lastInitConfig?.cliId === 'qodercli') failPendingQoderControlRequests('error');
+    if (typeof antigravityEligibilityRecovery !== 'undefined') antigravityEligibilityRecovery.onProcessReset();
     lastCliExitServerReplaced = exitMarksServerReplaced({
       intentionalRestart,
       backendReportsServerReplaced: observedBackend.exitedBecauseServerReplaced?.() === true,
@@ -61392,6 +61844,7 @@ function killCli(opts: {
   }
   if (lastInitConfig?.cliId === 'qodercli') failPendingQoderControlRequests('error');
   resetAntigravityNativeQuotaLog();
+  if (typeof resetAntigravityNativeEligibilityLog === 'function') resetAntigravityNativeEligibilityLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
   localAttestedCliProcess = undefined;
@@ -65780,6 +66233,10 @@ function emitTurnTerminal(
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
+  if (errorCode !== 'antigravity_eligibility_failed'
+    && typeof cancelAntigravityEligibilityRecoveryForEvidence === 'function') {
+    cancelAntigravityEligibilityRecoveryForEvidence(turnId, 'terminal');
+  }
   if (typeof turnInactivityWatchdog !== 'undefined') turnInactivityWatchdog?.settle(turnId, dispatchAttempt);
   if (typeof protectedMcpTurnLifetime !== 'undefined') {
     const resume = () => emitTurnTerminal(
@@ -66157,6 +66614,9 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
   if (closeRequested && msg.type === 'final_output') {
     log('Dropped final_output after close fence');
     return;
+  }
+  if (msg.type === 'final_output' && typeof cancelAntigravityEligibilityRecoveryForEvidence === 'function') {
+    cancelAntigravityEligibilityRecoveryForEvidence(msg.turnId, 'final');
   }
   if (msg.type === 'cli_session_id') observeContractNativeSession(msg.cliSessionId);
   const outboundMsg: WorkerToDaemon =
@@ -69041,6 +69501,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           break;
         }
       }
+      if (!msg.eligibilityRecoveryOriginTurnId && typeof releaseAntigravityEligibilityRestartHold === 'function') {
+        releaseAntigravityEligibilityRestartHold(true);
+      }
       // Release an idle background hold before cross-principal / queue gating
       // ONLY when the queue is empty and this incoming message can actually
       // drain immediately (never for a queued schedule, a serial turn when the
@@ -69259,6 +69722,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             ...(msg.activeTurnSteer ? { activeTurnSteer: true } : {}),
             ...(msg.steerSenderOpenId ? { steerSenderOpenId: msg.steerSenderOpenId } : {}),
             ...(msg.atMostOnce ? { atMostOnce: true } : {}),
+            ...(msg.eligibilityRecoveryOriginTurnId ? { eligibilityRecoveryOriginTurnId: msg.eligibilityRecoveryOriginTurnId } : {}),
             queuedActivationToken: msg.queuedActivationToken,
             replyTurnId: msg.replyTurnId,
             vcMeetingImTurnOrigin: msg.vcMeetingImTurnOrigin,
@@ -69733,6 +70197,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'raw_input': {
       try {
+      if (typeof releaseAntigravityEligibilityRestartHold === 'function') {
+        releaseAntigravityEligibilityRestartHold(true);
+      }
       if (!(typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0)) {
         msg.enqueuedAt = Date.now();
       }
@@ -70085,26 +70552,47 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         emitAmbiguous: () => emitTurnTerminal(currentBotmuxTurnId!, 'ambiguous', undefined, currentBotmuxDispatchAttempt),
         release: () => { durableTurnInFlight = false; inflightInputs.onTurnComplete(); },
       });
+      if (typeof clearAntigravityEligibilityHoldFallbackTimer === 'function') {
+        clearAntigravityEligibilityHoldFallbackTimer();
+      }
+      if (typeof antigravityEligibilityRecovery !== 'undefined') {
+        antigravityEligibilityRecovery.onProcessReset();
+      }
+      if (msg.reason === 'eligibility_recovery' && lastInitConfig && !lastInitConfig.cliSessionId) {
+        const observedEligibilityCid = inputDeliveryObservedCliSessionId ?? lastSpawnEffectiveCliSessionId;
+        if (observedEligibilityCid && typeof persistCliSessionId === 'function') {
+          persistCliSessionId(observedEligibilityCid);
+        }
+      }
       await restartCliProcess(
         msg.updateWorkingDir
           ? `cwd-move respawn → ${msg.updateWorkingDir}`
           : msg.reason === 'account_rotation'
             ? 'antigravity account rotation'
-            : 'daemon request',
-        // cwd-move / topicEffort / account_rotation 是主动运维/轮换迁移、不是崩溃恢复，
+            : msg.reason === 'eligibility_recovery'
+              ? 'antigravity eligibility check failure'
+              : 'daemon request',
+        // cwd-move / topicEffort / account_rotation / eligibility_recovery 是主动运维/恢复重启、不是崩溃恢复，
         // 不计入 tier-2 强制 FRESH 的重启预算；respawn 真失败仍有 claude_exit → daemon
         // auto-restart 那条裸 restart 的计数兜底。
         {
           preservePending: true,
           allowUnconfirmedActivationReplay: msg.allowUnconfirmedActivationReplay === true && !!msg.attemptId,
           restartSharedClient: sharedClient,
-          immediate: msg.reason === 'account_rotation',
+          immediate: msg.reason === 'account_rotation' || msg.reason === 'eligibility_recovery',
           // launchSettingChange: a reload the user asked for to apply a per-session
           // launch setting (the card's Advisor pick), not crash recovery.
           skipRestartBudget: !!msg.updateWorkingDir || !!msg.topicEffort || msg.reason === 'account_rotation'
+            || msg.reason === 'eligibility_recovery'
             || msg.launchSettingChange === true,
-          ...(msg.topicEffort ? { exactResumeSessionId: msg.topicEffort.nativeSessionId } : {}),
-          ...(msg.reason === 'account_rotation' ? { restartCause: 'antigravity-account-rotation' as const } : {}),
+          ...(msg.topicEffort
+            ? { exactResumeSessionId: msg.topicEffort.nativeSessionId }
+            : {}),
+          ...(msg.reason === 'account_rotation'
+            ? { restartCause: 'antigravity-account-rotation' as const }
+            : msg.reason === 'eligibility_recovery'
+              ? { restartCause: 'antigravity-eligibility-recovery' as const }
+              : {}),
         },
       );
       break;
@@ -70678,12 +71166,23 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (isCriticalInterruptKey(msg.key)) {
         cliInterruptGeneration++;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+        if (typeof noteAntigravityEligibilityInterrupt === 'function') {
+          noteAntigravityEligibilityInterrupt();
+        }
       }
       await handleTermAction(msg.key);
       break;
     }
 
+    case 'antigravity_eligibility_recovery_cancel': {
+      noteAntigravityEligibilityInterrupt(msg.turnId);
+      break;
+    }
+
     case 'cancel_queued_turn': {
+      if (typeof noteAntigravityEligibilityInterrupt === 'function') {
+        noteAntigravityEligibilityInterrupt(msg.turnId);
+      }
       handleQueuedTurnCancel(msg.requestId, msg.turnId);
       break;
     }
@@ -70698,6 +71197,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (!msg.modelRemoval) {
         cliInterruptGeneration++;
         if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+        if (typeof noteAntigravityEligibilityInterrupt === 'function') noteAntigravityEligibilityInterrupt(msg.turnId);
       }
       await handleExactTurnInterrupt(msg.requestId, msg.turnId, msg.modelRemoval);
       break;
@@ -70820,6 +71320,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       authorizeExecutionCapacityObservationTermination();
       cancelRetiredRuntimeExit();
       closeRequested = true;
+      if (typeof antigravityEligibilityRecovery !== 'undefined') antigravityEligibilityRecovery.dispose();
       if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
       if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
       if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
@@ -70892,6 +71393,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'detach_for_transfer': {
       log('Transfer detach requested');
       cancelRetiredRuntimeExit();
+      if (typeof antigravityEligibilityRecovery !== 'undefined') antigravityEligibilityRecovery.dispose();
       stopScreenshotLoop();
       // Ask an idle Remote Runner to detach cleanly before SIGTERM teardown so
       // provider-side cleanup runs; a busy runner refuses immediately and falls
@@ -71060,6 +71562,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       lastAbortedCloseRequestId = null;
       backend?.commitDestroySession?.();
       closeRequested = true;
+      if (typeof antigravityEligibilityRecovery !== 'undefined') antigravityEligibilityRecovery.dispose();
       if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
       if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
       if (typeof traexNativeViewportRefresh !== 'undefined') traexNativeViewportRefresh.stop();
@@ -71379,6 +71882,7 @@ grokRuntimePollTimer.unref?.();
 
 function cleanup(): void {
   missingBackendRecovery.dispose();
+  if (typeof antigravityEligibilityRecovery !== 'undefined') antigravityEligibilityRecovery.dispose();
   clearDeferredSessionReady();
   if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
   if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
@@ -71434,6 +71938,7 @@ async function shutdownWorkerForParentExitImpl(reason: string, exitCode = 0): Pr
   // Dispose before RPC teardown yields: a missing-handle timer must never
   // revive the CLI generation that this worker is already retiring.
   missingBackendRecovery.dispose();
+  if (typeof antigravityEligibilityRecovery !== 'undefined') antigravityEligibilityRecovery.dispose();
   // Retirement starts before the first await. A title/plugin/teardown continuation
   // may otherwise respawn a replacement while RPC shutdown is still waiting,
   // reviving the generation this process is supposed to retire.
