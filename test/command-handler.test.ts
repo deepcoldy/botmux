@@ -866,7 +866,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startAntigravitySharedConversationSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { atomcodeResumeTargetExists } from '../src/services/atomcode-sessions.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
@@ -8488,6 +8488,18 @@ describe('handleCommand', () => {
           title: 'Imported session',
           lastActivityAt: 1,
         }, ds, deps, LARK_APP_ID),
+      },
+      {
+        label: 'switch_antigravity_shared',
+        expectedAction: '不能切换 Antigravity 共享对话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startAntigravitySharedConversationSession({
+          conversationId: 'de944915-f46a-444e-a8e1-70afdd4fb7c4',
+          title: 'Shared Antigravity conversation',
+        }, ds, deps, LARK_APP_ID, {
+          transport: 'agy-connect',
+          serverFile: '/tmp/agy-server.json',
+          home: '/tmp/agy-home',
+        }),
       },
     ])('uses owner-specific refusal wording on $label for non-Codex owners and Antigravity creating', async ({ expectedAction, invoke }) => {
       const queuedDs = makeDaemonSession({
