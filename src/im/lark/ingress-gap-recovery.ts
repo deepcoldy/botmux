@@ -12,12 +12,15 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { extractListenerMessageText } from '../../services/message-listener.js';
 import { messageMentionsBot } from './message-parser.js';
 
-/** 断线（或进程停摆）超过它才补收。 */
+/** 运行中断线超过它才补收；进程启动后的第一遍不看它。启动补收里比它新的真人消息按实时消息处理。 */
 export const INGRESS_GAP_THRESHOLD_MS = 2 * 60_000;
 /** 断点左侧多扫的余量；断点右侧同宽的一段消息可能已经送达过。 */
 export const INGRESS_GAP_MARGIN_MS = 2 * 60_000;
 /** 一次补收最多回看这么久，更早的消息不再自动处理。 */
 export const INGRESS_GAP_MAX_WINDOW_MS = 24 * 60 * 60_000;
+
+/** 飞书没收到确认时最晚一档重推的间隔；比它新的消息还等得到重推。 */
+export const LARK_LAST_REPUSH_MS = 6 * 60 * 60_000;
 
 /** 断点写盘间隔；进程停摆时 healthyAt 最多落后这么久。 */
 export const INGRESS_GAP_FLUSH_MS = 30_000;
@@ -45,6 +48,8 @@ export interface IngressGapWindow {
   legacyEvidenceIncomplete?: boolean;
   /** 断点早于 24 小时上限，`since` 之前的消息没有扫。 */
   capped: boolean;
+  /** 进程启动后的第一遍补收：停机再短也扫。 */
+  startup?: true;
 }
 
 export type IngressGapDecision =
@@ -57,7 +62,8 @@ export type IngressGapDecision =
   | 'control-command'
   | 'already-replied'
   | 'deduped'
-  | 'dedup-expired';
+  | 'dedup-expired'
+  | 'identity-unresolved';
 
 export interface IngressGapVerdict {
   messageId: string;
@@ -182,8 +188,9 @@ export function planIngressGapWindow(
   now: number,
   liveSince?: number,
   legacyEvidenceIncomplete?: boolean,
+  startup?: boolean,
 ): IngressGapWindow | undefined {
-  if (outageFrom === undefined || now - outageFrom <= INGRESS_GAP_THRESHOLD_MS) return undefined;
+  if (outageFrom === undefined || (!startup && now - outageFrom <= INGRESS_GAP_THRESHOLD_MS)) return undefined;
   const wanted = outageFrom - INGRESS_GAP_MARGIN_MS;
   const since = Math.max(wanted, now - INGRESS_GAP_MAX_WINDOW_MS);
   return {
@@ -193,6 +200,7 @@ export function planIngressGapWindow(
     ...(liveSince !== undefined ? { liveSince } : {}),
     ...(legacyEvidenceIncomplete ? { legacyEvidenceIncomplete: true } : {}),
     capped: since > wanted,
+    ...(startup ? { startup: true as const } : {}),
   };
 }
 

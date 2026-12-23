@@ -119,6 +119,10 @@ describe('normalizeMojoConfig', () => {
     expect(normalizeMojoConfig({ env: { A: 'b' } }).ok).toBe(true);
   });
 
+  it('rejects the retired TMates profile in raw backend env before launch', () => {
+    expect(normalizeMojoConfig({ env: { TMATES_BOT_PROFILE: '/retired/backend.json' } }).ok).toBe(false);
+  });
+
   it('validates baseUrl as an http(s) URL', () => {
     for (const bad of ['not a url', 'ftp://x/y', '', 'example.com']) {
       expect(normalizeMojoConfig({ baseUrl: bad }).ok, bad).toBe(false);

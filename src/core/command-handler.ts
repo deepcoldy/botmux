@@ -48,7 +48,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -65,7 +65,9 @@ import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './p
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
-import { closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
+import { closeResidualClause, closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualClause, legacyTMatesResidualTaskIds } from './legacy-tmates.js';
+import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from './legacy-tmates-delivery.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
 import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
@@ -265,7 +267,6 @@ import { recordCreatedWorktree } from '../services/botmux-worktree-store.js';
 import { offerWorktreeCleanup, runWorktreeCleanupJob, scrubWorktreeCleanupError } from './worktree-cleanup-run.js';
 import { runProjectGroupSlashCommand } from './project-group-command.js';
 import { runGroupContextSlashCommand } from './group-context-command.js';
-import { isGroupContextProgressMode } from '../services/group-context-settings-store.js';
 
 // ─── Exported constants ──────────────────────────────────────────────────────
 
@@ -2695,6 +2696,7 @@ function resumeResultMessage(
     case 'deferred_unmaterialized': return t('card.action.resume_deferred_unmaterialized', undefined, loc);
     case 'resume_cancelled': return t('card.action.resume_cancelled', undefined, loc);
     case 'workspace_retired': return t('card.action.resume_workspace_retired', undefined, loc);
+    case 'legacy_tmates_retirement': return `⚠️ ${legacyTMatesResidualClause()}`;
     case 'resume_start_failed': return t('card.action.resume_start_failed', undefined, loc);
     case 'resume_reconciliation_required': return t('card.action.resume_reconciliation_required', undefined, loc);
     default: return t('cmd.adopt.resume_not_found', undefined, loc);
@@ -4631,12 +4633,38 @@ export async function handleCommand(
             break;
           }
           if (closed.status === 'closed_with_residual') {
+            const isLegacyTMates = closed.residual.reason === LEGACY_TMATES_RESIDUAL_REASON;
             const isLocal = closeResidualIsLocal(closed.residual);
             logger.warn(
               `[${logTag}] session closed locally with residual (${closed.residual.reason}); `
               + `${isLocal ? 'local host subtree unproven' : `remote lineage ${closed.residual.taskId} NOT cancelled`}; `
               + 'manual cleanup required',
             );
+            if (isLegacyTMates) {
+              const content = '✅ 会话已在本地关闭，聊天记录保留。\n'
+                + `⚠️ ${closeResidualClause(closed.residual)}`;
+              const ownerOpenId = closed.current.session.ownerOpenId
+                ?? getOwnerOpenId(closed.current.larkAppId)
+                ?? getConfiguredOwnerOpenId(closed.current.larkAppId);
+              const delivery = await deliverLegacyTMatesNoticeWithFallback({
+                primary: () => sessionReply(rootId, content),
+                fallback: () => ownerOpenId
+                  ? sendUserMessage(closed.current.larkAppId, ownerOpenId, content, 'text')
+                  : Promise.resolve(''),
+                acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(targetSessionId, {
+                  remoteTaskIds: legacyTMatesResidualTaskIds(closed.residual),
+                }),
+                onError: error => logger.warn(
+                  `[${logTag}] legacy TMates close delivery/ack issue: `
+                  + `${error instanceof Error ? error.message : String(error)}`,
+                ),
+              });
+              if (delivery === 'pending') logger.warn(`[${logTag}] legacy TMates close notice remains undelivered`);
+              // Reconcile on every outcome: delivery may be reported delivered
+              // while the durable ack write failed, or another surface already acked.
+              scheduleLegacyTMatesRetirementRetry(targetSessionId);
+              break;
+            }
             await sessionReply(
               rootId,
               isLocal
@@ -5777,9 +5805,31 @@ export async function handleCommand(
                   '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
                 );
               } else if (switched.error === 'close_residual') {
+                const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
                 const isLocal = closeResidualIsLocal(switched.residual);
                 logger.warn(`[${logTag}] Repo switch stopped: old session closed with `
                   + `${isLocal ? 'an unproven local host subtree' : 'an uncancelled remote lineage'}`);
+                if (legacyTMates) {
+                  const content = '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
+                    + `⚠️ ${closeResidualClause(switched.residual)}\n`
+                    + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。';
+                  const appId = ds!.larkAppId;
+                  const ownerOpenId = ds!.session.ownerOpenId ?? getOwnerOpenId(appId) ?? getConfiguredOwnerOpenId(appId);
+                  await deliverLegacyTMatesNoticeWithFallback({
+                    primary: () => sessionReply(rootId, content),
+                    fallback: () => ownerOpenId ? sendUserMessage(appId, ownerOpenId, content, 'text') : Promise.resolve(''),
+                    acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(ds!.session.sessionId, {
+                      remoteTaskIds: legacyTMatesResidualTaskIds(switched.residual),
+                    }),
+                    onError: error => logger.warn(
+                      `[${logTag}] legacy TMates repo-switch delivery/ack issue: `
+                      + `${error instanceof Error ? error.message : String(error)}`,
+                    ),
+                  });
+                  // Always reconcile against the durable marker, including an
+                  // ack write failure after a nominally delivered reply.
+                  scheduleLegacyTMatesRetirementRetry(ds!.session.sessionId);
+                } else {
                 await sessionReply(
                   rootId,
                   isLocal
@@ -5790,6 +5840,7 @@ export async function handleCommand(
                       + `需要人工清理：\`${switched.residual.taskId}\`。\n`
                       + '**未创建新会话** —— 请先处理遗留的远端会话，再重新切换仓库。',
                 );
+                }
               } else if (switched.error === 'close_refused') {
                 // Silence here would be the worst outcome: the old session is
                 // still active AND its remote session is still running, but the
@@ -8050,6 +8101,7 @@ export async function handleCommand(
             resolvedAllowedUsers: bot.resolvedAllowedUsers,
           }, {
             dataDir: config.session.dataDir,
+            currentAllowedUsers: () => getBot(appId).resolvedAllowedUsers,
             getChatMode: getChatModeStrict,
           });
         } catch (error) {
@@ -8065,6 +8117,7 @@ export async function handleCommand(
             unexpected_arguments: 'cmd.context_sharing.unexpected_arguments',
             invalid_chat: 'cmd.context_sharing.invalid_chat',
             chat_lookup_failed: 'cmd.context_sharing.chat_lookup_failed',
+            settings_changed: 'cmd.context_sharing.settings_changed',
             group_required: 'cmd.context_sharing.group_required',
             no_owner: 'cmd.context_sharing.no_owner',
             not_admin: 'cmd.context_sharing.not_admin',
@@ -8073,30 +8126,9 @@ export async function handleCommand(
           break;
         }
 
-        if (isGroupContextProgressMode(result.settings)) {
-          await sessionReply(rootId, t(result.settings.enabled ? 'cmd.context_sharing.progress_on' : 'cmd.context_sharing.progress_off', undefined, loc));
-          break;
-        }
-        if (result.kind === 'status') {
-          const recallNote = t(`cmd.context_sharing.recall.${result.recall.state}`, undefined, loc)
-            + (result.recall.stale ? `\n${t('cmd.context_sharing.recall.stale', undefined, loc)}` : '');
-          await sessionReply(rootId, t(result.settings.enabled
-            ? 'cmd.context_sharing.status_on'
-            : 'cmd.context_sharing.status_off', {
-            max: String(result.settings.maxContextChars),
-          }, loc) + `\n\n${recallNote}`);
-          break;
-        }
-
-        const responseKey = result.enabled
-          ? (result.changed ? 'cmd.context_sharing.enabled' : 'cmd.context_sharing.already_enabled')
-          : (result.changed ? 'cmd.context_sharing.disabled' : 'cmd.context_sharing.already_disabled');
-        const recallNote = result.enabled && result.recall
-          ? `\n\n${t(`cmd.context_sharing.recall.${result.recall.state}`, undefined, loc)}`
-            + (result.recall.stale ? `\n${t('cmd.context_sharing.recall.stale', undefined, loc)}` : '')
-          : '';
-        await sessionReply(rootId, t(responseKey, { max: String(result.settings.maxContextChars) }, loc) + recallNote);
-        logger.info(`[${logTag}] /context-sharing ${result.enabled ? 'on' : 'off'} chat=${chatId}`);
+        const key = !result.settings.enabled ? 'cmd.context_sharing.progress_off'
+          : result.settings.allowHistoryLookup ? 'cmd.context_sharing.on_demand' : 'cmd.context_sharing.progress_on';
+        await sessionReply(rootId, t(key, undefined, loc));
         break;
       }
 

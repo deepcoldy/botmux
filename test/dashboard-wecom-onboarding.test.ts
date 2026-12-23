@@ -288,9 +288,6 @@ describe('Wecom onboarding private receipt and exact activation', () => {
   it.each(['codex', 'definitely-unknown-cli'])('rejects the removed pty spelling before any CLI probe: %s', async cliId => {
     await expect(preflightWecomOnboarding({ cliId, backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
   });
-  it('rejects Lark-only managed agents before registration', async () => {
-    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'tmux' })).rejects.toThrow('wecom_cli_unavailable');
-  });
   it('checks local inputs before producing any platform QR', async () => {
     await expect(preflightWecomOnboarding({
       cliId: 'definitely-unknown-cli'

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,6 +40,34 @@ it('exposes deterministic capture rejection as a typed terminal error', () => {
   expect(isInputCaptureTerminalRejection(thrown)).toBe(true);
   expect(thrown).toBeInstanceOf(InputCaptureTerminalRejection);
   expect((thrown as InputCaptureTerminalRejection).code).toBe('input_capture_authority_changed');
+});
+
+describe('capture sentAt 与登记时间的跨时钟偏差', () => {
+  const T = Date.parse('2026-12-23T00:00:00.000Z');
+  it('飞书时钟落后或超前 1 秒：登记后即刻回答仍被捕获', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T);
+      const behind = fixture();
+      expect(behind.runtime.capture({ ...behind.event, messageId: 'om_behind', sentAt: T - 1_000 })).toBe(true);
+      const ahead = fixture();
+      expect(ahead.runtime.capture({ ...ahead.event, messageId: 'om_ahead', sentAt: T + 1_000 })).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('明显早于登记时间、超出 skew 裕量的旧消息仍不捕获', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T);
+      const f = fixture();
+      expect(f.runtime.capture({ ...f.event, messageId: 'om_old', sentAt: T - 30_000 })).toBe(false);
+      expect(f.runtime.inspect('s', f.binding.id)!.inputs).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 it('pages full source bytes at a fixed upper sequence across restart and rejects closing over new input', async () => {

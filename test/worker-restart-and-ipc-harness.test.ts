@@ -586,7 +586,7 @@ describe('worker protected egress observability', () => {
     const env = runInNewContext(`${source.slice(start, end)}; childEnv`, {
       process: { env: { BOTMUX_PROTECTED_EGRESS_SOCKET: '/stale/e.sock',
         BOTMUX_PROTECTED_EGRESS_PROTOCOL: 'stale-protocol', BOTMUX_PROTECTED_EGRESS_REQUIRED: '1', MIX_AUTH_TOKEN: 'local-business-fixture' } },
-      cfg: {}, buildSessionChildEnv, PROTECTED_HTTP_EGRESS_SOCKET_ENV: 'BOTMUX_PROTECTED_EGRESS_SOCKET',
+      cfg: {}, perBotInjectEnv: {}, buildSessionChildEnv, PROTECTED_HTTP_EGRESS_SOCKET_ENV: 'BOTMUX_PROTECTED_EGRESS_SOCKET',
       PROTECTED_HTTP_EGRESS_PROTOCOL_ENV: 'BOTMUX_PROTECTED_EGRESS_PROTOCOL',
       applySessionTagPathEnv,
     });
