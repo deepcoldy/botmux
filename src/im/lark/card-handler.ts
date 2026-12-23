@@ -516,7 +516,9 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     lastCliInputTurnId: ds.session.lastCliInputTurnId,
     lastCodexAppInput: ds.session.lastCodexAppInput,
   };
-  const { lastScreenStatus, streamCardPending, streamCardPendingTurnId } = ds;
+  const {
+    lastScreenStatus, streamCardPending, streamCardPendingTurnId, streamCardPendingConfigSuppressed,
+  } = ds;
   const savedTurnSlot = snapshotTurnStreamingCardPostSlot(ds);
   const expectedClickGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
   return () => {
@@ -528,6 +530,7 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     if (ds.streamCardPending && (ds.streamCardTurnGeneration ?? 0) === expectedClickGeneration) {
       ds.streamCardPending = streamCardPending;
       ds.streamCardPendingTurnId = streamCardPendingTurnId;
+      ds.streamCardPendingConfigSuppressed = streamCardPendingConfigSuppressed;
       invalidateTurnStreamingCardPostSlot(ds);
       if (streamCardPending) {
         restoreTurnStreamingCardPostSlotIfUnchanged(ds, savedTurnSlot);

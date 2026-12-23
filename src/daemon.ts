@@ -792,7 +792,7 @@ import {
   rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
-import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
 import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
@@ -8635,7 +8635,7 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
       || streamingStatusCardSuppressed(ds, ds.streamCardPendingTurnId)
       || (ds.streamCardPendingConfigSuppressed === true && ds.streamCardId !== CARD_POSTING_SENTINEL),
     turnStarting: idleAutoCompactTurnStarting(ds),
-    idleCompactInFlight: ds.session.idleAutoCompact?.inFlight !== undefined,
+    idleCompactInFlight: idleAutoCompactInFlight(ds),
     pendingAsk: awaitsAskAnswer(ds),
     awaitingAuthorization: authorizationContinuationHolds(ds),
     transferring: isSessionTransferring(ds),

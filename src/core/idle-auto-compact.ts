@@ -277,10 +277,12 @@ export function applyIdleAutoCompactSetting(
   // already-due old stretch before a full post-wait idle interval has passed.
   if (prev?.waitingOnPerson) next.waitingOnPerson = true;
   if (prev?.waitEndedAt !== undefined) next.waitEndedAt = prev.waitEndedAt;
+  // The enable switch controls NEW idle compacts, not ownership of one the
+  // worker already accepted. Keep its claim until terminal/idle/stale settlement.
+  if (prev?.inFlight) next.inFlight = prev.inFlight;
   if (change.enabled && prev?.enabled) {
     // Re-affirming "on" (stale card, minutes change) keeps the live bookkeeping.
     if (prev.idleSince !== undefined) next.idleSince = prev.idleSince;
-    if (prev.inFlight) next.inFlight = prev.inFlight;
     if (prev.armed) next.armed = prev.armed;
   }
   session.idleAutoCompact = next;
@@ -464,6 +466,16 @@ function liveInFlight(setting: IdleAutoCompactSetting, now: number): IdleAutoCom
   return f && now - f.since < IDLE_AUTO_COMPACT_IN_FLIGHT_STALE_MS ? f : undefined;
 }
 
+/** The other automatic-compact path must yield only to a live idle claim.
+ *  Presence alone is insufficient: stale claims are reclaimed by the quiet sweep. */
+export function idleAutoCompactInFlight(
+  ds: Pick<DaemonSession, 'session'>,
+  now = Date.now(),
+): boolean {
+  const setting = ds.session.idleAutoCompact;
+  return setting !== undefined && liveInFlight(setting, now) !== undefined;
+}
+
 type IdleAutoCompactFlight = NonNullable<IdleAutoCompactSetting['inFlight']>;
 
 function hasBusyBeforeSettled(ds: IdleAutoCompactSessionState, flight: IdleAutoCompactFlight): boolean {
@@ -619,7 +631,20 @@ export function noteIdleAutoCompactScreenStatus(
     // Never went busy: it sent nothing.
     ds.idleAutoCompactArm = undefined;
   }
-  if (!enabled) return false;
+  if (!enabled) {
+    // Off stops future maintenance, not the already accepted native turn. Its
+    // busy/terminal/idle evidence must still retire the claim and release the
+    // threshold gate. Do not otherwise update disabled stretch bookkeeping.
+    if (!setting) return false;
+    const finished = liveInFlight(setting, now);
+    if (finished && hasBusyBeforeSettled(ds, finished) && !hasCompleted(ds, finished)) {
+      finished.idleBeforeSettled = idle;
+      return true;
+    }
+    if (finished) return settleCompletedIdleCompact(ds, setting, finished, finished.idleBeforeSettled ?? idle);
+    if (setting.inFlight) { delete setting.inFlight; return true; }
+    return false;
+  }
   syncArm();
   // A local command's own repaint is over; later busy edges are activity again.
   ds.idleAutoCompactLocalTurn = undefined;
@@ -1187,17 +1212,33 @@ export function runIdleAutoCompactSweep(
     // Always read through ds.session: the store's updateSession re-assigns the
     // row's fields onto the session object, replacing this nested object.
     const current = (): IdleAutoCompactSetting | undefined => ds.session.idleAutoCompact;
-    if (!current()?.enabled) {
-      // Turned off: a reason seen before is new again once it is back on.
+    const setting = current();
+    if (!setting?.enabled && !setting?.inFlight && !ds.idleAutoCompactPendingNotice) {
+      // Turned off: a reason seen before is new again once it is back on. An
+      // accepted flight or outcome is still settled below while disabled.
       idleAutoCompactDebugKey.delete(ds);
       continue;
     }
     const id = ds.session.sessionId.slice(0, 8);
     try {
+      // Expire a quiet stale claim even without another screen edge. Roll back
+      // the deletion if its durable write fails so the next sweep retries.
+      const stale = current()?.inFlight;
+      if (stale && liveInFlight(current()!, now) === undefined) {
+        delete current()!.inFlight;
+        try { deps.persist(ds); }
+        catch (error) {
+          const rollback = current();
+          if (rollback && !rollback.inFlight) rollback.inFlight = stale;
+          throw error;
+        }
+        if (ds.idleAutoCompactDispatchedTurnId === stale.turnId) ds.idleAutoCompactDispatchedTurnId = undefined;
+        deps.log(`[idle-compact] ${id} expired the stale unsettled /compact claim ${stale.turnId}`);
+      }
       // An unsettled claim is a hard stop regardless of handled/stretch. If a
       // completed/idle save rolled back, reconcile from the rollback-proof
       // witnesses first and never flush a success notice before that save works.
-      const unsettled = current()!.inFlight;
+      const unsettled = current()?.inFlight;
       if (unsettled) {
         const idle = unsettled.idleBeforeSettled
           ?? (ds.lastScreenStatus === 'idle' ? ds.idleSinceAt : undefined);
@@ -1232,6 +1273,10 @@ export function runIdleAutoCompactSweep(
         const notice = postedNotice(pending);
         deps.notify(ds, notice);
         deps.log(`[idle-compact] ${id} outcome: ${describeOutcome(notice)}`);
+      }
+      if (!current()?.enabled) {
+        idleAutoCompactDebugKey.delete(ds);
+        continue;
       }
       const abandoned = idleAutoCompactAbandonedRetry.get(ds);
       if (abandoned) {

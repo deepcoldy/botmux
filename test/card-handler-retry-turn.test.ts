@@ -205,6 +205,7 @@ import { sensitiveCardActionMeta } from '../src/im/lark/card-action-routes.js';
 import { takePurgeClickRollback } from '../src/services/image-purge-recovery.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { hostedTurnGolden, issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
+import { getBot } from '../src/bot-registry.js';
 
 const LARK_APP_ID = 'cli_app_1';
 const OWNER = 'ou_owner_user';
@@ -664,6 +665,32 @@ describe('purge_images_continue — behavioral dispatch', () => {
       suppressRecoveryCard: true,
     });
     expect(ds.session).toMatchObject(earlier);
+  });
+
+  it.each([
+    ['cardless to card-producing', true, false],
+    ['card-producing to cardless', false, true],
+  ])('restores the pending card configuration after a rejected purge (%s)', async (_label, before, during) => {
+    const mockedGetBot = vi.mocked(getBot);
+    const previous = mockedGetBot.getMockImplementation();
+    mockedGetBot.mockImplementation(() => ({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', disableStreamingCard: during },
+      resolvedAllowedUsers: [], botName: 'testbot', botOpenId: 'ou_bot',
+    }) as never);
+    try {
+      const ds = makeDs({
+        lastScreenStatus: 'idle', streamCardPending: true, streamCardPendingTurnId: 'om_old',
+        streamCardPendingConfigSuppressed: before,
+      });
+      await handleCardAction(actionData(TURN, null, 'purge_images_continue'), depsWith(ds), LARK_APP_ID);
+      const retryTurnId = sendWorkerInputMock.mock.calls[0][2];
+      expect(ds.streamCardPendingConfigSuppressed).toBe(during);
+      takePurgeClickRollback(ds, retryTurnId)!.restoreTurnState();
+      expect(ds.streamCardPendingTurnId).toBe('om_old');
+      expect(ds.streamCardPendingConfigSuppressed).toBe(before);
+    } finally {
+      if (previous) mockedGetBot.mockImplementation(previous);
+    }
   });
 
   it('keeps screen state a worker update replaced after the click', async () => {
