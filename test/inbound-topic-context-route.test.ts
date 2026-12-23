@@ -377,6 +377,42 @@ describe('inbound topic context & bare-@mention (real daemon routes)', () => {
     expect(ds.topicContextHintPending?.turnId).toBe(afterSettle.messageId);
   });
 
+  it('does not arm dedup on a history-less bare @ so the first real follow-up hint still fires once history exists', async () => {
+    const ds = seedActiveTopicSession();
+    // Opening window: session exists but has no CLI history yet.
+    ds.hasHistory = false;
+    ds.session.cliSessionId = undefined;
+    const followupHint = t('prompt.topic_context_followup', undefined, 'zh');
+
+    // 1. Bare @ while history is still empty: generic guidance only, no witness.
+    const bare = makeInbound({
+      rootId: ROOT,
+      parentId: ROOT,
+      threadId: THREAD,
+      text: '',
+    });
+    await handleThreadReply(bare.data, bare.ctx);
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(String(mocks.sendWorkerInput.mock.calls[0]![1].content)).not.toContain(followupHint);
+    expect(ds.topicContextHintPending).toBeUndefined();
+
+    // 2. The opening turn establishes history before the bare marker settles.
+    ds.hasHistory = true;
+    ds.session.cliSessionId = 'cli-live-1';
+
+    // 3. A real text @ must deliver the first effective follow-up history hint.
+    const text = makeInbound({
+      rootId: ROOT,
+      parentId: ROOT,
+      threadId: THREAD,
+      text: '请分析前面的讨论',
+    });
+    await handleThreadReply(text.data, text.ctx);
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(2);
+    expect(String(mocks.sendWorkerInput.mock.calls[1]![1].content)).toContain(followupHint);
+    expect(ds.topicContextHintPending?.turnId).toBe(text.messageId);
+  });
+
   it('emits bare-mention topic guidance on bare @Bot in an active topic even when dedup is armed', async () => {
     const ds = seedActiveTopicSession();
     ds.topicContextHintPending = { turnId: 'om_prev_unsettled', at: Date.now() };

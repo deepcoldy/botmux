@@ -17,6 +17,7 @@
  * Run:  bun run vitest run test/topic-root-context.test.ts
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { t } from '../src/i18n/index.js';
 
 // Mock the (previously used) network / side-effecting deps purely to ASSERT
 // they are never called — the hint approach must do zero first-turn fetch.
@@ -598,7 +599,9 @@ describe('buildInboundTopicContext — bare @mention handling under normal polic
     expect(res.bareMentionHint).toContain('botmux history');
   });
 
-  it('does not claim other members may have spoken on bare @ in DM / solo / opening-without-history (P2 regression)', () => {
+  it('selects the non-multi-person bare guidance (no follow-up/history template) in DM / solo / opening', () => {
+    const genericTopicHint = `${t('prompt.bare_mention_topic', undefined, 'zh')}\n`;
+    const followupHint = `${t('prompt.bare_mention_topic_followup', undefined, 'zh')}\n`;
     const nonMultiPerson: Array<[string, Partial<InboundTopicContextInput>]> = [
       ['p2p DM', { chatType: 'p2p' }],
       ['verified solo group', { soloSession: true }],
@@ -612,17 +615,29 @@ describe('buildInboundTopicContext — bare @mention handling under normal polic
         ...override,
       }));
       expect(res.kind, label).toBe('subsequent_topic_bare_mention');
-      // The multi-person follow-up wording and its history pointer must not leak.
-      expect(res.bareMentionHint, `${label}: no other-members claim`).not.toContain('其他成员');
-      expect(res.bareMentionHint, `${label}: no since-last-reply claim`).not.toContain('自你上次回复以来');
-      expect(res.bareMentionHint, `${label}: no unrestricted history nudge`).not.toContain('botmux history');
-      // The topic-aware guidance remains.
-      expect(res.bareMentionHint, label).toContain('话题');
-      expect(res.emittedTopicHint, label).toBe(true);
+      // Behavior-level template selection: the generic topic guidance, never the
+      // multi-person follow-up template (which carries the history pointer).
+      expect(res.bareMentionHint, label).toBe(genericTopicHint);
+      expect(res.bareMentionHint, label).not.toBe(followupHint);
+      expect(res.bareMentionHint, label).not.toContain('botmux history');
+      // This guidance has no history pointer, so it must not arm the dedup witness.
+      expect(res.emittedTopicHint, label).toBe(false);
     }
   });
 
+  it('arms the witness for the multi-person bare follow-up that does carry history guidance', () => {
+    const res = buildInboundTopicContext(baseInput({
+      hasActiveSession: true,
+      sessionHasPriorHistory: true,
+      bareSelfMention: true,
+    }));
+    expect(res.bareMentionHint).toBe(`${t('prompt.bare_mention_topic_followup', undefined, 'zh')}\n`);
+    expect(res.bareMentionHint).toContain('botmux history');
+    expect(res.emittedTopicHint).toBe(true);
+  });
+
   it('prefers quoted guidance when a bare @ in an active/fresh thread quotes a non-root reply (P3 regression)', () => {
+    const quotedHint = `${t('prompt.bare_mention_quoted', undefined, 'zh')}\n`;
     const active = buildInboundTopicContext(baseInput({
       hasActiveSession: true,
       sessionHasPriorHistory: true,
@@ -632,8 +647,7 @@ describe('buildInboundTopicContext — bare @mention handling under normal polic
     }));
     expect(active.kind).toBe('quoted_bare_mention');
     expect(active.emittedTopicHint).toBe(false);
-    expect(active.bareMentionHint).toContain('被引用');
-    expect(active.bareMentionHint).not.toContain('其他成员');
+    expect(active.bareMentionHint).toBe(quotedHint);
 
     const fresh = buildInboundTopicContext(baseInput({
       hasActiveSession: false,
@@ -643,7 +657,7 @@ describe('buildInboundTopicContext — bare @mention handling under normal polic
     }));
     expect(fresh.kind).toBe('first_turn_topic_bare_mention');
     expect(fresh.topicHint).toContain('botmux history');
-    expect(fresh.bareMentionHint).toContain('被引用');
+    expect(fresh.bareMentionHint).toBe(quotedHint);
   });
 
   it('emits quoted_bare_mention on a main-timeline quote bare @ without falsely claiming topic history', () => {

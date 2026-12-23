@@ -379,11 +379,14 @@ export function buildInboundTopicContext(input: InboundTopicContextInput): Inbou
           true,
         );
       }
+      // This generic topic guidance carries NO history pointer, so it must not
+      // arm the consecutive-trigger witness: doing so would suppress the first
+      // real follow-up history hint once the session gains history.
       return resultOf(
         'subsequent_topic_bare_mention',
         '',
         `${t('prompt.bare_mention_topic', undefined, locale)}\n`,
-        true,
+        false,
       );
     }
 
