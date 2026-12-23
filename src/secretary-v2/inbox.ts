@@ -20,7 +20,6 @@ import {
   loadInboxCursors,
   messageIdOf,
   messageTimeMsOf,
-  type InboxCursorEntry,
 } from './inbox-store.js';
 import { SecretaryV2Error, type SecretaryBinding, type SecretaryStateFile } from './types.js';
 import type { StoreContext } from './store.js';
@@ -176,7 +175,7 @@ export async function collectAuthorizedInboxGroups(input: {
   state: SecretaryStateFile;
   deps: InboxScanDeps;
   signal?: AbortSignal;
-}): Promise<{ groups: InboxGroupSummary[]; discoveryIncomplete: boolean }> {
+}): Promise<{ groups: InboxGroupSummary[]; discoveryIncomplete: boolean; baselines: Map<string, GroupContextPolicySnapshot> }> {
   const { ctx, binding, state, deps } = input;
   const candidateMap = new Map<string, { name?: string }>();
   let discoveryIncomplete = false;
@@ -205,13 +204,7 @@ export async function collectAuthorizedInboxGroups(input: {
   input.signal?.throwIfAborted();
   const candidateIds = [...candidateMap.keys()];
 
-  let cursors: Record<string, InboxCursorEntry> = {};
-  try {
-    cursors = loadInboxCursors(ctx).cursors;
-  } catch {
-    // Corrupt cursor file must not leak bodies; degrade to unverified scan counts if needed.
-    cursors = {};
-  }
+  const { cursors, baseline: inboxBaseline } = loadInboxCursors(ctx);
   const selfIds = buildSelfIdSet(deps);
 
   const baselines = new Map<string, GroupContextPolicySnapshot>();
@@ -243,6 +236,7 @@ export async function collectAuthorizedInboxGroups(input: {
       const messages = await deps.scanChatMessages(chatId, INBOX_SCAN_LIMIT);
       const counted = countUnreadMessages(messages, {
         chatId,
+        sinceMs: inboxBaseline?.sinceMs,
         cursors,
         selfIds,
         scanCap: INBOX_SCAN_LIMIT,
@@ -280,7 +274,7 @@ export async function collectAuthorizedInboxGroups(input: {
     return a.name.localeCompare(b.name) || a.chatId.localeCompare(b.chatId);
   });
 
-  return { groups: summaries, discoveryIncomplete };
+  return { groups: summaries, discoveryIncomplete, baselines };
 }
 
 /**
@@ -303,15 +297,11 @@ export async function inspectAuthorizedGroupTopics(input: {
   await revalidateAfterScan();
   assertGroupReadPolicyUnchanged(chatId, baseline, deps.readGroupPolicy(chatId));
 
-  let cursors: Record<string, InboxCursorEntry> = {};
-  try {
-    cursors = loadInboxCursors(ctx).cursors;
-  } catch {
-    cursors = {};
-  }
+  const { cursors, baseline: inboxBaseline } = loadInboxCursors(ctx);
   const selfIds = buildSelfIdSet(deps);
   const counted = countUnreadMessages(messages, {
     chatId,
+    sinceMs: inboxBaseline?.sinceMs,
     cursors,
     selfIds,
     scanCap: INBOX_SCAN_LIMIT,

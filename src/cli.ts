@@ -14799,14 +14799,13 @@ async function cmdSend(
     || isSlashSend || asChoice || urgent.requested || attention.requested || durableCoordinationPrimary)) {
     throw new Error('secretary_public_request_mismatch');
   }
-  if (secretaryRequest !== undefined || originSession?.chatType === 'p2p' && (process.env.BOTMUX_SECRETARY_UNIFIED === '1'
-    || process.env.BOTMUX_SECRETARY_UNIFIED === originSession.larkAppId
-    || Object.keys(originSession.turnReplyContexts ?? {}).some(key => key.startsWith('secretary_')))) {
+  const secretaryRedirect = originSessionId !== sid || s.chatId !== originSession?.chatId || s.chatType !== 'p2p'
+    || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
+  if (secretaryRequest !== undefined || (originSession?.chatType === 'p2p' && secretaryRedirect)) {
     const { getBinding } = await import('./secretary-v2/bindings.js');
     const binding = getBinding(sendDataDir, originSession?.larkAppId ?? s.larkAppId);
     if (secretaryRequest !== undefined || binding?.status === 'on' && binding.dmChatId === originSession?.chatId) {
-      if (binding?.status !== 'on' || originSessionId !== sid || s.chatId !== binding.dmChatId || s.chatType !== 'p2p'
-        || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt
+      if (binding?.status !== 'on' || secretaryRedirect || s.chatId !== binding.dmChatId
         || secretaryRequest !== undefined && (effectiveResponseKind !== 'final' || !noMention || customCardRequested
           || asVoice || images.length || videos.length || files.length || diff.requested || preview)) {
         console.error('秘书主会话禁止改投。群请求请按本次来源说明发送纯文本 final，使用 --no-mention。');

@@ -184,7 +184,6 @@ describe('unified secretary daemon delivery', () => {
     const { resolveTurnScope } = await import('../src/secretary-v2/permissions.js');
     const { config } = await import('../src/config.js');
     const appId = 'cli_unified_secretary';
-    vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', appId);
     const binding = enableBinding(config.session.dataDir, { secretaryAppId: appId, ownerOpenId: 'ou_owner',
       ownerUnionId: 'on_owner', dmChatId: 'oc_secretary_private' });
     registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',

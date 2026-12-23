@@ -18,6 +18,7 @@ export interface InboxCursorsFile {
   version: 1;
   secretaryAppId: string;
   ownerUnionId: string;
+  baseline?: { revision: number; sinceMs: number };
   cursors: Record<string, InboxCursorEntry>;
 }
 
@@ -54,6 +55,11 @@ function validateCursorsFile(raw: unknown, ctx: StoreContext): InboxCursorsFile 
     throw new SecretaryV2Error('secretary_state_corrupt', 'inbox-cursors.json schema invalid');
   }
   const cursors: Record<string, InboxCursorEntry> = {};
+  const baseline = obj.baseline as InboxCursorsFile['baseline'];
+  if (baseline !== undefined && (!baseline || !Number.isSafeInteger(baseline.sinceMs) || baseline.sinceMs < 0
+    || !Number.isSafeInteger(baseline.revision) || baseline.revision < 1)) {
+    throw new SecretaryV2Error('secretary_state_corrupt', 'invalid inbox baseline');
+  }
   for (const [key, entry] of Object.entries(obj.cursors as Record<string, unknown>)) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new SecretaryV2Error('secretary_state_corrupt', `invalid inbox cursor entry for ${key}`);
@@ -72,6 +78,7 @@ function validateCursorsFile(raw: unknown, ctx: StoreContext): InboxCursorsFile 
     version: SECRETARY_V2_VERSION,
     secretaryAppId: ctx.secretaryAppId,
     ownerUnionId: ctx.ownerUnionId,
+    baseline,
     cursors,
   };
 }
@@ -81,10 +88,25 @@ export function loadInboxCursors(ctx: StoreContext): InboxCursorsFile {
   if (raw === null) return emptyCursorsFile(ctx);
   const file = validateCursorsFile(raw, ctx);
   const binding = getBinding(ctx.dataDir, ctx.secretaryAppId);
+  if (file.baseline?.revision !== binding?.revision) delete file.baseline;
   for (const [scope, cursor] of Object.entries(file.cursors)) {
     if (cursor.bindingRevision !== binding?.revision) delete file.cursors[scope];
   }
   return file;
+}
+
+export function ensureInboxBaseline(ctx: StoreContext, revision: number, nowMs = Date.now()): void {
+  if (loadInboxCursors(ctx).baseline?.revision === revision) return;
+  withDirLock(boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId), () => {
+    const live = getBinding(ctx.dataDir, ctx.secretaryAppId);
+    if (live?.status !== 'on' || live.revision !== revision || live.ownerUnionId !== ctx.ownerUnionId) {
+      throw new SecretaryV2Error('secretary_turn_stale', 'inbox binding changed');
+    }
+    const file = loadInboxCursors(ctx);
+    if (file.baseline) return;
+    file.baseline = { revision, sinceMs: Object.keys(file.cursors).length ? 0 : nowMs };
+    writeJsonAtomic(inboxCursorsPath(ctx), file, { mode: 0o600, fsyncParentDir: true });
+  });
 }
 
 export function messageIdOf(message: any): string | undefined {
@@ -140,6 +162,7 @@ export function countUnreadMessages(
     cursors: Record<string, InboxCursorEntry>;
     selfIds: ReadonlySet<string>;
     scanCap: number;
+    sinceMs?: number;
   },
 ): UnreadCountResult {
   const mainCursor = opts.cursors[opts.chatId];
@@ -157,7 +180,7 @@ export function countUnreadMessages(
     }
     if (isMessageFromSelf(message, opts.selfIds)) continue;
     const id = messageIdOf(message);
-    if (!id || ms === undefined) continue;
+    if (!id || ms === undefined || ms < (opts.sinceMs ?? 0)) continue;
     countedEligible += 1;
 
     if (isNestedThreadReply(message)) {

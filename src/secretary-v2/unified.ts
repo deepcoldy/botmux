@@ -41,8 +41,6 @@ export type SecretaryDelivery = Access & {
 };
 
 export function unifiedBinding(dataDir: string, appId: string) {
-  const enabled = process.env.BOTMUX_SECRETARY_UNIFIED;
-  if (enabled !== '1' && enabled !== appId) return null;
   const binding = getBinding(dataDir, appId);
   return binding?.status === 'on' ? binding : null;
 }
@@ -77,7 +75,7 @@ export function secretaryInput(binding: SecretaryBinding, data: any, ctx: Routin
     requestId: sha256Hex(JSON.stringify([ctx.larkAppId, binding.revision, ctx.chatId, ctx.messageId])).slice(0, 24),
     revision: binding.revision, chatId: ctx.chatId, messageId: ctx.messageId, createdAt: Date.now(),
     ...(group ? { inputDigest: sha256Hex(text) } : {}),
-    ...(group && process.env.BOTMUX_SECRETARY_DIRECT === binding.secretaryAppId && !needsPrivateReview(body)
+    ...(group && !needsPrivateReview(body)
       ? { allowPublicReply: true as const } : {}),
     ...(topicId ? { topicId, threadId: message.thread_id } : {}),
   };
@@ -243,7 +241,7 @@ export class SecretaryRequests {
 
   async publish(requestId: string, text: string, deps: SecretaryDelivery, isLive: () => boolean): Promise<string> {
     const checkLive = () => {
-      if (process.env.BOTMUX_SECRETARY_DIRECT !== this.binding.secretaryAppId || !isLive()) throw new Error('secretary_public_turn_invalid');
+      if (!isLive()) throw new Error('secretary_public_turn_invalid');
     };
     checkLive();
     const origin = this.publicTarget(requestId, text);

@@ -27350,8 +27350,13 @@ function sendWorkerInputUnmetered(
   };
   // Preserve the bot queue marker on followed replies. Their continuation
   // independently forces serial delivery and still excludes bot type-ahead.
+  let serializeSecretary = false;
+  if (ds.chatType === 'p2p') {
+    try { serializeSecretary = unifiedBinding(config.session.dataDir, ds.larkAppId)?.dmChatId === ds.chatId; }
+    catch { serializeSecretary = true; }
+  }
   const explicitSerialInput = !!opts.queueAfterActiveTurn
-    || (ds.chatType === 'p2p' && unifiedBinding(config.session.dataDir, ds.larkAppId)?.dmChatId === ds.chatId)
+    || serializeSecretary
     || !!opts.trustedCaller?.taskContinuation
     || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
   const activeTurnQueue = shouldQueueAfterActiveTurn(ds, {

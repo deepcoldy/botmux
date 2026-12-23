@@ -106,8 +106,6 @@ async function secretary() {
 
 describe('secretary v2 IPC lineage proof', () => {
   it.each([false, true])('routes a public CLI final to its original message (thread=%s)', async inThread => {
-    vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', APP);
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', APP);
     const dataDir = config.session.dataDir;
     const binding = enableBinding(dataDir, { secretaryAppId: APP, ownerUnionId: 'on_owner', ownerOpenId: 'ou_owner', dmChatId: ds.chatId });
     const origin = { requestId: 'a'.repeat(24), revision: binding.revision, chatId: 'oc_group', messageId: 'om_question',
@@ -134,7 +132,6 @@ describe('secretary v2 IPC lineage proof', () => {
       '--secretary-public', origin.requestId, '测试成功'], { stdio: ['ignore', 'pipe', 'pipe'], env: {
       PATH: process.env.PATH, HOME: sandbox, BOTS_CONFIG: join(sandbox, 'bots.json'), SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: 'source', BOTMUX_LARK_APP_ID: APP, BOTMUX_TURN_ID: turnId, BOTMUX_DAEMON_IPC_PORT: String(server.port),
-      BOTMUX_SECRETARY_UNIFIED: APP, BOTMUX_SECRETARY_DIRECT: APP,
     } });
     let output = '';
     child.stdout.on('data', chunk => { output += String(chunk); });

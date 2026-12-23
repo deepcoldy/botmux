@@ -149,6 +149,7 @@ import { executeSecretaryV2Action, runSecretaryV2Escalations, runSecretaryV2Main
 import { createSecretaryV2Deps, secretaryFactsForInbound, secretaryFactsForLiveTurn } from './secretary-v2/daemon-wiring.js';
 import { getBinding as getSecretaryV2Binding } from './secretary-v2/bindings.js';
 import { SecretaryRequests, dispatchSecretaryInput, secretaryInput, secretaryLabel, unifiedBinding, type SecretaryDelivery } from './secretary-v2/unified.js';
+import { ensureInboxBaseline } from './secretary-v2/inbox-store.js';
 import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/cli.js';
 import { SecretaryV2Error } from './secretary-v2/types.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
@@ -12291,12 +12292,6 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   let action: ReturnType<typeof normalizeSecretaryV2Action>;
   try { action = normalizeSecretaryV2Action(Object.fromEntries(Object.entries(body).filter(([key]) => !hostFields.has(key)))); }
   catch (error) { return jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : 'invalid_secretary_action' }); }
-  if (ds.chatType === 'p2p' && unifiedBinding(config.session.dataDir, ds.larkAppId)?.dmChatId === ds.chatId
-    && (action.action === 'nudge' || action.action === 'node.summary' || action.action === 'task.new'
-      || (action.action === 'task.update' && (action.title || action.note || action.artifacts))
-      || (action.action === 'task.reopen' && action.note))) {
-    return jsonRes(res, 403, { ok: false, error: 'secretary_public_text_requires_approval' });
-  }
   if (action.action === 'nudge' && !trustedHost && !isolatedDispatchOutputSinkAllowed(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
@@ -12353,6 +12348,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   try {
     const result = await executeSecretaryV2Action({
       deps: createSecretaryV2Deps(ds.larkAppId, config.session.dataDir),
+      sessionChatId: ds.chatId,
       liveFacts,
     }, action);
     if (action.action === 'task.new' || action.action === 'task.update' || action.action === 'task.reopen' || action.action === 'node.attach') {
@@ -35438,8 +35434,10 @@ function decideLivePrincipalLaneReference(args: {
 export const __testOnly_decideLivePrincipalLaneReference = decideLivePrincipalLaneReference;
 
 function secretaryDelivery(appId: string): SecretaryDelivery {
+  const deps = createSecretaryV2Deps(appId, config.session.dataDir);
   return {
-    ...createSecretaryV2Deps(appId, config.session.dataDir),
+    ...deps,
+    canOperate: (openId, unionId) => !deps.assistantMode && deps.canOperate(openId, unionId),
     topicRoot: async messageId => {
       const detail = await getMessageDetail(appId, messageId, { userCardContent: false, timeoutMs: 5000 });
       const item = detail?.items?.find((entry: { message_id?: string }) => entry.message_id === messageId);
@@ -35467,7 +35465,10 @@ function noteSecretaryProgress(ds: DaemonSession, turnId: string, phase: 'workin
 async function handleSecretaryInput(data: any, ctx: RoutingContext): Promise<boolean> {
   const appId = ctx.larkAppId;
   const dataDir = config.session.dataDir;
-  const binding = unifiedBinding(dataDir, appId);
+  if (getBot(appId).config.assistantMode) return false;
+  let binding;
+  try { binding = unifiedBinding(dataDir, appId); }
+  catch { logger.warn('[secretary] invalid bindings, skipping shared routing'); return false; }
   if (!binding) return false;
   const input = secretaryInput(binding, data, ctx, messageMentionsBot(data.message, appId, getBot(appId).botOpenId));
   if (!input || isKnownPeerBot(dataDir, appId, binding.ownerOpenId)) return false;
@@ -35851,8 +35852,12 @@ async function handleThreadReplyAdmittedInner(
 ): Promise<void> {
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const turnInputOrder = nextTurnInputOrder();
-  if (ctx.secretaryOrigin && unifiedBinding(config.session.dataDir, ctx.larkAppId)?.revision !== ctx.secretaryOrigin.revision) {
-    throw new Error('secretary_binding_changed');
+  if (ctx.secretaryOrigin) {
+    const binding = unifiedBinding(config.session.dataDir, ctx.larkAppId);
+    if (binding?.revision !== ctx.secretaryOrigin.revision || binding.dmChatId !== ctx.chatId
+      || getBot(ctx.larkAppId).config.assistantMode || !canOperate(ctx.larkAppId, undefined, binding.ownerOpenId, binding.ownerUnionId)) {
+      throw new Error('secretary_binding_changed');
+    }
   }
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
@@ -45780,6 +45785,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const secretaryV2SweepTimer = setInterval(sweepSecretaryV2, 10 * 60_000);
   secretaryV2SweepTimer.unref?.();
   sweepSecretaryV2();
+  try {
+    const dataDir = config.session.dataDir;
+    const binding = unifiedBinding(dataDir, cfg.larkAppId);
+    if (binding && !cfg.assistantMode && canOperate(cfg.larkAppId, undefined, binding.ownerOpenId, binding.ownerUnionId)) {
+      ensureInboxBaseline({ dataDir, secretaryAppId: cfg.larkAppId, ownerUnionId: binding.ownerUnionId }, binding.revision);
+    }
+  } catch { logger.warn('[secretary] inbox baseline unavailable'); }
 
   // Secretary v2：waiting_you 无人回复时逐级 @ 主人（话题 → 群主时间线 → 私聊），每 2 分钟扫一次。
   let escalatingSecretaryV2 = false;

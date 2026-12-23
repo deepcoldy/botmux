@@ -172,6 +172,24 @@ describe('secretary v2 /secretary on|off', () => {
 });
 
 describe('secretary v2 turn injection', () => {
+  it('keeps private task text, but limits public writes and scheduled nudges from a shared session', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const shared = (facts: SecretaryTurnFacts, action: SecretaryV2Action) => executeSecretaryV2Action({
+      deps: world.deps, sessionChatId: DM, liveFacts: () => facts,
+    }, action);
+    const privateTask = await shared(ownerFacts(DM), { action: 'task.new', title: 'private task', assignee: EXEC_APP });
+    expect(privateTask.text).toContain('private task');
+    const groupTask = await shared(ownerFacts(GROUP, TOPIC), { action: 'task.new', title: 'private title', assignee: EXEC_APP });
+    const ref = String(groupTask.data!.ref);
+    expect(groupTask.text).not.toContain('private title');
+    expect(await codeOf(shared(ownerFacts(DM), { action: 'task.update', ref, note: 'private note' }))).toBe('secretary_out_of_scope');
+    expect(await codeOf(shared(ownerFacts(GROUP), { action: 'node.summary', text: 'private summary' }))).toBe('secretary_out_of_scope');
+    await shared(ownerFacts(DM), { action: 'task.update', ref, status: 'doing' });
+    await shared(scheduleFacts(), { action: 'nudge', ref, text: 'private reminder' });
+    expect(world.sends).toMatchObject([{ chatId: GROUP, topicId: TOPIC, text: `请更新任务 ${ref} 的进展。` }]);
+  });
+
   it('injects nothing for an unbound bot, a stranger, or an unrecognized bot', async () => {
     const world = makeWorld(makeDataDir());
     expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).toBe('');

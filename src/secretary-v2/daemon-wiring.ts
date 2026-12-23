@@ -127,6 +127,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       const result = await renameChat(larkAppId, chatId, newName, { expectedOldName });
       return result.ok ? { ok: true as const } : { ok: false as const, error: result.error };
     },
+    get assistantMode() { return getBot(larkAppId).config.assistantMode === true; },
     canOperate: (openId, unionId) => canOperate(larkAppId, undefined, openId, unionId),
     messageText: message => {
       try { return parseApiMessage(message).content.trim(); } catch { return ''; }

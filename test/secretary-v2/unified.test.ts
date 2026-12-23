@@ -47,7 +47,6 @@ function approveCode(requestId: string, body = '进度 30%') {
 }
 
 beforeEach(() => {
-  vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', '1');
   dataDir = mkdtempSync(join(tmpdir(), 'unified-secretary-'));
   binding = enableBinding(dataDir, owner);
   requests = new SecretaryRequests(dataDir, binding);
@@ -187,14 +186,13 @@ describe('owner intake', () => {
     data.sender.sender_type = 'user';
     data.sender.sender_id.union_id = 'on_other';
     expect(secretaryInput(binding, data, ctx, true)).toBeNull();
-    vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', '0');
+    disableBinding(dataDir, owner);
     expect(unifiedBinding(dataDir, owner.secretaryAppId)).toBeNull();
   });
 });
 
 describe('request-bound delivery', () => {
   it('revokes an unclaimed reply even while another inbound delivery is waiting', async () => {
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const { origin } = input();
     requests.open(origin);
     let release!: () => void;
@@ -214,7 +212,6 @@ describe('request-bound delivery', () => {
   });
 
   it('rejects changed input on readmission and keeps repeated draft tokens stable', async () => {
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const { origin } = input();
     requests.open(origin);
     await requests.progress(origin.requestId, 'failed', delivery());
@@ -228,7 +225,6 @@ describe('request-bound delivery', () => {
   });
 
   it('does not block a receipt on a stalled card or allow a replay to write twice', async () => {
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const { origin } = input();
     const deps = delivery();
     requests.open(origin);
@@ -246,7 +242,6 @@ describe('request-bound delivery', () => {
 
   it('marks orphaned in-flight writes uncertain and never resends them', async () => {
     vi.useFakeTimers();
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const { origin } = input();
     const deps = delivery();
     requests.open(origin);
@@ -263,7 +258,6 @@ describe('request-bound delivery', () => {
   });
 
   it.each([false, true])('sends once to the original group location (topic=%s) and settles the status card', async topic => {
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const { origin } = input('oc_group', 'om_question', topic);
     const deps = delivery();
     deps.topicRoot = async () => ({ chatId: origin.chatId, threadId: origin.threadId, rootId: origin.topicId });
@@ -279,10 +273,9 @@ describe('request-bound delivery', () => {
   });
 
   it('does not release old requests, drafts, other bots, or sensitive prompts and replies', async () => {
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', 'cli_other');
     const old = input().origin;
+    delete old.allowPublicReply;
     requests.open(old);
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const deps = delivery();
     await expect(requests.publish(old.requestId, '普通内容', deps, () => true)).rejects.toThrow();
     const { data, ctx } = event('oc_group', 'om_secret');
@@ -303,7 +296,6 @@ describe('request-bound delivery', () => {
   });
 
   it.each(['rotated', 'revoked', 'disabled', 'left', 'timeout'])('stops publication on %s without retry or DM fallback', async reason => {
-    vi.stubEnv('BOTMUX_SECRETARY_DIRECT', owner.secretaryAppId);
     const { origin } = input();
     const deps = delivery();
     requests.open(origin);
@@ -312,7 +304,7 @@ describe('request-bound delivery', () => {
     deps.isUserInChat = async () => {
       if (reason === 'revoked') await requests.progress(origin.requestId, 'cancelled', deps);
       if (reason === 'rotated') live = false;
-      if (reason === 'disabled') vi.stubEnv('BOTMUX_SECRETARY_DIRECT', 'cli_other');
+      if (reason === 'disabled') disableBinding(dataDir, owner);
       return reason !== 'left';
     };
     deps.reply = async (_origin, _body, _kind, _uuid, check) => {
@@ -325,12 +317,13 @@ describe('request-bound delivery', () => {
     expect(writes).toBe(reason === 'timeout' ? 1 : 0);
   });
 
-  it('lets a private CLI render a draft without the daemon flag, but refuses public release with that flag off', async () => {
+  it('refuses to publish a previous binding’s draft after off and on', async () => {
     const { origin } = input();
     requests.open(origin);
-    vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', undefined);
     const proof = approveCode(origin.requestId);
-    await expect(requests.decide(origin.requestId, proof, true, delivery())).rejects.toThrow();
+    disableBinding(dataDir, owner);
+    const resumed = new SecretaryRequests(dataDir, enableBinding(dataDir, owner));
+    await expect(resumed.decide(origin.requestId, proof, true, delivery())).rejects.toThrow();
   });
 
   it('prevents a late in-flight progress update from overwriting the delivered state', async () => {

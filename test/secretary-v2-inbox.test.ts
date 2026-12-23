@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -24,6 +24,8 @@ import {
   type GroupContextPolicySnapshot,
 } from '../src/secretary-v2/inbox.js';
 import { loadInboxCursors } from '../src/secretary-v2/inbox-store.js';
+import { bindingsFilePath, boardDirFor, disableBinding, enableBinding } from '../src/secretary-v2/bindings.js';
+import { unifiedBinding } from '../src/secretary-v2/unified.js';
 import { GROUP_CONTEXT_SETTINGS_STORE_FILE } from '../src/services/group-context-settings-store.js';
 
 const APP = 'cli_secretary';
@@ -107,6 +109,7 @@ function makeWorld(dataDir: string): FakeInboxWorld {
   };
 
   world.deps = {
+    now: () => new Date(0),
     dataDir,
     appId: APP,
     isBotInChat: async chatId => world.botChats.has(chatId),
@@ -236,13 +239,11 @@ async function codeOf(promise: Promise<unknown>): Promise<string> {
 }
 
 beforeEach(() => {
-  vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', APP);
   __resetSecretaryV2HostCachesForTest();
   __resetSecretaryInboundForTest();
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
   while (tmpDirs.length > 0) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -393,13 +394,106 @@ describe('secretary v2 cross-group inbox discovery, root DM count-only hint, and
 });
 
 describe('secretary v2 on-demand topic listing, paginated read, and cursor monotonicity', () => {
-  it('does not scan or add cross-group commands for a non-trial app', async () => {
+  it('adopts a persisted on binding without rebinding, touching the board, or counting the pre-upgrade backlog', async () => {
+    const dataDir = makeDataDir();
+    const owner = { secretaryAppId: APP, ownerUnionId: OWNER_UNION, ownerOpenId: OWNER_OPEN, dmChatId: DM };
+    enableBinding(dataDir, owner);
+    disableBinding(dataDir, owner);
+    enableBinding(dataDir, owner);
+    const other = { ...owner, secretaryAppId: 'cli_other' };
+    enableBinding(dataDir, other);
+    disableBinding(dataDir, other);
+    const previous = makeWorld(dataDir);
+    await run(previous, ownerFacts(DM), { action: 'task.new', title: 'unfinished', assignee: 'cli_worker' });
+    const files = [bindingsFilePath(dataDir), join(boardDirFor(dataDir, APP, OWNER_UNION), 'state.json')];
+    const before = files.map(file => readFileSync(file, 'utf8'));
+    const world = makeWorld(dataDir);
+    world.deps.now = () => new Date(2000);
+    world.chatMessages.set(GROUP_A, [{ message_id: 'om_old', text: 'archive body', create_time: '1000' }]);
+    expect(unifiedBinding(dataDir, APP)).toMatchObject({ revision: 3, dmChatId: DM });
+    expect(unifiedBinding(dataDir, other.secretaryAppId)).toBeNull();
+    expect(unifiedBinding(dataDir, 'cli_missing')).toBeNull();
+    const prompt = await secretaryBoardContextForTurn(world.deps, ownerFacts(DM));
+    expect(prompt).toContain('unfinished');
+    expect(prompt).not.toContain('<secretary_inbox>');
+    world.deps.now = () => new Date(4000);
+    __resetSecretaryV2HostCachesForTest();
+    world.chatMessages.get(GROUP_A)!.push({ message_id: 'om_new', text: 'post upgrade', create_time: '3000' });
+    expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).toContain('新增 1 条');
+    expect((await run(world, ownerFacts(DM), { action: 'read', chat: GROUP_A })).text).toContain('archive body');
+    expect(files.map(file => readFileSync(file, 'utf8'))).toEqual(before);
+  });
+
+  it('keeps assistant mode out of shared inbox discovery', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);
-    vi.stubEnv('BOTMUX_SECRETARY_UNIFIED', 'cli_another');
-    expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).not.toContain('secretary inbox');
+    world.deps = { ...world.deps, assistantMode: true };
+    expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).not.toContain('<secretary_inbox>');
     expect(await codeOf(run(world, ownerFacts(DM), { action: 'inbox' }))).toBe('secretary_out_of_scope');
-    expect(await codeOf(run(world, ownerFacts(DM), { action: 'read', chat: GROUP_A }))).toBe('secretary_out_of_scope');
+    expect(world.fetchCalls).toHaveLength(0);
+  });
+
+  it('starts a missing baseline before the first explicit read writes markers', async () => {
+    const world = makeWorld(makeDataDir());
+    enableBinding(world.dataDir, { secretaryAppId: APP, ownerUnionId: OWNER_UNION, ownerOpenId: OWNER_OPEN, dmChatId: DM });
+    world.deps.now = () => new Date(2000);
+    world.chatMessages.set(GROUP_A, [{ message_id: 'om_a', create_time: '1000', text: 'old A' }]);
+    await run(world, ownerFacts(DM), { action: 'read', chat: GROUP_A });
+    world.chatMessages.set(GROUP_UNTRACKED, [
+      { message_id: 'om_b1', create_time: '1000', text: 'old B' },
+      { message_id: 'om_b2', create_time: '3000', text: 'new B' },
+    ]);
+    world.deps.now = () => new Date(4000);
+    expect((await run(world, ownerFacts(DM), { action: 'inbox' })).text).toContain(`临时讨论群 (${GROUP_UNTRACKED})：新增 1 条`);
+  });
+
+  it('does not start a history scan after off during discovery', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.deps.listAuthorizedCandidateChats = async () => {
+      disableBinding(world.dataDir, { secretaryAppId: APP, ownerUnionId: OWNER_UNION });
+      return world.candidateChats;
+    };
+    expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).toBe('');
+    expect(world.fetchCalls).toHaveLength(0);
+  });
+
+  it('drops both board and hint when the final ledger membership check is negative', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', chat: GROUP_A, title: 'old task', assignee: EXEC_APP });
+    world.chatMessages.set(GROUP_A, [{ message_id: 'om_a', create_time: '1000', text: 'new' }]);
+    let checks = 0;
+    world.deps.isUserInChat = async chatId => chatId === GROUP_A && ++checks <= 2;
+    const prompt = await secretaryBoardContextForTurn(world.deps, ownerFacts(DM));
+    expect(checks).toBeGreaterThan(2);
+    expect(prompt).not.toContain(GROUP_A);
+    expect(prompt).not.toContain('old task');
+  });
+
+  it.each(['read', 'prompt'])('discards an in-flight %s after switching to isolated assistant mode', async kind => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    let isolated = false;
+    Object.defineProperty(world.deps, 'assistantMode', { get: () => isolated });
+    world.chatMessages.set(GROUP_A, [{ message_id: 'om_a', create_time: '1000', text: 'hidden' }]);
+    world.onBeforePageFetch = () => { isolated = true; };
+    if (kind === 'read') {
+      expect(await codeOf(run(world, ownerFacts(DM), { action: 'read', chat: GROUP_A }))).toBe('secretary_out_of_scope');
+    } else {
+      expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).toBe('');
+    }
+    expect(isolated).toBe(true);
+    expect(loadInboxCursors({ dataDir: world.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION }).cursors).toEqual({});
+  });
+
+  it('does not scan or add cross-group commands for a revoked owner', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.ownerCanOperate = false;
+    expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).not.toContain('secretary inbox');
+    expect(await codeOf(run(world, ownerFacts(DM), { action: 'inbox' }))).toBe('secretary_unauthorized');
+    expect(await codeOf(run(world, ownerFacts(DM), { action: 'read', chat: GROUP_A }))).toBe('secretary_unauthorized');
     expect(world.fetchCalls).toHaveLength(0);
   });
 
