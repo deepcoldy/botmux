@@ -3,13 +3,16 @@ import { once } from 'node:events';
 import { createServer, type Server } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   CORE_TERMINAL_PROXY_BASE_PORT_ENV,
   WECOM_CORE_TERMINAL_PROXY_BASE_PORT,
   wecomManagedCoreEnvironment,
 } from '../src/im/wecom/config/managed-core-env.js';
 import { startWecomManagedCore } from '../src/im/wecom/gateway/managed-core.js';
+import { spawnSyncBunTsEvalWithRepoImports } from './helpers/ts-runner.js';
+
+const ROOT = resolve(import.meta.dirname, '..');
 
 /**
  * A managed WeCom core is a core-only daemon: its listeners bind 127.0.0.1.
@@ -59,38 +62,37 @@ async function freshConfig() {
   return config;
 }
 
-/** Run the real core-only entry up to the daemon start, with startDaemon stubbed out. */
-async function runCoreEntry(env: NodeJS.ProcessEnv): Promise<{ proxyBase: number; envAtStart: NodeJS.ProcessEnv }> {
-  const before = { ...process.env };
-  let captured: { proxyBase: number; envAtStart: NodeJS.ProcessEnv } | undefined;
-  const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
-  vi.resetModules();
-  vi.doMock('../src/daemon.js', async () => {
-    const { config } = await vi.importActual<typeof import('../src/config.js')>('../src/config.js');
-    return {
-      startDaemon: async () => {
-        captured = { proxyBase: config.web.proxyBasePort, envAtStart: { ...process.env } };
-      },
-    };
-  });
-  try {
-    for (const key of ['BOTMUX_WEB_PROXY_BASE_PORT', CORE_TERMINAL_PROXY_BASE_PORT_ENV]) {
-      delete process.env[key];
-    }
-    Object.assign(process.env, env);
-    await import('../src/index-core-only.js');
-    await vi.waitFor(() => expect(captured).toBeDefined(), { timeout: 30_000 });
-    expect(exit).not.toHaveBeenCalled();
-    return captured!;
-  } finally {
-    vi.doUnmock('../src/daemon.js');
-    for (const key of Object.keys(process.env)) {
-      if (!(key in before)) {
-        delete process.env[key];
-      }
-    }
-    Object.assign(process.env, before);
+/** Run the real core-only entry up to daemon start in a fresh Bun module graph. */
+function runCoreEntry(env: NodeJS.ProcessEnv): { proxyBase: number; envAtStart: NodeJS.ProcessEnv } {
+  const childEnv = { ...process.env };
+  for (const key of ['BOTMUX_WEB_PROXY_BASE_PORT', CORE_TERMINAL_PROXY_BASE_PORT_ENV]) {
+    delete childEnv[key];
   }
+  Object.assign(childEnv, env);
+  const result = spawnSyncBunTsEvalWithRepoImports(`
+    import { mock } from 'bun:test';
+    mock.module('./src/daemon.js', async () => {
+      // The entry has mapped the managed base at this point. Finish the real
+      // cold config evaluation before its next lines remove the environment.
+      const { config } = await import('./src/config.js');
+      return {
+        startDaemon: async () => {
+          process.stdout.write('CORE_ENTRY_RESULT=' + JSON.stringify({
+            proxyBase: config.web.proxyBasePort,
+            envAtStart: { ...process.env },
+          }));
+        },
+      };
+    });
+    await import('./src/index-core-only.js');
+  `, { cwd: ROOT, env: childEnv, encoding: 'utf8', timeout: 30_000 });
+  expect(result.status, String(result.stderr)).toBe(0);
+  const marker = String(result.stdout).split('\n').find(line => line.startsWith('CORE_ENTRY_RESULT='));
+  expect(marker).toBeDefined();
+  return JSON.parse(marker!.slice('CORE_ENTRY_RESULT='.length)) as {
+    proxyBase: number;
+    envAtStart: NodeJS.ProcessEnv;
+  };
 }
 
 describe('managed WeCom core listening ports', () => {
