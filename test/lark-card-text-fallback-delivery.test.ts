@@ -8,6 +8,7 @@ import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { __testOnly_resetLarkGate, executeWithLarkGate } from '../src/im/lark/api-gate.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { TurnReplyCardStore, ReplyCardWithdrawnError } from '../src/services/turn-reply-card.js';
+import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
 import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
@@ -65,6 +66,7 @@ const botConfigState = vi.hoisted(() => ({
   replyCardMode: 'legacy' as 'legacy' | 'unified',
   hideLocalAddresses: false,
   promptInjection: undefined as 'none' | undefined,
+  oncallGroup: undefined as any,
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
@@ -77,6 +79,7 @@ vi.mock('../src/bot-registry.js', () => ({
       larkAppSecret: 'secret',
       cliId: 'claude-code',
       replyCardMode: botConfigState.replyCardMode,
+      oncallGroup: (botConfigState as any).oncallGroup,
       hideLocalAddresses: botConfigState.hideLocalAddresses,
       ...(botConfigState.promptInjection ? { promptInjection: botConfigState.promptInjection } : {}),
     },
@@ -281,6 +284,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
     botConfigState.replyCardMode = 'legacy';
     botConfigState.hideLocalAddresses = false;
     botConfigState.promptInjection = undefined;
+    (botConfigState as any).oncallGroup = undefined;
     updateMessageMock.mockReset().mockResolvedValue(undefined);
     uploadFileMock.mockReset().mockResolvedValue('file_overflow_key');
     uploadImageMock.mockReset().mockResolvedValue('img_v3_uploaded');
@@ -1520,6 +1524,49 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         expect(record?.receipt).toMatchObject({ status: 'suppressed', owner: 'rejected:message_withdrawn' });
         expect(sessionReply).toHaveBeenCalledTimes(1);
       } finally {
+        journal.close();
+      }
+    });
+
+    it('preserves the authoritative explicit answer for a preterminal known-final replay', async () => {
+      botConfigState.replyCardMode = 'unified';
+      (botConfigState as any).oncallGroup = { enabled: true, chatIds: ['oc_group_chat'] };
+      const output = { sessionId: 'sid-preterminal', turnId: 'om_preterminal', lastUuid: 'lu_preterminal', content: 'Wrong automatic bridge draft' };
+      const explicitText = 'Final explicit preterminal answer';
+      const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
+      const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      try {
+        const ds = makeDs({ sessionOverrides: { sessionId: output.sessionId } });
+        const sessionReply = vi.fn(async () => 'om_preexisting_final');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        await updateTurnReplyCard(ds, output.turnId, {
+          kind: 'final', text: explicitText,
+          card: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: explicitText }] } }),
+          source: 'explicit',
+        }, sessionReply);
+        const key = { larkAppId: 'cli_test', sessionId: output.sessionId, turnId: output.turnId };
+        const unifiedRecord = new TurnReplyCardStore(config.session.dataDir).read(key)!;
+        expect(unifiedRecord.finalDelivered).toBe(true);
+        expect(unifiedRecord.phase).not.toBe('completed');
+
+        const record = journal.accept(outputSnapshot('cli_test', { type: 'final_output', ...output } as any), sink);
+        await drivePromise(ledger.execute(
+          { larkAppId: 'cli_test', sessionId: output.sessionId, turnId: output.turnId },
+          'final', nativeFinalPublicationContent(record), async () => 'om_preexisting_final',
+          { fenced: true, providerUuid: 'bf_preterminal', reuseExistingFinal: true },
+        ));
+
+        sessionReply.mockClear();
+        updateMessageMock.mockClear();
+        const result = await drivePromise(deliverDirectFinalOutputWithJournal(ds, { type: 'final_output', ...output }, 'preterminal', journal, sink, () => true));
+        expect(result).toEqual({ owned: true, messageId: 'om_preexisting_final' });
+        expect(sessionReply).not.toHaveBeenCalled();
+        expect(updateMessageMock).not.toHaveBeenCalled();
+        expect(ds.lastBridgeEmittedUuid).toBe('sid-preterminal:lu_preterminal');
+        expect(new OncallGroupStore(config.session.dataDir).findSource('cli_test', 'om_preexisting_final')?.answer).toBe(explicitText);
+      } finally {
+        ledger.close();
         journal.close();
       }
     });

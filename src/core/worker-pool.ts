@@ -49050,7 +49050,11 @@ function deliverFinalOutput(
         });
       }
       recordPrimaryOutput(messageId);
-      const explicit = unifiedReply?.record.finalSource === 'explicit' ? unifiedReply.record : undefined;
+      const explicit = (unifiedReply?.record.finalSource === 'explicit'
+        ? unifiedReply.record
+        : knownUnifiedReceiptRecord?.finalSource === 'explicit'
+          ? knownUnifiedReceiptRecord
+          : undefined);
       if (messageId && !managedReceiver) {
         if (outputControl?.record.sink.kind !== 'im' || !outputControl.record.sink.answerRequired) {
           noteFinalOutputReceipt(ds, msg.turnId, {
