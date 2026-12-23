@@ -28,7 +28,7 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn((_bin, _args, _opts, cb) => { cb(null, '{}'); }),
 }));
 
-import { createCliAdapterSync, resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../src/adapters/cli/registry.js';
 import { t } from '../src/i18n/index.js';
 import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
@@ -1812,6 +1812,21 @@ describe('dsh-tui buildArgs (PTY TUI model)', () => {
     // Headless dsh is a different adapter and keeps its own behaviour.
     expect(createCliAdapterSync(resolveEffectiveCliId('dsh', 'official')).id).toBe('dsh');
     expect(createCliAdapterSync(resolveEffectiveCliId('dsh', undefined)).id).toBe('dsh');
+  });
+
+  // Prompt-envelope gate for the dsh official runner vs the PTY dsh-tui variant.
+  // The official JSON-RPC runner auto-delivers the final reply (and its first
+  // preamble forbids botmux send); dsh-tui stays an ordinary send-mode CLI.
+  it('isDshOfficialRunnerCliId distinguishes official runner from tui and other CLIs', () => {
+    expect(isDshOfficialRunnerCliId('dsh', undefined)).toBe(true);
+    expect(isDshOfficialRunnerCliId('dsh', 'official')).toBe(true);
+    expect(isDshOfficialRunnerCliId('dsh', 'tui')).toBe(false);
+    // Already-resolved effective id for the TUI variant is never official.
+    expect(isDshOfficialRunnerCliId('dsh-tui', undefined)).toBe(false);
+    expect(isDshOfficialRunnerCliId('dsh-tui', 'tui')).toBe(false);
+    expect(isDshOfficialRunnerCliId('codex-app', undefined)).toBe(false);
+    expect(isDshOfficialRunnerCliId('claude-code', undefined)).toBe(false);
+    expect(isDshOfficialRunnerCliId(undefined, undefined)).toBe(false);
   });
 
   // dsh-tui paints the alternate screen and owns its transcript redraw, so a

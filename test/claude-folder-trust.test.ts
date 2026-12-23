@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { ensureClaudeFolderTrust } from '../src/core/worker-pool.js';
 import { removeOwnedClaudeGateway } from '../src/core/plugins/mcp/gateway-installer.js';
-import { prepareWorkflowClaudeTrust, updateClaudeStateFile } from '../src/core/claude-folder-trust.js';
+import { hasExplicitClaudeFolderTrustDenial, prepareWorkflowClaudeTrust, updateClaudeStateFile } from '../src/core/claude-folder-trust.js';
 
 describe('ensureClaudeFolderTrust', () => {
   let home: string;
@@ -73,6 +73,19 @@ describe('ensureClaudeFolderTrust', () => {
     ensureClaudeFolderTrust(other);
     if (process.platform !== 'win32') expect(statSync(configPath()).mode & 0o777).toBe(0o600);
     expect(JSON.parse(readFileSync(configPath(), 'utf8')).projects[canonical()].hasTrustDialogAccepted).toBe(false);
+  });
+
+  it('reads only the current realpath explicit denial for the auto-confirm guard', () => {
+    expect(hasExplicitClaudeFolderTrustDenial(workDir, configPath())).toBe(false);
+    writeFileSync(configPath(), JSON.stringify({ projects: {
+      [canonical()]: { hasTrustDialogAccepted: false },
+      '/other': { hasTrustDialogAccepted: false },
+    } }));
+    expect(hasExplicitClaudeFolderTrustDenial(workDir, configPath())).toBe(true);
+    const other = mkdtempSync(join(home, 'unrelated-'));
+    expect(hasExplicitClaudeFolderTrustDenial(other, configPath())).toBe(false);
+    writeFileSync(configPath(), '{');
+    expect(hasExplicitClaudeFolderTrustDenial(workDir, configPath())).toBe(false);
   });
 
   it('leaves a concurrent Claude writer alone and merges its committed state on the next attempt', () => {
