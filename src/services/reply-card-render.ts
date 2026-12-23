@@ -97,6 +97,17 @@ export function replyFooterSessionSegment(sessionName: string | undefined, short
   return `${d}${sessionName}${d}`;
 }
 
+/** 早先打用途标记时会和会话名定界符连成一串，留下两种错位；换名和重新打标前先还原：
+ *  - 只有会话名的页脚打过两次标，签名写了两遍（4 + 4 + 左定界符 2），还原成 4 + 2；
+ *  - 名字在末尾时右定界符与标记（12–14 个）相连，再打一次标还会丢掉右定界符。两种都补回右定界符和间隔；
+ *    14 个时可能是「2 + 12」或「丢了 2 剩 14」，按前者处理，重新打标会整段换掉标记，不受影响。 */
+export function repairReplyFooterSessionName(content: string): string {
+  return content
+    .replace(/(?<!\u2063)\u2063{10}(?=[^\u2063<>\s][^\u2063<>]*\u2063\u2063(?!\u2063))/g, '\u2063'.repeat(6))
+    .replace(/((?<!\u2063)(?:\u2063{4})?\u2063\u2063[^\u2063<>\s][^\u2063<>]*)(\u2063{12,16})(?!\u2063)/g, (_m, name: string, run: string) =>
+      `${name}${REPLY_FOOTER_SESSION_NAME_DELIMITER} ${run.length >= 14 ? run.slice(2) : run}`);
+}
+
 /** 只认带定界符的会话名段；普通带签名的页脚（4 个 U+2063）不算。
  *  残余 run 探针覆盖结构正则拆不开的紧邻重复段，避免门控误判为「无名字」而放行。 */
 export function hasReplyFooterSessionName(content: string): boolean {
@@ -117,13 +128,13 @@ export function stripReplyFooterSessionName(content: string, fallbackShortSessio
     const record = node as Record<string, unknown>;
     if (record.element_id === 'botmux_reply_footer' && typeof record.content === 'string') {
       const shortId = fallbackShortSessionId;
-      // Adjacent multi-segment runs (`{session}{session}`) MUST be collapsed
-      // before the structural regex runs: the structural parser can mis-split
-      // the four delimiters between adjacent names together with a moved
-      // signature/purpose carrier and then eat carrier characters. The run pass
-      // only matches >=2 directly-adjacent name segments, so single-name and
-      // long-prefix/carrier shapes are left for the structural pass below.
-      const next = record.content
+      // Order matters: first repair carrier/delimiter mis-linking from older
+      // stamps (#6000), then collapse adjacent duplicate runs (`{session}{session}`)
+      // before the structural regex — otherwise it can mis-split the four
+      // delimiters between adjacent names together with a moved carrier and eat
+      // carrier characters. The run pass only matches >=2 directly-adjacent
+      // segments, so single-name/long-prefix shapes reach the structural pass.
+      const next = repairReplyFooterSessionName(record.content)
         .replace(RESIDUAL_SESSION_RUN_RE, (_m, sep: string | undefined) =>
           (shortId ? `${sep ?? ''}sid: ${shortId}` : ''))
         .replace(SESSION_NAME_SEGMENT_RE, (_m, sep: string | undefined, id: string | undefined) => {
