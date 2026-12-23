@@ -794,7 +794,12 @@ async function deliverWebPrompt(turn: PendingTurn, content: string): Promise<voi
       }
     },
   });
-  if (reason === 'completed') publishSession();
+  // Any attributable terminal (completed/canceled/error) means the DSH session
+  // already exists and has a durable identity. Publish it even when the first
+  // turn produced no model/tool output and ended on a bare turn/end or removal,
+  // so the native takeover link and restart resume bind the session; this also
+  // commits firstTurn so the next turn does not repeat the identity preamble.
+  publishSession();
   processTurnNotification(turn, 'session.status', { status: 'idle', reason });
 }
 
