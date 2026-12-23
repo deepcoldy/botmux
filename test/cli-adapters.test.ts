@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -2632,6 +2632,88 @@ function nobodyUid(): number | undefined {
   }
 }
 
+interface PiMountedHomeLayout {
+  volumeRoot: string;
+  userHome: string;
+  botmuxHome: string;
+  dataDir: string;
+  primaryExtDir: string;
+  fallbackExtDir: string;
+}
+
+/** Run a real materialization against a synthetic mounted-home tree. All writes
+ *  stay inside the test data fence; HOME/SESSION_DATA_DIR are always restored. */
+function withPiMountedHome(
+  prefix: string,
+  run: (layout: PiMountedHomeLayout) => void,
+  homeRelativePath = join('home', 'alice'),
+): void {
+  const fence = process.env.__TEST_DATA_DIR_FENCE;
+  expect(fence).toBeTruthy();
+  const volumeRoot = mkdtempSync(join(fence!, prefix));
+  chmodSync(volumeRoot, 0o755);
+  const userHome = join(volumeRoot, homeRelativePath);
+  const botmuxHome = join(userHome, '.botmux');
+  const dataDir = join(botmuxHome, 'data');
+  mkdirSync(userHome, { recursive: true, mode: 0o755 });
+  const previousHome = process.env.HOME;
+  const previousDataDir = process.env.SESSION_DATA_DIR;
+  process.env.HOME = userHome;
+  process.env.SESSION_DATA_DIR = dataDir;
+  try {
+    run({
+      volumeRoot,
+      userHome,
+      botmuxHome,
+      dataDir,
+      primaryExtDir: join(botmuxHome, 'pi-skills', 'extensions'),
+      fallbackExtDir: join(dataDir, 'pi-skills', 'extensions'),
+    });
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+    else process.env.SESSION_DATA_DIR = previousDataDir;
+    rmSync(volumeRoot, { recursive: true, force: true });
+  }
+}
+
+/** Simulate uid/type/mode on the synthetic tree without requiring chown(2), so
+ *  the security cases run as an unprivileged CI user too. The test fence itself
+ *  normally lives below sticky /tmp; ancestors above the synthetic volume are
+ *  presented as ordinary non-writable system dirs to avoid testing the fence. */
+function mountedHomeLstat(
+  volumeRoot: string,
+  overrides: {
+    foreignOwners?: readonly string[];
+    symlinks?: readonly string[];
+    groupOtherWritable?: readonly string[];
+  } = {},
+): (path: string) => Stats {
+  const systemAncestors = new Set<string>();
+  for (let cur = dirname(resolve(volumeRoot)); ; cur = dirname(cur)) {
+    systemAncestors.add(cur);
+    if (dirname(cur) === cur) break;
+  }
+  const foreignOwners = new Set((overrides.foreignOwners ?? []).map(p => resolve(p)));
+  const symlinks = new Set((overrides.symlinks ?? []).map(p => resolve(p)));
+  const writable = new Set((overrides.groupOtherWritable ?? []).map(p => resolve(p)));
+  const foreignUid = effectiveProcessUid() === 65534 ? 65533 : 65534;
+  return (path: string): Stats => {
+    const st = lstatSync(path);
+    const key = resolve(path);
+    if (systemAncestors.has(key)) st.mode &= ~(0o1000 | 0o022);
+    if (foreignOwners.has(key)) st.uid = foreignUid;
+    if (writable.has(key)) st.mode |= 0o022;
+    if (symlinks.has(key)) {
+      st.isSymbolicLink = () => true;
+      st.isDirectory = () => false;
+      st.isFile = () => false;
+    }
+    return st;
+  };
+}
+
 describe('pi buildArgs', () => {
   const adapter = createPiAdapter('/usr/bin/pi');
 
@@ -3207,6 +3289,117 @@ describe('pi buildArgs', () => {
     expect(ownerIsTrusted(65534, 1000)).toBe(false);
     expect(ownerIsTrusted(1000, undefined)).toBe(true);
   });
+
+  it('materializes through non-writable mounted-home ancestors owned by a foreign provisioning uid', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-home-', layout => {
+      const homeParent = dirname(layout.userHome);
+      const lstat = mountedHomeLstat(layout.volumeRoot, {
+        foreignOwners: [layout.volumeRoot, homeParent],
+      });
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBe(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()));
+      expect(lstatSync(layout.volumeRoot).mode & 0o022).toBe(0);
+      expect(readFileSync(result!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    });
+  });
+
+  it.each([0o775, 0o777])('still rejects a group/other-writable mounted-home ancestor (mode %o)', mode => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-writable-', layout => {
+      chmodSync(layout.volumeRoot, mode);
+      const lstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [layout.volumeRoot] });
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+    });
+  });
+
+  it('still rejects a symlink at a mounted-home ancestor', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-symlink-', layout => {
+      const lstat = mountedHomeLstat(layout.volumeRoot, { symlinks: [layout.volumeRoot] });
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+    });
+  });
+
+  it('restores strict ownership below a shared sticky ancestor instead of trusting an attacker-created 0755 child', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-sticky-mount-', layout => {
+      const attackerDir = join(layout.volumeRoot, 'attacker');
+      chmodSync(layout.volumeRoot, 0o1777);
+      const lstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [attackerDir] });
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+    }, join('attacker', 'home', 'alice'));
+  });
+
+  for (const boundary of ['home', 'botmux-home', 'pi-skills', 'extensions'] as const) {
+    it(`rejects a foreign owner at the user-boundary ${boundary} directory`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-foreign-${boundary}-`, layout => {
+        const target = boundary === 'home' ? layout.userHome
+          : boundary === 'botmux-home' ? layout.botmuxHome
+            : boundary === 'pi-skills' ? dirname(layout.primaryExtDir) : layout.primaryExtDir;
+        const lstat = mountedHomeLstat(layout.volumeRoot, {
+          foreignOwners: [layout.volumeRoot, target],
+        });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+
+    it(`rejects a symlink at the user-boundary ${boundary} directory`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-symlink-${boundary}-`, layout => {
+        const target = boundary === 'home' ? layout.userHome
+          : boundary === 'botmux-home' ? layout.botmuxHome
+            : boundary === 'pi-skills' ? dirname(layout.primaryExtDir) : layout.primaryExtDir;
+        const lstat = mountedHomeLstat(layout.volumeRoot, { symlinks: [target] });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+  }
+
+  for (const boundary of ['home', 'botmux-home', 'pi-skills'] as const) {
+    it(`rejects group/other write at the non-final user-boundary ${boundary} directory`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-writable-${boundary}-`, layout => {
+        const target = boundary === 'home' ? layout.userHome
+          : boundary === 'botmux-home' ? layout.botmuxHome : dirname(layout.primaryExtDir);
+        const lstat = mountedHomeLstat(layout.volumeRoot, { groupOtherWritable: [target] });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+  }
+
+  it('does not extend the shared-sticky exception into a writable user HOME', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-sticky-home-', layout => {
+      const baseLstat = mountedHomeLstat(layout.volumeRoot, { groupOtherWritable: [layout.userHome] });
+      const lstat = (path: string): Stats => {
+        const st = baseLstat(path);
+        if (resolve(path) === resolve(layout.userHome)) st.mode |= 0o1000;
+        return st;
+      };
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+    });
+  });
+
+  for (const violation of ['foreign-owner', 'symlink', 'group-other-writable'] as const) {
+    it(`never returns an extension leaf that remains ${violation} after both writes`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-leaf-${violation}-`, layout => {
+        const fileName = piTurnBoundaryExtensionFileName();
+        const leaves = [join(layout.primaryExtDir, fileName), join(layout.fallbackExtDir, fileName)];
+        const lstat = mountedHomeLstat(layout.volumeRoot, {
+          foreignOwners: violation === 'foreign-owner' ? leaves : [],
+          symlinks: violation === 'symlink' ? leaves : [],
+          groupOtherWritable: violation === 'group-other-writable' ? leaves : [],
+        });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+  }
 
   it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
     // An ancestor-walk capped at 64 iterations could stop before the
