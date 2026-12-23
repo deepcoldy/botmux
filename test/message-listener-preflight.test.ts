@@ -239,6 +239,18 @@ apps = true
     expect(JSON.stringify(warn.mock.calls)).not.toMatch(/SECRET|example-key|host-login|screening-profile-/);
   });
 
+  it.each([
+    ['non-loopback HTTP', profile().replace('https://relay.example.com', 'http://relay.example.com')],
+    ['reserved OpenAI provider', profile().replace('model_provider = "relay"', 'model_provider = "openai"')
+      .replace('[model_providers.relay]', '[model_providers.openai]')],
+    ['non-Responses API', profile().replace('wire_api = "responses"', 'wire_api = "chat"')],
+  ])('rejects %s before starting the App Server', async (_reason, invalidProfile) => {
+    const { screen, file } = fixture();
+    writeFileSync(file, invalidProfile);
+    expect((await screen()).decision).toBe('unavailable');
+    expect(mocks.startHost).not.toHaveBeenCalled();
+  });
+
   it('rejects legacy CLI profiles and checks the actual route before sending input', async () => {
     const { screen, capability } = fixture();
     capability.mockResolvedValueOnce({ home, capability: { version: '0.133.0', format: 'legacy' } });
