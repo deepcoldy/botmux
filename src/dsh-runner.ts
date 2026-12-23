@@ -519,13 +519,39 @@ let activeTurn: PendingTurn | undefined;
 let shuttingDown = false;
 let firstTurn = true;
 // The native session id is published once per runner process, independent of
-// whether the first preamble-bearing turn actually reached the model.
+// whether the first preamble-bearing turn actually reached the model. The latch
+// is committed only AFTER both side effects succeed, so a failed marker write
+// or emit does not permanently swallow the thread on a later turn.
 let nativeThreadPublished = false;
 function publishNativeThread(): void {
   if (nativeThreadPublished) return;
-  nativeThreadPublished = true;
   recordNativeSessionMayExist();
   emitMarker('thread', { threadId: dshSessionId });
+  nativeThreadPublished = true;
+}
+// Durable evidence that the first preamble-bearing prompt was accepted by DSH
+// (a persistent user/message). It lives in the stable botmux session dir so a
+// resumed runner does not drop the identity preamble when the original first
+// turn was only queued and then canceled.
+let firstTurnAcceptedMarkerPath: string | undefined;
+const FIRST_TURN_ACCEPTED_MARKER = '.botmux-first-turn-accepted';
+function markFirstTurnAccepted(): void {
+  if (!firstTurnAcceptedMarkerPath) return;
+  try {
+    atomicWriteFileSync(firstTurnAcceptedMarkerPath, 'first-turn-accepted-v1\n',
+      { mode: 0o600, durable: true, followTargetSymlink: false });
+  } catch {
+    // Best-effort: keeping firstTurn true on this process is the safe fallback
+    // (the next turn resends the preamble).
+  }
+}
+function readFirstTurnAccepted(): boolean {
+  if (!firstTurnAcceptedMarkerPath) return false;
+  try {
+    return existsSync(firstTurnAcceptedMarkerPath);
+  } catch {
+    return false;
+  }
 }
 let unstartedMarker: string | undefined;
 const UNSTARTED_MARKER = '.botmux-before-first-prompt';
@@ -793,7 +819,10 @@ async function deliverWebPrompt(turn: PendingTurn, content: string): Promise<voi
   // for any attributable terminal, including a no-output canceled/error turn.
   const acceptFirstTurn = () => {
     publishNativeThread();
-    if (firstTurn) firstTurn = false;
+    if (firstTurn) {
+      firstTurn = false;
+      markFirstTurnAccepted();
+    }
   };
   const reason = await webSession!.prompt({
     requestId: turn.webRequestId!, content, signal: turn.webLifetime!.signal,
@@ -1030,6 +1059,9 @@ async function main(): Promise<void> {
     atomicWriteFileSync(markerPath, UNSTARTED_STATE, { mode: 0o600, durable: true, followTargetSymlink: false });
   }
   if (hasUnstartedMarker(markerPath)) unstartedMarker = markerPath;
+  if (args.webGateway) {
+    firstTurnAcceptedMarkerPath = join(sessionRoot, FIRST_TURN_ACCEPTED_MARKER);
+  }
   if (args.webGateway && args.webTokenFile) {
     if (!/^session-[A-Za-z0-9_-]{1,160}$/.test(dshSessionId)) throw new Error('Invalid DSH Web session ID');
     webSession = new DshWebSession({
@@ -1039,7 +1071,9 @@ async function main(): Promise<void> {
     });
     if (await webSession.initialize()) {
       if (args.resumeSessionId) {
-        firstTurn = false;
+        // Re-send the identity preamble after a restart only if the original
+        // first turn was never durably accepted (e.g. queued-then-canceled).
+        firstTurn = !readFirstTurnAccepted();
         publishNativeThread();
       }
     }

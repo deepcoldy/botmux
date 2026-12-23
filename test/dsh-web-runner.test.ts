@@ -53,7 +53,7 @@ interface FakeGateway {
 
 type TerminalKind = 'aborted' | 'error' | 'completed' | 'queued-cancel' | 'stall';
 
-function startFakeGateway(cwd: string): Promise<FakeGateway> {
+function startFakeGateway(cwd: string, nativeSessionId = 'session-web-session'): Promise<FakeGateway> {
   const journal: Array<{ type: 'event'; event: Record<string, unknown> }> = [];
   let seq = 0;
   let terminal: TerminalKind = 'aborted';
@@ -130,7 +130,7 @@ function startFakeGateway(cwd: string): Promise<FakeGateway> {
         (peer as any).streamId = frame.streamId;
         peer.send(JSON.stringify({
           type: 'item', streamId: frame.streamId,
-          value: { type: 'snapshot', header: { id: 'session-web-session' }, cursor: journal.length - 1, records: journal.slice(-2) },
+          value: { type: 'snapshot', header: { id: nativeSessionId }, cursor: journal.length - 1, records: journal.slice(-2) },
         }));
       }
     });
@@ -159,9 +159,9 @@ interface Spawned {
   stderr: string;
 }
 
-function spawnWebRunner(home: string, gatewayUrl: string, tokenFile: string, extraArgs: string[] = []): Spawned {
+function spawnWebRunner(home: string, gatewayUrl: string, tokenFile: string, extraArgs: string[] = [], botSessionId = 'web-session'): Spawned {
   const child = spawnTsScript(RUNNER_PATH, [
-    '--session-id', 'web-session',
+    '--session-id', botSessionId,
     '--web-gateway', gatewayUrl,
     '--web-token-file', tokenFile,
     '--cwd', home,
@@ -289,4 +289,40 @@ describe('dsh-runner web first-turn terminal identity', () => {
     const markers = parseMarkers(h.stdout);
     expect(markers.filter(m => m.kind === 'thread').length, `stdout: ${h.stdout.slice(-800)}`).toBeGreaterThanOrEqual(1);
   }, 60_000);
+
+  it('resends the preamble after a restart when the first turn was only queued-canceled', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-web-runner-'));
+    homes.push(home);
+    const tokenFile = join(home, 'token');
+    writeFileSync(tokenFile, 'A'.repeat(43), { mode: 0o600 });
+    // Unique id keeps this case's durable preamble marker isolated from the
+    // other cases sharing the per-file fenced SESSION_DATA_DIR.
+    const botSessionId = `restart-${Math.random().toString(36).slice(2, 10)}`;
+    const nativeSessionId = `session-${botSessionId}`;
+    const gw = await startFakeGateway(home, nativeSessionId);
+    gw.setTerminal('queued-cancel');
+    gateways.push(gw);
+
+    // Process A: fresh start, first turn queued-then-canceled (no user/message).
+    const a = spawnWebRunner(home, gw.url, tokenFile, [], botSessionId);
+    children.push(a);
+    await waitFor(() => parseMarkers(a.stdout).some(m => m.kind === 'process_ready'), 20_000, 'A ready');
+    a.child.stdin!.write(makeFrame('queued-first'));
+    await waitFor(() => parseMarkers(a.stdout).filter(m => m.kind === 'final').length >= 1, 25_000, 'A canceled final');
+    a.child.kill('SIGKILL');
+    await new Promise(r => setTimeout(r, 300));
+
+    // Process B: resumes the same native session after a restart.
+    gw.setTerminal('completed');
+    const b = spawnWebRunner(home, gw.url, tokenFile, ['--resume', '--resume-session-id', nativeSessionId], botSessionId);
+    children.push(b);
+    await waitFor(() => parseMarkers(b.stdout).some(m => m.kind === 'process_ready'), 20_000, 'B ready');
+    b.child.stdin!.write(makeFrame('after-restart'));
+    await waitFor(() => parseMarkers(b.stdout).filter(m => m.kind === 'final').length >= 1, 25_000, 'B final');
+
+    // B's prompt is the gateway's last received prompt; the preamble must be
+    // present because A never durably accepted its first turn.
+    const lastPrompt = gw.prompts[gw.prompts.length - 1] ?? '';
+    expect(lastPrompt, `prompts=${gw.prompts.length}`).toContain('botmux_identity');
+  }, 90_000);
 });
