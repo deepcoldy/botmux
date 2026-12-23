@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
+import { t } from '../src/i18n/index.js';
 
 // ─── Mocks (before importing the module under test) ───────────────────────
 
@@ -70,6 +71,7 @@ vi.mock('../src/services/session-store.js', () => ({
 
 const closeSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false }));
 const deliverEphemeralOrReplyMock = vi.fn(async (_ds: any, _who: string, card: string) => card);
+const buildStreamingCardJsonMock = vi.fn(() => '{"elements":[]}');
 const requestSessionRestartMock = vi.fn();
 
 vi.mock('../src/core/worker-pool.js', () => ({
@@ -101,7 +103,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   isSessionTransferring: vi.fn(() => false),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
   withActiveSessionKeyLock: vi.fn(async (_map: any, _key: string, action: () => any) => action()),
-  buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
+  buildStreamingCardJson: (...args: any[]) => buildStreamingCardJsonMock(...(args as [])),
   substituteCardControlFor: vi.fn(() => undefined),
   dshRuntimeForSession: vi.fn(() => undefined),
 }));
@@ -159,7 +161,13 @@ vi.mock('../src/core/legacy-tmates-delivery.js', () => ({
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
-import { deleteEphemeralCard, deleteMessage } from '../src/im/lark/client.js';
+import {
+  replyMessage,
+  sendEphemeralCard,
+  sendMessage,
+  sendUserMessage,
+  updateMessage,
+} from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
@@ -222,6 +230,12 @@ function actionData(action: string, clicker: string, unionId?: string): any {
   };
 }
 
+function currentCardCloseData(ds: DaemonSession): any {
+  const data = actionData('close', ADMIN);
+  data.context.open_message_id = ds.streamCardId;
+  return data;
+}
+
 function streamingRestartAction(clicker: string): any {
   const card = JSON.parse(buildStreamingCard(
     SID, ROOT, 'https://example.com/term', 'Restart task', '', 'working', 'claude-code',
@@ -246,6 +260,35 @@ function depsWith(ds: DaemonSession | undefined) {
   } as any;
 }
 
+function mockRefreshedStreamingCard() {
+  buildStreamingCardJsonMock.mockImplementation((
+    current: DaemonSession,
+    _status?: Parameters<typeof buildStreamingCard>[5],
+    closeBusy?: Parameters<typeof buildStreamingCard>[30],
+  ) => buildStreamingCard(
+    SID, ROOT, 'https://example.com/term', 'Busy task', '', current.lastScreenStatus ?? 'idle',
+    'claude-code', 'hidden', undefined, undefined, false, false, 'zh', undefined, undefined,
+    false, undefined, undefined, undefined, undefined,
+    undefined, undefined, false, undefined, false, undefined, true,
+    undefined, undefined, undefined, closeBusy,
+  ));
+}
+
+function returnedCloseButton(result: any): any {
+  return result.card.data.elements
+    .filter((element: any) => element.tag === 'action')
+    .flatMap((element: any) => element.actions ?? [])
+    .find((button: any) => button.value?.action === 'close');
+}
+
+function expectZeroExtraMessages(deps: any) {
+  expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
+  expect(deps.sessionReply).not.toHaveBeenCalled();
+  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+    expect(vi.mocked(mock)).not.toHaveBeenCalled();
+  }
+}
+
 function botWith(extraConfig: Record<string, unknown>) {
   vi.mocked(getBot).mockReturnValue({
     config: { ...BOT_CONFIG, ...extraConfig },
@@ -258,8 +301,11 @@ function botWith(extraConfig: Record<string, unknown>) {
 beforeEach(() => {
   closeSessionMock.mockClear();
   deliverEphemeralOrReplyMock.mockClear();
-  vi.mocked(deleteEphemeralCard).mockClear();
-  vi.mocked(deleteMessage).mockClear();
+  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+    vi.mocked(mock).mockClear();
+  }
+  buildStreamingCardJsonMock.mockReset();
+  buildStreamingCardJsonMock.mockReturnValue('{"elements":[]}');
   requestSessionRestartMock.mockClear();
   legacyDelivery.deliver.mockClear();
   legacyDelivery.schedule.mockClear();
@@ -449,83 +495,104 @@ describe('close card action', () => {
     expect(deliverEphemeralOrReplyMock.mock.calls[0][2]).not.toContain('确认关闭忙态会话');
   });
 
-  it('intercepts a stale idle-card click when the current session is working', async () => {
-    const ds = makeDs({ lastScreenStatus: 'working' });
-    const result = await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
-
-    expect(result).toEqual({});
-    expect(closeSessionMock).not.toHaveBeenCalled();
-    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledOnce();
-    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
-    expect(card.elements[0].content).toContain('当前会话正在执行任务');
-    const buttons = card.elements.find((element: any) => element.tag === 'action').actions;
-    expect(buttons[0]).toMatchObject({
-      type: 'danger',
-      value: {
-        action: 'close', confirm_busy: '1', visibility: 'private',
-        session_id: SID, root_id: ROOT, lark_app_id: LARK_APP_ID,
-      },
-    });
-    expect(buttons[1].value).toMatchObject({
-      action: 'close', busy_close_cancel: '1', session_id: SID, root_id: ROOT,
-    });
-  });
-
-  it('intercepts a stale idle-card click when only background subtasks remain', async () => {
-    const ds = makeDs({ lastScreenStatus: 'idle', backgroundTaskCount: 3 });
-    await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
+  it.each(['idle', 'working'] as const)('treats cancellation on an already-sent legacy card as a no-op while %s', async status => {
+    const ds = makeDs({ lastScreenStatus: status });
+    const deps = depsWith(ds);
+    const data = actionData('close', ADMIN);
+    data.action.value.busy_close_cancel = '1';
+    await handleCardAction(data, deps, LARK_APP_ID);
 
     expect(closeSessionMock).not.toHaveBeenCalled();
-    const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
-    expect(card.elements[0].content).toContain('仍有 3 个后台子任务运行中');
-    expect(card.elements[0].content).not.toContain('当前会话正在执行任务');
+    expectZeroExtraMessages(deps);
   });
 
-  it('closes only after the fallback card confirm button is clicked', async () => {
+  it('refreshes a stale idle-card click in place with a native-confirm close button and zero extra messages', async () => {
     const ds = makeDs({ lastScreenStatus: 'working' });
     const deps = depsWith(ds);
-    await handleCardAction(actionData('close', ADMIN), deps, LARK_APP_ID);
+    mockRefreshedStreamingCard();
+    const result = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+
     expect(closeSessionMock).not.toHaveBeenCalled();
-    const confirmCard = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
-    const confirm = confirmCard.elements.find((element: any) => element.tag === 'action')
-      .actions.find((button: any) => button.value.confirm_busy === '1');
+    expectZeroExtraMessages(deps);
+    expect(result.toast).toMatchObject({ type: 'warning' });
+    expect(result.toast.content).toContain(t('card.close_busy.reason_main', undefined, 'zh'));
+    const close = returnedCloseButton(result);
+    expect(close.value).toMatchObject({ action: 'close', confirm_busy: '1' });
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_main', undefined, 'zh'));
+  });
+
+  it('refreshes a background-only busy card without sending a confirmation card', async () => {
+    const ds = makeDs({ lastScreenStatus: 'idle', backgroundTaskCount: 3 });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const result = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    expect(result.toast.content).toContain(t('card.close_busy.reason_background', { count: 3 }, 'zh'));
+    const close = returnedCloseButton(result);
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_background', { count: 3 }, 'zh'));
+    expect(close.confirm.text.content).not.toContain(t('card.close_busy.reason_main', undefined, 'zh'));
+  });
+
+  it('carries native confirmation onto the refreshed card when only daemon-queued input makes an idle screen busy', async () => {
+    const ds = makeDs({ lastScreenStatus: 'idle', pendingPrompt: 'queued follow-up' });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const result = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    const close = returnedCloseButton(result);
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_queued', undefined, 'zh'));
+  });
+
+  it('closes when the refreshed card is clicked again after native confirmation', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const first = await handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
+    const close = returnedCloseButton(first);
 
     await handleCardAction({
       operator: { open_id: ADMIN },
-      action: { value: confirm.value },
-      context: { open_message_id: 'om_busy_confirm' },
+      action: { value: close.value },
+      context: { open_message_id: 'om_clicked' },
     }, deps, LARK_APP_ID);
 
     expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
   });
 
-  it('withdraws the fallback card on cancel without closing or relaxing its permission gate', async () => {
+  it('returns only a warning toast for an unconfirmed private snapshot, then honors native confirmation', async () => {
     const ds = makeDs({ lastScreenStatus: 'working' });
     const deps = depsWith(ds);
-    await handleCardAction(actionData('close', ADMIN), deps, LARK_APP_ID);
-    const confirmCard = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
-    const cancel = confirmCard.elements.find((element: any) => element.tag === 'action')
-      .actions.find((button: any) => button.value.busy_close_cancel === '1');
+    const data = actionData('close', ADMIN);
+    data.action.value.visibility = 'private';
+    const result = await handleCardAction(data, deps, LARK_APP_ID);
 
-    const result = await handleCardAction({
-      operator: { open_id: ADMIN },
-      action: { value: cancel.value },
-      context: { open_message_id: 'om_busy_confirm' },
-    }, deps, LARK_APP_ID);
-
-    expect(result).toEqual({});
+    expect(result.toast.type).toBe('warning');
+    expect(result.card).toBeUndefined();
     expect(closeSessionMock).not.toHaveBeenCalled();
-    expect(deleteEphemeralCard).toHaveBeenCalledExactlyOnceWith(
-      LARK_APP_ID, 'om_busy_confirm', { acceptWithdrawn: true },
-    );
-    expect(deleteMessage).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
 
-    await handleCardAction({
-      operator: { open_id: BYSTANDER },
-      action: { value: cancel.value },
-      context: { open_message_id: 'om_busy_confirm' },
-    }, deps, LARK_APP_ID);
-    expect(deleteEphemeralCard).toHaveBeenCalledOnce();
+    data.action.value.confirm_busy = '1';
+    await handleCardAction(data, deps, LARK_APP_ID);
+    expect(closeSessionMock).toHaveBeenCalledExactlyOnceWith(SID, expect.anything());
+  });
+
+  it('does not claim to patch an unmarked historical card whose delivery channel is unknown', async () => {
+    const ds = makeDs({ lastScreenStatus: 'working' });
+    const deps = depsWith(ds);
+    const result = await handleCardAction(actionData('close', ADMIN), deps, LARK_APP_ID);
+
+    expect(result.toast.type).toBe('warning');
+    expect(result.card).toBeUndefined();
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    expectZeroExtraMessages(deps);
   });
 
   it('re-evaluates busy state after waiting for the turn-admission gate', async () => {
@@ -533,17 +600,20 @@ describe('close card action', () => {
     const file = Promise.withResolvers<void>();
     const preparing = withBotTurnAdmission(LARK_APP_ID, () => file.promise);
     vi.useFakeTimers();
-    const close = handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
+    const deps = depsWith(ds);
+    mockRefreshedStreamingCard();
+    const close = handleCardAction(currentCardCloseData(ds), deps, LARK_APP_ID);
     try {
       await vi.advanceTimersByTimeAsync(500);
       ds.lastScreenStatus = 'working';
       file.resolve();
       await preparing;
       await vi.advanceTimersByTimeAsync(0);
-      expect(await close).toEqual({});
+      const result = await close;
+      expect(result.toast.type).toBe('warning');
+      expect(returnedCloseButton(result).value.confirm_busy).toBe('1');
       expect(closeSessionMock).not.toHaveBeenCalled();
-      const card = JSON.parse(deliverEphemeralOrReplyMock.mock.calls[0][2]);
-      expect(card.elements[0].content).toContain('当前会话正在执行任务');
+      expectZeroExtraMessages(deps);
     } finally {
       file.resolve();
       await preparing;
