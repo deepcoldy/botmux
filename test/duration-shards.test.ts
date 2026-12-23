@@ -234,7 +234,6 @@ describe('duration-balanced unit shards', () => {
 describe('Vitest allowlist-only CI sharding and duration ordering', () => {
   const files = unitTestFiles();
   const table = loadShardTimings();
-  const allowlist = loadVitestOnlyAllowlist();
   const tempDirs: string[] = [];
   afterEach(() => {
     delete process.env[VITEST_ONLY_ALLOWLIST_ENV];
@@ -242,6 +241,7 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
   });
 
   it('defaults to full-suite sharding when BOTMUX_VITEST_ALLOWLIST_ONLY is unset and filters strictly when set', async () => {
+    const allowlist = loadVitestOnlyAllowlist();
     expect(isVitestAllowlistOnlyMode({})).toBe(false);
     expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: '0' })).toBe(false);
     expect(isVitestAllowlistOnlyMode({ [VITEST_ONLY_ALLOWLIST_ENV]: '1' })).toBe(true);
@@ -268,15 +268,36 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
       }
       expectExactCover(slices, allowlist);
     }
+    // Keep positive allowlist-only coverage after the checked-in list reaches
+    // zero: every synthetic allowed spec is selected exactly once, and the
+    // Bun-only sibling never leaks into a Vitest shard.
+    const syntheticAllowlist = files.slice(0, 3);
+    const syntheticSpecs = files.slice(0, 4).map(file => spec(file));
+    expect(syntheticAllowlist).toHaveLength(3);
+    for (const count of [1, 2, 3]) {
+      const slices = [];
+      for (let index = 1; index <= count; index += 1) {
+        const picked = selectShard(syntheticSpecs, { root: ROOT, shard: { index, count } }, table, {
+          allowlistOnly: true,
+          allowlist: syntheticAllowlist,
+        });
+        slices.push(picked.map(s => s.moduleId));
+      }
+      expectExactCover(slices, syntheticAllowlist);
+    }
   });
 
-  it('fails closed when the allowlist file is missing, empty, malformed, or omits a collected spec', () => {
+  it('accepts a fully migrated empty allowlist but fails closed when the file is missing, malformed, or omits a collected spec', () => {
     const dir = mkdtempSync(join(tmpdir(), 'duration-allowlist-'));
     tempDirs.push(dir);
     expect(() => loadVitestOnlyAllowlist(join(dir, 'missing.json'))).toThrow(/failed to read/);
 
+    const emptyPath = join(dir, 'empty.json');
+    writeFileSync(emptyPath, '[]', 'utf8');
+    expect(loadVitestOnlyAllowlist(emptyPath)).toEqual([]);
+    expect(filterSpecsToAllowlist([spec('test/a.test.ts')], ROOT, [])).toEqual([]);
+
     for (const [name, content] of [
-      ['empty.json', '[]'],
       ['not-array.json', '{}'],
       ['bad-json.json', '{'],
       ['dup.json', '["test/a.test.ts","test/a.test.ts"]'],
@@ -292,6 +313,7 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
   });
 
   it('sorts sharded specs heaviest-first by recorded duration while preserving project order', () => {
+    const allowlist = loadVitestOnlyAllowlist();
     const ordered = sortSpecsByRecordedDuration(
       [
         spec('test/fast.test.ts', 'unit'),
@@ -312,12 +334,19 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
       join(ROOT, 'test/fast.test.ts'),
     ]);
 
-    const allowSpecs = allowlist.map(file => spec(file));
+    // Once the real allowlist is empty, keep exercising the same non-empty
+    // duration-ordering behavior with recorded unit files instead of reducing
+    // these assertions to a vacuous empty-array check.
+    const sortingFiles = allowlist.length > 0
+      ? allowlist
+      : Object.keys(table.files).filter(file => files.includes(file)).slice(0, 10);
+    expect(sortingFiles.length).toBeGreaterThan(0);
+    const allowSpecs = sortingFiles.map(file => spec(file));
     const sortedAllow = sortSpecsByRecordedDuration(allowSpecs, ROOT, table);
     // Timings keys are POSIX-style; normalize `relative()` on Windows or every
     // lookup misses and the monotonic assertion below degenerates to all-zero.
     const durations = sortedAllow.map(item => table.files[relative(ROOT, item.moduleId).split(sep).join('/')] ?? 0);
-    expect(durations).toHaveLength(allowlist.length);
+    expect(durations).toHaveLength(sortingFiles.length);
     expect(durations.every(value => value > 0)).toBe(true);
     expect(durations).toEqual([...durations].sort((a, b) => b - a));
     expect(durations[0]).toBe(Math.max(...durations));

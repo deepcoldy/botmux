@@ -246,6 +246,7 @@ export interface CodexPendingTurn {
    *  assistant-final => completed behaviour. */
   terminalStatus?: 'completed' | 'failed' | 'ambiguous';
   terminalErrorCode?: string;
+  terminalRetryable?: boolean;
   terminalErrorSummary?: string;
   /** Set when this turn was synthesised from a user_message that didn't
    *  match any pending Lark fingerprint. Adopt-only. The worker emit path
@@ -459,6 +460,10 @@ export class CodexBridgeQueue {
   private lastLocalTurnId: string | undefined;
   private scheduledTaskAnchorObserver?: (taskId: string, anchor: string | undefined) => void;
   private scheduledTaskRetiredObserver?: (taskId: string) => void;
+  /** Retirements whose live scheduled turn still needs the durable anchor for
+   *  crash recovery. The in-memory map entry is gone, but the durable observer
+   *  runs only after an open-fire checkpoint (or final recovery cleanup) lands. */
+  private deferredScheduledTaskAnchorRetirements = new Set<string>();
   private localTurnsEnabled = false;
   /** See wholeInputSuccessor. Off unless the worker enables it for a driver
    *  whose transcript timestamps and submit order it trusts. */
@@ -972,6 +977,23 @@ export class CodexBridgeQueue {
   /** Anchor recorded for a known CLI-native scheduled task. */
   scheduledTaskAnchor(taskId: string): string | undefined {
     return this.scheduledTaskAnchors.get(taskId);
+  }
+
+  /** Complete durable anchor deletion after the corresponding open-fire
+   *  checkpoint is durable. With no scheduled recovery left, omit `taskIds` to
+   *  flush every deferred retirement. A recreated task ID is never deleted. */
+  commitScheduledTaskAnchorRetirements(taskIds?: readonly string[]): void {
+    for (const taskId of taskIds ?? [...this.deferredScheduledTaskAnchorRetirements]) {
+      if (!this.deferredScheduledTaskAnchorRetirements.has(taskId)) continue;
+      if (this.scheduledTaskAnchors.has(taskId)) {
+        this.deferredScheduledTaskAnchorRetirements.delete(taskId);
+        continue;
+      }
+      try {
+        this.scheduledTaskRetiredObserver?.(taskId);
+        this.deferredScheduledTaskAnchorRetirements.delete(taskId);
+      } catch { /* Keep the deletion pending for the next durable checkpoint. */ }
+    }
   }
 
   /** Known scheduled task IDs (including pre-attach/restored tasks) for
@@ -1925,7 +1947,17 @@ export class CodexBridgeQueue {
       const taskId = ev.scheduledTaskId;
       if (!taskId) return;
       if (this.scheduledTaskAnchors.delete(taskId)) {
-        try { this.scheduledTaskRetiredObserver?.(taskId); } catch { /* observer only */ }
+        const scheduledTurnNeedsRecovery = this.queue.some(turn =>
+          turn.isScheduled === true && turn.scheduledTaskId === taskId);
+        if (scheduledTurnNeedsRecovery) {
+          // The live turn already carries its anchor, but a crash before the
+          // post-ingest open-fire checkpoint must still be able to restore it.
+          // Delete only the in-memory entry now; durable deletion is committed
+          // by checkpointAntigravityScheduledRecovery after its write succeeds.
+          this.deferredScheduledTaskAnchorRetirements.add(taskId);
+        } else {
+          try { this.scheduledTaskRetiredObserver?.(taskId); } catch { /* observer only */ }
+        }
       }
       return;
     }
@@ -2348,6 +2380,7 @@ export class CodexBridgeQueue {
         target.replyReasoningEffort = ev.replyReasoningEffort;
         target.terminalStatus = ev.terminalStatus;
         target.terminalErrorCode = ev.terminalErrorCode;
+        target.terminalRetryable = ev.terminalRetryable;
         target.terminalErrorSummary = ev.terminalErrorSummary;
         this.rememberClosedNativeTurn(target);
         this.lastClosedAssistantFinalTimeMs = ev.timestampMs;
@@ -2385,6 +2418,8 @@ export class CodexBridgeQueue {
       target.finalText = '';
       target.terminalStatus = ev.terminalStatus ?? 'ambiguous';
       target.terminalErrorCode = ev.terminalErrorCode ?? 'structured_turn_aborted';
+      target.terminalRetryable = ev.terminalRetryable;
+      target.terminalErrorSummary = ev.terminalErrorSummary;
       this.recordAntigravityFoldedAbort(ev, target);
       this.rememberClosedNativeTurn(target);
       if (this.collecting === target) this.collecting = null;

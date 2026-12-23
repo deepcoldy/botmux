@@ -558,10 +558,27 @@ export interface AntigravityTranscriptState {
   /** Subset of `ignoredDaemonTaskIds` still live in Antigravity's TUI footer
    *  (removed on confirmed kill, non-schedule terminal exit, or global cancel). */
   activeDaemonTaskIds?: string[];
-  /** Subset of `activeDaemonTaskIds` launched via `schedule(IsDaemon: true)`.
-   *  Their sender-bearing wakeups carry arbitrary user-defined prompts (never
-   *  mistaken for terminal task exits) and open autonomous scheduled turns. */
+  /** Subset of `activeDaemonTaskIds` launched via `schedule(IsDaemon: true)` or
+   *  as a one-shot `schedule(DurationSeconds)` timer. Their sender-bearing
+   *  wakeups carry arbitrary user-defined prompts (never mistaken for terminal
+   *  task exits) and open autonomous scheduled turns. */
   scheduleDaemonTaskIds?: string[];
+  /** Subset of `scheduleDaemonTaskIds` that are one-shot `schedule(DurationSeconds)`
+   *  timers (not `IsDaemon: true` standing crons). They do not block turn idle
+   *  or queued user input, emit `scheduled_task_created` so their later wakeup
+   *  opens an anchored `scheduled_turn_start`, and automatically retire on
+   *  their single wakeup fire (or on confirmed kill, `TimerCondition`
+   *  preemption, or global cancel). */
+  oneShotScheduleTaskIds?: string[];
+  /** Optional early-termination `TimerCondition` metadata for active
+   *  `oneShotScheduleTaskIds`. When a matching post-launch waking `[Message]`
+   *  arrives, Antigravity silently cancels the timer without a cancel record;
+   *  retiring it here keeps TUI footer accounting in sync. */
+  oneShotScheduleTimers?: {
+    taskId: string;
+    runningStep?: number;
+    timerCondition?: AntigravityTimerCondition;
+  }[];
   /** Turn-scoped subset of `activeDaemonTaskIds` launched since the latest
    *  explicit `USER_INPUT`. Cleared on `USER_INPUT` and turn flush so late
    *  attach replay never classifies pre-existing history daemons as new. */
@@ -571,21 +588,33 @@ export interface AntigravityTranscriptState {
    *  Carried across turn/interrupt resets via `ignoredDaemonTaskState` so a
    *  late kill result still settles the daemon after an interrupt or new input. */
   pendingDaemonKills?: { taskId: string; stepIndex?: number; isSchedule?: boolean }[];
-  /** Ephemeral launch hints for `IsDaemon: true` background calls in the latest
-   *  tool_calls batch so standing daemons (dev servers / standing crons) are
-   *  not latched as turn-blocking waits. Mixed batches retain ordinary
-   *  descriptions and logical-step hints: only positive launch correlation may
-   *  exclude a RUNNING record; unresolved description collisions stay pending. */
+  /** Ephemeral launch hints for non-blocking background calls (`IsDaemon: true`
+   *  standing daemons/crons and one-shot `schedule(DurationSeconds)` timers) in
+   *  the latest tool_calls batch so they are not latched as turn-blocking waits.
+   *  Mixed batches retain ordinary descriptions and logical-step hints: only
+   *  positive launch correlation may exclude a RUNNING record; unresolved
+   *  description collisions stay pending. */
   pendingDaemonHints?: {
     allDaemon?: boolean;
     allScheduleDaemon?: boolean;
     descriptions?: string[];
     scheduleDescriptions?: string[];
     nonDaemonDescriptions?: string[];
+    /** Stepless one-shot `schedule(DurationSeconds)` hints for records lacking
+     *  `step_index`. Each entry retains its normalized single-line prompt and
+     *  optional `TimerCondition` so ambiguous batches fail closed. */
+    oneShotScheduleHints?: { prompt?: string; timerCondition?: AntigravityTimerCondition }[];
     /** GENERIC's logical step is the planner step plus the tool call's
      *  one-based ordinal. A matching step + description can disambiguate a
      *  mixed batch even when another candidate shares the description. */
-    stepHints?: { stepIndex: number; isDaemon: boolean; isSchedule?: boolean; descriptions: string[] }[];
+    stepHints?: {
+      stepIndex: number;
+      isDaemon: boolean;
+      isSchedule?: boolean;
+      isOneShotSchedule?: boolean;
+      timerCondition?: AntigravityTimerCondition;
+      descriptions: string[];
+    }[];
   };
   /** True when the latest substantive record in the current turn was an
    *  ERROR_MESSAGE, ERROR, or failed PLANNER_RESPONSE. Cleared only by a
@@ -1663,14 +1692,32 @@ function pendingState(state: AntigravityTranscriptState | undefined): Antigravit
   };
 }
 
+function cloneOneShotScheduleTimer(
+  timer: NonNullable<AntigravityTranscriptState['oneShotScheduleTimers']>[number],
+): NonNullable<AntigravityTranscriptState['oneShotScheduleTimers']>[number] {
+  return {
+    taskId: timer.taskId,
+    ...(timer.runningStep !== undefined ? { runningStep: timer.runningStep } : {}),
+    ...(timer.timerCondition ? { timerCondition: cloneTimerCondition(timer.timerCondition) } : {}),
+  };
+}
+
 function ignoredDaemonTaskState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const active = state?.activeDaemonTaskIds;
   const activeKills = state?.pendingDaemonKills?.filter(entry =>
     !active || active.includes(entry.taskId) || entry.isSchedule === true);
+  const oneShotIds = state?.oneShotScheduleTaskIds?.filter(id =>
+    !active || active.includes(id));
+  const oneShotIdSet = oneShotIds?.length ? new Set(oneShotIds) : undefined;
+  const oneShotTimers = oneShotIdSet
+    ? state?.oneShotScheduleTimers?.filter(timer => oneShotIdSet.has(timer.taskId)).map(cloneOneShotScheduleTimer)
+    : undefined;
   return {
     ...(state?.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
     ...(active?.length ? { activeDaemonTaskIds: [...active] } : {}),
     ...(state?.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...state.scheduleDaemonTaskIds] } : {}),
+    ...(oneShotIds?.length ? { oneShotScheduleTaskIds: [...oneShotIds] } : {}),
+    ...(oneShotTimers?.length ? { oneShotScheduleTimers: oneShotTimers } : {}),
     ...(activeKills?.length ? { pendingDaemonKills: activeKills.map(entry => ({ ...entry })) } : {}),
   };
 }
@@ -1679,16 +1726,22 @@ function removeActiveDaemonTaskId(state: AntigravityTranscriptState, taskId: str
   if (!taskId) return state;
   const hadActive = state.activeDaemonTaskIds?.includes(taskId) === true;
   const hadSchedule = state.scheduleDaemonTaskIds?.includes(taskId) === true;
+  const hadOneShot = state.oneShotScheduleTaskIds?.includes(taskId) === true;
+  const hadOneShotTimer = state.oneShotScheduleTimers?.some(timer => timer.taskId === taskId) === true;
   const hadCurrent = state.currentTurnDaemonTaskIds?.includes(taskId) === true;
   const hadPendingKill = state.pendingDaemonKills?.some(entry => entry.taskId === taskId) === true;
-  if (!hadActive && !hadSchedule && !hadCurrent && !hadPendingKill) return state;
+  if (!hadActive && !hadSchedule && !hadOneShot && !hadOneShotTimer && !hadCurrent && !hadPendingKill) return state;
   const nextActive = state.activeDaemonTaskIds?.filter(id => id !== taskId);
   const nextSchedule = state.scheduleDaemonTaskIds?.filter(id => id !== taskId);
+  const nextOneShot = state.oneShotScheduleTaskIds?.filter(id => id !== taskId);
+  const nextOneShotTimers = state.oneShotScheduleTimers?.filter(timer => timer.taskId !== taskId);
   const nextCurrent = state.currentTurnDaemonTaskIds?.filter(id => id !== taskId);
   const nextPendingKills = state.pendingDaemonKills?.filter(entry => entry.taskId !== taskId);
   const {
     activeDaemonTaskIds: _prevActive,
     scheduleDaemonTaskIds: _prevSchedule,
+    oneShotScheduleTaskIds: _prevOneShot,
+    oneShotScheduleTimers: _prevOneShotTimers,
     currentTurnDaemonTaskIds: _prevCurrent,
     pendingDaemonKills: _prevPendingKills,
     ...rest
@@ -1697,6 +1750,8 @@ function removeActiveDaemonTaskId(state: AntigravityTranscriptState, taskId: str
     ...rest,
     ...(nextActive?.length ? { activeDaemonTaskIds: nextActive } : {}),
     ...(nextSchedule?.length ? { scheduleDaemonTaskIds: nextSchedule } : {}),
+    ...(nextOneShot?.length ? { oneShotScheduleTaskIds: nextOneShot } : {}),
+    ...(nextOneShotTimers?.length ? { oneShotScheduleTimers: nextOneShotTimers.map(cloneOneShotScheduleTimer) } : {}),
     ...(nextCurrent?.length ? { currentTurnDaemonTaskIds: nextCurrent } : {}),
     ...(nextPendingKills?.length ? { pendingDaemonKills: nextPendingKills } : {}),
   };
@@ -1755,11 +1810,12 @@ function steplessManageTaskKillMatches(
   if (!idMatched) return false;
   if (isError) return true;
   const escapedId = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const body = content.replace(/^(?:(?:Created|Completed) At: [^\r\n]*\r?\n|\r?\n)+/i, '');
   const anchoredKillDoneRe = new RegExp(
     `^\\s*(?:(?:killed|terminated|stopped|cancell?ed)\\s+(?:background\\s+)?task(?:\\s+id)?\\s*:?\\s*"?${escapedId}"?(?:[\\s.,;!]|$)|(?:background\\s+)?task(?:\\s+id)?\\s*:?\\s*"?${escapedId}"?\\s+(?:was\\s+|has\\s+been\\s+)?(?:killed|terminated|stopped|cancell?ed)(?:[\\s.,;!]|$))`,
     'i',
   );
-  return anchoredKillDoneRe.test(content);
+  return anchoredKillDoneRe.test(body);
 }
 
 function commandWaitCount(state: AntigravityTranscriptState | undefined): number {
@@ -1777,9 +1833,54 @@ function subagentState(ids: readonly string[] | undefined): AntigravityTranscrip
   return ids?.length ? { pendingSubagentIds: [...ids] } : {};
 }
 
+/** Classify a non-daemon `schedule` call that sets a one-shot sleeping timer
+ *  (`DurationSeconds > 0` with no cron or recurring flags). Unlike an executing
+ *  `run_command` or subagent, Antigravity returns to the idle composer while
+ *  the timer sleeps and retires the task automatically after its single wakeup
+ *  (or on explicit `manage_task(kill)` / `TimerCondition` preemption). */
+function parseOneShotScheduleTimerCall(call: any): {
+  prompt?: string;
+  timerCondition?: AntigravityTimerCondition;
+} | undefined {
+  if ((call?.name ?? call?.function?.name) !== 'schedule') return undefined;
+  const args = toolCallArguments(call);
+  if (!args || typeof args !== 'object') return undefined;
+  if (decodeArgumentValue(args.IsDaemon) === true) return undefined;
+  const cronExpr = decodeArgumentValue(args.CronExpression);
+  if (typeof cronExpr === 'string' && cronExpr.trim().length > 0) return undefined;
+  const maxIterations = decodeArgumentValue(args.MaxIterations);
+  if (maxIterations !== undefined && maxIterations !== null && maxIterations !== '') return undefined;
+  if (decodeArgumentValue(args.Recurring) === true || decodeArgumentValue(args.Repeat) === true) return undefined;
+  const intervalSeconds = decodeArgumentValue(args.IntervalSeconds);
+  if (intervalSeconds !== undefined && intervalSeconds !== null && intervalSeconds !== '') return undefined;
+  const duration = decodeArgumentValue(args.DurationSeconds);
+  if (typeof duration !== 'number' || !Number.isFinite(duration) || duration <= 0) return undefined;
+
+  const prompt = normalizeSingleLinePrompt(decodeArgumentValue(args.Prompt));
+  let timerCondition: AntigravityTimerCondition | undefined;
+  if (decodeArgumentValue(args.ExactTiming) !== true) {
+    const rawCondition = decodeArgumentValue(args.TimerCondition);
+    if (typeof rawCondition === 'string') {
+      const condition = rawCondition.trim();
+      const lower = condition.toLowerCase();
+      if (lower === 'any') {
+        timerCondition = { kind: 'any' };
+      } else if (TASK_NOTIFICATION_ID_RE.test(condition) || SUBAGENT_UUID_RE.test(condition)) {
+        timerCondition = { kind: 'sender', senderId: condition };
+      }
+    }
+  }
+  return {
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(timerCondition ? { timerCondition } : {}),
+  };
+}
+
 function daemonHintState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const hints = state?.pendingDaemonHints;
-  if (!hints || (!hints.allDaemon && !hints.descriptions?.length)) return {};
+  if (!hints || (!hints.allDaemon && !hints.descriptions?.length && !hints.oneShotScheduleHints?.length && !hints.stepHints?.length)) {
+    return {};
+  }
   return {
     pendingDaemonHints: {
       ...(hints.allDaemon ? { allDaemon: true } : {}),
@@ -1787,8 +1888,18 @@ function daemonHintState(state: AntigravityTranscriptState | undefined): Antigra
       ...(hints.descriptions?.length ? { descriptions: [...hints.descriptions] } : {}),
       ...(hints.scheduleDescriptions?.length ? { scheduleDescriptions: [...hints.scheduleDescriptions] } : {}),
       ...(hints.nonDaemonDescriptions?.length ? { nonDaemonDescriptions: [...hints.nonDaemonDescriptions] } : {}),
+      ...(hints.oneShotScheduleHints?.length ? {
+        oneShotScheduleHints: hints.oneShotScheduleHints.map(hint => ({
+          ...(hint.prompt !== undefined ? { prompt: hint.prompt } : {}),
+          ...(hint.timerCondition ? { timerCondition: cloneTimerCondition(hint.timerCondition) } : {}),
+        })),
+      } : {}),
       ...(hints.stepHints?.length ? {
-        stepHints: hints.stepHints.map(hint => ({ ...hint, descriptions: [...hint.descriptions] })),
+        stepHints: hints.stepHints.map(hint => ({
+          ...hint,
+          ...(hint.timerCondition ? { timerCondition: cloneTimerCondition(hint.timerCondition) } : {}),
+          descriptions: [...hint.descriptions],
+        })),
       } : {}),
     },
   };
@@ -1804,14 +1915,17 @@ function daemonHintsFromToolCalls(
   const descriptions: string[] = [];
   const scheduleDescriptions: string[] = [];
   const nonDaemonDescriptions: string[] = [];
-  const stepHints: { stepIndex: number; isDaemon: boolean; isSchedule?: boolean; descriptions: string[] }[] = [];
+  const oneShotScheduleHints: { prompt?: string; timerCondition?: AntigravityTimerCondition }[] = [];
+  const stepHints: NonNullable<AntigravityTranscriptState['pendingDaemonHints']>['stepHints'] = [];
   for (const [callIndex, call] of toolCalls.entries()) {
     const name = call?.name ?? call?.function?.name;
     if (name !== 'run_command' && name !== 'schedule') continue;
     const args = toolCallArguments(call);
-    const isDaemon = decodeArgumentValue(args?.IsDaemon) === true;
     const isSchedule = name === 'schedule';
-    if (isDaemon) {
+    const oneShotTimer = isSchedule ? parseOneShotScheduleTimerCall(call) : undefined;
+    const isExplicitDaemon = decodeArgumentValue(args?.IsDaemon) === true;
+    const isNonBlocking = isExplicitDaemon || oneShotTimer !== undefined;
+    if (isNonBlocking) {
       daemonCount++;
       if (isSchedule) scheduleDaemonCount++;
     } else {
@@ -1829,13 +1943,35 @@ function daemonHintsFromToolCalls(
       // retain the raw form too for builds that omit the wrapper.
       callDescriptions.push(`Cron: ${cronExpression.trim()}`);
     }
-    (isDaemon ? descriptions : nonDaemonDescriptions).push(...callDescriptions);
-    if (isDaemon && isSchedule) scheduleDescriptions.push(...callDescriptions);
+    if (oneShotTimer) {
+      const singleLinePrompt = oneShotTimer.prompt;
+      if (singleLinePrompt && !callDescriptions.includes(singleLinePrompt)) {
+        callDescriptions.push(singleLinePrompt);
+      }
+      oneShotScheduleHints.push({
+        ...(singleLinePrompt !== undefined ? { prompt: singleLinePrompt } : {}),
+        ...(oneShotTimer.timerCondition ? { timerCondition: cloneTimerCondition(oneShotTimer.timerCondition) } : {}),
+      });
+    } else if (isExplicitDaemon) {
+      descriptions.push(...callDescriptions);
+      if (isSchedule) scheduleDescriptions.push(...callDescriptions);
+    } else {
+      nonDaemonDescriptions.push(...callDescriptions);
+      if (name === 'run_command') {
+        const cmd = decodeArgumentValue(args?.CommandLine);
+        if (typeof cmd === 'string' && TIMER_TASK_DESC_RE.test(cmd.trim())) {
+          const extracted = extractTimerDescriptionPrompt(cmd.trim());
+          if (extracted) nonDaemonDescriptions.push(extracted);
+        }
+      }
+    }
     if (typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex)) {
       stepHints.push({
         stepIndex: plannerStepIndex + callIndex + 1,
-        isDaemon,
+        isDaemon: isNonBlocking,
         ...(isSchedule ? { isSchedule: true } : {}),
+        ...(oneShotTimer ? { isOneShotSchedule: true } : {}),
+        ...(oneShotTimer?.timerCondition ? { timerCondition: cloneTimerCondition(oneShotTimer.timerCondition) } : {}),
         descriptions: callDescriptions,
       });
     }
@@ -1847,34 +1983,109 @@ function daemonHintsFromToolCalls(
     ...(descriptions.length > 0 ? { descriptions } : {}),
     ...(scheduleDescriptions.length > 0 ? { scheduleDescriptions } : {}),
     ...(nonDaemonDescriptions.length > 0 ? { nonDaemonDescriptions } : {}),
+    ...(oneShotScheduleHints.length > 0 ? { oneShotScheduleHints } : {}),
     ...(stepHints.length > 0 ? { stepHints } : {}),
+  };
+}
+
+type ClassifiedDaemonBackground =
+  | { kind: 'schedule' }
+  | { kind: 'command' }
+  | { kind: 'one-shot-schedule'; timerCondition?: AntigravityTimerCondition };
+
+function matchSteplessOneShotSchedule(
+  hints: NonNullable<AntigravityTranscriptState['pendingDaemonHints']>,
+  desc: string | undefined,
+  timerKind: AntigravityTimerTaskKind | undefined,
+): ClassifiedDaemonBackground | undefined {
+  if (timerKind !== 'timer' || !hints.oneShotScheduleHints?.length) return undefined;
+  const descPrompt = extractTimerDescriptionPrompt(desc);
+  const promptMatches = (candidate: string, observed: string) =>
+    candidate.startsWith(observed) || observed.startsWith(candidate);
+  // Reject if any non-daemon launch in this batch collides with the observed
+  // timer description or extracted prompt.
+  if (hints.nonDaemonDescriptions?.some(candidate =>
+    (!!desc && (candidate.startsWith(desc) || desc.startsWith(candidate)))
+    || (!!descPrompt && promptMatches(candidate, descPrompt)))) {
+    return undefined;
+  }
+  const matching = hints.oneShotScheduleHints.filter(hint => {
+    if (descPrompt) {
+      return !!hint.prompt && promptMatches(hint.prompt, descPrompt);
+    }
+    return !hint.prompt;
+  });
+  const candidates = matching.length > 0
+    ? matching
+    : (!descPrompt && hints.allDaemon && hints.allScheduleDaemon ? hints.oneShotScheduleHints : []);
+  if (candidates.length === 0) return undefined;
+  // Attach early-termination TimerCondition only when every matching stepless
+  // one-shot hint unambiguously agrees on the exact same condition (and none
+  // is non-preemptible); otherwise still classify as one-shot without condition.
+  const firstCondition = candidates[0]!.timerCondition;
+  const unanimousCondition = firstCondition
+    && candidates.every(hint => hint.timerCondition && sameTimerCondition(hint.timerCondition, firstCondition))
+    ? cloneTimerCondition(firstCondition)
+    : undefined;
+  return {
+    kind: 'one-shot-schedule',
+    ...(unanimousCondition ? { timerCondition: unanimousCondition } : {}),
   };
 }
 
 function classifyDaemonBackgroundRecord(
   obj: any,
   hints: AntigravityTranscriptState['pendingDaemonHints'],
-): 'schedule' | 'command' | undefined {
+): ClassifiedDaemonBackground | undefined {
   if (!hints) return undefined;
   const desc = backgroundTaskDescription(obj);
   const matches = (candidate: string) => !!desc && (candidate.startsWith(desc) || desc.startsWith(candidate));
   const timerKind = classifyTimerTaskKind(obj);
+  const descPrompt = extractTimerDescriptionPrompt(desc);
+  const promptMatches = (candidate: string) =>
+    !!descPrompt && (candidate.startsWith(descPrompt) || descPrompt.startsWith(candidate));
   const descLooksScheduled = timerKind === 'cron' || timerKind === 'timer';
   if (hints.allDaemon) {
     // The latest batch being all-daemon says nothing about older/out-of-order
     // records. Exact logical-step correlation alone is sufficient for its own
     // launches, even when a compact RUNNING omits Task Description.
     const matchedStep = hints.stepHints?.find(hint => hint.isDaemon && hint.stepIndex === obj.step_index);
-    if (!matchedStep) return undefined;
-    return (matchedStep.isSchedule || hints.allScheduleDaemon || descLooksScheduled) ? 'schedule' : 'command';
+    if (matchedStep) {
+      if (matchedStep.isOneShotSchedule) {
+        if (timerKind === 'cron' || timerKind === 'other') return undefined;
+        return {
+          kind: 'one-shot-schedule',
+          ...(matchedStep.timerCondition ? { timerCondition: cloneTimerCondition(matchedStep.timerCondition) } : {}),
+        };
+      }
+      return { kind: (matchedStep.isSchedule || hints.allScheduleDaemon || descLooksScheduled) ? 'schedule' : 'command' };
+    }
+    if (!hints.stepHints?.length && obj?.step_index === undefined) {
+      return matchSteplessOneShotSchedule(hints, desc, timerKind);
+    }
+    return undefined;
+  }
+  if (typeof obj?.step_index === 'number' && hints.stepHints?.length) {
+    const exactStep = hints.stepHints.find(hint => hint.stepIndex === obj.step_index);
+    if (exactStep) {
+      if (!exactStep.isDaemon) return undefined;
+      if (exactStep.isOneShotSchedule) {
+        if (timerKind === 'cron' || timerKind === 'other') return undefined;
+        if (exactStep.descriptions.length > 0 && descPrompt && !exactStep.descriptions.some(promptMatches)) {
+          return undefined;
+        }
+        return {
+          kind: 'one-shot-schedule',
+          ...(exactStep.timerCondition ? { timerCondition: cloneTimerCondition(exactStep.timerCondition) } : {}),
+        };
+      }
+      if (!desc || !exactStep.descriptions.some(matches)) return undefined;
+      return { kind: (exactStep.isSchedule || descLooksScheduled) ? 'schedule' : 'command' };
+    }
   }
   if (!desc) return undefined;
-  const stepHint = hints.stepHints?.find(hint =>
-    hint.stepIndex === obj.step_index && hint.descriptions.some(matches));
-  if (stepHint) {
-    if (!stepHint.isDaemon) return undefined;
-    return (stepHint.isSchedule || descLooksScheduled) ? 'schedule' : 'command';
-  }
+  const steplessOneShot = matchSteplessOneShotSchedule(hints, desc, timerKind);
+  if (steplessOneShot) return steplessOneShot;
   if (!hints.descriptions?.length) return undefined;
   if (!hints.descriptions.some(matches)) return undefined;
   // A compact log may truncate either side of a description. If the same
@@ -1882,7 +2093,7 @@ function classifyDaemonBackgroundRecord(
   // ambiguous: keep the turn-blocking wait rather than releasing authority
   // while an ordinary background command is still running.
   if (hints.nonDaemonDescriptions?.some(matches)) return undefined;
-  return (descLooksScheduled || hints.scheduleDescriptions?.some(matches)) ? 'schedule' : 'command';
+  return { kind: (descLooksScheduled || hints.scheduleDescriptions?.some(matches)) ? 'schedule' : 'command' };
 }
 
 function isDaemonBackgroundRecord(
@@ -2185,6 +2396,112 @@ function settlePreemptedTimers(
     next = removePendingTaskId(next, taskId);
   }
   return { state: next, settledCount: preemptedIds.length };
+}
+
+/** Retire active one-shot `schedule(DurationSeconds)` timers whose
+ *  `TimerCondition` (`'any'` or exact sender) was satisfied by a post-launch
+ *  waking `[Message]`. Keeps TUI footer accounting and scheduled anchors in
+ *  sync when Antigravity silently cancels the timer without a cancel record. */
+function retirePreemptedOneShotScheduleTimers(
+  state: AntigravityTranscriptState,
+  wakingSender: string | undefined,
+  messageStep: number | undefined,
+  retiredScheduledIds: Set<string> | undefined,
+  events: CodexBridgeEvent[],
+  location: Pick<CodexBridgeEvent, 'uuid' | 'rolloutPath' | 'rolloutOffset'>,
+  timestampMs: number,
+): AntigravityTranscriptState {
+  if (!wakingSender || !state.oneShotScheduleTimers?.length) return state;
+  const activeOneShots = new Set(state.oneShotScheduleTaskIds ?? []);
+  const preemptedIds: string[] = [];
+  for (const timer of state.oneShotScheduleTimers) {
+    if (!timer.timerCondition || !activeOneShots.has(timer.taskId)) continue;
+    if (isTimerPreemptedByMessage(timer.taskId, timer.runningStep, timer.timerCondition, wakingSender, messageStep)) {
+      preemptedIds.push(timer.taskId);
+    }
+  }
+  if (preemptedIds.length === 0) return state;
+  let next = state;
+  for (const taskId of preemptedIds) {
+    next = removeActiveDaemonTaskId(next, taskId);
+    retiredScheduledIds?.add(taskId);
+    events.push({
+      ...location,
+      uuid: `${location.uuid}:scheduled-retired:${taskId}`,
+      timestampMs,
+      kind: 'scheduled_task_retired',
+      text: '',
+      scheduledTaskId: taskId,
+    });
+  }
+  return next;
+}
+
+/** Reconcile out-of-order one-shot `schedule(DurationSeconds)` launches whose
+ *  `GENERIC RUNNING` landed physically before its launching `PLANNER_RESPONSE`.
+ *  Promotes matching pending timer runs into active non-blocking scheduled
+ *  timers (or retires them immediately if a post-launch waking signal already
+ *  satisfied their `TimerCondition`). */
+function reconcileLateOneShotScheduleLaunches(
+  state: AntigravityTranscriptState,
+  daemonHints: AntigravityTranscriptState['pendingDaemonHints'],
+  events: CodexBridgeEvent[],
+  location: Pick<CodexBridgeEvent, 'uuid' | 'rolloutPath' | 'rolloutOffset'>,
+  timestampMs: number,
+  eventTurn: { sourceTurnId?: string },
+): AntigravityTranscriptState {
+  const stepHints = daemonHints?.stepHints?.filter(hint => hint.isOneShotSchedule === true);
+  if (!stepHints?.length || !state.taskRuns?.length) return state;
+  let next = state;
+  for (const hint of stepHints) {
+    const run = next.taskRuns?.find(candidate =>
+      candidate.taskId !== undefined
+      && candidate.runningStep === hint.stepIndex
+      && candidate.timerTaskKind !== 'cron'
+      && candidate.timerTaskKind !== 'other');
+    if (!run?.taskId) continue;
+    const taskId = run.taskId;
+    next = removePendingTaskId(next, taskId);
+    const alreadyPreempted = run.runningStep !== undefined
+      && !!hint.timerCondition
+      && next.pendingWakeupSignals?.some(sig =>
+        isTimerPreemptedByMessage(taskId, run.runningStep, hint.timerCondition!, sig.sender, sig.step)) === true;
+    const alreadySelfFired = run.runningStep !== undefined
+      && next.pendingWakeupSignals?.some(sig => sig.sender === taskId && sig.step > run.runningStep!) === true;
+    const ignored = [...new Set([...(next.ignoredDaemonTaskIds ?? []), taskId])];
+    if (alreadyPreempted || alreadySelfFired) {
+      next = { ...next, ignoredDaemonTaskIds: ignored };
+      continue;
+    }
+    events.push({
+      ...location,
+      uuid: `${location.uuid}:scheduled-created:${taskId}`,
+      timestampMs,
+      kind: 'scheduled_task_created',
+      text: '',
+      scheduledTaskId: taskId,
+      ...(run.runningStep !== undefined ? { logicalStep: run.runningStep } : {}),
+      ...eventTurn,
+    });
+    const nextTimers = (next.oneShotScheduleTimers ?? []).filter(entry => entry.taskId !== taskId);
+    if (hint.timerCondition) {
+      nextTimers.push({
+        taskId,
+        ...(run.runningStep !== undefined ? { runningStep: run.runningStep } : {}),
+        timerCondition: cloneTimerCondition(hint.timerCondition),
+      });
+    }
+    next = {
+      ...next,
+      ignoredDaemonTaskIds: ignored,
+      activeDaemonTaskIds: [...new Set([...(next.activeDaemonTaskIds ?? []), taskId])],
+      currentTurnDaemonTaskIds: [...new Set([...(next.currentTurnDaemonTaskIds ?? []), taskId])],
+      scheduleDaemonTaskIds: [...new Set([...(next.scheduleDaemonTaskIds ?? []), taskId])],
+      oneShotScheduleTaskIds: [...new Set([...(next.oneShotScheduleTaskIds ?? []), taskId])],
+      ...(nextTimers.length ? { oneShotScheduleTimers: nextTimers.map(cloneOneShotScheduleTimer) } : {}),
+    };
+  }
+  return next;
 }
 
 /** Buffer every valid waking `[Message]` observation for the turn. The buffer
@@ -2942,6 +3259,7 @@ function foldRecordInner(
       // Reconcile timer launch hints BEFORE adding `batch` so a late planner
       // can still inspect `pendingWakeupSignals` before `commandState` prunes
       // them once the run's batch is known.
+      state = reconcileLateOneShotScheduleLaunches(state, daemonHints, events, location, timestampMs, eventTurn);
       state = reconcileTimerLaunchHints(state, timerHints);
       // Reconcile before every return, including task-poll batches. The journal
       // covers all matching tasks and any heuristic-recovery tombstones, so a
@@ -3052,17 +3370,33 @@ function foldRecordInner(
   // outstanding-task state must survive it; the completion SYSTEM_MESSAGE is
   // the actual wake-up that clears it.
   if (isBackgroundTaskRunningRecord(obj)) {
-    const daemonKind = classifyDaemonBackgroundRecord(obj, state.pendingDaemonHints);
-    if (daemonKind) {
+    const classifiedDaemon = classifyDaemonBackgroundRecord(obj, state.pendingDaemonHints);
+    if (classifiedDaemon) {
       // Standing daemon processes (`IsDaemon: true`, e.g. dev servers or
-      // recurring crons meant to outlive the turn) must not block turn idle.
-      // Retain their IDs to distinguish their notifications from an anonymous
-      // ordinary command completion, account for them in TUI footer guards, and
-      // emit a creation event for scheduled daemons so the bridge queue can
-      // anchor their future wakeups to the creating turn's topic.
+      // recurring crons meant to outlive the turn) and sleeping one-shot
+      // `schedule(DurationSeconds)` timers must not block turn idle or queued
+      // user input. Retain their IDs to distinguish their notifications from
+      // an anonymous ordinary command completion, account for them in TUI
+      // footer guards, and emit a creation event for scheduled tasks so the
+      // bridge queue can anchor their future wakeups to the creating turn's
+      // topic.
       const daemonTaskId = backgroundTaskId(obj);
       const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
-      if (daemonKind === 'schedule' && daemonTaskId) {
+      const isScheduleTask = classifiedDaemon.kind === 'schedule' || classifiedDaemon.kind === 'one-shot-schedule';
+      const isOneShotSchedule = classifiedDaemon.kind === 'one-shot-schedule';
+      const oneShotCondition = isOneShotSchedule ? classifiedDaemon.timerCondition : undefined;
+      const alreadyPreemptedOneShot = isOneShotSchedule
+        && !!daemonTaskId
+        && step !== undefined
+        && !!oneShotCondition
+        && state.pendingWakeupSignals?.some(sig =>
+          isTimerPreemptedByMessage(daemonTaskId, step, oneShotCondition, sig.sender, sig.step)) === true;
+      const alreadySelfFiredOneShot = isOneShotSchedule
+        && !!daemonTaskId
+        && step !== undefined
+        && state.pendingWakeupSignals?.some(sig => sig.sender === daemonTaskId && sig.step > step) === true;
+      const alreadySettledOneShot = alreadyPreemptedOneShot || alreadySelfFiredOneShot;
+      if (isScheduleTask && daemonTaskId && !alreadySettledOneShot) {
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-created:${daemonTaskId}`,
@@ -3074,16 +3408,33 @@ function foldRecordInner(
           ...eventTurn,
         });
       }
-      const withDaemonId = {
+      const nextOneShotTimers = (() => {
+        const existing = (state.oneShotScheduleTimers ?? []).filter(entry => entry.taskId !== daemonTaskId);
+        if (isOneShotSchedule && daemonTaskId && !alreadySettledOneShot && oneShotCondition) {
+          existing.push({
+            taskId: daemonTaskId,
+            ...(step !== undefined ? { runningStep: step } : {}),
+            timerCondition: cloneTimerCondition(oneShotCondition),
+          });
+        }
+        return existing.length ? existing.map(cloneOneShotScheduleTimer) : undefined;
+      })();
+      const withDaemonId: AntigravityTranscriptState = {
         ...state,
         ...(daemonTaskId ? {
           ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])],
-          activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonTaskId])],
-          currentTurnDaemonTaskIds: [...new Set([...(state.currentTurnDaemonTaskIds ?? []), daemonTaskId])],
-          ...(daemonKind === 'schedule'
-            ? { scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonTaskId])] }
-            : {}),
+          ...(!alreadySettledOneShot ? {
+            activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonTaskId])],
+            currentTurnDaemonTaskIds: [...new Set([...(state.currentTurnDaemonTaskIds ?? []), daemonTaskId])],
+            ...(isScheduleTask
+              ? { scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonTaskId])] }
+              : {}),
+            ...(isOneShotSchedule
+              ? { oneShotScheduleTaskIds: [...new Set([...(state.oneShotScheduleTaskIds ?? []), daemonTaskId])] }
+              : {}),
+          } : {}),
         } : {}),
+        ...(nextOneShotTimers ? { oneShotScheduleTimers: nextOneShotTimers } : {}),
         ...(nextOrphanSteps?.length ? { observedOrphanGenericSteps: nextOrphanSteps } : {}),
       };
       return {
@@ -3324,6 +3675,21 @@ function foldRecordInner(
     if (!header && !legacyTaskResult) {
       const trimmedPayload = payload.trim();
       if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
+        const oneShotIdsToRetire = new Set<string>([
+          ...(state.oneShotScheduleTaskIds ?? []),
+          ...(state.oneShotScheduleTimers?.map(timer => timer.taskId) ?? []),
+        ]);
+        for (const retiredId of oneShotIdsToRetire) {
+          retiredScheduledIds?.add(retiredId);
+          events.push({
+            ...location,
+            uuid: `${location.uuid}:scheduled-retired:${retiredId}`,
+            timestampMs,
+            kind: 'scheduled_task_retired',
+            text: '',
+            scheduledTaskId: retiredId,
+          });
+        }
         return {
           ...eventTurn,
           ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
@@ -3376,6 +3742,7 @@ function foldRecordInner(
         ? sender
         : legacyTaskId;
       const isScheduleDaemon = isKnownScheduledDaemon(daemonId);
+      const isOneShotSchedule = !!daemonId && state.oneShotScheduleTaskIds?.includes(daemonId) === true;
       const payloadResultMatch = LEGACY_TASK_RESULT_RE.exec(payload.trim());
       const provenTerminalExit = !!daemonId && (
         (!taskSender && legacyTaskResult && legacyTaskId === daemonId)
@@ -3423,17 +3790,36 @@ function foldRecordInner(
             ...(step !== undefined ? { logicalStep: step } : {}),
             ...nextEventTurn,
           });
-          // A wake from a restored anchor is current liveness evidence. Rebuild
-          // the daemon identity even when the post-restart driver state began
-          // empty; the durable routing anchor alone never supplies this proof.
+          let nextWakeState = isOneShotSchedule
+            ? removeActiveDaemonTaskId(state, daemonId)
+            : state;
+          if (isOneShotSchedule) {
+            retiredScheduledIds?.add(daemonId);
+            events.push({
+              ...location,
+              uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
+              timestampMs,
+              kind: 'scheduled_task_retired',
+              text: '',
+              scheduledTaskId: daemonId,
+            });
+          }
+          nextWakeState = retirePreemptedOneShotScheduleTimers(
+            nextWakeState, wakingSender, step, retiredScheduledIds, events, location, timestampMs,
+          );
+          // A wake from a restored anchor is current liveness evidence for a
+          // standing cron. A one-shot timer retires immediately on its single
+          // firing while retaining `ignoredDaemonTaskIds` provenance.
           return {
             ...nextEventTurn,
             ...(step !== undefined ? { currentUserInputStep: step } : {}),
             hasOpenTurn: true,
-            ...ignoredDaemonTaskState(state),
-            ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonId])],
-            activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonId])],
-            scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonId])],
+            ...ignoredDaemonTaskState(nextWakeState),
+            ignoredDaemonTaskIds: [...new Set([...(nextWakeState.ignoredDaemonTaskIds ?? []), daemonId])],
+            ...(isOneShotSchedule ? {} : {
+              activeDaemonTaskIds: [...new Set([...(nextWakeState.activeDaemonTaskIds ?? []), daemonId])],
+              scheduleDaemonTaskIds: [...new Set([...(nextWakeState.scheduleDaemonTaskIds ?? []), daemonId])],
+            }),
             ...daemonHintState(state),
             // A scheduled turn start opens a new owner; keep released-orphan
             // identities so a stale callback from the prior turn is isolated.
@@ -3441,9 +3827,24 @@ function foldRecordInner(
           };
         }
       }
-      const daemonState = provenTerminalExit
+      const oneShotFiredWithoutNewTurn = !provenTerminalExit && isOneShotSchedule && !!daemonId && !taskStillRunning;
+      if (oneShotFiredWithoutNewTurn && daemonId) {
+        retiredScheduledIds?.add(daemonId);
+        events.push({
+          ...location,
+          uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
+          timestampMs,
+          kind: 'scheduled_task_retired',
+          text: '',
+          scheduledTaskId: daemonId,
+        });
+      }
+      let daemonState = (provenTerminalExit || oneShotFiredWithoutNewTurn)
         ? removeActiveDaemonTaskId(state, daemonId)
         : state;
+      daemonState = retirePreemptedOneShotScheduleTimers(
+        daemonState, wakingSender, step, retiredScheduledIds, events, location, timestampMs,
+      );
       const preempted = settlePreemptedTimers(daemonState, wakingSender, step);
       if (preempted.settledCount === 0) {
         return recordPendingWakeupSignal(daemonState, wakingSender, step);
@@ -3482,13 +3883,16 @@ function foldRecordInner(
       ? removePendingTaskId(state, terminalTaskId)
       : state;
     nextState = settlePreemptedTimers(nextState, wakingSender, step).state;
+    nextState = retirePreemptedOneShotScheduleTimers(
+      nextState, wakingSender, step, retiredScheduledIds, events, location, timestampMs,
+    );
     nextState = recordPendingWakeupSignal(nextState, wakingSender, step);
     return {
       ...turn,
       ...commandState(nextState),
       ...subagentState(ids),
-      ...ignoredDaemonTaskState(state),
-      ...turnDaemonState(state),
+      ...ignoredDaemonTaskState(nextState),
+      ...turnDaemonState(nextState),
       ...daemonHintState(state),
       // Error-latch recovery across an async task/subagent callback is mode
       // dependent (merge of PR #4054 and PR #4133):
@@ -3874,6 +4278,17 @@ export function drainAntigravityTranscriptForRestartScan(
               for (const cid of cids) {
                 if (typeof cid === 'string') openCrossTurnSubagents.delete(cid);
               }
+            }
+          }
+        }
+      }
+      if (recordStep !== undefined) {
+        for (const [callIndex, call] of obj.tool_calls.entries()) {
+          if (!parseOneShotScheduleTimerCall(call)) continue;
+          const expectedStep = recordStep + callIndex + 1;
+          for (const [tid, entry] of openCrossTurnTasks.entries()) {
+            if (entry.runningStep === expectedStep && entry.timerTaskKind !== 'cron' && entry.timerTaskKind !== 'other') {
+              openCrossTurnTasks.delete(tid);
             }
           }
         }

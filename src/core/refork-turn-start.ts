@@ -3,7 +3,9 @@
  * daemon's beginNewTurn: a turn that wakes its session by re-forking the
  * worker (an idle-suspended or exited session; the Lark-message and
  * doc-comment re-fork branches in daemon.ts), and a new session's opening
- * turn (forkReservedInitialSession, dispatch launch).
+ * turn (forkReservedInitialSession, dispatch launch). Turns delivered to an
+ * existing session by triggerSessionTurn (a sub-session's report, a webhook, a
+ * dispatched follow-up) share the idle auto-compact step as well.
  *
  * Those branches cannot run the daemon's beginNewTurn (it freezes the live
  * card of a running worker), so they share this subset of it instead. Keep it
@@ -145,6 +147,16 @@ export function noteReforkTurnStarted(
  * long turn was never compacted until its second turn.
  */
 export function noteOpeningTurnStarted(
+  ds: DaemonSession,
+  turnId: string,
+  persist: () => void,
+  now = Date.now(),
+): ReforkTurnStart {
+  return noteAndTrackIdleCompactArm(ds, turnId, persist, now);
+}
+
+/** A turn delivered by triggerSessionTurn that has to fork the session's worker. */
+export function noteTriggerForkTurnStarted(
   ds: DaemonSession,
   turnId: string,
   persist: () => void,

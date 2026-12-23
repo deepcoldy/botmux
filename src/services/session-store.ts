@@ -2585,6 +2585,7 @@ function persistRowInner(session: Session, options: {
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
+    session = { ...session, codexAppFollowUpMode: durable.codexAppFollowUpMode };
     // Capacity has a transaction-owned journal. Ordinary whole-row metadata
     // writers cannot erase a wait/reservation or resurrect a released slot.
     if (!executionCapacityWrite) session = { ...session, executionCapacity: durable.executionCapacity };
@@ -3953,6 +3954,7 @@ export function updateSession(session: Session, options: {
   Object.assign(session, row);
   // Object.assign does not remove a key the durable row lacks.
   if (row.modelPin === undefined) delete session.modelPin;
+  if (row.codexAppFollowUpMode === undefined) delete session.codexAppFollowUpMode;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
   if (row.legacyTMatesResidual === undefined) delete session.legacyTMatesResidual;
@@ -3967,6 +3969,45 @@ export function updateSession(session: Session, options: {
   if (row.antigravitySharedOpening === undefined) delete session.antigravitySharedOpening;
   evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
+}
+
+/** Compare the rendered settings revision against the current owned row. */
+export function setCodexAppFollowUpMode(
+  session: Session,
+  mode: NonNullable<Session['codexAppFollowUpMode']>['mode'],
+  expectedRevision: number,
+): 'saved' | 'unchanged' | 'stale' {
+  loadForWrite();
+  const db = ownStore;
+  if (!db) throw new Error('Session store unavailable');
+  const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!hit) return 'stale';
+  const durable = parseSessionRow(hit.row);
+  if (durable.status !== 'active' || durable.chatId !== session.chatId
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)) return 'stale';
+
+  const current = durable.codexAppFollowUpMode;
+  const revision = current?.revision ?? 0;
+  const sameMode = (current?.mode ?? 'steer') === mode;
+  let next = current;
+  let result: 'saved' | 'unchanged' | 'stale' = 'stale';
+  if (expectedRevision === revision && !sameMode) {
+    next = { mode, revision: revision + 1 };
+    durable.codexAppFollowUpMode = next;
+    const write = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
+    if (Number(write.changes) !== 1) return 'stale';
+    result = 'saved';
+  } else if (sameMode && (expectedRevision === revision || expectedRevision === revision - 1)) {
+    // A retry of the last successful click can refresh a card after a failed PATCH.
+    result = 'unchanged';
+  }
+  const cached = sessions.get(session.sessionId);
+  for (const target of [session, cached]) {
+    if (!target) continue;
+    if (next) target.codexAppFollowUpMode = { ...next };
+    else delete target.codexAppFollowUpMode;
+  }
+  return result;
 }
 
 /** Record a private worker observation against the live durable routing row. */

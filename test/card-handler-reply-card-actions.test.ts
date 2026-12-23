@@ -117,6 +117,13 @@ vi.mock('../src/core/worker-pool.js', () => ({
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
   sessionAcceptsDirectCommand: (...args: any[]) => sessionAcceptsDirectCommandMock(...args),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
+  // sessionCloseBusyNow reads the same live-evidence helpers when the menu /
+  // write-link card attaches its native busy confirm. The explicit mock must
+  // provide them (Bun and Vitest both reject a missing named mock export).
+  hasPendingOrdinaryImInput: vi.fn(() => false),
+  hasUnsettledAcceptedInput: vi.fn(() => false),
+  rawInputSettled: vi.fn(() => true),
+  sessionHasLiveWorkAfterTerminal: vi.fn(() => false),
   withActiveSessionKeyLock: vi.fn(async (_m: any, _k: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
   substituteCardControlFor: vi.fn(() => undefined),
@@ -399,6 +406,9 @@ describe('reply_card_menu terminal option', () => {
     expect(gotDs).toBe(ds);
     expect(who).toBe(OWNER);
     expect(cardJson).toContain('http://localhost:9000?token=tok');
+    const close = JSON.parse(cardJson).elements.find((e: any) => e.tag === 'action').actions
+      .find((b: any) => b.value?.action === 'close');
+    expect(close.value.visibility).toBe('private');
     expect(result.toast.type).toBe('success');
   });
 
@@ -1974,6 +1984,39 @@ describe('reply_card_menu terminal option under a bound platform', () => {
     expect(buttons.some((b: any) => b.value?.action === 'restart')).toBe(false);
     // No "write link sent" toast on the read-only path.
     expect(result.toast).toBeUndefined();
+  });
+
+  it('keeps close feedback on the visible reply channel when a read-only menu card falls back publicly', async () => {
+    enableMenu();
+    remoteAccessEnabledMock.mockReturnValue(true);
+    platformTerminalBaseUrlMock.mockReturnValue('https://t-m1.example.com');
+    setTerminalProxyPort(9100);
+    const ds = makeDs({ workerPort: 9000, workerToken: 'write-tok', workerViewToken: 'view-tok' } as any);
+    readableTerminalUrlMock.mockReturnValue('https://t-m1.example.com/s/sess-menu-1?viewToken=view-tok');
+    const deps = depsWith(ds);
+    const visibleReply = async (_ds: any, _who: any, _card: any, _type: any, reply: () => Promise<unknown>) => { await reply(); };
+    deliverEphemeralOrReplyMock
+      .mockImplementationOnce(visibleReply)
+      .mockImplementationOnce(visibleReply);
+
+    await handleCardAction(menuData('terminal'), deps, LARK_APP_ID);
+    expect(deps.sessionReply).toHaveBeenCalledOnce();
+    const publicCard = JSON.parse(deps.sessionReply.mock.calls[0][1]);
+    const close = publicCard.elements.find((e: any) => e.tag === 'action').actions
+      .find((b: any) => b.value?.action === 'close');
+    expect(close.value.visibility).toBeUndefined();
+    expect(close.value.auxiliary_card).toBe('1');
+
+    await handleCardAction({
+      operator: { open_id: OWNER },
+      action: { value: close.value },
+      context: { open_message_id: 'om_public_menu_fallback' },
+    }, deps, LARK_APP_ID);
+
+    expect(closeSessionMock).toHaveBeenCalledOnce();
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(2);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(2);
+    expect(deps.sessionReply.mock.calls[1][1]).not.toBe(deps.sessionReply.mock.calls[0][1]);
   });
 
   it('keeps the private write-link path on riff sessions even when platform-bound', async () => {
