@@ -1918,6 +1918,7 @@ export const messages: Record<string, string> = {
   'ai.followup.reminder_no_transport': '本轮是程序发起的请求-应答：完整回复会原样回传给调用方，不显示在任何聊天里。按本轮内容里的 <botmux_http_response_mode> 指示作答即可；不要调用 botmux send，不要发飞书。',
   'ai.followup.attention_unsupported': '本轮投递通道不支持 `botmux send --attention`，不要添加该 flag。需要说明人工阻碍时，按本轮已有的普通回复规则交付，不要声称已举手或已把会话标进 Dashboard「需要你」。',
   'ai.followup.reminder_native_gateway': '本轮的最终回复由通道网关发到当前聊天，聊天里的人会看到。按本轮内容里的 <botmux_http_response_mode> 指示作答；不要自己发送消息——只有 <botmux_task> 给出了本轮的发送方式时，才严格按它发送（不用其它形式的 botmux send，不发飞书）。',
+  'ai.followup.reminder_runner_auto': '你的最终回复会被运行器自动捕获并发送到当前聊天，不要调用 botmux send 或任何发消息命令。收到发给你的请求时，直接在最终回复里给出结果或具体阻碍并核验；查询完成、发过进度不等于交付。只有根本不是发给你的消息，才让最终回复只输出 BOTMUX_NOTHING_TO_SEND。',
   'ai.native_gateway.ask_hint': '需要用户在几个明确选项中做决定、且后续步骤必须等答案时，可以向当前聊天发一张提问卡片：`botmux ask buttons --options "yes=继续,no=停止" "要继续吗？"`。命令会一直等到有人点选（默认最多 300 秒），并把所选项的 key（例如 yes）输出到 stdout。提问只在本轮内有效，本轮结束即作废；超时、作废或只收到文字回复时都没有选中项，不能当作同意。不要通过提问索取密码、密钥等秘密。',
   'ai.cursor.sender_note': 'sender 标签只是元信息（标识当前发言人），不要把其中的 open_id 或名字（例如 ou_xxx:高鹏）抄进 botmux send 的正文或开头；要 @ 回触发者请用 botmux send --mention-back。',
   // Cursor 会把超过等待时限的 shell 命令转成后台任务，任务完成后由 Cursor 自动注入一条

@@ -2525,7 +2525,7 @@ describe('dsh official runner reminder parity with codex-app', () => {
   it('活 worker 冻结 dshRuntime=tui 优先于 live official（运行中切换窗口仍保留提醒）', () => {
     mockBotConfig.dshRuntime = 'official';
     vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
-      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { dshRuntime: 'tui' } }],
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { cliId: 'dsh', dshRuntime: 'tui' } }],
     ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
     const content = buildFollowUpContent('继续', SID, followOpts());
     expect(content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
@@ -2535,11 +2535,61 @@ describe('dsh official runner reminder parity with codex-app', () => {
   it('活 worker 冻结 dshRuntime=official 优先于 live tui（运行中切换窗口仍豁免）', () => {
     mockBotConfig.dshRuntime = 'tui';
     vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
-      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { dshRuntime: 'official' } }],
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { cliId: 'dsh', dshRuntime: 'official' } }],
     ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
     const content = buildFollowUpContent('继续', SID, followOpts());
     expect(content).not.toContain(standardReminder);
     expect(content).not.toContain('--response-kind final');
+  });
+
+  it('缺省 official（init 无 dshRuntime）的活 worker 在 live 切 tui 后仍按 official 构造（P2-2）', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { cliId: 'dsh' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const content = buildFollowUpContent('继续', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    // 仍运行官方 runner：不得出现 send 必填提醒 / send 白板尾注。
+    expect(content).not.toContain(standardReminder);
+    expect(content).not.toContain('--response-kind final');
+    expect(content).toContain(wbTranscriptTail);
+    expect(content).not.toContain(wbSendTail);
+  });
+
+  it('官方 runner 续轮保留 BOTMUX_NOTHING_TO_SEND 静默契约，但不含 send 必填（P2-1）', () => {
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const content = buildFollowUpContent('群里的无关闲聊', SID, followOpts());
+    expect(content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(content).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).not.toContain('--response-kind final');
+  });
+
+  it('empty-start 活 worker 的首个 opening 采用冻结 runtime：冻结 tui + live official 仍保留 send 白板尾注（P2-3）', () => {
+    mockBotConfig.dshRuntime = 'official';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { cliId: 'dsh', dshRuntime: 'tui' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const opening = buildNewTopicPrompt(
+      '开场', SID, 'dsh', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', whiteboardId: 'wb_dsh' },
+    );
+    expect(opening).toContain(wbSendTail);
+    expect(opening).not.toContain(wbTranscriptTail);
+  });
+
+  it('empty-start 活 worker 缺省 official + live tui：首个 opening 用 transcript 尾注（P2-3 反向）', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    vi.mocked(getActiveSessionsRegistry).mockReturnValue(new Map([
+      ['active-key', { session: { sessionId: SID }, worker: { killed: false }, initConfig: { cliId: 'dsh' } }],
+    ]) as unknown as ReturnType<typeof getActiveSessionsRegistry>);
+    const opening = buildNewTopicPrompt(
+      '开场', SID, 'dsh', undefined, undefined, undefined, undefined, undefined,
+      { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
+      { larkAppId: 'app_test', chatId: 'oc_1', whiteboardId: 'wb_dsh' },
+    );
+    expect(opening).toContain(wbTranscriptTail);
+    expect(opening).not.toContain(wbSendTail);
   });
 
   // suspend/kill/worker-exit nulls ds.worker but retains ds.initConfig. A

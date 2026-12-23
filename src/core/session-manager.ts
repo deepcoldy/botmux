@@ -1804,14 +1804,21 @@ function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; en
  *  worker-null entry is a cold-refork pending state whose NEXT spawn reads the
  *  live config. Trusting the stale init there would split the envelope's
  *  delivery contract from the adapter the new fork starts. Missing/dead worker
- *  or legacy init → undefined so callers fall back to live bot config. */
+ *  or non-dsh init → undefined so callers fall back to live bot config.
+ *
+ *  For a LIVE dsh worker an undefined/unknown `dshRuntime` in its init means
+ *  the product default (official JSON-RPC runner — the worker maps any value
+ *  other than 'tui' to the official adapter), so it is normalized to
+ *  'official'; returning undefined here would let a later live switch to tui
+ *  mislabel the still-running official worker. */
 function frozenSessionDshRuntime(sessionId: string): 'official' | 'tui' | undefined {
   try {
     const registry = getActiveSessionsRegistry();
     const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
     if (!ds?.worker || ds.worker.killed) return undefined;
-    const runtime = ds.initConfig?.dshRuntime;
-    return runtime === 'official' || runtime === 'tui' ? runtime : undefined;
+    const init = ds.initConfig;
+    if (init?.cliId !== 'dsh') return undefined;
+    return init.dshRuntime === 'tui' ? 'tui' : 'official';
   } catch { return undefined; }
 }
 
@@ -2093,13 +2100,14 @@ export function buildNewTopicBlocks(
       text: stewardBlock ? `${stewardBlock}\n\n${zeroInput}` : zeroInput,
     }];
   }
-  // dshRuntime 取 live bot 配置（Session 行不冻结该字段，与下方既有解析口径一致）；
-  // 缺配置/异常按产品缺省 official 处理，resolveEffectiveCliId 的 fallback 同样是 dsh。
+  // dshRuntime 解析：优先活 worker initConfig 的冻结值（empty-start opening
+  // 会发给已存活 worker）；无活 worker（全新话题 / 冷恢复）才回退 live 配置，
+  // 因为下一次 fork 读的是 live。缺配置/异常按产品缺省 official 处理。
+  const liveDshRuntime: 'official' | 'tui' | undefined = cliId === 'dsh' && opts?.larkAppId
+    ? (() => { try { return getBot(opts.larkAppId!).config.dshRuntime; } catch { return undefined; } })()
+    : undefined;
   const dshRuntime: 'official' | 'tui' | undefined = cliId === 'dsh'
-    ? (() => {
-        if (!opts?.larkAppId) return undefined;
-        try { return getBot(opts.larkAppId).config.dshRuntime; } catch { return undefined; }
-      })()
+    ? (frozenSessionDshRuntime(sessionId) ?? liveDshRuntime)
     : undefined;
   const effectiveCliId = resolveEffectiveCliId(cliId, dshRuntime);
   const adapter = createCliAdapterSync(effectiveCliId, cliPathOverride);
@@ -2962,6 +2970,13 @@ export function buildFollowUpBlocks(
           : 'ai.followup.reminder';
     const reminder = t(reminderKey, undefined, opts?.locale);
     blocks.push({ key: 'reminder', text: `<botmux_reminder>${reminder}</botmux_reminder>` });
+  } else if (dshOfficialChat && !transcript && !opts?.omitReminder && opts?.cliId !== 'mira') {
+    // dsh 官方 runner 自动回传 final：不能注入「必须 botmux send」的标准提醒
+    // （与 runner preamble 矛盾），但整条省略会丢掉无关消息的
+    // BOTMUX_NOTHING_TO_SEND 静默契约（worker 只抑制纯哨兵 final）。改用
+    // runner-auto 专用提醒：保留 addressed 应答与无关哨兵，去掉 send 必填。
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, opts?.locale);
+    blocks.push({ key: 'reminder', text: `<botmux_reminder>${runnerReminder}</botmux_reminder>` });
   }
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
 
