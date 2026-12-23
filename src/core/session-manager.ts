@@ -48,7 +48,8 @@ import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
-import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import { preparedOwner } from './codex-app-reboot-recovery.js';
+import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { codexPromptHookConfigEnabled, codexInvisiblePromptHookVersionSupported } from '../adapters/cli/codex.js';
@@ -4457,6 +4458,8 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // so the stale-PID sweep cannot kill a fresh worker that won the startup
   // race for the same logical session. The full snapshot still reaches backend
   // cleanup, preserving its backing-session name as active.
+  // The sweep clears dead PIDs, including their boot identity.
+  const preparedOwners = new Map(active.map(s => [s.sessionId, preparedOwner(s)] as const));
   killStalePids(active, activeSessions);
 
   logger.info(`Registering ${active.length} active session(s) (no CLI spawn until new messages arrive)...`);
@@ -5370,6 +5373,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   const toReattach: DaemonSession[] = [];
   // Rows whose backing session probed alive: their CLI is running already, so
   // re-attaching is allowed even when the working directory is gone.
+  const missingBackend = new Set<DaemonSession>();
   const liveBackendReattach = new Set<DaemonSession>();
   const restoreCandidates: Array<{
     ds: DaemonSession;
@@ -5439,6 +5443,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       ? herdrAgentProbes.probe(backendTarget)
       : probeSnapshots.get(persistentBackendTargetKey(backendTarget)) ?? 'unknown';
     if (probe === 'missing') {
+      missingBackend.add(ds);
       const tag = ds.session.sessionId.substring(0, 8);
       if (ds.session.queuedActivationPending) {
         const resolvedCliId = ds.session.cliLaunchSnapshot?.cliId
@@ -5565,6 +5570,21 @@ async function restoreActiveSessionsBeforeCapacityReady(
       // is pending), which a quarantined owner is not (its promotion failed, so
       // queuedActivationPending stayed false) — the guard rewrites the fork args
       // in that case instead.
+      const owner = preparedOwners.get(ds.session.sessionId);
+      if (owner && (missingBackend.has(ds) || liveBackendReattach.has(ds))) {
+        if (!stillOwnsRestoreRegistration(ds) || ds.worker) return;
+        try {
+          const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller =>
+            canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType));
+          if (caller) {
+            forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' });
+            return;
+          }
+        } catch (error) {
+          logger.warn('Prepared Codex App recovery failed for ' + ds.session.sessionId + ': ' + error);
+          return;
+        }
+      }
       const recoverExactNonCodex = hasRecoverableActivationHead(ds.session)
         && ds.session.cliId !== 'codex-app'
         && ds.session.queuedActivationInput;

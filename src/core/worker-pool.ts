@@ -60,6 +60,7 @@ export { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain
 
 import { isLeadOnlySession } from './lead-only.js';
 import { decideAssistantAdmission, decideAssistantLiveInputAdmission } from './assistant-spawn.js';
+import { reconcilePreparedWorker, type preparedOwner } from './codex-app-reboot-recovery.js';
 import { controllerForSession, readPersistedExecutionContract, type WorkerContractContext } from './session-controller.js';
 import { WorkerOutputJournal } from '../services/worker-output-journal.js';
 import {
@@ -17601,6 +17602,51 @@ export function sessionAcceptsDirectCommand(ds: DaemonSession): boolean {
   return true;
 }
 
+function sessionRolloutPath(ds: DaemonSession) {
+  if (!ds.session.cliSessionId) return;
+  const binding = effectiveCodexInstanceBinding(
+    ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
+    ds.session,
+  );
+  // A bound instance must never fall back to another instance's history.
+  // Unbound workers may use a bot-local home (isolated authentication);
+  // share the resolver's home lookup and fresh miss handling with usage.
+  return binding
+    ? findCodexRolloutBySessionId(ds.session.cliSessionId, {
+      codexHome: binding.codexHome, noFollow: binding.source !== 'legacy',
+    })
+    : resolveSessionTranscriptPath({
+      cliId: 'codex', sessionId: ds.session.sessionId,
+      cliSessionId: ds.session.cliSessionId,
+      cwd: ds.workingDir ?? ds.session.workingDir,
+      larkAppId: ds.larkAppId, fresh: true,
+    })?.path;
+}
+
+export function restorePreparedCodexAppWorker(ds: DaemonSession, owner: NonNullable<ReturnType<typeof preparedOwner>>,
+  live: boolean, canResume: (caller: TrustedCaller) => boolean): TrustedCaller | undefined {
+  const controller = controllerForSession(ds);
+  if (!controller || ds.worker || isSessionTransferring(ds) || ds.adoptedFrom) return;
+  const caller = reconcilePreparedWorker(ds.session, controller, owner, {
+    live,
+    allowed: caller => {
+      if (!ordinaryTurnRecoveryEligible(ds) || !codexRecoveryEnabled(getBot(ds.larkAppId).config)
+        || !canResume(caller)) return false;
+      const sent = new TurnSendLedger(config.session.dataDir).read({
+        larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: ds.session.lastCliInputTurnId!,
+      });
+      return !sent?.final && !sent?.publication && !sent?.nonIdempotentSequence;
+    },
+    rollout: () => sessionRolloutPath(ds),
+    persist: () => sessionStore.updateSession(ds.session),
+  });
+  if (caller) {
+    disposeOrdinaryTurnRecovery(ds.session);
+    ensureOrdinaryTurnRecoveryAttached(ds);
+  }
+  return caller;
+}
+
 /** Caller holds the bot mutation gate. Never interrupt or replay a business turn. */
 export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, actor?: PinEffortActor): 'saved' | 'busy' | 'unsupported' | 'invalid' {
   const control = sessionReasoningControl(ds);
@@ -17634,23 +17680,7 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
     // Require a real turn boundary before accepting an idle-only change. Bound the read;
     // missing/partial history is uncertainty, never permission to interrupt.
     try {
-      const binding = effectiveCodexInstanceBinding(
-        ds.session.cliInstanceBinding ?? ds.initConfig?.cliInstanceBinding,
-        ds.session,
-      );
-      // A bound instance must never fall back to another instance's history.
-      // Unbound workers may use a bot-local home (isolated authentication);
-      // share the resolver's home lookup and fresh miss handling with usage.
-      const path = binding
-        ? findCodexRolloutBySessionId(ds.session.cliSessionId, {
-          codexHome: binding.codexHome, noFollow: binding.source !== 'legacy',
-        })
-        : resolveSessionTranscriptPath({
-          cliId: 'codex', sessionId: ds.session.sessionId,
-          cliSessionId: ds.session.cliSessionId,
-          cwd: ds.workingDir ?? ds.session.workingDir,
-          larkAppId: ds.larkAppId, fresh: true,
-        })?.path;
+      const path = sessionRolloutPath(ds);
       if (!path) return 'busy';
       const tail = drainCodexRollout(path, Math.max(0, statSync(path).size - 1024 * 1024));
       const last = tail.events.filter(event => event.kind !== 'cot').at(-1);
