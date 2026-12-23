@@ -2263,11 +2263,16 @@ export function clearWorkerConfig(): WorkerConfig {
 function writePersonalSubstituteConfigUnlocked(
   config: PersonalSubstituteGlobalConfig,
   migration: boolean,
+  expectedMigrationBase?: { current: PersonalSubstituteGlobalConfig | undefined },
 ): PersonalSubstituteGlobalConfig {
   const normalized = normalizePersonalSubstituteConfig(config, { strict: true })!;
   const raw = readRawConfig(true);
   if (migration) {
     const current = normalizePersonalSubstituteConfig(raw.personalSubstitute);
+    if (expectedMigrationBase
+        && JSON.stringify(current ?? null) !== JSON.stringify(expectedMigrationBase.current ?? null)) {
+      throw new Error('personalSubstitute_config_changed');
+    }
     if (current?.enabled === true && current.targetBotAppId
         && current.targetBotAppId !== normalized.targetBotAppId) {
       throw new Error('personalSubstitute_target_conflict');
@@ -2288,8 +2293,11 @@ export function writePersonalSubstituteConfig(config: PersonalSubstituteGlobalCo
 /** Migration retry may continue the same target, never replace a different
  * active target observed only before the lock. Ordinary Settings writes use the
  * unrestricted function above because an explicit operator edit may switch it. */
-export function writePersonalSubstituteMigrationConfig(config: PersonalSubstituteGlobalConfig): PersonalSubstituteGlobalConfig {
-  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, true));
+export function writePersonalSubstituteMigrationConfig(
+  config: PersonalSubstituteGlobalConfig,
+  expectedBase?: { current: PersonalSubstituteGlobalConfig | undefined },
+): PersonalSubstituteGlobalConfig {
+  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, true, expectedBase));
 }
 
 /** 写入 notifier 的完整已知配置，同时保留配置块内的未来字段。 */

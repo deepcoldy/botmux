@@ -507,6 +507,11 @@ import {
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
+import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
+import {
+  handlePersonalSubstitutePlatformStatusApi,
+  validatePersonalSubstitutePlatformConfig,
+} from './dashboard/personal-substitute-platform-api.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -1904,6 +1909,7 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
     }>;
@@ -2126,6 +2132,7 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
   });
@@ -2870,6 +2877,14 @@ async function disableCrossPrincipalInterruptionOnAllDaemons(): Promise<void> {
 // the board and its authenticated event streams, never the settings document.
 const currentTitleMode = () => readGlobalConfig().dashboard?.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE;
 const titleModeListeners = new Set<() => void>();
+const personalSubstitutePlatformApiDeps = {
+  readPersonal: () => readGlobalConfig().personalSubstitute,
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readBinding: (platformUrl?: string) => platformUrl === undefined
+    ? readPlatformBinding()
+    : readPlatformBindingByUrl(platformUrl),
+  probe: probeLarkCapabilities,
+};
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2879,6 +2894,8 @@ settingsWriteApplierDeps.isAutoUpdateSupportedInstall = dashboardAutoUpdateSuppo
 settingsWriteApplierDeps.validateCodexNotifierTargetBotAppId = validateCodexNotifierTargetBotAppId;
 settingsWriteApplierDeps.validateHostOverloadAlertTargetBotAppId = validateHostOverloadAlertTargetBotAppId;
 settingsWriteApplierDeps.validatePersonalSubstituteTarget = validatePersonalSubstituteTarget;
+settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
+  validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
@@ -6448,6 +6465,9 @@ const server = createServer(async (req, res) => {
       // zone), so the web schedule/overview lists match cron/card/CLI displays.
       return jsonRes(res, 200, { schedules, timezone: scheduleTimeZone() });
     }
+    if (await handlePersonalSubstitutePlatformStatusApi(
+      req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();
       // `authed` lets the Settings page disable toggles for read-only
@@ -6516,13 +6536,14 @@ const server = createServer(async (req, res) => {
         ? rawRetryIds.filter((value): value is string => typeof value === 'string') : [];
       try {
         const deps = defaultPersonalSubstituteMigrationDeps();
-        deps.writeGlobal = async personal => {
+        deps.validatePlatform = config => validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
+        deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
             mutation: async () => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
-              writePersonalSubstituteMigrationConfig(personal);
+              writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
             },
           });
         };

@@ -9,6 +9,7 @@ import {
   parseDebugModelCapabilitiesJson,
   parseDebugModelsJson,
 } from '../src/adapters/cli/model-catalog-json.js';
+import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
 
 const REAL_SHAPE = (models: unknown[]) => JSON.stringify({ models });
 const modelEntry = (slug: string, visibility: string = 'list') => ({
@@ -84,6 +85,54 @@ describe('parseDebugModelsJson', () => {
 });
 
 describe('parseDebugModelCapabilitiesJson', () => {
+  it('keeps a TraeX custom model name as the label and its slug as the launch value', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('flux-route-id'), config_name: ' AgentPlan · GPT-6.2 Sol ' },
+      { ...modelEntry('legacy'), config_name: ' ' },
+      { ...modelEntry('hidden', 'hidden'), config_name: 'Hidden model' },
+    ]);
+
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'flux-route-id', displayName: 'AgentPlan · GPT-6.2 Sol', serviceTiers: [] },
+      { slug: 'legacy', serviceTiers: [] },
+    ]);
+    expect(parseDebugModelsJson(input)).toEqual(['flux-route-id', 'legacy']);
+  });
+
+  it('keeps standard TraeX product slugs instead of replacing them with config aliases', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('GPT-6.2-Astra'), config_name: 'gpt-6.2-astra-ap' },
+      { ...modelEntry('DeepSeek-V4.1-Flash-1214'), config_name: 'deepseek-v4.1-flash-1214' },
+      { ...modelEntry('Seed-Code-UltraFast'), config_name: 'Doubao-Seed-Code-UltraFast' },
+    ]);
+
+    const capabilities = parseDebugModelCapabilitiesJson(input);
+    expect(capabilities).toEqual([
+      { slug: 'GPT-6.2-Astra', serviceTiers: [] },
+      { slug: 'DeepSeek-V4.1-Flash-1214', serviceTiers: [] },
+      { slug: 'Seed-Code-UltraFast', serviceTiers: [] },
+    ]);
+    expect(catalogModelLabels(capabilities.map(entry => entry.slug), capabilities, 'traex')).toEqual({
+      'GPT-6.2-Astra': 'GPT-6.2-Astra',
+      'DeepSeek-V4.1-Flash-1214': 'DeepSeek-V4.1-Flash-1214',
+      'Seed-Code-UltraFast': 'Seed-Code-UltraFast',
+    });
+  });
+
+  it('accepts a Chinese custom name but stays conservative for single-token names and readable slugs', () => {
+    const input = REAL_SHAPE([
+      { ...modelEntry('route-cn'), config_name: '智能体方案' },
+      { ...modelEntry('route-single-token'), config_name: 'AgentPlan' },
+      { ...modelEntry('Readable Route'), config_name: 'AgentPlan · GPT-6.2 Sol' },
+    ]);
+
+    expect(parseDebugModelCapabilitiesJson(input)).toEqual([
+      { slug: 'route-cn', displayName: '智能体方案', serviceTiers: [] },
+      { slug: 'route-single-token', serviceTiers: [] },
+      { slug: 'Readable Route', serviceTiers: [] },
+    ]);
+  });
+
   it('exposes actual context variants and their reasoning limits without leaking backend routing keys', () => {
     const result = parseDebugModelCapabilitiesJson(REAL_SHAPE([{
       ...modelEntry('gpt-6-astra'), context_window: 272000,

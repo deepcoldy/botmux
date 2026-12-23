@@ -232,6 +232,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.superAgentDefaultWorkerApp',
       'botDefaults.superAgentGlobalChats',
       'botDefaults.superAgentExcludedChats',
+      'botDefaults.superAgentFinalOnlyChats',
       'botDefaults.superAgentMaxInline',
       'botDefaults.superAgentMaxHandbacks',
       'botDefaults.superAgentStickyMs',

@@ -1,16 +1,22 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readManagedOriginCapability } from './managed-origin-capability.js';
 import { isValidMarkerIdentityTurnId } from './turn-id-shape.js';
 import {
+  isLinuxZombie,
   readProcessStartIdentity,
 } from '../utils/process-identity.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { procStatFieldsAfterComm } from '../utils/proc-stat.js';
-import { darwinReadParentPid } from '../utils/darwin-libproc.js';
+import {
+  DARWIN_SZOMB,
+  darwinReadLiveProcessBsdInfo,
+  darwinReadParentPid,
+} from '../utils/darwin-libproc.js';
 import { logger } from '../utils/logger.js';
+import { findActiveSessionIdByCliSessionId } from '../services/session-store.js';
 import type { TrustedCaller } from '../types.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
@@ -307,11 +313,11 @@ function parseIdentityBoundSessionMarker(raw: string): IdentityBoundSessionMarke
       ...(queuedTurns && queuedTurns.length > 0 ? { queuedTurns } : {}),
       ...(settledAbsorbedTurns && settledAbsorbedTurns.length > 0 ? { settledAbsorbedTurns } : {}),
       ...(parsed.steerPromotedTurn === true ? { steerPromotedTurn: true } : {}),
-      ...(promotedAbsorbed ? {
-        promotedAbsorbedTurn: true as const,
+      ...(promotedFromTurnId && promotedFromTurnId !== parsed.turnId ? {
         promotedFromTurnId,
         ...(promotedFromDispatchAttempt !== undefined ? { promotedFromDispatchAttempt } : {}),
       } : {}),
+      ...(promotedAbsorbed ? { promotedAbsorbedTurn: true as const } : {}),
       ...(typeof parsed.capability === 'string' ? { capability: parsed.capability } : {}),
       ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
     };
@@ -453,6 +459,34 @@ function isTrustworthyAncestorMarker(
  * climbing; a genuine ancestor marker may sit higher, and if none does the caller
  * falls back to the env id.
  */
+function projectAncestorSessionMarkerContext(
+  pid: number,
+  marker: IdentityBoundSessionMarker,
+): AncestorSessionMarkerContext {
+  return {
+    sessionId: marker.sessionId,
+    ...(marker.turnId ? { turnId: marker.turnId } : {}),
+    ...(marker.identityTurnId ? { identityTurnId: marker.identityTurnId } : {}),
+    ...(marker.dispatchAttempt !== undefined ? { dispatchAttempt: marker.dispatchAttempt } : {}),
+    ...(marker.linkRefMode ? { linkRefMode: marker.linkRefMode } : {}),
+    ...(marker.trustedCaller ? { trustedCaller: marker.trustedCaller } : {}),
+    ...(marker.trustedController ? { trustedController: marker.trustedController } : {}),
+    markerPid: pid,
+    ...(marker.queuedTurnId ? { queuedTurnId: marker.queuedTurnId } : {}),
+    ...(marker.queuedTurns && marker.queuedTurns.length > 0 ? { queuedTurns: marker.queuedTurns } : {}),
+    ...(marker.settledAbsorbedTurns && marker.settledAbsorbedTurns.length > 0
+      ? { settledAbsorbedTurns: marker.settledAbsorbedTurns } : {}),
+    ...(marker.steerPromotedTurn ? { steerPromotedTurn: true } : {}),
+    ...(marker.promotedFromTurnId ? {
+      promotedFromTurnId: marker.promotedFromTurnId,
+      ...(marker.promotedFromDispatchAttempt !== undefined
+        ? { promotedFromDispatchAttempt: marker.promotedFromDispatchAttempt } : {}),
+    } : {}),
+    ...(marker.promotedAbsorbedTurn ? { promotedAbsorbedTurn: true as const } : {}),
+    ...(marker.antigravityReconcileHint ? { antigravityReconcileHint: marker.antigravityReconcileHint } : {}),
+  };
+}
+
 export function findAncestorSessionMarkerContext(
   dataDir: string,
   startPid: number = process.ppid,
@@ -469,28 +503,7 @@ export function findAncestorSessionMarkerContext(
       try { marker = parseIdentityBoundSessionMarker(readFileSync(markerPath, 'utf-8')); }
       catch { return { sessionId: '' }; }
       if (marker.sessionId && isTrustworthyAncestorMarker(pid, marker, envSessionId)) {
-        return {
-          sessionId: marker.sessionId,
-          ...(marker.turnId ? { turnId: marker.turnId } : {}),
-          ...(marker.identityTurnId ? { identityTurnId: marker.identityTurnId } : {}),
-          ...(marker.dispatchAttempt !== undefined ? { dispatchAttempt: marker.dispatchAttempt } : {}),
-          ...(marker.linkRefMode ? { linkRefMode: marker.linkRefMode } : {}),
-          ...(marker.trustedCaller ? { trustedCaller: marker.trustedCaller } : {}),
-          ...(marker.trustedController ? { trustedController: marker.trustedController } : {}),
-          markerPid: pid,
-          ...(marker.queuedTurnId ? { queuedTurnId: marker.queuedTurnId } : {}),
-          ...(marker.queuedTurns && marker.queuedTurns.length > 0 ? { queuedTurns: marker.queuedTurns } : {}),
-          ...(marker.settledAbsorbedTurns && marker.settledAbsorbedTurns.length > 0
-            ? { settledAbsorbedTurns: marker.settledAbsorbedTurns } : {}),
-          ...(marker.steerPromotedTurn ? { steerPromotedTurn: true } : {}),
-          ...(marker.promotedAbsorbedTurn && marker.promotedFromTurnId ? {
-            promotedAbsorbedTurn: true as const,
-            promotedFromTurnId: marker.promotedFromTurnId,
-            ...(marker.promotedFromDispatchAttempt !== undefined
-              ? { promotedFromDispatchAttempt: marker.promotedFromDispatchAttempt } : {}),
-          } : {}),
-          ...(marker.antigravityReconcileHint ? { antigravityReconcileHint: marker.antigravityReconcileHint } : {}),
-        };
+        return projectAncestorSessionMarkerContext(pid, marker);
       }
       // Marker present but not ours: keep climbing (see doc comment above).
     }
@@ -675,15 +688,20 @@ export function advanceAncestorSessionTurn(
       const promotedAbsorbed = nextTurn.inputConsumed === true
         && nextTurn.absorbedIntoTurnId === marker.turnId
         && nextTurn.absorbedIntoDispatchAttempt === marker.dispatchAttempt;
+      const preservePreviousHostReplay = promotedAbsorbed || nextTurn.inputConsumed !== true;
       const updatedPayload: Record<string, unknown> = {
         sessionId: marker.sessionId,
         turnId: nextTurn.turnId,
         steerPromotedTurn: true,
-        ...(promotedAbsorbed ? {
-          promotedAbsorbedTurn: true,
+        // Ordinary promotion retains the previous host only while the successor
+        // has not consumed new input, so a lost sender result can be recovered.
+        // Absorbed promotions keep their existing lineage for exact replay, but
+        // never use it to suppress the successor's own identical final.
+        ...(preservePreviousHostReplay && isValidMarkerIdentityTurnId(marker.turnId) ? {
           promotedFromTurnId: marker.turnId,
           ...(marker.dispatchAttempt !== undefined ? { promotedFromDispatchAttempt: marker.dispatchAttempt } : {}),
         } : {}),
+        ...(promotedAbsorbed ? { promotedAbsorbedTurn: true } : {}),
         ...(nextTurn.dispatchAttempt !== undefined ? { dispatchAttempt: nextTurn.dispatchAttempt } : {}),
         ...(nextTurn.linkRefMode ? { linkRefMode: nextTurn.linkRefMode } : {}),
         ...(nextTurn.trustedCaller ? { trustedCaller: nextTurn.trustedCaller } : {}),
@@ -724,11 +742,143 @@ export function advanceAncestorSessionTurn(
  * session; turnId is intentionally omitted (env can't be refreshed per-turn for a
  * long-lived CLI — callers fall back to `BOTMUX_TURN_ID` when they need it).
  */
+const ANTIGRAVITY_CONVERSATION_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Extract the owning Antigravity conversation UUID injected into `run_command`
+ * shells by the shared `antigravity-cli-daemon`.
+ *
+ * Subagents inherit both `ANTIGRAVITY_ROOT_CONVERSATION_ID` (the parent
+ * session's `cliSessionId`) and `ANTIGRAVITY_CONVERSATION_ID` (the subagent's
+ * own id). When `ROOT` is non-empty it is authoritative; a malformed `ROOT`
+ * fails closed rather than falling back to the child id.
+ */
+export function extractAntigravityConversationIdFromEnv(
+  env: Record<string, string | undefined>,
+): string | undefined {
+  if (env.ANTIGRAVITY_ROOT_CONVERSATION_ID !== undefined) {
+    const rootRaw = env.ANTIGRAVITY_ROOT_CONVERSATION_ID.trim();
+    return ANTIGRAVITY_CONVERSATION_ID_RE.test(rootRaw) ? rootRaw.toLowerCase() : undefined;
+  }
+  const convRaw = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  if (convRaw && ANTIGRAVITY_CONVERSATION_ID_RE.test(convRaw)) {
+    return convRaw.toLowerCase();
+  }
+  return undefined;
+}
+
+/**
+ * Classify whether a PID is a zombie/exited process on Linux or macOS so an
+ * unreaped thin-client marker can never supply stale turn metadata even when
+ * `readProcessStartIdentity(pid)` still reads the original birth timestamp.
+ */
+export function isLiveSessionMarkerProcessZombie(
+  pid: number,
+  deps: {
+    platform?: NodeJS.Platform;
+    isLinuxZombieFn?: (pid: number) => boolean;
+    darwinReadBsdInfoFn?: (pid: number, options?: { includeZombie?: boolean }) => { status: number } | undefined;
+  } = {},
+): boolean {
+  const platform = deps.platform ?? process.platform;
+  if (platform === 'linux') {
+    return (deps.isLinuxZombieFn ?? isLinuxZombie)(pid);
+  }
+  if (platform === 'darwin') {
+    const info = (deps.darwinReadBsdInfoFn ?? darwinReadLiveProcessBsdInfo)(pid, { includeZombie: true });
+    return !info || info.status === DARWIN_SZOMB;
+  }
+  return false;
+}
+
+/**
+ * Scan `.botmux-cli-pids/*` for the unique live marker belonging to `sessionId`.
+ * Fail-closed: rejects zombies (Linux & macOS), requires a non-empty `procStart`
+ * matching live OS process identity, and requires exactly one live marker for
+ * `sessionId` so a dead, recycled, or overlapping-generation PID never supplies
+ * stale turn metadata. Never exposes top-level `capability`.
+ */
+function findLiveSessionMarkerContextBySessionId(
+  dataDir: string,
+  sessionId: string,
+): AncestorSessionMarkerContext | null {
+  const markersDir = join(dataDir, '.botmux-cli-pids');
+  if (!existsSync(markersDir)) return null;
+  let entries: string[];
+  try {
+    entries = readdirSync(markersDir);
+  } catch {
+    return null;
+  }
+  const liveMatches: AncestorSessionMarkerContext[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!Number.isSafeInteger(pid) || pid <= 1) continue;
+    let marker: IdentityBoundSessionMarker;
+    try {
+      marker = parseIdentityBoundSessionMarker(readFileSync(join(markersDir, entry), 'utf-8'));
+    } catch {
+      continue;
+    }
+    if (marker.sessionId !== sessionId || !marker.procStart) continue;
+    if (isLiveSessionMarkerProcessZombie(pid)) continue;
+    const liveStart = readProcessStartIdentity(pid);
+    if (!liveStart || liveStart !== marker.procStart) continue;
+    liveMatches.push(projectAncestorSessionMarkerContext(pid, marker));
+    if (liveMatches.length > 1) return null;
+  }
+  return liveMatches.length === 1 ? liveMatches[0]! : null;
+}
+
+function findLiveSessionMarkerBySessionId(
+  dataDir: string,
+  sessionId: string,
+): AncestorSessionContext | null {
+  const marker = findLiveSessionMarkerContextBySessionId(dataDir, sessionId);
+  if (!marker) return null;
+  const { markerPid: _pid, ...context } = marker;
+  return context;
+}
+
+/**
+ * Resolve the live thin-client PID marker context for an Antigravity shared
+ * Server (`agy-connect`) tool subprocess that runs outside BotMux's tmux pane
+ * ancestry. Fail-closed: requires a valid Antigravity conversation UUID env var
+ * mapping to a unique active `agy-connect` session (matching `envSessionId` if
+ * supplied) and a unique live, non-zombie, birth-verified marker for that
+ * session. Never exposes top-level `capability`.
+ */
+export function findLiveAntigravitySharedSessionMarkerContext(
+  dataDir: string,
+  envSessionId?: string,
+  env: Record<string, string | undefined> = process.env,
+): AncestorSessionMarkerContext | null {
+  const antigravityConvId = extractAntigravityConversationIdFromEnv(env);
+  if (!antigravityConvId) return null;
+  let matchedSessionId: string | undefined;
+  try {
+    matchedSessionId = findActiveSessionIdByCliSessionId({
+      cliId: 'antigravity',
+      cliSessionId: antigravityConvId,
+      dataDir,
+      requireSharedServerTransport: 'agy-connect',
+    });
+  } catch {
+    return null;
+  }
+  if (!matchedSessionId) return null;
+  if (envSessionId && matchedSessionId !== envSessionId) return null;
+  return findLiveSessionMarkerContextBySessionId(dataDir, matchedSessionId);
+}
+
 export function resolveSessionContext(
   dataDir: string,
   envSessionId: string | undefined,
   startPid: number = process.ppid,
   originChannelId: string | undefined = process.env.BOTMUX_ORIGIN_CHANNEL_ID,
+  env: Record<string, string | undefined> = process.env,
 ): AncestorSessionContext | null {
   // Pass envSessionId as ground truth so the walk rejects a recycled-PID marker
   // that names a different (stale/foreign) session than the one we belong to.
@@ -755,6 +905,31 @@ export function resolveSessionContext(
         : {}),
       ...(protectedClaim.linkRefMode ? { linkRefMode: protectedClaim.linkRefMode } : {}),
     };
+  }
+  // Shared Antigravity Server executes `run_command` under `antigravity-cli-daemon`,
+  // outside BotMux's tmux pane ancestry and without inherited `BOTMUX_*` vars.
+  // Fail-closed fallback: map the daemon-injected conversation UUID to the sole
+  // active `agy-connect` session, then adopt the live thin-client PID marker's
+  // turn context when birth-stamp verification succeeds. When a caller already
+  // supplies `envSessionId` (e.g. a second-stage `resolveSessionContext(dir, sid)`
+  // turnId lookup), honor the live marker ONLY if the Antigravity conversation
+  // independently proves that exact same session.
+  const antigravityConvId = extractAntigravityConversationIdFromEnv(env);
+  if (antigravityConvId) {
+    let matchedSessionId: string | undefined;
+    try {
+      matchedSessionId = findActiveSessionIdByCliSessionId({
+        cliId: 'antigravity',
+        cliSessionId: antigravityConvId,
+        dataDir,
+        requireSharedServerTransport: 'agy-connect',
+      });
+    } catch {
+      return envSessionId ? { sessionId: envSessionId } : null;
+    }
+    if (matchedSessionId && (!envSessionId || matchedSessionId === envSessionId)) {
+      return findLiveSessionMarkerBySessionId(dataDir, matchedSessionId) ?? { sessionId: matchedSessionId };
+    }
   }
   if (envSessionId) return { sessionId: envSessionId };
   return fromMarker;

@@ -7468,19 +7468,32 @@ export function findActiveSessionIdByCliSessionId(opts: {
   cliId: string;
   cliSessionId: string;
   dataDir?: string;
+  requireSharedServerTransport?: string;
 }): string | undefined {
   const cliSessionId = opts.cliSessionId.trim();
   if (!cliSessionId) return undefined;
+  const caseInsensitive = opts.cliId === 'antigravity';
+  const expectedCliSessionId = caseInsensitive ? cliSessionId.toLowerCase() : cliSessionId;
   const dataDir = opts.dataDir ?? config.session.dataDir;
-  const matches: string[] = [];
+  const matches: Session[] = [];
   for (const ref of listStoreRefs(dataDir, { strict: true })) {
     for (const session of readStoreActiveRows(ref, undefined, { strict: true })) {
-      if (session.cliId === opts.cliId && session.cliSessionId === cliSessionId) {
-        matches.push(session.sessionId);
+      if (session.cliId !== opts.cliId || typeof session.cliSessionId !== 'string') continue;
+      const storedCliSessionId = caseInsensitive ? session.cliSessionId.toLowerCase() : session.cliSessionId;
+      if (storedCliSessionId === expectedCliSessionId) {
+        matches.push(session);
       }
     }
   }
-  return matches.length === 1 ? matches[0] : undefined;
+  if (matches.length !== 1) return undefined;
+  const matched = matches[0]!;
+  if (
+    opts.requireSharedServerTransport !== undefined
+    && matched.sharedServer?.transport !== opts.requireSharedServerTransport
+  ) {
+    return undefined;
+  }
+  return matched.sessionId;
 }
 
 /**
