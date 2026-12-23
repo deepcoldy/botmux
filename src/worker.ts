@@ -488,9 +488,12 @@ import {
 } from './services/bridge-scheduled-anchors.js';
 import {
   ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+  antigravityScheduledFrontierFromState,
   antigravityScheduledRecoveryEntries,
+  antigravityStateFromScheduledFrontier,
   clearAntigravityScheduledRecovery,
   readAntigravityScheduledRecovery,
+  reapplyAntigravityScheduledFireRouting,
   writeAntigravityScheduledRecovery,
   type AntigravityScheduledFireEntry,
   type AntigravityScheduledFrontierEntry,
@@ -16619,10 +16622,16 @@ interface AntigravityFooterTurnBaseline {
   /** Last transcript-synced count of tracked ordinary command tasks, used to
    *  absorb transient teardown-lag (transcript settles before TUI repaints). */
   lastObservedTrackedCommands?: number;
+  /** Live one-shot timer IDs at the previous transcript-synced observation.
+   *  Their retirement needs the same footer-drain grace as ordinary commands:
+   *  otherwise a stale timer slot beside a standing cron latches a permanent
+   *  ordinary-task floor before the TUI performs its 2 -> 1 repaint. */
+  lastObservedOneShotScheduleIds?: readonly string[];
   /** Last raw footer task count paired with `lastObservedTrackedCommands`. */
   lastObservedRawForExcess?: number;
-  /** Tracked ordinary command completions still awaiting their matching TUI
-   *  footer decrement so teardown-lag does not falsely latch an excess floor. */
+  /** Tracked ordinary command completions and one-shot timer retirements still
+   *  awaiting their matching TUI footer decrement so teardown-lag does not
+   *  falsely latch an excess floor. */
   pendingTrackedFooterDrains?: number;
   /** Count of structurally-expected daemon launches from the latest unambiguous
    *  all-daemon planner batch whose RUNNING record has not been proven yet
@@ -16771,6 +16780,16 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       .filter(entry => carriedDaemons.includes(entry.taskId))
       .map(entry => ({ ...entry }))
     : [];
+  const carryFooterObservation = previous?.cliSpawnGeneration === cliSpawnGeneration ? previous : undefined;
+  // Footer repaint lag is physical CLI-generation evidence, not turn-scoped
+  // ownership. Carry it when a human follow-up replaces the turn baseline before
+  // the matching raw decrement, or the retired timer becomes a permanent floor.
+  const lastObservedOneShotScheduleIds = carryFooterObservation
+    ? [...(carryFooterObservation.lastObservedOneShotScheduleIds
+      ?? carryFooterObservation.observedOneShotScheduleIds
+      ?? carryFooterObservation.oneShotScheduleIdsAtStart
+      ?? [])]
+    : [...carriedOneShotSchedules];
   const accountedAtStart = Math.min(count, carriedDaemons.length);
   if (parsedRawCount) {
     antigravityFooterBackgroundTasks = Math.max(0, count - accountedAtStart)
@@ -16792,6 +16811,13 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     ...(carriedDaemons.length ? { daemonIdsAtStart: carriedDaemons } : {}),
     ...(carriedScheduleDaemons.length ? { scheduleDaemonIdsAtStart: carriedScheduleDaemons } : {}),
     ...(carriedOneShotSchedules.length ? { oneShotScheduleIdsAtStart: carriedOneShotSchedules } : {}),
+    lastObservedOneShotScheduleIds,
+    ...(carryFooterObservation?.lastObservedTrackedCommands !== undefined
+      ? { lastObservedTrackedCommands: carryFooterObservation.lastObservedTrackedCommands } : {}),
+    ...(carryFooterObservation?.lastObservedRawForExcess !== undefined
+      ? { lastObservedRawForExcess: carryFooterObservation.lastObservedRawForExcess } : {}),
+    ...(carryFooterObservation?.pendingTrackedFooterDrains
+      ? { pendingTrackedFooterDrains: carryFooterObservation.pendingTrackedFooterDrains } : {}),
     ...(carriedOneShotTimers.length ? { oneShotScheduleTimersAtStart: carriedOneShotTimers } : {}),
     ...(carriedPendingKills.length ? { pendingDaemonKillsAtStart: carriedPendingKills } : {}),
   };
@@ -16921,12 +16947,14 @@ function accountedAntigravityFooterDaemons(
     if (baselineMatchesCurrent) {
       if (baseline.untrackedOrdinaryExcessFloor) baseline.untrackedOrdinaryExcessFloor = 0;
       if (baseline.pendingTrackedFooterDrains) baseline.pendingTrackedFooterDrains = 0;
+      baseline.lastObservedOneShotScheduleIds = [];
       baseline.lastObservedRawForExcess = 0;
     }
     return 0;
   }
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const currentBridgeDaemons = bridgeState?.activeDaemonTaskIds ?? [];
+  const currentOneShotSchedules = new Set(bridgeState?.oneShotScheduleTaskIds ?? []);
   // A kill awaiting confirmation may already have dropped the daemon's slot.
   const pendingDaemonKillIds = new Set((bridgeState?.pendingDaemonKills ?? []).map(entry => entry.taskId));
   const currentTurnBridgeDaemons = (bridgeState?.currentTurnDaemonTaskIds ?? [])
@@ -17018,9 +17046,11 @@ function accountedAntigravityFooterDaemons(
     // footer-only ordinary task; send mode gets this from the disk replay
     // baseline field, bridge mode from the drained driver state hints.
     let expectedDaemonLagSlots = 0;
+    let liveOneShotScheduleIds: readonly string[] = [];
     if (bridgeActive) {
       if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
       const activeSet = new Set(currentBridgeDaemons);
+      liveOneShotScheduleIds = currentBridgeDaemons.filter(id => currentOneShotSchedules.has(id));
       const newIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id =>
         activeSet.has(id) && !pendingDaemonKillIds.has(id)));
       const survivingNewRaw = newIds.size;
@@ -17049,15 +17079,16 @@ function accountedAntigravityFooterDaemons(
       }
     } else {
       const startIds = baseline.daemonIdsAtStart ?? [];
-      const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
-        ? baseline.observedSurvivingStartDaemonIds.length
-        : startIds.length;
-      const survivingPreExisting = Math.min(preCap, survivingPreExistingRaw);
+      const survivingStartIds = baseline.observedSurvivingStartDaemonIds ?? startIds;
+      const survivingPreExisting = Math.min(preCap, survivingStartIds.length);
       const survivingNewRaw = baseline.observedTurnDaemonIds?.length ?? 0;
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
+      const observedOneShotIds = new Set(baseline.observedOneShotScheduleIds ?? []);
+      liveOneShotScheduleIds = [...survivingStartIds, ...(baseline.observedTurnDaemonIds ?? [])]
+        .filter(id => observedOneShotIds.has(id));
       trackedCommands = baseline.observedTrackedPendingCommands ?? 0;
       expectedDaemonLagSlots = baseline.pendingExpectedDaemonSlots ?? 0;
     }
@@ -17065,12 +17096,16 @@ function accountedAntigravityFooterDaemons(
       const hasOpenBridgeOwner = bridgeActive
         && typeof codexBridgeQueue?.peek === 'function'
         && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
-      // Track completed ordinary command tasks whose TUI footer decrement has
-      // not painted yet so teardown-lag (transcript settles before footer) does
-      // not falsely latch an excess floor.
+      // Track completed ordinary commands and retired one-shot timers whose TUI
+      // footer decrement has not painted yet. Both can settle in the transcript
+      // one frame before the footer; neither may become a permanent excess floor.
       const prevTracked = baseline.lastObservedTrackedCommands ?? 0;
       const prevRaw = baseline.lastObservedRawForExcess ?? baseline.count;
-      const trackedDrop = Math.max(0, prevTracked - trackedCommands);
+      const liveOneShots = new Set(liveOneShotScheduleIds);
+      const retiredOneShotDrop = (baseline.lastObservedOneShotScheduleIds
+        ?? baseline.oneShotScheduleIdsAtStart
+        ?? []).filter(id => !liveOneShots.has(id)).length;
+      const trackedDrop = Math.max(0, prevTracked - trackedCommands) + retiredOneShotDrop;
       const rawDrop = Math.max(0, prevRaw - rawFooterTasks);
       const maxUnexplained = Math.max(0, rawFooterTasks - baseAccounted - trackedCommands);
       const nextPendingDrains = Math.min(
@@ -17079,6 +17114,7 @@ function accountedAntigravityFooterDaemons(
       );
       baseline.pendingTrackedFooterDrains = nextPendingDrains;
       baseline.lastObservedTrackedCommands = trackedCommands;
+      baseline.lastObservedOneShotScheduleIds = [...liveOneShotScheduleIds];
       baseline.lastObservedRawForExcess = rawFooterTasks;
       // Only slots exceeding accounted daemons + tracked pending commands +
       // pending tracked drains + unambiguously expected late daemon launches
@@ -20061,11 +20097,15 @@ function checkpointAntigravityScheduledRecovery(): void {
         };
       });
       writeAntigravityScheduledRecovery(path, { frontier, openFires });
+      // Current fires are covered by this write; older deferred IDs have already
+      // left the queue after a durable/silent final, so no entry may strand them.
+      codexBridgeQueue.commitScheduledTaskAnchorRetirements();
       return;
     }
 
     if (codexBridgeQueue.scheduledTaskIds().size === 0) {
       if (previous.frontier || previous.openFires.length) clearAntigravityScheduledRecovery(path);
+      codexBridgeQueue.commitScheduledTaskAnchorRetirements();
       return;
     }
     const state = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
@@ -20093,18 +20133,16 @@ function checkpointAntigravityScheduledRecovery(): void {
     scheduledRecoveryMissingFrontierLogged = false;
     const frontier: AntigravityScheduledFrontierEntry = {
       turnId: ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
-      scheduledFrontier: {
-        ...(state.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...new Set(state.activeDaemonTaskIds)] } : {}),
-        ...(state.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...new Set(state.scheduleDaemonTaskIds)] } : {}),
-        ...(state.oneShotScheduleTaskIds?.length ? { oneShotScheduleTaskIds: [...new Set(state.oneShotScheduleTaskIds)] } : {}),
-        ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...new Set(state.ignoredDaemonTaskIds)] } : {}),
-      },
+      scheduledFrontier: antigravityScheduledFrontierFromState(state),
       markTimeMs: Date.now(),
       jsonlPath: codexBridgeRolloutPath,
       offsetAtMark: codexBridgeOffset,
       antigravityCursor: cursor,
     };
     writeAntigravityScheduledRecovery(path, { frontier, openFires: [] });
+    // A surviving cron keeps the sidecar alive, but it must not strand deferred
+    // deletions for timers whose finals already left the queue.
+    codexBridgeQueue.commitScheduledTaskAnchorRetirements();
   } catch (error) {
     log(`Antigravity scheduled recovery checkpoint failed: ${String(error)}`);
   }
@@ -27114,14 +27152,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
-        ...(scheduledFrontierEntry?.scheduledFrontier?.activeDaemonTaskIds?.length
-          ? { activeDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.activeDaemonTaskIds] } : {}),
-        ...(scheduledFrontierEntry?.scheduledFrontier?.scheduleDaemonTaskIds?.length
-          ? { scheduleDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.scheduleDaemonTaskIds] } : {}),
-        ...(scheduledFrontierEntry?.scheduledFrontier?.oneShotScheduleTaskIds?.length
-          ? { oneShotScheduleTaskIds: [...scheduledFrontierEntry.scheduledFrontier.oneShotScheduleTaskIds] } : {}),
-        ...(scheduledFrontierEntry?.scheduledFrontier?.ignoredDaemonTaskIds?.length
-          ? { ignoredDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.ignoredDaemonTaskIds] } : {}),
+        ...antigravityStateFromScheduledFrontier(scheduledFrontierEntry?.scheduledFrontier ?? {}),
       }
       : undefined;
     if (journalPath) structuredBridgeRecoveryAttempted = true;
@@ -27209,6 +27240,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
             live,
             recoveredScheduledTurnUuids ? { recoveredScheduledTurnUuids } : undefined,
           );
+          reapplyAntigravityScheduledFireRouting(codexBridgeQueue.peek(), scheduledRecoveryEntries);
           // agy's last reply is held as a provisional final in driver state
           // until a quiet tick confirms it. A turn that finished while no worker
           // was attached (a daemon restart) ends in exactly that state, and the
