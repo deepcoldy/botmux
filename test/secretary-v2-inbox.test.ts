@@ -624,6 +624,26 @@ describe('secretary v2 on-demand topic listing, paginated read, and cursor monot
     expect(await secretaryBoardContextForTurn(world.deps, ownerFacts(DM))).toContain(`临时讨论群 (${GROUP_UNTRACKED})：新增 1 条`);
   });
 
+  it('does not count a topic root as main-timeline unread after reading only that topic', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const root = { message_id: TOPIC_1, thread_id: 'omt_1', root_id: TOPIC_1, create_time: '1000', sender: { sender_type: 'user', id: 'ou_peer' } };
+    const reply = { message_id: 'om_t1_r1', text: 'topic reply body', thread_id: 'omt_1', root_id: TOPIC_1, create_time: '2000', sender: { sender_type: 'user', id: 'ou_peer' } };
+    const newerMain = { message_id: 'om_main_new', create_time: '3000', sender: { sender_type: 'user', id: 'ou_peer' } };
+    // Main timeline window contains the topic root plus an unrelated newer message.
+    world.chatMessages.set(GROUP_UNTRACKED, [root, newerMain]);
+    // The topic page returns the root and its nested reply.
+    world.pages.set(`${GROUP_UNTRACKED}|${TOPIC_1}|`, { messages: [root, reply], hasMore: false, verifiedThread: true });
+
+    const topicRead = await run(world, ownerFacts(DM), { action: 'read', chat: GROUP_UNTRACKED, topic: TOPIC_1 });
+    expect(topicRead.text).toContain('topic reply body');
+
+    const inspection = await run(world, ownerFacts(DM), { action: 'inbox', chat: GROUP_UNTRACKED });
+    // Root was seen inside the topic; only the unrelated newer main message is unread.
+    expect(inspection.data?.mainUnread).toBe(1);
+    expect(inspection.text).toContain('主时间线：新增 1 条');
+  });
+
   it('preserves legacy read <ref|nodeId>, skips thread-only main pages, and redacts TRAE secrets in --chat read', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);

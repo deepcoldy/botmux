@@ -193,7 +193,17 @@ export function countUnreadMessages(
       continue;
     }
 
-    if (isMessageAfterCursor(message, mainCursor)) {
+    // A native thread root is visible both on the main timeline and inside its
+    // topic. Reading the topic records the root under `chat#rootId` only, so a
+    // main-timeline count must treat that topic marker as read too; otherwise a
+    // topic-only read leaves the root permanently counted as main unread.
+    let readInTopic = false;
+    if (message.thread_id) {
+      const rootId = String(message.root_id || id);
+      const topicCursor = opts.cursors[inboxScopeKey(opts.chatId, rootId)];
+      readInTopic = !isMessageAfterCursor(message, topicCursor);
+    }
+    if (isMessageAfterCursor(message, mainCursor) && !readInTopic) {
       mainUnread += 1;
       totalUnread += 1;
     }
