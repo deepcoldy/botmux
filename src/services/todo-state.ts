@@ -257,6 +257,8 @@ export interface TodoFoldState {
    *  用「entry 序号*基数 + 块下标」保留同一 entry 内多个 tool_use 块的先后，
    *  且不依赖时间戳；长文本按全文键避免截断碰撞。 */
   snapshotReopenOrder?: Map<string, number>;
+  /** Claude：TaskUpdate 把任务重开为未完成的块顺序键（按全文），用于打断 earlier 快照完成链。 */
+  taskReopenOrder?: Map<string, number>;
   /** Claude：最后一个变更快照块 / Task 块的块级顺序键，用于同 entry 内来源决胜。 */
   latestSnapshotOrder?: number;
   latestTaskOrder?: number;
@@ -275,7 +277,7 @@ export function newTodoFoldState(kind: TodoDialect): TodoFoldState {
       ? { tasks: new Map(), pendingCreate: new Map(), sawAnyTask: false }
       : undefined,
     ...(kind === 'claude' || kind === 'qoder' ? { seq: 0, latestSnapshotSeq: 0, latestTaskSeq: 0 } : {}),
-    ...(kind === 'claude' ? { snapshotReopenOrder: new Map<string, number>() } : {}),
+    ...(kind === 'claude' ? { snapshotReopenOrder: new Map<string, number>(), taskReopenOrder: new Map<string, number>() } : {}),
   };
 }
 
@@ -315,39 +317,23 @@ function snapshotCompletionTimes(
     taskQueues.set(full, [...(taskQueues.get(full) ?? []), { atMs: task.completedAtMs, order: task.completedOrder ?? 0 }]);
   }
   for (const queue of taskQueues.values()) queue.sort((a, b) => a.order - b.order || a.atMs - b.atMs);
+  // Task 重开发生在上一快照之后时，该全文的 earlier 完成链已被打断，不能继承旧时刻。
+  const prevSnapshotOrder = state.latestSnapshotOrder ?? 0;
+  const earlierBroken = (full: string): boolean => {
+    const reopenOrder = state.taskReopenOrder?.get(full);
+    return reopenOrder !== undefined && reopenOrder > prevSnapshotOrder;
+  };
   return snap.items.map((item, i) => {
     if (item.status !== 'completed') return undefined;
     const full = fullTexts?.[i] ?? normalizeTodoText(item.text);
-    const times = earlier.get(full);
-    if (times?.length) return times.shift();
+    if (!earlierBroken(full)) {
+      const times = earlier.get(full);
+      if (times?.length) return times.shift();
+    }
     const queue = taskQueues.get(full);
     if (queue?.length) return queue.shift()!.atMs;
     return atMs;
   });
-}
-
-/** 提取 claude 条目里所有有效 TodoWrite 块（按块顺序）：每块快照、与 items 对齐的未截断全文、块下标。 */
-function extractClaudeSnapshots(entry: any): Array<{ snap: OpenTodos; fullTexts: string[]; blockIndex: number }> {
-  const content = claudeContentBlocks(entry);
-  if (!content) return [];
-  const out: Array<{ snap: OpenTodos; fullTexts: string[]; blockIndex: number }> = [];
-  content.forEach((block, blockIndex) => {
-    if (block?.type !== 'tool_use') return;
-    const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
-    if (name !== 'todowrite' && name !== 'todo_write') return;
-    const todos = block?.input?.todos;
-    if (!Array.isArray(todos)) return;
-    const mapped = todos.map((t: any) => ({
-      norm: normalizeTodoStatus(t?.status),
-      text: t?.content ?? t?.activeForm ?? t?.title ?? t?.step,
-    }));
-    const snap = summarize(mapped);
-    if (!snap) return;
-    // summarize 只保留 norm 非空项且顺序不变，故按同一过滤对齐全文。
-    const fullTexts = mapped.filter(e => e.norm !== null).map(e => normalizeTodoText(e.text));
-    out.push({ snap, fullTexts, blockIndex });
-  });
-  return out;
 }
 
 /** 用户停止了这一轮：没做完的步骤记下时刻，之后的轮次不再带上。 */
@@ -364,29 +350,51 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
   if (state.kind === 'claude') {
     const seq = (state.seq ?? 0) + 1;
     state.seq = seq;
-    const snapshots = extractClaudeSnapshots(entry);
     const entryAtMs = eventTimeMs(entry);
-    for (const { snap, fullTexts, blockIndex } of snapshots) {
-      state.snapshotAbandonedAtMs = undefined;
-      state.snapshotCompletedAtMs = snapshotCompletionTimes(state, snap, entryAtMs, fullTexts);
-      state.latestSnapshot = snap;
-      state.snapshotFullTexts = fullTexts;
-      state.latestSnapshotSeq = seq;
-      state.latestSnapshotOrder = blockOrderKey(seq, blockIndex);
-      // 记录未完成项的重开块顺序键（按未截断全文，块级先后），供跨来源判定旧完成作废。
-      const reopenOrder = blockOrderKey(seq, blockIndex);
-      snap.items.forEach((item, i) => {
-        if (item.status === 'completed') return;
-        const full = fullTexts[i] ?? normalizeTodoText(item.text);
-        const prev = state.snapshotReopenOrder?.get(full);
-        if (prev === undefined || reopenOrder > prev) state.snapshotReopenOrder?.set(full, reopenOrder);
-      });
-    }
-    if (state.claudeTasks) {
-      const taskFold = foldClaudeTaskEntry(state.claudeTasks, entry, seq, state.snapshotReopenOrder);
-      if (taskFold.mutated) {
-        state.latestTaskSeq = seq;
-        if (taskFold.lastOrder !== undefined) state.latestTaskOrder = taskFold.lastOrder;
+    // 真正按 content 块顺序单遍折叠：处理某块时只能看到它之前的块，避免同 entry 内
+    // 靠后的 TodoWrite 重开反向污染较早的 TaskUpdate（或反之）。
+    const content = claudeContentBlocks(entry);
+    if (content) {
+      for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
+        const block = content[blockIndex];
+        const order = blockOrderKey(seq, blockIndex);
+        if (block?.type === 'tool_use') {
+          const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
+          if (name === 'todowrite' || name === 'todo_write') {
+            const todos = block?.input?.todos;
+            if (!Array.isArray(todos)) continue;
+            const mapped = todos.map((t: any) => ({
+              norm: normalizeTodoStatus(t?.status),
+              text: t?.content ?? t?.activeForm ?? t?.title ?? t?.step,
+            }));
+            const snap = summarize(mapped);
+            if (!snap) continue;
+            const fullTexts = mapped.filter(e => e.norm !== null).map(e => normalizeTodoText(e.text));
+            state.snapshotAbandonedAtMs = undefined;
+            state.snapshotCompletedAtMs = snapshotCompletionTimes(state, snap, entryAtMs, fullTexts);
+            state.latestSnapshot = snap;
+            state.snapshotFullTexts = fullTexts;
+            state.latestSnapshotSeq = seq;
+            state.latestSnapshotOrder = order;
+            // 记录未完成项的重开块顺序键（按未截断全文），供跨来源判定旧完成作废。
+            snap.items.forEach((item, i) => {
+              if (item.status === 'completed') return;
+              const full = fullTexts[i] ?? normalizeTodoText(item.text);
+              const prev = state.snapshotReopenOrder?.get(full);
+              if (prev === undefined || order > prev) state.snapshotReopenOrder?.set(full, order);
+            });
+          } else if (state.claudeTasks) {
+            if (foldClaudeTaskBlock(state.claudeTasks, block, entry, order, state.snapshotReopenOrder, state.taskReopenOrder)) {
+              state.latestTaskSeq = seq;
+              state.latestTaskOrder = order;
+            }
+          }
+        } else if (block?.type === 'tool_result' && state.claudeTasks) {
+          if (foldClaudeTaskBlock(state.claudeTasks, block, entry, order, state.snapshotReopenOrder, state.taskReopenOrder)) {
+            state.latestTaskSeq = seq;
+            state.latestTaskOrder = order;
+          }
+        }
       }
     }
     if (isClaudeUserInterruptEvent(entry)) abandonUnfinished(state, entryAtMs);
@@ -456,99 +464,107 @@ export function parseOpenTodos(entries: any[], kind: TodoDialect): OpenTodos | n
 }
 
 // ── Claude Code 内建 Task* 工具（本 botmux 环境）的增量重放 ────────────────────
-/** 返回任务表是否有变动，供与 TodoWrite 比新旧。 */
-function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any, seq: number, reopenOrder?: Map<string, number>): { mutated: boolean; lastOrder?: number } {
-  const content = claudeContentBlocks(entry);
-  if (!content) return { mutated: false };
-  let mutated = false;
-  let lastOrder: number | undefined;
-  for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
-    const block = content[blockIndex];
-    if (block?.type === 'tool_use') {
-      const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
-      if (name === 'taskcreate') {
-        if (typeof block.id === 'string') {
-          const subject = block?.input?.subject ?? block?.input?.activeForm ?? '';
-          ts.pendingCreate.set(block.id, typeof subject === 'string' ? subject : String(subject ?? ''));
-        }
-        ts.sawAnyTask = true;
-      } else if (name === 'taskupdate') {
-        const id = taskIdString(block?.input?.taskId);
-        const st = block?.input?.status;
-        if (!id) continue;
-        if (st === 'deleted') {
-          // 只对确实存在的任务生效：未知 ID 的删除不能推进来源序号、把有效 TodoWrite 切到空 Task* 态。
-          if (ts.tasks.delete(id)) {
-            ts.sawAnyTask = true;
-            mutated = true;
-            lastOrder = blockOrderKey(seq, blockIndex);
-          }
-          continue;
-        }
-        const cur = ts.tasks.get(id);
-        // 未知 ID 的更新不新建空文本任务，也不成为 last-write-wins 的新来源
-        // （正常 transcript 里 TaskUpdate 必在 TaskCreate 的编号结果之后，缺任务只可能是残缺记录）。
-        if (!cur) continue;
-        ts.sawAnyTask = true;
-        mutated = true;
-        lastOrder = blockOrderKey(seq, blockIndex);
-        const norm = normalizeTodoStatus(st);
-        const newSubject = typeof block?.input?.subject === 'string' ? block.input.subject : cur.text;
-        const status = norm?.status ?? cur.status;
-        // 停止后又动了其中一步：那份清单接着做，同一次停止放弃的都算回来。
-        const { abandonedAtMs } = cur;
-        if (abandonedAtMs !== undefined) {
-          for (const task of ts.tasks.values()) if (task.abandonedAtMs === abandonedAtMs) delete task.abandonedAtMs;
-        }
-        const entryAtMs = eventTimeMs(entry);
-        const thisOrder = blockOrderKey(seq, blockIndex);
-        let completedAtMs: number | undefined;
-        let completedOrder: number | undefined;
-        if (status !== 'completed') {
-          completedAtMs = undefined;
-        } else if (cur.status !== 'completed') {
-          // 首次转为完成。
-          completedAtMs = entryAtMs;
-          completedOrder = thisOrder;
-        } else {
-          // 重复的 completed 更新通常沿用首次完成时刻；但若其间 TodoWrite 已把同名步骤
-          // 重开（重开块顺序晚于旧完成块），本次是重开后的新完成，应记本条时间。
-          // 改名场景下重开记录挂在旧名，故旧名/新名都按全文查。
-          const reopenAfterComplete = [cur.text, newSubject].some(name => {
-            const reopenedOrder = reopenOrder?.get(normalizeTodoText(name));
-            return reopenedOrder !== undefined && cur.completedOrder !== undefined && reopenedOrder > cur.completedOrder;
-          });
-          if (reopenAfterComplete) {
-            completedAtMs = entryAtMs;
-            completedOrder = thisOrder;
-          } else {
-            completedAtMs = cur.completedAtMs;
-            completedOrder = cur.completedOrder;
-          }
-        }
-        ts.tasks.set(id, {
-          status,
-          ...(completedAtMs !== undefined ? { completedAtMs } : {}),
-          ...(completedOrder !== undefined ? { completedOrder } : {}),
-          ...(norm ? (norm.failed ? { failed: true as const } : {}) : (cur.failed ? { failed: true as const } : {})),
-          text: newSubject,
-        });
+/** 折叠单个 claude content 块（TaskCreate/TaskUpdate/tool_result），返回是否产生任务表变动。
+ *  在 foldTodoEntry 的单遍块序循环中按 content 顺序调用，因此只能看到本块之前的块状态，
+ *  不会被同 entry 内更靠后的块（如随后的 TodoWrite 重开）反向污染。 */
+function foldClaudeTaskBlock(
+  ts: ClaudeTaskState,
+  block: any,
+  entry: any,
+  order: number,
+  reopenOrder?: Map<string, number>,
+  taskReopenOrder?: Map<string, number>,
+): boolean {
+  if (block?.type === 'tool_use') {
+    const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
+    if (name === 'taskcreate') {
+      if (typeof block.id === 'string') {
+        const subject = block?.input?.subject ?? block?.input?.activeForm ?? '';
+        ts.pendingCreate.set(block.id, typeof subject === 'string' ? subject : String(subject ?? ''));
       }
-    } else if (block?.type === 'tool_result') {
-      const forId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
-      if (forId && ts.pendingCreate.has(forId)) {
-        const subject = ts.pendingCreate.get(forId) ?? '';
-        ts.pendingCreate.delete(forId);
-        const assigned = extractCreatedTaskId(block.content);
-        if (assigned && !ts.tasks.has(assigned)) {
-          ts.tasks.set(assigned, { status: 'pending', text: subject });
-          mutated = true;
-          lastOrder = blockOrderKey(seq, blockIndex);
+      ts.sawAnyTask = true;
+      // 仅登记待确认创建；未拿到编号结果前任务不在清单上，不推进来源 LWW。
+      return false;
+    }
+    if (name === 'taskupdate') {
+      const id = taskIdString(block?.input?.taskId);
+      const st = block?.input?.status;
+      if (!id) return false;
+      if (st === 'deleted') {
+        // 只对确实存在的任务生效：未知 ID 的删除不能推进来源序号、把有效 TodoWrite 切到空 Task* 态。
+        if (ts.tasks.delete(id)) {
+          ts.sawAnyTask = true;
+          return true;
         }
+        return false;
+      }
+      const cur = ts.tasks.get(id);
+      // 未知 ID 的更新不新建空文本任务，也不成为 last-write-wins 的新来源
+      // （正常 transcript 里 TaskUpdate 必在 TaskCreate 的编号结果之后，缺任务只可能是残缺记录）。
+      if (!cur) return false;
+      ts.sawAnyTask = true;
+      const norm = normalizeTodoStatus(st);
+      const newSubject = typeof block?.input?.subject === 'string' ? block.input.subject : cur.text;
+      const status = norm?.status ?? cur.status;
+      // 停止后又动了其中一步：那份清单接着做，同一次停止放弃的都算回来。
+      const { abandonedAtMs } = cur;
+      if (abandonedAtMs !== undefined) {
+        for (const task of ts.tasks.values()) if (task.abandonedAtMs === abandonedAtMs) delete task.abandonedAtMs;
+      }
+      const entryAtMs = eventTimeMs(entry);
+      let completedAtMs: number | undefined;
+      let completedOrder: number | undefined;
+      if (status !== 'completed') {
+        completedAtMs = undefined;
+        // Task 重开：记录块顺序键（旧名/新名都记，兼容改名），用于打断 earlier 快照完成链。
+        for (const nameKey of [cur.text, newSubject]) {
+          const full = normalizeTodoText(nameKey);
+          const prev = taskReopenOrder?.get(full);
+          if (prev === undefined || order > prev) taskReopenOrder?.set(full, order);
+        }
+      } else if (cur.status !== 'completed') {
+        // 首次转为完成。
+        completedAtMs = entryAtMs;
+        completedOrder = order;
+      } else {
+        // 重复 completed：通常沿用首次时刻；但若此前已有同名重开块（块顺序晚于旧完成），
+        // 本次是重开后的新完成，记本条时间。
+        const reopenAfterComplete = [cur.text, newSubject].some(nameKey => {
+          const reopenedOrder = reopenOrder?.get(normalizeTodoText(nameKey));
+          return reopenedOrder !== undefined && cur.completedOrder !== undefined && reopenedOrder > cur.completedOrder;
+        });
+        if (reopenAfterComplete) {
+          completedAtMs = entryAtMs;
+          completedOrder = order;
+        } else {
+          completedAtMs = cur.completedAtMs;
+          completedOrder = cur.completedOrder;
+        }
+      }
+      ts.tasks.set(id, {
+        status,
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+        ...(completedOrder !== undefined ? { completedOrder } : {}),
+        ...(norm ? (norm.failed ? { failed: true as const } : {}) : (cur.failed ? { failed: true as const } : {})),
+        text: newSubject,
+      });
+      return true;
+    }
+    return false;
+  }
+  if (block?.type === 'tool_result') {
+    const forId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+    if (forId && ts.pendingCreate.has(forId)) {
+      const subject = ts.pendingCreate.get(forId) ?? '';
+      ts.pendingCreate.delete(forId);
+      const assigned = extractCreatedTaskId(block.content);
+      if (assigned && !ts.tasks.has(assigned)) {
+        ts.tasks.set(assigned, { status: 'pending', text: subject });
+        return true;
       }
     }
   }
-  return { mutated, lastOrder };
+  return false;
 }
 
 function foldQoderTaskEntry(ts: ClaudeTaskState, entry: any): boolean {

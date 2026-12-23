@@ -632,6 +632,33 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     });
     expect(texts(turn2)).toEqual(['A:completed']);
   });
+
+  it('folds one entry strictly in block order so a later reopen cannot refresh an earlier TaskUpdate', () => {
+    // 同 entry 三块：[TaskUpdate A completed(重复), TodoWrite(A in_progress,B pending), TaskUpdate B in_progress]。
+    // 单遍顺序折叠下，block0 看不到 block1 的未来重开，A 沿用旧完成时刻被过滤，最终仅 B 进行中。
+    append(-9_000, taskCreate('cA', 'A'), createResult('cA', 1));
+    append(-8_000, taskCreate('cB', 'B'), createResult('cB', 2));
+    append(-7_000, taskUpdate('1', 'completed'));
+    append(1_000, {
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'b0', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } },
+        { type: 'tool_use', id: 'b1', name: 'TodoWrite', input: { todos: [{ content: 'A', status: 'in_progress' }, { content: 'B', status: 'pending' }] } },
+        { type: 'tool_use', id: 'b2', name: 'TaskUpdate', input: { taskId: '2', status: 'in_progress' } },
+      ] },
+    });
+    expect(texts(turn2)).toEqual(['B:in_progress']);
+  });
+
+  it('breaks the earlier snapshot completion chain when a Task reopens between rewrites', () => {
+    // TodoWrite 已完成 A -> TaskUpdate 把 A 重开为 in_progress -> 本轮 TodoWrite 再次 completed。
+    // 重开发生在上一快照之后，earlier 链不得继承重开前的旧完成时刻。
+    append(-10_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-9_000, todos(['A', 'completed']));
+    append(-7_000, taskUpdate('1', 'in_progress'));
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
