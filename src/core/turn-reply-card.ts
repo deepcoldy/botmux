@@ -474,7 +474,12 @@ export async function updateTurnReplyCard(
       const planSinceMs = codexPlanStart(ds, cli, key);
       const execution = typeof planSinceMs === 'number' && !ds.session.headless && !ds.adoptedFrom && !ds.session.adoptedFrom
         ? ds.replyExecutionStarts?.get(JSON.stringify([turnId, key.dispatchAttempt ?? null])) : undefined;
-      const keepProgress = options.settledEarlier && ds.currentTurnId !== turnId;
+      // A retry can reuse the same turn id. Only the exact live attempt may read
+      // the session-wide checklist; an older card keeps its own published/latest
+      // pending checklist instead of borrowing the retry's.
+      const sameLiveAttempt = ds.currentTurnId === turnId
+        && key.dispatchAttempt === replyCardDispatchAttempt(ds, turnId);
+      const keepProgress = options.settledEarlier && !sameLiveAttempt;
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
@@ -500,7 +505,9 @@ export async function updateTurnReplyCard(
           && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),
       });
-      const raw = keepProgress ? keepPublishedTaskProgress(built, record.lastCard) : built;
+      const raw = keepProgress
+        ? keepPublishedTaskProgress(built, record.taskProgressSourceCard ?? record.lastCard)
+        : built;
       // A failed final can be published before its ordered terminal has recorded
       // lastFailedTurn. Later terminal refreshes re-read that exact session/turn
       // record here, without persisting a second copy in the card store.
@@ -1044,9 +1051,14 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
     render: state => {
       const botCfg = getBot(record.larkAppId).config;
       const sess = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
-      // A turn that had already ended keeps the checklist its card was given, unless
-      // it is provably still the session's latest: the session-wide one may be a later turn's.
-      const keepProgress = replyCardIsTerminal(record) && sess?.lastCliInputTurnId !== record.turnId;
+      // A terminal card may read the session-wide checklist only for the latest
+      // turn AND the same known attempt. Ordinary legacy rows have neither side's
+      // attempt; an attempt-bearing card with no matching latest evidence fails
+      // closed to its own published/latest pending checklist after a restart.
+      const latestAttempt = sess?.readonlyTaskContinuation?.currentTurnId === record.turnId
+        ? sess.readonlyTaskContinuation.currentDispatchAttempt : undefined;
+      const keepProgress = replyCardIsTerminal(record)
+        && (sess?.lastCliInputTurnId !== record.turnId || record.dispatchAttempt !== latestAttempt);
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: record.larkAppId,
         sessionId: record.sessionId,
@@ -1060,7 +1072,9 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
         locale: localeForBot(record.larkAppId), canStop: false,
         ...(taskProgress ? { taskProgress } : {}),
       });
-      return prepareLocalAddressContent(keepProgress ? keepPublishedTaskProgress(built, state.lastCard) : built, 'interactive', localContext);
+      return prepareLocalAddressContent(keepProgress
+        ? keepPublishedTaskProgress(built, state.taskProgressSourceCard ?? state.lastCard)
+        : built, 'interactive', localContext);
     },
   }));
 }

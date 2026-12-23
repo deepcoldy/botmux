@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -6,22 +6,23 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { createCliCaptureRunner } from './helpers/cli-capture-runner.js';
-import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { mutatePersistedSessionRow, seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { sendReachesTurnConversation } from '../src/core/reply-target.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { TurnReplyCardStore, type TurnReplyCardEvent } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { t } from '../src/i18n/index.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const runCaptureCli = createCliCaptureRunner({ fixturePath: fixture });
 // 整群共用一个会话：卡片记录的 rootId 是群号，本轮提问却在 om_topic 话题里。
 const key = { larkAppId: 'cli_test', sessionId: 'sid_group', turnId: 'om_question' };
 const CHAT = 'oc_group';
-const SILENT = 'AI 判断无需回复';
+const silentReceipt = t('worker.turn_terminal_receipt.silent_superseded', undefined, 'zh');
 const FINAL = ['--response-kind', 'final'];
 
 async function withGroupSession(
-  routing: 'frozen' | 'slot',
+  routing: 'frozen' | 'slot' | 'thread-legacy',
   run: (ctx: {
     store: TurnReplyCardStore; dataDir: string;
     card: (event: TurnReplyCardEvent) => Promise<void>;
@@ -30,6 +31,7 @@ async function withGroupSession(
 ): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'botmux-own-topic-'));
   const dataDir = join(root, 'data');
+  const threadLegacy = routing === 'thread-legacy';
   try {
     mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
     writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
@@ -38,9 +40,10 @@ async function withGroupSession(
       replyCardMode: 'unified', disableStreamingCard: true,
     }]));
     const row = {
-      status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId, chatId: CHAT, rootMessageId: 'om_first',
-      scope: 'chat', chatType: 'group', workingDir: root,
-      replyTargets: { [key.turnId]: { rootMessageId: 'om_topic' } },
+      status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId, chatId: CHAT,
+      rootMessageId: threadLegacy ? 'om_topic' : 'om_first',
+      scope: threadLegacy ? 'thread' : 'chat', chatType: 'group', workingDir: root,
+      replyTargets: { [key.turnId]: threadLegacy ? {} : { rootMessageId: 'om_topic' } },
       ...(routing === 'frozen'
         ? { turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_topic' }, inThread: true } } } : {}),
     };
@@ -49,7 +52,7 @@ async function withGroupSession(
       sid_child: { ...row, sessionId: 'sid_child' },
     });
     const store = new TurnReplyCardStore(dataDir);
-    await store.prepare(key, { mode: 'unified', chatId: CHAT, rootId: CHAT });
+    await store.prepare(key, { mode: 'unified', chatId: CHAT, rootId: threadLegacy ? 'om_topic' : CHAT });
     const card = async (event: TurnReplyCardEvent) => {
       await store.update(key, event, {
         beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_card', patch: async () => {},
@@ -89,8 +92,8 @@ describe('group session: a turn asked inside a topic', () => {
       await card(silentEnd);
       const record = store.read(key)!;
       expect(record.externalFinal).toBe(answered ? true : undefined);
-      expect(record.lastCard!.includes(SILENT)).toBe(!answered);
-      expect(record.lastCard).toContain('已完成 · 60.0s');
+      expect(record.lastCard!.includes(silentReceipt)).toBe(!answered);
+      expect(record).toMatchObject({ phase: 'completed', durationMs: 60_000 });
       if (args.includes('--into') && args.includes('final')) {
         // 卡片认了答复，但显式改投仍不许把排队的后续提问一并当成已答。
         const final = new TurnSendLedger(dataDir).read(key)?.final;
@@ -116,15 +119,100 @@ describe('group session: a turn asked inside a topic', () => {
       await card({ kind: 'terminal', phase: 'completed', silent: true, durationMs: 90_000, progressDelivered: true });
       const record = store.read(key)!;
       expect(record.externalFinal).toBe(true);
-      expect(record.lastCard).toContain('已完成 · 90.0s');
-      expect(record.lastCard).not.toContain(SILENT);
+      expect(record).toMatchObject({ phase: 'completed', durationMs: 90_000, progressDelivered: true });
+      expect(record.lastCard).not.toContain(silentReceipt);
     });
   }, 150_000);
+
+  it('marks the original topic when an exact --into replay catches up to the next turn', async () => {
+    await withGroupSession('frozen', async ({ store, dataDir, card, send }) => {
+      const first = await send(['--into', 'om_topic', ...FINAL]);
+      expect(first.status, String(first.stderr)).toBe(0);
+
+      // The provider committed the final, but this turn lost its card mark.
+      const persisted = store.read(key)!;
+      delete persisted.externalFinal;
+      delete persisted.publishPending;
+      (store as unknown as { write(k: object, r: object): void }).write(key, persisted);
+      await card(silentEnd);
+      expect(store.read(key)!.lastCard).toContain(silentReceipt);
+
+      const nextTurn = 'om_next';
+      mutatePersistedSessionRow(dataDir, key.larkAppId, key.sessionId, row => {
+        row.replyTargets[nextTurn] = { rootMessageId: 'om_next_topic' };
+        row.turnReplyContexts[nextTurn] = { target: { mode: 'thread', rootMessageId: 'om_next_topic' }, inThread: true };
+      });
+      const markerPath = join(dataDir, '.botmux-cli-pids', String(process.pid));
+      writeFileSync(markerPath, JSON.stringify({
+        sessionId: key.sessionId, turnId: key.turnId, queuedTurns: [{ turnId: nextTurn }],
+      }));
+      const retry = await send(['--into', 'om_topic', ...FINAL], {
+        BOTMUX_DAEMON_IPC_PORT: '49501', BOTMUX_TEST_CARD_ANSWERED: '1',
+      });
+      expect(retry.status, String(retry.stderr)).toBe(0);
+      expect(String(retry.stdout)).toContain('"replayed":true');
+      expect(JSON.parse(readFileSync(markerPath, 'utf8')).turnId).toBe(nextTurn);
+      expect(store.read(key)?.externalFinal).toBe(true);
+      expect(String(retry.stdout)).toContain('CAPTURE_CARD_ANSWERED=');
+    });
+  }, 90_000);
+
+  it('does not count a top-level answer when the topic routing evidence was pruned', async () => {
+    await withGroupSession('frozen', async ({ store, dataDir, card, send }) => {
+      mutatePersistedSessionRow(dataDir, key.larkAppId, key.sessionId, row => {
+        delete row.replyTargets[key.turnId];
+        delete row.turnReplyContexts[key.turnId];
+      });
+      const result = await send(['--top-level', ...FINAL]);
+      expect(result.status, String(result.stderr)).toBe(0);
+      await card(silentEnd);
+      expect(store.read(key)?.externalFinal).toBeUndefined();
+      expect(store.read(key)!.lastCard).toContain(silentReceipt);
+    });
+  }, 90_000);
+
+  it('keeps an explicit reply to the immutable thread root answered after per-turn pruning', async () => {
+    await withGroupSession('thread-legacy', async ({ store, card, send }) => {
+      const result = await send(['--into', 'om_topic', ...FINAL]);
+      expect(result.status, String(result.stderr)).toBe(0);
+      await card(silentEnd);
+      expect(store.read(key)?.externalFinal).toBe(true);
+      expect(store.read(key)!.lastCard).not.toContain(silentReceipt);
+    });
+  }, 90_000);
+
+  it('does not treat a native topic seed with a plain fallback target as a top-level question', async () => {
+    await withGroupSession('frozen', async ({ store, dataDir, card, send }) => {
+      mutatePersistedSessionRow(dataDir, key.larkAppId, key.sessionId, row => {
+        row.replyTargets[key.turnId] = {};
+        row.turnReplyContexts[key.turnId] = { target: { mode: 'plain', chatId: CHAT }, inThread: true };
+      });
+      const result = await send(['--top-level', ...FINAL]);
+      expect(result.status, String(result.stderr)).toBe(0);
+      await card(silentEnd);
+      expect(store.read(key)?.externalFinal).toBeUndefined();
+      expect(store.read(key)!.lastCard).toContain(silentReceipt);
+    });
+  }, 90_000);
+
+  it('counts a top-level answer when the exact frozen context proves a top-level question', async () => {
+    await withGroupSession('frozen', async ({ store, dataDir, card, send }) => {
+      mutatePersistedSessionRow(dataDir, key.larkAppId, key.sessionId, row => {
+        row.replyTargets[key.turnId] = {};
+        row.turnReplyContexts[key.turnId] = { target: { mode: 'plain', chatId: CHAT }, inThread: false };
+      });
+      const result = await send(['--top-level', ...FINAL]);
+      expect(result.status, String(result.stderr)).toBe(0);
+      await card(silentEnd);
+      expect(store.read(key)?.externalFinal).toBe(true);
+      expect(store.read(key)!.lastCard).not.toContain(silentReceipt);
+    });
+  }, 90_000);
 
   it('keeps the line when nothing was sent', async () => {
     await withGroupSession('frozen', async ({ store, card }) => {
       await card(silentEnd);
-      expect(store.read(key)!.lastCard).toContain(SILENT);
+      expect(store.read(key)!.lastCard).toContain(silentReceipt);
     });
   });
 
@@ -140,7 +228,7 @@ describe('group session: a turn asked inside a topic', () => {
       expect(String(result.stdout)).toContain('CAPTURE_REPLY=');
       await card(silentEnd);
       expect(store.read(key)!.externalFinal).toBeUndefined();
-      expect(store.read(key)!.lastCard).toContain(SILENT);
+      expect(store.read(key)!.lastCard).toContain(silentReceipt);
     });
   }, 90_000);
 

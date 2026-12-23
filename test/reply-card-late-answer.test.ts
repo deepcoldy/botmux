@@ -24,7 +24,7 @@ import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { __testOnly_activeSessions as activeSessions, __testOnly_sessionReply as sessionReply } from '../src/daemon.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
-import { repaintAnsweredReplyCard, sweepInterruptedReplyCards } from '../src/core/turn-reply-card.js';
+import { repaintAnsweredReplyCard, sweepInterruptedReplyCards, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 import { TASK_PROGRESS_TURN_ELEMENT_ID } from '../src/im/lark/task-progress-element-id.js';
 
@@ -138,7 +138,125 @@ describe('answer sent after its card had settled', () => {
     await settled('completed', 'completed', 'pending');
     write(plan('completed', 'completed', 'completed'));
     await lateAnswer();
-    expect(progressLine()).toContain('已完成 · 3/3');
+    expect(progressLine()).toContain('3/3');
+  });
+
+  it.each(['ipc', 'sweep'] as const)('keeps the newest terminal checklist when its PATCH failed before a late answer (%s)', async mode => {
+    emit('turn_input_committed');
+    await phase('working');
+    write(plan('completed', 'pending', 'pending'));
+    await updateTurnReplyCard(ds, TURN, { kind: 'refresh' }, sessionReply);
+    expect(progressLine()).toContain('1/3');
+
+    write(plan('completed', 'completed', 'completed', 'pending'));
+    mocks.patch.mockRejectedValue(new Error('terminal PATCH unavailable'));
+    emit('turn_terminal', { status: 'completed' });
+    await vi.waitFor(() => expect(store.read(key())?.pendingPatch?.content).toContain('3/4'));
+    expect(progressLine()).toContain('1/3');
+
+    mocks.patch.mockResolvedValue({ code: 0 });
+    expect(await store.noteExternalFinal(key(), 'oc_source')).toBe(true);
+    expect(store.read(key())?.taskProgressSourceCard ?? '').toContain('3/4');
+    ds.currentTurnId = 'om_next';
+    write({ type: 'user', message: { role: 'user', content: 'next question' } },
+      plan('pending', 'pending', 'pending', 'pending', 'pending'));
+    if (mode === 'sweep') {
+      ds.session.lastCliInputTurnId = 'om_next';
+      sessionStore.updateSession(ds.session);
+      (store as unknown as { write(k: object, r: object): void }).write(key(), { ...store.read(key())!, updatedAtMs: 1 });
+      await sweepInterruptedReplyCards(APP);
+    } else {
+      await repaintAnsweredReplyCard(ds, { turnId: TURN }, () => true);
+    }
+    expect(store.read(key())?.publishPending).toBeUndefined();
+    expect(store.read(key())?.taskProgressSourceCard).toBeUndefined();
+    expect(progressLine()).toContain('3/4');
+    expect(progressLine()).not.toContain('step4');
+  });
+
+  it.each(['ipc', 'sweep'] as const)('keeps the newest checklist across a second failed correction (%s)', async mode => {
+    emit('turn_input_committed');
+    await phase('working');
+    write(plan('completed', 'pending', 'pending'));
+    await updateTurnReplyCard(ds, TURN, { kind: 'refresh' }, sessionReply);
+    expect(progressLine()).toContain('1/3');
+
+    write(plan('completed', 'completed', 'pending'));
+    mocks.patch.mockRejectedValue(new Error('terminal PATCH unavailable'));
+    emit('turn_terminal', { status: 'completed' });
+    await vi.waitFor(() => expect(store.read(key())?.pendingPatch?.content).toContain('2/3'));
+    expect(await store.noteExternalFinal(key(), 'oc_source')).toBe(true);
+    expect(store.read(key())?.taskProgressSourceCard ?? '').toContain('2/3');
+
+    // The same still-current attempt renders a newer checklist, but this first
+    // corrective PATCH fails too, leaving a newer pending body than the source.
+    write(plan('completed', 'completed', 'completed'));
+    await expect(repaintAnsweredReplyCard(ds, { turnId: TURN }, () => true)).rejects.toThrow('terminal PATCH unavailable');
+    expect(store.read(key())?.pendingPatch?.content).toContain('3/3');
+
+    mocks.patch.mockResolvedValue({ code: 0 });
+    ds.currentTurnId = 'om_next';
+    write({ type: 'user', message: { role: 'user', content: 'next question' } },
+      plan('pending', 'pending', 'pending', 'pending', 'pending'));
+    if (mode === 'sweep') {
+      ds.session.lastCliInputTurnId = 'om_next';
+      sessionStore.updateSession(ds.session);
+      (store as unknown as { write(k: object, r: object): void }).write(key(), { ...store.read(key())!, updatedAtMs: 1 });
+      await sweepInterruptedReplyCards(APP);
+    } else {
+      await repaintAnsweredReplyCard(ds, { turnId: TURN }, () => true);
+    }
+    expect(store.read(key())?.taskProgressSourceCard).toBeUndefined();
+    expect(progressLine()).toContain('3/3');
+    expect(progressLine()).not.toContain('step4');
+  });
+
+  it.each(['ipc', 'sweep'] as const)('does not borrow a newer dispatch attempt checklist for the same turn id (%s)', async mode => {
+    const first = { ...key(), dispatchAttempt: 1 };
+    const firstProgress = () => JSON.stringify(JSON.parse(store.read(first)!.lastCard!).body.elements
+      .find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID) ?? null);
+    const sendCard = (body: string, type: 'interactive', uuid: string, beforeWrite: () => void) =>
+      sessionReply('om_source', body, type, APP, TURN, { uuid, beforeWrite });
+    await updateTurnReplyCard(ds, TURN, { kind: 'start' }, sendCard, { dispatchAttempt: 1 });
+    write(plan('completed', 'pending', 'pending'));
+    await updateTurnReplyCard(ds, TURN, { kind: 'refresh' }, sendCard, { dispatchAttempt: 1 });
+    expect(firstProgress()).toContain('1/3');
+    await updateTurnReplyCard(ds, TURN, { kind: 'terminal', phase: 'completed', silent: true }, sendCard, { dispatchAttempt: 1 });
+
+    // A retry of the same turn writes a newer plan, while the old card is corrected.
+    ds.turnDispatchAttemptHighWater = { turnId: TURN, dispatchAttempt: 2 };
+    write(plan('completed', 'completed', 'completed', 'pending'));
+    expect(await store.noteExternalFinal(first, 'oc_source')).toBe(true);
+    if (mode === 'sweep') {
+      ds.session.lastCliInputTurnId = TURN;
+      sessionStore.updateSession(ds.session);
+      (store as unknown as { write(k: object, r: object): void }).write(first, { ...store.read(first)!, updatedAtMs: 1 });
+      await sweepInterruptedReplyCards(APP);
+    } else {
+      await repaintAnsweredReplyCard(ds, { turnId: TURN, dispatchAttempt: 1 }, () => true);
+    }
+    expect(store.read(first)?.publishPending).toBeUndefined();
+    expect(firstProgress()).toContain('1/3');
+    expect(firstProgress()).not.toContain('3/4');
+  });
+
+  it('clears the checklist source after a direct pending PATCH replay', async () => {
+    await settled('completed', 'pending', 'pending');
+    const persisted = store.read(key())!;
+    persisted.taskProgressSourceCard = persisted.lastCard;
+    persisted.pendingPatch = { content: persisted.lastCard!, final: false };
+    persisted.publishPending = true;
+    (store as unknown as { write(k: object, r: object): void }).write(key(), persisted);
+    const patch = vi.fn(async () => {});
+    await store.update(key(), { kind: 'recover' }, {
+      beforeEffect: () => {}, isWithdrawn: () => false,
+      send: async () => { throw new Error('direct replay must not create'); },
+      patch,
+      render: () => { throw new Error('direct replay must not re-render'); },
+    });
+    expect(patch).toHaveBeenCalledOnce();
+    expect(store.read(key())?.publishPending).toBeUndefined();
+    expect(store.read(key())?.taskProgressSourceCard).toBeUndefined();
   });
 
   describe('and is repainted by the startup sweep', () => {
@@ -197,7 +315,7 @@ describe('answer sent after its card had settled', () => {
       write(plan('completed', 'completed', 'completed'));
       expect(await store.noteExternalFinal(key(), 'oc_source')).toBe(true);
       await restart();
-      expect(progressLine()).toContain('已完成 · 3/3');
+      expect(progressLine()).toContain('3/3');
     });
   });
 

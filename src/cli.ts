@@ -16430,28 +16430,48 @@ async function cmdSend(
   let replayTurnKey: TurnSendLedgerKey | undefined = turnSendKey;
   let replayMarkerTurnId = originTurnId ?? currentTurnId;
   let replayDispatchAttempt = originDispatchAttempt;
+  /** Resolve routing from the turn whose card is being settled, not whichever
+   * successor became current while this command caught up. A missing target is
+   * unknown, not proof that the question was asked at the group's top level. */
+  const exactTurnRouting = (turnId: string | undefined) => {
+    const context = turnId ? s.turnReplyContexts?.[turnId] : undefined;
+    const frozen = parseReplyMessageTarget(context?.target)
+      ?? (turnId === currentTurnId ? frozenTurnDispatch?.replyTarget : undefined);
+    return { context, frozen, replyTarget: pickTurnReplyTarget(s, turnId) };
+  };
   /** Card receipt only. Settling absorbed follow-ups still refuses every explicit route. */
-  const reachesTurnConversation = (sent: ReturnType<typeof resolveSendTarget>): boolean => {
+  const reachesTurnConversation = (
+    sent: ReturnType<typeof resolveSendTarget>, cardTurnId = currentTurnId,
+  ): boolean => {
     // Another session posting here (for example a child) does not answer for this turn.
     if (originSessionId && originSessionId !== sid) return false;
     if (!routeOverridden) return true;
-    const own = frozenTurnReplyTarget ?? resolveSendTarget({
+    if (!cardTurnId) return false;
+    const { context, frozen, replyTarget } = exactTurnRouting(cardTurnId);
+    // A dedicated thread's immutable session root survives per-turn pruning;
+    // only a shared-chat rootless entry needs additional per-turn evidence.
+    const own = frozen ?? ((s.scope !== 'chat' || replyTarget?.rootMessageId) ? resolveSendTarget({
       topLevel: false, chatScope: s.scope === 'chat', chatId: s.chatId, rootMessageId: s.rootMessageId,
-      replyTargetRootId: turnReplyTarget?.rootMessageId, replyTargetTurnId: turnReplyTarget?.turnId,
-      replyTargetQuoteOnly: turnReplyTarget?.quoteOnly, currentTurnId,
-    });
+      replyTargetRootId: replyTarget?.rootMessageId, replyTargetTurnId: replyTarget?.turnId,
+      replyTargetQuoteOnly: replyTarget?.quoteOnly, currentTurnId: cardTurnId,
+    }) : undefined);
+    // A plain target is ambiguous for legacy/native-topic rows. Only an exact
+    // frozen context written with inThread=false proves a top-level conversation.
+    if (!own || (own.mode === 'plain' && context?.inThread !== false)) return false;
     return (!overrideChatId || overrideChatId === s.chatId)
-      && sendReachesTurnConversation({ own, sent, chatId: s.chatId, turnId: currentTurnId });
+      && sendReachesTurnConversation({ own, sent, chatId: s.chatId, turnId: cardTurnId });
   };
   const resolveReplayPrimaryTarget = () => {
+    const replayTurnId = replayMarkerTurnId ?? currentTurnId;
+    const { frozen, replyTarget } = exactTurnRouting(replayTurnId);
     const replayChatId = overrideChatId ?? s.chatId;
-    return !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
-      ? frozenTurnReplyTarget
+    return !sendInto && !sendTopLevel && !overrideChatId && frozen
+      ? frozen
       : resolveSendTarget({
           into: sendInto, topLevel: sendTopLevel, chatScope: s.scope === 'chat', chatId: replayChatId,
-          rootMessageId: s.rootMessageId, replyTargetRootId: turnReplyTarget?.rootMessageId,
-          replyTargetTurnId: turnReplyTarget?.turnId, replyTargetQuoteOnly: turnReplyTarget?.quoteOnly,
-          currentTurnId: replayMarkerTurnId,
+          rootMessageId: s.rootMessageId, replyTargetRootId: replyTarget?.rootMessageId,
+          replyTargetTurnId: replyTarget?.turnId, replyTargetQuoteOnly: replyTarget?.quoteOnly,
+          currentTurnId: replayTurnId,
         });
   };
   const recordReplayPrimaryBridgeMarker = (final: LedgerFinalRecord) => {
@@ -16661,7 +16681,7 @@ async function cmdSend(
     let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
       cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
-        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget()));
+        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
     }
     await removeScheduleSelfAfterFinal();
     ensureLedgerFinalTransition({
@@ -19073,7 +19093,7 @@ async function cmdSend(
       let cardNeedsCorrection = false;
       if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
         cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
-          targetChatId, reachesTurnConversation(sendTarget));
+          targetChatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
       }
       await removeScheduleSelfAfterFinal();
       ensureLedgerFinalTransition({
