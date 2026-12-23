@@ -372,8 +372,30 @@ const OMP_VALUE_OPTIONS = new Set([
   'skills', 'export', 'max-time', 'approval-mode', 'plugin-dir',
 ]);
 
-/** OMP short value options: `-r/--resume <id>` (and `-e`, handled separately). */
-const OMP_SHORT_VALUE_OPTIONS = new Set(['r']);
+/** OMP short REQUIRED-value options. `-r/--resume` is optional-value and handled
+ *  separately via OMP_OPTIONAL_VALUE_SHORT; `-e` is handled as a code loader. */
+const OMP_SHORT_VALUE_OPTIONS = new Set<string>([]);
+
+/** OMP options whose value is OPTIONAL. `--resume`/`-r` takes an id/path but
+ *  with no value it means "open the picker"; the real parser does NOT consume a
+ *  following flag-looking token (one starting with `-`) as its value, so a
+ *  subsequent `--extension=…` / `--extension …` is parsed as its own flag. */
+const OMP_OPTIONAL_VALUE_LONG = new Set(['resume']);
+const OMP_OPTIONAL_VALUE_SHORT = new Set(['r']);
+
+/** Code-loading long flags that must be extracted (not merely arity-skipped).
+ *  `--extension` is common to Pi and OMP; OMP additionally loads `--hook`
+ *  files through its module loader. Botmux never injects `--hook`, so any such
+ *  path is an untrusted user code-loader candidate. */
+const CODE_LOAD_LONG: Record<'pi' | 'omp', Set<string>> = {
+  pi: new Set(['extension']),
+  omp: new Set(['extension', 'hook']),
+};
+
+/** A separate token that looks like an option must not be consumed as the value
+ *  of an OPTIONAL-value option (OMP `--resume`). */
+const isFlagLookingToken = (token: string | undefined): boolean =>
+  token !== undefined && token.startsWith('-') && token !== '-';
 
 /** Extract EVERY `--extension <path>` / `--extension=<path>` / `-e <path>` /
  *  `-e<path>` value from the FINAL argv. The argv is the single source of truth
@@ -399,6 +421,9 @@ export function extractAllPiExtensionArgvPaths(
   const flavor = options.flavor === 'omp' ? 'omp' : 'pi';
   const valueLongOptions = flavor === 'omp' ? OMP_VALUE_OPTIONS : PI_VALUE_OPTIONS;
   const valueShortOptions = flavor === 'omp' ? OMP_SHORT_VALUE_OPTIONS : PI_SHORT_VALUE_OPTIONS;
+  const optionalLong = flavor === 'omp' ? OMP_OPTIONAL_VALUE_LONG : new Set<string>();
+  const optionalShort = flavor === 'omp' ? OMP_OPTIONAL_VALUE_SHORT : new Set<string>();
+  const codeLoadNames = CODE_LOAD_LONG[flavor];
   const out: string[] = [];
   let optionsEnded = false;
   for (let i = 0; i < args.length; i++) {
@@ -411,21 +436,29 @@ export function extractAllPiExtensionArgvPaths(
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       const name = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
-      if (name === 'extension') {
+      if (codeLoadNames.has(name)) {
+        // Code-loading flag (--extension, OMP --hook): extract its path so the
+        // trust resolver validates it. Equals form is attached; separate form
+        // consumes the next token verbatim (even if dash-prefixed).
         if (eq !== -1) {
           out.push(arg.slice(eq + 1));
         } else {
-          // Consume the next token literally; do NOT filter leading `-`.
           const value = args[i + 1];
           if (value !== undefined) { out.push(value); i++; }
         }
         continue;
       }
-      // Other long option in separate-value form: skip its value token so a
-      // value shaped like an option is not scanned as one. `--opt=value` has
-      // nothing separate to skip. The table is CLI-flavor specific.
-      if (eq === -1 && valueLongOptions.has(name) && i + 1 < args.length) {
-        i++;
+      if (eq === -1) {
+        const next = args[i + 1];
+        if (optionalLong.has(name)) {
+          // Optional value: only consume a non-flag-looking token; otherwise the
+          // option is valueless and the next token is parsed on its own.
+          if (next !== undefined && !isFlagLookingToken(next)) { i++; }
+        } else if (valueLongOptions.has(name) && next !== undefined) {
+          // Required value: consume unconditionally (a value may look like an
+          // option, e.g. --cwd --extension=assets).
+          i++;
+        }
       }
       continue;
     }
@@ -442,9 +475,16 @@ export function extractAllPiExtensionArgvPaths(
         if (value) out.push(value);
         continue;
       }
-      // Exact separate-value short options for this flavor (`-n/-t/-xt` on Pi,
-      // `-r` on OMP). Exact-token match so boolean clusters are untouched.
-      if (valueShortOptions.has(arg.slice(1)) && i + 1 < args.length) {
+      const shortName = arg.slice(1);
+      if (optionalShort.has(shortName)) {
+        // OMP `-r` optional value: consume only a non-flag-looking next token.
+        const next = args[i + 1];
+        if (next !== undefined && !isFlagLookingToken(next)) { i++; }
+        continue;
+      }
+      // Exact separate-value required short options for this flavor
+      // (`-n/-t/-xt` on Pi). Exact-token match so boolean clusters are untouched.
+      if (valueShortOptions.has(shortName) && i + 1 < args.length) {
         i++;
       }
       // Other short flags / boolean clusters (`-nt`, `-ne`, `-h`, `-v`): no
@@ -563,9 +603,9 @@ export function resolveVerifiedPiExtensionRoots(
   // A persistent reattach launches no new process, so it must not be blocked.
   if (strict && unsupported.length > 0) {
     throw new Error(
-      `Unsupported --extension path(s) for Pi/OMP: ${unsupported.join(', ')}. `
+      `Unsupported --extension/--hook code-loader path(s) for Pi/OMP: ${unsupported.join(', ')}. `
       + 'Botmux authorizes only its trust-verified turn-boundary extension and the '
-      + 'session-owned initial-prompt extension; remove the extra --extension from CLI_EXTRA_ARGS.',
+      + 'session-owned initial-prompt extension; remove the extra --extension/--hook from CLI_EXTRA_ARGS.',
     );
   }
   // Authoritative fresh gate: a real fresh Pi/OMP launch always carries the

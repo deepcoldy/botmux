@@ -3454,26 +3454,57 @@ describe('pi buildArgs', () => {
     expect(extractAllPiExtensionArgvPaths(['--version', '--extension', '/a.js'])).toEqual(['/a.js']);
   });
 
-  it('uses the OMP option table: --plugin-dir/--cwd/-r consume a value shaped like an extension', () => {
-    // OMP has value-taking --plugin-dir, --cwd and -r/--resume (Pi's --resume is
-    // boolean and Pi has no --cwd/--plugin-dir). Their value may itself look
-    // like --extension=... and must not be scanned as an extension flag.
+  it('uses the OMP option table: required --plugin-dir/--cwd consume a value shaped like an extension', () => {
+    // OMP has REQUIRED-value --plugin-dir/--cwd (Pi has no such options). Their
+    // value may itself look like --extension=... and must be consumed as the
+    // option value, not scanned as an extension flag.
     for (const argv of [
       ['--plugin-dir', '--extension=assets'],
       ['--cwd', '--extension=assets'],
-      ['--resume', '--extension=assets'],
-      ['-r', '--extension=assets'],
     ]) {
       expect(extractAllPiExtensionArgvPaths(argv, { flavor: 'omp' })).toEqual([]);
       expect(resolveVerifiedPiExtensionRoots(argv, { flavor: 'omp' })).toEqual([]);
     }
     // Equals-form OMP options stay attached (no next-token skip needed).
     expect(extractAllPiExtensionArgvPaths(['--cwd=/tmp', '--extension', '/a.js'], { flavor: 'omp' })).toEqual(['/a.js']);
-    // On the PI table, --resume is boolean: the following token is scanned, so
-    // a real --extension after it is still found (flavor-specific arity).
-    expect(extractAllPiExtensionArgvPaths(['--resume', '--extension', '/a.js'], { flavor: 'pi' })).toEqual(['/a.js']);
     // A genuine OMP extension is still extracted.
     expect(extractAllPiExtensionArgvPaths(['--plugin-dir', '/p', '-e', '/x.js'], { flavor: 'omp' })).toEqual(['/x.js']);
+  });
+
+  it('treats OMP --resume/-r as optional-value: a flag-looking next token is parsed, not consumed (R22)', () => {
+    // Real OMP parseArgs: resume is optional-value; when the next token starts
+    // with '-' it is not consumed, so a following --extension is a real loader.
+    const forms = [
+      ['--resume', '--extension', './unvetted.mjs'],
+      ['-r', '--extension', './unvetted.mjs'],
+      ['--resume', '--extension=./unvetted.mjs'],
+      ['-r', '--extension=./unvetted.mjs'],
+    ] as const;
+    for (const argv of forms) {
+      expect(extractAllPiExtensionArgvPaths([...argv], { flavor: 'omp' })).toEqual(['./unvetted.mjs']);
+      expect(() => resolveVerifiedPiExtensionRoots([...argv], { flavor: 'omp' }))
+        .toThrow(/Unsupported --extension/);
+    }
+    // A non-flag resume id/path IS consumed as the optional value.
+    expect(extractAllPiExtensionArgvPaths(['--resume', 'abc123', '--extension', '/a.js'], { flavor: 'omp' }))
+      .toEqual(['/a.js']);
+    expect(extractAllPiExtensionArgvPaths(['-r', 'abc123', '--extension', '/a.js'], { flavor: 'omp' }))
+      .toEqual(['/a.js']);
+    // On the PI table, --resume is boolean: the following token is scanned.
+    expect(extractAllPiExtensionArgvPaths(['--resume', '--extension', '/a.js'], { flavor: 'pi' })).toEqual(['/a.js']);
+  });
+
+  it('validates the OMP --hook code-loader channel like --extension', () => {
+    // OMP loads --hook <path>/--hook=<path> as modules; botmux never injects it,
+    // so an untrusted hook must be rejected by the strict resolver.
+    expect(extractAllPiExtensionArgvPaths(['--hook', './unvetted.mjs'], { flavor: 'omp' })).toEqual(['./unvetted.mjs']);
+    expect(extractAllPiExtensionArgvPaths(['--hook=./unvetted.mjs'], { flavor: 'omp' })).toEqual(['./unvetted.mjs']);
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--extension', '/verified/boundary.js', '--hook', './evil.mjs'], { flavor: 'omp' },
+    )).toThrow(/Unsupported --extension/);
+    // Pi flavor has no --hook code channel; --hook is an unknown option and its
+    // value is arity-skipped (not treated as a loader).
+    expect(extractAllPiExtensionArgvPaths(['--hook', './x.mjs'], { flavor: 'pi' })).toEqual([]);
   });
 
   it('does not accept a RELATIVE bundled-source extension path (worker vs child cwd differ)', () => {
