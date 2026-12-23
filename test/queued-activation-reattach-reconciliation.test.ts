@@ -3066,9 +3066,9 @@ describe('isOrdinaryImExecutionConsumed', () => {
     expect(isOrdinaryImExecutionConsumed(undefined)).toBe(false);
   });
 
-  it('requires proof-grade terminal evidence for terminal phases', () => {
+  it('requires native success for terminal-only consumption proof', () => {
     for (const phase of ['succeeded', 'failed', 'cancelled'] as const) {
-      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'native_terminal' } })).toBe(true);
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'native_terminal' } })).toBe(phase === 'succeeded');
       // Synthetic bridge head-of-line supersession means the turn never ran.
       expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'worker_superseded' } })).toBe(false);
       // Non-native terminal evidence (continuation abandonment, future codes)

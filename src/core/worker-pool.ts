@@ -21728,11 +21728,11 @@ function completeOrdinaryImDelivery(
   if (record) clearOrdinaryImDelivery(record);
 }
 
-/** A worker's proven COMMIT or successful terminal settles only deliveries tracked
- * against that exact worker object. The record's own worker identity is the
+/** A worker's proven COMMIT, native consumption or successful terminal settles
+ * only deliveries tracked against that exact worker object. Its worker identity is the
  * authority here — deliberately NOT ds.worker/ds.workerGeneration, which have
  * already moved on (suspend nulls the worker; a replacement fork advances the
- * generation) by the time the ACK drains from the old child. Receipt ACKs are
+ * generation) by the time the ACK drains from the old child. IPC-receipt ACKs are
  * deliberately excluded: a stale receipt is not settlement-grade — the turn
  * can still die unexecuted with the old worker, and swallowing the pending
  * timers on it would silence the original generation's visible failure. */
@@ -21783,6 +21783,9 @@ async function rejectOrdinaryImDelivery(
     try {
       const controller = expected ? controllerForSession(ds, false) : undefined;
       const execution = expected && controller?.store.execution(controller.ref, expected.executionId);
+      // Failed/cancelled can be pre-start boundaries (for example a bridge HOL
+      // supersession). Even a worker turn_terminal can label those boundaries
+      // native_terminal, so only native success is terminal ingestion proof.
       confirmed = !!execution && sameExecution(execution.ref, expected)
         && isOrdinaryImExecutionConsumed(execution);
     } catch (err) {
@@ -45437,7 +45440,17 @@ function setupWorkerHandlers(
         }
       }
     }
+    // Capture the authenticated input-delivery fact before the persistence
+    // await. A replacement can retire this runtime while the primary flush is
+    // pending; that revokes live callbacks, not evidence of an earlier consume.
+    const ingestedNativeDelivery = msg.type === 'native_input_consumed'
+      && (admission.kind === 'current' || admission.kind === 'historical')
+      ? { turnId: msg.turnId, context: admission.context }
+      : undefined;
     await sessionController.flushPrimary();
+    if (ingestedNativeDelivery) {
+      completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
+    }
     admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
     if (admission.kind === 'reject') {
       logRejected(admission.reason);
@@ -45458,7 +45471,7 @@ function setupWorkerHandlers(
         metadata.eventId, metadata.sequence, msg);
     }
     // A verified native success is stronger than a lost input commit ACK.
-    // Ambiguous/failed/cancelled boundaries do not prove queue admission.
+    // Ambiguous/failed/cancelled boundaries alone do not prove queue admission.
     if ((admission.kind === 'current' || admission.kind === 'historical')
       && msg.type === 'turn_terminal'
       && contractTerminalStatus(msg.status, msg.errorCode) === 'succeeded') {

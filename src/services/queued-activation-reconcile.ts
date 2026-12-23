@@ -240,31 +240,17 @@ const ORDINARY_IM_CONSUMED_PHASES: ReadonlySet<ExecutionPhase> = new Set([
   'blocked',
 ]);
 
-/** Terminal evidence that proves the CLI actually ran this exact turn. Only
- * the native terminal receipt qualifies, matching the contract's strongest
- * confirmation bar. `worker_superseded` is deliberately absent: a bridge
- * head-of-line drop can mint `cancelled/worker_superseded` for a turn that
- * produced no assistant output and was replaced by a newer turn, which is not
- * consumption proof. Other/unknown evidence stays fail-closed (reported as
- * unknown); the safe direction is an honest "check the history" notice. */
-const ORDINARY_IM_PROVEN_TERMINAL_EVIDENCE: ReadonlySet<string> = new Set([
-  'native_terminal',
-]);
-
-/** Whether a persisted execution row is exact evidence that the original
- * ordinary-IM input reached and ran in the CLI. Terminal phases require
- * proof-grade terminal evidence; phase alone is not enough. */
+/** Whether this persisted row alone proves ordinary-IM input consumption.
+ * Failed/cancelled boundaries can precede submission even when the worker
+ * labels them native_terminal. Their earlier native-consumption receipts are
+ * settled separately; only native success is terminal ingestion proof. */
 export function isOrdinaryImExecutionConsumed(execution?: {
   phase?: ExecutionPhase;
   terminal?: { evidence?: string };
 }): boolean {
   if (!execution?.phase) return false;
   if (ORDINARY_IM_CONSUMED_PHASES.has(execution.phase)) return true;
-  if (execution.phase === 'succeeded' || execution.phase === 'failed' || execution.phase === 'cancelled') {
-    return !!execution.terminal?.evidence
-      && ORDINARY_IM_PROVEN_TERMINAL_EVIDENCE.has(execution.terminal.evidence);
-  }
-  return false;
+  return execution.phase === 'succeeded' && execution.terminal?.evidence === 'native_terminal';
 }
 
 export function decideCodexAppSettlementActivationToken(input: {
