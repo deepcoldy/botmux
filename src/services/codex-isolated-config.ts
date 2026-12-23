@@ -9,7 +9,7 @@
  * matter for NEW sessions: a running Codex already read them.
  */
 import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse, stringify } from 'smol-toml';
@@ -21,6 +21,152 @@ import { provisionCodexAuth, secureCodexHome, type CodexAuthSyncMode } from './c
 export const CODEX_CONFIG_FILE = 'config.toml';
 export const CODEX_AGENTS_FILE = 'AGENTS.md';
 export const CODEX_AGENTS_OVERRIDE_FILE = 'AGENTS.override.md';
+/** Hidden atomic marker recording an in-progress first-provisioning instruction group. */
+export const CODEX_AGENTS_SEED_MARKER_FILE = '.agents-seed-pending.json';
+
+type SeedFileMarkerState =
+  | { state: 'none' }
+  | { state: 'staging'; sha256: string }
+  | { state: 'seeded'; sha256: string };
+
+interface AgentsSeedPendingMarker {
+  version: 1;
+  attemptId: string;
+  /** True when a customization barrier was seen before config.toml existed, so a later config seed will not re-seed instructions. */
+  settled?: true;
+  base: SeedFileMarkerState;
+  override: SeedFileMarkerState;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MARKER_WRITE_ABORTED = Symbol('marker_write_aborted');
+
+function sha256Hex(body: Buffer): string {
+  return createHash('sha256').update(body).digest('hex');
+}
+
+function hasHostEntry(filePath: string): boolean {
+  try {
+    return lstatSync(filePath, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+function parseSeedFileState(value: unknown): SeedFileMarkerState | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (rec.state === 'none') return { state: 'none' };
+  if ((rec.state === 'staging' || rec.state === 'seeded') && typeof rec.sha256 === 'string' && SHA256_HEX_RE.test(rec.sha256)) {
+    return { state: rec.state, sha256: rec.sha256 };
+  }
+  return null;
+}
+
+type ReadMarkerResult =
+  | { kind: 'absent' }
+  | { kind: 'valid'; marker: AgentsSeedPendingMarker }
+  | { kind: 'non_regular' }
+  | { kind: 'corrupt' };
+
+function readPendingSeedMarker(markerPath: string): ReadMarkerResult {
+  const raw = readRegularFileNoFollow(markerPath);
+  if (raw === null) return { kind: 'absent' };
+  if (raw === 'not_regular') return { kind: 'non_regular' };
+  try {
+    const parsed: unknown = JSON.parse(raw.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'corrupt' };
+    }
+    const record = parsed as Record<string, unknown>;
+    const base = parseSeedFileState(record.base);
+    const override = parseSeedFileState(record.override);
+    if (
+      record.version !== 1
+      || typeof record.attemptId !== 'string'
+      || record.attemptId.length === 0
+      || (record.settled !== undefined && record.settled !== true)
+      || !base
+      || !override
+    ) {
+      return { kind: 'corrupt' };
+    }
+    return {
+      kind: 'valid',
+      marker: {
+        version: 1,
+        attemptId: record.attemptId,
+        ...(record.settled ? { settled: true as const } : {}),
+        base,
+        override,
+      },
+    };
+  } catch {
+    return { kind: 'corrupt' };
+  }
+}
+
+/**
+ * Atomically create (expectedAttemptId === null) or update (expectedAttemptId === string)
+ * the hidden seed marker. Uses preRename to refuse overwriting a non-regular entry or
+ * resurrecting a marker cleared by a concurrent resync/attempt.
+ */
+function writePendingSeedMarker(
+  markerPath: string,
+  marker: AgentsSeedPendingMarker,
+  expectedAttemptId: string | null,
+): boolean {
+  try {
+    atomicWriteFileSync(
+      markerPath,
+      `${JSON.stringify(marker)}\n`,
+      {
+        mode: 0o600,
+        followTargetSymlink: false,
+        preRename: (targetPath) => {
+          const live = readPendingSeedMarker(targetPath);
+          if (live.kind === 'non_regular') throw MARKER_WRITE_ABORTED;
+          if (expectedAttemptId === null) {
+            if (live.kind !== 'absent') throw MARKER_WRITE_ABORTED;
+          } else if (
+            live.kind !== 'valid'
+            || live.marker.attemptId !== expectedAttemptId
+            || live.marker.settled === true
+          ) {
+            throw MARKER_WRITE_ABORTED;
+          }
+        },
+      },
+    );
+    return true;
+  } catch (error) {
+    if (error === MARKER_WRITE_ABORTED) return false;
+    throw error;
+  }
+}
+
+function clearRegularSeedMarker(markerPath: string, expectedAttemptId?: string): void {
+  try {
+    if (expectedAttemptId !== undefined) {
+      const live = readPendingSeedMarker(markerPath);
+      if (live.kind !== 'valid' || live.marker.attemptId !== expectedAttemptId) return;
+    }
+    const st = lstatSync(markerPath);
+    if (!st.isFile()) return;
+    unlinkSync(markerPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function fileMatchesMarkerState(current: Buffer | null | 'not_regular', state: SeedFileMarkerState): boolean {
+  if (current === 'not_regular') return false;
+  if (state.state === 'none') return current === null;
+  if (state.state === 'staging') {
+    return current === null || sha256Hex(current) === state.sha256;
+  }
+  return Buffer.isBuffer(current) && sha256Hex(current) === state.sha256;
+}
 
 /**
  * Top-level `config.toml` keys that hold the host operator's personal
@@ -122,8 +268,14 @@ export function seedIsolatedCodexHome(opts: {
     log: opts.log,
     ...(opts.hostHome ? { globalCodexHome: join(opts.hostHome, '.codex') } : {}),
   });
+  const markerPath = join(codexHome, CODEX_AGENTS_SEED_MARKER_FILE);
+  const hostBasePath = hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_FILE);
+  const hostOverridePath = hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_OVERRIDE_FILE);
+  const baseTarget = join(codexHome, CODEX_AGENTS_FILE);
+  const overrideTarget = join(codexHome, CODEX_AGENTS_OVERRIDE_FILE);
   const cfgDst = join(codexHome, CODEX_CONFIG_FILE);
   const cfgSrc = hostCodexConfigPath(opts.hostHome);
+
   let targetAbsent = false;
   try {
     lstatSync(cfgDst);
@@ -131,7 +283,7 @@ export function seedIsolatedCodexHome(opts: {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') targetAbsent = true;
     else throw error;
   }
-  let seedConfig = false;
+  let configToWrite: Buffer | null = null;
   if (targetAbsent) {
     const hostConfig = readHostFile(cfgSrc);
     if (hostConfig === 'not_file') {
@@ -142,25 +294,24 @@ export function seedIsolatedCodexHome(opts: {
         if (!sanitized.ok) {
           opts.log(`[codex-config] WARN host ${cfgSrc} is invalid TOML; config.toml not seeded for oncall isolation`);
         } else {
-          atomicWriteFileSync(cfgDst, sanitized.body, { mode: 0o600, followTargetSymlink: false });
-          seedConfig = true;
+          configToWrite = sanitized.body;
         }
       } else {
-        atomicWriteFileSync(cfgDst, hostConfig, { mode: 0o600, followTargetSymlink: false });
-        seedConfig = true;
+        configToWrite = hostConfig;
       }
     }
   }
-  if (firstProvision || seedConfig) {
-    // Codex loads AGENTS.override.md before AGENTS.md and uses the first
-    // non-empty file exclusively. If this home already has ANY instruction
-    // entry (a custom AGENTS.md, an override, or a symlink/FIFO), auto-adding
-    // the missing file could silently change which instructions win — e.g. a
-    // late config seed for an old bot that already has a custom AGENTS.md
-    // would seed an override that shadows it. Treat the existing group as a
-    // customization barrier: auto-seed only when neither file exists; adding
-    // or refreshing instructions for an established bot goes through the
-    // explicit Dashboard re-sync. lstat keeps dangling symlinks/FIFOs as bars.
+
+  // Codex loads AGENTS.override.md before AGENTS.md and uses the first non-empty
+  // file exclusively. Treat any existing instruction entry as a customization
+  // barrier on initial provisioning. Record initial-seeding intent BEFORE
+  // writing config.toml (for both brand-new homes and pre-existing homes receiving
+  // their first config.toml) so a config-write failure still leaves instruction
+  // seeding recoverable on the next cold start.
+  const preConfigMarker = readPendingSeedMarker(markerPath);
+  const eligibleForInitialSeed = firstProvision || configToWrite !== null;
+  let createdInitialMarker: AgentsSeedPendingMarker | null = null;
+  if (eligibleForInitialSeed && preConfigMarker.kind === 'absent') {
     const instructionEntryPresent = [CODEX_AGENTS_FILE, CODEX_AGENTS_OVERRIDE_FILE].some((file) => {
       try {
         lstatSync(join(codexHome, file));
@@ -169,36 +320,185 @@ export function seedIsolatedCodexHome(opts: {
         return (error as NodeJS.ErrnoException).code !== 'ENOENT';
       }
     });
-    if (!instructionEntryPresent) {
-      const baseTarget = join(codexHome, CODEX_AGENTS_FILE);
-      // Publish the lower-precedence base first and remember the exact bytes WE
-      // published. The override is higher precedence (Codex returns the first
-      // non-empty override and never falls back), so it may only be
-      // auto-published while the base is still that exact host snapshot: a
-      // foreign/custom base, or one the operator edited/replaced while the
-      // override was staging, is a barrier that wins.
-      const baseOutcome = seedIsolatedCodexAgents(
-        codexHome, hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_FILE), CODEX_AGENTS_FILE, opts.log,
-      );
-      const baseOwnedBySeed = baseOutcome.status === 'seeded';
-      const baseSnapshot = baseOutcome.snapshot;
-      seedIsolatedCodexAgents(
-        codexHome, hostCodexAgentsPath(opts.hostHome, CODEX_AGENTS_OVERRIDE_FILE), CODEX_AGENTS_OVERRIDE_FILE, opts.log,
-        {
-          // Re-check after staging (the long write window) and immediately
-          // before the atomic link. A byte comparison (not just existence/inode)
-          // catches in-place edits; no-follow + nonblocking read catches
-          // symlink/FIFO replacement. Check and link are synchronous
-          // back-to-back, so no in-process interleaving remains.
-          blockedAfterStage: () => {
-            const current = readRegularFileNoFollow(baseTarget);
-            if (current === null) return false; // base vanished: nothing to shadow
-            if (current === 'not_regular') return true; // replaced by symlink/FIFO/dir
-            if (baseOwnedBySeed && baseSnapshot) return !current.equals(baseSnapshot);
-            return true; // base we did not publish: foreign/custom content
+    if (!instructionEntryPresent && (hasHostEntry(hostBasePath) || hasHostEntry(hostOverridePath))) {
+      const initial: AgentsSeedPendingMarker = {
+        version: 1,
+        attemptId: randomUUID(),
+        base: { state: 'none' },
+        override: { state: 'none' },
+      };
+      if (writePendingSeedMarker(markerPath, initial, null)) {
+        createdInitialMarker = initial;
+      }
+    }
+  }
+
+  let seedConfig = false;
+  if (configToWrite !== null) {
+    atomicWriteFileSync(cfgDst, configToWrite, { mode: 0o600, followTargetSymlink: false });
+    seedConfig = true;
+  }
+  const configExistsNow = !targetAbsent || seedConfig;
+  const existingMarker = readPendingSeedMarker(markerPath);
+
+  if (existingMarker.kind === 'non_regular') {
+    opts.log(`[codex-config] WARN seed marker ${markerPath} is not a regular file; skipping instruction recovery`);
+  } else if (existingMarker.kind === 'corrupt') {
+    opts.log(`[codex-config] WARN seed marker ${markerPath} is corrupt; skipping instruction recovery`);
+  } else if (existingMarker.kind === 'valid' && existingMarker.marker.settled) {
+    if (configExistsNow) {
+      clearRegularSeedMarker(markerPath, existingMarker.marker.attemptId);
+    }
+  } else if (existingMarker.kind === 'valid') {
+    const marker = existingMarker.marker;
+    // If we created an initial marker before writing config.toml and another
+    // operation (e.g. a concurrent resync) replaced or cleared it during the
+    // config write, do not hijack a different attempt or resurrect a cancelled one.
+    if (createdInitialMarker !== null && marker.attemptId !== createdInitialMarker.attemptId) {
+      return codexHome;
+    }
+    const isFreshProvision = createdInitialMarker?.attemptId === marker.attemptId;
+    const baseCurrent = readRegularFileNoFollow(baseTarget);
+    const overrideCurrent = readRegularFileNoFollow(overrideTarget);
+    const baseValid = fileMatchesMarkerState(baseCurrent, marker.base);
+    const overrideValid = fileMatchesMarkerState(overrideCurrent, marker.override);
+    if (!baseValid || !overrideValid) {
+      opts.log(`[codex-config] skip instruction seed recovery: customization barrier detected`);
+      if (configExistsNow) {
+        clearRegularSeedMarker(markerPath, marker.attemptId);
+      } else {
+        writePendingSeedMarker(
+          markerPath,
+          { version: 1, attemptId: marker.attemptId, settled: true, base: { state: 'none' }, override: { state: 'none' } },
+          marker.attemptId,
+        );
+      }
+    } else {
+      let currentMarker: AgentsSeedPendingMarker = { ...marker };
+      let markerAlive = true;
+      let baseOwnedBySeed = Buffer.isBuffer(baseCurrent);
+      let baseSnapshot: Buffer | undefined = Buffer.isBuffer(baseCurrent) ? baseCurrent : undefined;
+      let baseOutcome: SeedInstructionOutcome | undefined;
+      let overrideOutcome: SeedInstructionOutcome | undefined;
+
+      // If a previous crash landed right after linkSync while state was
+      // 'staging', promote to 'seeded' now that on-disk bytes matched.
+      if (Buffer.isBuffer(baseCurrent) && currentMarker.base.state === 'staging') {
+        const promoted: AgentsSeedPendingMarker = {
+          ...currentMarker,
+          base: { state: 'seeded', sha256: currentMarker.base.sha256 },
+        };
+        markerAlive = writePendingSeedMarker(markerPath, promoted, currentMarker.attemptId);
+        if (markerAlive) currentMarker = promoted;
+      }
+      if (markerAlive && Buffer.isBuffer(overrideCurrent) && currentMarker.override.state === 'staging') {
+        const promoted: AgentsSeedPendingMarker = {
+          ...currentMarker,
+          override: { state: 'seeded', sha256: currentMarker.override.sha256 },
+        };
+        markerAlive = writePendingSeedMarker(markerPath, promoted, currentMarker.attemptId);
+        if (markerAlive) currentMarker = promoted;
+      }
+
+      if (markerAlive && baseCurrent === null) {
+        baseOutcome = seedIsolatedCodexAgents(
+          codexHome, hostBasePath, CODEX_AGENTS_FILE, opts.log,
+          {
+            blockedAfterStage: (stagedBytes) => {
+              const staging: AgentsSeedPendingMarker = {
+                ...currentMarker,
+                base: { state: 'staging', sha256: sha256Hex(stagedBytes) },
+              };
+              markerAlive = writePendingSeedMarker(markerPath, staging, currentMarker.attemptId);
+              if (!markerAlive) return true;
+              currentMarker = staging;
+              // Re-verify existing seeded override synchronously right before linkSync.
+              if (currentMarker.override.state === 'seeded') {
+                const liveOverride = readRegularFileNoFollow(overrideTarget);
+                if (!Buffer.isBuffer(liveOverride) || sha256Hex(liveOverride) !== currentMarker.override.sha256) {
+                  return true;
+                }
+              }
+              return false;
+            },
           },
-        },
-      );
+        );
+        if (baseOutcome.status === 'seeded' && baseOutcome.snapshot) {
+          baseOwnedBySeed = true;
+          baseSnapshot = baseOutcome.snapshot;
+          const seeded: AgentsSeedPendingMarker = {
+            ...currentMarker,
+            base: { state: 'seeded', sha256: sha256Hex(baseOutcome.snapshot) },
+          };
+          markerAlive = writePendingSeedMarker(markerPath, seeded, currentMarker.attemptId);
+          if (markerAlive) currentMarker = seeded;
+        }
+      }
+
+      if (
+        markerAlive
+        && overrideCurrent === null
+        && baseOutcome?.status !== 'present'
+        && baseOutcome?.status !== 'blocked'
+      ) {
+        overrideOutcome = seedIsolatedCodexAgents(
+          codexHome, hostOverridePath, CODEX_AGENTS_OVERRIDE_FILE, opts.log,
+          {
+            blockedAfterStage: (stagedBytes) => {
+              const staging: AgentsSeedPendingMarker = {
+                ...currentMarker,
+                override: { state: 'staging', sha256: sha256Hex(stagedBytes) },
+              };
+              markerAlive = writePendingSeedMarker(markerPath, staging, currentMarker.attemptId);
+              if (!markerAlive) return true;
+              currentMarker = staging;
+              // Re-check base bytes synchronously AFTER the marker write and
+              // immediately before linkSync so a late edit during marker write
+              // cannot be shadowed by the higher-precedence override.
+              const current = readRegularFileNoFollow(baseTarget);
+              if (current === 'not_regular') return true;
+              if (baseOwnedBySeed && baseSnapshot) {
+                if (current === null) {
+                  if (!isFreshProvision) return true;
+                } else if (!current.equals(baseSnapshot)) {
+                  return true;
+                }
+              } else if (current !== null) {
+                return true;
+              }
+              return false;
+            },
+          },
+        );
+        if (overrideOutcome.status === 'seeded' && overrideOutcome.snapshot) {
+          const seeded: AgentsSeedPendingMarker = {
+            ...currentMarker,
+            override: { state: 'seeded', sha256: sha256Hex(overrideOutcome.snapshot) },
+          };
+          markerAlive = writePendingSeedMarker(markerPath, seeded, currentMarker.attemptId);
+          if (markerAlive) currentMarker = seeded;
+        }
+      }
+
+      if (markerAlive) {
+        const barrierHit = baseOutcome?.status === 'present'
+          || baseOutcome?.status === 'blocked'
+          || overrideOutcome?.status === 'present'
+          || overrideOutcome?.status === 'blocked';
+        const recoverableFailure = !barrierHit
+          && (baseOutcome?.status === 'host_unreadable' || overrideOutcome?.status === 'host_unreadable');
+        if (recoverableFailure) {
+          writePendingSeedMarker(markerPath, currentMarker, currentMarker.attemptId);
+        } else if (barrierHit && !configExistsNow) {
+          writePendingSeedMarker(
+            markerPath,
+            { version: 1, attemptId: currentMarker.attemptId, settled: true, base: { state: 'none' }, override: { state: 'none' } },
+            currentMarker.attemptId,
+          );
+        } else {
+          clearRegularSeedMarker(markerPath, currentMarker.attemptId);
+        }
+      }
     }
   }
   return codexHome;
@@ -215,7 +515,7 @@ interface SeedInstructionOutcome {
 
 interface SeedPublishGuard {
   /** Re-evaluated once the staged file is complete, immediately before link. */
-  blockedAfterStage?: () => boolean;
+  blockedAfterStage?: (stagedBytes: Buffer) => boolean;
 }
 
 function seedIsolatedCodexAgents(
@@ -250,7 +550,7 @@ function seedIsolatedCodexAgents(
   const staged = join(codexHome, `.${file}.${randomUUID()}.seed`);
   try {
     atomicWriteFileSync(staged, host, { mode: 0o600, followTargetSymlink: false });
-    if (guard.blockedAfterStage?.()) {
+    if (guard.blockedAfterStage?.(host)) {
       log(`[codex-config] skip ${file} seed: a customization barrier appeared during publish`);
       return { status: 'blocked' };
     }
@@ -392,9 +692,22 @@ export type CodexConfigResyncResult =
  * O_NONBLOCK keeps a FIFO target from blocking the open: the subsequent
  * fstat rejects non-regular files and the caller reports target_not_regular. */
 function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
+  let preStat: ReturnType<typeof lstatSync> | undefined;
+  if (process.platform === 'win32') {
+    try {
+      preStat = lstatSync(path);
+      if (!preStat.isFile()) return 'not_regular';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;
@@ -402,7 +715,11 @@ function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
     throw error;
   }
   try {
-    if (!fstatSync(fd).isFile()) return 'not_regular';
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return 'not_regular';
+    if (preStat && preStat.ino !== 0 && (stat.ino !== preStat.ino || stat.dev !== preStat.dev)) {
+      return 'not_regular';
+    }
     return readFileSync(fd);
   } finally {
     closeSync(fd);
@@ -502,6 +819,7 @@ export function resyncIsolatedCodexConfig(opts: {
       agentsOverrideBackupPath = replace(overrideTarget, CODEX_AGENTS_OVERRIDE_FILE, hostOverride, overrideCurrent);
       agentsOverrideSynced = true;
     }
+    clearRegularSeedMarker(join(codexHome, CODEX_AGENTS_SEED_MARKER_FILE));
     return {
       ok: true, path: target, backupPath,
       agentsPath: Buffer.isBuffer(hostAgents) ? agentsTarget : null, agentsBackupPath,

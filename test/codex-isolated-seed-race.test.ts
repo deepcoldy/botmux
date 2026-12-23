@@ -1,11 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import * as atomicWrite from '../src/utils/atomic-write.js';
 const boundary = { beforeWrite: undefined as undefined | ((path: string) => void) };
-import { resyncIsolatedCodexConfig, seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import { CODEX_AGENTS_SEED_MARKER_FILE, resyncIsolatedCodexConfig, seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -145,5 +146,536 @@ it.each(['in-place', 'atomic-replace'] as const)(
     seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
     expect(readFileSync(baseTarget, 'utf8')).toBe('manual late base');
     expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+    expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
   },
 );
+
+it('recovers missing AGENTS.override.md on the next cold start after a transient EIO during first provisioning', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-recover-eio-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let injected = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!injected && basename(args[0]).startsWith('.AGENTS.override.md.')) {
+      injected = true;
+      const err = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+      throw err;
+    }
+    return realWrite(...args);
+  });
+
+  expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+  expect(injected).toBe(true);
+  expect(readFileSync(join(codex, 'config.toml'), 'utf8')).toBe('model = "host"\n');
+  expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('host base\n');
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(readdirSync(codex).some(name => name.endsWith('.seed'))).toBe(false);
+  expect(existsSync(markerPath)).toBe(true);
+  if (process.platform !== 'win32') {
+    expect(lstatSync(markerPath).mode & 0o777).toBe(0o600);
+  }
+
+  // Next cold start recovers the missing override and clears the marker.
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override\n');
+  if (process.platform !== 'win32') {
+    expect(lstatSync(join(codex, 'AGENTS.override.md')).mode & 0o777).toBe(0o600);
+  }
+  expect(existsSync(markerPath)).toBe(false);
+
+  // Subsequent cold starts do not overwrite after recovery completes.
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override v2\n');
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override\n');
+});
+
+it('recovers when host AGENTS.override.md was temporarily unreadable on first provisioning', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-recover-unreadable-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  const hostOverride = join(host, 'AGENTS.override.md');
+  // Dangling symlink yields host_agents_unreadable without requiring non-root chmod.
+  symlinkSync('missing-target', hostOverride);
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('host base\n');
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(markerPath)).toBe(true);
+
+  rmSync(hostOverride);
+  writeFileSync(hostOverride, 'host override restored\n');
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override restored\n');
+  expect(existsSync(markerPath)).toBe(false);
+});
+
+it.each(['edit', 'delete', 'symlink'] as const)(
+  'treats manual %s of AGENTS.md before recovery as a customization barrier and clears the marker',
+  mutation => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-seed-barrier-'));
+    roots.push(root);
+    const hostHome = join(root, 'host');
+    const host = join(hostHome, '.codex');
+    mkdirSync(host, { recursive: true });
+    writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+    writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+    writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+    const botHome = join(root, 'bot');
+    const codex = join(botHome, 'codex');
+    const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+    const baseTarget = join(codex, 'AGENTS.md');
+
+    const realWrite = atomicWrite.atomicWriteFileSync;
+    let injected = false;
+    vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+      if (!injected && basename(args[0]).startsWith('.AGENTS.override.md.')) {
+        injected = true;
+        throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      }
+      return realWrite(...args);
+    });
+    expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+    expect(existsSync(markerPath)).toBe(true);
+
+    if (mutation === 'edit') {
+      writeFileSync(baseTarget, 'operator custom base\n');
+    } else if (mutation === 'delete') {
+      rmSync(baseTarget);
+    } else {
+      rmSync(baseTarget);
+      const external = join(root, 'external-base.md');
+      writeFileSync(external, 'linked base\n');
+      symlinkSync(external, baseTarget);
+    }
+
+    seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+    expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+    expect(existsSync(markerPath)).toBe(false);
+  },
+);
+
+it.each(['corrupt', 'symlink', 'dir'] as const)(
+  'fails closed when the pending seed marker is %s without auto-seeding or deleting non-regular entries',
+  kind => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-seed-marker-bad-'));
+    roots.push(root);
+    const hostHome = join(root, 'host');
+    const host = join(hostHome, '.codex');
+    mkdirSync(host, { recursive: true });
+    writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+    writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+    writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+    const botHome = join(root, 'bot');
+    const codex = join(botHome, 'codex');
+    mkdirSync(codex, { recursive: true, mode: 0o700 });
+    writeFileSync(join(codex, 'config.toml'), 'model = "host"\n', { mode: 0o600 });
+    writeFileSync(join(codex, 'AGENTS.md'), 'host base\n', { mode: 0o600 });
+    const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+    const victim = join(root, 'victim.json');
+    if (kind === 'corrupt') {
+      writeFileSync(markerPath, '{not valid json', { mode: 0o600 });
+    } else if (kind === 'symlink') {
+      writeFileSync(victim, JSON.stringify({ version: 1, baseSha256: null, overrideSha256: null }));
+      symlinkSync(victim, markerPath);
+    } else {
+      mkdirSync(markerPath);
+    }
+
+    const logs: string[] = [];
+    seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log: m => logs.push(m) });
+    expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+    expect(logs.some(m => m.includes('WARN'))).toBe(true);
+    if (kind === 'symlink') {
+      expect(lstatSync(markerPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(victim)).toBe(true);
+    } else if (kind === 'dir') {
+      expect(lstatSync(markerPath).isDirectory()).toBe(true);
+    }
+  },
+);
+
+if (process.platform !== 'win32') {
+  it('fails closed on a FIFO pending seed marker without blocking or unlinking it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-seed-marker-fifo-'));
+    roots.push(root);
+    const hostHome = join(root, 'host');
+    const host = join(hostHome, '.codex');
+    mkdirSync(host, { recursive: true });
+    writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+    writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+    const botHome = join(root, 'bot');
+    const codex = join(botHome, 'codex');
+    mkdirSync(codex, { recursive: true, mode: 0o700 });
+    writeFileSync(join(codex, 'config.toml'), 'model = "host"\n', { mode: 0o600 });
+    const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+    execFileSync('mkfifo', [markerPath]);
+
+    seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+    expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+    expect(lstatSync(markerPath).isFIFO()).toBe(true);
+  });
+}
+
+it('clears a pending seed marker after explicit resyncIsolatedCodexConfig succeeds and never backfills legacy bots without a marker', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-resync-legacy-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  const hostConfigPath = join(host, 'config.toml');
+  const hostAgentsPath = join(host, 'AGENTS.md');
+  const hostAgentsOverridePath = join(host, 'AGENTS.override.md');
+  writeFileSync(hostConfigPath, 'model = "host"\n');
+  writeFileSync(hostAgentsPath, 'host base\n');
+  writeFileSync(hostAgentsOverridePath, 'host override\n');
+
+  // Legacy bot with config + AGENTS.md and no marker is never backfilled.
+  const legacyBotHome = join(root, 'legacy-bot');
+  mkdirSync(join(legacyBotHome, 'codex'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(legacyBotHome, 'codex', 'config.toml'), 'model = "host"\n', { mode: 0o600 });
+  writeFileSync(join(legacyBotHome, 'codex', 'AGENTS.md'), 'host base\n', { mode: 0o600 });
+  seedIsolatedCodexHome({ botHome: legacyBotHome, hostHome, mode: 'isolated', log() {} });
+  expect(existsSync(join(legacyBotHome, 'codex', 'AGENTS.override.md'))).toBe(false);
+
+  // Bot with a pending marker: explicit resync clears the marker.
+  const botHome = join(root, 'pending-bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let injected = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!injected && basename(args[0]).startsWith('.AGENTS.override.md.')) {
+      injected = true;
+      throw Object.assign(new Error('EIO'), { code: 'EIO' });
+    }
+    return realWrite(...args);
+  });
+  expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+  expect(existsSync(markerPath)).toBe(true);
+  vi.restoreAllMocks();
+
+  const resyncResult = resyncIsolatedCodexConfig({
+    botHome,
+    hostConfigPath,
+    hostAgentsPath,
+    hostAgentsOverridePath,
+    expectedHostAgents: true,
+    expectedHostAgentsOverride: true,
+  });
+  expect(resyncResult.ok).toBe(true);
+  expect(existsSync(markerPath)).toBe(false);
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override\n');
+});
+
+it('still recovers AGENTS.override.md when marker promotion fails after AGENTS.md is linked', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-postlink-fail-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let markerWrites = 0;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (basename(args[0]) === CODEX_AGENTS_SEED_MARKER_FILE) {
+      markerWrites += 1;
+      // Call 1 = initial marker, Call 2 = base staging (before link),
+      // Call 3 = base seeded promotion (right after linkSync). Fail Call 3.
+      if (markerWrites === 3) {
+        throw Object.assign(new Error('EIO on marker promote'), { code: 'EIO' });
+      }
+    }
+    return realWrite(...args);
+  });
+
+  expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+  expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('host base\n');
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(markerPath)).toBe(true);
+  vi.restoreAllMocks();
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override\n');
+  expect(existsSync(markerPath)).toBe(false);
+});
+
+it('does not resurrect the pending marker when a legacy resync clears it mid-seed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-legacy-resync-race-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  const hostConfigPath = join(host, 'config.toml');
+  const hostAgentsPath = join(host, 'AGENTS.md');
+  const hostAgentsOverridePath = join(host, 'AGENTS.override.md');
+  writeFileSync(hostConfigPath, 'model = "host"\n');
+  writeFileSync(hostAgentsPath, 'host base\n');
+  symlinkSync('missing-target', hostAgentsOverridePath);
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let markerWrites = 0;
+  let interleaved = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!interleaved && basename(args[0]) === CODEX_AGENTS_SEED_MARKER_FILE) {
+      markerWrites += 1;
+      // Right before promoting base to 'seeded', a legacy resync (no override
+      // confirmation) completes with identical base bytes and clears the marker.
+      if (markerWrites === 3) {
+        interleaved = true;
+        expect(resyncIsolatedCodexConfig({
+          botHome,
+          hostConfigPath,
+          hostAgentsPath,
+          expectedHostAgents: true,
+        })).toMatchObject({ ok: true });
+        expect(existsSync(markerPath)).toBe(false);
+      }
+    }
+    return realWrite(...args);
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(interleaved).toBe(true);
+  expect(existsSync(markerPath)).toBe(false);
+
+  // Even after host override becomes readable, a later cold start must not install it.
+  rmSync(hostAgentsOverridePath);
+  writeFileSync(hostAgentsOverridePath, 'host override later\n');
+  vi.restoreAllMocks();
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+});
+
+it('does not re-seed instructions on late config.toml arrival after the operator deleted the seeded base', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-late-config-barrier-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  // Host initially has instructions but NO config.toml.
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let injected = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!injected && basename(args[0]).startsWith('.AGENTS.override.md.')) {
+      injected = true;
+      throw Object.assign(new Error('EIO'), { code: 'EIO' });
+    }
+    return realWrite(...args);
+  });
+  expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+  vi.restoreAllMocks();
+
+  // Operator deletes AGENTS.md before the next cold start.
+  rmSync(join(codex, 'AGENTS.md'));
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+
+  // Later host adds config.toml: config is seeded, but deleted instructions stay gone.
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'config.toml'), 'utf8')).toBe('model = "host"\n');
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
+});
+
+it('recovers instructions on the next cold start after a config.toml write failure during first provisioning', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-config-eio-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let injected = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!injected && basename(args[0]) === 'config.toml') {
+      injected = true;
+      throw Object.assign(new Error('EIO on config'), { code: 'EIO' });
+    }
+    return realWrite(...args);
+  });
+  expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+  vi.restoreAllMocks();
+
+  // Even if a fallback path creates config.toml before the next cold start,
+  // the pending marker still recovers both instruction files.
+  writeFileSync(join(codex, 'config.toml'), '[mcp_servers.botmux]\n', { mode: 0o600 });
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('host base\n');
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override\n');
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
+});
+
+it('recovers instructions after a config.toml write failure on an already-created codex dir', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-existing-dir-cfg-eio-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  mkdirSync(codex, { recursive: true, mode: 0o700 });
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let injected = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!injected && basename(args[0]) === 'config.toml') {
+      injected = true;
+      throw Object.assign(new Error('EIO on config'), { code: 'EIO' });
+    }
+    return realWrite(...args);
+  });
+  expect(() => seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} })).toThrow(/EIO/);
+  vi.restoreAllMocks();
+
+  writeFileSync(join(codex, 'config.toml'), '[mcp_servers.botmux]\n', { mode: 0o600 });
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('host base\n');
+  expect(readFileSync(join(codex, 'AGENTS.override.md'), 'utf8')).toBe('host override\n');
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
+});
+
+it('does not install host override when a legacy resync clears the marker during config.toml write', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-resync-during-cfg-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  const hostConfigPath = join(host, 'config.toml');
+  const hostAgentsPath = join(host, 'AGENTS.md');
+  writeFileSync(hostConfigPath, 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let interleaved = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!interleaved && basename(args[0]) === 'config.toml') {
+      interleaved = true;
+      expect(resyncIsolatedCodexConfig({
+        botHome,
+        hostConfigPath,
+        hostAgentsPath,
+        expectedHostAgents: false,
+      })).toMatchObject({ ok: true });
+    }
+    return realWrite(...args);
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(interleaved).toBe(true);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
+});
+
+it('does not shadow AGENTS.md edited while the override staging marker is being written', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-edit-during-marker-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'model = "host"\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let markerWrites = 0;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    const result = realWrite(...args);
+    if (basename(args[0]) === CODEX_AGENTS_SEED_MARKER_FILE) {
+      markerWrites += 1;
+      // Call 1 = initial, 2 = base staging, 3 = base seeded, 4 = override staging.
+      // Operator edits AGENTS.md during Call 4 before linkSync(AGENTS.override.md).
+      if (markerWrites === 4) {
+        writeFileSync(join(codex, 'AGENTS.md'), 'operator edited base\n');
+      }
+    }
+    return result;
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(markerWrites).toBe(4);
+  expect(readFileSync(join(codex, 'AGENTS.md'), 'utf8')).toBe('operator edited base\n');
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
+});
+
+it('refuses to overwrite a settled marker even from a stale attempt with the same attemptId', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-seed-settled-race-'));
+  roots.push(root);
+  const hostHome = join(root, 'host');
+  const host = join(hostHome, '.codex');
+  mkdirSync(host, { recursive: true });
+  writeFileSync(join(host, 'AGENTS.md'), 'host base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'host override\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+  const markerPath = join(codex, CODEX_AGENTS_SEED_MARKER_FILE);
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let interleaved = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!interleaved && basename(args[0]).startsWith('.AGENTS.md.')) {
+      interleaved = true;
+      const existing = JSON.parse(readFileSync(markerPath, 'utf8'));
+      writeFileSync(markerPath, `${JSON.stringify({
+        version: 1,
+        attemptId: existing.attemptId,
+        settled: true,
+        base: { state: 'none' },
+        override: { state: 'none' },
+      })}\n`);
+    }
+    return realWrite(...args);
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome, mode: 'isolated', log() {} });
+  expect(interleaved).toBe(true);
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(JSON.parse(readFileSync(markerPath, 'utf8')).settled).toBe(true);
+});
