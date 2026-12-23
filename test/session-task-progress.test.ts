@@ -945,10 +945,14 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
         claudeNotice({ agentId: "ag-1", timestamp: null, result: "gen2-new-result" }),
       );
       const turnStart = Date.parse(at("00:04:30.000"));
-      const children = readSessionTaskProgress({
-        cliId: "claude-code" as const, sessionId, cwd: "/repo", turnStartedAtMs: turnStart,
+      const readAt = (boundary: number) => readSessionTaskProgress({
+        cliId: "claude-code" as const, sessionId, cwd: "/repo", turnStartedAtMs: boundary,
       }).children.map(child => `${child.id}:${child.state}`);
-      expect(children).toContain("tu-agent:done");
+      // 本轮边界（恢复发生在轮内）：fail-open 保留。
+      expect(readAt(turnStart)).toContain("tu-agent:done");
+      // 下一轮边界：该无时间戳结算已锚到本代恢复时刻 00:05，早于下一轮开始，应被过滤，
+      // 不能因为时间未知就永久留在后续每一轮卡片里。
+      expect(readAt(Date.parse(at("00:10:00.000")))).not.toContain("tu-agent:done");
     } finally {
       if (previous === undefined) delete process.env.HOME;
       else process.env.HOME = previous;

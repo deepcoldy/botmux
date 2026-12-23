@@ -488,6 +488,32 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     expect(texts()).toEqual(['A:in_progress']);
     expect(texts(turn2)).toEqual(['A:in_progress']);
   });
+
+  it('does not reuse an old Task completion after a later TodoWrite reopens the same step', () => {
+    // A 先由 TaskUpdate 完成（-8s），随后 TodoWrite 在边界前把它重开为 in_progress（-7s），
+    // 本轮边界后的快照再次把它写成 completed（+1s）。这次完成属于本轮，不能沿用旧 Task 时刻。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, todos(['A', 'in_progress']));
+    append(1_000, todos(['A', 'completed']));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
+
+  it('matches Task subject to cleaned TodoWrite text when falling back to Task completion time', () => {
+    // Task* 保存原始 subject（多空格），快照文本经 trim/折叠空白；跨来源回退必须用同一清洗键。
+    append(-9_000, taskCreate('c1', '  build   project  '), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, todos(['  build   project  ', 'completed'], ['B', 'pending']));
+    expect(texts(turn2)).toEqual(['B:pending']);
+  });
+
+  it('matches Task subject to truncated TodoWrite text for names over 120 chars', () => {
+    const long = 'x'.repeat(130);
+    append(-9_000, taskCreate('c1', long), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(1_000, todos([long, 'completed'], ['B', 'pending']));
+    expect(texts(turn2)).toEqual(['B:pending']);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {

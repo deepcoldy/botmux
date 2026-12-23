@@ -246,6 +246,9 @@ export interface TodoFoldState {
   snapshotCompletedAtMs?: Array<number | undefined>;
   /** Claude：latestSnapshot 写下之后用户停止了那一轮的时刻；下一份快照重新列出的就不算放弃。 */
   snapshotAbandonedAtMs?: number;
+  /** Claude：清洗后文本 -> 最近一次在 TodoWrite 快照里以未完成状态出现的时刻。
+   *  用于判定 Task* 的旧完成时刻是否已被之后的快照重开作废。 */
+  snapshotReopenAtMs?: Map<string, number>;
   claudeTasks?: ClaudeTaskState;
   /** Claude / Qoder 顺序号：同时存在 TodoWrite/plan 与 TaskCreate/TaskUpdate 时取较新者。 */
   seq?: number;
@@ -261,6 +264,7 @@ export function newTodoFoldState(kind: TodoDialect): TodoFoldState {
       ? { tasks: new Map(), pendingCreate: new Map(), sawAnyTask: false }
       : undefined,
     ...(kind === 'claude' || kind === 'qoder' ? { seq: 0, latestSnapshotSeq: 0, latestTaskSeq: 0 } : {}),
+    ...(kind === 'claude' ? { snapshotReopenAtMs: new Map<string, number>() } : {}),
   };
 }
 
@@ -273,10 +277,18 @@ function snapshotCompletionTimes(state: TodoFoldState, snap: OpenTodos, atMs: nu
     if (item.status !== 'completed') return;
     earlier.set(item.text, [...(earlier.get(item.text) ?? []), state.snapshotCompletedAtMs?.[i]]);
   });
+  // Task* 侧文本是未清洗的原始 subject，键必须与快照清洗后的 item.text 对齐
+  // （trim/折叠空白/120 字截断），否则跨来源匹配会失效。
   const taskTimes = new Map<string, number[]>();
+  const reopenAt = state.snapshotReopenAtMs;
   for (const task of state.claudeTasks?.tasks.values() ?? []) {
     if (task.status !== 'completed' || task.completedAtMs === undefined) continue;
-    taskTimes.set(task.text, [...(taskTimes.get(task.text) ?? []), task.completedAtMs]);
+    const key = cleanTodoText(task.text);
+    // 若该完成之后已有快照把同名项重新写成未完成（重开），旧完成时刻不再代表本次完成，
+    // 不能回退给之后再次 completed 的快照。
+    const reopenedAt = reopenAt?.get(key);
+    if (reopenedAt !== undefined && task.completedAtMs <= reopenedAt) continue;
+    taskTimes.set(key, [...(taskTimes.get(key) ?? []), task.completedAtMs]);
   }
   return snap.items.map(item => {
     if (item.status !== 'completed') return undefined;
@@ -304,10 +316,20 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
     state.seq = seq;
     const snap = todoSnapshotFromEntry(entry, 'claude');
     if (snap) {
+      const snapAtMs = eventTimeMs(entry);
       state.snapshotAbandonedAtMs = undefined;
-      state.snapshotCompletedAtMs = snapshotCompletionTimes(state, snap, eventTimeMs(entry));
+      state.snapshotCompletedAtMs = snapshotCompletionTimes(state, snap, snapAtMs);
       state.latestSnapshot = snap;
       state.latestSnapshotSeq = seq;
+      // 记录本次快照里未完成项的重开时刻（仅在有时间戳时可与 Task 完成时刻比较），
+      // 供后续快照的跨来源回退判定旧完成是否已作废。
+      if (snapAtMs !== undefined) {
+        for (const item of snap.items) {
+          if (item.status === 'completed') continue;
+          const prev = state.snapshotReopenAtMs?.get(item.text);
+          if (prev === undefined || snapAtMs > prev) state.snapshotReopenAtMs?.set(item.text, snapAtMs);
+        }
+      }
     }
     if (state.claudeTasks && foldClaudeTaskEntry(state.claudeTasks, entry)) state.latestTaskSeq = seq;
     if (isClaudeUserInterruptEvent(entry)) abandonUnfinished(state, eventTimeMs(entry));
