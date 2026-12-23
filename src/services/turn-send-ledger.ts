@@ -774,7 +774,7 @@ export class TurnSendLedger {
     key: TurnSendLedgerKey,
     kind: TurnSendKind,
     renderedContent: string,
-    dispatch: (providerUuid?: string) => Promise<string>,
+    dispatch: (providerUuid?: string, context?: { reusedPublication: boolean }) => Promise<string>,
     options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput; scheduleResultEventAtMs?: number } = {},
   ): Promise<TurnSendLedgerResult> {
     if (options.scheduleResultEventAtMs !== undefined
@@ -939,7 +939,7 @@ export class TurnSendLedger {
       }
       const sentAtMs = record.publication?.startedAtMs ?? Date.now();
       let messageId: string;
-      try { messageId = await dispatch(providerUuid); }
+      try { messageId = await dispatch(providerUuid, { reusedPublication: !!publication }); }
       catch (error) {
         if (record.publication && options.noSideEffect?.(error)) {
           // A rejection proves this call had no effect, not that an earlier

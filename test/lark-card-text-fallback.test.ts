@@ -6,8 +6,11 @@ import {
   buildCardRejectedPlainTextFallback,
   cardAttemptFailureMayHaveCommitted,
   deriveCardTextFallbackUuid,
+  hasPriorUncertainCardAttempt,
+  isDefiniteInvalidUserResourceError,
   isLarkCardContentRejectionForTextFallback,
   isNonRetryableReplyCardContentError,
+  markErrorWithPriorUncertainCardAttempt,
 } from '../src/im/lark/card-text-fallback.js';
 import {
   __testOnly_resetLarkGate,
@@ -115,6 +118,59 @@ describe('card-text-fallback: error discrimination', () => {
     expect(cardAttemptFailureMayHaveCommitted({ response: { status: 400, data: { code: 230025 } } })).toBe(false);
     expect(cardAttemptFailureMayHaveCommitted({ response: { status: 400, data: { code: 230028 } } })).toBe(false);
     expect(cardAttemptFailureMayHaveCommitted(new LocalAddressOutboundError())).toBe(false);
+  });
+
+  it('rejects HTTP 5xx, 429, 408, 401/403, and network errors even when carrying code 230099 or 230025 (zero-retry gate safe)', async () => {
+    const http500Card230099 = {
+      isAxiosError: true,
+      response: { status: 500, data: { code: 230099, msg: 'internal card error' } },
+    };
+    const gateErrZeroRetry = await executeWithLarkGate('cli_zero_retry_500', 'replyMessage', async () => {
+      throw http500Card230099;
+    }, { retryMaxAttempts: 0 }).catch(err => err);
+    expect(isLarkCardContentRejectionForTextFallback(gateErrZeroRetry)).toBe(false);
+    expect(isNonRetryableReplyCardContentError(gateErrZeroRetry)).toBe(false);
+    expect(cardAttemptFailureMayHaveCommitted(gateErrZeroRetry)).toBe(true);
+
+    const http502Card230025 = { response: { status: 502, data: { code: 230025, msg: 'bad gateway' } } };
+    expect(isNonRetryableReplyCardContentError(http502Card230025)).toBe(false);
+    expect(cardAttemptFailureMayHaveCommitted(http502Card230025)).toBe(true);
+
+    const http500RateCode = { isAxiosError: true, response: { status: 500, data: { code: 230020 } } };
+    expect(cardAttemptFailureMayHaveCommitted(http500RateCode)).toBe(true);
+    const http500AuditCode = { isAxiosError: true, response: { status: 500, data: { code: 230028 } } };
+    expect(cardAttemptFailureMayHaveCommitted(http500AuditCode)).toBe(true);
+
+    const http429Card230099 = {
+      isAxiosError: true,
+      response: { status: 429, data: { code: 230099, msg: 'rate limited' } },
+    };
+    expect(isLarkCardContentRejectionForTextFallback(http429Card230099)).toBe(false);
+    expect(isNonRetryableReplyCardContentError(http429Card230099)).toBe(false);
+    // Pure HTTP 429 with no prior uncertain attempt is still a definite pre-commit throttle.
+    expect(cardAttemptFailureMayHaveCommitted(http429Card230099)).toBe(false);
+
+    const http408Card230099 = { isAxiosError: true, response: { status: 408, data: { code: 230099 } } };
+    expect(isLarkCardContentRejectionForTextFallback(http408Card230099)).toBe(false);
+    expect(cardAttemptFailureMayHaveCommitted(http408Card230099)).toBe(true);
+
+    const networkErrWith230099Text = { isAxiosError: true, code: 'ETIMEDOUT', message: 'timeout (code: 230099)' };
+    expect(isLarkCardContentRejectionForTextFallback(networkErrWith230099Text)).toBe(false);
+    expect(isNonRetryableReplyCardContentError(networkErrWith230099Text)).toBe(false);
+    expect(cardAttemptFailureMayHaveCommitted(networkErrWith230099Text)).toBe(true);
+
+    const http500InvalidUser = { isAxiosError: true, response: { status: 500, data: { code: 99992361 } } };
+    expect(isDefiniteInvalidUserResourceError(http500InvalidUser)).toBe(false);
+    expect(isDefiniteInvalidUserResourceError({ response: { status: 400, data: { code: 99992361 } } })).toBe(true);
+
+    // Marking a clean 230099 with a prior uncertain card attempt (e.g. unified internal retry) blocks fallback.
+    const cleanAfterTimeout = { response: { status: 400, data: { code: 230099, msg: 'card rejected' } } };
+    expect(isLarkCardContentRejectionForTextFallback(cleanAfterTimeout)).toBe(true);
+    markErrorWithPriorUncertainCardAttempt(cleanAfterTimeout);
+    expect(hasPriorUncertainCardAttempt(cleanAfterTimeout)).toBe(true);
+    expect(isLarkCardContentRejectionForTextFallback(cleanAfterTimeout)).toBe(false);
+    expect(isNonRetryableReplyCardContentError(cleanAfterTimeout)).toBe(false);
+    expect(cardAttemptFailureMayHaveCommitted(cleanAfterTimeout)).toBe(true);
   });
 });
 

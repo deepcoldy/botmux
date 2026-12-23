@@ -25,7 +25,11 @@ import { localeForBot, t as tr } from '../i18n/index.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
 import { localAddressContextForBot, replayVettedBody } from '../im/lark/local-address-context.js';
 import { isLarkContentAuditError } from '../im/lark/content-audit.js';
-import { isNonRetryableReplyCardContentError } from '../im/lark/card-text-fallback.js';
+import {
+  cardAttemptFailureMayHaveCommitted,
+  isNonRetryableReplyCardContentError,
+  markErrorWithPriorUncertainCardAttempt,
+} from '../im/lark/card-text-fallback.js';
 import { sendWithContentAuditRedaction } from '../im/lark/content-audit-redaction.js';
 import { logger } from '../utils/logger.js';
 import { getAskSnapshot, invalidateReplyCardAsks } from './ask-broker.js';
@@ -528,6 +532,7 @@ export async function updateTurnReplyCard(
       return messageId;
     },
   } satisfies import('../services/turn-reply-card.js').TurnReplyCardTransport;
+  let hadUncertainPriorAttempt = false;
   for (let attempt = 0; ; attempt++) {
     try {
       // A model card already accepted for this turn keeps its own link fields
@@ -556,6 +561,15 @@ export async function updateTurnReplyCard(
     catch (error) {
       publication({ status: 'unavailable', reason: 'delivery_unknown' },
         acknowledged.size ? 'partial' : 'unknown', 'delivery_unknown');
+      // Propagate any earlier uncertain attempt inside this internal retry loop
+      // onto the thrown error so outer callers never mistake a subsequent clean
+      // 230099 for a side-effect-free refusal and switch to a different UUID.
+      if (hadUncertainPriorAttempt) {
+        markErrorWithPriorUncertainCardAttempt(error);
+      }
+      if (cardAttemptFailureMayHaveCommitted(error)) {
+        hadUncertainPriorAttempt = true;
+      }
       // 内容安全审计拒收、本机跳转地址拒发以及确定的卡片内容拒收（230099/230025）都是确定性的，原样重试无用。
       if (attempt >= 2 || error instanceof MessageWithdrawnError || isLarkContentAuditError(error)
         || error instanceof LocalAddressOutboundError || isNonRetryableReplyCardContentError(error)

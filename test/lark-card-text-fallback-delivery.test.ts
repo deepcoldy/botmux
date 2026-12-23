@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, promises as fsp, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { config } from '../src/config.js';
@@ -151,17 +151,49 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 import {
   initWorkerPool,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
+  __testOnly_deliverFinalOutputWithOutputControl as deliverFinalOutputWithOutputControl,
 } from '../src/core/worker-pool.js';
 import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
+import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
 
 let turnCounter = 0;
 
-async function flushMicrotasks(rounds = 16): Promise<void> {
+/** Yield both JS microtasks and real libuv I/O turns (never faked by Vitest or
+ *  Bun fake timers) so async `withFileLock` / `fsp` calls settle before the
+ *  next fake-clock tick. */
+async function flushAsyncWork(rounds = 4): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await Promise.resolve();
+    await fsp.access(config.session.dataDir).catch(() => {});
+    await Promise.resolve();
   }
+}
+
+async function pumpUntilSettled<T>(
+  promise: Promise<T>,
+  options: { stepMs?: number; maxSteps?: number } = {},
+): Promise<T> {
+  let done = false;
+  void promise.then(() => { done = true; }, () => { done = true; });
+  const stepMs = options.stepMs ?? 1_000;
+  const getTimerCount = typeof (vi as { getTimerCount?: () => number }).getTimerCount === 'function'
+    ? () => (vi as { getTimerCount: () => number }).getTimerCount()
+    : undefined;
+  let virtualSteps = 0;
+  for (let iter = 0; iter < 5_000 && !done; iter++) {
+    await Promise.race([promise, flushAsyncWork(6)]);
+    if (done) break;
+    if (!getTimerCount || getTimerCount() > 0) {
+      await vi.advanceTimersByTimeAsync(stepMs);
+      virtualSteps += 1;
+    }
+  }
+  if (!done) {
+    throw new Error(`pumpUntilSettled did not settle (virtualSteps=${virtualSteps}, timers=${getTimerCount?.() ?? 'unknown'})`);
+  }
+  return promise;
 }
 
 function makeDs(overrides: Partial<DaemonSession> & { sessionOverrides?: Partial<DaemonSession['session']> } = {}): DaemonSession {
@@ -211,27 +243,15 @@ function makeFinalMsg(overrides: Partial<Extract<WorkerToDaemon, { type: 'final_
 }
 
 /** Drive fake timers until `deliverFinalOutput` invokes its completion callback,
- *  using pure microtask flushes + fake timer steps (never `setTimeout` under
- *  fake timers, which Bun intercepts at the runtime timer queue). */
+ *  flushing real libuv I/O + microtasks between fake timer steps. */
 async function deliverAndWait(
   invoke: (onComplete: (owned: boolean, messageId?: string) => void) => void,
   options: { stepMs?: number; maxSteps?: number } = {},
 ): Promise<{ owned: boolean; messageId?: string }> {
-  let result: { owned: boolean; messageId?: string } | undefined;
   const settled = new Promise<{ owned: boolean; messageId?: string }>(resolve => {
-    invoke((owned, messageId) => {
-      result = { owned, messageId };
-      resolve(result);
-    });
+    invoke((owned, messageId) => resolve({ owned, messageId }));
   });
-  const stepMs = options.stepMs ?? 5_000;
-  const maxSteps = options.maxSteps ?? 12;
-  await flushMicrotasks();
-  for (let i = 0; i < maxSteps && !result; i++) {
-    await vi.advanceTimersByTimeAsync(stepMs);
-    await flushMicrotasks();
-  }
-  return settled;
+  return pumpUntilSettled(settled, options);
 }
 
 describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text fallback', () => {
@@ -255,6 +275,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
     __testOnly_resetLarkGate();
     rmSync(rootDataDir, { recursive: true, force: true });
     mkdirSync(rootDataDir, { recursive: true, mode: 0o700 });
+    await getSkillFeedbackStore(rootDataDir);
   });
 
   afterEach(async () => {
@@ -376,7 +397,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         { openId: 'ou_invalid_bot_12345', isBot: true },
       );
     });
-    await flushMicrotasks();
+    await flushAsyncWork();
 
     expect(outcome).toEqual({ owned: true, messageId: 'om_mentionless_plain' });
     expect(sessionReply).toHaveBeenCalledTimes(2);
@@ -518,6 +539,51 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
     expect(sessionReply.mock.calls[2][1]).toContain('Recovered after 429.');
   });
 
+  it('never downgrades or permanently rejects HTTP 500 carrying 230099 under zero-retry gate', async () => {
+    let call = 0;
+    const sessionReply = vi.fn(async () => {
+      call += 1;
+      return executeWithLarkGate('cli_zero_retry_500_delivery', 'replyMessage', async () => {
+        if (call === 1) {
+          throw { isAxiosError: true, response: { status: 500, data: { code: 230099, msg: 'internal' } } };
+        }
+        // Even if a later retry gets a clean 400/230099, the earlier 500 may already have committed.
+        throw { response: { status: 400, data: { code: 230099, msg: 'card rejected' } } };
+      }, { retryMaxAttempts: 0 });
+    });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+
+    const ds = makeDs();
+    const outcome = await deliverAndWait(onComplete => {
+      deliverFinalOutput(ds, makeFinalMsg({ content: 'Must not duplicate after 500+230099.' }), 't', 0, onComplete);
+    }, { stepMs: 5_000, maxSteps: 16 });
+
+    expect(outcome.owned).toBe(false);
+    expect(sessionReply.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(sessionReply.mock.calls.every(c => c[2] === 'interactive')).toBe(true);
+    const firstUuid = sessionReply.mock.calls[0][5].uuid;
+    expect(sessionReply.mock.calls.every(c => c[5].uuid === firstUuid)).toBe(true);
+    expect(ds.agentAttention).toBeUndefined();
+  });
+
+  it('treats HTTP 429 carrying 230099 as a retryable throttle (not immediate fallback or permanent rejection) and still falls back on a later clean 400/230099', async () => {
+    const sessionReply = vi.fn()
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 429, data: { code: 230099, msg: 'rate limited' } } })
+      .mockRejectedValueOnce({ response: { status: 400, data: { code: 230099, msg: 'card rejected' } } })
+      .mockResolvedValueOnce('om_after_429_230099_plain');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+
+    const ds = makeDs();
+    const outcome = await deliverAndWait(onComplete => {
+      deliverFinalOutput(ds, makeFinalMsg({ content: 'Recovered cleanly after 429+230099.' }), 't', 0, onComplete);
+    });
+
+    expect(outcome).toEqual({ owned: true, messageId: 'om_after_429_230099_plain' });
+    expect(sessionReply.mock.calls.map(c => c[2])).toEqual(['interactive', 'interactive', 'text']);
+    expect(sessionReply.mock.calls[1][5].uuid).toBe(sessionReply.mock.calls[0][5].uuid);
+    expect(sessionReply.mock.calls[2][1]).toContain('Recovered cleanly after 429+230099.');
+  });
+
   it('records plain-text fallback delivery without attaching interactive feedback controls or effort target', async () => {
     const sessionReply = vi.fn()
       .mockRejectedValueOnce({ response: { status: 400, data: { code: 230099, msg: 'card rejected' } } })
@@ -653,6 +719,90 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
       expect(saved?.finalCard).toBeUndefined();
       expect(saved?.externalFinal).toBeFalsy();
     });
+
+    it('preserves uncertainty when unified internal retry sees timeout followed by clean 230099 (default config)', async () => {
+      let call = 0;
+      const sessionReply = vi.fn(async () => {
+        call += 1;
+        if (call === 1) {
+          throw { isAxiosError: true, code: 'ETIMEDOUT', message: 'timeout of 10000ms exceeded' };
+        }
+        throw { response: { status: 400, data: { code: 230099, msg: 'card rejected' } } };
+      });
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+
+      const ds = makeDs({ sessionOverrides: { sessionId: 'sid-uni-timeout-230099' } });
+      const outcome = await deliverAndWait(onComplete => {
+        deliverFinalOutput(ds, makeFinalMsg({ sessionId: 'sid-uni-timeout-230099', turnId: 'om_uni_to', content: 'Must not downgrade after unified timeout.' }), 't', 0, onComplete);
+      }, { stepMs: 2_500, maxSteps: 30 });
+
+      expect(outcome.owned).toBe(false);
+      expect(sessionReply.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(sessionReply.mock.calls.every(c => c[2] === 'interactive')).toBe(true);
+      const firstUuid = sessionReply.mock.calls[0][5].uuid;
+      expect(sessionReply.mock.calls.every(c => c[5].uuid === firstUuid)).toBe(true);
+      expect(ds.agentAttention).toBeUndefined();
+    });
+
+    it('still allows unified plain-text fallback when internal retry sees pure 429 followed by clean 230099', async () => {
+      const sessionReply = vi.fn()
+        .mockRejectedValueOnce({ isAxiosError: true, response: { status: 429, data: { code: 99991400, msg: 'rate limited' } } })
+        .mockRejectedValueOnce({ response: { status: 400, data: { code: 230099, msg: 'card rejected' } } })
+        .mockResolvedValueOnce('om_uni_after_429_plain');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+
+      const ds = makeDs({ sessionOverrides: { sessionId: 'sid-uni-429-230099' } });
+      const outcome = await deliverAndWait(onComplete => {
+        deliverFinalOutput(ds, makeFinalMsg({ sessionId: 'sid-uni-429-230099', turnId: 'om_uni_429', content: 'Unified answer after 429.' }), 't', 0, onComplete);
+      }, { stepMs: 1_000, maxSteps: 12 });
+
+      expect(outcome).toEqual({ owned: true, messageId: 'om_uni_after_429_plain' });
+      expect(sessionReply.mock.calls.map(c => c[2])).toEqual(['interactive', 'interactive', 'text']);
+      expect(sessionReply.mock.calls[2][1]).toContain('Unified answer after 429.');
+    });
+
+    it('does NOT send automatic bridge prose B as plain text when authoritative explicit final A was rejected with 230099', async () => {
+      const store = new TurnReplyCardStore(config.session.dataDir);
+      const key = { larkAppId: 'cli_test', sessionId: 'sid-uni-explicit', turnId: 'om_uni_exp' };
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_group_chat', rootId: 'om_root_topic' });
+      await expect(store.update(key, {
+        kind: 'final',
+        text: 'Authoritative explicit final A.',
+        card: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'Authoritative explicit final A.' }] } }),
+        source: 'explicit',
+      }, {
+        render: record => buildTurnReplyCard(record, { locale: 'zh', showProcess: true, canStop: false }),
+        send: async () => { throw { response: { status: 400, data: { code: 230099, msg: 'explicit card rejected' } } }; },
+        patch: async () => {},
+        beforeEffect: () => {},
+        isWithdrawn: () => false,
+      })).rejects.toMatchObject({ response: { data: { code: 230099 } } });
+
+      const sessionReply = vi.fn(async (_root: string, _body: string, kind: string) => {
+        if (kind === 'interactive') {
+          throw { response: { status: 400, data: { code: 230099, msg: 'explicit card still rejected' } } };
+        }
+        return 'om_notice_only';
+      });
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+
+      const ds = makeDs({ sessionOverrides: { sessionId: 'sid-uni-explicit' } });
+      await deliverAndWait(onComplete => {
+        deliverFinalOutput(
+          ds,
+          makeFinalMsg({ sessionId: 'sid-uni-explicit', turnId: 'om_uni_exp', content: 'Automatic bridge B must not replace A.' }),
+          't',
+          0,
+          onComplete,
+        );
+      });
+
+      const sentTexts = sessionReply.mock.calls.filter(c => c[2] === 'text').map(c => String(c[1]));
+      expect(sentTexts.every(body => !body.includes('Automatic bridge B must not replace A.'))).toBe(true);
+      const saved = store.read(key);
+      expect(saved?.finalSource).toBe('explicit');
+      expect(saved?.finalText).toBe('Authoritative explicit final A.');
+    });
   });
 
   describe('adversarial probes: lost ACK, mid-flight intervention, crash recovery', () => {
@@ -718,6 +868,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
       const dir = mkdtempSync(join(tmpdir(), 'handoff-fallback-crash-'));
       const prevDir = config.session.dataDir;
       (config.session as any).dataDir = dir;
+      await getSkillFeedbackStore(dir);
       const store = new FinalOutputHandoffStore(dir, 'cli_test');
       try {
         const ds = makeDs({ sessionOverrides: { sessionId: 'sid-handoff-crash' } });
@@ -802,14 +953,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
             ));
           },
         });
-        const pumpPromise = host.pump();
-        let pumpDone = false;
-        void pumpPromise.finally(() => { pumpDone = true; });
-        for (let i = 0; i < 10 && !pumpDone; i++) {
-          await vi.advanceTimersByTimeAsync(100);
-          await flushMicrotasks();
-        }
-        await pumpPromise;
+        await pumpUntilSettled(host.pump(), { stepMs: 100, maxSteps: 16 });
 
         expect(recordedCalls).toEqual([{ kind: 'text', uuid: frozenUuid }]);
         expect(store.read(snap.intentId)).toMatchObject({ state: 'delivered', messageId: 'om_handoff_recovered_text' });
@@ -829,6 +973,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
       const dir = mkdtempSync(join(tmpdir(), 'output-journal-fallback-crash-'));
       const prevDir = config.session.dataDir;
       (config.session as any).dataDir = dir;
+      await getSkillFeedbackStore(dir);
       const journal = new OutputDeliveryJournal(dir, 'cli_test');
       try {
         const ds = makeDs({ sessionOverrides: { sessionId: 'sid-journal-crash' } });
@@ -924,13 +1069,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
           settled,
           error: vi.fn(),
         });
-        let run2Done = false;
-        void run2.finally(() => { run2Done = true; });
-        for (let i = 0; i < 10 && !run2Done; i++) {
-          await vi.advanceTimersByTimeAsync(100);
-          await flushMicrotasks();
-        }
-        await run2;
+        await pumpUntilSettled(run2, { stepMs: 100, maxSteps: 16 });
 
         // Recovery MUST replay ONLY the frozen plain text with the exact UUID — never retry interactive card!
         expect(calls).toEqual([{ kind: 'text', uuid: frozenTextUuid }]);
@@ -940,6 +1079,198 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
           receipt: { status: 'delivered', messageId: 'om_journal_recovered' },
         });
       } finally {
+        await __testOnly_closeSkillFeedbackStores();
+        journal.close();
+        (config.session as any).dataDir = prevDir;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('Probe 5 (crash recovery reusing TurnSendLedger publication): forbids switching to plain text after prior interactive timeout', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'ledger-publication-reused-crash-'));
+      const prevDir = config.session.dataDir;
+      (config.session as any).dataDir = dir;
+      const journal = new OutputDeliveryJournal(dir, 'cli_test');
+      const ledger = new TurnSendLedger(dir);
+      try {
+        const ds = makeDs({ sessionOverrides: { sessionId: 'sid-ledger-crash' } });
+        const output = { sessionId: 'sid-ledger-crash', turnId: 'om_turn_lc', lastUuid: 'lu_lc', content: 'Uncertain card before crash.' };
+        const snap = outputSnapshot('cli_test', output);
+        const record = journal.accept(snap, {
+          kind: 'im',
+          chatId: 'oc_group_chat',
+          chatType: 'group',
+          context: { target: { mode: 'thread', rootMessageId: 'om_root_topic' } },
+        });
+        const ledgerKey = { larkAppId: 'cli_test', sessionId: output.sessionId, turnId: output.turnId };
+        const coordinator = new OutputDeliveryCoordinator(journal);
+
+        // Run 1: interactive card times out and process dies; TurnSendLedger publication stays on disk.
+        let run1Alive = true;
+        const run1Calls: Array<{ kind: string; uuid: string }> = [];
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string, _app: string, _turn: string, opts: any) => {
+            run1Calls.push({ kind, uuid: opts.uuid });
+            run1Alive = false;
+            throw { isAxiosError: true, code: 'ETIMEDOUT', message: 'timeout before crash' };
+          },
+          getSessionWorkingDir: () => '/tmp',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+        });
+        const run1 = coordinator.deliver(record, {
+          owns: () => run1Alive,
+          process: (rec, control) => deliverFinalOutputWithOutputControl(
+            ds,
+            { type: 'final_output', ...output },
+            'lc-1',
+            control,
+            rec.sink.kind === 'im' ? rec.sink.context.target : undefined,
+          ),
+          settled: vi.fn(),
+          error: vi.fn(),
+        });
+        await pumpUntilSettled(run1, { stepMs: 100, maxSteps: 16 });
+
+        expect(run1Calls.map(c => c.kind)).toEqual(['interactive']);
+        const persistedPub = ledger.read(ledgerKey)?.publication;
+        expect(persistedPub).toBeDefined();
+        expect(journal.read(record.id)?.state).toBe('blocked');
+
+        // Advance past the block lease; Run 2 reuses the persisted publication and gets a clean 230099.
+        await vi.advanceTimersByTimeAsync(6_000);
+        const run2Calls: Array<{ kind: string; uuid: string }> = [];
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string, _app: string, _turn: string, opts: any) => {
+            run2Calls.push({ kind, uuid: opts.uuid });
+            throw { response: { status: 400, data: { code: 230099, msg: 'card rejected' } } };
+          },
+          getSessionWorkingDir: () => '/tmp',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+        });
+        const settled = vi.fn();
+        const run2 = coordinator.deliver(journal.read(record.id)!, {
+          owns: () => true,
+          process: (rec, control) => deliverFinalOutputWithOutputControl(
+            ds,
+            { type: 'final_output', ...output },
+            'lc-2',
+            control,
+            rec.sink.kind === 'im' ? rec.sink.context.target : undefined,
+          ),
+          settled,
+          error: vi.fn(),
+        });
+        await pumpUntilSettled(run2, { stepMs: 5_000, maxSteps: 16 });
+
+        // Run 2 must NEVER switch to plain text or settle a different UUID while the prior card outcome is unknown.
+        expect(run2Calls.length).toBeGreaterThanOrEqual(2);
+        expect(run2Calls.every(c => c.kind === 'interactive')).toBe(true);
+        expect(run2Calls.every(c => c.uuid === persistedPub!.providerUuid)).toBe(true);
+        expect(settled).not.toHaveBeenCalled();
+        expect(journal.read(record.id)?.state).toBe('blocked');
+        expect(ledger.read(ledgerKey)?.final).toBeUndefined();
+        expect(ledger.read(ledgerKey)?.publication?.providerUuid).toBe(persistedPub!.providerUuid);
+      } finally {
+        await __testOnly_closeSkillFeedbackStores();
+        ledger.close();
+        journal.close();
+        (config.session as any).dataDir = prevDir;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('Probe 6 (deliverFinalOutputWithOutputControl crash recovery AFTER freezing text fallback): still replays frozen text and settles', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'ledger-frozen-text-crash-'));
+      const prevDir = config.session.dataDir;
+      (config.session as any).dataDir = dir;
+      await getSkillFeedbackStore(dir);
+      const journal = new OutputDeliveryJournal(dir, 'cli_test');
+      const ledger = new TurnSendLedger(dir);
+      try {
+        const ds = makeDs({ sessionOverrides: { sessionId: 'sid-ledger-ft' } });
+        const output = { sessionId: 'sid-ledger-ft', turnId: 'om_turn_lft', lastUuid: 'lu_lft', content: 'Frozen text surviving full control crash.' };
+        const snap = outputSnapshot('cli_test', output);
+        const record = journal.accept(snap, {
+          kind: 'im',
+          chatId: 'oc_group_chat',
+          chatType: 'group',
+          context: { target: { mode: 'thread', rootMessageId: 'om_root_topic' } },
+        });
+        const ledgerKey = { larkAppId: 'cli_test', sessionId: output.sessionId, turnId: output.turnId };
+        const coordinator = new OutputDeliveryCoordinator(journal);
+
+        // Run 1: interactive card gets clean 230099 -> freezes text fallback in journal -> text loses ACK & process crashes.
+        let run1Alive = true;
+        const calls: Array<{ kind: string; uuid: string }> = [];
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string, _app: string, _turn: string, opts: any) => {
+            calls.push({ kind, uuid: opts.uuid });
+            if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'card rejected' } } };
+            run1Alive = false;
+            throw { isAxiosError: true, code: 'ECONNRESET', message: 'lost ack on text' };
+          },
+          getSessionWorkingDir: () => '/tmp',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+        });
+        const run1 = coordinator.deliver(record, {
+          owns: () => run1Alive,
+          process: (rec, control) => deliverFinalOutputWithOutputControl(
+            ds,
+            { type: 'final_output', ...output },
+            'lft-1',
+            control,
+            rec.sink.kind === 'im' ? rec.sink.context.target : undefined,
+          ),
+          settled: vi.fn(),
+          error: vi.fn(),
+        });
+        await pumpUntilSettled(run1, { stepMs: 100, maxSteps: 16 });
+
+        expect(calls.map(c => c.kind)).toEqual(['interactive', 'text']);
+        const frozenTextUuid = calls[1].uuid;
+        expect(ledger.read(ledgerKey)?.publication).toBeDefined();
+
+        // Run 2: recovers via deliverFinalOutputWithOutputControl; even with reusedPublication=true,
+        // the already-frozen text transport is replayed directly with the exact same UUID and settles.
+        await vi.advanceTimersByTimeAsync(6_000);
+        calls.length = 0;
+        initWorkerPool({
+          sessionReply: async (_root: string, _body: string, kind: string, _app: string, _turn: string, opts: any) => {
+            calls.push({ kind, uuid: opts.uuid });
+            return 'om_lft_recovered';
+          },
+          getSessionWorkingDir: () => '/tmp',
+          getActiveCount: () => 1,
+          closeSession: vi.fn(),
+        });
+        const settled = vi.fn();
+        const run2 = coordinator.deliver(journal.read(record.id)!, {
+          owns: () => true,
+          process: (rec, control) => deliverFinalOutputWithOutputControl(
+            ds,
+            { type: 'final_output', ...output },
+            'lft-2',
+            control,
+            rec.sink.kind === 'im' ? rec.sink.context.target : undefined,
+          ),
+          settled,
+          error: vi.fn(),
+        });
+        await pumpUntilSettled(run2, { stepMs: 100, maxSteps: 16 });
+
+        expect(calls).toEqual([{ kind: 'text', uuid: frozenTextUuid }]);
+        expect(settled).toHaveBeenCalledTimes(1);
+        expect(ledger.read(ledgerKey)?.final?.messageId).toBe('om_lft_recovered');
+        expect(journal.read(record.id)).toMatchObject({
+          state: 'settled',
+          receipt: { status: 'delivered', messageId: 'om_lft_recovered' },
+        });
+      } finally {
+        await __testOnly_closeSkillFeedbackStores();
+        ledger.close();
         journal.close();
         (config.session as any).dataDir = prevDir;
         rmSync(dir, { recursive: true, force: true });

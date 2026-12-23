@@ -6,6 +6,7 @@ import { getLarkGatePriorAttemptErrors } from './api-gate.js';
 import { isLarkContentAuditError } from './content-audit.js';
 import {
   extractLarkBusinessCode,
+  isInvalidUserResourceLarkError,
   LARK_CODE_CARD_CONTENT_REJECTED,
   LARK_CODE_CHAT_RATE_LIMITED,
   LARK_CODE_FREQUENCY_LIMITED,
@@ -22,6 +23,49 @@ import { LocalAddressOutboundError } from './local-address-policy.js';
 export const LARK_CARD_TEXT_FALLBACK_MAX_JSON_BYTES = 100_000;
 
 const TRUSTED_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{8,128}$/;
+
+const uncertainPriorCardAttemptErrors = new WeakSet<object>();
+
+/**
+ * Mark an error thrown out of an internal card-retry loop (such as
+ * `updateTurnReplyCard`) when an earlier attempt in that same loop failed with
+ * an uncertain commit outcome (timeout, socket drop, HTTP 5xx, etc.).
+ */
+export function markErrorWithPriorUncertainCardAttempt(error: unknown): void {
+  if (error && typeof error === 'object') {
+    uncertainPriorCardAttemptErrors.add(error);
+  }
+}
+
+/**
+ * Whether `error` was preceded by an earlier retry attempt whose server-side
+ * commit status is unknown (either inside `executeWithLarkGate` or inside an
+ * internal card-retry loop like `updateTurnReplyCard`).
+ */
+export function hasPriorUncertainCardAttempt(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (uncertainPriorCardAttemptErrors.has(error)) return true;
+  return getLarkGatePriorAttemptErrors(error).length > 0;
+}
+
+function extractHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const e = error as { response?: { status?: unknown }; status?: unknown };
+  const raw = e.response?.status ?? e.status;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+}
+
+function isDisallowedCardRefusalHttpStatus(status: number | undefined): boolean {
+  if (status === undefined) return false;
+  return status >= 500 || status === 429 || status === 408 || status === 401 || status === 403;
+}
+
+function isNetworkFailureWithoutHttpResponse(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (extractHttpStatus(error) !== undefined) return false;
+  const e = error as { isAxiosError?: unknown; name?: unknown };
+  return e.isAxiosError === true || e.name === 'AxiosError';
+}
 
 function isNonCardRefusalErrorType(error: unknown): boolean {
   if (error instanceof LocalAddressOutboundError) return true;
@@ -51,48 +95,72 @@ function isNonCardRefusalErrorType(error: unknown): boolean {
  */
 export function isLarkCardContentRejectionForTextFallback(error: unknown): boolean {
   if (isNonCardRefusalErrorType(error)) return false;
-  if (getLarkGatePriorAttemptErrors(error).length > 0) return false;
+  if (hasPriorUncertainCardAttempt(error)) return false;
+  if (isDisallowedCardRefusalHttpStatus(extractHttpStatus(error))) return false;
+  if (isNetworkFailureWithoutHttpResponse(error)) return false;
   return extractLarkBusinessCode(error) === LARK_CODE_CARD_CONTENT_REJECTED;
 }
 
 /**
  * Whether a unified reply-card transport error is a deterministic card-content
- * refusal (`230099` or `230025`) with no prior uncertain gate attempt, so the
- * reply-card retry loop should fail fast instead of resending the same rejected
- * card three times.
+ * refusal (`230099` or `230025`) with no prior uncertain attempt and no
+ * non-deterministic HTTP status (5xx / 429 / 408 / 401 / 403 / network drop),
+ * so the reply-card retry loop should fail fast instead of resending the same
+ * rejected card three times.
  */
 export function isNonRetryableReplyCardContentError(error: unknown): boolean {
   if (isNonCardRefusalErrorType(error)) return false;
-  if (getLarkGatePriorAttemptErrors(error).length > 0) return false;
+  if (hasPriorUncertainCardAttempt(error)) return false;
+  if (isDisallowedCardRefusalHttpStatus(extractHttpStatus(error))) return false;
+  if (isNetworkFailureWithoutHttpResponse(error)) return false;
   const code = extractLarkBusinessCode(error);
   return code === LARK_CODE_CARD_CONTENT_REJECTED || code === LARK_CODE_MESSAGE_CONTENT_TOO_LONG;
 }
 
+/**
+ * Whether an error is a deterministic, side-effect-free invalid-user-resource
+ * refusal (`100290` / `99992361`) safe to retry once without `@` mentions.
+ */
+export function isDefiniteInvalidUserResourceError(error: unknown): boolean {
+  if (isNonCardRefusalErrorType(error)) return false;
+  if (hasPriorUncertainCardAttempt(error)) return false;
+  if (isDisallowedCardRefusalHttpStatus(extractHttpStatus(error))) return false;
+  if (isNetworkFailureWithoutHttpResponse(error)) return false;
+  return isInvalidUserResourceLarkError(error);
+}
+
 function isDefinitePreCommitThrottle(error: unknown): boolean {
-  if (getLarkGatePriorAttemptErrors(error).length > 0) return false;
+  if (hasPriorUncertainCardAttempt(error)) return false;
+  const status = extractHttpStatus(error);
+  if (status !== undefined && (status >= 500 || status === 408)) return false;
+  if (isNetworkFailureWithoutHttpResponse(error)) return false;
+  if (status === 429) return true;
   const code = extractLarkBusinessCode(error);
   if (code === LARK_CODE_CHAT_RATE_LIMITED || code === LARK_CODE_FREQUENCY_LIMITED) return true;
   if (error && typeof error === 'object') {
-    const e = error as { name?: unknown; response?: { status?: unknown }; status?: unknown };
+    const e = error as { name?: unknown };
     if (e.name === 'LarkCircuitOpenError') return true;
-    const status = e.response?.status ?? e.status;
-    if (status === 429) return true;
   }
   return false;
 }
 
 /**
  * Whether a failed interactive card attempt may already have committed on
- * Feishu (timeouts, socket drops, HTTP 5xx, `2200` internal errors, `230049`
- * in-flight sends, or any error with prior gate retries). Once observed on a
- * delivery retry chain, a subsequent `230099` must not switch to a different
- * plain-text fallback UUID and risk duplicating an already-committed card.
+ * Feishu (timeouts, socket drops, HTTP 5xx / 408 even when carrying a business
+ * code like `230099`, `2200` internal errors, `230049` in-flight sends, or any
+ * error preceded by an uncertain attempt). Once observed on a delivery retry
+ * chain, a subsequent `230099` must not switch to a different plain-text
+ * fallback UUID and risk duplicating an already-committed card.
  *
  * Definite pre-commit rejections (`429` / `230020` / `99991400` / circuit open
- * with no prior gate attempts, `230099`, `230025`, content-audit, local-address
- * policy, withdrawn/topic guards) return `false`.
+ * with no prior uncertain attempts, deterministic `230099` / `230025`,
+ * content-audit, local-address policy, withdrawn/topic guards) return `false`.
  */
 export function cardAttemptFailureMayHaveCommitted(error: unknown): boolean {
+  if (hasPriorUncertainCardAttempt(error)) return true;
+  const status = extractHttpStatus(error);
+  if (status !== undefined && (status >= 500 || status === 408)) return true;
+  if (isNetworkFailureWithoutHttpResponse(error)) return true;
   if (isNonCardRefusalErrorType(error)) return false;
   if (isLarkCardContentRejectionForTextFallback(error)) return false;
   if (isNonRetryableReplyCardContentError(error)) return false;

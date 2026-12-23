@@ -546,13 +546,12 @@ import {
   buildCardRejectedPlainTextFallback,
   cardAttemptFailureMayHaveCommitted,
   deriveCardTextFallbackUuid,
+  hasPriorUncertainCardAttempt,
+  isDefiniteInvalidUserResourceError,
   isLarkCardContentRejectionForTextFallback,
+  isNonRetryableReplyCardContentError,
 } from '../im/lark/card-text-fallback.js';
-import {
-  isInvalidUserResourceLarkError,
-  LARK_CODE_CARD_CONTENT_REJECTED,
-  LARK_CODE_MESSAGE_CONTENT_TOO_LONG,
-} from '../im/lark/lark-errors.js';
+import { isInvalidUserResourceLarkError } from '../im/lark/lark-errors.js';
 import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/api-gate.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
@@ -46348,7 +46347,7 @@ async function deliverFinalOutputWithOutputControl(
   ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>, t: string,
   control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
 ): Promise<OutputReceipt | undefined> {
-  const dispatch = async (): Promise<OutputReceipt | undefined> => {
+  const dispatch = async (reusedPublication = false): Promise<OutputReceipt | undefined> => {
     const finish = beginFinalOutputDelivery(ds, msg.turnId);
     let frozenInitiator: ZeroPromptFinalInitiator | undefined;
     if (control.record.sink.kind === 'im' && sessionPromptInjection(ds) === 'none') {
@@ -46365,7 +46364,9 @@ async function deliverFinalOutputWithOutputControl(
         finish();
         if (withdrawn) { reject(withdrawn); return; }
         resolve(ok ? { status: control.rejectedReason ? 'suppressed' : messageId || control.record.sink.kind === 'doc' ? 'delivered' : control.record.sink.kind === 'http' ? 'captured' : 'suppressed', ...(messageId ? { messageId } : {}), ...(control.rejectedReason ? { owner: `rejected:${control.rejectedReason}` } : {}) } : undefined);
-      }, control.owns, target, undefined, frozenInitiator, undefined, undefined, control); }
+      }, control.owns, target, undefined, frozenInitiator,
+        reusedPublication ? { omitImages: false, hadUncertainCardAttempt: true } : undefined,
+        undefined, control); }
       catch (error) { finish(); reject(error); }
     });
   };
@@ -46374,9 +46375,9 @@ async function deliverFinalOutputWithOutputControl(
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
   const publication = await ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
-    'final', nativeFinalPublicationContent(control.record), async uuid => {
+    'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
-      receipt = await dispatch();
+      receipt = await dispatch(execContext?.reusedPublication === true);
       if (!receipt?.messageId) throw new Error('output_publication_unconfirmed');
       return receipt.messageId;
     }, { fenced: true, providerUuid: msg.codexAppSettlement ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50) : bridgeFinalOutputUuid(ds, msg), reuseExistingFinal: true,
@@ -47720,10 +47721,10 @@ function deliverFinalOutput(
         uuid => replayVettedBody(transport.content, transport.msgType, () => withAuditRedaction(transport.content, transport.msgType, body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
           { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); }, replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId }))),
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
-          noSideEffect: error => getLarkGatePriorAttemptErrors(error).length === 0
+          noSideEffect: error => !hasPriorUncertainCardAttempt(error)
             && (error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
-              || isInvalidUserResourceLarkError(error)
-              || [LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG].includes(larkErrorCode(error) ?? -1)) },
+              || isDefiniteInvalidUserResourceError(error)
+              || isNonRetryableReplyCardContentError(error)) },
       ).then(result => {
         handoff.suppressed = result.replayed;
         if (result.messageId && ds.workerGeneration !== undefined) {
@@ -48710,7 +48711,23 @@ function deliverFinalOutput(
           assertProtectedFinalOpen();
           assertFinalStillNeeded();
           const fromUnifiedCard = willTryUnifiedReply && replyCardModeFor(ds, msg.turnId) !== 'legacy';
-          const overflowMessageId = fromUnifiedCard ? readUnifiedOverflowMessageId() : undefined;
+          let unifiedRecord: ReturnType<TurnReplyCardStore['read']> | undefined;
+          if (fromUnifiedCard) {
+            try {
+              unifiedRecord = new TurnReplyCardStore(config.session.dataDir)
+                .read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+            } catch {
+              // Fail closed: cannot verify whether an authoritative explicit
+              // final owns this unified reply card.
+              throw cardErr;
+            }
+            if (unifiedRecord?.finalSource && unifiedRecord.finalSource !== 'bridge') {
+              // Never substitute automatic bridge prose for a rejected
+              // authoritative explicit final recorded on the unified card.
+              throw cardErr;
+            }
+          }
+          const overflowMessageId = unifiedRecord?.overflowMessageId;
           const trustedMentionOpenIds = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
             ? [cardRecipientOpenId]
             : [
@@ -48780,8 +48797,7 @@ function deliverFinalOutput(
             messageId = await sendPlainTextFallback(activePlainTextFallback);
           } catch (textErr) {
             if (activePlainTextFallback.mentionsIncluded.length > 0
-              && isInvalidUserResourceLarkError(textErr)
-              && getLarkGatePriorAttemptErrors(textErr).length === 0) {
+              && isDefiniteInvalidUserResourceError(textErr)) {
               const mentionless = buildFallback(true);
               if (!mentionless) throw textErr;
               activePlainTextFallback = armFallback(mentionless, ['interactive', 'text']);
@@ -49013,12 +49029,10 @@ function deliverFinalOutput(
       // payload can never be delivered — a long transcript final (Antigravity
       // reads its untruncated log) reaches it, and retrying only ends in a
       // silent give-up with nothing in the chat.
-      const rejectedCode = larkErrorCode(err);
       const localAddressRejected = err instanceof LocalAddressOutboundError;
       const cardRejected = !managedReceiver && !resolveDocCommentTarget(ds, msg.turnId)
         && !imageFallback.hadUncertainCardAttempt
-        && getLarkGatePriorAttemptErrors(err).length === 0
-        && (rejectedCode === LARK_CODE_CARD_CONTENT_REJECTED || rejectedCode === LARK_CODE_MESSAGE_CONTENT_TOO_LONG);
+        && isNonRetryableReplyCardContentError(err);
       if (isLarkContentAuditError(err) || cardRejected || localAddressRejected) {
         if (!managedReceiver && !resolveDocCommentTarget(ds, msg.turnId)
           && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
@@ -49189,6 +49203,7 @@ function deliverFinalOutput(
 /** Test-only alias so the retry pipeline can be exercised without a real
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
+export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
 export const __testOnly_setupWorkerHandlers = setupWorkerHandlers;
 export const __testOnly_reserveWorkerGeneration = reserveWorkerGeneration;
 export const __testOnly_bindPreparedGroupContextWorker = bindPreparedGroupContextWorker;
