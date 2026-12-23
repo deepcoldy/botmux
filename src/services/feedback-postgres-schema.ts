@@ -128,6 +128,13 @@ export async function ensurePostgresFeedbackSchema(client: PoolClient, schema: s
       const result = await client.query('SELECT version,instance_id,state,migration_id FROM feedback_storage_meta WHERE singleton=1');
       if (result.rows[0]?.instance_id !== instanceId || result.rows[0]?.version !== 1) throw new Error('feedback_storage_target_identity_conflict');
       if (migrationId ? result.rows[0]?.migration_id !== migrationId : result.rows[0]?.state !== 'active') throw new Error('feedback_storage_target_not_active');
+      const hasNativeTurnId = await client.query(
+        `SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='deliveries' AND column_name='native_turn_id'`,
+        [schema],
+      );
+      if (!hasNativeTurnId.rowCount) {
+        await client.query(`ALTER TABLE "${schema}".deliveries ADD COLUMN IF NOT EXISTS native_turn_id TEXT`);
+      }
       await client.query('COMMIT');
       return;
     }
@@ -142,7 +149,7 @@ export async function ensurePostgresFeedbackSchema(client: PoolClient, schema: s
         delivery_id TEXT PRIMARY KEY,response_id TEXT NOT NULL REFERENCES responses,platform TEXT NOT NULL,
         platform_message_id TEXT NOT NULL,platform_app_id TEXT NOT NULL,level TEXT NOT NULL DEFAULT 'L1' CHECK(level IN ('L0','L1','L2')),
         policy_snapshot_json TEXT,base_card_json TEXT,requester_subject_id TEXT,context_json TEXT,created_at TEXT NOT NULL,
-        bot_app_id TEXT,session_id TEXT,turn_id TEXT,native_session_id TEXT,dispatch_attempt INTEGER,chat_id TEXT,
+        bot_app_id TEXT,session_id TEXT,turn_id TEXT,native_session_id TEXT,native_turn_id TEXT,dispatch_attempt INTEGER,chat_id TEXT,
         topic_root_id TEXT,scope TEXT,workflow_id TEXT,task_id TEXT,parent_task_id TEXT,cli_id TEXT,cli_version TEXT,
         model TEXT,reasoning_effort TEXT,skill_name TEXT,skill_version TEXT,card_mode TEXT,status TEXT,duration_ms BIGINT,
         usage_json TEXT,completed_at TEXT,webhook_destinations_json TEXT,correlation_discriminator TEXT NOT NULL DEFAULT '',

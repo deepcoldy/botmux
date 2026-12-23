@@ -63,6 +63,7 @@ vi.mock('../src/i18n/index.js', () => {
     localeForBot: () => locale,
     setBotLookup: () => {},
     setPromptOverrideResolver: () => {},
+    promptOverride: () => undefined,
     runWithPromptPreview: <T,>(_context: unknown, fn: () => T) => fn(),
     // Reply assertions use semantic keys, not user-visible wording.
     t: (key: string, params?: Record<string, string | number>) => JSON.stringify({ key, params: params ?? {} }),
@@ -75,7 +76,8 @@ import {
   handleCommand,
   startAntigravitySharedConversationSession,
 } from '../src/core/command-handler.js';
-import { __testOnly_resetBotTurnMutationGates } from '../src/core/bot-turn-mutation-gate.js';
+import { setDefaultLocale } from '../src/i18n/index.js';
+import { __testOnly_resetBotTurnMutationGates, withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { activeSessionKey } from '../src/core/types.js';
 import {
   AgyCliServerClient,
@@ -157,11 +159,17 @@ function fixture() {
   } as DaemonSession;
   const activeSessions = new Map<string, DaemonSession>([[activeSessionKey(ds), ds]]);
   const replies: Array<{ key: string; params: Record<string, unknown> }> = [];
+  const rawReplies: string[] = [];
   const deps: CommandHandlerDeps = {
     activeSessions,
     forkWorkerForSharedAdopt: harness.forkWorker,
     sessionReply: vi.fn(async (_rootId, content) => {
-      replies.push(JSON.parse(content));
+      rawReplies.push(content);
+      try {
+        replies.push(JSON.parse(content));
+      } catch {
+        // Plain-text refusal replies (e.g. sessionMutationBlockedMessage) are not JSON-wrapped i18n keys.
+      }
       return 'om_test_reply';
     }),
     getActiveCount: () => activeSessions.size,
@@ -172,6 +180,7 @@ function fixture() {
     ds,
     deps,
     replies,
+    rawReplies,
     before: structuredClone(session),
     replyKeys: () => replies.map(reply => reply.key),
   };
@@ -371,5 +380,160 @@ describe('Antigravity shared /adopt durable admission', () => {
     expect(forkWorker).not.toHaveBeenCalled();
     expect(input.replyKeys()).toEqual(['cmd.antigravity_shared_adopt.source_changed']);
     expectOriginalRestored(input);
+  });
+
+  it.each([
+    {
+      label: 'principal_lane_tail',
+      seed: (session: Session) => {
+        session.principalLaneQueuedTurns = [{
+          version: 1,
+          turnId: 'om_lane_1',
+          caller: { requestUserOpenId: 'ou_owner', senderType: 'user' },
+          userPrompt: 'queued',
+          title: 'queued',
+          cliInput: { content: 'queued' },
+          createdAt: '2026-12-21T00:00:00.000Z',
+          resume: true,
+          dispatchState: 'queued',
+        }];
+        sessionStore.updateSession(session);
+      },
+      expectedReason: '排队中的消息',
+      verifySeeded: (fresh: Session) => {
+        expect(fresh.principalLaneQueuedTurns).toHaveLength(1);
+      },
+    },
+    {
+      label: 'queued_todo',
+      seed: (session: Session) => {
+        session.queued = true;
+        sessionStore.updateSession(session);
+      },
+      expectedReason: '排队中的待办消息',
+      verifySeeded: (fresh: Session) => {
+        expect(fresh.queued).toBe(true);
+      },
+    },
+    {
+      label: 'repository_setup',
+      seed: (session: Session) => {
+        session.pendingRepoSetup = { mode: 'picker', prompt: 'pick repo', turnId: 'om_pick_1' } as Session['pendingRepoSetup'];
+        sessionStore.updateSession(session);
+      },
+      expectedReason: '仓库选择',
+      verifySeeded: (fresh: Session) => {
+        expect(fresh.pendingRepoSetup?.mode).toBe('picker');
+      },
+    },
+    {
+      label: 'antigravity_creating',
+      seed: (session: Session) => {
+        const opening = {
+          serverFile: sourceBinding.serverFile,
+          home: sourceBinding.home,
+          phase: 'creating' as const,
+        };
+        sessionStore.mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+          const row = fresh.get(session.sessionId)!;
+          row.antigravitySharedOpening = opening;
+        }, { sharedThreadOpeningWrite: true });
+        session.antigravitySharedOpening = opening;
+      },
+      expectedReason: 'Antigravity 共享对话创建记录',
+      verifySeeded: (fresh: Session) => {
+        expect(fresh.antigravitySharedOpening?.phase).toBe('creating');
+      },
+    },
+  ])('reports owner-specific refusal wording without mutating the durable row when blocked by $label', async ({ seed, expectedReason, verifySeeded }) => {
+    const input = fixture();
+    seed(input.ds.session);
+    const seededFresh = sessionStore.getSessionFresh(input.ds.session.sessionId)!;
+    verifySeeded(seededFresh);
+    const snapshot = structuredClone(input.ds.session);
+
+    await startAntigravitySharedConversationSession(conversation, input.ds, input.deps, APP_ID, sourceBinding);
+
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(input.rawReplies).toHaveLength(1);
+    expect(input.rawReplies[0]).toContain(expectedReason);
+    expect(input.rawReplies[0]).toContain('不能切换 Antigravity 共享对话');
+    expect(input.rawReplies[0]).not.toContain('Codex App');
+    expect(input.ds.session).toEqual(snapshot);
+    expect(sessionStore.getSessionFresh(input.ds.session.sessionId)).toEqual(snapshot);
+  });
+
+  it('preserves English locale for owner-specific shared-adopt refusals', async () => {
+    setDefaultLocale('en');
+    try {
+      const queuedInput = fixture();
+      queuedInput.ds.session.principalLaneQueuedTurns = [{
+        version: 1,
+        turnId: 'om_lane_en',
+        caller: { requestUserOpenId: 'ou_owner', senderType: 'user' },
+        userPrompt: 'queued',
+        title: 'queued',
+        cliInput: { content: 'queued' },
+        createdAt: '2026-12-21T00:00:00.000Z',
+        resume: true,
+        dispatchState: 'queued',
+      }];
+      sessionStore.updateSession(queuedInput.ds.session);
+
+      await startAntigravitySharedConversationSession(conversation, queuedInput.ds, queuedInput.deps, APP_ID, sourceBinding);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(queuedInput.rawReplies).toHaveLength(1);
+      expect(queuedInput.rawReplies[0]).toContain('queued messages');
+      expect(queuedInput.rawReplies[0]).toContain('cannot switch to an Antigravity shared conversation yet');
+      expect(queuedInput.rawReplies[0]).not.toMatch(/[\u4e00-\u9fff]/);
+
+      const creatingInput = fixture();
+      const opening = {
+        serverFile: sourceBinding.serverFile,
+        home: sourceBinding.home,
+        phase: 'creating' as const,
+      };
+      sessionStore.mutateOwnedSessionsAtomically([creatingInput.ds.session.sessionId], fresh => {
+        fresh.get(creatingInput.ds.session.sessionId)!.antigravitySharedOpening = opening;
+      }, { sharedThreadOpeningWrite: true });
+      creatingInput.ds.session.antigravitySharedOpening = opening;
+
+      await startAntigravitySharedConversationSession(conversation, creatingInput.ds, creatingInput.deps, APP_ID, sourceBinding);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(creatingInput.rawReplies).toHaveLength(1);
+      expect(creatingInput.rawReplies[0]).toContain('unreconciled Antigravity shared conversation creation record');
+      expect(creatingInput.rawReplies[0]).toContain('cannot switch to an Antigravity shared conversation yet');
+      expect(creatingInput.rawReplies[0]).not.toMatch(/[\u4e00-\u9fff]/);
+    } finally {
+      setDefaultLocale('zh');
+    }
+  });
+
+  it('reports the post-gate blocking owner when losing the mutation gate race', async () => {
+    const input = fixture();
+    const gateHeld = deferred<void>();
+    const entered = deferred<void>();
+    const holder = withBotTurnMutation(APP_ID, async () => {
+      entered.resolve();
+      await gateHeld.promise;
+      input.ds.session.queued = true;
+      sessionStore.updateSession(input.ds.session);
+    });
+    await entered.promise;
+
+    const pending = startAntigravitySharedConversationSession(conversation, input.ds, input.deps, APP_ID, sourceBinding);
+    await Promise.resolve();
+    gateHeld.resolve();
+    await Promise.all([holder, pending]);
+
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(input.rawReplies).toHaveLength(1);
+    expect(input.rawReplies[0]).toContain('排队中的待办消息');
+    expect(input.rawReplies[0]).toContain('不能切换 Antigravity 共享对话');
+    expect(input.rawReplies[0]).not.toContain('Codex App');
+    expect(input.ds.session.sharedServer).toBeUndefined();
+    expect(sessionStore.getSessionFresh(input.ds.session.sessionId)?.sharedServer).toBeUndefined();
   });
 });

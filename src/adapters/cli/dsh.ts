@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommandEntry } from './registry.js';
-import type { CliAdapter, PtyHandle } from './types.js';
+import type { CliAdapter } from './types.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
@@ -27,6 +27,20 @@ function dshAuthPaths(): string[] {
   return configured ? ['~/.dsh', configured] : ['~/.dsh'];
 }
 
+export const dshRunnerFields = {
+  async writeInput(pty, content, context) {
+    return writeRunnerInput(pty, '::botmux-dsh:', content, undefined, context?.turnId);
+  },
+  supportsTypeAhead: false,
+  completionPattern: undefined,
+  readyPattern: /›/,
+  deferFirstPromptTimeoutUntilReady: true,
+  systemHints: [],
+  injectsSessionContext: true,
+  altScreen: false,
+  modelChoices: CLI_MODEL_CHOICES['dsh'],
+} satisfies Partial<CliAdapter>;
+
 export function createDshAdapter(pathOverride?: string): CliAdapter {
   // Resolve the wrapped `dsh` binary lazily, on first buildArgs
   // (spawn time), so constructing the adapter during `botmux setup` doesn't
@@ -37,6 +51,7 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
   let cachedBridge: DshQuestionBridgePatch | null | undefined;
   const bridgePatch = () => (cachedBridge ??= ensureDshQuestionBridgePatch({ cliId: 'dsh' }));
   return {
+    ...dshRunnerFields,
     id: 'dsh',
     // The runner reads the composed profile + .credentials.yaml and writes
     // its generated composition + sessions under ~/.dsh/profiles/ and
@@ -106,23 +121,6 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
       return null;
     },
 
-    async writeInput(pty: PtyHandle, content: string, context) {
-      // Chunked + throttled stdin injection — a single send-keys of the whole
-      // (potentially large) control line overruns the pane pty input buffer.
-      // See runner-input.ts.
-      return writeRunnerInput(pty, '::botmux-dsh:', content, undefined, context?.turnId);
-    },
-
-    supportsTypeAhead: false,
-    completionPattern: undefined,
-    readyPattern: /›/,
-    // The runner attaches stdin after the SDK handshake and exact restore.
-    // The worker's 15s soft timeout must preserve input queued until then.
-    deferFirstPromptTimeoutUntilReady: true,
-    systemHints: [],
-    injectsSessionContext: true,
-    altScreen: false,
-    modelChoices: CLI_MODEL_CHOICES['dsh'],
     detectModels(options) {
       const env = options?.env ?? process.env;
       const home = env.DSH_HOME?.trim() || (env.HOME && join(env.HOME, '.dsh'));

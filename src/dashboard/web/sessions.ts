@@ -452,20 +452,26 @@ export function lockActionLabel(s: any): string {
 
 // Mint + open the writable web terminal for `s`. The tab is opened synchronously
 // inside the click gesture so popup blockers do not reject the delayed URL.
-export async function openWriteLink(s: any, btn?: HTMLButtonElement): Promise<void> {
+export function openWriteLink(s: any, btn?: HTMLButtonElement): Promise<void> {
+  return openSessionWebLink(() => fetch(`/api/sessions/${encodeURIComponent(s.sessionId)}/write-link?target=preferred`), btn);
+}
+
+export async function openSessionWebLink(request: () => Promise<Response>, btn?: HTMLButtonElement): Promise<void> {
   const tab = window.open('about:blank', '_blank');
   if (tab) tab.opener = null;
   if (btn) btn.disabled = true;
   try {
-    const r = await fetch(`/api/sessions/${encodeURIComponent(s.sessionId)}/write-link`);
+    const r = await request();
     const body = await r.json().catch(() => ({}));
     if (!r.ok || body?.ok === false || !body?.url) {
       tab?.close();
       if (r.status !== 401) toast(`${t('sessions.writeLinkFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
       return;
     }
-    if (tab) tab.location.href = body.url;
-    else window.open(body.url, '_blank', 'noopener');
+    const url = new URL(body.url, window.location.href);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('invalid session link');
+    if (tab) tab.location.href = url.href;
+    else window.open(url.href, '_blank', 'noopener');
   } catch (e) {
     tab?.close();
     toast(`${t('sessions.writeLinkFail')}: ${e}`, { kind: 'error' });

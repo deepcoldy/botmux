@@ -8,8 +8,12 @@ import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSes
 import type { SessionSkillManifest, SkillDiagnostic, SkillSource } from './types.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
 import { workflowSessionKind } from '../../workflows/session-kind.js';
-import { findActiveSessionIdByCliSessionId } from '../../services/session-store.js';
-import { extractAntigravityConversationIdFromEnv } from '../session-marker.js';
+import { findActiveSessionIdsByCliSessionId } from '../../services/session-store.js';
+import {
+  extractOpencodeSessionIdFromEnv,
+  resolveAmbientSessionCliId,
+  resolveSharedServerActiveSessionId,
+} from '../session-marker.js';
 
 export interface SkillCommandResult {
   code: number;
@@ -33,7 +37,11 @@ export type CliSessionIdLookup = (opts: {
   cliId: string;
   cliSessionId: string;
   requireSharedServerTransport?: string;
-}) => string | undefined;
+}) => string | readonly string[] | undefined;
+
+export type AmbientSessionCliIdLookup = (
+  sessionId: string,
+) => ReturnType<typeof resolveAmbientSessionCliId>;
 
 /**
  * Resolve the owning botmux session for a skill invocation.
@@ -48,39 +56,69 @@ export type CliSessionIdLookup = (opts: {
  */
 export function resolveSessionId(
   env: Record<string, string | undefined>,
-  lookup: CliSessionIdLookup = findActiveSessionIdByCliSessionId,
+  lookup: CliSessionIdLookup = findActiveSessionIdsByCliSessionId,
+  ambientLookup: AmbientSessionCliIdLookup = sessionId => resolveAmbientSessionCliId(undefined, sessionId),
 ): string | undefined {
   const explicit = env.BOTMUX_SESSION_ID?.trim();
-  if (explicit) return explicit;
-  const candidates: Array<Parameters<CliSessionIdLookup>[0]> = [];
+  const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
+  // Other CLIs keep their historical explicit-env precedence. OpenCode 2 must
+  // first prove a unique active native binding because a shared service's
+  // explicit env can belong to whichever client started the resident process.
+  if (explicit && !opencodeSessionId) return explicit;
+
+  let resolved: string | undefined;
+  let lookupFailed = false;
   const doubaoId = env.MCP_VM_CONVERSATION_ID?.trim();
   if (doubaoId && DOUBAO_CONVERSATION_ID_RE.test(doubaoId)) {
-    candidates.push({ cliId: 'doubao', cliSessionId: doubaoId });
-  }
-  const antigravityId = extractAntigravityConversationIdFromEnv(env);
-  if (antigravityId) {
-    candidates.push({
-      cliId: 'antigravity',
-      cliSessionId: antigravityId,
-      requireSharedServerTransport: 'agy-connect',
-    });
-  }
-  let resolved: string | undefined;
-  for (const candidate of candidates) {
-    let owner: string | undefined;
     try {
-      owner = lookup(candidate);
+      const owners = lookup({ cliId: 'doubao', cliSessionId: doubaoId });
+      const matches = typeof owners === 'string' ? [owners] : owners ?? [];
+      if (matches.length > 1) lookupFailed = true;
+      else resolved = matches[0];
     } catch {
-      // An unreadable session store must not guess a session: fail closed.
+      lookupFailed = true;
+    }
+  }
+  const shared = resolveSharedServerActiveSessionId(undefined, env, ({
+    cliId,
+    cliSessionId,
+    requireSharedServerTransport,
+  }) => lookup({
+    cliId,
+    cliSessionId,
+    ...(requireSharedServerTransport !== undefined ? { requireSharedServerTransport } : {}),
+  }));
+
+  let ambientIdentity: ReturnType<AmbientSessionCliIdLookup> | undefined;
+  if (opencodeSessionId && explicit && !shared.opencode2Matched) {
+    try {
+      ambientIdentity = ambientLookup(explicit);
+    } catch {
       return undefined;
     }
-    if (owner === undefined) continue;
-    // A long-lived resident process may carry more than one native identity.
-    // Never let variable order choose a different session's skill manifest.
-    if (resolved !== undefined && owner !== resolved) return undefined;
-    resolved = owner;
   }
-  return resolved;
+  if (opencodeSessionId && (shared.conflicted
+    || ambientIdentity?.conflicted
+    || ambientIdentity?.cliId === 'opencode2')) {
+    return undefined;
+  }
+  if (shared.opencode2Detected) {
+    // A fresh per-invocation OpenCode 2 identity outranks stale ambient env,
+    // but never outranks an ambiguous or partially unreadable identity set.
+    if (lookupFailed || shared.conflicted || !shared.opencode2Matched || !shared.sessionId) {
+      return undefined;
+    }
+    if (resolved !== undefined && resolved !== shared.sessionId) return undefined;
+    return shared.sessionId;
+  }
+  // No active opencode2 binding: this may be OpenCode v1 or another CLI, so
+  // preserve its explicit env rather than failing it on the opencode2 lookup.
+  if (explicit) return explicit;
+  if (lookupFailed || shared.conflicted) return undefined;
+  if (resolved !== undefined && shared.sessionId !== undefined && resolved !== shared.sessionId) {
+    return undefined;
+  }
+  return resolved ?? shared.sessionId;
 }
 
 /** The built-in botmux bridge skills — the ones the `prompt`-mode catalog
@@ -645,6 +683,11 @@ export function runSkillSessionCommand(
   // native conversation id and expose it through the canonical env so manifest
   // lookup and downstream helpers observe the same session identity.
   const resolvedSessionId = resolveSessionId(env);
+  if (!resolvedSessionId && extractOpencodeSessionIdFromEnv(env)) {
+    // A native OpenCode decision that failed must not silently reopen the
+    // stale service-start env through built-ins or manifest lookup below.
+    return { code: 2, stdout: '', stderr: 'missing BOTMUX_SESSION_ID\n' };
+  }
   if (resolvedSessionId && resolvedSessionId !== env.BOTMUX_SESSION_ID) {
     env = { ...env, BOTMUX_SESSION_ID: resolvedSessionId };
   }

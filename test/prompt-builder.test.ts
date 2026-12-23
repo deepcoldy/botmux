@@ -2862,4 +2862,29 @@ describe('dsh official runner reminder parity with codex-app', () => {
     expect(ds.session.queuedActivationInput).toBe(official);
     expect(tailEntry.cliInput).toBe(official);
   });
+
+  it('dsh-web 续轮无条件使用 runner-auto 提醒（保留哨兵、去掉 send 必填）', () => {
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const content = buildFollowUpContent('继续处理', SID, followOpts({ cliId: 'dsh-web' }));
+    expect(content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(content).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(content).not.toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(content).not.toContain('--response-kind final');
+  });
+
+  it('dsh-web 不受遗留 dshRuntime=tui 影响，仍是 runner-auto + transcript 白板尾注', () => {
+    mockBotConfig.dshRuntime = 'tui';
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const content = buildFollowUpContent('继续', SID, followOpts({ cliId: 'dsh-web', whiteboardId: 'wb_dsh' }));
+    expect(content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(content).not.toContain('--response-kind final');
+    expect(content).toContain(wbTranscriptTail);
+    expect(content).not.toContain(wbSendTail);
+  });
+
+  it('dsh-web 白板续轮默认用 transcript 尾注而非 send 尾注', () => {
+    const content = buildFollowUpContent('继续', SID, followOpts({ cliId: 'dsh-web', whiteboardId: 'wb_dsh' }));
+    expect(content).toContain(wbTranscriptTail);
+    expect(content).not.toContain(wbSendTail);
+  });
 });

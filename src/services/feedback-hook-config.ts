@@ -14,13 +14,28 @@ function positive(value: unknown, path: string): number {
   return value;
 }
 
-function identifiers(value: unknown, path: string): string[] {
-  if (!Array.isArray(value) || !value.length) throw new Error(`feedbackHook.${path}: expected nonempty array`);
+function identifiers(
+  value: unknown,
+  path: string,
+  options?: { allowWildcard?: boolean; allowEmpty?: boolean },
+): string[] {
+  if (!Array.isArray(value) || (!options?.allowEmpty && !value.length)) {
+    throw new Error(`feedbackHook.${path}: expected ${options?.allowEmpty ? 'array' : 'nonempty array'}`);
+  }
   const result = value.map((entry, index) => {
+    if (options?.allowWildcard && entry === '*') return '*';
     return feedbackExtensionId(entry, `feedbackHook.${path}[${index}]`);
   });
   if (new Set(result).size !== result.length) throw new Error(`feedbackHook.${path}: duplicate`);
   return result;
+}
+
+export function hookAllowsChat(
+  hook: Pick<FeedbackHookRegistration, 'allowedChatIds'>,
+  chatId: string,
+): boolean {
+  if (typeof chatId !== 'string' || !chatId || chatId === '*') return false;
+  return hook.allowedChatIds.includes('*') || hook.allowedChatIds.includes(chatId);
 }
 
 export function normalizeFeedbackHook(input: unknown): FeedbackHookRegistration {
@@ -57,8 +72,8 @@ export function normalizeFeedbackHook(input: unknown): FeedbackHookRegistration 
     id: identifiers([raw.id], 'id')[0], version: positive(raw.version, 'version'), protocolVersion: 1,
     hostId: identifiers([raw.hostId], 'hostId')[0], command, cwd,
     allowedBotAppIds: identifiers(raw.allowedBotAppIds, 'allowedBotAppIds'),
-    allowedChatIds: identifiers(raw.allowedChatIds, 'allowedChatIds'),
-    allowedActionIds: identifiers(raw.allowedActionIds, 'allowedActionIds'),
+    allowedChatIds: identifiers(raw.allowedChatIds, 'allowedChatIds', { allowWildcard: true }),
+    allowedActionIds: identifiers(raw.allowedActionIds, 'allowedActionIds', { allowEmpty: true }),
     timeoutMs: positive(raw.timeoutMs, 'timeoutMs'), concurrency: positive(raw.concurrency, 'concurrency'),
     envRefs, enabled: raw.enabled === true,
   };

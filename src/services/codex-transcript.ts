@@ -476,6 +476,9 @@ export interface CodexBridgeEvent {
    *  empty or redacted summary cannot flip a quota failure back to `rate`. */
   terminalLimitKind?: 'usage' | 'rate';
   sourceSessionId?: string;
+  /** Opaque native turn identifier carried as additive metadata (never used
+   *  for CodexBridgeQueue routing/steer decisions). */
+  nativeTurnId?: string;
   /** Native provider turn id when the transcript format exposes one. Bridges
    *  can use it to bind cosmetic/terminal events to the exact started turn
    *  instead of relying solely on whichever turn is currently collecting. */

@@ -3385,6 +3385,9 @@ export interface WorkerFinalOutput {
   content: string;
   lastUuid: string;
   turnId: string;
+  /** Opaque native CLI turn identifier (e.g. Pi opening user entry id,
+   *  Claude Code opening user UUID, or Codex turn_id), when observed. */
+  nativeTurnId?: string;
   replyTurnId?: string;
   /** Opted-in gateway only. The final can survive a crash without its host terminal. */
   gatewayMergedTurnIds?: string[];

@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { locateOnPath, rawCliExecutable, resolveCommand, resolveCommandAsync } from '../adapters/cli/registry.js';
 import { locateExecutable } from '../utils/executable.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { dshWebConfiguration } from '../adapters/cli/dsh-web.js';
 import { parseWrapperCli } from './cli-selection.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { isLegacyTMatesWrapper, legacyTMatesUnavailableReason } from '../core/legacy-tmates.js';
@@ -121,6 +122,16 @@ function forgeDoctorAvailable(forge: CliAvailability): CliAvailability {
   }
 }
 
+function checkDshWeb(env: NodeJS.ProcessEnv): CliAvailabilityProbe {
+  try {
+    dshWebConfiguration(env);
+    return { available: true, status: 'available', localExecutableRequired: false };
+  } catch (error) {
+    return { available: false, status: 'unavailable', localExecutableRequired: false,
+      reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * Check launch availability with the same shell-aware resolution used by the
  * worker.  The fast PATH check avoids shell startup in the common case; the
@@ -141,6 +152,7 @@ export function checkCliAvailability(
       reason: legacyTMatesUnavailableReason(),
     };
   }
+  if (input.cliId === 'dsh-web') return checkDshWeb(process.env);
   if (input.cliLaunchMode === 'forge-traex') {
     if (input.cliId !== 'traex') {
       return {
@@ -185,6 +197,7 @@ export async function checkCliAvailabilityAsync(
       reason: legacyTMatesUnavailableReason(),
     };
   }
+  if (input.cliId === 'dsh-web') return checkDshWeb(env);
   const check = async (command: string | undefined): Promise<CliAvailabilityProbe> => {
     if (!command) return { available: true, localExecutableRequired: false, status: 'available' };
     let found = locateExecutable(command, env);
