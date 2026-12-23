@@ -1275,7 +1275,7 @@ export async function resolveUnionIdFromOpenId(
 export type UnionIdLookup =
   | { status: 'resolved'; unionId: string }
   | { status: 'unavailable' }
-  | { status: 'retryable'; error: string };
+  | { status: 'retryable'; error: string; /** 飞书业务码（如限频 99991400），供上层保留结构化分类。 */ code?: number };
 
 /** Strict open_id → union_id lookup for durable admission decisions. */
 export async function resolveUnionIdFromOpenIdStrict(
@@ -1299,6 +1299,7 @@ export async function resolveUnionIdFromOpenIdStrict(
     return {
       status: 'retryable',
       error: `Lark union_id lookup failed: code=${res?.code ?? 'unknown'}`,
+      ...(typeof res?.code === 'number' ? { code: res.code } : {}),
     };
   } catch (error) {
     const code = getLarkErrorCode(error);
@@ -1310,6 +1311,7 @@ export async function resolveUnionIdFromOpenIdStrict(
     return {
       status: 'retryable',
       error: `Lark union_id lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      ...(typeof code === 'number' ? { code } : {}),
     };
   }
 }

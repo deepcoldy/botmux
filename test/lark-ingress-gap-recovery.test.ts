@@ -101,6 +101,7 @@ import {
 } from '../src/im/lark/event-dispatcher.js';
 import { classifyIngressGapMessages, readIngressGapCheckpoint, writeIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
 import { getLarkConnectionHealth, registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import { isLarkFrequencyLimited } from '../src/im/lark/primary-recovery-pacer.js';
 import { deliverHostedLarkEnvelope, updateHostedLarkTunnelState } from '../src/im/lark/transport/hosted-connection.js';
 import { parseHostedLarkEnvelope } from '../src/im/lark/hosted/hosted-delivery.js';
 import { hostedTestEnvelope, hostedTestEvent, marshalHostedTestEnvelope } from './helpers/hosted-lark-delivery.js';
@@ -2878,7 +2879,8 @@ describe('重启后必补扫一遍', () => {
     ask();
     stop();
     net.history.set(chatId, [
-      row({ id: 'om_restart_early', chatId, at: T0 + 7_000, mentions: [bot.openId], text: '可以' }),
+      // 早于登记 6 秒，超出跨时钟 skew 裕量，仍算旧话；1~2 秒级偏差由 skew 用例覆盖。
+      row({ id: 'om_restart_early', chatId, at: T0 + 2_000, mentions: [bot.openId], text: '可以' }),
       row({ id: 'om_restart_answer', chatId, at: STOPPED + 1_000, mentions: [bot.openId], text: '确认' }),
     ]);
     restart(bot);
@@ -2931,6 +2933,88 @@ describe('重启后必补扫一遍', () => {
     await drain();
     expect(checkpoint(bot).outageFrom).toBe(T0);
     expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('慢扫描跨过 2 分钟边界：新鲜度锚定窗口规划时刻，外部授权与派发不被降级丢失', async () => {
+    const authorizeExternalActor = vi.fn(async () => 'pass' as const);
+    const captureHumanInput = vi.fn((_data: any) => false);
+    const bot = newBot({ extraHandlers: { authorizeExternalActor, captureHumanInput } as any });
+    const chatId = 'oc_restart_slow_fresh';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    // 重连规划时消息 111 秒旧，仍在 2 分钟新鲜窗内。
+    const at = BACK - 111_000;
+    net.history.set(chatId, [row({ id: 'om_slow_fresh', chatId, at, mentions: [bot.openId] })]);
+    const gate = deferred();
+    net.historyGate.set(chatId, gate.promise);
+    restart(bot);
+    await drain(5);
+    // 历史读取慢了 10 秒：按处理时刻算已 121 秒旧，但按窗口规划时刻仍新鲜。
+    await vi.advanceTimersByTimeAsync(10_000);
+    gate.resolve();
+    await drain();
+    expect(authorizeExternalActor).toHaveBeenCalledTimes(1);
+    expect(turnIds(bot)).toEqual(['om_slow_fresh']);
+  });
+
+  it('union 查询返回飞书频控码：抛出的错误保留结构化 code，可被识别为限频以停止整遍', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_union_rate';
+    net.chats.set(bot.appId, [{ chatId }]);
+    net.unionLookup.mockResolvedValue({
+      status: 'retryable',
+      error: 'Lark union_id lookup failed: code=99991400',
+      code: 99991400,
+    });
+    net.history.set(chatId, [
+      row({ id: 'om_rate', chatId, at: T0 + HOUR, sender: UNION_ONLY_USER, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 2 * HOUR);
+    let caught: unknown;
+    try {
+      await recoverIngressGapOnce({
+        larkAppId: bot.appId,
+        window: planIngressGapWindow(T0, Date.now())!,
+        dispatch: () => {},
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeTruthy();
+    expect(isLarkFrequencyLimited(caught)).toBe(true);
+  });
+
+  it('union 限频被识别后停止整遍：被释放的 worker 不会再读后续群', async () => {
+    const bot = newBot();
+    const chats = ['oc_rl_bad', ...Array.from({ length: 6 }, (_, i) => `oc_rl_s${i + 1}`)];
+    net.chats.set(bot.appId, chats.map(chatId => ({ chatId })));
+    net.unionLookup.mockResolvedValue({
+      status: 'retryable',
+      error: 'Lark union_id lookup failed: code=99991400',
+      code: 99991400,
+    });
+    for (const chatId of chats) {
+      net.history.set(chatId, [
+        row({ id: `om_${chatId}`, chatId, at: T0 + HOUR, sender: UNION_ONLY_USER, mentions: [bot.openId] }),
+      ]);
+    }
+    // 除首个群外全部门闩占住，6 个 worker 中其余 5 个阻塞，第 7 个群等待被释放的 worker 领取。
+    const gate = deferred();
+    for (const chatId of chats.slice(1)) net.historyGate.set(chatId, gate.promise);
+    vi.setSystemTime(T0 + 2 * HOUR);
+    await expect(recoverIngressGapOnce({
+      larkAppId: bot.appId,
+      window: planIngressGapWindow(T0, Date.now())!,
+      dispatch: () => {},
+    })).rejects.toBeTruthy();
+    await drain(5);
+    const readChats = net.historyCalls.map(call => call.chatId);
+    expect(readChats).toContain('oc_rl_bad');
+    // 旧行为把限频当单群失败吞掉，bad 的 worker 会继续领取第 7 个群；修复后它随限频上抛。
+    expect(readChats).not.toContain('oc_rl_s6');
+    gate.resolve();
+    for (const chatId of chats.slice(1)) net.historyGate.delete(chatId);
+    await drain();
   });
 
   function unionOnlyMember(bot: Bot) {

@@ -5829,8 +5829,10 @@ export async function recoverIngressGapOnce(input: {
           const senderType = events[index].sender?.sender_type;
           // 刚重启时补到的真人新消息等同实时消息：输入捕获、外部授权、授权申请卡照常。
           // 按延迟消息处理会先认领再放弃，飞书随后的重推又被去重挡掉，这条就丢了。
+          // 新鲜度锚定窗口规划时刻 window.until，而不是逐条处理的 Date.now()：慢扫描 /
+          // 退避耗过 2min 时，重连时仍新鲜的消息不能被降级成延迟消息而漏掉授权与捕获。
           const fresh = window.startup === true && senderType === 'user'
-            && Date.now() - verdict.createTime <= INGRESS_GAP_THRESHOLD_MS;
+            && window.until - verdict.createTime <= INGRESS_GAP_THRESHOLD_MS;
           const event = {
             ...events[index],
             __durableRecovery: { source: 'lark-history', ...(fresh ? { live: true } : { ingressGap: true }) },
@@ -5842,7 +5844,12 @@ export async function recoverIngressGapOnce(input: {
             const unionId = union.status === 'resolved' ? union.unionId
               : await resolveMessageSenderUnionId(larkAppId, verdict.messageId);
             if (unionId) event.sender = { ...event.sender, sender_id: { ...senderId, union_id: unionId } };
-            else if (union.status === 'retryable') throw new Error(union.error);
+            else if (union.status === 'retryable') {
+              // 保留结构化飞书码：worker 层靠它识别限频并停止整遍，不能退化成普通单群失败。
+              const unionError = new Error(union.error) as Error & { code?: number };
+              if (union.code !== undefined) unionError.code = union.code;
+              throw unionError;
+            }
             else if (Date.now() - verdict.createTime < LARK_LAST_REPUSH_MS) {
               // 这个人可能只凭 union 授权。现在交回入口会先认领再按无权限放弃，带完整身份的重推也被挡掉。
               const chatType = event.message?.chat_type === 'p2p' ? 'p2p' : 'group';
