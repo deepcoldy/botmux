@@ -1564,6 +1564,9 @@ export interface DaemonSession {
    *  turn_terminal clears the entry; bounded in trigger-session for crash
    *  paths that never produce a terminal. */
   suppressedFinalOutputTurns?: Map<string, number>;
+  /** Bounded per-turn cache of opaque native CLI turn identifiers observed via
+   *  `native_input_consumed` (keyed by `turnId` or `turnId\0dispatchAttempt`). */
+  turnNativeTurnIds?: Map<string, string>;
   /** Worker-issued live turn registry used to authorize daemon-mediated exits
    * (ask/relay) that cannot trust a long-lived CLI's spawn-time env. */
   managedTurnOrigin?: {

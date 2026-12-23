@@ -7,7 +7,7 @@ import { atomicWriteFile } from '../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../utils/file-lock.js';
 import type { FeedbackStorageConfig, FeedbackStorageTarget, SupabaseTarget } from './feedback-storage-types.js';
 import { readFeedbackStorageConfig, readFeedbackStorageSecret, readPostgresCredential } from './feedback-storage-config.js';
-import { FEEDBACK_TABLES } from './feedback-tables.js';
+import { FEEDBACK_SQLITE_SCHEMA_VERSION, FEEDBACK_TABLES } from './feedback-tables.js';
 import { beginFeedbackMaintenance, currentFeedbackMaintenance, inspectFeedbackMaintenance, freezeFeedbackSource,
   retireFeedbackSource, restoreFeedbackSource, releaseFeedbackMaintenance, cancelFeedbackMaintenance } from './feedback-maintenance.js';
 import { canonicalFeedbackRow, createFeedbackSnapshot, feedbackRows, workingFeedbackSnapshot } from './feedback-snapshot.js';
@@ -348,7 +348,7 @@ async function makeSnapshot(dataDir: string, job: SupabaseFeedbackMigration, cli
         const maximum = tables.feedback_event_stream.reduce((value, row) => Math.max(value, Number(row.sequence)), Number(sequence?.seq ?? 0));
         tables.feedback_event_stream_counter = [{ singleton: 1, value: maximum }];
       }
-      sourceMeta = { version: 1, instance_id: job.sourceInstanceId, backend: 'sqlite', user_version: 8, source_freeze_id: job.sourceFreezeId };
+      sourceMeta = { version: 1, instance_id: job.sourceInstanceId, backend: 'sqlite', user_version: FEEDBACK_SQLITE_SCHEMA_VERSION, source_freeze_id: job.sourceFreezeId };
     } finally { database.close(); }
   } else {
     if (!client) throw new Error('feedback_migration_source_invalid');

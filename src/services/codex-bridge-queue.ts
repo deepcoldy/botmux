@@ -271,6 +271,9 @@ export interface CodexPendingTurn {
   sourceSessionId?: string;
   /** Native provider turn id learned from the transcript user event. */
   sourceTurnId?: string;
+  /** Opaque native turn identifier carried as additive observability metadata
+   *  without participating in steer/HOL-drop routing. */
+  nativeTurnId?: string;
   sourceMessageId?: string;
   /** A fresh lifecycle observed while this HOL successor still owns the
    * input. It is only a candidate until a terminal or another user arrives;
@@ -2169,6 +2172,9 @@ export class CodexBridgeQueue {
           if (!provisional.sourceTurnId && ev.sourceTurnId) {
             provisional.sourceTurnId = ev.sourceTurnId;
           }
+          if (!provisional.nativeTurnId && ev.nativeTurnId) {
+            provisional.nativeTurnId = ev.nativeTurnId;
+          }
           // Corroboration is the turn's own user record: the same evidence a
           // direct start reports, so in-flight input is not re-delivered to a
           // resumed CLI that already holds it.
@@ -2289,6 +2295,7 @@ export class CodexBridgeQueue {
         next!.taskStartedRollbackAtMs = undefined;
         next!.sourceSessionId = ev.sourceSessionId;
         next!.sourceTurnId = ev.sourceTurnId;
+        if (!next!.nativeTurnId && ev.nativeTurnId) next!.nativeTurnId = ev.nativeTurnId;
         next!.sourceMessageId = ev.sourceMessageId;
         this.rememberNativeUserMessage(ev);
         next!.transcriptStartTimeMs = ev.timestampMs;
@@ -2347,6 +2354,7 @@ export class CodexBridgeQueue {
           transcriptStartTimeMs: ev.timestampMs,
           sourceSessionId: ev.sourceSessionId,
           sourceTurnId: ev.sourceTurnId,
+          ...(ev.nativeTurnId ? { nativeTurnId: ev.nativeTurnId } : {}),
           sourceMessageId: ev.sourceMessageId,
         };
         const insertAt = this.queue.findIndex(t => !t.started);
@@ -2375,6 +2383,7 @@ export class CodexBridgeQueue {
       if (target) {
         if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
         if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
+        if (!target.nativeTurnId && ev.nativeTurnId) target.nativeTurnId = ev.nativeTurnId;
         target.finalText = ev.text;
         target.replyModel = ev.replyModel;
         target.replyReasoningEffort = ev.replyReasoningEffort;
@@ -2410,6 +2419,7 @@ export class CodexBridgeQueue {
       }
       if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
       if (!target.sourceTurnId && ev.sourceTurnId) target.sourceTurnId = ev.sourceTurnId;
+      if (!target.nativeTurnId && ev.nativeTurnId) target.nativeTurnId = ev.nativeTurnId;
       // Interrupted Codex turns have no assistant_final. Close with empty text
       // so the worker skips final_output but still publishes the authoritative
       // exact-attempt turn_terminal required by reliable durable delivery.
