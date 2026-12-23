@@ -9179,6 +9179,9 @@ const commandDeps: CommandHandlerDeps = {
   },
 };
 
+/** Test seam: drive the real command admission wiring for deferred quota modes. */
+export const __testOnly_commandAdmitTaskPrompt = commandDeps.admitTaskPrompt;
+
 /** Bind every reply produced by one slash-command invocation to the routing
  * decision already made for its inbound Lark message. Commands return before
  * the normal turn-registration path, and lifecycle commands may remove or
