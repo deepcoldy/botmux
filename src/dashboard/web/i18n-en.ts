@@ -4723,7 +4723,7 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.replyFooterConsoleHelp': 'Show the Console link in reply footers when remote terminal access and the brand signature are enabled. Turning this off hides only that link while keeping the brand signature and remote terminal access.',
   'botDefaults.replyFooterModel': 'Model information (model, reasoning effort, backend variant)',
   'botDefaults.replyFooterCompact': 'Compact reply footer',
-  'botDefaults.replyFooterCompactHelp': 'Shorten branding and durations, keep mentions, and hide routine completion notices. When timing is enabled, show waits only if they exceed 5 seconds.',
+  'botDefaults.replyFooterCompactHelp': 'Shorten branding, durations and reasoning effort (medium → med), keep mentions, and hide routine completion notices. When timing is enabled, show waits (⏳) only if they exceed 5 seconds.',
   'botDefaults.replyFooterEffortSource': 'Show reasoning effort source',
   'botDefaults.replyFooterEffortSourceHelp': 'Show selected / last run suffixes in reply footers and streaming model information. Turning this off keeps the model name and reasoning effort.\n\nOn: GPT-6.1-Sol high (selected) / (last run)\nOff: GPT-6.1-Sol high',
   'botDefaults.replyFooterUsage': 'Usage information',
