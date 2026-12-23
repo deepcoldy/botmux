@@ -4494,6 +4494,12 @@ export interface RoutingContext {
   cascadeBodyReentry?: true;
   /** An already-authorized effort command re-enters ordinary task admission. */
   effortTaskReentry?: true;
+  /** Daemon-only re-entry after the slash guards accepted a cold-start-capable
+   * passthrough for a dormant session. The ordinary admission path supplies the
+   * same quota/ownership/start-claim/refork fences as text, while the refork
+   * boundary keeps the command literal for prompt_ready delivery. Never derive
+   * this from message text or serialized event metadata. */
+  dormantRawPassthroughReentry?: { cmd: string; commandContent: string };
   /**
    * Topic-lease message-claim candidacy finalized in the group gate. The atomic
    * claim is taken only inside dispatchHumanMessageViaHandlers AFTER

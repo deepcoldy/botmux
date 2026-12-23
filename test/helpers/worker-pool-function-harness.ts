@@ -20,7 +20,7 @@ import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
-import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
+import { decideCodexAppSettlementActivationToken, isOrdinaryImExecutionConsumed } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
 import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
@@ -231,6 +231,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'sameExecution') return sameExecution;
   if (key === 'sameRuntime') return sameRuntime;
   if (key === 'decideCodexAppSettlementActivationToken') return decideCodexAppSettlementActivationToken;
+  if (key === 'isOrdinaryImExecutionConsumed') return isOrdinaryImExecutionConsumed;
   if (typeof key === 'string' && [
     'ownsCodexAppSettlementActivation',
     'matchCodexAppSettlementActivationToken',
