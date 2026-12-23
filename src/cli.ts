@@ -292,7 +292,7 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
@@ -482,7 +482,7 @@ import {
 } from './core/cross-principal-choice.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { type Brand, chatAppLink, larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
-import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, globalConfigPath, type WorkerConfig } from './global-config.js';
+import { clearWorkerConfig, mergeDashboardConfig, mergeGlobalConfig, mergeWorkerConfig, readGlobalConfig, readGlobalConfigBestEffort, setGlobalLocale, updateGlobalConfigBlock, globalConfigPath, type WorkerConfig } from './global-config.js';
 import { evaluateWorkerAdmission, formatMemoryBytes, readHostMemoryPressure } from './core/worker-budget.js';
 import { sessionScopeCapabilities } from './core/session-scope.js';
 import {
@@ -18854,6 +18854,7 @@ async function cmdSend(
                 sessionId: sid,
                 cliId,
                 planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -26332,7 +26333,7 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
  */
 async function cmdVoiceSetup(args: string[]): Promise<void> {
   const sub = (args[0] ?? '').toLowerCase();
-  const { readGlobalConfig, mergeGlobalConfig } = await import('./global-config.js');
+  const { readGlobalConfig, updateGlobalConfigBlock } = await import('./global-config.js');
   const {
     DEFAULT_SAMI_SPEAKER,
     DEFAULT_OPENAI_SPEAKER,
@@ -26384,8 +26385,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       return;
     }
     if (asrSub === 'disable' || asrSub === 'off') {
-      const curVoice = readGlobalConfig().voice ?? {};
-      mergeGlobalConfig({ voice: { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr: { ...(curVoice.asr ?? {}), enabled: false } } as any;
+      });
       console.log('✅ 已关闭语音识别（ASR）。重启 daemon 生效。');
       return;
     }
@@ -26401,7 +26406,6 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       const model = (await ask(rl, 'model（如 whisper-1）: ')).trim();
       if (!baseUrl || !model) { console.error('❌ baseUrl 和 model 必填，未写入。'); return; }
       const language = (await ask(rl, '语言提示（可选，如 zh，留空跳过）: ')).trim();
-      const curVoice = readGlobalConfig().voice ?? {};
       const asr: Record<string, any> = {
         enabled: true,
         baseUrl,
@@ -26409,7 +26413,12 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
         ...(apiKey ? { apiKey } : {}),
         ...(language ? { language } : {}),
       };
-      mergeGlobalConfig({ voice: { ...curVoice, asr } as any });
+      updateGlobalConfigBlock('voice', (current) => {
+        const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+          ? current as Record<string, any>
+          : {};
+        return { ...curVoice, asr } as any;
+      });
       console.log('\n✅ 已写入 voice.asr 配置。`botmux restart` 后，发给机器人的语音消息会自动转写。');
       console.log('   查看：`botmux voice asr status`  关闭：`botmux voice asr disable`');
     } finally {
@@ -26482,8 +26491,15 @@ async function cmdVoiceSetup(args: string[]): Promise<void> {
       voice.rate = value;
     } else if (rate && !Number.isNaN(Number(rate))) voice.rate = Number(rate);
 
-    const asr = readGlobalConfig().voice?.asr;
-    mergeGlobalConfig({ voice: { ...voice, ...(asr ? { asr } : {}) } });
+    updateGlobalConfigBlock('voice', (current) => {
+      const curVoice = current && typeof current === 'object' && !Array.isArray(current)
+        ? current as Record<string, any>
+        : {};
+      // Carry the existing ASR block over; the interactive TTS setup replaces
+      // the rest of the voice block with the answers collected above.
+      const asr = curVoice.asr;
+      return { ...voice, ...(asr ? { asr } : {}) } as any;
+    });
     console.log('\n✅ 已写入 voice 配置。`botmux restart` 后，配了语音的机器人回复卡片底部会出现「🔊 语音总结」按钮。');
     console.log('   查看：`botmux voice status`  关闭：`botmux voice disable`');
 
@@ -26569,9 +26585,12 @@ function removePluginId(list: unknown, pluginId: string): string[] {
 }
 
 function updateGlobalPluginBinding(pluginId: string, enable: boolean): void {
-  const current = readGlobalConfig().plugins ?? [];
-  const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-  mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+  // Read the latest plugin id list inside the global config lock so a
+  // concurrent `botmux plugin enable/disable` cannot overwrite another id (#5997).
+  updateGlobalConfigBlock('plugins', (current) => {
+    const next = enable ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+    return next.length > 0 ? next : null;
+  });
 }
 
 function failPluginDependency(error: unknown): never {

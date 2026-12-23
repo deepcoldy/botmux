@@ -273,6 +273,7 @@ export function createOhMyPiAdapter(
       skillSystemPrompt,
       env,
       promptInjection,
+      reattach,
     }) {
       const sessionDir = ompSessionDir(sessionId);
       const args = ['--no-title'];
@@ -320,14 +321,21 @@ export function createOhMyPiAdapter(
       // cannot predict complex profile/project/overlay Settings precedence. Appending
       // via the extension after native discovery completes preserves 100% faithful
       // native Settings resolution while cleanly injecting Botmux rules.
-      const turnBoundaryExt = resolveExtensionPath();
+      let turnBoundaryExt = resolveExtensionPath();
       if (!turnBoundaryExt) {
-        throw new Error(
-          'Failed to resolve or materialize Pi turn-boundary extension for OMP; ' +
-          'refusing to start without extension to avoid suppressing native APPEND_SYSTEM.md discovery',
-        );
+        if (reattach) {
+          // Predicted pure reattach ignores rebuilt argv; do not block recovery
+          // on a transient materialization failure. A fresh downgrade is gated by
+          // the worker's validateFreshLaunch strict re-check.
+          turnBoundaryExt = undefined;
+        } else {
+          throw new Error(
+            'Failed to resolve or materialize Pi turn-boundary extension for OMP; ' +
+            'refusing to start without extension to avoid suppressing native APPEND_SYSTEM.md discovery',
+          );
+        }
       }
-      args.push('--extension', turnBoundaryExt);
+      if (turnBoundaryExt) args.push('--extension', turnBoundaryExt);
 
       if (env && promptInjection === 'none') clearBotmuxPromptEnv(env);
       else if (env && botmuxAppendPrompt) {

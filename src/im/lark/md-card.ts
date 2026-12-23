@@ -20,7 +20,7 @@
  */
 
 import { normalizeReplyFooterExtra, renderReplyFooterTemplate, resolveReplyFooterPolicy } from '../../services/reply-footer.js';
-import { hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -1044,6 +1044,8 @@ export function cardUsageFooterSegment(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+const COMPACT_EFFORT_LABELS: Readonly<Record<string, string>> = { medium: 'med', minimal: 'min' };
+
 /** Format the effort token for the runtime identity segment and apply the
  *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
  *  unmapped model-label branches. The mapped `Name (Effort)` form capitalizes
@@ -1054,9 +1056,12 @@ function runtimeEffortLabel(
   locale: Locale | undefined,
   capitalize: boolean,
   showSource: boolean,
+  abbreviate = false,
 ): string {
-  const compact = compactRuntimeLabel(reasoningEffort, 10);
-  if (!compact) return '';
+  const raw = compactRuntimeLabel(reasoningEffort, 10);
+  if (!raw) return '';
+  // 紧凑页脚只缩写超过 4 个字母的档位（medium → med、minimal → min），其余本来就短，原样保留。
+  const compact = abbreviate ? (COMPACT_EFFORT_LABELS[raw.toLowerCase()] ?? raw) : raw;
   const effort = capitalize
     ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
     : compact;
@@ -1120,7 +1125,7 @@ function strongRuntimeLabel(label: string): string {
 export function cardUsageRuntimeSegment(
   usage: CardUsageSnapshot,
   locale?: Locale,
-  options: { showEffortSource?: boolean } = {},
+  options: { showEffortSource?: boolean; compact?: boolean } = {},
 ): string | null {
   // Strip a leading `provider/` routing prefix (e.g. `model_hub/es1_orange_o48`
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
@@ -1133,7 +1138,7 @@ export function cardUsageRuntimeSegment(
   if (mappedName) {
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
     // The effort-source qualifier is preserved exactly as on the raw-ID path.
-    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false);
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false, options.compact === true);
     return `${strongRuntimeLabel(model)}${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
@@ -1141,7 +1146,7 @@ export function cardUsageRuntimeSegment(
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false);
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false, options.compact === true);
   const tail = [variant, effortLabel].filter(Boolean);
   return `${strongRuntimeLabel(model)}${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
@@ -1227,16 +1232,6 @@ export function cardModelFallbackNotice(
   }, locale);
 }
 
-function compactReplyDuration(ms: number): string {
-  if (ms > 0 && ms < 1000) return '<1s';
-  const total = Math.round(ms / 1000);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60;
-  const seconds = total % 60;
-  return (hours ? hours + 'h' : '') + (minutes ? minutes + 'm' : '')
-    + (seconds || !total ? seconds + 's' : '');
-}
-
 function formatReplyDuration(durationMs: number, locale?: Locale): string {
   // Round before splitting units so seconds never overflow into 60.0.
   const tenths = Math.round(durationMs / 100);
@@ -1297,22 +1292,24 @@ export function buildReplyCardFooter(opts: {
     ? cardUsageFooterSegment(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
     : null;
   const runtimeSeg = opts.usage && policy.model
-    ? cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource })
+    ? cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource, compact: policy.compact })
     : null;
   const durationMs = opts.presentation?.timing?.executionDurationMs ?? opts.executionDurationMs;
   const hasDuration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
   const waitingMs = opts.presentation?.timing?.waitingDurationMs ?? opts.waitingDurationMs;
   const hasWaiting = typeof waitingMs === 'number' && Number.isFinite(waitingMs) && waitingMs >= 0;
-  const duration = (ms: number) => policy.compact ? compactReplyDuration(ms) : formatReplyDuration(ms, opts.locale);
   const waitingText = hasWaiting && (!policy.compact || waitingMs > 5000)
-    ? t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale)
+    ? (policy.compact
+        ? compactReplyTimingSegment('waiting', waitingMs)
+        : t('card.waiting_duration', { duration: formatReplyDuration(waitingMs, opts.locale) }, opts.locale))
     : null;
   const durationText = hasDuration
-    ? (policy.compact ? `⏱ ${duration(durationMs)}`
-      : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
-        { duration: duration(durationMs) }, opts.locale))
+    ? (policy.compact
+        ? compactReplyTimingSegment('execution', durationMs)
+        : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
+            { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale))
     : null;
-  const timingSeg = [waitingText, durationText].filter((s): s is string => Boolean(s)).join(' · ') || null;
+  const timingSeg = [waitingText, durationText].filter((x): x is string => Boolean(x)).join(' · ') || null;
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
   // 有名字只显示名字，没有名字退回短 ID；发出本会话话题时由出口兜底换回短 ID。
   const sessionSeg = replyFooterSessionSegment(
@@ -1366,7 +1363,9 @@ export function buildReplyCardFooter(opts: {
     if (runtimeSeg) parts.push(runtimeSeg);
     if (waitingText) parts.push(waitingText);
     if (durationText) parts.push(durationText);
-    if (sessionSeg) parts.push(sessionSeg);
+    // 精简页脚把会话放在最前（#6008），一行放不下时最后才被挤掉；标准页脚仍排在计时之后。
+    if (sessionSeg && policy.compact) parts.unshift(sessionSeg);
+    else if (sessionSeg) parts.push(sessionSeg);
     if (extraSeg) parts.push(extraSeg);
     if (recipientSeg) parts.push(recipientSeg);
     signMarker = Boolean(usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || extraSeg);
@@ -1436,7 +1435,7 @@ export function buildReplyCardFooterElements(
       controls.push({ tag: 'markdown', text_size: 'notation', content: `<font color='grey'>${runtime}</font>` });
     }
     const effort = runtimeEffortLabel(opts.usage.reasoningEffort, opts.usage.reasoningEffortSource,
-      opts.locale, false, policy.effortSource);
+      opts.locale, false, policy.effortSource, policy.compact);
     controls.push({
       tag: 'select_static', type: 'text',
       placeholder: { tag: 'plain_text', content: effort || t('card.effort.select', undefined, opts.locale) },

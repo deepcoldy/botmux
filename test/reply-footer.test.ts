@@ -450,7 +450,57 @@ describe('compact reply layout', () => {
     expect(line).toContain('⏱ 8m36s · <at id=ou_test></at>');
     expect(line).not.toContain('5s');
     expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content)
-      .toContain('5s · ⏱ 1m');
+      .toContain('⏳ 5s · ⏱ 1m');
+    expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001 })!.content).not.toContain('Waiting');
+    // 标准页脚照旧用文字。
+    expect(buildReplyCardFooter({ ...opts, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content).not.toContain('⏳');
+  });
+  it('puts the session first only in the compact footer', () => {
+    const M = REPLY_CARD_FOOTER_MARKER;
+    const at = '<at id=ou_test></at>';
+    const line = (replyFooterCompact: boolean, sessionName?: string, extra: object = {}) => buildReplyCardFooter({
+      brand: '', recipientOpenIds: ['ou_test'], usage: { context: null, tokens: null, model: 'demo-model', reasoningEffort: 'medium' },
+      waitingDurationMs: 5100, executionDurationMs: 485_000, locale: 'en',
+      presentation: { footerPreferences: { replyFooterCompact, replyFooterSession: true }, shortSessionId: 'a1b2c3d4', sessionName }, ...extra,
+    })!.content.replace(/<\/?font[^>]*>/g, '');
+    expect(line(true, '接口改造')).toBe(`${D}接口改造${D} ·${M} **demo-model**\u00a0med · ⏳ 5s · ⏱ 8m5s · ${at}`);
+    expect(line(true)).toBe(`sid: a1b2c3d4 ·${M} **demo-model**\u00a0med · ⏳ 5s · ⏱ 8m5s · ${at}`);
+    expect(line(true, '接口改造', { brand: 'SIGNATURE' })).toMatch(new RegExp(`^${D}接口改造${D} ·${M} SIGNATURE · `));
+    // 用量照开关显示，排在会话名之后。
+    expect(line(true, '接口改造', { usage: facts })).toMatch(new RegExp(`^${D}接口改造${D} ·${M} Context 100/1K · \\*\\*gpt-6\\.1-sol`));
+    // 标准页脚的顺序和内容不变。
+    expect(line(false, '接口改造')).toBe(`**demo-model**\u00a0medium ·${M} Waiting 5.1s · Execution time 8m 5.0s · ${D}接口改造${D} · Sent to: ${at}`);
+  });
+  it('swaps or removes a leading session name without a stray divider or a lost signature', () => {
+    const M = REPLY_CARD_FOOTER_MARKER;
+    const card = (sessionName?: string, shortSessionId: string | undefined = 'a1b2c3d4', session = true) => buildCanonicalFinalReplyCard({
+      brand: '', markdown: '正文', recipientOpenId: 'ou_test', executionDurationMs: 5000,
+      presentation: { footerPreferences: { replyFooterCompact: true, replyFooterSession: session }, shortSessionId, sessionName },
+    });
+    const footerOf = (raw: string) => JSON.parse(raw).body.elements.find((e: any) => e.element_id === 'botmux_reply_footer').content;
+    for (const stamp of [(raw: string) => raw, (raw: string) => markGroupContextCardPurpose(raw, 'message')]) {
+      const named = stamp(card('接口 · 改造'));
+      expect(JSON.parse(stripReplyFooterSessionName(named, 'a1b2c3d4'))).toEqual(JSON.parse(stamp(card())));
+      const bare = footerOf(stripReplyFooterSessionName(named));
+      expect(bare).not.toContain('改造');
+      expect(bare).toContain(`<font color='grey'>${M} ⏱ 5s · <at id=ou_test></at>`);
+    }
+    const middle = JSON.stringify({ body: { elements: [{ element_id: 'botmux_reply_footer', content: `ctx 1% ·${M} ${D}接口改造${D} · ⏱ 3s · ${D}接口改造${D} · x` }] } });
+    expect(JSON.parse(stripReplyFooterSessionName(middle)).body.elements[0].content).toBe(`ctx 1% ·${M} ⏱ 3s · x`);
+  });
+  it('abbreviates long effort levels only in the compact footer', () => {
+    const compactPrefs = normalizeReplyFooter({ replyFooterCompact: true });
+    const effortOf = (reasoningEffort: string, footerPreferences = compactPrefs, extra: object = {}) =>
+      buildReplyCardFooter({ usage: { ...facts, reasoningEffort, reasoningEffortSource: undefined, ...extra }, presentation: { footerPreferences } })!.content;
+    expect(effortOf('medium')).toMatch(/Max · med(?![a-z])/);
+    expect(effortOf('medium')).not.toContain('medium');
+    expect(effortOf('minimal')).toMatch(/· min(?![a-z])/);
+    for (const kept of ['low', 'high', 'xhigh', 'max']) expect(effortOf(kept)).toContain(`Max · ${kept}`);
+    expect(effortOf('medium', {})).toContain('Max · medium');
+    // 映射过显示名的模型走「名字 (档位)」，缩写同样首字母大写。
+    const mapped = { modelDisplayName: 'Demo Model', modelDisplayNameModel: facts.model };
+    expect(effortOf('medium', compactPrefs, mapped)).toContain('(Med)');
+    expect(effortOf('medium', {}, mapped)).toContain('(Medium)');
   });
   it('omits only normal completion and allows an authorization wait to be resolved', () => {
     const card = buildCanonicalFinalReplyCard({ ...compact, markdown: 'Answer' });

@@ -24,7 +24,7 @@ import {
 } from '../../services/skill-pack-store.js';
 import type { BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs } from '../../bot-registry.js';
-import { readGlobalConfig, mergeGlobalConfig } from '../../global-config.js';
+import { readGlobalConfig, updateGlobalConfigBlock } from '../../global-config.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { globalBuiltinSkillInjectionDefault, isSkillInjectionMode } from '../../skills/injection-mode.js';
 import type { CliId } from '../../adapters/cli/types.js';
@@ -208,16 +208,28 @@ function runInjection(args: string[]): AdminCommandResult {
   if (!arg) {
     return { code: 0, stdout: `builtinInjection: ${globalBuiltinSkillInjectionDefault()}\n`, stderr: '' };
   }
-  const existing = readGlobalConfig().skills ?? {};
+  // Read the latest raw skills block inside the global config lock so a
+  // concurrent `skills delivery`/Dashboard save cannot lose this subkey (#5997).
+  const readSkillsBlock = (current: unknown): Record<string, unknown> =>
+    current && typeof current === 'object' && !Array.isArray(current)
+      ? { ...(current as Record<string, unknown>) }
+      : {};
   if (arg === 'unset') {
-    const { builtinInjection: _drop, ...rest } = existing;
-    mergeGlobalConfig({ skills: Object.keys(rest).length > 0 ? rest : null });
+    updateGlobalConfigBlock('skills', (current) => {
+      const rest = readSkillsBlock(current);
+      delete rest.builtinInjection;
+      return Object.keys(rest).length > 0 ? rest : null;
+    });
     return { code: 0, stdout: `builtinInjection unset → ${globalBuiltinSkillInjectionDefault()}\n`, stderr: '' };
   }
   if (!isSkillInjectionMode(arg)) {
     return { code: 2, stdout: '', stderr: 'usage: botmux skills injection [global|prompt|off|unset]\n' };
   }
-  mergeGlobalConfig({ skills: { ...existing, builtinInjection: arg } });
+  updateGlobalConfigBlock('skills', (current) => {
+    const next = readSkillsBlock(current);
+    next.builtinInjection = arg;
+    return next;
+  });
   return { code: 0, stdout: `builtinInjection: ${arg}\n`, stderr: '' };
 }
 
