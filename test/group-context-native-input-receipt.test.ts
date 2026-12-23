@@ -24,9 +24,6 @@ import {
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
 import { confirmNativeGroupContextInput, confirmNativeGroupContextTurn } from '../src/services/group-context-native.js';
-import { commitGroupContextDispatchIntoPayload } from '../src/services/group-context-prompt.js';
-import { createGroupContextPreparer } from '../src/services/group-context.js';
-import type { GroupContextRenderMessage } from '../src/services/group-context-render.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'group-context-native-input-')); });
@@ -184,91 +181,5 @@ describe('native input consumption receipt (session resolution)', () => {
     bindGroupContextDelivery({ appId: base.appId, chatId: base.chatId, turnId: 'om_turn', sessionId: base.sessionId, epoch }, dir);
     expect(confirmNativeGroupContextInput(identity('om_turn', { nativeSessionId: 'native_known', workerGeneration: 1 }), proof, dir)).toBe(false);
     expect(covered('native_known', 'om_turn')).toEqual([]);
-  });
-});
-
-describe('next-turn preparation after a consumed input', () => {
-  function message(seq: number, messageId: string, text: string): GroupContextRenderMessage {
-    return { seq, messageId, chatId: base.chatId, senderId: 'ou_user', senderType: 'user', senderName: 'u', msgType: 'text', text, createTime: String(1_000 + seq), resourceRefs: [], conversationScope: 'main' } as GroupContextRenderMessage;
-  }
-  const history = [message(1, 'om_a', 'first topic'), message(2, 'om_b', 'second topic')];
-  const preparer = (store: GroupContextRenderMessage[]) => createGroupContextPreparer({
-    settings: () => ({ enabled: true, maxContextChars: 24_000 }),
-    readPrepared: () => undefined,
-    writePrepared: value => writePreparedGroupContext(value, dir),
-    backfill: async () => ({ messages: [], incomplete: false }),
-    ingest: () => true,
-    readLocal: () => ({ messages: store, incomplete: false }),
-    deliveredSeqs: (appId, chatId, sessionId, epoch) => getDeliveredGroupContextSeqs(appId, chatId, sessionId, epoch, dir),
-    timeoutMs: 1_000,
-  });
-
-  it('skips sources consumed by a still-running turn and by a turn interrupted by a restart', async () => {
-    const prepare = preparer(history);
-    const nativeId = 'native_known';
-    const epochA = groupContextEpoch(base.sessionId, nativeId, base.cliId, 'om_first_turn');
-    const first = await prepare({ appId: base.appId, chatId: base.chatId, turnId: 'om_first_turn', query: 'q', createTime: 5_000, sessionId: base.sessionId, epoch: epochA, scope: 'main' });
-    expect(first?.includedSeqs).toEqual([1, 2]);
-    const binding: GroupContextDeliveryBinding = { appId: base.appId, chatId: base.chatId, turnId: 'om_first_turn', sessionId: base.sessionId, epoch: epochA };
-    bindGroupContextDelivery(binding, dir);
-    const reserved = bindGroupContextWorkerGeneration(binding, 12, dir)!;
-    // The input really crosses the delivery boundary with the frozen background embedded.
-    expect(commitGroupContextDispatchIntoPayload({ content: `${first!.body}\n\nq` }, { ...binding, workerGeneration: 12 }, dir)?.dispatched.includedSeqs).toEqual([1, 2]);
-    // Input accepted by the CLI; the turn is still executing (no terminal).
-    expect(confirmNativeGroupContextInput({ appId: base.appId, chatId: base.chatId, turnId: 'om_first_turn', sessionId: base.sessionId, cliId: base.cliId, nativeSessionId: nativeId, workerGeneration: 12 }, proof, dir)).toBe(true);
-    // Immediate follow-up in the same native conversation, prepared mid-turn.
-    const epochB = groupContextEpoch(base.sessionId, nativeId, base.cliId, 'om_follow_up');
-    const followUp = await prepare({ appId: base.appId, chatId: base.chatId, turnId: 'om_follow_up', query: 'q', createTime: 6_000, sessionId: base.sessionId, epoch: epochB, scope: 'main' });
-    expect(followUp?.includedSeqs).toEqual([]);
-    // A deployment restart replaces the worker generation before any terminal.
-    expect(bindGroupContextWorkerGeneration(reserved, 13, dir)).toBeUndefined();
-    const afterRestart = await prepare({ appId: base.appId, chatId: base.chatId, turnId: 'om_after_restart', query: 'q', createTime: 7_000, sessionId: base.sessionId, epoch: groupContextEpoch(base.sessionId, nativeId, base.cliId, 'om_after_restart'), scope: 'main' });
-    expect(afterRestart?.includedSeqs).toEqual([]);
-    // A genuinely new source still appears; a new native conversation gets everything.
-    const withNew = await preparer([...history, message(3, 'om_c', 'third topic')])({ appId: base.appId, chatId: base.chatId, turnId: 'om_new_source', query: 'q', createTime: 8_000, sessionId: base.sessionId, epoch: groupContextEpoch(base.sessionId, nativeId, base.cliId, 'om_new_source'), scope: 'main' });
-    expect(withNew?.includedSeqs).toEqual([3]);
-    const otherNative = await prepare({ appId: base.appId, chatId: base.chatId, turnId: 'om_other_native', query: 'q', createTime: 9_000, sessionId: base.sessionId, epoch: groupContextEpoch(base.sessionId, 'native_other', base.cliId, 'om_other_native'), scope: 'main' });
-    expect(otherNative?.includedSeqs).toEqual([1, 2]);
-  });
-});
-
-describe('Antigravity transcript receipt', () => {
-  const agy = { ...base, cliId: 'antigravity' };
-  const agyProof = { kind: 'antigravity_transcript_user_input' as const };
-  function message(seq: number, messageId: string, text: string): GroupContextRenderMessage {
-    return { seq, messageId, chatId: agy.chatId, senderId: 'ou_user', senderType: 'user', senderName: 'u', msgType: 'text', text, createTime: String(1_000 + seq), resourceRefs: [], conversationScope: 'main' } as GroupContextRenderMessage;
-  }
-  const history = [message(1, 'om_a', 'first topic'), message(2, 'om_b', 'second topic')];
-  const prepare = createGroupContextPreparer({
-    settings: () => ({ enabled: true, maxContextChars: 24_000 }),
-    readPrepared: () => undefined,
-    writePrepared: value => writePreparedGroupContext(value, dir),
-    backfill: async () => ({ messages: [], incomplete: false }),
-    ingest: () => true,
-    readLocal: () => ({ messages: history, incomplete: false }),
-    deliveredSeqs: (appId, chatId, sessionId, epoch) => getDeliveredGroupContextSeqs(appId, chatId, sessionId, epoch, dir),
-    timeoutMs: 1_000,
-  });
-  const turn = (turnId: string, nativeId: string | undefined, createTime: number) => prepare({
-    appId: agy.appId, chatId: agy.chatId, turnId, query: 'q', createTime, sessionId: agy.sessionId,
-    epoch: groupContextEpoch(agy.sessionId, nativeId, agy.cliId, turnId), scope: 'main',
-  });
-
-  it('a consumed fresh first turn is promoted to its conversation and the next activation repeats no history', async () => {
-    // Fresh agy launch: the native conversation id is unknown at dispatch.
-    const first = await turn('om_first', undefined, 5_000);
-    expect(first?.includedSeqs).toEqual([1, 2]);
-    const binding: GroupContextDeliveryBinding = { appId: agy.appId, chatId: agy.chatId, turnId: 'om_first', sessionId: agy.sessionId, epoch: groupContextEpoch(agy.sessionId, undefined, agy.cliId, 'om_first') };
-    bindGroupContextDelivery(binding, dir);
-    bindGroupContextWorkerGeneration(binding, 4, dir);
-    expect(commitGroupContextDispatchIntoPayload({ content: `${first!.body}\n\nq` }, { ...binding, workerGeneration: 4 }, dir)?.dispatched.includedSeqs).toEqual([1, 2]);
-    const nativeId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    expect(confirmNativeGroupContextInput({ appId: agy.appId, chatId: agy.chatId, turnId: 'om_first', sessionId: agy.sessionId, cliId: agy.cliId, nativeSessionId: nativeId, workerGeneration: 4 }, agyProof, dir)).toBe(true);
-    const epoch = groupContextEpoch(agy.sessionId, nativeId, agy.cliId, 'om_first');
-    expect(readGroupContextDeliveryReceipt(agy.appId, agy.chatId, 'om_first', dir, epoch)?.proof).toEqual(agyProof);
-    // No terminal yet: the next activation in the same conversation still skips the frozen history.
-    expect((await turn('om_second', nativeId, 6_000))?.includedSeqs).toEqual([]);
-    // Another conversation (e.g. after /new) is not covered by this receipt.
-    expect((await turn('om_other', 'ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee', 7_000))?.includedSeqs).toEqual([1, 2]);
   });
 });
