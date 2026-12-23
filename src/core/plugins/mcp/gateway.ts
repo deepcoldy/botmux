@@ -64,6 +64,7 @@ import {
   hostResultDeliveryId,
   resultAuthorityScope,
   protectedExecutionSubmission,
+  submittedStatusArguments,
   protectedResultPluginPolicy,
   protectedResultToolPolicy,
   requiresResultIsolation,
@@ -468,7 +469,9 @@ function allocateName(
   return value;
 }
 
-type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown'; current?: () => boolean };
+type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown'; current?: () => boolean;
+  /** Declared arguments of the caller's own request; see statusArguments. */
+  submitted?: Readonly<Record<string, string>> };
 
 export class PluginMcpGateway {
   readonly server: Server;
@@ -1280,7 +1283,10 @@ export class PluginMcpGateway {
           if (operation?.status === 'pending' && operation.current && !operation.current()) {
             operation.status = 'unknown'; delete operation.current;
           }
-          return { content: [{ type: 'text', text: JSON.stringify({ status: operation?.status ?? 'unknown' }) }] };
+          return { content: [{ type: 'text', text: JSON.stringify({
+            status: operation?.status ?? 'unknown',
+            ...(operation?.submitted && operation.status !== 'pending' ? { submitted: operation.submitted } : {}),
+          }) }] };
         }
         const readTurn = this.assertReadOnlyCall(route, identity);
         const protectedTurn = this.assertProtectedCall(route, identity);
@@ -1305,7 +1311,8 @@ export class PluginMcpGateway {
         }
         if (protectedExecution && toolMode === 'delivery') {
           operation = { status: 'pending', current: () => settleProtectedCall
-            ? settleProtectedCall.isCurrent(identity) : resultAuthorityScope(this.trustedTurnIdentity?.()) === authorityScope };
+            ? settleProtectedCall.isCurrent(identity) : resultAuthorityScope(this.trustedTurnIdentity?.()) === authorityScope,
+            submitted: submittedStatusArguments(toolPolicy, request.params.arguments) };
           const key = this.protectedOperationKey(route.connection.pluginId, identity!);
           this.protectedOperations.delete(key);
           this.protectedOperations.set(key, operation);

@@ -18,6 +18,7 @@ export {
   protectedResultToolPolicy,
   requiresResultIsolation,
   snapshotResultEgressPolicy,
+  submittedStatusArguments,
 } from './protected-result-policy.js';
 export type {
   GatewayProtectedResultPluginPolicy,

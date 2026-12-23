@@ -154,6 +154,12 @@ describe('host-required MCP result isolation', () => {
     expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [
       { type: 'text', text: '{"status":"delivered"}' },
     ] });
+    for (const name of ['deliver_query_result_for_user', 'export_query_to_excel_file']) {
+      const submitted = { sql: `SELECT 1 /* ${name} */`, datasource: 'synthetic' };
+      expect(await client.callTool({ name, arguments: { ...submitted, question: 'not echoed' } })).toEqual(SUBMITTED);
+      const receipt = await client.callTool({ name: 'get_query_delivery_status_for_user' }) as { content: Array<{ text: string }> };
+      expect(JSON.parse(receipt.content[0]!.text)).toEqual({ status: 'delivered', submitted });
+    }
     expect(await client.callTool({ name: 'botmux_result_delivery_status', arguments: {
       plugin_id: 'data-mcp', delivery_id: 'delivery_canary_001',
     } })).toEqual({ content: [{ type: 'text', text: '{"status":"delivered"}' }] });

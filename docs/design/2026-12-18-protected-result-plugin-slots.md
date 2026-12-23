@@ -49,7 +49,7 @@
       "cardTitleOnly": true,
       "tools": {
         "inspect_report_catalog": "metadata",
-        "render_report": "delivery",
+        "render_report": { "mode": "delivery", "statusArguments": ["report_definition"] },
         "report_status": { "mode": "host-status", "hostStatusVisible": true },
         "hidden_status": { "mode": "host-status" },
         "check_report": {
@@ -98,6 +98,8 @@
 | `deny` | 否 | 固定保护错误 | 在任何下游副作用之前拒绝 |
 
 对象式声明中的未列出工具与显式 `deny` 相同。插件级 `hostStatusVisible` 只控制宿主工具 `botmux_result_delivery_status`；工具级同名位只控制对应的 `host-status` 工具。两者缺省都为 false。
+
+`delivery` 工具可用 `statusArguments` 列出最多 8 个请求参数名。调用结束后，可见的 `host-status` 工具会在 `submitted` 字段里原样返回本次请求中的这些字符串参数，便于模型在后续轮次确认上一次提交的内容。取值只来自宿主收到的本人请求，不读取下游返回；`pending` 时不返回，非字符串或超过 16384 字符的参数省略。记录与状态同生命周期（同一会话、同一调用人的最近一次投递，仅存内存）。`submitted` 表示提交过的参数，不代表执行成功，结论仍以 `status` 为准。
 
 `resourceOpaque: true` 表示即使用户对精确对象拥有既有读取授权，原始资源仍不可经 Botmux 入口回读。`cardTitleOnly: true` 表示已投递卡片最多暴露真实的 plain-text 标题，不从正文、附件名或图片标签推断标题。缺省值均为 false；pending/unknown 围栏不受这两个开关影响。所有对象式声明都会在新索引中持久化完整的两个布尔值（包括双 false），因此显式迁移记录与缺字段的旧记录可区分；旧数组形式不写该字段。
 

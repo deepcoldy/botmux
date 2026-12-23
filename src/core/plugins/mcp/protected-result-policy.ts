@@ -11,6 +11,10 @@ export interface ProtectedResultToolDeclaration {
   /** A host-status tool otherwise returns only the fixed submitted receipt. */
   hostStatusVisible?: boolean;
   projection?: ProtectedStatusProjection;
+  /** Delivery tools only: string request arguments that a visible host-status
+   * tool repeats once the operation settles. Values are the caller's own
+   * request as received by the host, never anything returned downstream. */
+  statusArguments?: readonly string[];
 }
 
 export interface ProtectedResultPluginDeclaration {
@@ -61,6 +65,9 @@ const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{0,99}$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,200}$/;
 const HOST_CAPABILITY = /^[a-z][a-z0-9_]{0,127}$/;
 const MODES: readonly ProtectedResultToolMode[] = ['metadata', 'delivery', 'host-status', 'projected-status', 'deny'];
+const ARGUMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const MAX_STATUS_ARGUMENTS = 8;
+const MAX_STATUS_ARGUMENT_LENGTH = 16_384;
 const DENY = Object.freeze({ mode: 'deny' as const });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -80,6 +87,26 @@ function boolean(value: unknown, fallback = false): boolean {
   return value === undefined ? fallback : value;
 }
 
+function snapshotStatusArguments(value: unknown, mode: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (mode !== 'delivery' || !Array.isArray(value) || !value.length || value.length > MAX_STATUS_ARGUMENTS
+    || value.some(name => typeof name !== 'string' || !ARGUMENT_NAME.test(name))
+    || new Set(value).size !== value.length) invalid();
+  return Object.freeze([...value as string[]]);
+}
+
+/** Copy only declared, bounded string arguments from the caller's request. */
+export function submittedStatusArguments(
+  tool: GatewayProtectedResultToolPolicy | undefined,
+  args: Record<string, unknown> | undefined,
+): Readonly<Record<string, string>> | undefined {
+  const entries = (tool?.statusArguments ?? []).flatMap(name => {
+    const value = args && Object.hasOwn(args, name) ? args[name] : undefined;
+    return typeof value === 'string' && value.length <= MAX_STATUS_ARGUMENT_LENGTH ? [[name, value] as const] : [];
+  });
+  return entries.length ? Object.freeze(Object.fromEntries(entries)) : undefined;
+}
+
 function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProtectedResultToolPolicy {
   if (typeof value === 'string') {
     if (!MODES.includes(value as ProtectedResultToolMode)) invalid();
@@ -91,9 +118,10 @@ function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProt
   }
   if (!isRecord(value) || !MODES.includes(value.mode as ProtectedResultToolMode)
     || !exactKeys(value, allowHostExtensions
-      ? ['mode', 'hostStatusVisible', 'projection', 'project', 'projectCapability', 'forceProtectedExecution']
-      : ['mode', 'hostStatusVisible', 'projection'])) invalid();
+      ? ['mode', 'hostStatusVisible', 'projection', 'statusArguments', 'project', 'projectCapability', 'forceProtectedExecution']
+      : ['mode', 'hostStatusVisible', 'projection', 'statusArguments'])) invalid();
   const hostStatusVisible = boolean(value.hostStatusVisible);
+  const statusArguments = snapshotStatusArguments(value.statusArguments, value.mode);
   if (value.mode !== 'host-status' && value.hostStatusVisible !== undefined) invalid();
   if (value.project !== undefined && (!allowHostExtensions || typeof value.project !== 'function')) invalid();
   if (value.projectCapability !== undefined && (!allowHostExtensions || value.project === undefined
@@ -106,6 +134,7 @@ function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProt
   return Object.freeze({
     mode: value.mode as ProtectedResultToolMode,
     ...(value.mode === 'host-status' ? { hostStatusVisible } : {}),
+    ...(statusArguments ? { statusArguments } : {}),
     ...(value.projection !== undefined
       ? { projection: snapshotProtectedStatusProjection(value.projection) }
       : {}),

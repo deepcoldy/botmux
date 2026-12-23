@@ -17,6 +17,7 @@ import {
   protectedResultReadPolicy,
   type ProtectedResultPluginDeclaration,
 } from '../src/core/plugins/mcp/result-egress-policy.js';
+import { isProtectedResultToolsConfig } from '../src/core/plugins/mcp/protected-result-policy.js';
 import { deliverProtectedResult } from '../src/services/protected-result-delivery.js';
 import type { ProtectedMcpCallLifetimeHandler } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
@@ -108,6 +109,7 @@ describe('generic protected-result plugin slots', () => {
     configure?: (value: ProtectedResultPluginDeclaration) => void;
     deliver?: GatewayTrustedResultDeliveryHandler;
     ownerSendSignature?: (pluginId: string) => string | undefined;
+    identity?: () => GatewayTrustedTurnIdentity;
   } = {}) {
     const configured = { [PLUGIN]: declaration() };
     options.configure?.(configured[PLUGIN]);
@@ -122,7 +124,7 @@ describe('generic protected-result plugin slots', () => {
     const lifetime = vi.fn<ProtectedMcpCallLifetimeHandler>(() => undefined);
     const gateway = new PluginMcpGateway([PLUGIN], process.env, {
       resultEgressPolicy: policy,
-      trustedTurnIdentity: identity,
+      trustedTurnIdentity: options.identity ?? identity,
       trustedResultDelivery: delivered,
       trustedResultStatus: status,
       protectedCallLifetime: lifetime,
@@ -278,6 +280,77 @@ describe('generic protected-result plugin slots', () => {
     const executed = readFileSync(join(pluginHome(PLUGIN), 'executed'), 'utf8');
     expect(executed).not.toContain('report_status');
     expect(executed).not.toContain('hidden_status');
+  });
+
+  describe('statusArguments', () => {
+    const declare = (value: ProtectedResultPluginDeclaration) => {
+      value.tools.render_report = { mode: 'delivery', statusArguments: ['report_definition', 'limit'] };
+    };
+    const status = async (client: Client) => parse(await client.callTool({ name: 'report_status' }));
+
+    it('repeats only declared string arguments of the caller request, never downstream output', async () => {
+      const { client } = await setup({ configure: declare });
+      expect(await client.callTool({ name: 'render_report', arguments: {
+        report_definition: 'SELECT 1', limit: 5, title: 'undeclared',
+      } })).toEqual(SUBMITTED);
+      expect(await status(client)).toEqual({ status: 'delivered', submitted: { report_definition: 'SELECT 1' } });
+      // The latest operation replaces the record instead of leaking the previous request.
+      await client.callTool({ name: 'render_report', arguments: { title: 'no declared argument' } });
+      expect(await status(client)).toEqual({ status: 'delivered' });
+    });
+
+    it('omits oversized values and keeps the boundary value', async () => {
+      const { client } = await setup({ configure: declare });
+      await client.callTool({ name: 'render_report', arguments: { report_definition: 'x'.repeat(16_385) } });
+      expect(await status(client)).toEqual({ status: 'delivered' });
+      await client.callTool({ name: 'render_report', arguments: { report_definition: 'x'.repeat(16_384) } });
+      expect((await status(client)).submitted).toEqual({ report_definition: 'x'.repeat(16_384) });
+    });
+
+    it('stays silent while pending, for undeclared tools and for hidden status tools', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let entered!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const { client } = await setup({ configure: declare, deliver: async ({ delivery }) => {
+        entered(); await gate;
+        return { delivered: true as const, deliveryId: delivery.deliveryId, fileCount: 0, messageIds: ['om_custom_card'] };
+      } });
+      const call = client.callTool({ name: 'render_report', arguments: { report_definition: 'SELECT 2' } });
+      await started;
+      expect(await status(client)).toEqual({ status: 'pending' });
+      release(); await call;
+      expect((await status(client)).submitted).toEqual({ report_definition: 'SELECT 2' });
+      expect(await client.callTool({ name: 'hidden_status' })).toEqual(SUBMITTED);
+
+      const plain = await setup();
+      await plain.client.callTool({ name: 'render_report', arguments: { report_definition: 'SELECT 3' } });
+      expect(await status(plain.client)).toEqual({ status: 'delivered' });
+    });
+
+    it('never shows one caller request to another caller in the same session', async () => {
+      let user = 'on_custom_user';
+      const { client } = await setup({ configure: declare, identity: () => {
+        const base = identity();
+        return { ...base, caller: { ...base.caller!, requestUserUnionId: user } };
+      } });
+      await client.callTool({ name: 'render_report', arguments: { report_definition: 'SELECT 4' } });
+      user = 'on_other_user';
+      expect(await status(client)).toEqual({ status: 'unknown' });
+    });
+
+    it.each([
+      { mode: 'metadata', statusArguments: ['a'] },
+      { mode: 'delivery', statusArguments: [] },
+      { mode: 'delivery', statusArguments: 'a' },
+      { mode: 'delivery', statusArguments: ['a', 'a'] },
+      { mode: 'delivery', statusArguments: ['a.b'] },
+      { mode: 'delivery', statusArguments: Array.from({ length: 9 }, (_, i) => `a${i}`) },
+    ])('rejects invalid configuration %j', tool => {
+      const value = declaration();
+      value.tools.render_report = tool as never;
+      expect(isProtectedResultToolsConfig({ [PLUGIN]: value })).toBe(false);
+    });
   });
 
   it('keeps the host status endpoint receipt-only when visibility is not explicitly unlocked', async () => {
