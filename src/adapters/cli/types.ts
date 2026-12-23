@@ -1452,6 +1452,7 @@ export interface CliAdapter {
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
 
+
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch
    *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement

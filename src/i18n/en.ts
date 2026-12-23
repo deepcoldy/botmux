@@ -110,6 +110,7 @@ export const messages: Record<string, string> = {
   // Compact label for the first primary-row button of the streaming status card.
   'card.btn.terminal': '🖥️ Terminal',
   'card.btn.open_writable_terminal': '🖥️ Open Writable Web Terminal',
+  'card.btn.open_session_workspace': 'Open session workspace',
   'card.group_join.title': 'Initial triage',
   'card.group_join.working': 'Initial triage · In progress',
   'card.group_join.completed': 'Initial triage · Completed',

@@ -39,6 +39,7 @@ import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
 import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { isDutyTurn } from './utils/duty-turn.js';
+import { streamingCardSession } from './core/session-history-link.js';
 import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
@@ -8886,7 +8887,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
     const previousCodexTierBadge = codexServiceTierBadge(effectiveCliId, ds.codexServiceTier);
     const previousIdleLabel = idleCardLabel(ds);
     const frozenCard = buildStreamingCard(
-      ds.session.sessionId, sessionAnchorId(ds), readUrl, prevTitle,
+      streamingCardSession(ds), sessionAnchorId(ds), readUrl, prevTitle,
       ds.lastScreenContent ?? '', previousStatus, effectiveCliId,
       prevMode, ds.streamCardNonce, ds.currentImageKey,
       cardAdoptMode(ds), false, localeForBot(ds.larkAppId), previousUsageLimit,
