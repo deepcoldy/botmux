@@ -13,6 +13,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { isAntigravityExistingAppServerConfig, isCodexExistingAppServerConfig } from '../core/existing-app-server.js';
 import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { normalizeBackendType } from '../core/backend-type.js';
+import { sessionHasLegacyTMatesRetirement } from '../core/legacy-tmates.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
@@ -2445,6 +2446,7 @@ function persistRow(session: Session, options: {
   sharedThreadOpeningWrite?: true;
   sessionTagWrite?: true;
   executionCapacityWrite?: true;
+  legacyTMatesRetirementWrite?: true;
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
@@ -2481,13 +2483,14 @@ function persistRowInner(session: Session, options: {
   sharedThreadOpeningWrite?: true;
   sessionTagWrite?: true;
   executionCapacityWrite?: true;
+  legacyTMatesRetirementWrite?: true;
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
   antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
   projectImportPendingWrite?: true;
 } = {}): string {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair, legacyTMatesRetirementWrite } = options;
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
       new Error(`session store ${currentAppId ? getDbPath() : '<uninitialized>'} is not attached`),
@@ -2582,9 +2585,21 @@ function persistRowInner(session: Session, options: {
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
+    session = { ...session, codexAppFollowUpMode: durable.codexAppFollowUpMode };
     // Capacity has a transaction-owned journal. Ordinary whole-row metadata
     // writers cannot erase a wait/reservation or resurrect a released slot.
     if (!executionCapacityWrite) session = { ...session, executionCapacity: durable.executionCapacity };
+    // The legacy TMates residual/outbox has the same write-ownership rule:
+    // ordinary late snapshots may neither erase a pending warning nor resurrect
+    // an acknowledged one. Only the explicit close park / delivery ack writers
+    // may change these fields; the permanent residual survives the latter too.
+    if (!legacyTMatesRetirementWrite) {
+      session = {
+        ...session,
+        legacyTMatesResidual: durable.legacyTMatesResidual,
+        legacyTMatesRetirementNotice: durable.legacyTMatesRetirementNotice,
+      };
+    }
     if (durable.creatorBirth) session = { ...session, creatorBirth: durable.creatorBirth };
     if (durable.workspaceRetirement) {
       if (session.status !== 'closed') throw new Error('workspace_retired');
@@ -3664,6 +3679,8 @@ export function closeSession(
      * all-clear while the containment handle and blocker are still held.
      */
     parkLocalResidual?: 'local_subtree_unprovable_on_platform' | 'local_subtree_boundary_unproven';
+    /** Atomically persist the permanent residual and pending retirement notice. */
+    parkLegacyTMatesRetirement?: { remoteTaskIds?: readonly string[] };
   } = {},
 ): void {
   loadForWrite();
@@ -3710,6 +3727,7 @@ export function closeSession(
       ...(opts.workspaceRetirement ? { workspaceRetirement: opts.workspaceRetirement } : {}),
       ...(opts.parkMojoLineage ? { parkMojoLineage: opts.parkMojoLineage } : {}),
       ...(opts.parkLocalResidual ? { parkLocalResidual: opts.parkLocalResidual } : {}),
+      ...(opts.parkLegacyTMatesRetirement ? { parkLegacyTMatesRetirement: opts.parkLegacyTMatesRetirement } : {}),
       ...(opts.clearRiffParentTaskId ? { clearRiffParentTaskId: true } : {}),
     }, { now: new Date() });
     if (applied.outcome === 'applied') {
@@ -3718,7 +3736,7 @@ export function closeSession(
         const latest = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
         const closed = latest ? parseSessionRow(latest.row) : undefined;
         if (closed?.status === 'closed') { next.closedAt = closed.closedAt; next.tokenUsage = closed.tokenUsage; }
-        persistRow(next);
+        persistRow(next, opts.parkLegacyTMatesRetirement ? { legacyTMatesRetirementWrite: true } : {});
       });
       const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
       const committedRow = committed ? parseSessionRow(committed.row) : undefined;
@@ -3780,11 +3798,15 @@ export function closeSession(
 export function reactivateClosedSession(
   sessionId: string,
 ): { ok: true; session: Session }
-| { ok: false; error: 'not_found' | 'not_closed' | 'workspace_retired' } {
+| { ok: false; error: 'not_found' | 'not_closed' | 'workspace_retired' | 'legacy_tmates_retirement' } {
   loadForWrite();
   const session = sessions.get(sessionId);
   if (!session) return { ok: false, error: 'not_found' };
   if (session.workspaceRetirement) return { ok: false, error: 'workspace_retired' };
+  // Final durable fence immediately before status='active'. The caller also
+  // checks before and after its anchor lock, but this write-side check closes
+  // the remaining admission window for old and pending-only legacy rows.
+  if (sessionHasLegacyTMatesRetirement(session)) return { ok: false, error: 'legacy_tmates_retirement' };
   if (session.status !== 'closed') return { ok: false, error: 'not_closed' };
 
   // Durable first (see closeSession): the reactivated row is committed before
@@ -3860,15 +3882,28 @@ export function clearSessionPidsIfUnchanged(
     return session && session.pid === e.pid && session.pidProcStart === e.procStart ? [session] : [];
   });
   if (targets.length === 0 || !ownStore) return 0;
+  // A crash after this sweep but before worker recovery must not erase
+  // the only evidence of a host reboot. Commit the proof with the PID clear.
+  const cleared = targets.map(session => {
+    const { pid, pidProcStart, workerGeneration: generation, cliSessionId: thread } = session;
+    const next = { ...session, pid: undefined, pidProcStart: undefined };
+    if (session.cliId === 'codex-app' && pid && pidProcStart && generation && thread && session.codexAppDispatchLedger) {
+      next.codexAppDispatchLedger = session.codexAppDispatchLedger.map(entry => entry.state === 'prepared'
+        ? { ...entry, sweptWorker: { pid, pidProcStart, generation, thread } } : entry);
+    }
+    return next;
+  });
   ownStore.db.exec('BEGIN IMMEDIATE');
   try {
-    for (const session of targets) persistRow({ ...session, pid: undefined, pidProcStart: undefined });
+    for (const session of cleared) persistRow(session);
     ownStore.db.exec('COMMIT');
   } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
-  for (const session of targets) {
+  cleared.forEach((row, index) => {
+    const session = targets[index];
     session.pid = undefined;
     session.pidProcStart = undefined;
-  }
+    if (row.codexAppDispatchLedger) session.codexAppDispatchLedger = row.codexAppDispatchLedger;
+  });
   return targets.length;
 }
 
@@ -3919,8 +3954,11 @@ export function updateSession(session: Session, options: {
   Object.assign(session, row);
   // Object.assign does not remove a key the durable row lacks.
   if (row.modelPin === undefined) delete session.modelPin;
+  if (row.codexAppFollowUpMode === undefined) delete session.codexAppFollowUpMode;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
+  if (row.legacyTMatesResidual === undefined) delete session.legacyTMatesResidual;
+  if (row.legacyTMatesRetirementNotice === undefined) delete session.legacyTMatesRetirementNotice;
   if (row.sharedServer) {
     // The committed JSON omits undefined fields. Remove their stale in-memory
     // counterparts too (Object.assign alone would resurrect old wrappers/etc).
@@ -3931,6 +3969,45 @@ export function updateSession(session: Session, options: {
   if (row.antigravitySharedOpening === undefined) delete session.antigravitySharedOpening;
   evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
+}
+
+/** Compare the rendered settings revision against the current owned row. */
+export function setCodexAppFollowUpMode(
+  session: Session,
+  mode: NonNullable<Session['codexAppFollowUpMode']>['mode'],
+  expectedRevision: number,
+): 'saved' | 'unchanged' | 'stale' {
+  loadForWrite();
+  const db = ownStore;
+  if (!db) throw new Error('Session store unavailable');
+  const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!hit) return 'stale';
+  const durable = parseSessionRow(hit.row);
+  if (durable.status !== 'active' || durable.chatId !== session.chatId
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)) return 'stale';
+
+  const current = durable.codexAppFollowUpMode;
+  const revision = current?.revision ?? 0;
+  const sameMode = (current?.mode ?? 'steer') === mode;
+  let next = current;
+  let result: 'saved' | 'unchanged' | 'stale' = 'stale';
+  if (expectedRevision === revision && !sameMode) {
+    next = { mode, revision: revision + 1 };
+    durable.codexAppFollowUpMode = next;
+    const write = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
+    if (Number(write.changes) !== 1) return 'stale';
+    result = 'saved';
+  } else if (sameMode && (expectedRevision === revision || expectedRevision === revision - 1)) {
+    // A retry of the last successful click can refresh a card after a failed PATCH.
+    result = 'unchanged';
+  }
+  const cached = sessions.get(session.sessionId);
+  for (const target of [session, cached]) {
+    if (!target) continue;
+    if (next) target.codexAppFollowUpMode = { ...next };
+    else delete target.codexAppFollowUpMode;
+  }
+  return result;
 }
 
 /** Record a private worker observation against the live durable routing row. */
@@ -4628,6 +4705,68 @@ export function readExecutionCapacityRecord(botId: string, sessionId: string): E
   });
 }
 
+function legacyTMatesNoticeTaskIds(notice: NonNullable<Session['legacyTMatesRetirementNotice']>): string[] {
+  return [...(notice.remoteTaskIds ?? []), ...(notice.remoteTaskId ? [notice.remoteTaskId] : [])]
+    .map(id => id.trim()).filter((id, index, ids) => !!id && ids.indexOf(id) === index);
+}
+
+function migrateLegacyTMatesRetirementNoticeRow(row: Session): void {
+  const pending = row.legacyTMatesRetirementNotice;
+  if (!pending) return;
+  const noticeTaskIds = legacyTMatesNoticeTaskIds(pending);
+  const residualTaskIds = [...(row.legacyTMatesResidual?.remoteTaskIds ?? [])];
+  for (const id of noticeTaskIds) if (!residualTaskIds.includes(id)) residualTaskIds.push(id);
+  row.legacyTMatesResidual = {
+    ...(residualTaskIds.length ? { remoteTaskIds: residualTaskIds } : {}),
+    retiredAt: row.legacyTMatesResidual?.retiredAt ?? pending.retiredAt,
+  };
+  row.legacyTMatesRetirementNotice = {
+    ...(noticeTaskIds.length ? { remoteTaskIds: noticeTaskIds } : {}),
+    noticePending: true,
+    retiredAt: pending.retiredAt,
+  };
+}
+
+/** Upgrade R2's single-id pending markers before any restore replay/delivery. */
+export function migrateLegacyTMatesRetirementNotices(): void {
+  const sessionIds = listSessions().flatMap(row => {
+    const pending = row.legacyTMatesRetirementNotice;
+    if (!pending || (row.legacyTMatesResidual && pending.remoteTaskId === undefined)) return [];
+    return [row.sessionId];
+  });
+  if (!sessionIds.length) return;
+  mutateOwnedSessionsAtomically(sessionIds, rows => {
+    for (const sessionId of sessionIds) migrateLegacyTMatesRetirementNoticeRow(rows.get(sessionId)!);
+  }, { legacyTMatesRetirementWrite: true });
+}
+
+/**
+ * Confirm delivery of the legacy TMates retirement notice and remove its
+ * durable outbox marker. The compare-and-set is bound to the exact id set that
+ * was actually delivered: a concurrent close that merged another run id must
+ * keep the newer pending notice instead of letting a stale ack erase it.
+ */
+export function clearLegacyTMatesRetirementNotice(
+  sessionId: string,
+  expected: { remoteTaskIds: readonly string[] },
+): boolean {
+  let cleared = false;
+  mutateOwnedSessionsAtomically([sessionId], rows => {
+    const row = rows.get(sessionId);
+    if (!row) return;
+    migrateLegacyTMatesRetirementNoticeRow(row);
+    const pending = row.legacyTMatesRetirementNotice;
+    if (!pending) return;
+    const currentIds = legacyTMatesNoticeTaskIds(pending);
+    const expectedIds = expected.remoteTaskIds.map(id => id.trim())
+      .filter((id, index, ids) => !!id && ids.indexOf(id) === index);
+    if (JSON.stringify(currentIds) !== JSON.stringify(expectedIds)) return;
+    row.legacyTMatesRetirementNotice = undefined;
+    cleared = true;
+  }, { nonblocking: true, legacyTMatesRetirementWrite: true });
+  return cleared;
+}
+
 export function mutateOwnedSessionsAtomically<T>(
   sessionIds: readonly string[],
   mutate: (fresh: Map<string, Session>) => T,
@@ -4643,6 +4782,8 @@ export function mutateOwnedSessionsAtomically<T>(
     sessionTagWrite?: true;
     /** Dedicated injection-mode update; ordinary metadata cannot rewind it. */
     promptInjectionWrite?: true;
+    /** Dedicated legacy TMates park/ack writer; ordinary mutations inherit durable. */
+    legacyTMatesRetirementWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -7468,19 +7609,32 @@ export function findActiveSessionIdByCliSessionId(opts: {
   cliId: string;
   cliSessionId: string;
   dataDir?: string;
+  requireSharedServerTransport?: string;
 }): string | undefined {
   const cliSessionId = opts.cliSessionId.trim();
   if (!cliSessionId) return undefined;
+  const caseInsensitive = opts.cliId === 'antigravity';
+  const expectedCliSessionId = caseInsensitive ? cliSessionId.toLowerCase() : cliSessionId;
   const dataDir = opts.dataDir ?? config.session.dataDir;
-  const matches: string[] = [];
+  const matches: Session[] = [];
   for (const ref of listStoreRefs(dataDir, { strict: true })) {
     for (const session of readStoreActiveRows(ref, undefined, { strict: true })) {
-      if (session.cliId === opts.cliId && session.cliSessionId === cliSessionId) {
-        matches.push(session.sessionId);
+      if (session.cliId !== opts.cliId || typeof session.cliSessionId !== 'string') continue;
+      const storedCliSessionId = caseInsensitive ? session.cliSessionId.toLowerCase() : session.cliSessionId;
+      if (storedCliSessionId === expectedCliSessionId) {
+        matches.push(session);
       }
     }
   }
-  return matches.length === 1 ? matches[0] : undefined;
+  if (matches.length !== 1) return undefined;
+  const matched = matches[0]!;
+  if (
+    opts.requireSharedServerTransport !== undefined
+    && matched.sharedServer?.transport !== opts.requireSharedServerTransport
+  ) {
+    return undefined;
+  }
+  return matched.sessionId;
 }
 
 /**

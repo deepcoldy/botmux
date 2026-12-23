@@ -3,6 +3,7 @@ import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { KANBAN_COLUMN_PAGE, SessionsKanbanView } from '../src/dashboard/web/sessions-kanban.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { store } from '../src/dashboard/web/store.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -32,7 +33,7 @@ beforeAll(() => {
   vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: NOOP, removeItem: NOOP } });
   vi.stubGlobal('document', { documentElement: { lang: '', dataset: {} } });
 });
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('SessionsKanbanView click, avatar, and column pagination', () => {
   const ROW = {
@@ -214,6 +215,37 @@ describe('SessionsKanbanView history preview hotspot', () => {
     // 被 cancelOpen 撤掉的详情定时器不得在 220ms 后补弹。
     act(() => { vi.advanceTimersByTime(300); });
     expect(onDetails).not.toHaveBeenCalled();
+  });
+
+  it('keeps a preview hotspot for projected rows and hydrates it on pointer intent', () => {
+    vi.useFakeTimers();
+    const hydrate = vi.spyOn(store, 'ensureSessionPreview').mockResolvedValue();
+    const row = { ...PREVIEW_ROW, previewUserText: undefined, previewBotText: undefined,
+      previewUserAt: undefined, previewBotAt: undefined, previewUserAvailable: true, previewBotAvailable: true,
+      capabilities: { history: false } };
+    const renderer = renderKanban([row]);
+    const preview = previewNode(renderer);
+    expect(preview.props.children).toBe('…');
+    act(() => { preview.props.onPointerEnter({ pointerType: 'mouse' }); });
+    expect(hydrate).toHaveBeenCalledWith(row.sessionId);
+  });
+
+  it('renders retained compact snippets on first paint and still hydrates full text on hover', () => {
+    vi.useFakeTimers();
+    const hydrate = vi.spyOn(store, 'ensureSessionPreview').mockResolvedValue();
+    // Shape produced by projectSessionRowsForList after the compact-retention fix:
+    // compact fields survive, full transcripts are omitted.
+    const row = {
+      ...PREVIEW_ROW,
+      previewUserFullText: undefined, previewBotFullText: undefined,
+      previewUserAvailable: true, previewBotAvailable: true,
+      capabilities: { history: true },
+    };
+    const renderer = renderKanban([row]);
+    const preview = previewNode(renderer);
+    expect(preview.props.children).toBe(PREVIEW_ROW.previewBotText);
+    act(() => { preview.props.onPointerEnter({ pointerType: 'mouse' }); });
+    expect(hydrate).toHaveBeenCalledWith(row.sessionId);
   });
 
   it('falls back to a read-only preview paragraph when history is unsupported and keeps card details click', () => {

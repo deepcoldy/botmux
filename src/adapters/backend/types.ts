@@ -368,6 +368,17 @@ export interface SpawnOpts {
   retryPaneAgentStart?: boolean;
   /** Herdr: CLI session id this launch resumes; panes already running it are closed first. */
   resumeCliSessionId?: string;
+  /**
+   * Called by a persistent backend ONLY on the ACTUAL fresh-process branch
+   * (after attach-vs-create is finally decided and before the new CLI process /
+   * layout is committed), with the final launch `bin`/`args`. A predicted
+   * reattach that the backend authoritatively downgrades to a fresh spawn must
+   * still pass this. The worker uses it to re-run strict extension validation so
+   * a prediction-based lenient pass cannot let an unvetted `--extension` ride a
+   * real fresh launch. Throwing aborts the fresh spawn before exec. Attach paths
+   * never call it (they ignore bin/args and rejoin the live pane).
+   */
+  validateFreshLaunch?: (input: { bin: string; args: string[] }) => void;
 }
 
 export type AmbiguousSubmissionRecoveryFailure =

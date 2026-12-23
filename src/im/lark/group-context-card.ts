@@ -1,4 +1,5 @@
 import { REPLY_CARD_FOOTER_ELEMENT_ID, REPLY_CARD_FOOTER_MARKER } from './reply-card-footer-signature.js';
+import { REPLY_FOOTER_SESSION_NAME_DELIMITER, repairReplyFooterSessionName } from '../../services/reply-card-render.js';
 import { messages as zhMessages } from '../../i18n/zh.js';
 import { messages as enMessages } from '../../i18n/en.js';
 
@@ -62,7 +63,7 @@ export function hasTrailingGroupContextMediaPurposeMarker(value: string): boolea
  * B→A flattening cannot distinguish an arbitrary custom-brand footer from an
  * ordinary footerless body paragraph carrying the same purpose. */
 function stampFooterPurposeCarrier(value: string, marker: string): string {
-  const content = value.replace(PURPOSE_CARRIER, '');
+  const content = repairReplyFooterSessionName(value).replace(PURPOSE_CARRIER, '');
   const closing = /<\/font>\s*$/.exec(content);
   const end = closing?.index ?? content.length;
   let head = content.slice(0, end);
@@ -70,7 +71,12 @@ function stampFooterPurposeCarrier(value: string, marker: string): string {
   const opening = /^<font\b[^>]*>/i.exec(head);
   const contentStart = opening?.[0].length ?? 0;
   const insertAtStart = (text: string) => `${head.slice(0, contentStart)}${text}${head.slice(contentStart)}`;
-  const hasSignature = [...head.matchAll(CARRIER)].some(match => match[0].length === REPLY_CARD_FOOTER_MARKER.length);
+  // A signature moved in front of a session name touches the name's opening
+  // delimiter (4 + 2). Count that run too, or re-stamping signs the footer
+  // again and the delimiter is lost with the oversized run.
+  const hasSignature = [...head.matchAll(CARRIER)].some(match => match[0].length === REPLY_CARD_FOOTER_MARKER.length
+    || (match.index === contentStart
+      && match[0].length === REPLY_CARD_FOOTER_MARKER.length + REPLY_FOOTER_SESSION_NAME_DELIMITER.length));
   if (!hasSignature) head = insertAtStart(REPLY_CARD_FOOTER_MARKER);
 
   // A signature already at the end (recipient-only footers) would merge with
@@ -83,8 +89,10 @@ function stampFooterPurposeCarrier(value: string, marker: string): string {
       head = insertAtStart(REPLY_CARD_FOOTER_MARKER);
     }
   }
-  // Empty compatibility footers have no visible text to separate the two runs.
-  const separator = head.slice(contentStart) === REPLY_CARD_FOOTER_MARKER ? ' ' : '';
+  // Keep the carrier apart from a run already at the end: the signature of an
+  // empty compatibility footer, or the closing delimiter of a trailing session
+  // name (2 + 13 would read as the runtime purpose).
+  const separator = head.endsWith('\u2063') ? ' ' : '';
   return `${head}${separator}${marker}${tail}`;
 }
 

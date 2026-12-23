@@ -798,8 +798,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.cliId = 'antigravity';
-    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
-    ds.activeModel = 'gemini-4-neon-medium';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon' });
+    ds.activeModel = 'gemini-4-neon';
     ds.activeReasoningEffort = 'medium';
     ds.workerReady = true;
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
@@ -837,8 +837,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.cliId = 'antigravity';
-    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
-    ds.activeModel = 'gemini-4-neon-medium';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon' });
+    ds.activeModel = 'gemini-4-neon';
     ds.activeReasoningEffort = 'medium';
     ds.workerReady = true;
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
@@ -3468,7 +3468,8 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     },
   );
 
-  it('R4-B4: commits a steer_superseded settlement on a steerable Lark head with a successor (ACK true, pop, no delivery)', async () => {
+  it.each([{ codexAppSteerable: true }, { codexAppReceiveSteer: true }] as const)(
+    'R4-B4: commits a steer_superseded settlement on an eligible Lark head (%j)', async rootPolicy => {
     const sessionReply = vi.fn(async () => 'om_forbidden');
     initWorkerPool({
       sessionReply,
@@ -3480,7 +3481,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.adoptedFrom = undefined;
     ds.session.cliId = 'codex-app';
     ds.session.codexAppDispatchLedger = [
-      { dispatchId: 'dispatch-ok-head', turnId: 'turn-ok-head', state: 'prepared', content: 'superseded', deliverySink: 'lark', codexAppSteerable: true },
+      { dispatchId: 'dispatch-ok-head', turnId: 'turn-ok-head', state: 'prepared', content: 'superseded', deliverySink: 'lark', ...rootPolicy },
       { dispatchId: 'dispatch-ok-next', turnId: 'turn-ok-next', state: 'accepted', content: 'real', deliverySink: 'lark', codexAppSteerable: true },
     ];
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);

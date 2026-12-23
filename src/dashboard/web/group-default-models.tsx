@@ -4,7 +4,7 @@ import { reasoningEffortsForCliModel } from '../../services/codex-reasoning-effo
 import { isCodexServiceTier, type CodexServiceTier } from '../../services/codex-service-tier.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField } from './field-controls.js';
-import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, type ModelCapabilities } from './bot-defaults.js';
+import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, catalogModelLabels, type ModelCapabilities } from './bot-defaults.js';
 
 type Props = {
   chatId: string;
@@ -113,12 +113,21 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
   }
 
   const id = `group-${props.appId}`;
+  const modelLabels = catalogModelLabels(options, modelCapabilities, props.cliId);
+  // 「继承 Agent 模型」芯片里的 Agent 当前模型也优先用人类可读名，缺目录标签时回退 slug。
+  // 标签表是 null 原型且这里显式 hasOwn，避免 botModel 为 constructor/toString 时读到原型成员。
+  const inheritedModelLabel = props.botModel
+    ? (Object.hasOwn(modelLabels, props.botModel) ? modelLabels[props.botModel]
+      : modelCapabilities.find(item => item.slug === props.botModel)?.displayName
+      ?? props.botModel)
+    : '';
   return <form onSubmit={save} className="group-default-models-row">
     <small className="group-default-models-cli">CLI：{props.cliId === 'antigravity' ? 'Antigravity' : props.cliId === 'codex' ? 'Codex' : props.cliId === 'onlyloops' ? 'OnlyLoops' : props.cliId === 'linbo' ? 'Linbo' : 'Claude'}（跟随 Agent 配置）</small>
     <div className="group-default-models-field"><span>模型</span>
       <ModelPickerField value={settings.model ?? ''} onChange={changeModel} options={options}
+        modelLabels={modelLabels}
         disabled={props.disabled || saving} busy={detecting} dataInput={`${id}-model`}
-        ariaLabel={`${props.botName} 模型`} defaultLabel={`继承 Agent 模型${props.botModel ? `（${props.botModel}）` : ''}`}
+        ariaLabel={`${props.botName} 模型`} defaultLabel={`继承 Agent 模型${inheritedModelLabel ? `（${inheritedModelLabel}）` : ''}`}
         customLabel="自定义模型…" includeDefault menuClassName="bd-field-menu"
         detectedCount={detectedCount} detectedLabel={`已探测 ${detectedCount} 个可用模型`}
         strictCatalogue={strictCatalogue} />

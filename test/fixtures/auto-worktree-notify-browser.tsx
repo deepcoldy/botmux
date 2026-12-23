@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import '../helpers/dashboard-i18n-register.js';
 import { BOT_PROFILE_SHARED_PARTS } from '../../src/dashboard/web/bot-defaults-page.js';
 import type { BotDefaultsRow } from '../../src/dashboard/web/bot-defaults.js';
 import { ui } from '../../src/dashboard/web/ui.js';

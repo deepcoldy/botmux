@@ -15,6 +15,8 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from './core/personal-substitute-config.js';
 export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
+import { normalizeOwnerReadDelegationConfig, type OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
+export type { OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -595,6 +597,8 @@ export interface GlobalConfig {
   scheduleTimeZone?: string;
   /** Machine-wide cross-bot schedule delegation policy. */
   scheduleDelegation?: ScheduleDelegationGlobalConfig;
+  /** Owner-authorized read-only delegation for allowlisted collaborating Super-Agent workers. */
+  ownerReadDelegation?: OwnerReadDelegationGlobalConfig;
   /** Session environment overlay for every bot's sessions, applied after the
    *  inherited baseline and before each bot's own layer (core/session-env.ts).
    *  Managed from Dashboard「设置 → 会话环境变量」. Values may be credentials. */
@@ -1404,6 +1408,15 @@ export function globalConfigPath(): string {
   return join(homedir(), '.botmux', 'config.json');
 }
 
+/** Fail-fast raw readability probe for callers about to run a derived side
+ *  effect (e.g. materialize a plugin) that must not happen when the document
+ *  cannot be parsed/read. Uses the same strict raw read the locked write uses,
+ *  but does NOT normalize projections, so an invalid-but-parseable unrelated
+ *  field is left to the writer's own validation. A missing file is fine ({}). */
+export function assertGlobalConfigReadable(): void {
+  readRawConfig(true);
+}
+
 let warnedOnce = false;
 
 /** Load `~/.botmux/config.json`. Returns `{}` when the file is missing or
@@ -1614,6 +1627,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   }
   const scheduleDelegation = readScheduleDelegation(raw.scheduleDelegation);
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
+  const ownerReadDelegation = normalizeOwnerReadDelegationConfig(raw.ownerReadDelegation);
+  if (ownerReadDelegation) out.ownerReadDelegation = ownerReadDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
   // Top-level bot-to-bot serial queue switch (default ON when absent). Keep an
@@ -1897,22 +1912,20 @@ export function rawGlobalVcMeetingSharedConsumerCatalog(): unknown {
 /**
  * 写共享角色预设目录。`null` 清空目录（所有 bot 回到「无预设」）。
  *
- * `mergeGlobalConfig` 只做顶层 key 合并，所以这里先读出现有 `vcMeetingAgent`
- * 对象再整体写回——否则会把同一层的 `enabled` 抹掉。未知字段原样保留。
+ * 这里先在全局配置锁内读出现有 `vcMeetingAgent` 对象再改 `consumerCatalog`
+ * 并整体写回——否则会把同一层的 `enabled` 等并发子字段抹掉（#5997）。未知
+ * 字段原样保留。
  */
 export function writeGlobalVcMeetingSharedConsumerCatalog(
   catalog: VcMeetingSharedConsumerCatalog | null,
 ): void {
-  const raw = readRawConfig();
-  const current = raw.vcMeetingAgent && typeof raw.vcMeetingAgent === 'object' && !Array.isArray(raw.vcMeetingAgent)
-    ? { ...(raw.vcMeetingAgent as Record<string, unknown>) }
-    : {};
-  if (catalog === null) delete current.consumerCatalog;
-  else current.consumerCatalog = catalog;
-  mergeGlobalConfig({
-    vcMeetingAgent: (Object.keys(current).length > 0
-      ? current
-      : undefined) as GlobalConfig['vcMeetingAgent'],
+  updateGlobalConfigBlock('vcMeetingAgent', (currentUnknown) => {
+    const current = isConfigBlock(currentUnknown) ? { ...currentUnknown } : {};
+    if (catalog === null) delete current.consumerCatalog;
+    else current.consumerCatalog = catalog;
+    return Object.keys(current).length > 0
+      ? current as GlobalConfig['vcMeetingAgent']
+      : null;
   });
 }
 
@@ -2095,8 +2108,28 @@ export function repoPickerScanOptions(): ProjectScanOptions {
 /** Merge a patch into the on-disk config, preserving unknown keys. Creates
  *  the file (and parent dir) on first write. Use `null` to explicitly delete
  *  a known key from the file. Exception: `oauthRedirectBase:null` is persisted
- *  as an explicit loopback choice, distinct from a never-configured absent key. */
+ *  as an explicit loopback choice, distinct from a never-configured absent key.
+ *
+ *  The read-modify-write is serialized across processes by the same
+ *  `config.json.lock` as the other compound writers (#5991): a lock-free RMW
+ *  let `botmux bind` and a Dashboard save (or two binds) overwrite each other's
+ *  disjoint top-level keys. `withFileLockSync` is non-reentrant, so callers
+ *  that already hold the lock (compound writers, the startup migration) must
+ *  call {@link mergeGlobalConfigUnlocked} instead. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
+  // Patch-shaped validation is independent of the on-disk document and must
+  // run before the lock/mkdir so a rejected write leaves no filesystem
+  // effect. The unlocked body repeats it for callers already holding the lock.
+  if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
+  if (patch.bytedcliBroker != null) parseBytedcliBrokerConfig(patch.bytedcliBroker);
+  withGlobalConfigFileLock(() => mergeGlobalConfigUnlocked(patch));
+}
+
+/** Lock-held RMW body of {@link mergeGlobalConfig}. The caller MUST already
+ *  hold the global config file lock (`withGlobalConfigFileLock` or
+ *  `withFileLockSync(globalConfigPath(), …)`); re-entering the non-reentrant
+ *  lock here would time out. */
+function mergeGlobalConfigUnlocked(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
   if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
   if (patch.bytedcliBroker != null) parseBytedcliBrokerConfig(patch.bytedcliBroker);
@@ -2183,7 +2216,7 @@ export function applyGlobalSessionEnvOps(
       const error = globalSessionEnvChangeError(prev, next, context.loadBots(), context.daemonBackendType);
       if (error) return { ok: false, error };
     }
-    mergeGlobalConfig({ sessionEnv: isEmptyEnvLayer(next) ? null : next });
+    mergeGlobalConfigUnlocked({ sessionEnv: isEmptyEnvLayer(next) ? null : next });
     return { ok: true, layer: next };
   };
   if (touchesTransport && context) {
@@ -2196,46 +2229,44 @@ export function applyGlobalSessionEnvOps(
 }
 
 /** Merge only the dashboard sub-config, preserving unknown keys inside that
- *  object so a newer client can safely share the same config file. */
+ *  object so a newer client can safely share the same config file. The
+ *  read-latest → epoch bump → write section runs under the global config lock
+ *  so concurrent edits to different dashboard subfields cannot lose keys (#5997). */
 export function mergeDashboardConfig(patch: DashboardGlobalConfig): DashboardGlobalConfig {
-  const raw = readRawConfig();
-  const existing = raw.dashboard && typeof raw.dashboard === 'object' && !Array.isArray(raw.dashboard)
-    ? raw.dashboard as Record<string, unknown>
-    : {};
-  const next = { ...existing, ...patch } as DashboardGlobalConfig;
-  if (typeof patch.terminalEffortWriteback === 'boolean' && patch.terminalEffortWriteback !== (existing.terminalEffortWriteback === true)) {
-    const epoch = Number.isSafeInteger(existing.terminalEffortWritebackEpoch) ? existing.terminalEffortWritebackEpoch as number : 0;
-    next.terminalEffortWritebackEpoch = epoch + 1;
-    next.terminalEffortWritebackEnabledAtMs = patch.terminalEffortWriteback ? Date.now() : 0;
-  }
-  mergeGlobalConfig({ dashboard: next });
-  return readGlobalConfig().dashboard ?? {};
+  const result = updateGlobalConfigBlock('dashboard', (currentUnknown) => {
+    const existing = isConfigBlock(currentUnknown) ? currentUnknown : {};
+    const next = { ...existing, ...patch } as DashboardGlobalConfig;
+    if (typeof patch.terminalEffortWriteback === 'boolean' && patch.terminalEffortWriteback !== (existing.terminalEffortWriteback === true)) {
+      const epoch = Number.isSafeInteger(existing.terminalEffortWritebackEpoch) ? existing.terminalEffortWritebackEpoch as number : 0;
+      next.terminalEffortWritebackEpoch = epoch + 1;
+      next.terminalEffortWritebackEnabledAtMs = patch.terminalEffortWriteback ? Date.now() : 0;
+    }
+    return next;
+  });
+  return (result as DashboardGlobalConfig | undefined) ?? {};
 }
 
 /** Merge worker policy without deleting future keys written by a newer client. */
 export function mergeWorkerConfig(patch: WorkerConfig): WorkerConfig {
-  const raw = readRawConfig();
-  const existing = raw.worker && typeof raw.worker === 'object' && !Array.isArray(raw.worker)
-    ? raw.worker as Record<string, unknown>
-    : {};
-  mergeGlobalConfig({ worker: { ...existing, ...patch } as WorkerConfig });
-  return readGlobalConfig().worker ?? {};
+  const result = updateGlobalConfigBlock('worker', (currentUnknown) => {
+    const existing = isConfigBlock(currentUnknown) ? currentUnknown : {};
+    return { ...existing, ...patch } as WorkerConfig;
+  });
+  return (result as WorkerConfig | undefined) ?? {};
 }
 
 /** Clear the worker keys this version owns without deleting future policy keys. */
 export function clearWorkerConfig(): WorkerConfig {
-  const raw = readRawConfig();
-  if (!raw.worker || typeof raw.worker !== 'object' || Array.isArray(raw.worker)) {
-    mergeGlobalConfig({ worker: null });
-    return {};
-  }
-  const remaining = { ...raw.worker as Record<string, unknown> };
-  delete remaining.memoryAdmissionEnabled;
-  delete remaining.minAvailableMemoryBytes;
-  delete remaining.maxMemoryFullAvg10;
-  delete remaining.sessionMemoryMaxBytes;
-  mergeGlobalConfig({ worker: Object.keys(remaining).length > 0 ? remaining as WorkerConfig : null });
-  return readGlobalConfig().worker ?? {};
+  const result = updateGlobalConfigBlock('worker', (currentUnknown) => {
+    if (!isConfigBlock(currentUnknown)) return null;
+    const remaining = { ...currentUnknown };
+    delete remaining.memoryAdmissionEnabled;
+    delete remaining.minAvailableMemoryBytes;
+    delete remaining.maxMemoryFullAvg10;
+    delete remaining.sessionMemoryMaxBytes;
+    return Object.keys(remaining).length > 0 ? remaining as WorkerConfig : null;
+  });
+  return (result as WorkerConfig | undefined) ?? {};
 }
 
 /** 写入个人替身的完整已知配置，同时保留配置块内的未来字段。严格校验在
@@ -2243,11 +2274,16 @@ export function clearWorkerConfig(): WorkerConfig {
 function writePersonalSubstituteConfigUnlocked(
   config: PersonalSubstituteGlobalConfig,
   migration: boolean,
+  expectedMigrationBase?: { current: PersonalSubstituteGlobalConfig | undefined },
 ): PersonalSubstituteGlobalConfig {
   const normalized = normalizePersonalSubstituteConfig(config, { strict: true })!;
   const raw = readRawConfig(true);
   if (migration) {
     const current = normalizePersonalSubstituteConfig(raw.personalSubstitute);
+    if (expectedMigrationBase
+        && JSON.stringify(current ?? null) !== JSON.stringify(expectedMigrationBase.current ?? null)) {
+      throw new Error('personalSubstitute_config_changed');
+    }
     if (current?.enabled === true && current.targetBotAppId
         && current.targetBotAppId !== normalized.targetBotAppId) {
       throw new Error('personalSubstitute_target_conflict');
@@ -2257,7 +2293,7 @@ function writePersonalSubstituteConfigUnlocked(
     ? { ...raw.personalSubstitute as Record<string, unknown> }
     : {};
   for (const key of PERSONAL_SUBSTITUTE_CONFIG_KEYS) delete existing[key];
-  mergeGlobalConfig({ personalSubstitute: { ...existing, ...normalized } });
+  mergeGlobalConfigUnlocked({ personalSubstitute: { ...existing, ...normalized } });
   return readGlobalConfig().personalSubstitute ?? { enabled: false };
 }
 
@@ -2268,25 +2304,35 @@ export function writePersonalSubstituteConfig(config: PersonalSubstituteGlobalCo
 /** Migration retry may continue the same target, never replace a different
  * active target observed only before the lock. Ordinary Settings writes use the
  * unrestricted function above because an explicit operator edit may switch it. */
-export function writePersonalSubstituteMigrationConfig(config: PersonalSubstituteGlobalConfig): PersonalSubstituteGlobalConfig {
-  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, true));
+export function writePersonalSubstituteMigrationConfig(
+  config: PersonalSubstituteGlobalConfig,
+  expectedBase?: { current: PersonalSubstituteGlobalConfig | undefined },
+): PersonalSubstituteGlobalConfig {
+  return withGlobalConfigFileLock(() => writePersonalSubstituteConfigUnlocked(config, true, expectedBase));
 }
 
-/** 写入 notifier 的完整已知配置，同时保留配置块内的未来字段。 */
+/** 写入 notifier 的完整已知配置，同时保留配置块内的未来字段。
+ *  锁内读取最新块再合并，避免与其它子字段写入互相覆盖（#5997）。 */
 export function writeCodexNotifierConfig(config: CodexNotifierGlobalConfig): CodexNotifierGlobalConfig {
-  const raw = readRawConfig();
-  const existing = raw.codexNotifier && typeof raw.codexNotifier === 'object' && !Array.isArray(raw.codexNotifier)
-    ? { ...raw.codexNotifier as Record<string, unknown> }
-    : {};
-  delete existing.enabled;
-  delete existing.targetBotAppId;
-  delete existing.notifyWhen;
-  mergeGlobalConfig({ codexNotifier: { ...existing, ...config } as CodexNotifierGlobalConfig });
-  return readGlobalConfig().codexNotifier ?? {};
+  const result = updateGlobalConfigBlock('codexNotifier', (currentUnknown) => {
+    const existing = isConfigBlock(currentUnknown) ? { ...currentUnknown } : {};
+    delete existing.enabled;
+    delete existing.targetBotAppId;
+    delete existing.notifyWhen;
+    return { ...existing, ...config } as CodexNotifierGlobalConfig;
+  });
+  return (result as CodexNotifierGlobalConfig | undefined) ?? {};
 }
 
 /** 写入机器过载告警的完整已知配置，同时保留配置块内的未来字段。 */
 export function writeHostOverloadAlertConfig(config: HostOverloadAlertGlobalConfig): HostOverloadAlertGlobalConfig {
+  return withGlobalConfigFileLock(() => writeHostOverloadAlertConfigUnlocked(config));
+}
+
+/** Lock-held body of {@link writeHostOverloadAlertConfig}. Callers that already
+ *  hold the global config lock (the startup overload migration) use this to
+ *  avoid re-entering the non-reentrant lock. */
+export function writeHostOverloadAlertConfigUnlocked(config: HostOverloadAlertGlobalConfig): HostOverloadAlertGlobalConfig {
   const raw = readRawConfig();
   const existing = raw.hostOverloadAlert && typeof raw.hostOverloadAlert === 'object' && !Array.isArray(raw.hostOverloadAlert)
     ? { ...raw.hostOverloadAlert as Record<string, unknown> }
@@ -2295,30 +2341,29 @@ export function writeHostOverloadAlertConfig(config: HostOverloadAlertGlobalConf
   delete existing.targetBotAppId;
   delete existing.enterLoadRatio;
   delete existing.enterMemUsedFrac;
-  mergeGlobalConfig({ hostOverloadAlert: { ...existing, ...config } as HostOverloadAlertGlobalConfig });
+  mergeGlobalConfigUnlocked({ hostOverloadAlert: { ...existing, ...config } as HostOverloadAlertGlobalConfig });
   return readGlobalConfig().hostOverloadAlert ?? {};
 }
 
 /** 写入 bugfixBot 的完整已知配置，同时保留配置块内的未来字段。
- *  未给出的诊断字段会被删除（回到只通知不诊断）。 */
+ *  未给出的诊断字段会被删除（回到只通知不诊断）。锁内读最新块再合成（#5997）。 */
 export function writeBugfixBotConfig(config: BugfixBotGlobalConfig): BugfixBotGlobalConfig {
-  const raw = readRawConfig();
-  const existing = raw.bugfixBot && typeof raw.bugfixBot === 'object' && !Array.isArray(raw.bugfixBot)
-    ? { ...raw.bugfixBot as Record<string, unknown> }
-    : {};
-  delete existing.enabled;
-  delete existing.targetBotAppId;
-  delete existing.diagnosisBotAppId;
-  delete existing.diagnosisModel;
-  delete existing.autoRemediation;
-  const next: Record<string, unknown> = { ...existing };
-  if (config.enabled !== undefined) next.enabled = config.enabled;
-  if (config.targetBotAppId !== undefined) next.targetBotAppId = config.targetBotAppId;
-  if (config.diagnosisBotAppId !== undefined) next.diagnosisBotAppId = config.diagnosisBotAppId;
-  if (config.diagnosisModel !== undefined) next.diagnosisModel = config.diagnosisModel;
-  if (config.autoRemediation !== undefined) next.autoRemediation = config.autoRemediation;
-  mergeGlobalConfig({ bugfixBot: next as BugfixBotGlobalConfig });
-  return readGlobalConfig().bugfixBot ?? {};
+  const result = updateGlobalConfigBlock('bugfixBot', (currentUnknown) => {
+    const existing = isConfigBlock(currentUnknown) ? { ...currentUnknown } : {};
+    delete existing.enabled;
+    delete existing.targetBotAppId;
+    delete existing.diagnosisBotAppId;
+    delete existing.diagnosisModel;
+    delete existing.autoRemediation;
+    const next: Record<string, unknown> = { ...existing };
+    if (config.enabled !== undefined) next.enabled = config.enabled;
+    if (config.targetBotAppId !== undefined) next.targetBotAppId = config.targetBotAppId;
+    if (config.diagnosisBotAppId !== undefined) next.diagnosisBotAppId = config.diagnosisBotAppId;
+    if (config.diagnosisModel !== undefined) next.diagnosisModel = config.diagnosisModel;
+    if (config.autoRemediation !== undefined) next.autoRemediation = config.autoRemediation;
+    return next as BugfixBotGlobalConfig;
+  });
+  return (result as BugfixBotGlobalConfig | undefined) ?? {};
 }
 
 /** Hand-edited grants the reader drops (bad shape or a repeated id). The
@@ -2343,20 +2388,16 @@ export function writeScheduleBotGrantConfig(patch: {
   childOneShotEnabled?: boolean;
   botGrants?: ScheduleBotGrant[];
 }): ScheduleDelegationGlobalConfig | undefined {
-  const raw = readRawConfig();
-  const next = raw.scheduleDelegation && typeof raw.scheduleDelegation === 'object' && !Array.isArray(raw.scheduleDelegation)
-    ? { ...raw.scheduleDelegation as Record<string, unknown> }
-    : {};
-  for (const key of ['createEnabled', 'selfManageEnabled', 'childOneShotEnabled'] as const) {
-    if (patch[key] === true) next[key] = true;
-    else if (patch[key] === false) delete next[key];
-  }
-  if (patch.botGrants?.length) next.botGrants = patch.botGrants.map(canonicalScheduleBotGrant);
-  else if (patch.botGrants) delete next.botGrants;
-  mergeGlobalConfig({
-    scheduleDelegation: Object.keys(next).length > 0 ? next as ScheduleDelegationGlobalConfig : null,
+  return updateGlobalConfigBlock('scheduleDelegation', (currentUnknown) => {
+    const next = isConfigBlock(currentUnknown) ? { ...currentUnknown } : {};
+    for (const key of ['createEnabled', 'selfManageEnabled', 'childOneShotEnabled'] as const) {
+      if (patch[key] === true) next[key] = true;
+      else if (patch[key] === false) delete next[key];
+    }
+    if (patch.botGrants?.length) next.botGrants = patch.botGrants.map(canonicalScheduleBotGrant);
+    else if (patch.botGrants) delete next.botGrants;
+    return Object.keys(next).length > 0 ? next as ScheduleDelegationGlobalConfig : null;
   });
-  return readGlobalConfig().scheduleDelegation;
 }
 
 // The Dashboard may save this in another process while the daemon awaits a version probe.
@@ -2386,14 +2427,14 @@ export async function readBuiltinCodexUpdateSource(
 
 /** Merge only the maintenance sub-config, preserving unknown sibling keys.
  *  Shallow-merges at the task level (autoUpdate / autoRestart): callers send
- *  the full task object, so a present key replaces it wholesale. */
+ *  the full task object, so a present key replaces it wholesale. The block
+ *  read-merge-write is serialized under the global config lock (#5997). */
 export function mergeMaintenanceConfig(patch: MaintenanceConfig): MaintenanceConfig {
-  const raw = readRawConfig();
-  const existing = raw.maintenance && typeof raw.maintenance === 'object' && !Array.isArray(raw.maintenance)
-    ? raw.maintenance as Record<string, unknown>
-    : {};
-  mergeGlobalConfig({ maintenance: { ...existing, ...patch } as MaintenanceConfig });
-  return readGlobalConfig().maintenance ?? {};
+  const result = updateGlobalConfigBlock('maintenance', (currentUnknown) => {
+    const existing = isConfigBlock(currentUnknown) ? currentUnknown : {};
+    return { ...existing, ...patch } as MaintenanceConfig;
+  });
+  return (result as MaintenanceConfig | undefined) ?? {};
 }
 
 /** Convenience: set the global UI locale (or clear it when `null`). */
@@ -2417,8 +2458,89 @@ type TaskRoutingConfigWriteResult =
 
 function withGlobalConfigFileLock<T>(fn: () => T): T {
   const path = globalConfigPath();
-  mkdirSync(dirname(path), { recursive: true });
+  const dir = dirname(path);
+  // Skip the syscall when the directory already exists: an unconditional
+  // recursive mkdir is recorded as a writer effect by fault-injection tests
+  // that require a rejected merge to touch nothing, and it is redundant here.
+  // recursive mkdir is idempotent if another process creates the dir first.
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   return withFileLockSync(path, fn);
+}
+
+/**
+ * Atomically run a read-latest → mutate → write of ONE top-level config block
+ * inside the cross-process `config.json.lock` (#5997).
+ *
+ * Compound nested-block writers used to read the whole block before taking the
+ * lock, compose the next block in memory and then replace the entire top-level
+ * key through the locked `mergeGlobalConfig()`. The lock only serialized the
+ * final top-level assignment, so two processes editing different subfields of
+ * the same block could still overwrite each other's subkeys. This helper keeps
+ * the composition based on the latest on-disk block and the atomic write in
+ * the same critical section as #5996's `mergeGlobalConfigUnlocked`.
+ *
+ * `update` receives the raw on-disk value of `key` (an object when present,
+ * otherwise `undefined`) and returns the COMPLETE next value for that key;
+ * return `null`/`undefined` to delete the top-level key. The updater must
+ * preserve unknown sibling keys itself (typically by spreading `current`).
+ * Any throw inside `update` aborts the write.
+ *
+ * The lock is non-reentrant: `update` must not call `mergeGlobalConfig` or
+ * `withGlobalConfigFileLock` again (it is already inside the lock; persistence
+ * goes through `mergeGlobalConfigUnlocked` here). `FILE_LOCK_TIMEOUT` stays
+ * fail-closed and is not retried inside this helper.
+ */
+export function updateGlobalConfigBlock<K extends keyof GlobalConfig>(
+  key: K,
+  update: (current: unknown) => GlobalConfig[K] | null | undefined,
+  options: {
+    /** Pass the NORMALIZED projection of the latest block to `update` instead
+     *  of the raw JSON block. Callers whose previous read went through
+     *  `readGlobalConfig()` (e.g. the settings applier) need this so an
+     *  invalid hand-edited known field the normalizer drops is not carried
+     *  into the next write. Raw mode (the default) is used by writers that
+     *  deliberately preserve every unknown/future sibling key. */
+    readNormalized?: boolean;
+  } = {},
+): GlobalConfig[K] | undefined {
+  return withGlobalConfigFileLock(() => {
+    // Raw (un-normalized) read so unknown/future sibling keys survive exactly
+    // as the dedicated writers preserved them; mergeGlobalConfigUnlocked
+    // re-reads the strict document under the same held lock.
+    const raw = readRawConfig();
+    let current: unknown = raw[key];
+    if (options.readNormalized) {
+      // Match the legacy readGlobalConfig() projection the settings applier
+      // used. Normalizing the WHOLE document can nevertheless throw on an
+      // unrelated invalid field whose validator has no try/catch (e.g. a
+      // hand-edited bytedcliBroker). Do not let one foreign block block this
+      // block's write: fall back to this key's raw value. The locked write's
+      // own validation still guards the document (e.g. executionConcurrency).
+      try {
+        current = normalizeGlobalConfig(raw)[key];
+      } catch {
+        current = raw[key];
+      }
+    }
+    const next = update(current);
+    mergeGlobalConfigUnlocked({
+      [key]: next ?? null,
+    } as unknown as Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>);
+    // Normal read-back is the normalized projection. If a FOREIGN block makes
+    // whole-document normalization throw (e.g. invalid bytedcliBroker with no
+    // lastValid fallback), don't turn a successful write into a thrown call:
+    // return the block we just persisted.
+    try {
+      return readGlobalConfig()[key];
+    } catch {
+      return (next ?? undefined) as GlobalConfig[K] | undefined;
+    }
+  });
+}
+
+/** True for plain JSON objects (arrays excluded) as stored in config.json. */
+function isConfigBlock(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export type LarkOpenApiBaseUrlWritePatch = Partial<Record<OpenApiBaseUrlBrand, unknown>>;
@@ -2450,7 +2572,7 @@ export function writeGlobalLarkOpenApiBaseUrls(patch: LarkOpenApiBaseUrlWritePat
       if (value === null) delete existing[brand];
       else existing[brand] = value;
     }
-    mergeGlobalConfig({ larkOpenApiBaseUrls: Object.keys(existing).length > 0 ? existing as LarkOpenApiBaseUrls : null });
+    mergeGlobalConfigUnlocked({ larkOpenApiBaseUrls: Object.keys(existing).length > 0 ? existing as LarkOpenApiBaseUrls : null });
   });
   return readGlobalOpenApiBaseUrls();
 }
@@ -2458,7 +2580,7 @@ export function writeGlobalLarkOpenApiBaseUrls(patch: LarkOpenApiBaseUrlWritePat
 function writeGlobalTaskRoutingConfigUnlocked(raw: unknown): TaskRoutingConfigWriteResult {
   const validated = validateGlobalTaskRoutingConfig(raw);
   if (!validated.ok) return validated;
-  mergeGlobalConfig({ taskRouting: validated.value });
+  mergeGlobalConfigUnlocked({ taskRouting: validated.value });
   return { ok: true, value: readGlobalConfig().taskRouting };
 }
 

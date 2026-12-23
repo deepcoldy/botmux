@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getLarkConnectionHealth } from './transport/connection-health.js';
 import {
-  INGRESS_GAP_FLUSH_MS, capIngressGapWindow, classifyIngressGapMessages, planIngressGapWindow, quarantineIngressGapCheckpoint,
+  INGRESS_GAP_FLUSH_MS, INGRESS_GAP_THRESHOLD_MS, LARK_LAST_REPUSH_MS, capIngressGapWindow, classifyIngressGapMessages, planIngressGapWindow, quarantineIngressGapCheckpoint,
   readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapScanAudit,
   type IngressGapVerdict, type IngressGapWindow,
 } from './ingress-gap-recovery.js';
@@ -59,6 +59,7 @@ import { expandHomePath } from '../../utils/working-dir.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
 import { listPendingAsksByAnchor } from '../../core/ask-broker.js';
 import { classifySlash } from '../../core/command-router.js';
+import { closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
 import { commandSpec, isBuiltinMentionlessInvocation, isBuiltinSlashCommandName, DAEMON_COMMANDS } from '../../core/command-schema.js';
 import { pluginCommandGateway } from '../../core/plugins/commands/runtime.js';
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
@@ -1832,11 +1833,16 @@ function cardActionMessageId(data: any): string | undefined {
   return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
 }
 
+function cardActionAckBudgetMs(larkAppId: string): number {
+  const configured = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
+  const hosted = hostedIngressCardAckBudgetMs();
+  return hosted === undefined ? configured : Math.min(configured, hosted);
+}
+
+const CARD_ACTION_ACK_RESPONSE_HEADROOM_MS = 100;
+
 const PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS = new Set([
-  // Busy-close confirmation AND its cancellation both intentionally use
-  // action:'close'. The durable resolver re-checks confirm_busy before any
-  // close effect, while busy_close_cancel becomes an authorized no-op that
-  // restores the live card on the same owner-routed control lane.
+  // The durable resolver re-checks confirm_busy before any close effect.
   'close',
   'restart',
   'resume',
@@ -2048,11 +2054,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     return { toast: { type: 'info', content: t('toast.action_in_progress', undefined, localeForBot(larkAppId)) } };
   }
 
-  const configuredAckTimeoutMs = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
-  const hostedAckBudgetMs = hostedIngressCardAckBudgetMs();
-  const ackTimeoutMs = hostedAckBudgetMs === undefined
-    ? configuredAckTimeoutMs
-    : Math.min(configuredAckTimeoutMs, hostedAckBudgetMs);
+  const ackTimeoutMs = cardActionAckBudgetMs(larkAppId);
   cardActionInFlight.add(key);
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
@@ -3057,6 +3059,11 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
+      transport: cfg.personalSubstitute.transport ?? 'plugin',
+      personalOwner: {
+        ...(target.openId ? { openId: target.openId } : {}),
+        ...(target.unionId ? { unionId: target.unionId } : {}),
+      },
       ...(cfg.ownerSendSignature !== undefined ? { ownerSendSignature: cfg.ownerSendSignature } : {}),
     },
   };
@@ -4487,6 +4494,12 @@ export interface RoutingContext {
   cascadeBodyReentry?: true;
   /** An already-authorized effort command re-enters ordinary task admission. */
   effortTaskReentry?: true;
+  /** Daemon-only re-entry after the slash guards accepted a cold-start-capable
+   * passthrough for a dormant session. The ordinary admission path supplies the
+   * same quota/ownership/start-claim/refork fences as text, while the refork
+   * boundary keeps the command literal for prompt_ready delivery. Never derive
+   * this from message text or serialized event metadata. */
+  dormantRawPassthroughReentry?: { cmd: string; commandContent: string };
   /**
    * Topic-lease message-claim candidacy finalized in the group gate. The atomic
    * claim is taken only inside dispatchHumanMessageViaHandlers AFTER
@@ -5188,6 +5201,8 @@ async function recoverDurablePrimaryIngressOnce(input: {
   since?: number;
   /** When given, a chat over the scan limit keeps its newest messages instead of failing the pass. */
   onScanLimit?: (chatId: string) => void;
+  /** 给了它，一个群失败只记下来，其余群照扫；限频和整遍超时、中断仍然停。缺省一个群失败就停。 */
+  onChatFailed?: (chatId: string, error: unknown) => void;
   /** Rows to leave out before hydration (and enqueue). */
   skipMessage?: (message: any, chatId: string) => boolean;
   /** Keep a row in the recovery stream without fetching its card detail. The
@@ -5332,7 +5347,13 @@ async function recoverDurablePrimaryIngressOnce(input: {
           const index = nextChat;
           nextChat += 1;
           if (index >= pendingChats.length) return;
-          await recoverChat(pendingChats[index]!, runSignal);
+          const chat = pendingChats[index]!;
+          try {
+            await recoverChat(chat, runSignal);
+          } catch (error) {
+            if (!input.onChatFailed || runSignal.aborted || isLarkFrequencyLimited(error)) throw error;
+            input.onChatFailed(chat.chatId, error);
+          }
         }
       },
     );
@@ -5388,8 +5409,8 @@ export interface IngressGapRecoveryResult {
 
 /**
  * 单机长断线 / 重启后补收一遍窗口：取群、分页、归一化走 primary recovery，逐条判定见
- * classifyIngressGapMessages，通过的消息交给 `dispatch`（生产上是原接收入口）。任一群读
- * 失败则整遍失败，已派发的消息在重试时由持久去重跳过。
+ * classifyIngressGapMessages，通过的消息交给 `dispatch`（生产上是原接收入口）。一个群读
+ * 失败不影响其余群，全部扫完后整遍按失败抛出；已补完的群记在 `doneChats`，重试只扫失败的。
  */
 export async function recoverIngressGapOnce(input: {
   larkAppId: string;
@@ -5669,6 +5690,7 @@ export async function recoverIngressGapOnce(input: {
   const buffers = new Map<string, any[]>();
   const rawBotMessages = new Map<string, Map<string, any>>();
   const truncatedChats: string[] = [];
+  const failedChats: Array<{ chatId: string; error: unknown }> = [];
   const verdicts: IngressGapRecoveryResult['verdicts'] = [];
   const skipped: Partial<Record<IngressGapDecision, number>> = {};
   let handedToEntry = 0;
@@ -5704,6 +5726,7 @@ export async function recoverIngressGapOnce(input: {
     ],
     skipChat: chatId => doneChats.has(chatId),
     onScanLimit: chatId => { truncatedChats.push(chatId); },
+    onChatFailed: (chatId, error) => { failedChats.push({ chatId, error }); },
     skipMessage: (message, chatId) => {
       if (message?.deleted === true) {
         note(chatId, { messageId: message.message_id, createTime: Number(message.create_time), decision: 'recalled' });
@@ -5769,6 +5792,7 @@ export async function recoverIngressGapOnce(input: {
       // 历史接口的真人发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
       // 每次等待后都重算 verdict：期间开启的能力要补齐，撤销的能力不得按旧结论派发。
       const ready = new Map<number, any>();
+      const identityUnresolved = new Set<number>();
       const failedHydrationMessageIds: string[] = [];
       const hasPendingHydration = () => events.some(event => {
         if (event?.[INGRESS_GAP_HYDRATED] === true) return false;
@@ -5809,15 +5833,37 @@ export async function recoverIngressGapOnce(input: {
         if (await hydrateNewCandidates()) classified = classify();
         for (const [index, verdict] of classified.entries()) {
           if (verdict.decision !== 'dispatch' || ready.has(index)) continue;
-          const event = { ...events[index], __durableRecovery: { source: 'lark-history', ingressGap: true } };
-          const senderId = event.sender?.sender_id;
-          const senderType = event.sender?.sender_type;
+          const senderId = events[index].sender?.sender_id;
+          const senderType = events[index].sender?.sender_type;
+          // 刚重启时补到的真人新消息等同实时消息：输入捕获、外部授权、授权申请卡照常。
+          // 按延迟消息处理会先认领再放弃，飞书随后的重推又被去重挡掉，这条就丢了。
+          // 新鲜度锚定窗口规划时刻 window.until，而不是逐条处理的 Date.now()：慢扫描 /
+          // 退避耗过 2min 时，重连时仍新鲜的消息不能被降级成延迟消息而漏掉授权与捕获。
+          const fresh = window.startup === true && senderType === 'user'
+            && window.until - verdict.createTime <= INGRESS_GAP_THRESHOLD_MS;
+          const event = {
+            ...events[index],
+            __durableRecovery: { source: 'lark-history', ...(fresh ? { live: true } : { ingressGap: true }) },
+          };
           // Bot 的 open_id 不属于联系人用户 API；历史已有的 app/open/union 身份
           // 已保留，本地兄弟/团队信任由原入口复核，不为每条 Bot 文本补查联系人。
           if (senderType !== 'app' && senderType !== 'bot' && senderId?.open_id && !senderId.union_id) {
             const union = await resolveUnionIdFromOpenIdStrict(larkAppId, senderId.open_id);
-            if (union.status === 'retryable') throw new Error(union.error);
-            if (union.status === 'resolved') event.sender = { ...event.sender, sender_id: { ...senderId, union_id: union.unionId } };
+            const unionId = union.status === 'resolved' ? union.unionId
+              : await resolveMessageSenderUnionId(larkAppId, verdict.messageId);
+            if (unionId) event.sender = { ...event.sender, sender_id: { ...senderId, union_id: unionId } };
+            else if (union.status === 'retryable') {
+              // 保留结构化飞书码：worker 层靠它识别限频并停止整遍，不能退化成普通单群失败。
+              const unionError = new Error(union.error) as Error & { code?: number };
+              if (union.code !== undefined) unionError.code = union.code;
+              throw unionError;
+            }
+            else if (Date.now() - verdict.createTime < LARK_LAST_REPUSH_MS) {
+              // 这个人可能只凭 union 授权。现在交回入口会先认领再按无权限放弃，带完整身份的重推也被挡掉。
+              const chatType = event.message?.chat_type === 'p2p' ? 'p2p' : 'group';
+              await bindDefaultOncallBeforeTalk(larkAppId, chatId, chatType);
+              if (!evaluateTalk(larkAppId, chatId, senderId.open_id, undefined, undefined, chatType).allowed) identityUnresolved.add(index);
+            }
           }
           ready.set(index, event);
         }
@@ -5830,8 +5876,9 @@ export async function recoverIngressGapOnce(input: {
         if (!needsReady && !hasPendingHydration()) break;
       }
       classified.forEach((verdict, index) => {
-        note(chatId, verdict);
-        if (verdict.decision === 'dispatch') input.dispatch(ready.get(index));
+        const leftForRepush = verdict.decision === 'dispatch' && identityUnresolved.has(index);
+        note(chatId, leftForRepush ? { ...verdict, decision: 'identity-unresolved' } : verdict);
+        if (verdict.decision === 'dispatch' && !leftForRepush) input.dispatch(ready.get(index));
       });
       if (failedHydrationMessageIds.length > 0) {
         doneChats.delete(chatId);
@@ -5840,6 +5887,11 @@ export async function recoverIngressGapOnce(input: {
       doneChats.add(chatId);
     },
   });
+  if (failedChats.length > 0) {
+    const shown = failedChats.slice(0, 3)
+      .map(({ chatId, error }) => `${chatId}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${failedChats.length} of ${summary.chats} chat(s) failed: ${shown.join('; ')}`);
+  }
   return {
     audit: {
       at: Date.now(),
@@ -5861,7 +5913,7 @@ export async function recoverIngressGapOnce(input: {
 
 /**
  * 跟踪一个 bot 的长连接断点：每 30 秒把最后收到帧的时间写盘；断线时记下最早的断线起点；
- * 连上（含重启后首次连上）且断开超过阈值时补收一遍，完整跑完才清掉断点，失败保留并定时重试。
+ * 重启后首次连上必补收一遍，运行中重连则断开超过阈值才补收；完整跑完才清掉断点，失败保留并定时重试。
  * 只在单机模式使用，primary 有自己的 durable recovery。
  */
 function startIngressGapTracker(input: {
@@ -5897,6 +5949,8 @@ function startIngressGapTracker(input: {
       });
     })()
     : {};
+  // 启动这一遍完整跑完之前一直有效：中途又断线也不能退回按阈值判断，否则短停机的缺口会被清掉。
+  let startupPending = outageFrom !== undefined;
   let pendingWindow: IngressGapWindow | undefined;
   let run: AbortController | undefined;
   let retryTimer: NodeJS.Timeout | undefined;
@@ -5939,7 +5993,7 @@ function startIngressGapTracker(input: {
     }
     pendingWindow = pendingWindow
       ? capIngressGapWindow(pendingWindow, now)
-      : planIngressGapWindow(outageFrom, now, liveSince, legacyEvidenceIncomplete);
+      : planIngressGapWindow(outageFrom, now, liveSince, legacyEvidenceIncomplete, startupPending);
     if (pendingWindow && liveSince !== undefined && pendingWindow.liveSince === undefined) {
       pendingWindow = { ...pendingWindow, liveSince };
     }
@@ -5963,7 +6017,7 @@ function startIngressGapTracker(input: {
     logger.info(
       `[ingress-gap:${larkAppId}] backfill start since=${new Date(window.since).toISOString()} `
       + `until=${new Date(window.until).toISOString()} outageFrom=${new Date(window.outageFrom).toISOString()}`
-      + (window.capped ? ' capped=24h' : ''),
+      + (window.capped ? ' capped=24h' : '') + (window.startup ? ' startup' : ''),
     );
     void (async () => {
       try {
@@ -6001,6 +6055,7 @@ function startIngressGapTracker(input: {
         liveSince = undefined;
         legacyEvidenceIncomplete = undefined;
         pendingWindow = undefined;
+        startupPending = false;
         doneChats.clear();
         checkpoint = { ...checkpoint, lastScan: audit };
         save();
@@ -8430,6 +8485,9 @@ export interface LarkEventDispatcherRuntimeOptions {
   }) => Promise<Array<{ messageId: string; deletedAt: number }>>;
   /** ACK 前的同步权限/生命周期预检；consumer 仍会在副作用前再次验证。 */
   authorizePrimaryControl?: (data: unknown) => boolean | Promise<boolean>;
+  /** Read a quickly completed busy-close result before the synchronous ACK so
+   *  the operator gets a warning toast instead of a separate notice message. */
+  busyCloseToastPrimaryControl?: (operationId: string, waitMs: number) => Promise<string | undefined>;
   /** Rendered only after a new durable control event is inserted. */
   pendingPrimaryControlCard?: (
     data: unknown,
@@ -9130,7 +9188,7 @@ export function createLarkEventDispatcherRuntime(
       const senderType = sender?.sender_type;
       const isBotSenderType = senderType === 'app' || senderType === 'bot';
       // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零该话题所有发送方计数与提示冷却。
-      if (senderType === 'user' && !data.__durableRecovery && message.message_type !== 'merge_forward') {
+      if (senderType === 'user' && (!data.__durableRecovery || data.__durableRecovery.live === true) && message.message_type !== 'merge_forward') {
         try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(chatId, message.root_id); }
         catch (err) { logger.warn(`[bot-loop:${larkAppId}] reset failed: ${err}`); }
       }
@@ -9916,6 +9974,34 @@ export function createLarkEventDispatcherRuntime(
       // per-chat toggle disk read entirely for bots that never configured a
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
+      if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
+          && substituteCfg?.personalSubstitute?.transport === 'platform'
+          && substituteCfg.personalSubstitute.enableDm !== false) {
+        const platformP2pText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        // Explicit intent is consumed independently of the admission gates: a
+        // paused/keyword-rejected personal request must never become a Bot turn.
+        if (matchPersonalSubstitutePrefix(platformP2pText, substituteCfg.personalSubstitute.triggerPrefixes)) {
+          const identity = {
+            openId: sender.sender_id?.open_id,
+            userId: sender.sender_id?.user_id,
+            unionId: sender.sender_id?.union_id,
+            senderType: sender.sender_type,
+          };
+          const knownOwnerEcho = isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId);
+          if (knownOwnerEcho || isSignedPersonalSubstituteMessage(
+            substituteCfg, identity, platformP2pText, getBot(larkAppId).config.steward?.ownerSendSignature,
+          )) return;
+          await replyMessage(
+            larkAppId,
+            messageId,
+            t('cmd.personalSubstitute.platform_p2p_unsupported', undefined, localeForBot(larkAppId)),
+            'text',
+          ).catch(error => logger.debug(`[personal-substitute:${larkAppId}] platform P2P notice failed: ${error instanceof Error ? error.message : String(error)}`));
+          return;
+        }
+      }
       const substituteMention = chatType === 'group' ? resolveSubstituteMention(substituteCfg, message) : undefined;
       // A mentionless explicit prefix is an addressed personal-substitute request,
       // including when per-chat/chat-mode gates prevent trigger resolution below.
@@ -11828,21 +11914,22 @@ export function createLarkEventDispatcherRuntime(
     [VC_PARTICIPANT_MEETING_JOINED_EVENT]: (data: any) =>
       handleVcMeetingPushEventAckSafe(data, larkAppId, handlers, 'participant_meeting_joined', VC_PARTICIPANT_MEETING_JOINED_EVENT),
     'card.action.trigger': async (data: any) => {
+      const receivedAtMs = Date.now();
       const normalized = normalizeCardActionData(data);
       logCardActionDiagnostics('dispatcher', data, normalized);
       data = normalized;
       const actionType = cardActionType(data);
-      // A separate operator-only busy-close card cannot join the public
-      // canonical-card durable lane. Only its explicit second-step decisions
-      // use the direct private handler; an UNCONFIRMED private lifecycle click
-      // keeps the existing fail-closed durable-primary behavior.
-      const privateBusyCloseDecision = actionType === 'close'
-        && data?.action?.value?.visibility === 'private'
-        && (data?.action?.value?.confirm_busy === '1' || data?.action?.value?.busy_close_cancel === '1');
+      // Private one-shot snapshots and noncanonical auxiliary session cards
+      // cannot join the public canonical-card durable lane. Their close clicks
+      // use the direct handler for the live busy guard/toast and native-dialog-
+      // confirmed close. Auxiliary routing is independent of feedback privacy.
+      const directSessionCardClose = actionType === 'close'
+        && (data?.action?.value?.visibility === 'private'
+          || data?.action?.value?.auxiliary_card === '1');
       if (
         runtimeOptions.enqueuePrimary
         && actionType
-        && !privateBusyCloseDecision
+        && !directSessionCardClose
         && PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS.has(actionType)
         && (actionType !== 'toggle_display'
           || (data?.action?.value?.visibility !== 'private'
@@ -11889,17 +11976,48 @@ export function createLarkEventDispatcherRuntime(
                 },
               };
             }
+            const busyCloseToast = actionType === 'close'
+                && !closeBusyAlreadyConfirmed(data?.action?.value)
+              ? runtimeOptions.busyCloseToastPrimaryControl
+              : undefined;
+            if (busyCloseToast) {
+              try {
+                const waitMs = Math.max(
+                  0,
+                  cardActionAckBudgetMs(larkAppId)
+                    - (Date.now() - receivedAtMs)
+                    - CARD_ACTION_ACK_RESPONSE_HEADROOM_MS,
+                );
+                const content = waitMs > 0
+                  ? await busyCloseToast(eventId, waitMs)
+                  : undefined;
+                if (content) return { toast: { type: 'warning', content } };
+              } catch (error) {
+                // The durable control remains authoritative. A presentation
+                // read failure falls back to the generic background ACK without
+                // a card replacement; the final outbox update still converges it.
+                logger.warn(
+                  `[card-action] busy-close toast read failed: app=${larkAppId} `
+                  + `error=${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }
             let pendingCard: Record<string, unknown> | undefined;
-            try {
-              pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
-            } catch (error) {
-              // The durable event is already authoritative. A presentation
-              // failure must not turn a safely accepted lifecycle request into
-              // a false rejection; the final outbox update still converges it.
-              logger.warn(
-                `[card-action] durable primary pending card render failed: app=${larkAppId} `
-                + `action=${actionType} error=${error instanceof Error ? error.message : String(error)}`,
-              );
+            // Once the close waited for a final result, its durable outbox owns
+            // the card exclusively. A pending callback card returned afterwards
+            // can overwrite an active/closed PATCH that already won the race.
+            if (!busyCloseToast) {
+              try {
+                pendingCard = await runtimeOptions.pendingPrimaryControlCard?.(data);
+              } catch (error) {
+                // The durable event is already authoritative. A presentation
+                // failure must not turn a safely accepted lifecycle request into
+                // a false rejection; the final outbox update still converges it.
+                logger.warn(
+                  `[card-action] durable primary pending card render failed: app=${larkAppId} `
+                  + `action=${actionType} error=${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
             }
             return {
               toast: {
@@ -11992,10 +12110,22 @@ export function createLarkEventDispatcherRuntime(
       }
       if (privateIngress && data?.message?.chat_type !== 'p2p') data = { ...data, __oncallPrivateGroupIngress: true };
       // 断线补收的旧消息不交给输入捕获：等待中的绑定可能是之后才建的，旧话不能替人确认。
+      // 已经当成普通消息处理过的，重推时也不再捕获：那一轮里才登记的提问不能拿它当回答。
+      // 捕获的终态拒绝（绑定权威失效/消息冲突）由捕获子系统持有：既不能回落成无关 Worker
+      // 提问，也不能让它同步抛出把整群补收钉在 60s 重试里；与私聊折叠、primary 认领消费者同口径。
       if (!runtimeOptions.enqueuePrimary && !privateIngress && data?.__durableRecovery?.ingressGap !== true
-          && handlers.captureHumanInput?.(data)) {
-        if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
-        return;
+          && !hasClaimedMessage(larkAppId, data?.message?.message_id ?? '')) {
+        let captured = false;
+        try {
+          captured = handlers.captureHumanInput?.(data) === true;
+        } catch (error) {
+          if (!isInputCaptureTerminalRejection(error)) throw error;
+          captured = true;
+        }
+        if (captured) {
+          if (data?.message?.message_id) markMessageTriggered(larkAppId, data.message.message_id);
+          return;
+        }
       }
       // Dedupe by message_id (stable across re-pushes / event_id re-mints /
       // daemon restarts), persisted so the 6h re-push tier or a restart can't

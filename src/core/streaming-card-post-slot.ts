@@ -29,6 +29,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { StreamStatus } from '../types.js';
 import type { DaemonSession } from './types.js';
+import { streamingCardConfigSuppressed } from './streaming-card-config.js';
 import {
   LARK_CODE_MESSAGE_INTERNAL_ERROR,
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
@@ -755,10 +756,11 @@ export function retireStreamingCardPostSlot(
 
 /**
  * Atomically start a new pending streaming-card turn: marks `streamCardPending`,
- * replaces `streamCardPendingTurnId`, bumps `streamCardTurnGeneration`, and
- * clears both `turn` and `manual` slots so in-flight prior-turn POSTs cannot
- * clear the new turn's pending flag and prior-turn `/card` commit-unknown slots
- * cannot alias across turns.
+ * replaces `streamCardPendingTurnId`, captures the stable bot/chat card-off
+ * configuration, bumps `streamCardTurnGeneration`, and clears both `turn` and
+ * `manual` slots so in-flight prior-turn POSTs cannot clear the new turn's
+ * pending flag and prior-turn `/card` commit-unknown slots cannot alias across
+ * turns.
  */
 export function advancePendingStreamingCardTurn(
   ds: DaemonSession,
@@ -766,6 +768,8 @@ export function advancePendingStreamingCardTurn(
 ): number {
   ds.streamCardPending = true;
   ds.streamCardPendingTurnId = pendingTurnId;
+  try { ds.streamCardPendingConfigSuppressed = streamingCardConfigSuppressed(ds); }
+  catch { ds.streamCardPendingConfigSuppressed = false; }
   const nextGen = (ds.streamCardTurnGeneration ?? 0) + 1;
   ds.streamCardTurnGeneration = nextGen;
   const slots = sessionSlots.get(ds);

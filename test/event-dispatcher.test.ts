@@ -3921,14 +3921,112 @@ describe('Lark event dispatcher — durable primary processor', () => {
     },
   );
 
-  it.each([{ confirm_busy: '1' }, { busy_close_cancel: '1' }])(
-    'keeps busy-close confirm/cancel on the authorized durable control lane: %j',
-    async marker => {
-      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+  it('keeps native busy-close confirmation on the authorized durable control lane', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = makeHandlers();
+    const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const authorizePrimaryControl = vi.fn(() => true);
+    const busyCloseToastPrimaryControl = vi.fn(async () => 'should not be read');
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      handlers,
+      'feishu',
+      undefined,
+      {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        enqueuePrimaryControl,
+        authorizePrimaryControl,
+        busyCloseToastPrimaryControl,
+      },
+    );
+    runtime.connect();
+    const value = {
+      action: 'close',
+      session_id: 'session-primary',
+      root_id: 'om_primary_root',
+      confirm_busy: '1',
+    };
+    const result = await capturedHandlers['card.action.trigger']({
+      event_id: 'evt_confirm_busy',
+      action: { value },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_primary_lifecycle' },
+    });
+
+    expect(result).toMatchObject({ toast: { type: 'info' } });
+    expect(authorizePrimaryControl).toHaveBeenCalledOnce();
+    expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
+    }));
+    expect(busyCloseToastPrimaryControl).not.toHaveBeenCalled();
+    expect(handlers.handleCardAction).not.toHaveBeenCalled();
+    runtime.close();
+  });
+
+  it('returns a real warning toast for a completed durable busy close without a pending replacement card', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], cardActionAckTimeoutMs: 500 });
+    const handlers = makeHandlers();
+    const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const pendingPrimaryControlCard = vi.fn(async () => ({ schema: '2.0' }));
+    const busyToast = 'busy-refresh-warning';
+    const busyCloseToastPrimaryControl = vi.fn(async (_operationId: string, _waitMs: number) => busyToast);
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      handlers,
+      'feishu',
+      undefined,
+      {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        enqueuePrimaryControl,
+        authorizePrimaryControl: () => true,
+        pendingPrimaryControlCard,
+        busyCloseToastPrimaryControl,
+      },
+    );
+    runtime.connect();
+    const result = await capturedHandlers['card.action.trigger']({
+      event_id: 'evt_busy_refresh',
+      action: { value: { action: 'close', session_id: 'session-primary', root_id: 'om_primary_root' } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_primary_lifecycle' },
+    });
+
+    expect(result).toEqual({
+      toast: { type: 'warning', content: busyToast },
+    });
+    expect(busyCloseToastPrimaryControl).toHaveBeenCalledExactlyOnceWith(
+      `card.action.trigger:${MY_APP_ID}:evt_busy_refresh`,
+      expect.any(Number),
+    );
+    const waitMs = busyCloseToastPrimaryControl.mock.calls[0][1];
+    expect(waitMs).toBeGreaterThan(0);
+    expect(waitMs).toBeLessThan(500);
+    expect(pendingPrimaryControlCard).not.toHaveBeenCalled();
+    expect(handlers.handleCardAction).not.toHaveBeenCalled();
+    runtime.close();
+  });
+
+  it('leaves the final card to the durable outbox after the busy-close toast wait expires', async () => {
+    vi.useFakeTimers();
+    let runtime: ReturnType<typeof createLarkEventDispatcherRuntime> | undefined;
+    try {
+      setupBotState({ allowedUsers: [USER_OPEN_ID], cardActionAckTimeoutMs: 500 });
       const handlers = makeHandlers();
-      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
-      const authorizePrimaryControl = vi.fn(() => true);
-      const runtime = createLarkEventDispatcherRuntime(
+      const events: string[] = [];
+      const busyCloseToastPrimaryControl = vi.fn(async (_operationId: string, waitMs: number) => {
+        await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+        // The active-card PATCH can win after the bounded read expires but
+        // before the callback ACK; no pending replacement may follow it.
+        events.push('active-card-outbox-delivered');
+        return undefined;
+      });
+      const pendingPrimaryControlCard = vi.fn(async () => {
+        events.push('pending-callback-card-built');
+        return { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'pending' }] } };
+      });
+      runtime = createLarkEventDispatcherRuntime(
         MY_APP_ID,
         'secret',
         handlers,
@@ -3936,36 +4034,35 @@ describe('Lark event dispatcher — durable primary processor', () => {
         undefined,
         {
           enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
-          enqueuePrimaryControl,
-          authorizePrimaryControl,
+          enqueuePrimaryControl: vi.fn(async () => ({ kind: 'inserted' as const })),
+          authorizePrimaryControl: () => true,
+          pendingPrimaryControlCard,
+          busyCloseToastPrimaryControl,
         },
       );
       runtime.connect();
-      const value = {
-        action: 'close',
-        session_id: 'session-primary',
-        root_id: 'om_primary_root',
-        ...marker,
-      };
-      const result = await capturedHandlers['card.action.trigger']({
-        event_id: `evt_${Object.keys(marker)[0]}`,
-        action: { value },
+      const ack = capturedHandlers['card.action.trigger']({
+        event_id: 'evt_busy_timeout_outbox_owns_card',
+        action: { value: { action: 'close', session_id: 'session-primary', root_id: 'om_primary_root' } },
         operator: { open_id: USER_OPEN_ID },
         context: { open_message_id: 'om_primary_lifecycle' },
       });
+      await vi.advanceTimersByTimeAsync(400);
+      const result = await ack;
 
+      expect(events).toEqual(['active-card-outbox-delivered']);
       expect(result).toMatchObject({ toast: { type: 'info' } });
-      expect(authorizePrimaryControl).toHaveBeenCalledOnce();
-      expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
-        data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
-      }));
+      expect(result.card).toBeUndefined();
+      expect(pendingPrimaryControlCard).not.toHaveBeenCalled();
       expect(handlers.handleCardAction).not.toHaveBeenCalled();
-      runtime.close();
-    },
-  );
+    } finally {
+      runtime?.close();
+      vi.useRealTimers();
+    }
+  });
 
-  it.each(['confirm_busy', 'busy_close_cancel'])(
-    'keeps an operator-only busy-close %s callback on the private card handler',
+  it.each([undefined, 'confirm_busy', 'busy_close_cancel'] as const)(
+    'keeps an operator-only private close callback on the direct card handler (marker=%s)',
     async marker => {
       setupBotState({ allowedUsers: [USER_OPEN_ID] });
       const handlers = makeHandlers();
@@ -3990,7 +4087,7 @@ describe('Lark event dispatcher — durable primary processor', () => {
           session_id: 'session-primary',
           root_id: 'om_primary_root',
           visibility: 'private',
-          [marker]: '1',
+          ...(marker ? { [marker]: '1' } : {}),
         } },
         operator: { open_id: USER_OPEN_ID },
         context: { open_message_id: 'om_private_confirm' },
@@ -4001,6 +4098,43 @@ describe('Lark event dispatcher — durable primary processor', () => {
       runtime.close();
     },
   );
+
+  it('routes an auxiliary public close through the direct handler in durable primary mode', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = makeHandlers();
+    const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const authorizePrimaryControl = vi.fn(() => true);
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      handlers,
+      'feishu',
+      undefined,
+      {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        enqueuePrimaryControl,
+        authorizePrimaryControl,
+      },
+    );
+    runtime.connect();
+    await capturedHandlers['card.action.trigger']({
+      event_id: 'evt_auxiliary_public_close',
+      action: { value: {
+        action: 'close',
+        session_id: 'session-primary',
+        root_id: 'om_primary_root',
+        auxiliary_card: '1',
+      } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_auxiliary_read_only' },
+    });
+
+    await vi.waitFor(() => expect(handlers.handleCardAction).toHaveBeenCalledOnce());
+    expect(handlers.handleCardAction.mock.calls[0][0].action.value.visibility).toBeUndefined();
+    expect(authorizePrimaryControl).not.toHaveBeenCalled();
+    expect(enqueuePrimaryControl).not.toHaveBeenCalled();
+    runtime.close();
+  });
 
   it('does not repaint a completed lifecycle card on duplicate durable delivery', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });
@@ -9618,7 +9752,12 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         promptText: 'please answer',
         customPrompt: 'Answer briefly',
         personalSubstitute: true,
-        ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
+        ownerPolicy: {
+          personal: true,
+          transport: 'plugin',
+          personalOwner: { openId: 'ou_sub' },
+          ownerSendSignature: '— personal',
+        },
       }),
     }));
   });
@@ -9841,6 +9980,76 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
       substituteTrigger: undefined,
     }));
+  });
+
+  it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform',
+    };
+    const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
+    await capturedHandlers['im.message.receive_v1'](ordinary);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(ordinary, expect.objectContaining({ substituteTrigger: undefined }));
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    handlers.handleNewTopic.mockClear();
+    const explicit = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm',
+      content: JSON.stringify({ text: '/ai hello again' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](explicit);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+      MY_APP_ID, 'om_platform_dm', expect.stringContaining('暂不支持个人私聊'),
+    ]);
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, keywords: undefined },
+    { label: 'keyword miss', paused: false, keywords: ['urgent'] },
+  ])('personalSubstitute platform: denied explicit P2P stays out of ordinary Bot execution after $label', async ({ paused, keywords }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.paused = paused;
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform', ...(keywords ? { keywords } : {}),
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: `om_platform_denied_${paused}`,
+      content: JSON.stringify({ text: '/ai ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
+  });
+
+  it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: false, dmRequirePrefix: true, transport: 'platform',
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm_disabled',
+      content: JSON.stringify({ text: '/ai ordinary bot question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // With DM substitution off the explicit-prefix DM must fall through to the
+    // Bot's own private-chat route instead of being consumed by the unsupported
+    // platform-P2P notice.
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0]).toBe(event);
+    const noticeCalls = mockReplyMessage.mock.calls.filter(call => String(call[2] ?? '').includes('暂不支持个人私聊'));
+    expect(noticeCalls).toHaveLength(0);
   });
 
   for (const chatMode of ['group', 'topic'] as const) {
@@ -19121,13 +19330,15 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await realRm(gcDataDir, { recursive: true, force: true });
   });
 
-  it('只与另一 bot 讨论和更正，随后本 bot 的唯一一次激活自动收到完整来源链', async () => {
+  it('旧群升级后只在被提及时激活，终端和 Codex 都不注入旁听正文', async () => {
     const chatId = 'oc_group_context_acceptance';
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always' });
     mockReadFileSync.mockImplementation((path: unknown) => String(path).endsWith('group-context-settings.json')
       ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, mode: 'history', maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
       : '[]');
-    await realMkdir(pathJoin(gcDataDir, 'group-context-delivery'), { recursive: true });
+    await realMkdir(pathJoin(gcDataDir, 'group-context-progress'), { recursive: true });
+    const { getGroupContextSettings } = await import('../src/services/group-context-settings-store.js');
+    setGroupContextSettingsResolver(getGroupContextSettings);
     const now = Date.now();
     const otherMention = [{ key: '@_peer', name: 'Peer', id: { open_id: OTHER_BOT_OPEN_ID } }];
     for (const [messageId, text, offset] of [
@@ -19147,6 +19358,7 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
+    expect(listGroupContextMessages(MY_APP_ID, chatId).messages).toHaveLength(0);
     const { prepareGroupContextForTurn } = await import('../src/services/group-context-runtime.js');
     const { buildNewTopicCliInput } = await import('../src/core/session-manager.js');
     let input: ReturnType<typeof buildNewTopicCliInput> | undefined;
@@ -19160,11 +19372,11 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await capturedHandlers['im.message.receive_v1'](trigger);
     await vi.waitFor(() => expect(input).toBeDefined());
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
-    expect(input!.content).toContain('取消蒸汽火车，保留瀑布');
-    expect(input!.content).toContain('同行建议');
-    expect(input!.content).toContain('sender_type="bot"');
+    expect(input!.content).toMatch(/<shared_group_context>[^<]*未核实[^<]*按需[^<]*本群原文/);
+    expect(input!.content).not.toMatch(/<shared_group_context>[^<]*(?:--view index|--no-download)/);
+    expect(input!.content).not.toMatch(/蒸汽火车|同行建议/);
     expect(input!.codexAppInput?.text).toBe('最终方案');
-    expect(JSON.stringify(input!.codexAppInput?.additionalContext)).toContain('取消蒸汽火车');
+    expect(JSON.stringify(input!.codexAppInput?.additionalContext)).not.toMatch(/蒸汽火车|同行建议/);
   });
 
   it('没 @ 本 bot 的群消息：进共享记录（唤醒与否仍由原路由决定，本钩子不参与）', async () => {

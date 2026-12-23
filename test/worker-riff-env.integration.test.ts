@@ -243,6 +243,7 @@ describe('Riff worker session environment', () => {
         larkAppSecret: 'secret',
         cliId: 'riff',
         backendType: 'riff',
+        env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', SAFE_RIFF_SENTINEL: 'per-bot' },
         riff: { baseUrl: `http://127.0.0.1:${port}` },
         usageDisplay: 'footer',
       }]));
@@ -286,6 +287,7 @@ describe('Riff worker session environment', () => {
           baseUrl: `http://127.0.0.1:${port}`,
           injectStatusLines: false,
           env: {
+            TMATES_BOT_PROFILE: '/retired/backend.json',
             BOTMUX_OWNER_OPEN_ID: 'ou_stale_config_owner',
             __OWNER_OPEN_ID: 'ou_stale_config_owner',
             // A stale / attacker-shaped backend env trying to flip the workflow
@@ -306,6 +308,7 @@ describe('Riff worker session environment', () => {
             ...(rootMessageId.startsWith('ml:') ? { BOTMUX_ROOT_MESSAGE_ID: 'om_wrong', BOTMUX_CHAT_ID: 'oc_wrong', BOTMUX_SESSION_SCOPE: 'chat' } : {}),
           },
         },
+        env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', SAFE_RIFF_SENTINEL: 'per-bot' },
         prompt: 'verify remote session environment',
         larkAppId: appId,
         larkAppSecret: 'secret',
@@ -353,6 +356,8 @@ describe('Riff worker session environment', () => {
         }),
       ]);
       expect(request.config?.env?.BOTMUX_USAGE_DISPLAY).toBe('footer');
+      expect(request.config?.env?.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(request.config?.env?.SAFE_RIFF_SENTINEL).toBe('per-bot');
       // The remote `botmux send` cannot read bots.json; it keeps this bot's
       // local-address policy from the worker's snapshot. The stale
       // backendConfig.env '0' above must not survive the host re-freeze.

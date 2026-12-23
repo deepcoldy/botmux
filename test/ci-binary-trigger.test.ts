@@ -1078,6 +1078,10 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(targetedEmptyStep?.run).toContain('0 allowlist files affected');
     expect(targetedTests?.run).toContain('--files-from "$RUNNER_TEMP/vitest-target-files.txt"');
     expect(unitShard?.env?.BOTMUX_VITEST_ALLOWLIST_ONLY).toBe('1');
+    // A fully migrated [] allowlist is successful in full/master mode too;
+    // match the positive flag itself rather than accepting '=false'.
+    expect(unitShard?.run).toMatch(/--passWithNoTests(?:=true)?(?:\s|$)/);
+    expect(unitShard?.run).not.toContain('--passWithNoTests=false');
     expect(docTests?.run).toBeTruthy();
     for (const docTest of DOCS_CONSISTENCY_TESTS) {
       expect(docTests!.run).toContain(docTest);
@@ -1680,8 +1684,14 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     );
     const graph = buildReverseDependencyGraph(ROOT);
     const dashRes = classifyVitestTestMode(['src/dashboard/web/bot-defaults-page.tsx'], { cwd: ROOT, graph });
-    expect(dashRes.vitestMode).toBe('targeted');
-    expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    if (allowlistSet.size === 0) {
+      expect(dashRes.vitestMode).toBe('targeted-empty');
+      expect(dashRes.vitestTargetFiles).toEqual([]);
+      expect(dashRes.bunPartitionTests.length).toBeGreaterThan(0);
+    } else {
+      expect(dashRes.vitestMode).toBe('targeted');
+      expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    }
     // Every Vitest target MUST be in test/vitest-only-allowlist.json; zero Bun-compatible tests duplicated.
     expect(dashRes.vitestTargetFiles.every((file) => allowlistSet.has(file))).toBe(true);
     // Every non-allowlist affected test and every core canary MUST land in bunPartitionTests.

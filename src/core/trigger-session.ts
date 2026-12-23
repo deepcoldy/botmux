@@ -51,6 +51,8 @@ import { resolveNativeGatewayWorkingDirectory, validateWorkingDir } from './work
 import { buildFollowUpCliInput, buildNewTopicCliInput, ensureSessionWhiteboard, getAvailableBots, rememberLastCliInput } from './session-manager.js';
 import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
+import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
+import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -2250,7 +2252,29 @@ async function dispatchSessionTurn(
     };
     const queuedBehindActivation = workerIsLive
       && hasQueuedActivationAdmissionGate(target);
+    // A turn delivered here never passes the daemon's beginNewTurn, so tell the
+    // idle auto-compact about it: a lead session woken only by its sub-sessions'
+    // reports was otherwise never timed. A live worker's turn is noted once the
+    // worker took it, a dormant session's around its fork.
+    const noteLiveTurnForIdleCompact = (): void => {
+      if (!noteIdleAutoCompactTurnStarted(target, triggerId)) return;
+      // The worker already has the input: a failed save must not turn into a
+      // reported dispatch failure. The next screen edge saves the row again.
+      try { sessionStore.updateSession(target.session); }
+      catch (error) { logger.warn(`[trigger] idle auto-compact state save failed for ${target.session.sessionId}: ${String(error)}`); }
+    };
+    const forkExisting = (
+      payload: Parameters<typeof forkWorker>[1],
+      init: Parameters<typeof forkWorker>[2],
+      options: ForkWorkerOptions = {},
+    ): void => {
+      const turn = noteTriggerForkTurnStarted(target, triggerId, () => sessionStore.updateSession(target.session));
+      observeForkAdmission(options, admission => turn.onForkAdmission(admission));
+      try { turn.markForkReturned(forkWorker(target, payload, init, options)); }
+      finally { turn.releaseIdleCompactArmIfUnadmitted(); }
+    };
     const recordAcceptedInput = (): void => {
+      if (workerIsLive) noteLiveTurnForIdleCompact();
       // Registration and accepted-input publication can cross a millisecond
       // boundary. Reuse the exact per-turn timestamp that the excluded-terminal
       // hold will read, so this round cannot stay pending behind its own later
@@ -2596,7 +2620,7 @@ async function dispatchSessionTurn(
           try {
             const dispatchAttempt = prepareExistingDispatch(true);
             armFinalOutputSuppression(target, dispatchAttempt);
-            forkWorker(target, withSteer(content), {
+            forkExisting(withSteer(content), {
               resume: target.hasHistory,
               turnId: triggerId,
               ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
@@ -2648,7 +2672,7 @@ async function dispatchSessionTurn(
           ...(atMostOnce ? { atMostOnce: true as const } : {}),
         };
         const admission = watchAsyncForkAdmission(target, triggerId, deps.activeSessions, httpVirtual);
-        forkWorker(target, withSteer(content), forkArg, admission.options);
+        forkExisting(withSteer(content), forkArg, admission.options);
         recordHeadlessTurn(target);
         if (admission.response) {
           return asyncAdmissionPostResponse(admission.response,
@@ -2686,7 +2710,7 @@ async function dispatchSessionTurn(
       const dispatchAttempt = prepareExistingDispatch(true);
       armFinalOutputSuppression(target, dispatchAttempt);
       armLoudFinalSuppression(target);
-      forkWorker(target, withSteer(content), {
+      forkExisting(withSteer(content), {
         resume: target.hasHistory,
         turnId: triggerId,
         ...(internal?.atMostOnce ? { atMostOnce: true } : {}),

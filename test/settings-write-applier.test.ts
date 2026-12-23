@@ -83,7 +83,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     maintenance: {},
     localDevInstall: false,
   };
-  return {
+  const deps: SettingsWriteApplierDeps = {
     readGlobalConfig: vi.fn(() => storedGlobal),
     mergeDashboardConfig: vi.fn((patch) => {
       Object.assign(storedDashboard, patch);
@@ -92,14 +92,31 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     mergeGlobalConfig: vi.fn((patch) => {
       Object.assign(storedGlobal, patch);
     }),
-    writeCodexNotifierConfig: vi.fn((config) => {
-      storedGlobal.codexNotifier = config;
-    }),
-    writeHostOverloadAlertConfig: vi.fn((config) => {
-      storedGlobal.hostOverloadAlert = config;
-    }),
-    writePersonalSubstituteConfig: vi.fn((config) => {
-      storedGlobal.personalSubstitute = config;
+    // Simulate the real locked block helper: run the updater against the latest
+    // stored block and persist its whole-block result (null deletes the key).
+    // The five form blocks migrated earlier need normalized composition; the
+    // notifier/substitute partial-op paths deliberately use raw latest blocks
+    // so unknown future keys survive while known fields are renormalized.
+    updateGlobalConfigBlock: vi.fn(<K extends keyof GlobalConfig>(
+      key: K,
+      update: (current: unknown) => GlobalConfig[K] | null | undefined,
+      options?: { readNormalized?: boolean },
+    ): GlobalConfig[K] | undefined => {
+      const normalizedKeys = new Set<keyof GlobalConfig>([
+        'workflow', 'sessionCleanup', 'botLoopBreaker', 'multiTopic', 'vcMeetingAgent',
+      ]);
+      if (normalizedKeys.has(key)) expect(options?.readNormalized, `${String(key)} must use readNormalized`).toBe(true);
+      else expect(options?.readNormalized, `${String(key)} must compose from the raw latest block`).not.toBe(true);
+      // Read through the final deps reader so tests that override
+      // readGlobalConfig (future-sibling fixtures) are honored.
+      const current = deps.readGlobalConfig()[key];
+      const next = update(current);
+      if (next === null || next === undefined) {
+        delete storedGlobal[key];
+        return undefined;
+      }
+      storedGlobal[key] = next;
+      return next;
     }),
     writeScheduleBotGrantConfig: vi.fn(),
     patchGlobalTaskRoutingConfig: vi.fn((raw: unknown) => {
@@ -146,8 +163,27 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
     installCodexNotifierHook: vi.fn(),
     isCodexNotifierPlatformSupported: vi.fn(() => true),
-    ...overrides,
   };
+  return Object.assign(deps, overrides);
+}
+
+/** The block the locked `updateGlobalConfigBlock` mock composed for `key`.
+ *  The mock runs the updater against the deps reader, so its return value is
+ *  exactly the whole block the production helper would persist. */
+function composedLockedBlock(deps: SettingsWriteApplierDeps, key: string): unknown {
+  const mockFn = deps.updateGlobalConfigBlock as unknown as {
+    mock: { calls: unknown[][]; results: Array<{ value: unknown }> };
+  };
+  for (let i = mockFn.mock.calls.length - 1; i >= 0; i -= 1) {
+    if (mockFn.mock.calls[i]?.[0] === key) return mockFn.mock.results[i]?.value;
+  }
+  throw new Error(`updateGlobalConfigBlock was not called for ${key}`);
+}
+
+function deferredSignal(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
 }
 
 describe('hasResolvedCodexNotifierRecipient', () => {
@@ -513,13 +549,13 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });
 
-  it('writes workflow.enabled toggle via mergeGlobalConfig, preserving sibling keys', async () => {
+  it('writes workflow.enabled toggle via the locked block helper, preserving sibling keys', async () => {
     const deps = makeDeps({
       readGlobalConfig: vi.fn(() => ({ workflow: { enabled: true, futureFlag: 1 } as any })),
     });
     const r = await applySettingsWrite({ workflow: { enabled: false } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ workflow: { enabled: false, futureFlag: 1 } });
+    expect(composedLockedBlock(deps, 'workflow')).toEqual({ enabled: false, futureFlag: 1 });
   });
 
   it('rejects a non-object workflow patch', async () => {
@@ -542,7 +578,7 @@ describe('applySettingsWrite happy paths', () => {
     });
     const r = await applySettingsWrite({ multiTopic: { enabled: false } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ multiTopic: { enabled: false, futureFlag: 1 } });
+    expect(composedLockedBlock(deps, 'multiTopic')).toEqual({ enabled: false, futureFlag: 1 });
   });
 
   it('writes the nested taskTreeCard switch while preserving enabled and other siblings', async () => {
@@ -551,9 +587,9 @@ describe('applySettingsWrite happy paths', () => {
     });
     const r = await applySettingsWrite({ multiTopic: { enabled: true, taskTreeCard: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith(
-      { multiTopic: { enabled: true, futureFlag: 1, taskTreeCard: true } },
-    );
+    expect(composedLockedBlock(deps, 'multiTopic')).toEqual({
+      enabled: true, futureFlag: 1, taskTreeCard: true,
+    });
   });
 
   it('rejects a non-boolean nested taskTreeCard', async () => {
@@ -601,11 +637,11 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.patchGlobalTaskRoutingConfig).not.toHaveBeenCalled();
   });
 
-  it('writes vcMeetingAgent.enabled toggle via mergeGlobalConfig', async () => {
+  it('writes vcMeetingAgent.enabled toggle via the locked block helper', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ vcMeetingAgent: { enabled: false } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ vcMeetingAgent: { enabled: false } });
+    expect(composedLockedBlock(deps, 'vcMeetingAgent')).toEqual({ enabled: false });
   });
 
   // 全局「会议事件接收 Bot」pin 已退役：daemon 侧每个 VC-active 的 bot 各自处理收到
@@ -617,7 +653,7 @@ describe('applySettingsWrite happy paths', () => {
     });
     const r = await applySettingsWrite({ vcMeetingAgent: { enabled: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ vcMeetingAgent: { enabled: true } });
+    expect(composedLockedBlock(deps, 'vcMeetingAgent')).toEqual({ enabled: true });
   });
 
   it('never resurrects the retired listener pin from a client-supplied patch', async () => {
@@ -630,7 +666,7 @@ describe('applySettingsWrite happy paths', () => {
       deps,
     );
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ vcMeetingAgent: { enabled: true } });
+    expect(composedLockedBlock(deps, 'vcMeetingAgent')).toEqual({ enabled: true });
   });
 
   it('merges a partial codexNotifier patch without revalidating an unchanged target', async () => {
@@ -649,7 +685,7 @@ describe('applySettingsWrite happy paths', () => {
     expect(r.ok).toBe(true);
     expect(deps.validateCodexNotifierTargetBotAppId).not.toHaveBeenCalled();
     expect(deps.installCodexNotifierHook).not.toHaveBeenCalled();
-    expect(deps.writeCodexNotifierConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'codexNotifier')).toEqual({
       enabled: false,
       targetBotAppId: 'cli_notify',
       notifyWhen: 'always',
@@ -677,7 +713,7 @@ describe('applySettingsWrite happy paths', () => {
     expect(r.ok).toBe(true);
     expect(validate).not.toHaveBeenCalled();
     expect(deps.installCodexNotifierHook).not.toHaveBeenCalled();
-    expect(deps.writeCodexNotifierConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'codexNotifier')).toEqual({
       enabled: false,
       targetBotAppId: 'cli_notify',
       notifyWhen: 'locked_only',
@@ -703,7 +739,7 @@ describe('applySettingsWrite happy paths', () => {
 
     expect(r.ok).toBe(true);
     expect(validate).toHaveBeenCalledWith('cli_notify', { requireReady: false });
-    expect(deps.writeCodexNotifierConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'codexNotifier')).toEqual({
       targetBotAppId: 'cli_notify',
     });
   });
@@ -727,9 +763,8 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.installCodexNotifierHook).toHaveBeenCalledOnce();
     expect(vi.mocked(deps.validateCodexNotifierTargetBotAppId!).mock.invocationCallOrder[0])
       .toBeLessThan(vi.mocked(deps.installCodexNotifierHook!).mock.invocationCallOrder[0]);
-    expect(vi.mocked(deps.installCodexNotifierHook!).mock.invocationCallOrder[0])
-      .toBeLessThan(vi.mocked(deps.writeCodexNotifierConfig!).mock.invocationCallOrder[0]);
-    expect(deps.writeCodexNotifierConfig).toHaveBeenCalledWith({
+    expect(deps.updateGlobalConfigBlock).toHaveBeenCalledOnce();
+    expect(composedLockedBlock(deps, 'codexNotifier')).toEqual({
       enabled: true,
       targetBotAppId: 'cli_notify',
       notifyWhen: 'locked_only',
@@ -1098,7 +1133,7 @@ describe('applySettingsWrite — validation errors', () => {
 
     expect(r.ok).toBe(true);
     expect(deps.installCodexNotifierHook).toHaveBeenCalledOnce();
-    expect(deps.writeCodexNotifierConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'codexNotifier')).toEqual({
       enabled: true,
       targetBotAppId: 'cli_notify',
       notifyWhen: 'always',
@@ -1123,7 +1158,8 @@ describe('applySettingsWrite — validation errors', () => {
     expect(r.ok).toBe(false);
     if (r.ok) throw new Error('unreachable');
     expect(r.error).toBe('codexNotifier_hook_install_failed');
-    expect(deps.writeCodexNotifierConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).toHaveBeenCalledOnce();
+    expect(deps.readGlobalConfig().codexNotifier).toBeUndefined();
   });
 
   it('rejects mixed notifier writes before any partial persistence', async () => {
@@ -1142,9 +1178,33 @@ describe('applySettingsWrite — validation errors', () => {
     if (r.ok) throw new Error('unreachable');
     expect(r.error).toBe('codexNotifier_mixed_patch_unsupported');
     expect(deps.installCodexNotifierHook).not.toHaveBeenCalled();
-    expect(deps.writeCodexNotifierConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+
+  it('rejects mixed async-gated settings blocks before any persistence', async () => {
+    const cases: Array<{ body: unknown; error: string }> = [
+      {
+        body: { hostOverloadAlert: { enabled: false }, repoPickerMode: 'repos' },
+        error: 'hostOverloadAlert_mixed_patch_unsupported',
+      },
+      {
+        body: { personalSubstitute: { enabled: false }, sessionTitleMode: 'task' },
+        error: 'personalSubstitute_mixed_patch_unsupported',
+      },
+      {
+        body: { hostOverloadAlert: { enabled: false }, personalSubstitute: { enabled: false } },
+        error: 'hostOverloadAlert_mixed_patch_unsupported',
+      },
+    ];
+    for (const { body, error } of cases) {
+      const deps = makeDeps();
+      expect(await applySettingsWrite(body, deps)).toEqual({ ok: false, error });
+      expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+      expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+    }
   });
 
   it('rejects non-boolean whiteboard.enabled → invalid_whiteboard_enabled', async () => {
@@ -1556,7 +1616,7 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     expect(r.ok).toBe(true);
     // Trimmed + validated with requireReady=true (must be online to deliver).
     expect(deps.validateHostOverloadAlertTargetBotAppId).toHaveBeenCalledWith('cli_notify', { requireReady: true });
-    expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'hostOverloadAlert')).toEqual({
       enabled: true,
       targetBotAppId: 'cli_notify',
     });
@@ -1570,14 +1630,14 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 
     expect(r.ok).toBe(true);
     expect(deps.validateHostOverloadAlertTargetBotAppId).toHaveBeenCalledWith('cli_notify', { requireReady: false });
-    expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({ targetBotAppId: 'cli_notify' });
+    expect(composedLockedBlock(deps, 'hostOverloadAlert')).toEqual({ targetBotAppId: 'cli_notify' });
   });
 
   it('rejects enabling with no target selected', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ hostOverloadAlert: { enabled: true } }, deps);
     expect(r).toEqual({ ok: false, error: 'hostOverloadAlert_target_required' });
-    expect(deps.writeHostOverloadAlertConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
   it('surfaces the validator error for an illegal target (apiOnly / unknown / offline)', async () => {
@@ -1587,7 +1647,7 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
       hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_api_only' },
     }, deps);
     expect(r).toEqual({ ok: false, error: 'hostOverloadAlert_target_apiOnly' });
-    expect(deps.writeHostOverloadAlertConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
   it('rejects a non-boolean enabled', async () => {
@@ -1602,7 +1662,7 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
       .toEqual({ ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' });
     expect(await applySettingsWrite({ hostOverloadAlert: { enterMemUsedFrac: 1.5 } }, deps))
       .toEqual({ ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' });
-    expect(deps.writeHostOverloadAlertConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
   it('rejects a non-object / empty patch', async () => {
@@ -1624,7 +1684,7 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     // Neither enabling nor changing target → no target revalidation.
     expect(deps.validateHostOverloadAlertTargetBotAppId).not.toHaveBeenCalled();
     // The persisted enabled/target survive; only the threshold changes.
-    expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'hostOverloadAlert')).toEqual({
       enabled: true,
       targetBotAppId: 'cli_notify',
       enterLoadRatio: 2.0,
@@ -1641,7 +1701,7 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
       hostOverloadAlert: { enabled: false, targetBotAppId: null },
     }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.writeHostOverloadAlertConfig).toHaveBeenCalledWith({ enabled: false });
+    expect(composedLockedBlock(deps, 'hostOverloadAlert')).toEqual({ enabled: false });
   });
 });
 
@@ -1664,7 +1724,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     const result = await applySettingsWrite({ personalSubstitute }, deps);
     expect(result.ok).toBe(true);
     expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', personalSubstitute);
-    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith(personalSubstitute);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(personalSubstitute);
   });
 
   it('rejects prefix/command conflicts and invalid prompt controls without writing', async () => {
@@ -1675,7 +1735,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(await applySettingsWrite({
       personalSubstitute: { enabled: false, customPrompt: 'bad\u0000prompt' },
     }, deps)).toEqual({ ok: false, error: 'invalid_personalSubstitute_customPrompt' });
-    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
   it('merges a partial duty edit with the persisted target and rules', async () => {
@@ -1691,7 +1751,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
       personalSubstitute: { dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true } },
     }, deps);
     expect(result.ok).toBe(true);
-    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith({
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({
       ...existing,
       dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true },
     });
@@ -1705,7 +1765,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     });
     const result = await applySettingsWrite({ personalSubstitute: { ownerSendSignature: '' } }, deps);
     expect(result.ok).toBe(true);
-    expect(deps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false, ownerSendSignature: '' });
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ enabled: false, ownerSendSignature: '' });
   });
 
   it('surfaces target validation errors and supports a disabled target clear', async () => {
@@ -1714,7 +1774,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(await applySettingsWrite({
       personalSubstitute: { enabled: true, targetBotAppId: 'cli_missing' },
     }, deps)).toEqual({ ok: false, error: 'personalSubstitute_target_unknown' });
-    expect(deps.writePersonalSubstituteConfig).not.toHaveBeenCalled();
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
 
     const clearDeps = makeDeps({
       readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false, targetBotAppId: 'cli_target' } })),
@@ -1723,7 +1783,281 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect((await applySettingsWrite({
       personalSubstitute: { enabled: false, targetBotAppId: null, pauseCommand: '', customPrompt: '' },
     }, clearDeps)).ok).toBe(true);
-    expect(clearDeps.writePersonalSubstituteConfig).toHaveBeenCalledWith({ enabled: false });
+    expect(composedLockedBlock(clearDeps, 'personalSubstitute')).toEqual({ enabled: false });
+  });
+  it('runs the live platform validator after normalization and before persistence', async () => {
+    const validatePersonalSubstitutePlatform = vi.fn(async () => ({
+      ok: false as const, error: 'personalSubstitute_owner_authorization_required',
+    }));
+    const deps = makeDeps({ validatePersonalSubstitutePlatform });
+    const result = await applySettingsWrite({
+      personalSubstitute: { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' },
+    }, deps);
+    expect(result).toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
+    expect(validatePersonalSubstitutePlatform).toHaveBeenCalledWith({
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform',
+    });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite — concurrent partial blocks across async validation', () => {
+  it('keeps a concurrent codexNotifier.notifyWhen save while enable is being validated', async () => {
+    const deps = makeDeps();
+    (deps.readGlobalConfig() as any).codexNotifier = {
+      enabled: false,
+      targetBotAppId: 'cli_target',
+      notifyWhen: 'locked_only',
+      futureNotifierKey: { keep: true },
+    };
+    const started = deferredSignal();
+    const release = deferredSignal();
+    let validationCount = 0;
+    const validate = vi.fn(async () => {
+      validationCount += 1;
+      if (validationCount === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true as const };
+    });
+    deps.validateCodexNotifierTargetBotAppId = validate;
+
+    const enabling = applySettingsWrite({ codexNotifier: { enabled: true } }, deps);
+    await started.promise;
+    const sibling = await applySettingsWrite({ codexNotifier: { notifyWhen: 'always' } }, deps);
+    expect(sibling.ok).toBe(true);
+    expect(deps.readGlobalConfig().codexNotifier?.notifyWhen).toBe('always');
+    release.resolve();
+    const enabled = await enabling;
+
+    expect(enabled.ok).toBe(true);
+    expect(deps.readGlobalConfig().codexNotifier).toEqual({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      notifyWhen: 'always',
+      futureNotifierKey: { keep: true },
+    });
+    // The combined enabled+always candidate is validated again before commit.
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(deps.installCodexNotifierHook).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a concurrent hostOverloadAlert threshold save while enable is being validated', async () => {
+    const deps = makeDeps();
+    (deps.readGlobalConfig() as any).hostOverloadAlert = {
+      enabled: false,
+      targetBotAppId: 'cli_target',
+      enterLoadRatio: 1.5,
+      enterMemUsedFrac: 0.9,
+      futureOverloadKey: { keep: true },
+    };
+    const started = deferredSignal();
+    const release = deferredSignal();
+    let validationCount = 0;
+    deps.validateHostOverloadAlertTargetBotAppId = vi.fn(async () => {
+      validationCount += 1;
+      if (validationCount === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true as const };
+    });
+
+    const enabling = applySettingsWrite({ hostOverloadAlert: { enabled: true } }, deps);
+    await started.promise;
+    const sibling = await applySettingsWrite({ hostOverloadAlert: { enterLoadRatio: 2.25 } }, deps);
+    expect(sibling.ok).toBe(true);
+    expect(deps.readGlobalConfig().hostOverloadAlert?.enterLoadRatio).toBe(2.25);
+    release.resolve();
+    const enabled = await enabling;
+
+    expect(enabled.ok).toBe(true);
+    expect(deps.readGlobalConfig().hostOverloadAlert).toEqual({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      enterLoadRatio: 2.25,
+      enterMemUsedFrac: 0.9,
+      futureOverloadKey: { keep: true },
+    });
+    expect(deps.validateHostOverloadAlertTargetBotAppId).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a concurrent personalSubstitute.replyMode save while a prompt edit is being validated', async () => {
+    const deps = makeDeps();
+    (deps.readGlobalConfig() as any).personalSubstitute = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      customPrompt: 'Existing prompt',
+      replyMode: 'thread',
+      futureSubstituteKey: { keep: true },
+    };
+    const started = deferredSignal();
+    const release = deferredSignal();
+    let validationCount = 0;
+    deps.validatePersonalSubstituteTarget = vi.fn(async () => {
+      validationCount += 1;
+      // Both requests carry the persisted target and enter this validator;
+      // gate only the first call so B and A's later revalidation can finish.
+      if (validationCount === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true as const };
+    });
+
+    const prompt = applySettingsWrite({ personalSubstitute: { customPrompt: 'New prompt' } }, deps);
+    await started.promise;
+    const sibling = await applySettingsWrite({ personalSubstitute: { replyMode: 'quote' } }, deps);
+    expect(sibling.ok).toBe(true);
+    expect(deps.readGlobalConfig().personalSubstitute?.replyMode).toBe('quote');
+    release.resolve();
+    const edited = await prompt;
+
+    expect(edited.ok).toBe(true);
+    expect(deps.readGlobalConfig().personalSubstitute).toEqual({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      customPrompt: 'New prompt',
+      replyMode: 'quote',
+      futureSubstituteKey: { keep: true },
+    });
+    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledTimes(3);
+  });
+
+  it('returns target_required when a concurrent personal edit clears the target during enablement', async () => {
+    const deps = makeDeps();
+    deps.readGlobalConfig().personalSubstitute = {
+      enabled: false,
+      targetBotAppId: 'cli_first',
+    };
+    const started = deferredSignal();
+    const release = deferredSignal();
+    let validationCount = 0;
+    deps.validatePersonalSubstituteTarget = vi.fn(async () => {
+      validationCount += 1;
+      if (validationCount === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true as const };
+    });
+
+    const enabling = applySettingsWrite({ personalSubstitute: { enabled: true } }, deps);
+    await started.promise;
+    const cleared = await applySettingsWrite({
+      personalSubstitute: { enabled: false, targetBotAppId: null },
+    }, deps);
+    expect(cleared.ok).toBe(true);
+    release.resolve();
+    const result = await enabling;
+
+    expect(result).toEqual({ ok: false, error: 'personalSubstitute_target_required' });
+    expect(deps.readGlobalConfig().personalSubstitute).toEqual({ enabled: false });
+  });
+
+  it('returns a strict validation error when two individually valid personal edits conflict in the lock', async () => {
+    const deps = makeDeps();
+    deps.readGlobalConfig().personalSubstitute = {
+      enabled: false,
+      targetBotAppId: 'cli_target',
+      triggerPrefixes: ['/ai'],
+    };
+    const started = deferredSignal();
+    const release = deferredSignal();
+    let validationCount = 0;
+    deps.validatePersonalSubstituteTarget = vi.fn(async () => {
+      validationCount += 1;
+      if (validationCount === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true as const };
+    });
+
+    const prefixes = applySettingsWrite({ personalSubstitute: { triggerPrefixes: ['/alpha'] } }, deps);
+    await started.promise;
+    const command = await applySettingsWrite({ personalSubstitute: { pauseCommand: '/alpha' } }, deps);
+    expect(command.ok).toBe(true);
+    release.resolve();
+    // The combined candidate is invalid even though each request was valid on
+    // its own. This must be a normal settings error, never a rejected promise.
+    const result = await prefixes;
+
+    expect(result).toEqual({ ok: false, error: 'personalSubstitute_pauseCommand_conflict' });
+    expect(deps.readGlobalConfig().personalSubstitute).toEqual({
+      enabled: false,
+      targetBotAppId: 'cli_target',
+      triggerPrefixes: ['/ai'],
+      pauseCommand: '/alpha',
+    });
+  });
+
+  it('fails closed under continuous contention without writing an unvalidated candidate', async () => {
+    const deps = makeDeps();
+    deps.readGlobalConfig().codexNotifier = {
+      enabled: false,
+      targetBotAppId: 'cli_target',
+      notifyWhen: 'locked_only',
+    };
+    // Every write attempt observes another completed notifyWhen flip. The
+    // applier must keep revalidating the combined candidate and eventually
+    // surface contention instead of committing an unchecked value or looping.
+    deps.updateGlobalConfigBlock = vi.fn((key: keyof GlobalConfig, update: (current: unknown) => any) => {
+      const current = deps.readGlobalConfig()[key] as any;
+      current.notifyWhen = current.notifyWhen === 'always' ? 'locked_only' : 'always';
+      const next = update(current);
+      deps.readGlobalConfig()[key] = next;
+      return next;
+    }) as any;
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    deps.validateCodexNotifierTargetBotAppId = validate;
+
+    const result = await applySettingsWrite({ codexNotifier: { enabled: true } }, deps);
+
+    expect(result).toEqual({ ok: false, error: 'codexNotifier_config_changed' });
+    expect(validate.mock.calls.length).toBeGreaterThan(1);
+    expect(deps.installCodexNotifierHook).not.toHaveBeenCalled();
+    expect(deps.readGlobalConfig().codexNotifier?.enabled).toBe(false);
+  });
+
+  it('revalidates a target that changed during the async validation window', async () => {
+    const deps = makeDeps();
+    deps.readGlobalConfig().codexNotifier = {
+      enabled: false,
+      targetBotAppId: 'cli_first',
+      notifyWhen: 'locked_only',
+    };
+    const started = deferredSignal();
+    const release = deferredSignal();
+    let validationCount = 0;
+    const validate = vi.fn(async (_appId: string, _options?: { requireReady?: boolean }) => {
+      validationCount += 1;
+      if (validationCount === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true as const };
+    });
+    deps.validateCodexNotifierTargetBotAppId = validate;
+
+    const enabling = applySettingsWrite({ codexNotifier: { enabled: true } }, deps);
+    await started.promise;
+    const targetSave = await applySettingsWrite({ codexNotifier: { targetBotAppId: 'cli_second' } }, deps);
+    expect(targetSave.ok).toBe(true);
+    release.resolve();
+    const enabled = await enabling;
+
+    expect(enabled.ok).toBe(true);
+    expect(deps.readGlobalConfig().codexNotifier).toMatchObject({
+      enabled: true,
+      targetBotAppId: 'cli_second',
+      notifyWhen: 'locked_only',
+    });
+    expect(validate).toHaveBeenNthCalledWith(1, 'cli_first', { requireReady: true });
+    expect(validate).toHaveBeenNthCalledWith(2, 'cli_second', { requireReady: false });
+    expect(validate).toHaveBeenNthCalledWith(3, 'cli_second', { requireReady: true });
   });
 });
 
@@ -1793,8 +2127,8 @@ describe('applySettingsWrite sessionCleanup', () => {
       sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
     }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: { enabled: true, olderThanHours: 72, intervalMinutes: 30 },
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({
+      enabled: true, olderThanHours: 72, intervalMinutes: 30,
     });
   });
 
@@ -1805,8 +2139,8 @@ describe('applySettingsWrite sessionCleanup', () => {
     (deps.mergeGlobalConfig as ReturnType<typeof vi.fn>).mockClear();
     const r = await applySettingsWrite({ sessionCleanup: { enabled: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: { enabled: true, olderThanHours: 24, intervalMinutes: 15 },
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({
+      enabled: true, olderThanHours: 24, intervalMinutes: 15,
     });
   });
 
@@ -1814,8 +2148,8 @@ describe('applySettingsWrite sessionCleanup', () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ sessionCleanup: { enabled: true, olderThanHours: hours } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: expect.objectContaining({ enabled: true, olderThanHours: hours }),
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toMatchObject({
+      enabled: true, olderThanHours: hours,
     });
   });
 
@@ -1854,9 +2188,7 @@ describe('applySettingsWrite sessionCleanup', () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ sessionCleanup: { intervalMinutes: 90.7 } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
-      sessionCleanup: { intervalMinutes: 90 },
-    });
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({ intervalMinutes: 90 });
   });
 });
 
@@ -1866,7 +2198,7 @@ describe('Codex idle cleanup setting', () => {
     const deps = makeDeps({ readGlobalConfig: () => ({ sessionCleanup: { enabled: true, olderThanHours: 72 } }) });
     const r = await applySettingsWrite({ sessionCleanup: { archiveCodex: true } }, deps);
     expect(r.ok).toBe(true);
-    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionCleanup: { enabled: true, olderThanHours: 72, archiveCodex: true } });
+    expect(composedLockedBlock(deps, 'sessionCleanup')).toEqual({ enabled: true, olderThanHours: 72, archiveCodex: true });
   });
   it('rejects nonboolean values', async () => {
     const deps = makeDeps();

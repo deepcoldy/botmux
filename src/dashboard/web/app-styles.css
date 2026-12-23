@@ -1,0 +1,7 @@
+/* Eager Dashboard style graph. Keep this order: it is the order in which these
+ * rules previously appeared in app.css through the distributed lazy imports. */
+@import './plugin-market.css';
+@import './bytedcli-audit.css';
+@import './bytedcli-config.css';
+@import './session-history/session-history.css';
+@import './session-history/UserBridgeComposer.css';

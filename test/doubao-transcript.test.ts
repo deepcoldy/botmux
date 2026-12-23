@@ -188,6 +188,189 @@ describe('Doubao export recovery authority', () => {
     }
   });
 
+  it('strips the whole-file Read status 读取文件内容 together with the following Glob', () => {
+    // #828 follow-up: a whole-file Read (no offset/limit) exports the constant
+    // 读取文件内容, which the 2.39-era regex omitted. The all-or-nothing aligner
+    // then rejected the whole prefix and leaked every status paragraph.
+    const answer = '1. 配置文件的 version 为 **0.0.0**。\n2. 目标文件存在，全程只读。';
+    const globStatus = '已查找文件 "src/services/example.ts" in /workspace/demo';
+    const exported = `读取文件内容\n\n${globStatus}\n\n${answer}`;
+    const calls: DoubaoExportJournalCall[] = [
+      { id: 'read-whole', anchor: '读取文件内容' },
+      { id: 'glob', anchor: globStatus },
+    ];
+    // Newly derived anchors match exactly.
+    expect(stripDoubaoExportToolStatus(exported, 2, [], calls)).toBe(answer);
+    // A pre-fix checkpoint has no Read anchor: the strict fixed-shape regex
+    // still proves that slot, so the restart fallback keeps stripping.
+    expect(stripDoubaoExportToolStatus(exported, 2, [], [
+      { id: 'read-whole' },
+      { id: 'glob', anchor: globStatus },
+    ])).toBe(answer);
+    // Count-only legacy contract.
+    expect(stripDoubaoExportToolStatus(exported, 2)).toBe(answer);
+    // The two statuses are the whole leading prefix; a count that disagrees
+    // still fails closed.
+    expect(stripDoubaoExportToolStatus(exported, 3)).toBe(exported);
+  });
+
+  it('recognises every 2.41.1 observed built-in status constant and file-op template', () => {
+    // Inventory taken from real 2.41.1 `--export` runs on 2026-12-23. Ranged
+    // Read copy is rendered server-side and has shipped several whole-line
+    // constants; list each observed one exactly rather than a broad prefix.
+    const statuses = [
+      '读取文件内容',
+      '读取文件片段',
+      '读取文件指定内容',
+      '读取文件部分内容',
+      '读取文件指定范围内容',
+      '搜索相关工具',
+      'Write file deep.txt',
+      'Edit file deep.txt',
+      'Replace file deep.txt',
+    ];
+    for (const status of statuses) {
+      const exported = `${status}\n\n最终回答`;
+      expect(stripDoubaoExportToolStatus(exported, 1)).toBe('最终回答');
+      // Aligned path with an anchor-less call uses the same fixed shapes.
+      expect(stripDoubaoExportToolStatus(exported, 1, [], [{ id: 'tool' }])).toBe('最终回答');
+    }
+
+    // Sentence punctuation vetoes every new bare/template shape, including an
+    // ASCII period on the file-op tail (a filename without a trailing dot is
+    // the only accepted ASCII-dot case).
+    const sentenceLike = [
+      '读取文件内容。',
+      '读取文件指定内容！',
+      '读取文件部分内容？',
+      '读取文件指定范围内容。',
+      '搜索相关工具。',
+      'Write file deep.txt。',
+      'Edit file deep.txt.',
+      'Replace file deep.txt!',
+    ];
+    for (const status of sentenceLike) {
+      const exported = `${status}\n\n真正的回答`;
+      expect(stripDoubaoExportToolStatus(exported, 1)).toBe(exported);
+      expect(stripDoubaoExportToolStatus(exported, 1, [], [{ id: 'tool' }])).toBe(exported);
+    }
+  });
+
+  it('derives variable-shape anchors and leaves bare constants to the fixed-shape regex', () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-anchors-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = '盘点内置工具导出文案';
+    const call = (id: string, name: string, args: unknown) => JSON.stringify({
+      role: 'assistant', content: '',
+      tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const rows = [
+      JSON.stringify({ role: 'user', content: request }),
+      call('read-whole', 'Read', { file_path: '/workspace/demo/a.txt' }),
+      call('read-range', 'Read', { file_path: '/workspace/demo/big.txt', offset: 100, limit: 50 }),
+      call('write', 'Write', { file_path: '/workspace/demo/sub/deep.txt', content: 'x' }),
+      call('edit', 'Edit', { file_path: '/workspace/demo/sub/deep.txt', old_string: 'x', new_string: 'y' }),
+      call('search-tools', 'tool_search', { query: 'NotebookEdit' }),
+      call('task-create', 'TaskCreate', { subject: '盘点', description: '这是任务正文，不是导出状态' }),
+      call('notebook', 'execute_defer_tool', { toolName: 'NotebookEdit', params: { notebook_path: '/workspace/demo/nb.ipynb' } }),
+      '',
+    ].join('\n');
+    writeFileSync(trajectory, rows);
+    const turn = { turnId: 't-anchors', started: true, nativeInputText: request } as unknown as CodexPendingTurn;
+    const tools = new DoubaoTurnTools();
+    tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(rows));
+    const calls = tools.exportCalls(turn);
+    // Bare constants (Read wordings, 搜索相关工具, 已使用相关工具) carry no hard
+    // anchor: the strict regex proves whichever server copy is present. Only
+    // variable file names get exact anchors.
+    expect(calls.map(c => c.description ?? c.anchor ?? null)).toEqual([
+      null,
+      null,
+      'Write file deep.txt',
+      'Edit file deep.txt',
+      null,
+      null,
+      'Write file nb.ipynb',
+    ]);
+    // TaskCreate's schema `description` is the task body and must not become the
+    // export description/anchor; the call stays slot-only for the regex.
+    expect(calls.find(c => c.id === 'task-create')).toEqual({ id: 'task-create' });
+    // Read calls (whole or ranged) stay anchor-less so any observed Read
+    // constant variant is accepted instead of a single guessed anchor suppressing
+    // the regex fallback.
+    expect(calls.find(c => c.id === 'read-whole')).toEqual({ id: 'read-whole' });
+    expect(calls.find(c => c.id === 'read-range')).toEqual({ id: 'read-range' });
+    expect(calls.find(c => c.id === 'search-tools')).toEqual({ id: 'search-tools' });
+
+    // End-to-end: the concrete current variants are stripped (constants via
+    // regex, file names via exact anchors).
+    const answer = '盘点完成。';
+    const exported = [
+      '读取文件内容',
+      '读取文件指定范围内容',
+      'Write file deep.txt',
+      'Edit file deep.txt',
+      '搜索相关工具',
+      '已使用相关工具',
+      'Write file nb.ipynb',
+      answer,
+    ].join('\n\n');
+    expect(stripDoubaoExportToolStatus(exported, calls.length, [], calls)).toBe(answer);
+  });
+
+  it('keeps prose that merely starts with a file-op status shape fail-closed', () => {
+    // Independent review P1: the file-op tail is a single basename token, never
+    // prose continuation. These answer paragraphs must survive even when the
+    // slot is anchor-less (old journal / missing path), with positive controls
+    // proving the real bare statuses still strip. Re-review P2: the renderer
+    // emits only the basename (`file_name || path.split(/[\\/]/).pop()`), so a
+    // tail carrying either path separator is not a real status either.
+    const prose = [
+      'Write file deep.txt because I saved it',
+      'Write file x.txt. 这是说明',
+      'Write file x.txt；然后继续说明',
+      'Write file x.txt，继续说明',
+      'Replace file some long filename here with spaces',
+      'Edit file notes.md and then run the build',
+      // Path-shaped tails are never the renderer's basename output.
+      'Write file src/a.ts',
+      'Edit file /tmp/a.ts',
+      'Replace file dir\\a.ts',
+    ];
+    for (const paragraph of prose) {
+      const exported = `${paragraph}\n\n真正的回答`;
+      expect(stripDoubaoExportToolStatus(exported, 1)).toBe(exported);
+      expect(stripDoubaoExportToolStatus(exported, 1, [], [{ id: 'tool' }])).toBe(exported);
+    }
+    // Positive controls: bare statuses with a normal basename still strip.
+    for (const status of ['Write file deep.txt', 'Edit file notes.md', 'Replace file a-b_c.txt']) {
+      expect(stripDoubaoExportToolStatus(`${status}\n\n答`, 1)).toBe('答');
+    }
+  });
+
+  it('does not anchor an argument-less Read, keeping the fixed-shape fallback for other statuses', () => {
+    // The worker integration fake emits a Read with `{}` while its export line
+    // is a skill status. An anchor derived without a real file_path would
+    // suppress the regex fallback and fail closed on a stripable paragraph.
+    const root = mkdtempSync(join(tmpdir(), 'doubao-empty-read-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = '技能任务';
+    const rows = [
+      JSON.stringify({ role: 'user', content: request }),
+      JSON.stringify({ role: 'assistant', content: '', tool_calls: [
+        { id: 'read-empty', type: 'function', function: { name: 'Read', arguments: '{}' } },
+      ] }),
+      '',
+    ].join('\n');
+    writeFileSync(trajectory, rows);
+    const turn = { turnId: 't-empty-read', started: true, nativeInputText: request } as unknown as CodexPendingTurn;
+    const tools = new DoubaoTurnTools();
+    tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(rows));
+    expect(tools.exportCalls(turn)).toEqual([{ id: 'read-empty' }]);
+    const exported = '已读取 build 技能\n\nANSWER_AFTER_TOOL';
+    expect(stripDoubaoExportToolStatus(exported, 1, [], tools.exportCalls(turn))).toBe('ANSWER_AFTER_TOOL');
+  });
+
   it('strips Doubao 2.41.1 verbatim tool descriptions using observed anchors', () => {
     const d1 = '打印工作目录及相关环境变量名（只读）';
     const d2 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';

@@ -129,6 +129,7 @@ export const TURN_SEND_LEDGER_COMPLETED_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const TURN_SEND_LEDGER_PRUNE_INTERVAL_MS = 24 * 60 * 60_000;
 const TURN_SEND_LEDGER_PRUNE_MARKER = '.completed-prune';
 const TURN_SEND_LEDGER_RECORD_RE = /^[a-f0-9]{32}\.json$/;
+const SCHEDULE_RESULT_RESERVATION_RE = /^\.schedule-result-event-[a-f0-9]{32}\.json$/;
 // Session ids become a directory name. The leading alphanumeric rules out `.`,
 // `..` and the dot-prefixed prune marker/lock files at the ledger root.
 const TURN_SEND_LEDGER_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -252,6 +253,33 @@ export class TurnSendLedger {
 
   private scheduleResultEventReservationPath(key: TurnSendLedgerKey): string {
     return join(this.sessionDirectory(key.sessionId), `.schedule-result-event-${this.id(key)}.json`);
+  }
+
+  private scheduleResultReservationPathForRecord(record: TurnSendLedgerRecord): string | undefined {
+    if (!record.turnId.startsWith('schedule-result:')) return undefined;
+    const separator = record.turnId.lastIndexOf(':');
+    if (separator <= 'schedule-result:'.length) return undefined;
+    const targetPrefix = record.turnId.slice(0, separator);
+    return this.scheduleResultEventReservationPath({
+      larkAppId: record.larkAppId,
+      sessionId: record.sessionId,
+      turnId: `${targetPrefix}:serialization`,
+    });
+  }
+
+  private scheduleResultReservationPaths(): string[] {
+    const paths: string[] = [];
+    for (const name of readdirSync(this.directory).sort()) {
+      if (!TURN_SEND_LEDGER_SESSION_RE.test(name)) continue;
+      const sessionDirectory = join(this.directory, name);
+      const stat = lstatSync(sessionDirectory);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      for (const file of readdirSync(sessionDirectory)
+        .filter(entry => SCHEDULE_RESULT_RESERVATION_RE.test(entry)).sort()) {
+        paths.push(join(sessionDirectory, file));
+      }
+    }
+    return paths;
   }
 
   /** Reserve a durable per-target event order in a short critical section. This
@@ -390,6 +418,15 @@ export class TurnSendLedger {
     return record;
   }
 
+  /** Like readPath, but a record that vanished after the directory snapshot yields undefined. */
+  private readPathIfPresent(path: string): TurnSendLedgerRecord | undefined {
+    try { return this.readPath(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
   private readPath(path: string): TurnSendLedgerRecord {
     const parent = dirname(path);
     for (const directory of parent === this.directory ? [this.directory] : [this.directory, parent]) {
@@ -521,7 +558,10 @@ export class TurnSendLedger {
   }
 
   /** Resolve hashed filenames back to operator-facing session/turn identities. */
-  inspect(filter: { larkAppId?: string; sessionId?: string; turnId?: string } = {}): TurnSendLedgerInspection[] {
+  inspect(
+    filter: { larkAppId?: string; sessionId?: string; turnId?: string } = {},
+    options: { tolerateMissing?: boolean } = {},
+  ): TurnSendLedgerInspection[] {
     if (!existsSync(this.directory)) return [];
     const directoryStat = lstatSync(this.directory);
     if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) {
@@ -529,7 +569,10 @@ export class TurnSendLedger {
     }
     const records: TurnSendLedgerInspection[] = [];
     for (const path of this.recordPaths()) {
-      const record = this.readPath(path);
+      // A sweep running inside prune must not abort the whole round when a
+      // record is migrated or deleted after this enumeration snapshot.
+      const record = options.tolerateMissing ? this.readPathIfPresent(path) : this.readPath(path);
+      if (!record) continue;
       if (filter.larkAppId && record.larkAppId !== filter.larkAppId) continue;
       if (filter.sessionId && record.sessionId !== filter.sessionId) continue;
       if (filter.turnId && record.turnId !== filter.turnId) continue;
@@ -579,7 +622,9 @@ export class TurnSendLedger {
     const paths = this.recordPaths();
     const rejectedPaths = new Set<string>();
     for (const path of paths) {
-      const record = this.readPath(path);
+      // The record may vanish between the snapshot and this read.
+      const record = this.readPathIfPresent(path);
+      if (!record) continue;
       if (record.scheduleResultRejected && !record.final && !record.publication) rejectedPaths.add(path);
     }
     // Completed bodies are pruned before rejection tombstones. A newer rejection
@@ -588,8 +633,8 @@ export class TurnSendLedger {
       if (rejectedPaths.has(path)) continue;
       try {
         await withFileLock(path, async () => {
-          if (!existsSync(path)) return;
-          const record = this.readPath(path);
+          const record = this.readPathIfPresent(path);
+          if (!record) return;
           if (record.scheduleResultRejected && !record.final && !record.publication) return;
           if (existsSync(this.retainedFinalPath(record))) { retained++; return; }
           if (record.final && record.final.deliveredAtMs <= cutoffMs) {
@@ -622,16 +667,16 @@ export class TurnSendLedger {
     }
     for (const path of rejectedPaths) {
       try {
-        if (!existsSync(path)) continue;
-        const snapshot = this.readPath(path);
+        const snapshot = this.readPathIfPresent(path);
+        if (!snapshot) continue;
         const separator = snapshot.turnId.lastIndexOf(':');
         if (separator < 0) throw new Error('Invalid scheduled-result rejection key');
         const targetPrefix = snapshot.turnId.slice(0, separator);
         const serializationKey = { larkAppId: snapshot.larkAppId, sessionId: snapshot.sessionId,
           turnId: `${targetPrefix}:serialization` };
         await withFileLock(this.recordPath(serializationKey), async () => {
-          if (!existsSync(path)) return;
-          const record = this.readPath(path);
+          const record = this.readPathIfPresent(path);
+          if (!record) return;
           const rejected = record.scheduleResultRejected;
           if (!rejected || record.final || record.publication || record.nonIdempotentSequence) return;
           if (existsSync(this.retainedFinalPath(record)) || rejected.rejectedAtMs > cutoffMs) {
@@ -642,7 +687,8 @@ export class TurnSendLedger {
           // still visible (including a busy record retained by the first pass).
           // The target lock also prevents an older in-flight publication from
           // recovering into that empty window before this tombstone is removed.
-          const hasOlderCompleted = this.inspect({ larkAppId: record.larkAppId, sessionId: record.sessionId })
+          const hasOlderCompleted = this.inspect({ larkAppId: record.larkAppId, sessionId: record.sessionId },
+            { tolerateMissing: true })
             .some(candidate => candidate.state === 'completed'
               && candidate.turnId.startsWith(`${targetPrefix}:`)
               && candidate.deliveredAtMs <= rejected.rejectedAtMs);
@@ -651,7 +697,8 @@ export class TurnSendLedger {
             return;
           }
           await withFileLock(path, async () => {
-            const current = this.readPath(path);
+            const current = this.readPathIfPresent(path);
+            if (!current) return;
             if (current.final || current.publication || current.nonIdempotentSequence
               || current.scheduleResultRejected?.rejectedAtMs !== rejected.rejectedAtMs) return;
             unlinkSync(path);
@@ -665,7 +712,42 @@ export class TurnSendLedger {
         retained++;
       }
     }
+    await this.pruneScheduleResultReservations(cutoffMs);
     return { removed, retained };
+  }
+
+  private async pruneScheduleResultReservations(cutoffMs: number): Promise<void> {
+    const reservationPaths = this.scheduleResultReservationPaths();
+    if (reservationPaths.length === 0) return;
+
+    const liveReservationPaths = new Set<string>();
+    for (const path of this.recordPaths()) {
+      const record = this.readPathIfPresent(path);
+      if (!record) continue;
+      const reservationPath = this.scheduleResultReservationPathForRecord(record);
+      if (reservationPath) liveReservationPaths.add(reservationPath);
+    }
+
+    for (const path of reservationPaths) {
+      if (liveReservationPaths.has(path)) continue;
+      try {
+        await withFileLock(path, async () => {
+          if (!existsSync(path) || liveReservationPaths.has(path)) return;
+          const stat = lstatSync(path);
+          if (!stat.isFile() || stat.isSymbolicLink()) {
+            throw new Error('Unsafe scheduled-result event reservation');
+          }
+          // A new reservation atomically refreshes mtime while holding this same
+          // lock. Recent files stay even when their publication record has not
+          // appeared yet; an old file can safely rebuild from current records.
+          if (stat.mtimeMs > cutoffMs) return;
+          unlinkSync(path);
+        }, { maxWaitMs: 0 });
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
+        // A live reservation is publishing; the next daily sweep can retry.
+      }
+    }
   }
 
   /**

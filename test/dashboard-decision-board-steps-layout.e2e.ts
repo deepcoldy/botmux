@@ -127,6 +127,33 @@ describe('decision board step progress and close dialog layouts', () => {
     expect(overflow).toEqual([]);
   }
 
+  // 关闭弹窗里表单行（原因标签/输入框/子任务复选框）必须与标题、说明共用同一
+  // 水平留白（.confirm-modal-* 的 var(--sp-5)），右缘与「确认关闭」按钮对齐。
+  async function expectCloseDialogAligned(target: Page): Promise<void> {
+    const geometry = await target.evaluate(() => {
+      const dialog = document.querySelector('dialog[open]')!;
+      const left = (el: Element) => el.getBoundingClientRect().left
+        + parseFloat(getComputedStyle(el as HTMLElement).paddingLeft);
+      const title = dialog.querySelector('.confirm-modal-title')!;
+      const message = dialog.querySelector('.confirm-modal-message')!;
+      const label = dialog.querySelector('.dboard-close-reason > span')!;
+      const input = dialog.querySelector('input[data-action="close-reason"]')!;
+      const checkbox = dialog.querySelector('input[data-action="close-children"]');
+      const confirm = dialog.querySelector('button[data-action="confirm-close-in-chat"]')!;
+      const inputRect = input.getBoundingClientRect();
+      const confirmRect = confirm.getBoundingClientRect();
+      return {
+        lefts: [left(title), left(message), label.getBoundingClientRect().left, inputRect.left,
+          ...(checkbox ? [checkbox.getBoundingClientRect().left] : [])],
+        inputRight: inputRect.right,
+        confirmRight: confirmRect.right,
+      };
+    });
+    const leftSpread = Math.max(...geometry.lefts) - Math.min(...geometry.lefts);
+    expect(leftSpread).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(geometry.inputRight - geometry.confirmRight)).toBeLessThanOrEqual(1.5);
+  }
+
   async function shot(target: Page, name: string): Promise<void> {
     if (!screenshotDir) return;
     // PR 附件只保留有效区域：列表整页、详情 Stepper、关闭弹窗；布局溢出仍由上面的整页断言守。
@@ -153,6 +180,7 @@ describe('decision board step progress and close dialog layouts', () => {
       await detailPage.locator('button[data-action="close-in-chat"]').click();
       await detailPage.locator('input[data-action="close-reason"]').waitFor();
       expect(await detailPage.locator('input[data-action="close-children"]').isChecked()).toBe(true);
+      await expectCloseDialogAligned(detailPage);
       await expectNoPageOverflow(detailPage);
       await shot(detailPage, `close-active-350-${theme}`);
     }

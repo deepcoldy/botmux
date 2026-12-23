@@ -642,11 +642,13 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
 | `replyFooterConsole` | 开 | 页脚的平台控制台入口；仅远程访问开启、绑定中心平台且品牌签名显示时出现，关闭不影响远程访问终端能力 |
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
-| `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
+| `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示（或与 `costDisplay` / `replyFooterTokens` / `replyFooterTemplate` 配合） |
+| `replyFooterTokens` | 关 | 在回复页脚展示会话累计 Token 消耗（`累计 ↑… ↓…`）与缓存命中率（`缓存命中 …%`）；独立于 `usageDisplay`，不泄露上下文占用或账号额度，仍受 `replyFooterEnabled` / `replyFooterUsage` 约束 |
+| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
-| `replyFooterCompact` | 关 | 精简页脚：缩短品牌和耗时写法、保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
+| `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，会话名或短会话 ID（开启 `replyFooterSession` 时）排在最前，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |
 
 - 关掉总开关不会清空各项设置，重新打开后恢复原样。所有块都关了或没内容时，整个页脚和分隔线都会省略。

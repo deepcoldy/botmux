@@ -3,6 +3,11 @@ import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
 import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
+import {
+  acceptsPackedSessionPage,
+  packSessionRows,
+  projectSessionRowsForList,
+} from './dashboard/session-list-transport.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -88,6 +93,7 @@ import {
   roleWriteShouldInvalidate,
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
+import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -155,6 +161,7 @@ import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
+import { sessionHistoryRedirect } from './core/session-history-route.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { handleSuperAgentApi } from './dashboard/superagent-api.js';
 import { SUPERAGENT_EXTERNAL_INBOUND_ROUTE } from './core/superagent/service.js';
@@ -278,8 +285,9 @@ import {
 } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
+import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -500,6 +508,11 @@ import {
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
+import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
+import {
+  handlePersonalSubstitutePlatformStatusApi,
+  validatePersonalSubstitutePlatformConfig,
+} from './dashboard/personal-substitute-platform-api.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -1573,6 +1586,28 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
   onRefreshError: error => logger.warn(`[dashboard] groups matrix refresh failed: ${String(error)}`),
 });
+async function buildAggregatedInsightsSummary(limit: number): Promise<SafeInsightOverview> {
+  // Per-daemon timeout + isolate failures: an upstream insight parse can be
+  // heavy, so a slow/hung daemon must not stall the aggregated summary. A
+  // timed-out / errored chunk drops to null and is filtered out below.
+  const chunks = await Promise.all(registry.list().map(async d => {
+    try {
+      const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
+      });
+      if (!upstream.ok) return null;
+      const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
+      return body?.overview ?? null;
+    } catch {
+      return null;
+    }
+  }));
+  return mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+}
+const insightsSummaryCache = createInsightsSummaryCache(buildAggregatedInsightsSummary, {
+  onRefreshError: error => logger.warn(`[dashboard] insights summary refresh failed: ${String(error)}`),
+});
 let groupsRosterSignature = botsRosterSignature(registry.list());
 registry.on((online) => {
   const next = botsRosterSignature(online);
@@ -1875,6 +1910,7 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
     }>;
@@ -2097,6 +2133,7 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
   });
@@ -2841,6 +2878,14 @@ async function disableCrossPrincipalInterruptionOnAllDaemons(): Promise<void> {
 // the board and its authenticated event streams, never the settings document.
 const currentTitleMode = () => readGlobalConfig().dashboard?.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE;
 const titleModeListeners = new Set<() => void>();
+const personalSubstitutePlatformApiDeps = {
+  readPersonal: () => readGlobalConfig().personalSubstitute,
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readBinding: (platformUrl?: string) => platformUrl === undefined
+    ? readPlatformBinding()
+    : readPlatformBindingByUrl(platformUrl),
+  probe: probeLarkCapabilities,
+};
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2850,6 +2895,8 @@ settingsWriteApplierDeps.isAutoUpdateSupportedInstall = dashboardAutoUpdateSuppo
 settingsWriteApplierDeps.validateCodexNotifierTargetBotAppId = validateCodexNotifierTargetBotAppId;
 settingsWriteApplierDeps.validateHostOverloadAlertTargetBotAppId = validateHostOverloadAlertTargetBotAppId;
 settingsWriteApplierDeps.validatePersonalSubstituteTarget = validatePersonalSubstituteTarget;
+settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
+  validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
@@ -3798,11 +3845,22 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
     path: globalConfigPath(),
     mutation: async () => {
       invalidateGlobalConfigCache();
-      const current = normalizePluginIdList(readGlobalConfig().plugins) ?? [];
-      assertPluginBindingTransition(pluginId, enabled, current);
-      if (enabled) materializePlugin(pluginId);
-      const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-      mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+      // Compose from the latest on-disk plugins list inside the global lock so
+      // two concurrent enable/disable toggles cannot overwrite each other's id
+      // (#5997). Validation/materialization stay in the same critical section
+      // and still abort the write when the transition is illegal.
+      updateGlobalConfigBlock('plugins', (rawPlugins) => {
+        // Fail fast on a corrupt/unreadable document BEFORE the materialize
+        // side effect: the helper's composition read is forgiving (returns {}),
+        // while mergeGlobalConfigUnlocked's strict read would only reject after
+        // this updater ran. Mirrors the pre-#5997 readGlobalConfig() failure.
+        assertGlobalConfigReadable();
+        const current = normalizePluginIdList(rawPlugins) ?? [];
+        assertPluginBindingTransition(pluginId, enabled, current);
+        if (enabled) materializePlugin(pluginId);
+        const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+        return next.length > 0 ? next : null;
+      });
     },
   });
 }
@@ -5599,8 +5657,15 @@ const server = createServer(async (req, res) => {
         h5: dashboardH5AuthConfig,
       })
       : null;
-    if (boardEntry) {
-      res.writeHead(302, { location: boardEntry, 'cache-control': 'no-store' });
+    const historyEntry = (req.method === 'GET' || req.method === 'HEAD') && decision.kind !== 'allow+set-cookie'
+      ? sessionHistoryRedirect(url.pathname)
+      : undefined;
+    const historyLogin = historyEntry && (!requestIdentity || requestIdentity.anonymous)
+      ? buildPlatformDashboardLoginUrl(url.pathname)
+      : undefined;
+    const dashboardEntry = boardEntry ?? historyLogin ?? historyEntry;
+    if (dashboardEntry) {
+      res.writeHead(302, { location: dashboardEntry, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -6283,7 +6348,19 @@ const server = createServer(async (req, res) => {
       const sessionTitleMode = url.searchParams.get('view') === 'board'
         && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
         ? currentTitleMode() : undefined;
-      return jsonRes(res,200,{...page,...providerFields,sessionTitleMode,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
+      const view = url.searchParams.get('view');
+      const listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      const packed = acceptsPackedSessionPage(req.headers.accept) && (view === 'board' || view === 'closed')
+        ? packSessionRows(listRows)
+        : undefined;
+      res.setHeader('vary', 'Accept');
+      return jsonRes(res,200,{
+        ...page,
+        ...providerFields,
+        sessionTitleMode,
+        ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
+        sessions: packed ? packed.sessions : listRows,
+      });
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -6383,23 +6460,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
-      // Per-daemon timeout + isolate failures: an upstream insight parse can be
-      // heavy, so a slow/hung daemon must not stall the aggregated summary. A
-      // timed-out / errored chunk drops to null and is filtered out below.
-      const chunks = await Promise.all(registry.list().map(async d => {
-        try {
-          const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
-          });
-          if (!upstream.ok) return null;
-          const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
-          return body?.overview ?? null;
-        } catch {
-          return null;
-        }
-      }));
-      const overview = mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+      const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });
       return jsonRes(res, 200, { ok: true, overview });
     }
     if (req.method === 'GET' && url.pathname === '/api/schedules') {
@@ -6416,6 +6477,9 @@ const server = createServer(async (req, res) => {
       // zone), so the web schedule/overview lists match cron/card/CLI displays.
       return jsonRes(res, 200, { schedules, timezone: scheduleTimeZone() });
     }
+    if (await handlePersonalSubstitutePlatformStatusApi(
+      req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();
       // `authed` lets the Settings page disable toggles for read-only
@@ -6484,13 +6548,14 @@ const server = createServer(async (req, res) => {
         ? rawRetryIds.filter((value): value is string => typeof value === 'string') : [];
       try {
         const deps = defaultPersonalSubstituteMigrationDeps();
-        deps.writeGlobal = async personal => {
+        deps.validatePlatform = config => validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
+        deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
             mutation: async () => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
-              writePersonalSubstituteMigrationConfig(personal);
+              writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
             },
           });
         };
@@ -7390,8 +7455,15 @@ const server = createServer(async (req, res) => {
         path: globalConfigPath(),
         mutation: async () => {
           invalidateGlobalConfigCache();
-          const currentSkills = readGlobalConfig().skills ?? {};
-          mergeGlobalConfig({ skills: { ...currentSkills, ...patch } });
+          // Merge the patch over the latest on-disk skills block inside the
+          // global lock; concurrent updates to trustProjectSkills/delivery
+          // (or another subkey) must not drop each other (#5997).
+          updateGlobalConfigBlock('skills', (currentSkills) => ({
+            ...(currentSkills && typeof currentSkills === 'object' && !Array.isArray(currentSkills)
+              ? currentSkills as Record<string, unknown>
+              : {}),
+            ...patch,
+          }));
         },
       });
       return jsonRes(res, 200, { ok: true, ...dashboardSkillsPayload() });
@@ -8015,15 +8087,6 @@ const server = createServer(async (req, res) => {
           message: `所选 Agent 当前无法启动：${availability.reason ?? '本地启动依赖不可用'}。请先在 dashboard 所在机器安装后重试。`,
         });
       }
-      // 工作目录: 留空 → '~'; 在 daemon 主机上校验目录确实存在 (对齐 setup 的
-      // ensureBotWorkingDirsExist). 失败 fail-fast, 让用户在扫码前就改对.
-      const workingDir = typeof parsed.workingDir === 'string' && parsed.workingDir.trim()
-        ? parsed.workingDir.trim()
-        : '~';
-      const bad = invalidWorkingDirs({ workingDir });
-      if (bad.length > 0) {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${bad.join(', ')}` });
-      }
       // 目录模式: 'fixed' → defaultWorkingDir（直接启动）；'card' → workingDir（弹卡）。
       // 缺省不传按 'card' 处理，兼容不带该字段的旧客户端。
       const dirModeRaw = typeof parsed.dirMode === 'string' ? parsed.dirMode.trim() : '';
@@ -8031,6 +8094,26 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_dir_mode', message: 'dirMode 必须是 fixed 或 card' });
       }
       const dirMode = dirModeRaw === 'fixed' ? 'fixed' as const : dirModeRaw === 'card' ? 'card' as const : undefined;
+      const rawWorkingDir = typeof parsed.workingDir === 'string' ? parsed.workingDir : undefined;
+      const isCloneRequest = typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim().length > 0;
+      // Only a NEW fixed bot with a BLANK directory opts into the isolated
+      // workspace that this one path may create. Every other case keeps the
+      // historical list-aware validation: card scan roots may be a
+      // comma-separated list, and clones ultimately adopt the source dir.
+      let workingDir: string;
+      if (!isCloneRequest && dirMode === 'fixed' && !rawWorkingDir?.trim()) {
+        const directory = validateNewBotWorkingDir(undefined, 'fixed');
+        if (!directory.validation.ok) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${directory.validation.path}` });
+        }
+        workingDir = directory.workingDir;
+      } else {
+        workingDir = rawWorkingDir?.trim() || '~';
+        const badWorkingDirs = invalidWorkingDirs({ workingDir });
+        if (badWorkingDirs.length > 0) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${badWorkingDirs.join(', ')}` });
+        }
+      }
       const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
       const appName = typeof parsed.appName === 'string' && parsed.appName.trim() ? parsed.appName.trim() : undefined;
       if (appName && Array.from(appName).length > 64) {

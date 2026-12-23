@@ -35,15 +35,20 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   const sentCards: Array<{ chatId: string; cardJson: string; messageId: string }> = [];
   const repliedTexts: Array<{ targetMessageId: string; text: string; replyInThread?: boolean; messageId: string }> = [];
   const repliedCards: Array<{ targetMessageId: string; cardJson: string; replyInThread?: boolean; messageId: string }> = [];
-  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string; workingDir?: string; resumeSessionId?: string }> = [];
+  const localWorkerTurns: Array<{ chatId: string; threadRootId?: string; turnId: string; prompt: string; ownerOpenId?: string; workingDir?: string; resumeSessionId?: string; ownerReadDelegation?: SuperAgentWorkerDeliverPayload['ownerReadDelegation'] }> = [];
   const localRouterTurns: Array<{ chatId: string; turnId: string; prompt: string; ownerOpenId?: string }> = [];
+  const ownerNotices: string[] = [];
   const peerDeliveries: Array<{ targetAppId: string; payload: SuperAgentWorkerDeliverPayload }> = [];
+  const ownerReadMintInputs: Array<Parameters<NonNullable<Parameters<typeof createSuperAgentService>[0]['mintOwnerReadDelegation']>>[0]> = [];
   const routerCallbacks: SuperAgentRouterCallbackPayload[] = [];
   const workerSessionByThread = new Map<string, string>();
   const createdGroups: Array<{ name: string; workerAppId: string; ownerOpenId?: string; chatMode?: 'group' | 'topic'; chatId: string }> = [];
 
   let failNextLocalWorker = false;
-  let failNextLocalRouter = false;
+  let failLocalRouterRemaining = 0;
+  let acceptThenThrowLocalRouter = false;
+  let ownerNoticeFailuresLeft = 0;
+  let ownerNoticeFalseLeft = 0;
   let relaySendFailuresLeft = 0;
   let failNextSendTextInChat: string | null = null;
   let failNextCreateGroup = false;
@@ -120,6 +125,18 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
       repliedCards.push({ targetMessageId, cardJson, replyInThread, messageId });
       return messageId;
     },
+    notifyOwner: async content => {
+      if (ownerNoticeFailuresLeft > 0) {
+        ownerNoticeFailuresLeft--;
+        throw new Error('simulated_owner_notice_failure');
+      }
+      if (ownerNoticeFalseLeft > 0) {
+        ownerNoticeFalseLeft--;
+        return false;
+      }
+      ownerNotices.push(content);
+      return true;
+    },
     deliverLocalWorkerTurn: async (input) => {
       if (workerGate) {
         workerGate.entered?.();
@@ -137,6 +154,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
         ownerOpenId: input.ownerOpenId,
         workingDir: input.workingDir,
         resumeSessionId: input.resumeSessionId,
+        ownerReadDelegation: input.ownerReadDelegation,
       });
       const threadKey = input.threadRootId ?? `chat:${input.chatId}`;
       const existingSessionId = workerSessionByThread.get(threadKey);
@@ -145,16 +163,36 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
       return { sessionId, created: !input.resumeSessionId && !existingSessionId };
     },
     deliverLocalRouterTurn: async (input) => {
-      if (failNextLocalRouter) {
-        failNextLocalRouter = false;
+      if (acceptThenThrowLocalRouter) {
+        acceptThenThrowLocalRouter = false;
+        localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId, queueAfterActiveTurn: input.queueAfterActiveTurn });
+        throw new Error('router_ipc_timeout_after_accept');
+      }
+      if (failLocalRouterRemaining > 0) {
+        failLocalRouterRemaining--;
         throw new Error('router_pending_repo');
       }
-      localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId });
+      localRouterTurns.push({ chatId: input.chatId, turnId: input.turnId, prompt: input.prompt, ownerOpenId: input.ownerOpenId, queueAfterActiveTurn: input.queueAfterActiveTurn });
       return { sessionId: 'sess_router_main', created: false };
     },
     deliverPeerWorkerTurn: async (targetAppId, payload) => {
       peerDeliveries.push({ targetAppId, payload });
       return { ok: true, sessionId: payload.workerSessionId ?? `sess_peer_${peerDeliveries.length}` };
+    },
+    mintOwnerReadDelegation: async input => {
+      ownerReadMintInputs.push(input);
+      if (input.requesterOpenId !== 'ou_owner') return undefined;
+      return {
+        payload: {
+          domain: 'botmux.superagent-owner-read.v1', routerAppId: 'cli_router',
+          ...(input.routerSessionId ? { routerSessionId: input.routerSessionId } : {}),
+          routerTurnId: input.routerTurnId, ticketId: input.ticketId, turnId: input.turnId,
+          workerAppId: input.workerAppId, workerChatId: input.workerChatId,
+          ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+          requesterUnionId: 'on_owner', issuedAt: 10_000,
+        },
+        signature: 'test-signature',
+      };
     },
     forwardRouterCallback: async (_routerAppId, payload) => {
       routerCallbacks.push(payload);
@@ -178,7 +216,9 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     repliedCards,
     localWorkerTurns,
     localRouterTurns,
+    ownerNotices,
     peerDeliveries,
+    ownerReadMintInputs,
     routerCallbacks,
     createdGroups,
     setNow: (ms: number) => { currentNow = ms; },
@@ -206,7 +246,11 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     setResolvedThreadId: (msgId: string, threadId: string) => { resolvedThreadIds[msgId] = threadId; },
     setPeerSessions: (rows: SuperAgentDiscoverableSession[]) => { peerSessions = rows; },
     failNextLocalWorkerOnce: () => { failNextLocalWorker = true; },
-    failNextLocalRouterOnce: () => { failNextLocalRouter = true; },
+    failNextLocalRouterOnce: () => { failLocalRouterRemaining = 1; },
+    failLocalRouterTimes: (n: number) => { failLocalRouterRemaining = n; },
+    acceptThenThrowNextLocalRouterOnce: () => { acceptThenThrowLocalRouter = true; },
+    failNextOwnerNotices: (n: number) => { ownerNoticeFailuresLeft = n; },
+    notifyOwnerFalse: (n: number) => { ownerNoticeFalseLeft = n; },
     failNextRelaySends: () => { relaySendFailuresLeft = 2; },
     failNextSendTextOnce: (chatId: string) => { failNextSendTextInChat = chatId; },
     failNextCreateGroupOnce: () => { failNextCreateGroup = true; },
@@ -428,6 +472,60 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         isSlashCommand: true,
       });
       expect(slash).toEqual({ handled: false, decision: { kind: 'bypass_command' } });
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('同 app 本地 Worker 也按真实请求人签发 Owner 委派，同时保留旧 owner-fallback 输入', async () => {
+    const h = setupHarness();
+    try {
+      for (const callerOpenId of ['ou_owner', 'ou_other']) {
+        await h.service.handleCli(
+          { action: 'route', isNew: true, title: `本地任务 ${callerOpenId}`, brief: '验证实际请求人', workerAppId: 'cli_router' },
+          { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+            ownerOpenId: 'ou_router_scoped_id', callerOpenId },
+        );
+      }
+      expect(h.peerDeliveries).toHaveLength(0);
+      expect(h.ownerReadMintInputs.map(input => input.requesterOpenId)).toEqual(['ou_owner', 'ou_other']);
+      expect(h.localWorkerTurns[0].ownerReadDelegation?.payload).toMatchObject({
+        workerAppId: 'cli_router', turnId: h.localWorkerTurns[0].turnId,
+      });
+      expect(h.localWorkerTurns[1].ownerReadDelegation).toBeUndefined();
+      // The new proof does not rewrite the legacy owner-fallback identity field.
+      expect(h.localWorkerTurns.map(turn => turn.ownerOpenId)).toEqual(['ou_router_scoped_id', 'ou_router_scoped_id']);
+    } finally { h.service.close(); }
+  });
+
+  it('跨 Bot 派发只为 Owner 请求签发并携带 Owner 只读委派，非 Owner 不带', async () => {
+    const h = setupHarness();
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'Owner 跨 Bot 任务', brief: '读 Owner 私聊', workerAppId: 'cli_fe_worker' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+          ownerOpenId: 'ou_router_scoped_id', callerOpenId: 'ou_owner' },
+      );
+      expect(h.peerDeliveries).toHaveLength(1);
+      const ownerPayload = h.peerDeliveries[0].payload;
+      expect(ownerPayload.ownerReadDelegation?.payload).toMatchObject({
+        ticketId: ownerPayload.ticketId, turnId: ownerPayload.turnId,
+        workerAppId: 'cli_fe_worker', workerChatId: ownerPayload.workerChatId,
+        ...(ownerPayload.workerThreadRoot ? { workerThreadRoot: ownerPayload.workerThreadRoot } : {}),
+      });
+      expect(h.ownerReadMintInputs[0]).toMatchObject({ requesterOpenId: 'ou_owner',
+        routerSessionId: 'sess_r', ticketId: ownerPayload.ticketId, turnId: ownerPayload.turnId });
+      // Cross-app delivery still never carries the Router app's open_id.
+      expect(ownerPayload.ownerOpenId).toBeUndefined();
+
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '非 Owner 跨 Bot 任务', brief: '不应获得 Owner 委派', workerAppId: 'cli_fe_worker' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+          ownerOpenId: 'ou_router_scoped_id', callerOpenId: 'ou_other' },
+      );
+      expect(h.peerDeliveries).toHaveLength(2);
+      expect(h.peerDeliveries[1].payload.ownerReadDelegation).toBeUndefined();
+      expect(h.ownerReadMintInputs[1]).toMatchObject({ requesterOpenId: 'ou_other' });
     } finally {
       h.service.close();
     }
@@ -3357,6 +3455,1505 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       }
     } finally {
       h2.service.close();
+    }
+  });
+});
+
+describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
+  const finalOnlyConfig = (): SuperAgentConfig => ({
+    enabled: true,
+    routerSessionMode: 'unified',
+    routerHomeChatId: 'oc_dm_user',
+    includeDm: true,
+    defaultWorkerChatId: 'oc_worker_pool',
+    finalOnlyOriginChats: ['oc_dm_user'],
+    maxInlineTickets: 12,
+    maxHandbacksPerMessage: 2,
+    stickySingleActiveWindowMs: 0,
+  });
+
+  it('路由回执与直通回执在来源私聊静默，保留工单/thread 订阅与用户原消息锚点', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '静默路由', brief: '来源私聊只收最终结果' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      expect(routed.receiptMessageId).toBeUndefined();
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_worker_pool')).toHaveLength(1);
+
+      const store = h.rawStore();
+      try {
+        expect(store.getTicket('cli_router', 'T-1')?.status).toBe('running');
+        const subs = store.listSubscriptionsForTicket('cli_router', 'T-1');
+        expect(subs.some(s => s.kind === 'thread' && s.chatId === 'oc_worker_pool' && s.refId === threadRoot)).toBe(true);
+        expect(subs.some(s => s.kind === 'anchor_msg' && s.chatId === 'oc_dm_user')).toBe(false);
+      } finally {
+        store.close();
+      }
+
+      // 追问路由同样不向来源私聊发回执卡。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '继续补充' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      expect(h.sentCards).toHaveLength(0);
+
+      // #T-1 直通：不再回「已直通」确认，但保留用户原消息 anchor_msg。
+      const pt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_dm_user',
+        chatType: 'p2p',
+        messageId: 'om_pt_user_msg',
+        text: '#T-1 继续处理',
+        senderOpenId: 'ou_owner',
+        isSlashCommand: false,
+      });
+      expect(pt.handled && pt.outcome === 'passthrough_delivered').toBe(true);
+      expect(pt.handled && 'receiptMessageId' in pt ? pt.receiptMessageId : undefined).toBeUndefined();
+      expect(h.repliedTexts.some(r => r.targetMessageId === 'om_pt_user_msg')).toBe(false);
+      const store2 = h.rawStore();
+      try {
+        const subs = store2.listSubscriptionsForTicket('cli_router', 'T-1');
+        expect(subs.some(s => s.kind === 'anchor_msg' && s.chatId === 'oc_dm_user' && s.refId === 'om_pt_user_msg')).toBe(true);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('显式 completed relay 不向私聊发卡：内部事件进 Router，工单状态/镜像卡/订阅契约保持', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '显式回传', brief: '验证内部事件' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const content = '**完成结论**\n- 链接：https://example.test/result\n- 细节保留';
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: content, workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed).toMatchObject({
+        action: 'relay',
+        internalCompletion: true,
+        globalMessageId: '',
+        anchorSubscribed: false,
+        staleTurn: false,
+      });
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.queueAfterActiveTurn).toBe(true);
+      const eventPrompt = h.localRouterTurns[0]!.prompt;
+      expect(eventPrompt).toContain('[Super-Agent 内部完成事件 | 工单 T-1 | relay=completed]');
+      expect(eventPrompt).toContain('originChatId: oc_dm_user');
+      expect(eventPrompt).toContain('deliveryMode: worker_explicit');
+      expect(eventPrompt).toContain('staleTurn: false');
+      expect(eventPrompt).toContain(content);
+      expect(eventPrompt).toContain('botmux send --chat-id oc_dm_user --response-kind final');
+      expect(eventPrompt).toContain('只发送整理后的关键状态、可用结果');
+      expect(eventPrompt).not.toContain('不要发送进度、路由确认、状态卡或原始回传内容');
+
+      const store = h.rawStore();
+      try {
+        expect(store.getTicket('cli_router', 'T-1')?.status).toBe('done');
+        const subs = store.listSubscriptionsForTicket('cli_router', 'T-1');
+        expect(subs.some(s => s.kind === 'anchor_msg' && s.chatId === 'oc_dm_user')).toBe(false);
+        expect(subs.some(s => s.kind === 'thread' && s.chatId === 'oc_worker_pool')).toBe(true);
+        const receipt = store.getRelayReceipt('cli_router', 'sess_w_1', turnId);
+        expect(receipt?.globalMessageId.startsWith('internal-router:sa-relay:')).toBe(true);
+        expect(store.getInternalCompletion('cli_router', `sa-relay:cli_router:T-1:sess_w_1:${turnId}`)).toMatchObject({
+          status: 'delivered',
+          stale: false,
+          workerTurnId: turnId,
+        });
+      } finally {
+        store.close();
+      }
+      // 子话题镜像卡改文案，不展示假消息 id。
+      expect(h.repliedCards).toHaveLength(1);
+      const mirrorCard = JSON.parse(h.repliedCards[0]!.cardJson);
+      expect(mirrorCard.header.title.content).toContain('已内部同步给 Router');
+      expect(mirrorCard.body.elements[0].content).toBe(content);
+      expect(mirrorCard.body.elements[2].content).toContain('未展示回传卡片');
+      expect(mirrorCard.body.elements[2].content).not.toContain('internal-router');
+
+      // 已完成工单不再有活跃票据可自动同步，保持原有 no_active_ticket 语义。
+      const auto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId, outcome: 'delivered', startedAt: 10_000, settledAt: 20_000, finalText: content,
+      });
+      expect(auto).toEqual({ relayed: false, reason: 'no_active_ticket' });
+      expect(h.localRouterTurns).toHaveLength(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('显式 in_progress relay 后同 turn 自动同步静默去重，只注入一次内部事件', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '显式去重', brief: '验证 explicit+auto 同 turn' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const explicit = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: '显式进展', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(explicit.internalCompletion).toBe(true);
+      expect(h.localRouterTurns).toHaveLength(1);
+      const auto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId, outcome: 'delivered', startedAt: 10_000, settledAt: 20_000, finalText: '显式进展',
+      });
+      expect(auto).toEqual({ relayed: false, reason: 'explicit_callback_recorded', ticketId: 'T-1' });
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.sentCards).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('宿主自动同步（含 in_progress）与较早回合自动同步均只注入内部事件、不向私聊发卡', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '自动同步', brief: '验证 auto/stale' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      // 新回合路由让旧回合成为 stale，再分别触发旧/新回合的宿主自动同步。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合继续' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const newTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      expect(newTurnId).not.toBe(oldTurnId);
+
+      const staleAuto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId: oldTurnId, outcome: 'delivered', startedAt: 10_000, settledAt: 20_000,
+        finalText: '较早回合结论',
+      });
+      expect(staleAuto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.prompt).toContain('relay=in_progress');
+      expect(h.localRouterTurns[0]!.prompt).toContain('deliveryMode: host_auto');
+      expect(h.localRouterTurns[0]!.prompt).toContain('staleTurn: true（较早回合）');
+      expect(h.localRouterTurns[0]!.prompt).toContain('较早回合留痕');
+      expect(h.localRouterTurns[0]!.prompt).toContain('较早回合结论');
+      expect(h.repliedCards).toHaveLength(0);
+
+      const auto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId: newTurnId, outcome: 'delivered', startedAt: 30_000, settledAt: 40_000,
+        finalText: '自动同步的最终结论 https://example.test/auto',
+      });
+      expect(auto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.prompt).toContain('staleTurn: false');
+      expect(h.localRouterTurns[1]!.prompt).toContain('https://example.test/auto');
+
+      // 同回合再显式 relay：命中持久 receipt 去重，不重复注入。
+      const explicitDup = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: '重复回传', workerTurnId: newTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: newTurnId },
+      );
+      expect(explicitDup).toMatchObject({ deduplicated: true, internalCompletion: true, anchorSubscribed: false });
+      expect(h.localRouterTurns).toHaveLength(2);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('内部事件注入失败不向私聊发原始卡：保留可恢复记录，后台重试成功后再内部同步', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '注入失败保留', brief: '验证可恢复重试' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      const content = '完整结果 https://example.test/result 含细节';
+      h.failNextLocalRouterOnce();
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: content, workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed).toMatchObject({
+        action: 'relay',
+        internalCompletion: true,
+        internalSyncPending: true,
+        globalMessageId: '',
+        anchorSubscribed: false,
+        staleTurn: false,
+      });
+      expect(h.localRouterTurns).toHaveLength(0);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(0);
+
+      const store = h.rawStore();
+      try {
+        expect(store.getTicket('cli_router', 'T-1')?.status).toBe('done');
+        expect(store.getRelayReceipt('cli_router', 'sess_w_1', turnId)).toBeUndefined();
+        const record = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(record).toMatchObject({
+          status: 'pending',
+          attempts: 1,
+          stale: false,
+          ticketId: 'T-1',
+          originChatId: 'oc_dm_user',
+          targetChatId: 'oc_dm_user',
+          workerSessionId: 'sess_w_1',
+          workerTurnId: turnId,
+        });
+        expect(record?.prompt).toContain(content);
+        expect(record?.prompt).toContain('[Super-Agent 内部完成事件');
+        expect(record?.lastError).toContain('router_pending_repo');
+        const subs = store.listSubscriptionsForTicket('cli_router', 'T-1');
+        expect(subs.some(s => s.kind === 'anchor_msg' && s.chatId === 'oc_dm_user')).toBe(false);
+      } finally {
+        store.close();
+      }
+
+      // 到达退避时间后由现有恢复清扫按同一稳定 turnId 幂等补注入。
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.turnId).toBe(internalTurnId);
+      expect(h.localRouterTurns[0]!.prompt).toContain(content);
+      expect(h.localRouterTurns[0]!.prompt).toContain('[Super-Agent 内部完成事件');
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(0);
+
+      const store2 = h.rawStore();
+      try {
+        expect(store2.getInternalCompletion('cli_router', internalTurnId)?.status).toBe('delivered');
+        expect(store2.getRelayReceipt('cli_router', 'sess_w_1', turnId)?.globalMessageId)
+          .toBe(`internal-router:${internalTurnId}`);
+        const subs = store2.listSubscriptionsForTicket('cli_router', 'T-1');
+        expect(subs.some(s => s.kind === 'anchor_msg' && s.chatId === 'oc_dm_user')).toBe(false);
+      } finally {
+        store2.close();
+      }
+
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.ownerNotices).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('内部事件重试耗尽后只发一次简短同步失败说明，不带原始结果/路径/参数且保留记录', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '重试耗尽', brief: '验证故障说明边界' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      const content = '绝密结果 /data00/private/secret.txt token=abc123 https://example.test/raw';
+      h.failLocalRouterTimes(3);
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: content, workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed).toMatchObject({ internalSyncPending: true, internalCompletion: true, anchorSubscribed: false });
+      expect(h.ownerNotices).toHaveLength(0);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(0);
+      h.setNow(100_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(1);
+      const notice = h.ownerNotices[0]!;
+      expect(notice).toContain('⚠️');
+      expect(notice).toContain('多次同步失败');
+      expect(notice).toContain('结果已留存');
+      expect(notice).toContain('需人工处理');
+      for (const forbidden of ['绝密结果', '/data00', 'secret.txt', 'token=abc123', 'https://example.test/raw', 'T-1', 'oc_dm_user', 'router_pending_repo']) {
+        expect(notice).not.toContain(forbidden);
+      }
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+
+      const store = h.rawStore();
+      try {
+        const record = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(record).toMatchObject({ status: 'failed', attempts: 3, stale: false });
+        expect(record?.prompt).toContain(content);
+        expect(record?.notifiedAt).toBe(100_000);
+      } finally {
+        store.close();
+      }
+
+      h.setNow(200_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(1);
+      expect(h.localRouterTurns).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('较早回合内部事件失败时故障说明不冒充当前结论，原始正文只留内部记录', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '较早回合失败', brief: '验证 stale 失败语义' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合继续' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const newTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      expect(newTurnId).not.toBe(oldTurnId);
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${oldTurnId}`;
+      const content = '旧回合结论 SECRET_OLD /private/old.txt';
+      h.failLocalRouterTimes(3);
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: content, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(relayed).toMatchObject({ internalSyncPending: true, staleTurn: true });
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      h.setNow(100_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(1);
+      const notice = h.ownerNotices[0]!;
+      expect(notice).toContain('较早回合');
+      expect(notice).toContain('不会替代当前结论');
+      for (const forbidden of ['旧回合结论', 'SECRET_OLD', '/private/old.txt', 'T-1', 'oc_dm_user']) {
+        expect(notice).not.toContain(forbidden);
+      }
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+
+      const store = h.rawStore();
+      try {
+        const record = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(record).toMatchObject({ status: 'failed', attempts: 3, stale: true });
+        expect(record?.prompt).toContain(content);
+        expect(record?.prompt).toContain('staleTurn: true');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('抑制态 receipt 恢复不重复注入、不写假 anchor；external 仍用完整正文结算', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    const dataDir = h.dataDir;
+    let threadRoot = '';
+    let turnId = '';
+    try {
+      const first = await h.service.handleExternalInbound({
+        requestId: 'req_final_only_ext',
+        externalChatId: 'ext_chat_1',
+        externalThreadId: 'ext_thread_1',
+        text: '外部请求',
+      });
+      expect(first.status).toBe('pending');
+      const routed = await h.service.handleCli(
+        {
+          action: 'route', isNew: true, title: '外部结算', brief: '验证抑制态 external',
+          externalChatId: 'ext_chat_1', externalRefId: 'ext_thread_1', externalRequestId: 'req_final_only_ext',
+        },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      threadRoot = String(routed.threadRoot);
+      turnId = h.localWorkerTurns[0]!.turnId;
+      const content = '外部结果完整正文 https://example.test/ext';
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: content, workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed.internalCompletion).toBe(true);
+      expect(h.sentCards).toHaveLength(0);
+      const ext = h.rawStore().getExternalTurn('cli_router', 'req_final_only_ext');
+      expect(ext?.status).toBe('completed');
+      expect(ext?.replyText).toBe(content);
+    } finally {
+      h.service.close();
+    }
+
+    const h2 = setupHarness(finalOnlyConfig(), dataDir);
+    try {
+      const replay = await h2.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '重放正文', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(replay).toMatchObject({
+        deduplicated: true,
+        internalCompletion: true,
+        globalMessageId: '',
+        anchorSubscribed: false,
+      });
+      expect(h2.localRouterTurns).toHaveLength(0);
+      expect(h2.sentCards).toHaveLength(0);
+      const store = h2.rawStore();
+      try {
+        const subs = store.listSubscriptionsForTicket('cli_router', 'T-1');
+        expect(subs.some(s => s.kind === 'anchor_msg' && s.chatId === 'oc_dm_user')).toBe(false);
+      } finally {
+        store.close();
+      }
+    } finally {
+      h2.service.close();
+    }
+  });
+
+  it('人工关闭后显式迟到 relay 只保留工单历史，不注入 Router、不发卡', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '手工关闭后迟到', brief: '验证取消尊重' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      await h.service.handleCli(
+        { action: 'close', ticketId: 'T-1', summary: '人工取消' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '关闭后仍迟到完成', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed).toMatchObject({
+        lateAfterClose: true,
+        ignored: true,
+        ignoredReason: 'ticket_closed',
+        globalMessageId: '',
+        anchorSubscribed: false,
+      });
+      expect(relayed.internalCompletion).toBeUndefined();
+      expect(h.localRouterTurns).toHaveLength(0);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(1);
+      expect(h.repliedCards[0]!.targetMessageId).toBe(threadRoot);
+      expect(h.repliedCards[0]!.cardJson).toContain('迟到回传已留痕');
+      expect(h.repliedCards[0]!.cardJson).toContain('工单已人工关闭');
+      expect(h.ownerNotices).toHaveLength(0);
+
+      // 重放同一 session+turn 的迟到 relay：必须命中持久 receipt，不再发第二张镜像卡。
+      const replay = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '关闭后仍迟到完成', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(replay).toMatchObject({ lateAfterClose: true, deduplicated: true });
+      expect(h.repliedCards).toHaveLength(1);
+      expect(h.localRouterTurns).toHaveLength(0);
+
+      const store = h.rawStore();
+      try {
+        const ticket = store.getTicket('cli_router', 'T-1');
+        expect(ticket?.status).toBe('closed');
+        expect(ticket?.summary).toContain('关闭后仍迟到完成');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('finalOnly 缺独立 Worker 承载群时拒绝在来源会话建 worker，避免原生输出泄漏', async () => {
+    const cfg = { ...finalOnlyConfig(), defaultWorkerChatId: undefined };
+    const h = setupHarness(cfg as SuperAgentConfig);
+    try {
+      await expect(h.service.handleCli(
+        { action: 'route', isNew: true, title: '无独立承载群', brief: '必须 fail closed' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+      // 种子消息与 Worker 回合都不得落到来源会话。
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.localWorkerTurns).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('finalOnly 拒绝认领落在来源会话的已有 Worker（adopt 同源兜底）', async () => {
+    // 跨群拓扑：来源群 oc_origin ≠ Router home oc_home，专门命中新增的同源 adopt 守卫。
+    const cfg: SuperAgentConfig = {
+      ...finalOnlyConfig(),
+      routerHomeChatId: 'oc_home',
+      finalOnlyOriginChats: ['oc_origin'],
+    };
+    const h = setupHarness(cfg);
+    try {
+      h.setPeerSessions([
+        {
+          sessionId: 'sess_adopt_origin',
+          larkAppId: 'cli_router',
+          botName: 'Self',
+          chatId: 'oc_origin',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: 'om_adopt_root',
+          title: '来源群里的老会话',
+          status: 'active',
+          lastActiveAt: 90_000,
+        },
+      ]);
+      const ownerCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p', callerOpenId: 'ou_owner' };
+      await expect(h.service.handleCli(
+        { action: 'route', adoptSessionId: 'sess_adopt_origin', brief: '中途桥接来源会话', originChatId: 'oc_origin' },
+        ownerCaller,
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+      expect(h.localWorkerTurns).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('开启 finalOnly 后续路由同源存量工单被拒绝，不向来源会话再投 Worker 输入', async () => {
+    // 先在普通模式、无独立 Worker 承载群下建一个同源工单（worker 落在来源会话）。
+    const normalCfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_dm_user',
+      includeDm: true,
+      globalChatIds: ['oc_dm_user'],
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h = setupHarness(normalCfg);
+    try {
+      const caller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' };
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '同源存量', brief: '普通模式建在来源会话' },
+        caller,
+      );
+      expect(h.localWorkerTurns[0]!.chatId).toBe('oc_dm_user');
+      // 配置即时开启 finalOnly（仍配独立 worker 群，但存量工单的 workerChatId 是来源群）。
+      h.setConfig(finalOnlyConfig());
+      await expect(h.service.handleCli(
+        { action: 'route', ticketId: routed.ticketId ?? 'T-1', message: '继续追问' },
+        caller,
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+      // 没有新增 Worker 投递。
+      expect(h.localWorkerTurns).toHaveLength(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('unified lastOrigin 被 B 覆盖时，route --ticket 仍以工单自身来源 A 为准（同源 Worker 拒绝、不污染 B）', async () => {
+    // 普通配置：跨群 home=oc_home，来源 A=oc_origin_a，无独立 worker 群（worker 落在 A）。
+    const normalCfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_home',
+      includeDm: true,
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h = setupHarness(normalCfg);
+    try {
+      const homeCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p', callerOpenId: 'ou_owner', rootMessageId: 'om_origin_a' };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'A 单', brief: '建在 A', originChatId: 'oc_origin_a' },
+        homeCaller,
+      );
+      expect(h.localWorkerTurns[0]!.chatId).toBe('oc_origin_a');
+
+      // unified 的最近来源已被另一个会话 B 覆盖。
+      const store = h.rawStore();
+      store.upsertRouterState('cli_router', { homeChatId: 'oc_home', lastOriginChatId: 'oc_recent_b', lastOriginMessageId: 'om_recent_b' }, 5000);
+      const ticketBefore = store.getTicket('cli_router', 'T-1');
+      expect(ticketBefore?.originChatId).toBe('oc_origin_a');
+      expect(ticketBefore?.originMessageId).toBe('om_origin_a');
+      store.close();
+
+      // 开启 A 的 finalOnly，从 home 续路由且不显式传 origin。
+      h.setConfig({ ...normalCfg, finalOnlyOriginChats: ['oc_origin_a'] });
+      const workerCallsBefore = h.localWorkerTurns.length;
+      await expect(h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: 'A 的追问' },
+        homeCaller,
+      )).rejects.toMatchObject({ code: 'final_only_requires_separate_worker_chat' });
+
+      expect(h.localWorkerTurns).toHaveLength(workerCallsBefore);
+      // 绝不能把任何回执/消息发到 B。
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      expect(h.sentCards.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      const store2 = h.rawStore();
+      try {
+        const t = store2.getTicket('cli_router', 'T-1');
+        expect(t?.originChatId).toBe('oc_origin_a');
+        expect(t?.originMessageId).toBe('om_origin_a');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('A/B 交错且 Worker 在独立群：route --ticket 回执仍归 A（finalOnly 抑制），不写 B 的 messageId', async () => {
+    const cfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_home',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      finalOnlyOriginChats: ['oc_origin_a'],
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h = setupHarness(cfg);
+    try {
+      const homeCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p', callerOpenId: 'ou_owner', rootMessageId: 'om_origin_a' };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'A 独立 Worker 单', brief: '建在 A', originChatId: 'oc_origin_a' },
+        homeCaller,
+      );
+      expect(h.localWorkerTurns[0]!.chatId).toBe('oc_worker_pool');
+      const store = h.rawStore();
+      store.upsertRouterState('cli_router', { homeChatId: 'oc_home', lastOriginChatId: 'oc_recent_b', lastOriginMessageId: 'om_recent_b' }, 5000);
+      store.close();
+
+      const workerCallsBefore = h.localWorkerTurns.length;
+      const res = await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: 'A 的追问' },
+        homeCaller,
+      );
+      expect(res).toMatchObject({ mode: 'existing' });
+      expect(h.localWorkerTurns).toHaveLength(workerCallsBefore + 1);
+      // A 是 finalOnly：不发路由回执卡；任何情况下都不发到 B。
+      expect(h.sentCards.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_recent_b')).toHaveLength(0);
+      const store2 = h.rawStore();
+      try {
+        const t = store2.getTicket('cli_router', 'T-1');
+        expect(t?.originChatId).toBe('oc_origin_a');
+        expect(t?.originMessageId).toBe('om_origin_a');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('内联 relay 连续失败达上限后终态化为 failed，恢复清扫不再注入第四次', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '内联耗尽', brief: '验证终态' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      h.failLocalRouterTimes(3);
+      const relayCtx = { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId };
+      const relayReq = { action: 'relay' as const, ticketId: 'T-1', status: 'completed' as const, message: '多次失败结果', workerTurnId: turnId };
+      await h.service.handleCli(relayReq, relayCtx);
+      await h.service.handleCli(relayReq, relayCtx);
+      const third = await h.service.handleCli(relayReq, relayCtx);
+      expect(third).toMatchObject({ internalSyncPending: true });
+
+      const store = h.rawStore();
+      try {
+        const rec = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(rec?.status).toBe('failed');
+        expect(rec?.attempts).toBe(3);
+      } finally {
+        store.close();
+      }
+      expect(h.ownerNotices).toHaveLength(1);
+      // 失败注入在 harness 中不记录成功 turn；推进时间后清扫不得再注入 failed 行。
+      h.setNow(100_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(0);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('旧链达 Handback 上限后，新 externalRequestId 续单写 external:<id> 重置预算，首次 Handback 可继续', async () => {
+    const h = setupHarness();
+    try {
+      const routerCaller = { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' as const, callerOpenId: 'ou_owner', rootMessageId: 'om_origin_a' };
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '防环外单', brief: '旧链' },
+        routerCaller,
+      );
+      const workerCaller = { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread' as const };
+      await h.service.handleCli({ action: 'handback', ticketId: 'T-1', reason: '一', message: 'm1' }, workerCaller);
+      await h.service.handleCli({ action: 'handback', ticketId: 'T-1', reason: '二', message: 'm2' }, workerCaller);
+
+      const store = h.rawStore();
+      try {
+        expect(store.getTicket('cli_router', 'T-1')?.handbackCount).toBe(2);
+        store.createExternalTurn({
+          requestId: 'req_new_ext',
+          routerAppId: 'cli_router',
+          externalChatId: 'ec_new',
+          externalThreadId: 'et_new',
+          path: 'router_eval',
+          now: 5_000,
+        });
+      } finally {
+        store.close();
+      }
+
+      // 新外部请求续单，不显式传 originChatId（复现 Slow Path）。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '外部新请求续单', externalRequestId: 'req_new_ext' },
+        routerCaller,
+      );
+
+      const after = h.rawStore();
+      try {
+        const t = after.getTicket('cli_router', 'T-1');
+        expect(t?.originMessageId).toBe('external:req_new_ext');
+        expect(t?.handbackCount).toBe(0);
+      } finally {
+        after.close();
+      }
+
+      // 新链第一次 Handback 不得再被旧预算拒绝。
+      const hb = await h.service.handleCli(
+        { action: 'handback', ticketId: 'T-1', reason: '新链第一次', message: 'm3' },
+        workerCaller,
+      );
+      expect(hb.handbackCount).toBe(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('pending 内部事件在恢复前若工单被人工关闭，清扫取消该记录不再投递', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '恢复前关闭', brief: '验证清扫尊重关闭' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      h.failNextLocalRouterOnce();
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '关闭前已保留的迟到结果', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed).toMatchObject({ internalSyncPending: true, internalCompletion: true });
+      await h.service.handleCli(
+        { action: 'close', ticketId: 'T-1', summary: '人工取消' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(0);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(0);
+      const store = h.rawStore();
+      try {
+        expect(store.getInternalCompletion('cli_router', internalTurnId)).toMatchObject({
+          status: 'cancelled',
+          lastError: 'ticket_closed',
+        });
+        expect(store.getTicket('cli_router', 'T-1')?.status).toBe('closed');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('pending 内部事件在恢复前若工单进入新回合，恢复降级为较早回合留痕', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'pending 转 stale', brief: '验证恢复时重算 stale' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${oldTurnId}`;
+      h.failNextLocalRouterOnce();
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '旧回合结果先进入 pending', workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(relayed).toMatchObject({ internalSyncPending: true, staleTurn: false });
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合继续' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      expect(h.localWorkerTurns.at(-1)!.turnId).not.toBe(oldTurnId);
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.turnId).toBe(`sa-relay-stale:${internalTurnId}`);
+      expect(h.localRouterTurns[0]!.prompt).toContain('staleTurn: true（较早回合）');
+      expect(h.localRouterTurns[0]!.prompt).not.toContain('staleTurn: false');
+      expect(h.localRouterTurns[0]!.prompt).toContain('本条是对同一完成事件的更正');
+      expect(h.sentCards).toHaveLength(0);
+      const store = h.rawStore();
+      try {
+        const record = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(record).toMatchObject({ status: 'delivered', stale: true, corrective: true });
+        expect(record?.prompt).toContain('staleTurn: true（较早回合）');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('已接受旧提示超时后工单进入新回合：恢复用独立更正 turnId 补发 stale 更正，不被旧收据去重', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '接受后超时再开新回合', brief: '验证更正提示补发' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${oldTurnId}`;
+      const oldContent = '旧回合结论：按旧方案执行 /data00/private/old.txt';
+      h.acceptThenThrowNextLocalRouterOnce();
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: oldContent, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(relayed).toMatchObject({ internalCompletion: true, internalSyncPending: true, staleTurn: false });
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.turnId).toBe(internalTurnId);
+      expect(h.localRouterTurns[0]!.prompt).toContain('staleTurn: false');
+
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合开始，按新结论处理' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const newTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      expect(newTurnId).not.toBe(oldTurnId);
+
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      // 旧提示已以原 turnId 被 Router 接受，更正必须换独立身份才能绕过会话收据去重真正注入。
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.turnId).toBe(`sa-relay-stale:${internalTurnId}`);
+      expect(h.localRouterTurns[1]!.turnId).not.toBe(h.localRouterTurns[0]!.turnId);
+      expect(h.localRouterTurns[1]!.prompt).toContain('staleTurn: true（较早回合）');
+      expect(h.localRouterTurns[1]!.prompt).not.toContain('staleTurn: false');
+      expect(h.localRouterTurns[1]!.prompt).toContain('本条是对同一完成事件的更正');
+      expect(h.localRouterTurns[1]!.prompt).toContain(oldContent);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(0);
+
+      const store = h.rawStore();
+      try {
+        const record = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(record).toMatchObject({ status: 'delivered', stale: true, corrective: true });
+        expect(record?.prompt).toContain('staleTurn: true（较早回合）');
+        expect(record?.prompt).toContain('本条是对同一完成事件的更正');
+        expect(store.getRelayReceipt('cli_router', 'sess_w_1', oldTurnId)?.globalMessageId)
+          .toBe(`internal-router:${internalTurnId}`);
+      } finally {
+        store.close();
+      }
+
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(2);
+      const replay = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: oldContent, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(replay).toMatchObject({ deduplicated: true, internalCompletion: true });
+      expect(h.localRouterTurns).toHaveLength(2);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('同一 relay 内联重试在工单已进新回合时也必须换更正 turnId，而不是复用旧身份', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '内联降级更正', brief: '验证 relay 重试即时降级' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${oldTurnId}`;
+      const oldContent = '旧回合结论：/data00/private/old-inline.txt';
+      // 第一次注入被 Router 接受但调用超时：记录为 pending(stale=false)。
+      h.acceptThenThrowNextLocalRouterOnce();
+      const first = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: oldContent, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(first).toMatchObject({ internalSyncPending: true });
+
+      // 工单进入新回合（不等 30s 恢复清扫）。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合开始' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+
+      // Worker 内联重放同一旧 turn 的 relay：必须当场降级为更正身份。
+      const replay = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: oldContent, workerTurnId: oldTurnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: oldTurnId },
+      );
+      expect(replay).toMatchObject({ internalCompletion: true });
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.turnId).toBe(`sa-relay-stale:${internalTurnId}`);
+      expect(h.localRouterTurns[1]!.prompt).toContain('staleTurn: true（较早回合）');
+      expect(h.localRouterTurns[1]!.prompt).toContain('本条是对同一完成事件的更正');
+
+      const store = h.rawStore();
+      try {
+        expect(store.getInternalCompletion('cli_router', internalTurnId)).toMatchObject({
+          status: 'delivered', stale: true, corrective: true,
+        });
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('legacy 无 workerTurnId 的已接受旧提示在新回合后同样降级并补发更正', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const store = h.rawStore();
+      try {
+        store.createTicket({
+          routerAppId: 'cli_router',
+          title: 'legacy 无 turnId',
+          summary: '旧工单兼容路径',
+          originChatId: 'oc_dm_user',
+          ownerOpenId: 'ou_owner',
+          workerAppId: 'cli_router',
+          workerChatId: 'oc_worker_pool',
+          workerThreadRoot: 'om_legacy_root',
+          workerSessionId: 'sess_w_legacy',
+          initialSubscriptions: [{ kind: 'thread', chatId: 'oc_worker_pool', refId: 'om_legacy_root' }],
+          now: 10_000,
+        });
+      } finally {
+        store.close();
+      }
+      h.acceptThenThrowNextLocalRouterOnce();
+      const legacyContent = 'legacy 旧结果 /data00/private/legacy.txt';
+      const first = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: legacyContent },
+        { sessionId: 'sess_w_legacy', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: 'om_legacy_root' },
+      );
+      expect(first).toMatchObject({ internalCompletion: true, internalSyncPending: true, globalMessageId: '' });
+      expect(h.localRouterTurns).toHaveLength(1);
+      const stableTurnId = h.localRouterTurns[0]!.turnId;
+      expect(stableTurnId).toContain(':legacy-');
+      expect(h.localRouterTurns[0]!.prompt).toContain('staleTurn: false');
+
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '新回合开始' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.turnId).toBe(`sa-relay-stale:${stableTurnId}`);
+      expect(h.localRouterTurns[1]!.prompt).toContain('staleTurn: true（较早回合）');
+      expect(h.localRouterTurns[1]!.prompt).not.toContain('staleTurn: false');
+      expect(h.localRouterTurns[1]!.prompt).toContain('本条是对同一完成事件的更正');
+      expect(h.localRouterTurns[1]!.prompt).toContain(legacyContent);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+
+      const store2 = h.rawStore();
+      try {
+        expect(store2.getInternalCompletion('cli_router', stableTurnId)).toMatchObject({
+          status: 'delivered',
+          stale: true,
+          corrective: true,
+        });
+      } finally {
+        store2.close();
+      }
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(2);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('耗尽故障通知发送失败后保留待重试，后续恢复清扫补发且只成功一次', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '通知重试', brief: '验证 notifyOwner 失败重试' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      h.failLocalRouterTimes(3);
+      await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '多次失败但通知也要送达', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(0);
+      h.failNextOwnerNotices(1);
+      h.setNow(100_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(0);
+      const store = h.rawStore();
+      try {
+        const failedNotice = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(failedNotice).toMatchObject({ status: 'failed', attempts: 3 });
+        expect(failedNotice?.notifiedAt).toBeUndefined();
+        expect(failedNotice?.nextAttemptAt).toBe(130_000);
+      } finally {
+        store.close();
+      }
+      h.setNow(130_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(1);
+      expect(h.ownerNotices[0]).toContain('多次同步失败');
+      expect(h.localRouterTurns).toHaveLength(0);
+      h.setNow(200_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(1);
+      const store2 = h.rawStore();
+      try {
+        expect(store2.getInternalCompletion('cli_router', internalTurnId)?.notifiedAt).toBe(130_000);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('notifyOwner 返回 false 时不确认通知：completion 与 finalOnly 失败通知均保留待重试，后续成功只发一次', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '通知 false 重试', brief: '验证 notifyOwner false 不算成功' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      h.failLocalRouterTimes(3);
+      h.notifyOwnerFalse(1);
+      await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '多次失败但通知不能丢', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      h.setNow(100_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(0);
+      const store = h.rawStore();
+      try {
+        const rec = store.getInternalCompletion('cli_router', internalTurnId);
+        expect(rec).toMatchObject({ status: 'failed', attempts: 3 });
+        expect(rec?.notifiedAt).toBeUndefined();
+        expect(rec?.nextAttemptAt).toBe(130_000);
+      } finally { store.close(); }
+      h.setNow(130_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(1);
+      h.setNow(200_000);
+      await h.service.recoverStale();
+      expect(h.ownerNotices).toHaveLength(1);
+
+    } finally {
+      h.service.close();
+    }
+
+    // finalOnly 路由失败通知：notifyOwner 首次 false 后仍 pending，退避后补发成功。
+    const h2 = setupHarness(finalOnlyConfig());
+    try {
+      await h2.service.handleCli(
+        { action: 'route', isNew: true, title: '通知 false 路由失败', brief: '验证 notifyOwner false 不算成功' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      h2.notifyOwnerFalse(1);
+      h2.failNextLocalWorkerOnce();
+      const failed = await h2.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_notice_false',
+        text: '#T-1 继续处理', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(failed.handled && failed.outcome).toBe('passthrough_failed');
+      const store2 = h2.rawStore();
+      try {
+        const notice = store2.getFailureNotice('cli_router', 'om_notice_false:passthrough_failed');
+        expect(notice).toMatchObject({ status: 'pending', attempts: 2 });
+        expect(notice?.claimedAt).toBeUndefined();
+        expect(notice?.nextAttemptAt).toBe(40_000);
+      } finally { store2.close(); }
+      h2.setNow(40_000);
+      await h2.service.recoverStale();
+      expect(h2.ownerNotices).toHaveLength(1);
+      const store3 = h2.rawStore();
+      try {
+        expect(store3.getFailureNotice('cli_router', 'om_notice_false:passthrough_failed')?.status).toBe('sent');
+      } finally { store3.close(); }
+      h2.setNow(100_000);
+      await h2.service.recoverStale();
+      expect(h2.ownerNotices).toHaveLength(1);
+    } finally {
+      h2.service.close();
+    }
+  });
+
+  it('finalOnly 脱敏失败通知发送失败后持久化，重启后由恢复清扫补发且只成功一次', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    const dataDir = h.dataDir;
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '失败通知重试', brief: '验证失败通知持久重试' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      h.failNextLocalWorkerOnce();
+      h.failNextOwnerNotices(1);
+      const failed = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_notice_retry',
+        text: '#T-1 继续处理', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(failed.handled && failed.outcome).toBe('passthrough_failed');
+      expect(h.ownerNotices).toHaveLength(0);
+      const store = h.rawStore();
+      try {
+        const notice = store.getFailureNotice('cli_router', 'om_notice_retry:passthrough_failed');
+        expect(notice).toMatchObject({ status: 'pending', attempts: 2 });
+        expect(notice?.content).toContain('未能直通');
+        expect(notice?.content).not.toContain('worker_busy_timeout');
+        expect(notice?.nextAttemptAt).toBe(40_000);
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+
+    const h2 = setupHarness(finalOnlyConfig(), dataDir);
+    try {
+      h2.setNow(40_000);
+      await h2.service.recoverStale();
+      expect(h2.ownerNotices).toHaveLength(1);
+      expect(h2.ownerNotices[0]).toContain('未能直通');
+      expect(h2.sentCards).toHaveLength(0);
+      expect(h2.repliedTexts).toHaveLength(0);
+      const store = h2.rawStore();
+      try {
+        expect(store.getFailureNotice('cli_router', 'om_notice_retry:passthrough_failed')?.status).toBe('sent');
+      } finally {
+        store.close();
+      }
+      h2.setNow(100_000);
+      await h2.service.recoverStale();
+      expect(h2.ownerNotices).toHaveLength(1);
+    } finally {
+      h2.service.close();
+    }
+  });
+
+  it('模糊注入（已接受后超时）不向私聊发卡，恢复按同一稳定 turnId 幂等补投', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '模糊注入', brief: '验证 accepted then timeout' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+      const internalTurnId = `sa-relay:cli_router:T-1:sess_w_1:${turnId}`;
+      h.acceptThenThrowNextLocalRouterOnce();
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '已送达但响应丢失的结果', workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      );
+      expect(relayed).toMatchObject({
+        internalCompletion: true,
+        internalSyncPending: true,
+        globalMessageId: '',
+        anchorSubscribed: false,
+      });
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.turnId).toBe(internalTurnId);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(0);
+
+      h.setNow(40_000);
+      await h.service.recoverStale();
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.turnId).toBe(internalTurnId);
+      expect(h.localRouterTurns[1]!.prompt).toBe(h.localRouterTurns[0]!.prompt);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      const store = h.rawStore();
+      try {
+        expect(store.getInternalCompletion('cli_router', internalTurnId)?.status).toBe('delivered');
+        expect(store.getRelayReceipt('cli_router', 'sess_w_1', turnId)?.globalMessageId)
+          .toBe(`internal-router:${internalTurnId}`);
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('legacy 无 turnId 回传使用稳定幂等键，模糊失败重试不产生新身份', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const store = h.rawStore();
+      try {
+        store.createTicket({
+          routerAppId: 'cli_router',
+          title: 'legacy 无 turnId',
+          summary: '旧工单兼容路径',
+          originChatId: 'oc_dm_user',
+          ownerOpenId: 'ou_owner',
+          workerAppId: 'cli_router',
+          workerChatId: 'oc_worker_pool',
+          workerThreadRoot: 'om_legacy_root',
+          workerSessionId: 'sess_w_legacy',
+          initialSubscriptions: [{ kind: 'thread', chatId: 'oc_worker_pool', refId: 'om_legacy_root' }],
+          now: 10_000,
+        });
+      } finally {
+        store.close();
+      }
+      h.acceptThenThrowNextLocalRouterOnce();
+      const first = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '第一次已送达但超时' },
+        { sessionId: 'sess_w_legacy', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: 'om_legacy_root' },
+      );
+      expect(first).toMatchObject({ internalCompletion: true, internalSyncPending: true, globalMessageId: '' });
+      expect(h.localRouterTurns).toHaveLength(1);
+      const stableTurnId = h.localRouterTurns[0]!.turnId;
+      expect(stableTurnId).toContain(':legacy-');
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.repliedCards).toHaveLength(0);
+
+      h.setNow(20_000);
+      const second = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '第一次已送达但超时' },
+        { sessionId: 'sess_w_legacy', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: 'om_legacy_root' },
+      );
+      expect(second).toMatchObject({ internalCompletion: true, globalMessageId: '' });
+      expect(h.localRouterTurns).toHaveLength(2);
+      expect(h.localRouterTurns[1]!.turnId).toBe(stableTurnId);
+      expect(h.sentCards).toHaveLength(0);
+
+      const third = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: '第一次已送达但超时' },
+        { sessionId: 'sess_w_legacy', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: 'om_legacy_root' },
+      );
+      expect(third).toMatchObject({ internalCompletion: true, globalMessageId: '' });
+      expect(h.localRouterTurns).toHaveLength(2);
+      const store2 = h.rawStore();
+      try {
+        expect(store2.getInternalCompletion('cli_router', stableTurnId)?.status).toBe('delivered');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('finalOnly 部分直通失败不向私聊发直通回执，失败信息只留内部路由事件', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const first = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '多票一', brief: '部分失败' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const second = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '多票二', brief: '部分失败' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      expect((first.ticket as { ticketId?: string }).ticketId).toBe('T-1');
+      expect((second.ticket as { ticketId?: string }).ticketId).toBe('T-2');
+      const store = h.rawStore();
+      try {
+        store.subscribe('cli_router', 'T-1', 'anchor_msg', 'oc_dm_user', 'om_shared_anchor', 10_000);
+        store.subscribe('cli_router', 'T-2', 'anchor_msg', 'oc_dm_user', 'om_shared_anchor', 10_000);
+      } finally {
+        store.close();
+      }
+      const workerTurnsBefore = h.localWorkerTurns.length;
+      h.failNextLocalWorkerOnce();
+      const res = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_partial_anchor',
+        parentId: 'om_shared_anchor', text: '继续处理', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(res.handled && res.outcome).toBe('passthrough_delivered');
+      expect(h.localWorkerTurns.length).toBe(workerTurnsBefore + 1);
+      expect(h.repliedTexts.filter(r => r.targetMessageId === 'om_partial_anchor' || r.text.includes('已直通至子线程'))).toHaveLength(0);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(1);
+      expect(h.ownerNotices[0]).toContain('部分子任务');
+      for (const forbidden of ['worker_busy_timeout', 'T-1', 'T-2', 'oc_dm_user']) {
+        expect(h.ownerNotices[0]).not.toContain(forbidden);
+      }
+      const store2 = h.rawStore();
+      try {
+        const event = store2.getRoutingEvent('cli_router', 'om_partial_anchor');
+        expect(event?.status).toBe('failed');
+        expect(event?.detail).toContain('partial_ok');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('finalOnly 直通全失败与汇聚失败不向私聊回错误文本，保留失败路由事件', async () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '直通全失败', brief: '验证错误不直发' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      h.failNextLocalWorkerOnce();
+      const failed = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_pt_fail',
+        text: '#T-1 继续处理', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(failed.handled && failed.outcome).toBe('passthrough_failed');
+      expect(h.repliedTexts).toHaveLength(0);
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
+      expect(h.ownerNotices).toHaveLength(1);
+      expect(h.ownerNotices[0]).toContain('未能直通');
+      for (const forbidden of ['worker_busy_timeout', 'T-1', 'oc_dm_user']) {
+        expect(h.ownerNotices[0]).not.toContain(forbidden);
+      }
+      const store = h.rawStore();
+      try {
+        const event = store.getRoutingEvent('cli_router', 'om_pt_fail');
+        expect(event?.status).toBe('failed');
+        expect(event?.detail).toContain('T-1');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h.service.close();
+    }
+
+    const cfg: SuperAgentConfig = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_home',
+      globalScope: 'all_chats',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      finalOnlyOriginChats: ['oc_final_origin'],
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const h2 = setupHarness(cfg);
+    try {
+      h2.failNextLocalRouterOnce();
+      const res = await h2.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_final_origin', chatType: 'group', messageId: 'om_converge_fail',
+        text: '新问题', senderOpenId: 'ou_owner', senderIsOwner: true, isSlashCommand: false,
+      });
+      expect(res.handled && res.outcome).toBe('router_converge_failed');
+      expect(h2.repliedTexts).toHaveLength(0);
+      expect(h2.sentCards).toHaveLength(0);
+      expect(h2.sentTexts.filter(x => x.chatId === 'oc_final_origin')).toHaveLength(0);
+      expect(h2.ownerNotices).toHaveLength(1);
+      expect(h2.ownerNotices[0]).toContain('未能进入全局汇总');
+      for (const forbidden of ['router_pending_repo', 'oc_final_origin', 'T-1']) {
+        expect(h2.ownerNotices[0]).not.toContain(forbidden);
+      }
+      const store = h2.rawStore();
+      try {
+        const event = store.getRoutingEvent('cli_router', 'om_converge_fail');
+        expect(event?.status).toBe('failed');
+        expect(event?.detail).toContain('router_pending_repo');
+      } finally {
+        store.close();
+      }
+    } finally {
+      h2.service.close();
+    }
+  });
+
+  it('Router 上下文块在命中入口显式覆盖路由确认规则，其他入口保持原行为', () => {
+    const h = setupHarness(finalOnlyConfig());
+    try {
+      const block = h.service.renderContextBlock({ chatId: 'oc_dm_user', chatType: 'p2p', scope: 'chat' });
+      expect(block).toContain('【当前入口：关键状态通知与整理后的结果】');
+      expect(block).toContain('任务名称、执行人、开始、完成、受阻和剩余任务等关键状态，整理后在当前私聊及时告知');
+      expect(block).toContain('不发送路由回执卡、直通回执或 Worker 原始回传卡片/正文');
+      expect(block).not.toContain('【当前入口：只交付最终结果】');
+      expect(block).not.toContain('不要向用户发送进度、路由确认、回执卡或原始 Worker 回传');
+      expect(block).not.toContain('路由完成后用简短一句告知用户已路由到哪个工单号');
+    } finally {
+      h.service.close();
     }
   });
 });

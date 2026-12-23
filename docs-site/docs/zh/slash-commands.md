@@ -19,8 +19,8 @@
 | `/lane close` | 安全关闭本人的独立 principal lane：有运行中/排队任务或未提交文件时拒绝，回收前先推送未发布提交，且不会自动合并或删除分支 |
 | `/retry` | 重试最近一个失败或被中断的 turn（10s 冷却） |
 | `/rewind [n\|n confirm]` | 回退会话上下文：不带参数列出最近检查点；`n` 预览、`n confirm` 回退到第 n 轮之前。仅 Claude Code，执行前自动备份 transcript，下条消息冷启动续上下文 |
-| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。支持 Claude Code、tmux/hc 后端且未开 RPC 输入的 Codex，以及 Qoder CLI（remote-runner、adopted 等会话除外）。Bot 或全局可设成默认开启、调整通知，见 [`idleAutoCompact`](/global-settings#idle-auto-compact) |
-| `/queue <消息>` | Codex App 活会话：将文字消息作为独立一轮排队，等当前任务结束后执行；空闲时直接开始。支持多行纯文本，暂不支持富文本和附件；需命令操作权限（可通过 canTalkDaemonCommands 授权）。无会话、尚未就绪或其它 CLI 会明确拒绝。开启 trigger-user 按人凭证时会在接纳前刷新本轮身份；但后续消息可覆盖单槽凭证，等待轮的 bytedcli/lark-cli 仍可能被 turn-mismatch 拒绝，需要重试。 |
+| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；有提问还没人回答、或在等人完成授权时不压缩，等完后重新计时；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。支持 Claude Code、tmux/hc 后端且未开 RPC 输入的 Codex，以及 Qoder CLI（remote-runner、adopted 等会话除外）。Bot 或全局可设成默认开启、调整通知，见 [`idleAutoCompact`](/global-settings#idle-auto-compact) |
+| `/queue <消息>` | Codex App 活会话：将文字消息作为独立一轮排队，等当前任务结束后执行；空闲时直接开始。支持多行纯文本，暂不支持富文本和附件；需对话权限（canTalk：管理员与被授权在该会话对话的成员均可使用，grant 命令限制等显式约束仍生效）。无会话、尚未就绪或其它 CLI 会明确拒绝。开启 trigger-user 按人凭证时会在接纳前刷新本轮身份；但后续消息可覆盖单槽凭证，等待轮的 bytedcli/lark-cli 仍可能被 turn-mismatch 拒绝，需要重试。 |
 | `/stop` | 中断当前 turn，保留会话；等价于流式卡片里的「停止」按钮 |
 | `/restart` | 重启 CLI 进程（保留 session 上下文） |
 | `/close` | 关闭会话并发送可恢复卡片（含 CLI 自身 resume 命令）。关闭后再发消息会开新会话 |
@@ -45,7 +45,7 @@
 | `/dash` | 等价于 `/dashboard link`：私密返回当前 Dashboard 管理首页完整链接（本机直连时形如 `http://<主机>:<端口>/?t=<token>#/`；开启远程访问或配置反代时改用对应地址；普通群仅你可见的临时卡，话题群/话题回复/单聊走私聊；仅 allowedUsers；`/dash` 与 `/dashboard link` 在群里免 @ 也能用；不创建会话或 worktree；token 轮换后重发即得新链接） |
 | `/dashboard trae-login [status\|cancel]` | 管理员通过私聊完成 Linux 宿主的原生 TRAE CLI 企业登录（需 flock/setpriv）；授权后仅在本机器人私聊发送 `/dashboard trae-login complete <请求ID> <完整回调URL>`，再用 status 核验。无需模型或活跃会话，10 分钟超时；不先退出已有账号。远程、wrapper、Forge、沙箱和设备隔离环境不支持。共享 TRAE_HOME 的会话使用同一登录账号。 |
 | `@机器人 /project enable\|status\|roles\|disable` | 在当前普通群启用、查看、配置 Agent 角色或退出项目群模式（仅 owner/allowedUsers；不占用会话槽位） |
-| `@机器人 /context-sharing on\|off\|status` | 开启、关闭或查看当前群的后台上下文共享（默认关闭；仅 owner/allowedUsers；不创建会话或启动额外模型回合） |
+| `@机器人 /context-sharing on\|on-demand\|strict\|off\|status` | 开启、切换查阅权限、关闭或查看本群上下文共享（默认关闭；仅 owner/allowedUsers；不启动额外模型回合） |
 | `/insight` | owner 专用：在当前会话即时回一张「本会话洞察摘要」卡片（聚合指标 + 规则建议；动作 span 明细 / 逐轮对账 / 对话回放在 Dashboard「洞察」页看） |
 | `/vc prepare <会议链接或会议号> [--qa auto\|off]` | 将当前普通群设为会议准备群，开会后复用同一 Agent 会话；`--qa` 控制会中自动问答（默认 `auto`）。需在普通群的群聊会话里发，话题会话不支持。`/vc` 各子命令仅 bot owner 可用 |
 | `/vc status [会议号]` | 查看会议准备记录；带会议号只看这一场 |
@@ -394,6 +394,8 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 
 ```text
 @机器人 /context-sharing on
+@机器人 /context-sharing on-demand
+@机器人 /context-sharing strict
 @机器人 /context-sharing status
 @机器人 /context-sharing off
 ```
@@ -402,7 +404,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 
 只有该 Bot 的真人 owner/`allowedUsers` 可以查看或修改开关；普通对话授权和其他 Bot 均不具备权限。私聊、API 虚拟会话不支持。配置 `promptInjection=none` 的会话明确不接收自动背景。
 
-首次或历史不完整时提示「未核实」。进度模式不允许通过 `history` 或 `quoted` 补查原文。新开启的群默认进度模式；升级前已开启且未指定 `mode` 的老群保持正文缓存，只有显式 `mode: "history"`（或老配置）才沿用正文缓存和撤回同步诊断。升级不会删除旧缓存。详见[多机器人协作](/multi-bot)。
+首次或历史不完整时提示「未核实」。`on` 与 `on-demand` 等价：只提示条数和最早时间，缺前情时可用 `history` 和 `quoted` 查本群原文，结果可能保存在客户端会话中。`strict` 禁止补查。升级后旧正文群改为按需查阅，已有禁查的进度群仍禁查，管理员发 `on` 可切换。旧缓存不会自动删除。详见[多机器人协作](/multi-bot)。
 
 ## 📄 飞书文档评论入口
 

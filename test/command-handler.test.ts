@@ -11,6 +11,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import * as primaryContracts from '../src/core/session-contract-primary.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 
 const sessionTagCommandMocks = vi.hoisted(() => ({
   snapshot: vi.fn(),
@@ -251,6 +252,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  clearLegacyTMatesRetirementNotice: vi.fn(),
   createSessionWithOwnedMutation: vi.fn(),
   createSession: vi.fn((_chatId: string, _rootId: string, title: string, chatType: string, scope?: 'thread' | 'chat') => ({
     sessionId: 'new-session-123',
@@ -925,7 +927,8 @@ import { syncHostedOAuthTransport } from '../src/im/lark/hosted/hosted-oauth-cli
 import { generateAuthUrl, getTokenStatus, resolveUserToken, resolveOAuthRedirectUri, listAuthorizedUsers, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES } from '../src/utils/user-token.js';
 import { DocSubscriptionPermissionError, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../src/im/lark/doc-comment.js';
 import { putDocSubscription, removeDocSubscription, listAllDocSubscriptions, getDocSubscription } from '../src/services/doc-subs-store.js';
-import { bindOncall, getOncallStatus } from '../src/services/oncall-store.js';
+import { bindOncall, unbindOncall, getOncallStatus } from '../src/services/oncall-store.js';
+import { BotMemoryError } from '../src/services/bot-memory.js';
 import {
   findVcMeetingPreparationByChat,
   getVcMeetingPreparation,
@@ -1297,6 +1300,68 @@ describe('DAEMON_COMMANDS set', () => {
   it('contains the /list-slash-command lister and its /slash alias', () => {
     expect(DAEMON_COMMANDS.has('/list-slash-command')).toBe(true);
     expect(DAEMON_COMMANDS.has('/slash')).toBe(true);
+  });
+});
+
+describe('/queue prompt admission', () => {
+  it.each(['allowed', 'denied', 'replaced', 'revoked', 'refused', 'unsupported', 'empty'] as const)('checks the actual queued text before dispatch (%s)', async scenario => {
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: scenario === 'unsupported' ? 'codex' : 'codex-app' }),
+      worker: { killed: false } as DaemonSession['worker'],
+    });
+    const text = scenario === 'empty' ? '' : 'first line\n/restart';
+    const message = makeLarkMessage('/queue ' + text, { senderType: 'user' });
+    const admitTaskPrompt = vi.fn(async () => {
+      if (scenario === 'revoked') vi.mocked(canTalk).mockReturnValueOnce(false);
+      if (scenario === 'replaced') ds.worker = { killed: false } as DaemonSession['worker'];
+      return scenario !== 'denied';
+    });
+    const quota = await import('../src/services/codex-app-btw-quota.js');
+    const settle = vi.spyOn(quota, 'settleCodexAppBtwQuota').mockResolvedValue(true);
+    const submitQueuedMessage = vi.fn(async () => scenario !== 'refused');
+    const deps = { ...makeDeps(ds), admitTaskPrompt, submitQueuedMessage };
+    await handleCommand('/queue', ROOT_ID, message, deps, LARK_APP_ID);
+    if (scenario === 'unsupported' || scenario === 'empty') {
+      expect(admitTaskPrompt).not.toHaveBeenCalled();
+    } else {
+      expect(admitTaskPrompt).toHaveBeenCalledExactlyOnceWith({
+        larkAppId: LARK_APP_ID, anchor: ROOT_ID, content: text, deferredQuota: 'codex-app-queue',
+        message: { ...message, chatId: CHAT_ID, chatType: ds.chatType },
+      });
+    }
+    if (scenario === 'allowed' || scenario === 'refused' || scenario === 'replaced' || scenario === 'revoked') {
+      expect(settle).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, message.messageId, scenario === 'allowed' ? 'answered' : 'released');
+    } else {
+      expect(settle).not.toHaveBeenCalled();
+    }
+    settle.mockRestore();
+    if (scenario === 'allowed' || scenario === 'refused') {
+      expect(submitQueuedMessage).toHaveBeenCalledExactlyOnceWith(ds, message, text, undefined);
+    } else {
+      expect(submitQueuedMessage).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the reservation unsettled when dispatch throws an uncertain transport error', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: 'codex-app' }),
+      worker: { killed: false } as DaemonSession['worker'],
+    });
+    const message = makeLarkMessage('/queue keep this text', { senderType: 'user' });
+    const admitTaskPrompt = vi.fn(async () => true);
+    const quota = await import('../src/services/codex-app-btw-quota.js');
+    const settle = vi.spyOn(quota, 'settleCodexAppBtwQuota').mockResolvedValue(true);
+    // throwOnSendError surfaces a possibly-delivered transport failure as a rejection.
+    const submitQueuedMessage = vi.fn(async () => {
+      throw new Error('transport uncertain after peer read');
+    });
+    const deps = { ...makeDeps(ds), admitTaskPrompt, submitQueuedMessage };
+    await handleCommand('/queue', ROOT_ID, message, deps, LARK_APP_ID);
+    // Unknown outcome must not be refunded: the receipt stays active for recovery.
+    expect(settle).not.toHaveBeenCalled();
+    settle.mockRestore();
+    expect(deps.sessionReply.mock.calls[0]?.[0]).toBe(ROOT_ID);
+    expect(typeof deps.sessionReply.mock.calls[0]?.[1]).toBe('string');
   });
 });
 
@@ -3381,6 +3446,20 @@ describe('handleCommand', () => {
     } else {
       expect(deps.sessionReply).not.toHaveBeenCalled();
     }
+  });
+
+  it('/resume maps the legacy TMates refusal to the shared migration diagnostic', async () => {
+    const closed = makeSession({ status: 'closed', cliId: 'remote-runner' });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: false, error: 'legacy_tmates_retirement' });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    expect(deps.sessionReply).toHaveBeenCalledWith(
+      ROOT_ID, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID, 'msg_001',
+    );
   });
 
   it('uses the resume-specific scratch notice with the local-resume workaround for another anchor', async () => {
@@ -6725,6 +6804,45 @@ describe('handleCommand', () => {
       expect(reply).toContain('未被取消');
     });
 
+    it('delivers a legacy close warning through owner DM when the topic reply is suppressed', async () => {
+      const ds = makeDaemonSession();
+      ds.session.ownerOpenId = 'ou_session_owner';
+      const deps = makeDeps(ds);
+      deps.sessionReply.mockResolvedValueOnce('');
+      vi.mocked(closeSession).mockResolvedValueOnce({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+        alreadyClosed: false,
+        known: true,
+      } as never);
+
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+
+      expect(sendUserMessage).toHaveBeenCalledWith(LARK_APP_ID, 'ou_session_owner', expect.any(String), 'text');
+      expect(sessionStore.clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith('sess-001', { remoteTaskIds: ['123456'] });
+    });
+
+    it('does not turn a legacy close acknowledgement write failure into a command failure', async () => {
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+      deps.sessionReply.mockResolvedValueOnce('om_warning');
+      vi.mocked(closeSession).mockResolvedValueOnce({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+        alreadyClosed: false,
+        known: true,
+      } as never);
+      vi.mocked(sessionStore.clearLegacyTMatesRetirementNotice).mockImplementationOnce(() => {
+        throw new Error('store busy');
+      });
+
+      await expect(handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID)).resolves.toBeUndefined();
+      expect(sessionStore.clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith('sess-001', { remoteTaskIds: ['123456'] });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
     it('a LOCAL-subtree residual on /close points at the host process, not a phantom remote (round-11 P1-2)', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -8143,7 +8261,10 @@ describe('handleCommand', () => {
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo 1'), deps, LARK_APP_ID);
 
-      expect(vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join()).toContain('未结算');
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said.join()).toContain('排队');
+      expect(said.join()).toContain('暂不能切换仓库');
+      expect(said.join()).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.pendingRepo).toBe(false);
     });
@@ -8225,13 +8346,193 @@ describe('handleCommand', () => {
 
       const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
       expect(said).toHaveLength(2);
-      // /cd 仍走切换工作目录的旧拦截文案；/restart 改为按实际阻塞属主（这里是
-      // queued_todo）给出区分文案，不再统一误称 Codex App 未结算。
-      expect(said[0]).toContain('未结算');
+      // /cd 与 /restart 均按实际阻塞属主（这里是 queued_todo）给出区分文案，
+      // 不再统一误称 Codex App 未结算。
+      expect(said[0]).toContain('排队');
+      expect(said[0]).toContain('暂不能切换工作目录');
+      expect(said[0]).not.toContain('Codex App');
       expect(said[1]).toContain('排队');
       expect(said[1]).not.toContain('Codex App');
       expect(requestSessionRestart).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it('uses owner-specific refusal wording for /cd and /repo instead of blaming Codex App', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: false,
+        worker: { killed: false } as any,
+        hasHistory: true,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          cliId: 'claude',
+          workingDir: '/tmp',
+          queued: true,
+          queuedPrompt: 'queued prompt',
+          pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'queued prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /home/testuser/project-a'), deps, LARK_APP_ID);
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo /tmp'), deps, LARK_APP_ID);
+
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(2);
+      expect(said[0]).toContain('仓库选择');
+      expect(said[0]).toContain('暂不能切换工作目录');
+      expect(said[0]).not.toContain('Codex App');
+      expect(said[1]).toContain('仓库选择');
+      expect(said[1]).toContain('暂不能切换仓库');
+      expect(said[1]).not.toContain('Codex App');
+      expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it('reports the post-gate blocking owner when /cd loses the race inside withBotTurnMutation', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        worker: null,
+        hasHistory: true,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({ cliId: 'claude' }),
+      });
+      const deps = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      let gateEntered!: () => void;
+      const entered = new Promise<void>(resolve => { gateEntered = resolve; });
+      const peer = withBotTurnMutation(LARK_APP_ID, async () => { gateEntered(); await gateHeld; });
+      await entered;
+
+      const cd = handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /home/testuser/project-a'), deps, LARK_APP_ID);
+      await vi.waitFor(() => expect(existsSync).toHaveBeenCalledWith('/home/testuser/project-a'));
+      ds.session.principalLaneQueuedTurns = [{ turnId: 'om_q1' } as any];
+      releaseGate();
+      await Promise.all([peer, cd]);
+
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('排队中的消息');
+      expect(said[0]).toContain('暂不能切换工作目录');
+      expect(said[0]).not.toContain('Codex App');
+    });
+
+    it('reports the post-gate blocking owner when /repo loses the race inside withBotTurnMutation', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: false,
+        worker: { killed: false } as any,
+        hasHistory: true,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({ cliId: 'claude', workingDir: '/tmp' }),
+      });
+      const deps = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      let gateEntered!: () => void;
+      const entered = new Promise<void>(resolve => { gateEntered = resolve; });
+      const peer = withBotTurnMutation(LARK_APP_ID, async () => {
+        gateEntered();
+        await gateHeld;
+        ds.session.principalLaneQueuedTurns = [{ turnId: 'om_q2' } as any];
+      });
+      await entered;
+
+      const repo = handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo /tmp'), deps, LARK_APP_ID);
+      await Promise.resolve();
+      releaseGate();
+      await Promise.all([peer, repo]);
+
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('排队中的消息');
+      expect(said[0]).toContain('暂不能切换仓库');
+      expect(said[0]).not.toContain('Codex App');
+      expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        label: 'switch_native_thread',
+        expectedAction: '不能切换原生 thread',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startCodexAppThreadSession({
+          threadId: 'codex-thread-id',
+          name: 'Imported Codex thread',
+          preview: 'preview',
+          cwd: '/local/codex-app',
+        }, ds, deps, LARK_APP_ID),
+      },
+      {
+        label: 'adopt_external',
+        expectedAction: '不能切换到外部会话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startAdoptSession({
+          source: 'tmux' as const,
+          tmuxTarget: '0:1.0',
+          cliPid: 4242,
+          sessionId: 'host-cli',
+          cliId: 'claude-code' as const,
+          cwd: '/local/adopt',
+          paneCols: 80,
+          paneRows: 24,
+        }, ds, deps, LARK_APP_ID),
+      },
+      {
+        label: 'import_external',
+        expectedAction: '不能导入外部会话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startResumeImportSession({
+          cliSessionId: 'resume-id-1',
+          cwd: '/local/import',
+          title: 'Imported session',
+          lastActivityAt: 1,
+        }, ds, deps, LARK_APP_ID),
+      },
+    ])('uses owner-specific refusal wording on $label for non-Codex owners and Antigravity creating', async ({ expectedAction, invoke }) => {
+      const queuedDs = makeDaemonSession({
+        pendingRepo: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          cliId: 'claude',
+          workingDir: '/tmp',
+          principalLaneQueuedTurns: [{ turnId: 'om_lane_1' } as any],
+        }),
+      });
+      const queuedDeps = makeDeps(queuedDs);
+      await invoke(queuedDs, queuedDeps);
+
+      const queuedReplies = vi.mocked(queuedDeps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(queuedReplies).toHaveLength(1);
+      expect(queuedReplies[0]).toContain('排队中的消息');
+      expect(queuedReplies[0]).toContain(expectedAction);
+      expect(queuedReplies[0]).not.toContain('Codex App');
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(forkAdoptWorker).not.toHaveBeenCalled();
+      expect(queuedDs.workingDir).toBe('/tmp');
+
+      const creatingDs = makeDaemonSession({
+        pendingRepo: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          cliId: 'antigravity',
+          workingDir: '/tmp',
+          antigravitySharedOpening: { phase: 'creating' } as any,
+        }),
+      });
+      const creatingDeps = makeDeps(creatingDs);
+      await invoke(creatingDs, creatingDeps);
+
+      const creatingReplies = vi.mocked(creatingDeps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(creatingReplies).toHaveLength(1);
+      expect(creatingReplies[0]).toContain('Antigravity 共享对话创建记录');
+      expect(creatingReplies[0]).toContain(expectedAction);
+      expect(creatingReplies[0]).not.toContain('Codex App');
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(forkAdoptWorker).not.toHaveBeenCalled();
+      expect(creatingDs.workingDir).toBe('/tmp');
     });
 
     it('words a normal staged repo picker as a repo choice, not a queued todo', async () => {
@@ -14194,6 +14495,63 @@ describe('handleCommand', () => {
       expect(bindOncall).not.toHaveBeenCalled();
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('路径不是目录');
+    });
+
+    it.each([
+      { action: 'bind', code: 'lock_timeout', key: 'cmd.oncall.lock_timeout' },
+      { action: 'unbind', code: 'lock_timeout', key: 'cmd.oncall.lock_timeout' },
+      { action: 'bind', code: 'state_write_failed', key: 'cmd.oncall.state_write_unknown' },
+      { action: 'unbind', code: 'state_write_failed', key: 'cmd.oncall.state_write_unknown' },
+      { action: 'bind', code: 'compile_aborted', key: 'cmd.oncall.bind_failed' },
+      { action: 'unbind', code: 'compile_aborted', key: 'cmd.oncall.unbind_failed' },
+    ] as const)('maps /oncall $action BotMemoryError($code) to the stable receipt key (#5680)', async ({ action, code, key }) => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const status = code === 'lock_timeout' || code === 'state_write_failed' ? (code === 'lock_timeout' ? 409 : 500) : 409;
+      const failure = new BotMemoryError(status, code);
+      if (action === 'bind') vi.mocked(bindOncall).mockRejectedValueOnce(failure);
+      else vi.mocked(unbindOncall).mockRejectedValueOnce(failure);
+      const deps = makeDeps(makeDaemonSession());
+      const command = action === 'bind' ? '/oncall bind /home/testuser/projects/foo' : '/oncall unbind';
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+
+      // Exactly one receipt, generated from the same i18n table so the test
+      // pins the error-code -> message-key mapping rather than wording.
+      const expected = key === 'cmd.oncall.bind_failed' || key === 'cmd.oncall.unbind_failed'
+        ? t(key, { reason: code }, 'zh')
+        : t(key, undefined, 'zh');
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(expected);
+      expect(replies[0]![1]).not.toContain('已绑定 oncall');
+      expect(replies[0]![1]).not.toContain('已解除 oncall 绑定');
+      // Outcome-unknown receipts must never claim the operation definitively failed.
+      if (key !== 'cmd.oncall.bind_failed' && key !== 'cmd.oncall.unbind_failed') {
+        expect(replies[0]![1]).toContain('/oncall status');
+        expect(replies[0]![1]).not.toMatch(/绑定失败|解绑失败/);
+      }
+    });
+
+    it('maps a raw FileLockTimeoutError from the coordinator-less bind path to the outcome-unknown receipt', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(bindOncall).mockRejectedValueOnce(new FileLockTimeoutError('/tmp/retention.lock', 1234, 5000));
+      const deps = makeDeps(makeDaemonSession());
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall bind /home/testuser/projects/foo'), deps, LARK_APP_ID);
+
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(t('cmd.oncall.lock_timeout', undefined, 'zh'));
+    });
+
+    it('does not map an unrelated error into the oncall receipt (outer log-only catch keeps its semantics)', async () => {
+      vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('boom'));
+      const deps = makeDeps(makeDaemonSession());
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
+      // The structural guard must not swallow ordinary errors into a receipt;
+      // handleCommand's outer catch logs them without a chat reply.
+      expect(vi.mocked(deps.sessionReply)).not.toHaveBeenCalled();
     });
   });
 

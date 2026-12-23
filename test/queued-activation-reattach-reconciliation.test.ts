@@ -28,6 +28,7 @@ import {
   decidePromotedActivationMessageHandling,
   decideRawInputSubmissionReconciliation,
   isDurableArgvCliId,
+  isOrdinaryImExecutionConsumed,
   reconcileRemoteRecoveredTurnQueue,
   resolveQueuedActivationEffectiveTurn,
   shouldAdoptPidMarkerWithoutRetiringCurrent,
@@ -3048,5 +3049,33 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
       'om_follow',
       expect.objectContaining({ displayText: 'deferred original text' }),
     );
+  });
+});
+
+describe('isOrdinaryImExecutionConsumed', () => {
+  it('treats beyond-submitting phases as consumption proof', () => {
+    for (const phase of ['accepted', 'running', 'waiting_input', 'blocked'] as const) {
+      expect(isOrdinaryImExecutionConsumed({ phase })).toBe(true);
+    }
+  });
+
+  it('does not treat queued/submitting/reconciling as consumed', () => {
+    for (const phase of ['queued', 'submitting', 'reconciling'] as const) {
+      expect(isOrdinaryImExecutionConsumed({ phase })).toBe(false);
+    }
+    expect(isOrdinaryImExecutionConsumed(undefined)).toBe(false);
+  });
+
+  it('requires native success for terminal-only consumption proof', () => {
+    for (const phase of ['succeeded', 'failed', 'cancelled'] as const) {
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'native_terminal' } })).toBe(phase === 'succeeded');
+      // Synthetic bridge head-of-line supersession means the turn never ran.
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'worker_superseded' } })).toBe(false);
+      // Non-native terminal evidence (continuation abandonment, future codes)
+      // and missing evidence stay fail-closed.
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'continuation_abandoned' } })).toBe(false);
+      expect(isOrdinaryImExecutionConsumed({ phase })).toBe(false);
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'some_future_evidence' } })).toBe(false);
+    }
   });
 });

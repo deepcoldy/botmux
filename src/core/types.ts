@@ -536,6 +536,28 @@ export interface DaemonSession {
    *  human turn authority; the worker rotates this turn immediately before
    *  the command is written to the CLI. */
   pendingRawTurnId?: string;
+  /** The pending literal command belongs to a durable-primary ingress attempt.
+   *  Used only to retain same-turn IPC acceptance evidence after the one-shot
+   *  buffer dequeues; never projected as native/provider submission proof. */
+  pendingRawDurablePrimary?: true;
+  /** The fork owning this exact pending raw turn reached terminal `accepted`.
+   *  A same-turn durable retry may cold-resume an orphaned buffer only when this
+   *  is set; a deferred or still-preparing fork retains ownership and must not
+   *  be raced by a second fork. In-memory only, like the raw buffer itself. */
+  pendingRawInputForkAccepted?: true;
+  /** A durable raw command dequeued by prompt_ready but not yet accepted by
+   *  worker IPC. Published before the first preparation await so a same-turn
+   *  Inbox retry waits instead of falling through to live delivery. This is
+   *  in-flight identity only, never accepted/native/provider commit evidence. */
+  durableRawInputPreparation?: {
+    turnId: string;
+    workerGeneration: number;
+    durablePrimary: true;
+  };
+  /** Bounded in-memory turn → worker-generation history for durable raw IPC
+   *  accepts. Unlike pendingRawInput, this survives prompt_ready dequeue so an
+   *  Inbox retry cannot type the same command into the same live worker twice. */
+  durableRawInputDispatches?: Map<string, number>;
   /** Wrapped prompt for messages buffered while a pendingRawInput session
    *  waited for repo selection (pendingFollowUps / attachments). Built at the
    *  fork site (where prompt-building context lives) and delivered right
@@ -569,6 +591,7 @@ export interface DaemonSession {
    * the opening CliTurnPayload. Only `true`; forkReservedInitialSession (shared by
    * bot-added / scheduler / system bootstrap) never infers it. */
   pendingCodexAppSteerable?: true;
+  pendingCodexAppReceiveSteer?: true;
   /** LinkRef mode frozen when a pending-repository opening was admitted. */
   pendingLinkRefMode?: import('../services/link-ref-types.js').LinkRefMode;
   pendingFollowUps?: string[];         // buffered follow-up messages (enriched) sent while waiting for repo selection
@@ -614,6 +637,10 @@ export interface DaemonSession {
   streamCardTurnGeneration?: number;
   /** Exact newest turn awaiting its own streaming card. In-memory only. */
   streamCardPendingTurnId?: string;
+  /** Stable bot/chat card-off configuration captured by advancePendingStreamingCardTurn
+   *  for this same pending turn. Prevents a later config toggle from reviving a
+   *  cardless past turn; an actual card POST sentinel still closes the gate. */
+  streamCardPendingConfigSuppressed?: boolean;
   /** In-memory proof of the last streaming card this daemon itself published
    * (successful POST behind the publication fence, or a verified PATCH of the
    * persisted current card). Recorded only by worker-pool publication paths —
@@ -735,6 +762,9 @@ export interface DaemonSession {
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;
+    /** Earliest start seen for this exact turn. A replayed start moves the clock above,
+     *  but steps finished before it still belong to the turn. */
+    firstStartedAtMs?: number;
     /** Execution retired (terminal, superseded, or screen-idle on non-terminal CLI);
      *  retain timing for reply rendering, suppress reminders. */
     completed?: boolean;

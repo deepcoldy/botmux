@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { packSessionRows, projectSessionRowsForList } from '../src/dashboard/session-list-transport.js';
 
 type Listener = (event: { data: string }) => void;
 
@@ -316,7 +317,9 @@ describe('dashboard store bootstrap · optional resources cannot sink the sessio
     await bootstrap({ canReadSchedules: () => false });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith('/api/sessions?view=board');
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions?view=board', {
+      headers: { accept: 'application/vnd.botmux.sessions-packed+json' },
+    });
     expect(store.sessions.has('h5-session')).toBe(true);
     expect(store.getSnapshot().schedulesAvailable).toBe(false);
     expect(store.getSnapshot().schedulesReady).toBe(true);
@@ -964,7 +967,9 @@ describe('closed session keyword search', () => {
     }));
     vi.stubGlobal('fetch', fetchMock);
     await store.searchClosedSessions('  needle   archive ');
-    expect(fetchMock).toHaveBeenCalledWith('/api/sessions?view=closed&q=needle%20archive');
+    expect(fetchMock).toHaveBeenCalledWith('/api/sessions?view=closed&q=needle%20archive', {
+      headers: { accept: 'application/vnd.botmux.sessions-packed+json' },
+    });
     expect(store.sessions.get('old-needle')?.title).toBe('needle archive');
     expect(store.sessions.get('live')?.status).toBe('working');
     expect(store.getSnapshot()).toMatchObject({ closedCursor: 'board-cursor', closedTotal: 900 });
@@ -1086,5 +1091,116 @@ describe('content search request ownership', () => {
     expect(contentSearchForQuery(final, 'build', 'workbench')).toBeUndefined();
     expect(contentSearchForQuery(final, 'deploy', 'command-palette')?.status).toBe('unavailable');
     expect(requests).toHaveLength(4);
+  });
+});
+
+describe('packed snapshots and on-demand exchange previews', () => {
+  it('decodes the negotiated bootstrap representation before installing rows', async () => {
+    const packed = packSessionRows([{ sessionId: 'packed', status: 'idle', workspace: { rootPath: '/workspace/demo' } }]);
+    const fetchMock = vi.fn((path: string, _init?: RequestInit) => Promise.resolve(jsonResponse(
+      path === '/api/sessions?view=board'
+        ? { ...packed, closedCursor: null, closedTotal: 0 }
+        : { schedules: [] },
+    )));
+    vi.stubGlobal('fetch', fetchMock);
+    const { bootstrap, store } = await freshStore();
+    await bootstrap();
+    expect(store.sessions.get('packed')).toMatchObject({ sessionId: 'packed', workspace: { rootPath: '/workspace/demo' } });
+    expect(fetchMock.mock.calls[0]?.[1]).toEqual({ headers: { accept: 'application/vnd.botmux.sessions-packed+json' } });
+  });
+
+  it('deduplicates preview reads and merges only preview fields from the full single row', async () => {
+    const reply = deferred<Response>();
+    const request = vi.fn(() => reply.promise);
+    const { Store } = await freshStore();
+    const previewStore = new Store(request);
+    previewStore.replaceSessionsSnapshot([{ sessionId: 's1', title: 'current', status: 'idle', previewUserAt: 10, previewBotAt: 11, previewBotState: 'replied' }], { closedCursor: null });
+    const left = previewStore.ensureSessionPreview('s1');
+    const right = previewStore.ensureSessionPreview('s1');
+    expect(request).toHaveBeenCalledTimes(1);
+    reply.resolve(jsonResponse({ sessions: [{
+      sessionId: 's1', title: 'stale-detail-title', status: 'working',
+      previewUserText: 'short user', previewUserFullText: 'full user',
+      previewBotText: 'short bot', previewBotFullText: 'full bot',
+    }] }));
+    await Promise.all([left, right]);
+    expect(previewStore.sessions.get('s1')).toMatchObject({
+      title: 'current', status: 'idle', previewUserFullText: 'full user', previewBotFullText: 'full bot',
+    });
+    await previewStore.ensureSessionPreview('s1');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('hydrates provider rows that carry preview markers without Lark timestamps', async () => {
+    const projected = projectSessionRowsForList([{ sessionId: 'wecom-1', provider: 'wecom', status: 'idle',
+      previewUserText: 'provider user', previewBotText: 'provider bot' }], 'board');
+    expect(projected[0]).toMatchObject({ previewUserAvailable: true, previewBotAvailable: true });
+    const request = vi.fn(async () => jsonResponse({ sessions: [{ sessionId: 'wecom-1', provider: 'wecom',
+      previewUserText: 'provider user', previewUserFullText: 'provider full user',
+      previewBotText: 'provider bot', previewBotFullText: 'provider full bot' }] }));
+    const { Store } = await freshStore();
+    const previewStore = new Store(request);
+    previewStore.replaceSessionsSnapshot(projected, { closedCursor: null });
+    await previewStore.ensureSessionPreview('wecom-1');
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(previewStore.sessions.get('wecom-1')).toMatchObject({
+      previewUserFullText: 'provider full user', previewBotFullText: 'provider full bot',
+    });
+  });
+
+  it('does not let a delayed preview response overwrite a newer same-timestamp SSE preview', async () => {
+    const reply = deferred<Response>();
+    const { Store } = await freshStore();
+    const previewStore = new Store(() => reply.promise);
+    previewStore.replaceSessionsSnapshot([{ sessionId: 's1', status: 'working', previewUserAt: 10 }], { closedCursor: null });
+    const read = previewStore.ensureSessionPreview('s1');
+    previewStore.applySse('session.update', { sessionId: 's1', patch: { previewUserText: 'newest', previewUserFullText: 'newest full' } });
+    reply.resolve(jsonResponse({ sessions: [{ sessionId: 's1', previewUserAt: 10, previewUserText: 'old', previewUserFullText: 'old full' }] }));
+    await read;
+    expect(previewStore.sessions.get('s1')).toMatchObject({ previewUserAt: 10, previewUserText: 'newest', previewUserFullText: 'newest full' });
+  });
+
+  it('does not let a delayed preview response resurrect an explicitly cleared SSE preview', async () => {
+    const reply = deferred<Response>();
+    const { Store } = await freshStore();
+    const previewStore = new Store(() => reply.promise);
+    previewStore.replaceSessionsSnapshot([{ sessionId: 's1', status: 'working', previewUserAt: 10 }], { closedCursor: null });
+    const read = previewStore.ensureSessionPreview('s1');
+    previewStore.applySse('session.update', { sessionId: 's1', patch: { previewUserText: null, previewUserFullText: null } });
+    reply.resolve(jsonResponse({ sessions: [{ sessionId: 's1', previewUserAt: 10, previewUserText: 'old', previewUserFullText: 'old full' }] }));
+    await read;
+    expect(previewStore.sessions.get('s1')).toMatchObject({ previewUserText: null, previewUserFullText: null });
+  });
+
+  it('does not reuse an old-generation in-flight preview read across a same-signature snapshot replacement', async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const pending = [first, second];
+    const request = vi.fn(() => pending.shift()!.promise);
+    const { Store } = await freshStore();
+    const previewStore = new Store(request);
+    const row = { sessionId: 's1', status: 'working', previewUserAt: 10 };
+    previewStore.replaceSessionsSnapshot([row], { closedCursor: null });
+
+    const read1 = previewStore.ensureSessionPreview('s1');
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // Authoritative snapshot replacement advances the generation and clears
+    // hydration/observations; the new row keeps the same preview signature.
+    previewStore.replaceSessionsSnapshot([{ ...row }], { closedCursor: null });
+    const read2 = previewStore.ensureSessionPreview('s1');
+    expect(request).toHaveBeenCalledTimes(2);
+
+    // The stale-generation response is dropped and must not hydrate the row.
+    first.resolve(jsonResponse({ sessions: [{ sessionId: 's1', previewUserText: 'old', previewUserFullText: 'old full' }] }));
+    await read1;
+    const staleRow = previewStore.sessions.get('s1')!;
+    expect(staleRow).not.toHaveProperty('previewUserText');
+    expect(staleRow.previewUserFullText).toBeUndefined();
+
+    // The current-generation read supplies the preview.
+    second.resolve(jsonResponse({ sessions: [{ sessionId: 's1', previewUserText: 'new', previewUserFullText: 'new full' }] }));
+    await read2;
+    expect(previewStore.sessions.get('s1')).toMatchObject({ previewUserFullText: 'new full' });
   });
 });

@@ -123,6 +123,11 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
   pendingPatch?: { content: string; final: boolean; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
+  /** A failed terminal PATCH can hold this turn's newest checklist even though its
+   * pre-externalFinal receipt text is stale. Keep that body only as the checklist
+   * source for the corrective re-render; never replay it verbatim. Cleared after
+   * a successful publication. */
+  taskProgressSourceCard?: string;
   /** The published card must be re-PATCHed once even when the rendered body is
    *  unchanged: a forcePatch attempt (provider ACK can restore the pre-click
    *  view) failed and its same-content pendingPatch was invalidated by a later
@@ -221,6 +226,11 @@ export function collapseThinkingActivity(items: readonly ReplyCardActivity[], de
 
 export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>): boolean {
   return ['completed', 'failed', 'cancelled', 'ambiguous', 'superseded'].includes(record.phase);
+}
+
+/** Task-progress boundary of this card's own turn; admission time until it starts. */
+export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'startedAtMs' | 'createdAtMs'>): number {
+  return record.startedAtMs ?? record.createdAtMs;
 }
 
 export interface TurnReplyCardTransport {
@@ -395,6 +405,10 @@ export class TurnReplyCardStore {
       if (record.messageId && replyCardIsTerminal(record)) {
         if (record.pendingPatch && record.pendingPatch.content === record.lastCard) {
           record.forceRepublish = true;
+        } else if (record.pendingPatch) {
+          // The pending body has the turn's latest checklist but a stale
+          // pre-externalFinal receipt. Preserve only the former for re-rendering.
+          record.taskProgressSourceCard = record.pendingPatch.content;
         }
         delete record.pendingPatch;
         record.publishPending = true;
@@ -584,6 +598,7 @@ export class TurnReplyCardStore {
             if (retiredPhase !== 'completed') delete record.silentTurn;
           }
           delete record.pendingPatch;
+          delete record.taskProgressSourceCard;
           delete record.publishPending;
           delete record.forceRepublish;
           this.write(key, record);
@@ -850,6 +865,13 @@ export class TurnReplyCardStore {
       // A recovered same-content pending PATCH carries a forced repair intent:
       // preserve it even when the newly rendered body still equals lastCard.
       if (recovering && record.pendingPatch?.content === record.lastCard) record.forceRepublish = true;
+      // An external answer makes every newer pending body potential sole evidence
+      // of this turn's latest checklist, including a second failed corrective PATCH.
+      // Advance that source before discarding the body; only its progress block is
+      // carried into the fresh render, never its stale receipt text.
+      if (record.externalFinal && record.pendingPatch) {
+        record.taskProgressSourceCard = record.pendingPatch.content;
+      }
       // A pending payload belongs to the previous revision; never replay it
       // after newer state is persisted but rendering/attachment delivery fails.
       delete record.pendingPatch;
@@ -1027,6 +1049,7 @@ export class TurnReplyCardStore {
           }
         }
         delete record.pendingPatch;
+        delete record.taskProgressSourceCard;
         delete record.publishPending;
         delete record.forceRepublish;
         delete record.recoveryHideFinal;
@@ -1092,6 +1115,7 @@ export class TurnReplyCardStore {
         // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。
         if (record.pendingPatch?.final) record.finalDelivered = true;
         delete record.pendingPatch;
+        delete record.taskProgressSourceCard;
         delete record.publishPending;
         delete record.forceRepublish;
         delete record.recoveryHideFinal;
@@ -1174,6 +1198,7 @@ export class TurnReplyCardStore {
         }
       }
       delete record.pendingPatch;
+      delete record.taskProgressSourceCard;
       delete record.publishPending;
       delete record.forceRepublish;
       delete record.recoveryHideFinal;

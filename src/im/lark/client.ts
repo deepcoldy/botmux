@@ -1275,7 +1275,7 @@ export async function resolveUnionIdFromOpenId(
 export type UnionIdLookup =
   | { status: 'resolved'; unionId: string }
   | { status: 'unavailable' }
-  | { status: 'retryable'; error: string };
+  | { status: 'retryable'; error: string; /** 飞书业务码（如限频 99991400），供上层保留结构化分类。 */ code?: number };
 
 /** Strict open_id → union_id lookup for durable admission decisions. */
 export async function resolveUnionIdFromOpenIdStrict(
@@ -1299,9 +1299,14 @@ export async function resolveUnionIdFromOpenIdStrict(
     return {
       status: 'retryable',
       error: `Lark union_id lookup failed: code=${res?.code ?? 'unknown'}`,
+      ...(typeof res?.code === 'number' ? { code: res.code } : {}),
     };
   } catch (error) {
-    const code = getLarkErrorCode(error);
+    let code = getLarkErrorCode(error);
+    // 裸 HTTP 429 可能没有飞书业务码（网关 / 限流层直接拒绝）。把它归入频控业务码，
+    // 否则上层包装成普通 Error 后 isLarkFrequencyLimited 既读不到 code 也读不到 status，
+    // 会把限频误降级成单群失败、继续扫描后续群。
+    if (code === undefined && larkHttpStatus(error) === 429) code = LARK_CODE_FREQUENCY_LIMITED;
     if (classifyContactErrorCode(code)
         || code === LARK_CODE_APP_SCOPE_MISSING
         || code === LARK_CODE_USER_SCOPE_MISSING) {
@@ -1310,8 +1315,15 @@ export async function resolveUnionIdFromOpenIdStrict(
     return {
       status: 'retryable',
       error: `Lark union_id lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      ...(typeof code === 'number' ? { code } : {}),
     };
   }
+}
+
+/** 从 axios / SDK / 裸 Error 形态里取 HTTP 状态码（与 isLarkFrequencyLimited 同口径）。 */
+function larkHttpStatus(error: unknown): number | undefined {
+  const e = error as { response?: { status?: number; statusCode?: number }; status?: number; statusCode?: number } | null | undefined;
+  return e?.response?.status ?? e?.response?.statusCode ?? e?.status ?? e?.statusCode;
 }
 
 /** 用户资料（名字+头像）查询缓存：key = appId:idType:id。字符串值 = 确定性
@@ -3488,6 +3500,30 @@ export async function resolveTargetAppOpenId(
       + `union=${maskedIdentityForLog(unionId)} app=${larkAppId} code=${String(code ?? 'unknown')}`,
     );
     return { status: definitive ? 'definitive' : 'transient' };
+  }
+}
+
+/** Resolve union_id to a configured application's open_id without requiring
+ *  that bot to be registered in this daemon. Uses a detached client built
+ *  from the configured app credentials / hosted transport. */
+export async function resolveTargetAppOpenIdWithConfig(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
+  unionId: string,
+): Promise<TargetAppOpenIdResolution> {
+  try {
+    const c = createDetachedLarkClient(cfg);
+    const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(unionId)}`, {
+      user_id_type: 'union_id',
+    });
+    const openId = res?.data?.user?.open_id;
+    if (res?.code === 0 && typeof openId === 'string' && openId.startsWith('ou_')) {
+      return { status: 'resolved', openId };
+    }
+    const definitive = res?.code === 0 || !!classifyContactErrorCode(res?.code);
+    return { status: definitive ? 'definitive' : 'transient' };
+  } catch (err) {
+    const code = getLarkErrorCode(err);
+    return { status: classifyContactErrorCode(code) ? 'definitive' : 'transient' };
   }
 }
 
