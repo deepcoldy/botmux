@@ -1129,8 +1129,8 @@ export interface CommandHandlerDeps {
     message: LarkMessage;
     anchor: string;
     content: string;
-    /** /btw uses a durable reservation and settles it from the actual delivery outcome. */
-    deferredQuota?: 'codex-app-btw';
+    /** Reserve until /btw answers or /queue hands the prompt to the worker. */
+    deferredQuota?: 'codex-app-btw' | 'codex-app-queue';
     resolvePrompt?: () => Promise<{
       promptContent: string;
       promptAttachments: GroupTaskPromptAttachment[];
@@ -3672,12 +3672,43 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.queue.unsupported', undefined, loc));
           break;
         }
-        if (!ds.worker || ds.worker.killed || ds.pendingRepo || ds.initialStartPending
-          || ds.session.queuedActivationPending || isSessionTransferring(ds)) {
+        const worker = ds.worker;
+        const generation = ds.session.workerGeneration;
+        const nativeThread = ds.session.cliSessionId;
+        const ready = () => worker && !worker.killed && ds.worker === worker
+          && ds.session.workerGeneration === generation && ds.session.cliSessionId === nativeThread
+          && !ds.pendingRepo && !ds.initialStartPending && !ds.session.queuedActivationPending
+          && !isSessionTransferring(ds) && activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds;
+        if (!ready() || !deps.admitTaskPrompt || !deps.submitQueuedMessage) {
           await sessionReply(rootId, t('cmd.queue.not_ready', undefined, loc));
           break;
         }
-        const accepted = await deps.submitQueuedMessage?.(ds, message, text, deps.invocationReplyTarget);
+        // Queuing changes delivery order only. Apply the ordinary prompt gate
+        // to the literal payload, then recheck ownership after async admission.
+        if (!await deps.admitTaskPrompt({
+          larkAppId: ds.larkAppId, anchor: rootId, content: text, deferredQuota: 'codex-app-queue',
+          message: { ...message, chatId: ds.chatId, chatType: ds.chatType },
+        })) break;
+        // Reuse the side-question reservation by inbound message ID. A known
+        // refusal releases it. An exception after handoff can mean the worker
+        // already received the prompt, so leave that receipt for recovery.
+        let accepted = false;
+        try {
+          if (ready() && await markCodexAppBtwQuotaDispatched(ds.larkAppId, message.messageId) && ready()
+            && (message.senderType !== 'user'
+              || canTalk(ds.larkAppId, ds.chatId, message.senderId, undefined, message.senderUnionId, ds.chatType))) {
+            accepted = await deps.submitQueuedMessage(ds, message, text, deps.invocationReplyTarget);
+          }
+        } catch (error) {
+          logger.warn(`[${logTag}] /queue dispatch outcome unknown: ${String(error)}`);
+          await sessionReply(rootId, t('cmd.queue.failed', undefined, loc));
+          break;
+        }
+        try {
+          await settleCodexAppBtwQuota(ds.larkAppId, message.messageId, accepted ? 'answered' : 'released');
+        } catch (error) {
+          logger.error(`[${logTag}] /queue quota settlement failed: ${String(error)}`);
+        }
         await sessionReply(rootId, t(accepted ? 'cmd.queue.accepted' : 'cmd.queue.failed', undefined, loc)
           + (accepted && getBot(ds.larkAppId).config.triggerUserAuth?.enabled
             ? '\n' + t('cmd.queue.identity_window', undefined, loc) : ''));
