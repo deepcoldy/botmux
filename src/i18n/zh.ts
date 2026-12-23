@@ -1161,6 +1161,7 @@ export const messages: Record<string, string> = {
   'card.platform_authorization.manual_hint': '授权后回到原会话重试。链接只含请求编号，不包含任何凭据。',
   'card.platform_authorization.schedule_hint': '任务已创建，预检失败也不会阻断创建。请现在完成授权，后续触发即可使用。',
   'card.platform_authorization.done_body': '本轮授权已刷新，被暂停的操作会自动继续。',
+  'card.platform_authorization.done_unconfirmed': '授权已刷新。请先回到原会话确认操作是否已继续，再决定是否重试。',
   'card.platform_authorization.done_manual': '平台授权已完成，请回到原会话重试。',
   'card.platform_authorization.done_schedule': '授权已补齐，定时任务后续触发即可使用。',
   'provider_auth.platform_in_place': 'botmux: 本轮发起人需要在中心化平台授权，已在当前会话向 TA 投递一键授权卡片，命令未执行。不要索要或转述任何链接。授权后原回合会自动续跑；现在结束本轮，不要请 TA 再发消息确认或重试。',
