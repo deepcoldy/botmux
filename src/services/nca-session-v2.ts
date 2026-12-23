@@ -83,7 +83,7 @@ export function drainV2(path: string, offset: number, previous?: V2State) {
       }
       case 'input/admitted':
         if (group.user && d.message === group.user.id && group.user.text.trim()) {
-          group.events.push({ ...base, kind: 'user', text: group.user.text });
+          group.events.push({ ...base, kind: 'user', text: group.user.text, transcriptFloorOffset: group.start });
           delete group.user;
         }
         break;

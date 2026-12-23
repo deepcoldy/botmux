@@ -186,16 +186,37 @@ async function writeNcaInput(pty: PtyHandle, content: string): ReturnType<CliAda
   if (!pid) return;
   // NCA keeps the previous writer open after /new. Only a newly admitted
   // copy of this input identifies the writer that actually received it.
-  // The pre-submit byte size is also the deterministic live floor: a rebuilt
-  // session.v2.jsonl carries pre-migration turns before this offset, and the
-  // worker's path switch must not replay them into the current Lark turn.
-  const recheck = (): false | { submitted: true; cliSessionId: string; transcriptFloorOffset: number } => {
-    const matches = findOwnedNcaTranscripts(pid).filter(({ path }) =>
-      drainNcaTranscript(path, offsets.get(path) ?? 0).events.some(event =>
-        event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText));
-    return matches.length === 1
-      ? { submitted: true, cliSessionId: matches[0].id, transcriptFloorOffset: offsets.get(matches[0].path) ?? 0 }
-      : false;
+  const recheck = (): false | { submitted: true; cliSessionId: string; transcriptFloorOffset?: number;
+    transcriptFloorPath?: string; transcriptFloorFileIdentity?: string } => {
+    const matches = findOwnedNcaTranscripts(pid).flatMap(({ id, path }) => {
+      const before = statSync(path, { throwIfNoEntry: false });
+      const drained = drainNcaTranscript(path, offsets.get(path) ?? 0);
+      const admission = drained.events.find(event =>
+        event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText);
+      if (!admission) return [];
+      // A v2 admission carries its committed group's first byte. Unlike a
+      // pre-write stat, this remains valid when the rebuilt file appeared (or
+      // became committed) only after Enter. v1 keeps the pre-write byte floor.
+      const transcriptFloorOffset = admission.transcriptFloorOffset
+        ?? (basename(path) === 'session.v2.jsonl' ? undefined : offsets.get(path) ?? 0);
+      const after = statSync(path, { throwIfNoEntry: false });
+      const transcriptFloorFileIdentity = before && after
+        && before.dev === after.dev && before.ino === after.ino
+        ? `${after.dev}:${after.ino}` : undefined;
+      return [{ id,
+        ...(transcriptFloorOffset !== undefined ? { transcriptFloorOffset } : {}),
+        ...(transcriptFloorFileIdentity !== undefined
+          ? { transcriptFloorPath: path, transcriptFloorFileIdentity } : {}) }];
+    });
+    if (matches.length !== 1) return false;
+    const { id, transcriptFloorOffset, transcriptFloorPath, transcriptFloorFileIdentity } = matches[0];
+    return {
+      submitted: true,
+      cliSessionId: id,
+      ...(transcriptFloorOffset !== undefined ? { transcriptFloorOffset } : {}),
+      ...(transcriptFloorPath !== undefined && transcriptFloorFileIdentity !== undefined
+        ? { transcriptFloorPath, transcriptFloorFileIdentity } : {}),
+    };
   };
   for (let attempt = 0; attempt < 5; attempt++) {
     const result = recheck();
@@ -210,6 +231,14 @@ export const ncaBridgeSpec: StructuredBridgeSpec = {
     path, offset, context.state as Parameters<typeof drainNcaTranscript>[2],
   ),
   stateCommit: 'drain',
+  requiresPositiveFreshAttachFloor(path) {
+    if (basename(path) !== 'session.v2.jsonl') return false;
+    const dir = dirname(path);
+    // Coexistence is sufficient to require proof even if the header is
+    // transiently unreadable again between locate and attach. Native-only logs
+    // are covered when their committed rebuilt header identifies old history.
+    return existsSync(join(dir, 'session.jsonl')) || hasRebuiltHeader(path, basename(dir));
+  },
   locate: {
     bySessionId(id) {
       if (!isThreadId(id)) return undefined;

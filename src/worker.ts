@@ -19105,6 +19105,13 @@ let piSpawnStartedAtMs: number | undefined;
 let piPendingSessionFile: string | undefined;
 let piPendingSessionAttachMode: 'fresh-empty' | 'baseline-existing' | undefined;
 let piPendingSessionOffset: number | undefined;
+type NcaTranscriptFloorEvidence = {
+  sessionId: string;
+  path: string;
+  offset: number;
+  fileIdentity: string;
+};
+let ncaPendingTranscriptFloor: NcaTranscriptFloorEvidence | undefined;
 let piSessionPersistencePending: string | undefined;
 /** Prevents re-entrant rotation checks while the outgoing path is being drained. */
 let piRotationReconciling = false;
@@ -26373,6 +26380,9 @@ function codexBridgeStartTimer(): void {
             ? (() => { const sid = traexSessionIdFromRolloutPath(path!); return !!sid && traexHistorySidOwnedByCurrentPid(sid); })()
             : true;
         if (path && attachOk) {
+          const ncaFloorEvidence = structuredBridgeIs('nca')
+            && ncaPendingTranscriptFloor?.sessionId === codexBridgePendingSessionId
+            ? ncaPendingTranscriptFloor : undefined;
           if (codexAdoptPendingPid && (lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'traex')) {
             const discoveredSessionId = structuredBridgeIs('traex')
               ? traexSessionIdFromRolloutPath(path)
@@ -26382,7 +26392,11 @@ function codexBridgeStartTimer(): void {
           codexBridgePendingSessionId = undefined;
           codexAdoptPendingPid = undefined;
           const mode = codexBridgeUsesSplitLiveAttach() ? 'split-live' : piPendingSessionAttachMode ?? 'fresh-empty';
-          codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
+          if (structuredBridgeIs('nca')) {
+            codexBridgeAttach(path, mode, ncaFloorEvidence?.offset, ncaFloorEvidence);
+          } else {
+            codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
+          }
           piPendingSessionFile = undefined;
           piPendingSessionAttachMode = undefined;
           piPendingSessionOffset = undefined;
@@ -26630,8 +26644,30 @@ function mtrBridgeIngest(): void {
   }
 }
 
-function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset = 0): void {
+function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset?: number, ncaFloorEvidence?: NcaTranscriptFloorEvidence): void {
   if (nativeSessionForkPending()) return;
+  let ncaFloorMatches = false;
+  if (mode === 'fresh-empty' && structuredBridgeIs('nca') && ncaFloorEvidence) {
+    try {
+      const stats = statSync(rolloutPath, { throwIfNoEntry: false });
+      ncaFloorMatches = ncaFloorEvidence.sessionId === basename(dirname(rolloutPath))
+        && ncaFloorEvidence.path === rolloutPath
+        && Number.isSafeInteger(ncaFloorEvidence.offset) && ncaFloorEvidence.offset >= 0
+        && !!stats && `${stats.dev}:${stats.ino}` === ncaFloorEvidence.fileIdentity;
+    } catch { ncaFloorMatches = false; }
+  }
+  if (ncaFloorMatches && ncaFloorEvidence) freshOffset = ncaFloorEvidence.offset;
+  if (mode === 'fresh-empty' && structuredBridgeIs('nca')
+    && bridgeSpecFor(lastInitConfig?.cliId)?.requiresPositiveFreshAttachFloor?.(rolloutPath) === true
+    && (!ncaFloorMatches || !ncaFloorEvidence || ncaFloorEvidence.offset <= 0)) {
+    // A rebuilt v2 log starts with copied history. A positive number alone is
+    // not proof: it must name this exact path and still-current file identity.
+    codexBridgePendingSessionId = basename(dirname(rolloutPath));
+    codexBridgeStartTimer();
+    log(`NCA rebuilt v2 attach deferred until an admission-proven floor is available: ${rolloutPath}`);
+    return;
+  }
+  if (structuredBridgeIs('nca')) ncaPendingTranscriptFloor = undefined;
   let scheduledRecoveryUsed = false;
   if (typeof restoreScheduledTaskAnchorsOnce === 'function') restoreScheduledTaskAnchorsOnce('structured');
   structuredBridgeDriverState = undefined;
@@ -26665,11 +26701,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
   if (structuredBridgeIs('codex')) codexServiceTierTracker.bind(rolloutPath);
   if (mode === 'fresh-empty') {
-    // Brand-new session OR late-attach right after first submit. Either
-    // way we want to ingest from offset 0 — pending turns marked before
-    // attach are still in the queue, so the user_message that just landed
-    // (or is about to land) will fingerprint-match them.
-    codexBridgeOffset = freshOffset;
+    // Brand-new sessions start at zero; a late attach may instead carry the
+    // current admission's proven floor. Pending turns marked before attach are
+    // still in the queue, so their user record can fingerprint-match them.
+    codexBridgeOffset = freshOffset ?? 0;
     codexBridgePendingTail = '';
     codexBridgeBaselineDone = true;
     structuredBridgeRecoveryAttempted = true;
@@ -27950,10 +27985,25 @@ function noteTraexProcessFileSource(pid: number): void {
  *  remembers the sid so the 1s poller can keep retrying. */
 function codexBridgeNotifyCliSessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; transcriptFloorOffset?: number } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number;
+    transcriptFloorOffset?: number; transcriptFloorPath?: string; transcriptFloorFileIdentity?: string } = {},
 ): void {
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
+  const ncaTranscriptFloorOffset = structuredBridgeIs('nca')
+    && typeof options.transcriptFloorOffset === 'number'
+    && Number.isSafeInteger(options.transcriptFloorOffset) && options.transcriptFloorOffset >= 0
+    ? options.transcriptFloorOffset : undefined;
+  const ncaTranscriptFloorEvidence: NcaTranscriptFloorEvidence | undefined = structuredBridgeIs('nca')
+    && ncaTranscriptFloorOffset !== undefined && !!options.transcriptFloorPath
+    && !!options.transcriptFloorFileIdentity
+    ? { sessionId: cliSessionId, path: options.transcriptFloorPath,
+      offset: ncaTranscriptFloorOffset, fileIdentity: options.transcriptFloorFileIdentity }
+    : undefined;
+  if (structuredBridgeIs('nca')
+    && (ncaTranscriptFloorEvidence || codexBridgePendingSessionId !== cliSessionId)) {
+    ncaPendingTranscriptFloor = ncaTranscriptFloorEvidence;
+  }
   if (!codexBridgeFallbackActive()) return;
   if (structuredBridgeIs('opencode') || structuredBridgeIs('opencode2')) {
     if (openCodeBridgeSource && openCodeBridgeSource.sessionId !== cliSessionId) {
@@ -28191,10 +28241,12 @@ function codexBridgeNotifyCliSessionId(
         codexBridgeDetachFile();
         codexBridgePendingSessionId = undefined;
         // A v1→v2 rebuilt log already contains pre-migration turns before the
-        // write floor proven by writeInput. Start fresh-empty at that floor so
-        // history is never replayed into the current Lark turn; without a floor
-        // (non-write observers) keep the historical from-zero attach.
-        codexBridgeAttach(next, 'fresh-empty', options.transcriptFloorOffset);
+        // admission-proven group floor. Start there; codexBridgeAttach keeps a
+        // rebuilt path pending if this proof is absent or invalid.
+        codexBridgeAttach(next, 'fresh-empty', ncaTranscriptFloorOffset, ncaTranscriptFloorEvidence);
+      } else {
+        // No attach will consume this admission proof on the current path.
+        ncaPendingTranscriptFloor = undefined;
       }
     }
     if (!structuredBridgeIs('antigravity')) return;
@@ -28365,10 +28417,12 @@ function codexBridgeNotifyCliSessionId(
   });
   if (path) {
     codexBridgePendingSessionId = undefined;
-    codexBridgeAttach(
-      path,
-      codexBridgeUsesSplitLiveAttach() ? 'split-live' : 'fresh-empty',
-    );
+    const attachMode = codexBridgeUsesSplitLiveAttach() ? 'split-live' : 'fresh-empty';
+    if (structuredBridgeIs('nca')) {
+      codexBridgeAttach(path, attachMode, ncaTranscriptFloorOffset, ncaTranscriptFloorEvidence);
+    } else {
+      codexBridgeAttach(path, attachMode);
+    }
   } else {
     codexBridgePendingSessionId = cliSessionId;
     codexBridgeStartTimer();
@@ -31672,6 +31726,7 @@ function stopCodexBridge(): void {
   antigravityCotReaderSessionId = undefined;
   stopKimiActivityObserver();
   codexBridgePendingSessionId = undefined;
+  ncaPendingTranscriptFloor = undefined;
   antigravityPendingRebind = false;
   antigravityAuthoritativeSession = undefined;
   codexBridgeUnprovenSession = undefined;
@@ -33513,6 +33568,9 @@ async function writeAdoptMessage(
             turnId, dispatchAttempt, cliGeneration: cliSpawnGeneration,
           }),
           transcriptFloorOffset: result.transcriptFloorOffset,
+          ...(result.transcriptFloorPath !== undefined ? { transcriptFloorPath: result.transcriptFloorPath } : {}),
+          ...(result.transcriptFloorFileIdentity !== undefined
+            ? { transcriptFloorFileIdentity: result.transcriptFloorFileIdentity } : {}),
         });
       }
       if (result?.submitted === true && adoptStructuredBridgeTurnId) {
@@ -39764,6 +39822,9 @@ async function runAmbiguousSubmissionTransaction<T>(
 type VerifiableSubmissionResult = void | {
   submitted: boolean;
   cliSessionId?: string;
+  transcriptFloorOffset?: number;
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   ownershipProven?: boolean;
   unprovenCliSessionId?: string;
   proveConsumed?: () => { cliSessionId?: string } | undefined;
@@ -39800,6 +39861,15 @@ async function settleVerifiableSubmissionForJournal(
       && typeof recheck.cliSessionId === 'string'
     ) {
       result.cliSessionId = recheck.cliSessionId;
+    }
+    if (typeof recheck === 'object' && recheck && typeof recheck.transcriptFloorOffset === 'number'
+      && Number.isSafeInteger(recheck.transcriptFloorOffset) && recheck.transcriptFloorOffset >= 0) {
+      result.transcriptFloorOffset = recheck.transcriptFloorOffset;
+    }
+    if (typeof recheck === 'object' && recheck && typeof recheck.transcriptFloorPath === 'string'
+      && typeof recheck.transcriptFloorFileIdentity === 'string') {
+      result.transcriptFloorPath = recheck.transcriptFloorPath;
+      result.transcriptFloorFileIdentity = recheck.transcriptFloorFileIdentity;
     }
     // The positive ownership proof decides whether the later history match may
     // become a native input consumption receipt; a settled result must keep it.
@@ -42501,6 +42571,12 @@ function scheduleSubmitFailureNotify(
             {
               source: 'deferred-recheck',
               ...(cliSessionId ? { cliSessionId } : {}),
+              ...(settlement.transcriptFloorOffset !== undefined
+                ? { transcriptFloorOffset: settlement.transcriptFloorOffset } : {}),
+              ...(settlement.transcriptFloorPath !== undefined
+                ? { transcriptFloorPath: settlement.transcriptFloorPath } : {}),
+              ...(settlement.transcriptFloorFileIdentity !== undefined
+                ? { transcriptFloorFileIdentity: settlement.transcriptFloorFileIdentity } : {}),
               ...(settlement.ownershipProven === true ? { ownershipProven: true } : {}),
               ...(settlement.unprovenCliSessionId
                 ? { unprovenCliSessionId: settlement.unprovenCliSessionId }
@@ -42534,6 +42610,11 @@ function scheduleSubmitFailureNotify(
               persistCliSessionId(cliSessionId);
               if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId, {
                 adoptRotationStartMs: activityBaselineMs,
+                transcriptFloorOffset: settlement.transcriptFloorOffset,
+                ...(settlement.transcriptFloorPath !== undefined
+                  ? { transcriptFloorPath: settlement.transcriptFloorPath } : {}),
+                ...(settlement.transcriptFloorFileIdentity !== undefined
+                  ? { transcriptFloorFileIdentity: settlement.transcriptFloorFileIdentity } : {}),
               });
             }
             void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
@@ -43335,7 +43416,14 @@ function observeQueuedActivationReceipt(
               applyAuthoritativeAntigravitySessionId(cliSessionId, preserveLiveTurn ? { preserveLiveTurn: true } : {});
             } else {
               persistCliSessionId(cliSessionId);
-              if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
+              if (codexBridgeFallbackActive()) {
+                if (proof.transcriptFloorOffset === undefined) codexBridgeNotifyCliSessionId(cliSessionId);
+                else codexBridgeNotifyCliSessionId(cliSessionId, {
+                  transcriptFloorOffset: proof.transcriptFloorOffset,
+                  transcriptFloorPath: proof.transcriptFloorPath,
+                  transcriptFloorFileIdentity: proof.transcriptFloorFileIdentity,
+                });
+              }
             }
             void syncFreshCodexNativeSessionTitle(cliSessionId, codexRpcEngine);
           }
@@ -46965,6 +47053,9 @@ async function flushPending(): Promise<void> {
           // attributed to this turn.
           if (codexBridgeActive) codexBridgeNotifyCliSessionId(result.cliSessionId, {
             transcriptFloorOffset: result.transcriptFloorOffset,
+            ...(result.transcriptFloorPath !== undefined ? { transcriptFloorPath: result.transcriptFloorPath } : {}),
+            ...(result.transcriptFloorFileIdentity !== undefined
+              ? { transcriptFloorFileIdentity: result.transcriptFloorFileIdentity } : {}),
           });
         }
       } else if (result?.unprovenCliSessionId && codexBridgeActive) {

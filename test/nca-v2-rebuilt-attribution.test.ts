@@ -65,6 +65,9 @@ function deliver(file: string, floor: number, text: string) {
 describe('NCA rebuilt v2 attribution floor', () => {
   it('from the write floor delivers only the new turn even when old/new input is identical', () => {
     const { file, text, floor } = rebuiltLogWithSameInput(2_000);
+    const users = drainNcaTranscript(file, 0).events.filter(event => event.kind === 'user');
+    expect(users).toHaveLength(2);
+    expect(users[1]?.transcriptFloorOffset).toBe(floor);
     const ready = deliver(file, floor, text);
     expect(ready).toHaveLength(1);
     expect(ready[0]?.finalText).toBe('NEW ANSWER');

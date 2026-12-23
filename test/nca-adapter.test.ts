@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -325,7 +325,8 @@ describe('NCA local CLI adapter', () => {
         write: vi.fn(),
         sendSpecialKeys: () => appendFileSync(join(dirs[1], 'session.jsonl'), input(rotatedId)),
       }, text);
-      expect(result).toEqual({ submitted: true, cliSessionId: rotatedId, transcriptFloorOffset: 0 });
+      expect(result).toEqual({ submitted: true, cliSessionId: rotatedId, transcriptFloorOffset: 0,
+        transcriptFloorPath: join(dirs[1], 'session.jsonl'), transcriptFloorFileIdentity: expect.any(String) });
     } finally {
       probe.mockRestore();
       children.mockRestore();
@@ -333,7 +334,7 @@ describe('NCA local CLI adapter', () => {
     }
   });
 
-  it('captures the pre-write byte floor of a rebuilt v2 log so the switch skips old history', async () => {
+  it.each(['before-paste', 'on-enter'] as const)('derives the rebuilt v2 admission floor when v2 appears %s', async timing => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-nca-v2-floor-'));
     const dir = join(root, 'v3', 'sessions', NATIVE_ID);
     const v2 = join(dir, 'session.v2.jsonl');
@@ -356,7 +357,7 @@ describe('NCA local CLI adapter', () => {
       const oldGroup = v2Record(4, 'turn/end', { turn: 'T-old', status: 'completed' })
         + JSON.stringify({ version: 2, seq: 5, recorded_at: Date.now() - 60_000, session: NATIVE_ID, id: 'g-old', event: { type: 'commit/group', data: { first_seq: 4, count: 1 } } }) + '\n';
       const oldContent = header + oldGroup;
-      writeFileSync(v2, oldContent);
+      if (timing === 'before-paste') writeFileSync(v2, oldContent);
       const floor = Buffer.byteLength(oldContent, 'utf8');
       probe.mockReturnValue([join(dir, 'writer.lock')]);
       const newGroup = () => {
@@ -373,11 +374,17 @@ describe('NCA local CLI adapter', () => {
         cliPid: 123,
         write: vi.fn(),
         sendBracketedPaste: vi.fn(),
-        sendSpecialKeys: () => appendFileSync(v2, newGroup()),
+        sendSpecialKeys: () => {
+          if (timing === 'before-paste') appendFileSync(v2, newGroup());
+          else writeFileSync(v2, oldContent + newGroup());
+        },
       }, text);
       expect(result?.submitted).toBe(true);
       expect(result?.cliSessionId).toBe(NATIVE_ID);
       expect(result?.transcriptFloorOffset).toBe(floor);
+      expect(result?.transcriptFloorPath).toBe(v2);
+      const stats = statSync(v2);
+      expect(result?.transcriptFloorFileIdentity).toBe(`${stats.dev}:${stats.ino}`);
       expect(floor).toBeGreaterThan(0);
     } finally {
       probe.mockRestore();
@@ -447,7 +454,8 @@ describe('NCA local CLI adapter', () => {
       expect(result?.submitted).toBe(false);
       expect(await result?.recheck?.()).toBe(false);
       appendFileSync(transcript, record(Date.now()));
-      expect(await result?.recheck?.()).toEqual({ submitted: true, cliSessionId: NATIVE_ID, transcriptFloorOffset: 0 });
+      expect(await result?.recheck?.()).toEqual({ submitted: true, cliSessionId: NATIVE_ID, transcriptFloorOffset: 0,
+        transcriptFloorPath: transcript, transcriptFloorFileIdentity: expect.any(String) });
       expect(enter).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllEnvs();
