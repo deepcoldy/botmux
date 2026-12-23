@@ -12,6 +12,11 @@ import type { OutputProviderEffectHooks } from '../services/output-delivery-jour
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
 import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
+import {
+  sendSubstituteOwnerPlatform,
+  type SubstituteOwnerPlatformSendDeps,
+} from './substitute-owner-platform-send.js';
+import { personalSubstituteTransport } from './personal-substitute-config.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -26,7 +31,7 @@ export class SubstituteOwnerSendError extends Error {
 }
 
 export interface SubstituteOwnerFinalInput {
-  bot: Pick<BotConfig, 'larkAppId' | 'plugins' | 'steward' | 'substituteMode'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   sessionId: string;
   chatId: string;
@@ -37,6 +42,8 @@ export interface SubstituteOwnerFinalInput {
   ownerPolicy?: SubstituteOwnerTurnPolicy;
   clientRequestId: string;
   gateway?: ImUserBridgeGateway;
+  /** Injectable platform transport seams; production uses the real grant/HTTP clients. */
+  platform?: Partial<SubstituteOwnerPlatformSendDeps>;
   effectHooks?: OutputProviderEffectHooks;
   /** Production passes a fresh global reader so the provider-effect fence also
    * rejects a target switch that happened while the gateway was waiting. */
@@ -93,6 +100,9 @@ function assertOwnerSendEnabled(
         || personal.targetBotAppId !== input.bot.larkAppId) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
+    if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
+      throw new SubstituteOwnerSendError('transport_changed');
+    }
   } else {
     if (input.bot.substituteMode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
     if (personal?.enabled === true && personal.targetBotAppId
@@ -102,36 +112,88 @@ function assertOwnerSendEnabled(
   }
 }
 
-export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId: string }> {
+export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId?: string }> {
   assertOwnerSendEnabled(input, input.global);
-  const gateway = input.gateway ?? createImUserBridgeGateway();
-  const outcome = await gateway.send('lark', ownerSendPayload(input), {
-    enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
-    ...(input.signal ? { signal: input.signal } : {}),
-    beforeSend: () => {
-      try {
-        input.assertCurrent?.();
-        assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
-        input.effectHooks?.beforeProviderEffect();
-      } catch (error) {
-        // The gateway invokes this fence before constructing /send, so this is
-        // definite non-delivery rather than an uncertain provider attempt.
-        input.effectHooks?.providerRequestNotDelivered();
-        if (error instanceof SubstituteOwnerSendError) throw error;
-        throw new SubstituteOwnerSendError('session_not_current');
-      }
-      // From this point every upstream HTTP status is ambiguous: the plugin may
-      // have accepted the owner message even when it answers 401/409/429/503.
-      // Only pre-send failures below may clear the durable attempting record.
-      input.effectHooks?.providerRequestStarted();
-    },
-  });
-  if (!outcome.ok) {
-    if (outcome.providerAttempted !== true) input.effectHooks?.providerRequestNotDelivered();
-    logger.error(`[substitute] owner send failed code=${outcome.code} plugin=${outcome.pluginId ?? '-'} chat=${input.chatId} session=${input.sessionId}`);
-    throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
+  let nonDeliveryReported = false;
+  const reportNotDelivered = (): void => {
+    if (nonDeliveryReported) return;
+    nonDeliveryReported = true;
+    input.effectHooks?.providerRequestNotDelivered();
+  };
+  const assertDeliveryCurrent = (): void => {
+    input.assertCurrent?.();
+    assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
+  };
+  const beforeSend = (): void => {
+    try {
+      assertDeliveryCurrent();
+      input.effectHooks?.beforeProviderEffect();
+    } catch (error) {
+      // Definite pre-send rejection: no provider request has been constructed.
+      reportNotDelivered();
+      if (error instanceof SubstituteOwnerSendError) throw error;
+      throw new SubstituteOwnerSendError('session_not_current');
+    }
+    // From this point every upstream HTTP status is ambiguous: the provider may
+    // have accepted the owner message even when it answers 401/409/429/503.
+    input.effectHooks?.providerRequestStarted();
+  };
+
+  let delivered: { messageId: string; pluginId?: string };
+  let messageIds: string[];
+  if (input.ownerPolicy?.personal === true && (input.ownerPolicy.transport ?? 'plugin') === 'platform') {
+    let outcome: Awaited<ReturnType<typeof sendSubstituteOwnerPlatform>>;
+    try {
+      outcome = await sendSubstituteOwnerPlatform({
+        bot: input.bot,
+        ownerPolicy: input.ownerPolicy,
+        sessionId: input.sessionId,
+        chatId: input.chatId,
+        target: input.target,
+        text: ownerSendPayload(input).text,
+        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+        clientRequestId: input.clientRequestId,
+        ...(input.signal ? { signal: input.signal } : {}),
+        beforeGrant: () => {
+          try { assertDeliveryCurrent(); }
+          catch (error) {
+            if (error instanceof SubstituteOwnerSendError) throw error;
+            throw new SubstituteOwnerSendError('session_not_current');
+          }
+        },
+        beforeSend,
+      }, input.platform);
+    } catch (error) {
+      reportNotDelivered();
+      throw error instanceof SubstituteOwnerSendError
+        ? error
+        : new SubstituteOwnerSendError(errorCodeForPlatformFailure(error));
+    }
+    if (!outcome.ok) {
+      if (!outcome.providerAttempted) reportNotDelivered();
+      logger.error(`[substitute] platform owner send failed code=${outcome.code} chat=${input.chatId} session=${input.sessionId}`);
+      throw new SubstituteOwnerSendError(outcome.code);
+    }
+    delivered = { messageId: outcome.messageId };
+    messageIds = [outcome.messageId];
+    logger.info(`[substitute] platform owner send succeeded chat=${input.chatId} session=${input.sessionId} message=${outcome.messageId}`);
+  } else {
+    const gateway = input.gateway ?? createImUserBridgeGateway();
+    const outcome = await gateway.send('lark', ownerSendPayload(input), {
+      enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
+      ...(input.signal ? { signal: input.signal } : {}),
+      beforeSend,
+    });
+    if (!outcome.ok) {
+      if (outcome.providerAttempted !== true) reportNotDelivered();
+      logger.error(`[substitute] owner send failed code=${outcome.code} plugin=${outcome.pluginId ?? '-'} chat=${input.chatId} session=${input.sessionId}`);
+      throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
+    }
+    delivered = { messageId: outcome.result.messageId, pluginId: outcome.pluginId };
+    messageIds = [...new Set([outcome.result.messageId, outcome.result.openMessageId]
+      .filter((messageId): messageId is string => !!messageId))];
+    logger.info(`[substitute] owner send succeeded plugin=${outcome.pluginId} chat=${input.chatId} session=${input.sessionId} message=${outcome.result.messageId}`);
   }
-  logger.info(`[substitute] owner send succeeded plugin=${outcome.pluginId} chat=${input.chatId} session=${input.sessionId} message=${outcome.result.messageId}`);
   if (input.ownerPolicy?.personal === true) {
     try {
       const chatIds = [...new Set([
@@ -139,13 +201,18 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         input.ownerPolicy.personalBridge?.providerChatId,
         input.ownerPolicy.personalBridge?.openChatId,
       ].filter((chatId): chatId is string => !!chatId))];
-      const messageIds = [...new Set([outcome.result.messageId, outcome.result.openMessageId]
-        .filter((messageId): messageId is string => !!messageId))];
-      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds);    } catch (error) {
+      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds);
+    } catch (error) {
       // The provider has already accepted the message; never turn a bookkeeping
       // failure into an ambiguous retry that could duplicate the owner answer.
-      logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${outcome.result.messageId}: ${error instanceof Error ? error.message : String(error)}`);
+      logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${delivered.messageId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  return { messageId: outcome.result.messageId, pluginId: outcome.pluginId };
+  return delivered;
+}
+
+function errorCodeForPlatformFailure(error: unknown): string {
+  // Dependency implementations are injectable, but no raw exception message is
+  // promoted to a public code: it could contain a URL or credential.
+  return error instanceof Error && /aborted|中止/iu.test(error.message) ? 'request_aborted' : 'platform_send_failed';
 }

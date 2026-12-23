@@ -9,6 +9,7 @@ import {
   invalidateGlobalConfigCache,
   mergeGlobalConfig,
   readGlobalConfig,
+  updateGlobalConfigBlock,
   workflowConcurrencyConfig,
 } from '../src/global-config.js';
 import { resolveV3Concurrency } from '../src/workflows/v3/concurrency-config.js';
@@ -66,7 +67,7 @@ describe('workflow.concurrency in ~/.botmux/config.json', () => {
 
   it('Dashboard 切换 workflow.enabled / nodeExecutor 时 concurrency 不被抹掉（走真实 applier）', async () => {
     write({ enabled: false, concurrency: { perBot: 4, perCliById: { 'claude-code': 8 } } });
-    const deps = { readGlobalConfig, mergeGlobalConfig, resolveDashboardSettings: () => ({}) } as unknown as SettingsWriteApplierDeps;
+    const deps = { readGlobalConfig, mergeGlobalConfig, updateGlobalConfigBlock, resolveDashboardSettings: () => ({}) } as unknown as SettingsWriteApplierDeps;
     expect(await applySettingsWrite({ workflow: { enabled: true } }, deps)).toMatchObject({ ok: true });
     invalidateGlobalConfigCache();
     expect(await applySettingsWrite({ workflow: { nodeExecutor: 'bot' } }, deps)).toMatchObject({ ok: true });

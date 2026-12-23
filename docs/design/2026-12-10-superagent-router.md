@@ -28,6 +28,7 @@
 - `includeDm`：私聊是否作为全局 Router 入口（开启时默认 `true`）
 - `globalChatIds`：显式配置的全局 Router 群列表（`oc_...`）
 - `excludedChatIds`：显式排除的群列表（`oc_...`），即使 `all_chats` 模式下也不进入全局 Router
+- `finalOnlyOriginChats`：只交付最终结果的来源会话列表（`oc_...`，默认不配置）。命中时该来源会话不再发送路由回执卡、显式/自动/较早回合 relay 卡片或直通回执；Worker 的完成结果改为结构化内部完成事件注入 Router 会话，由 Router 汇总后只向来源会话交付最终结果与必要的关键状态/阻碍说明。内部完成事件与失败通知持久化到 SQLite，注入失败后台重试，发送前拦截 stale、工单已关闭或被新回合覆盖的结果
 - `defaultWorkerChatId`：子 Agent Thread 的默认承载群（未配时落在当前群/入口）
 - `defaultWorkerAppId`：默认执行 Worker Bot（未配时用本 Bot 隔离 thread 会话；配为其他 Bot 时走本机 host HMAC IPC，绝不跨应用复制 `ou_`）
 - `maxInlineTickets`：注入 Router 上下文的活跃工单上限（1–50，默认 12）
@@ -37,7 +38,7 @@
 ## 3. 核心模块与持久状态
 
 - `src/core/superagent/model.ts`：纯配置校验、`#T-N` 标签解析、入口面判定。
-- `src/core/superagent/store.ts`：`<dataDir>/superagent.sqlite`（WAL 模式，按 `router_app_id` 分区），含 `sa_ticket_seq`、`sa_tickets`、`sa_subscriptions`（N:M）、`sa_routing_events`（幂等去重 + Handback 计数）与 `sa_external_turns`（外部请求投递/结果状态）。
+- `src/core/superagent/store.ts`：`<dataDir>/superagent.sqlite`（WAL 模式，按 `router_app_id` 分区），含 `sa_ticket_seq`、`sa_tickets`、`sa_subscriptions`（N:M）、`sa_routing_events`（幂等去重 + Handback 计数）、`sa_external_turns`（外部请求投递/结果状态）、`sa_internal_completions`（finalOnly 内部完成事件持久重试）与 `sa_failure_notices`（finalOnly 失败通知队列）。
 - `src/core/superagent/router.ts`：纯路由判定引擎（F1 标签 / F2 引用锚点 / F3 外部订阅线程 / F4 可选粘性 / Slow Path）与 `<botmux_superagent_router>` / `<botmux_superagent_worker>` 上下文渲染。
 - `src/core/superagent/service.ts`：入站直通编排、CLI 执行器、同机跨 Bot 投递（`/api/superagent/worker-deliver`）与回传（`/api/superagent/router-callback`）。
 - `src/cli/superagent-command.ts` + `src/cli.ts`：`botmux superagent route|relay|handback|subscribe|unsubscribe|list|show|close|status|guide`。

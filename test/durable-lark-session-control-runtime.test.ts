@@ -2178,6 +2178,7 @@ describe('durable Lark session control runtime', () => {
 
   it.each([
     'workspace_retired',
+    'legacy_tmates_retirement',
     'deferred_unmaterialized',
     'not_found',
     'not_closed',

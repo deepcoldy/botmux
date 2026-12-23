@@ -176,6 +176,14 @@ describe('mojo backend bypasses local-only machinery', () => {
     expect(isMojoFullyRemote({ cloud: true, jwtEnv: 'MY_JWT', env: { MY_JWT: 'tok' } })).toBe(false);
   });
 
+  it('strips the retired TMates profile from both effective env layers', () => {
+    const effective = buildEffectiveMojoConfig(
+      { env: { TMATES_BOT_PROFILE: '/retired/backend.json', BACKEND_KEEP: 'backend' } },
+      { env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', PER_BOT_KEEP: 'per-bot' } },
+    );
+    expect(effective.env).toEqual({ BACKEND_KEEP: 'backend', PER_BOT_KEEP: 'per-bot' });
+  });
+
   it('a custom jwtEnv kept in the daemon env stays provable and still resolves', () => {
     // The migration path offered by the error message has to actually work. The
     // proof input is assembled from bots.json only (per-bot `env` + `mojo.env`) —

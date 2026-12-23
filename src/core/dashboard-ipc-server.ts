@@ -69,7 +69,7 @@ import { readOncallBusinessName, readOncallChoices } from '../services/oncall-pl
 import { ModelPinBusyError, modelPinClearError } from './model-pin.js';
 import { botModelPins, clearModelPins } from './model-pin-store.js';
 import { normalizeCodexProfile, scanCodexProfiles, validateCodexProfile, CodexProfileError } from '../services/codex-profiles.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
@@ -182,6 +182,7 @@ import { cliSupportsNativeUsage } from '../services/transcript-resolver.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { emitHookEventLocal, parseHookCommand } from '../services/hook-runner.js';
 import {
+  ANTIGRAVITY_REASONING_EFFORTS,
   catalogReasoningEffortsForModel,
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
@@ -466,6 +467,7 @@ import {
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
 import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
@@ -670,7 +672,6 @@ import {
   type HeadlessSessionRecord,
 } from '../services/headless-session-store.js';
 import { isTtadkWrapper, resolveCliSelection, selectionKeyForBot } from '../setup/cli-selection.js';
-import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import { authorizeClaudeModelWrite } from '../services/claude-replace-policy.js';
 import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
@@ -4560,7 +4561,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
       // lineage is parked, not cancelled). Short-circuiting to a bare success here
       // meant a retry — or any client that lost the first response — could never
       // learn about it, so replay the same outcome the close itself would report.
-      const residual = mojoCloseResidualForRow(current);
+      const residual = mojoCloseResidualForRow(current) ?? legacyTMatesResidualForRow(current);
       const archiveError = current.codexCleanupArchive ? await cleanupArchive() : undefined;
       if (archiveError) return jsonRes(res, 200, { ok: true, alreadyClosed: true, archiveError, ...(residual ? { residual } : {}) });
       return jsonRes(res, 200, residual
@@ -16475,6 +16476,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     codexBrowser: cardPrefs.codexBrowser,
     codexBrowserAutoApproveOrigins: cardPrefs.codexBrowserAutoApproveOrigins,
     writableTerminalLinkInCard: cardPrefs.writableTerminalLinkInCard,
+    sessionHistoryLinkInCard: cardPrefs.sessionHistoryLinkInCard,
     goalStatusCard: cardPrefs.goalStatusCard,
     followUpReply: cardPrefs.followUpReply,
     foldBackgroundUpdates: cardPrefs.foldBackgroundUpdates,
@@ -16732,6 +16734,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterModel?: unknown;
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
+    replyFooterTokens?: unknown;
+    replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
     replyFooterVoice?: unknown;
@@ -16753,6 +16757,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinStatusCardBody?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
+    sessionHistoryLinkInCard?: unknown;
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
     chatManagerEnabled?: unknown;
     chatManagerSharedTopic?: unknown;
@@ -16763,7 +16768,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }>(req, res);
   if (body === BAD_JSON) return;
 
-  const patch: ReplyFooterPreferences & {
+  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & {
+    replyFooterTemplate?: string | null;
     showReplyTiming?: boolean;
     thinkingCardToolResult?: boolean;
     cotShowThinking?: boolean;
@@ -16781,6 +16787,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinStatusCardBody?: string;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
+    sessionHistoryLinkInCard?: boolean;
     regularGroupReplyMode?: ChatReplyMode; regularGroupMentionMode?: 'always' | 'topic' | 'never' | 'ambient';
     docSubscribeDefaultMode?: 'mention-only' | 'all';
     chatManagerEnabled?: boolean;
@@ -16794,6 +16801,21 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     if (body[key] !== undefined) {
       if (typeof body[key] !== 'boolean') return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
       patch[key] = body[key];
+    }
+  }
+  if (body.replyFooterTemplate !== undefined) {
+    if (body.replyFooterTemplate === null) {
+      patch.replyFooterTemplate = null;
+    } else if (typeof body.replyFooterTemplate === 'string') {
+      if (body.replyFooterTemplate.trim() === '') {
+        patch.replyFooterTemplate = null;
+      } else {
+        const normalized = normalizeReplyFooterTemplate(body.replyFooterTemplate);
+        if (!normalized) return jsonRes(res, 400, { ok: false, error: 'invalid_replyFooterTemplate' });
+        patch.replyFooterTemplate = normalized;
+      }
+    } else {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_replyFooterTemplate' });
     }
   }
   if (body.usageDisplay === 'streaming' || body.usageDisplay === 'footer' || body.usageDisplay === 'off') patch.usageDisplay = body.usageDisplay;
@@ -16890,6 +16912,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }
   if (typeof body.replyCardShowTools === 'boolean') patch.replyCardShowTools = body.replyCardShowTools;
   if (typeof body.writableTerminalLinkInCard === 'boolean') patch.writableTerminalLinkInCard = body.writableTerminalLinkInCard;
+  if (typeof body.sessionHistoryLinkInCard === 'boolean') patch.sessionHistoryLinkInCard = body.sessionHistoryLinkInCard;
   if (typeof body.goalStatusCard === 'boolean') patch.goalStatusCard = body.goalStatusCard;
   if (typeof body.followUpReply === 'boolean') patch.followUpReply = body.followUpReply;
   if (body.foldBackgroundUpdates !== undefined) {
@@ -17713,6 +17736,14 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     let committedQoderPermissionMode: QoderPermissionMode | undefined;
     let committedDisableCliBypass = false;
     let qoderBypassMemoryPublish = false;
+    // Authoritative committed model/effort/variant for ordered in-lock memory
+    // publication. The post-rmw mirror must not reassign these after unlock,
+    // where a delayed Dashboard write could invert a concurrent /config commit.
+    let committedPairMemory: {
+      model?: string;
+      reasoningEffort?: BotConfig['reasoningEffort'];
+      modelBackendVariant?: BotConfig['modelBackendVariant'];
+    } | undefined;
     const r = await rmwBotEntry<{
       error?: string;
       message?: string;
@@ -17735,13 +17766,6 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         entry, selected.cliId, entry.backendType, config.daemon.backendType, currentBotConfigInvariantContext(),
       );
       if (backendError) return { write: false, result: { error: backendError } };
-      // TMates binds one Feishu/Lark human principal. apiOnly entries are local
-      // bots or WeCom-managed bots (WeCom records set apiOnly), which have no
-      // matching Lark caller; reject at the shared write boundary so the Agent
-      // profile sync / direct API cannot bypass the onboarding platform gate.
-      if (isTMatesSelection(selected.cliId, selected.wrapperCli) && entry.apiOnly) {
-        return { write: false, result: { error: 'tmates_requires_lark', message: 'TMates Managed Agent 仅支持飞书/Lark 机器人' } };
-      }
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
@@ -17882,9 +17906,42 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           ? modelBackendVariant
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
+      const entryModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
+      // Antigravity matches model ids case-insensitively; a case-only rewrite is
+      // the same tier and must not count as a real switch that drops legacy effort.
+      const modelChangedForEffort = selected.cliId === 'antigravity'
+        ? (model || undefined)?.toLowerCase() !== entryModel?.toLowerCase()
+        : (model || undefined) !== entryModel;
+      const antigravityModelOrCliChanged = selected.cliId !== entry.cliId || modelChangedForEffort;
       let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
+      let clearedIncompatibleEffort = false;
+      // When the form omits reasoningEffort (untouched picker / API), the
+      // inherited disk value is not an explicit choice in this request. Reconcile
+      // it against the FINAL target model instead of rejecting the save:
+      // - tier/orchestrator ids encode the level and a verified low/medium/high
+      //   legacy value is restorable, so an unchanged pair keeps it on disk;
+      // - a real model/CLI change clears the inherited value;
+      // - a permanently illegal level (xhigh/max/ultra) is purged even on an
+      //   unchanged base model. Explicitly submitted incompatible values still
+      // fail closed in the validation below.
+      if (!reasoningEffortFieldPresent && selected.cliId === 'antigravity'
+          && nextReasoningEffort) {
+        const inheritedEffort = nextReasoningEffort;
+        // The final model write below sets entry.model = model only when non-empty
+        // and otherwise deletes it (CLI default). Judge capability against the same
+        // final model, not the old entryModel: clearing the model must not make a
+        // recoverable high look incompatible with the previous tier id.
+        const targetModelForEffort = model || undefined;
+        if (!cliModelSupportsReasoningEffort('antigravity', targetModelForEffort, inheritedEffort)) {
+          nextReasoningEffort = undefined;
+          const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(inheritedEffort);
+          if (antigravityModelOrCliChanged || !effortIsVerifiedAgyLevel) {
+            clearedIncompatibleEffort = true;
+          }
+        }
+      }
       let fixedTraexEfforts: string[] | undefined;
       if (selected.cliId === 'traex' && model.toLowerCase() !== TRAEX_AUTO_MODEL_ID && nextReasoningEffort
         && (nextModelBackendVariant || !cliModelSupportsReasoningEffort('traex', model, nextReasoningEffort))) {
@@ -18036,7 +18093,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         else delete entry.reasoningEffort;
       }
       if (remoteCleared.modelBackendVariant) delete entry.modelBackendVariant;
-      if (remoteCleared.reasoningEffort) delete entry.reasoningEffort;
+      if (remoteCleared.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
       if (!supportsServiceTier) delete entry.serviceTier;
       else if (serviceTierFieldPresent) {
         if (serviceTier) entry.serviceTier = serviceTier;
@@ -18136,6 +18193,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
       committedDisableCliBypass = entry.disableCliBypass === true;
       qoderBypassMemoryPublish = true;
+      committedPairMemory = {
+        model: model || undefined,
+        reasoningEffort: !supportsReasoningEffort ? undefined : (nextReasoningEffort ?? undefined),
+        modelBackendVariant: supportsModelBackendVariant ? nextModelBackendVariant : undefined,
+      };
       return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
     }, {
       onCommitted: () => {
@@ -18147,6 +18209,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         const committedBot = getBot(larkAppId);
         committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
         committedBot.config.disableCliBypass = committedDisableCliBypass;
+        // Model/effort/variant are published under the lock in commit order too,
+        // so a delayed Dashboard mirror cannot invert a concurrent /config commit.
+        if (committedPairMemory) {
+          committedBot.config.model = committedPairMemory.model;
+          committedBot.config.modelBackendVariant = committedPairMemory.modelBackendVariant;
+          committedBot.config.reasoningEffort = committedPairMemory.reasoningEffort;
+        }
       },
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
@@ -18178,14 +18247,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     if (selected.wrapperCli) bot.config.wrapperCli = selected.wrapperCli;
     else bot.config.wrapperCli = undefined;
     bot.config.cliLaunchMode = selected.cliLaunchMode;
-    bot.config.model = model || undefined;
+    // model / modelBackendVariant / reasoningEffort are published in onCommitted
+    // in commit order; mirroring them here post-lock could invert a concurrent
+    // /config commit (Dashboard × /config cross-entry interleaving).
     bot.config.traexAutoModel = r.result.nextTraexAutoModel;
     bot.config.codexRpcInput = r.result.nextCodexRpcInput;
-    bot.config.modelBackendVariant = supportsModelBackendVariant
-      ? r.result.nextModelBackendVariant
-      : undefined;
-    if (!supportsReasoningEffort) bot.config.reasoningEffort = undefined;
-    else bot.config.reasoningEffort = r.result.nextReasoningEffort ?? undefined;
     if (!supportsServiceTier) bot.config.serviceTier = undefined;
     else bot.config.serviceTier = r.result.nextServiceTier ?? undefined;
     updateBotNativeSubagentRuntime(

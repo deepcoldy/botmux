@@ -1,4 +1,4 @@
-import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -127,6 +127,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   codexBrowser: boolean;
   codexBrowserAutoApproveOrigins: boolean;
   writableTerminalLinkInCard: boolean;
+  sessionHistoryLinkInCard: boolean;
   /** Codex / TRAE native-goal status card. Default false; only true persists. */
   goalStatusCard: boolean;
   /** Mid-turn replies (see BotConfig.followUpReply). Default false; only true persists. */
@@ -257,6 +258,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
+      sessionHistoryLinkInCard: c.sessionHistoryLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
@@ -327,6 +329,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: true,
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
+      sessionHistoryLinkInCard: false,
       goalStatusCard: false,
       followUpReply: false,
       foldBackgroundUpdates: true,
@@ -374,7 +377,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
  */
 export async function updateBotCardPrefs(
   larkAppId: string,
-  patch: Partial<BotCardPrefs>,
+  patch: Partial<Omit<BotCardPrefs, 'replyFooterTemplate'>> & { replyFooterTemplate?: string | null },
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   const visibilityWrite = patch.disableStreamingCard !== undefined
     || patch.hideClosedCardWorkingDir !== undefined || patch.hideClosedCardResumeCommand !== undefined;
@@ -397,7 +400,7 @@ export async function updateBotCardPrefs(
 
 async function updateBotCardPrefsInternal(
   larkAppId: string,
-  patch: Partial<BotCardPrefs>,
+  patch: Partial<Omit<BotCardPrefs, 'replyFooterTemplate'>> & { replyFooterTemplate?: string | null },
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -466,6 +469,12 @@ async function updateBotCardPrefsInternal(
     if (isCardCostCurrency(val)) entry[key] = val;
     else delete entry[key];
   };
+  const applyFooterTemplate = (entry: any, val: string | null | undefined) => {
+    if (val === undefined) return;
+    const normalized = val === null ? undefined : normalizeReplyFooterTemplate(val);
+    if (normalized) entry.replyFooterTemplate = normalized;
+    else delete entry.replyFooterTemplate;
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -483,6 +492,7 @@ async function updateBotCardPrefsInternal(
     for (const key of REPLY_FOOTER_KEYS) {
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
+    applyFooterTemplate(entry, patch.replyFooterTemplate);
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -524,6 +534,7 @@ async function updateBotCardPrefsInternal(
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
+    apply(entry, 'sessionHistoryLinkInCard', patch.sessionHistoryLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
     apply(entry, 'followUpReply', patch.followUpReply);
     applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
@@ -627,6 +638,7 @@ async function updateBotCardPrefsInternal(
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
+        sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
@@ -693,6 +705,11 @@ async function updateBotCardPrefsInternal(
   for (const key of REPLY_FOOTER_KEYS) {
     if (patch[key] !== undefined) bot.config[key] = patch[key] === REPLY_FOOTER_DEFAULTS[key] ? undefined : patch[key];
   }
+  if (patch.replyFooterTemplate !== undefined) {
+    bot.config.replyFooterTemplate = patch.replyFooterTemplate === null
+      ? undefined
+      : normalizeReplyFooterTemplate(patch.replyFooterTemplate);
+  }
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {
     // Store only a non-default mode; 'streaming' (default) clears the key.
@@ -748,6 +765,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.writableTerminalLinkInCard !== undefined) {
     bot.config.writableTerminalLinkInCard = patch.writableTerminalLinkInCard || undefined;
+  }
+  if (patch.sessionHistoryLinkInCard !== undefined) {
+    bot.config.sessionHistoryLinkInCard = patch.sessionHistoryLinkInCard || undefined;
   }
   if (patch.goalStatusCard !== undefined) {
     bot.config.goalStatusCard = patch.goalStatusCard || undefined;

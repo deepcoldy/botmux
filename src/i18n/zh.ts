@@ -113,6 +113,7 @@ export const messages: Record<string, string> = {
   // 流式状态卡主按钮行首位的精简文案：完整标签在窄卡主行太占地方。
   'card.btn.terminal': '🖥️ 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
+  'card.btn.open_session_workspace': '打开会话工作台',
   'card.group_join.title': '入群预排查',
   'card.group_join.working': '入群预排查 · 进行中',
   'card.group_join.completed': '入群预排查 · 已完成',
@@ -829,6 +830,7 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.owner_only': '⚠️ 只有配置的个人替身本人可以暂停或恢复本人代答。',
   'cmd.personalSubstitute.paused': '⏸️ 已暂停本会话的个人替身本人代答。显式触发前缀也不会绕过此暂停。',
   'cmd.personalSubstitute.resumed': '▶️ 已恢复本会话的个人替身本人代答；其它触发、静默和外群规则仍然生效。',
+  'cmd.personalSubstitute.platform_p2p_unsupported': 'AI 分身的中心化平台通道暂不支持个人私聊：目标 Bot 无法进入两人私聊。请改用目标 Bot 所在的群聊，或切换到插件桥接通道。',
   'cmd.stop.sent': '⏹ 已发送停止信号（^C），会话保留',
   'cmd.stop.fork_pending': '分叉仍在初始化，停止信号尚未发送。请等待分叉完成，或用 /close 取消这个新会话；原会话会保留。',
   'cmd.stop.unsupported': '⚠️ 当前 CLI 模式不支持 /stop（实验性 RPC 输入 / 远程后端），请用 /close 关闭会话',
@@ -1337,25 +1339,16 @@ export const messages: Record<string, string> = {
   'cmd.context_sharing.no_chat': '⚠️ 无法识别当前群聊，/context-sharing 无法执行。',
   'cmd.context_sharing.no_owner': '⚠️ 本机器人未配置 allowedUsers（无 owner），不能修改群上下文共享设置。请先在 Dashboard 或部署机器上配置管理员。',
   'cmd.context_sharing.not_admin': '⛔ 仅真人 owner / allowedUsers 可查看或修改群上下文共享设置；普通对话授权和机器人身份不适用。',
-  'cmd.context_sharing.usage': '用法：/context-sharing on | off | status',
-  'cmd.context_sharing.progress_on': '群上下文共享：已开启（仅进度）。每个机器人按群顶层和话题分别记录进度，唤醒时只提示新增条数和最早时间，不缓存聊天正文。未验证客户端不落盘时，history 和 quoted 不提供原文或附件。旧缓存不会自动删除。',
-  'cmd.context_sharing.progress_off': '群上下文共享：已关闭。开启后只记录进度，唤醒时提示新增条数和最早时间。',
-  'cmd.context_sharing.unexpected_arguments': '/context-sharing 不接受额外参数：{value}\n用法：/context-sharing on | off | status',
+  'cmd.context_sharing.usage': '用法：/context-sharing on | on-demand | strict | off | status',
+  'cmd.context_sharing.on_demand': '群上下文共享：已开启（按需查阅）。默认只提示新增条数和最早时间，不缓存旁听正文。机器人需要时可查本群原文，查到的内容可能保存在客户端会话中。用 /context-sharing strict 禁止补查。',
+  'cmd.context_sharing.progress_on': '群上下文共享：已开启（严格模式）。只提示新增条数和最早时间，禁止 history 和 quoted 补查。旧缓存不会自动删除。用 /context-sharing on 允许按需查阅。',
+  'cmd.context_sharing.progress_off': '群上下文共享：已关闭。使用 /context-sharing on 后只提示新增条数和最早时间，允许按需查本群原文。',
+  'cmd.context_sharing.unexpected_arguments': '/context-sharing 不接受额外参数：{value}\n用法：/context-sharing on | on-demand | strict | off | status',
   'cmd.context_sharing.invalid_chat': '⚠️ /context-sharing 只能用于真实飞书群聊，API 虚拟会话不支持。',
   'cmd.context_sharing.chat_lookup_failed': '⚠️ 暂时无法确认群聊类型，未修改设置。请稍后重试。',
+  'cmd.context_sharing.settings_changed': '群共享设置已被修改，本次命令未生效。请用 /context-sharing status 确认后重试。',
   'cmd.context_sharing.group_required': '⚠️ /context-sharing 只能用于群聊，私聊不支持。',
   'cmd.context_sharing.failed': '⚠️ 群上下文共享设置失败：{reason}',
-  'cmd.context_sharing.status_on': '群上下文共享：已开启\n\n本群由当前部署管理的机器人会在下一次正常唤醒时自动收到有来源标注的遗漏背景，每次最多 {max} 字符；后台旁听不会额外启动模型回合，也不改变 @ 提及策略。仅收录已发布的群消息和资源引用，不包含私聊、隐藏推理、未发布工具结果或私有文件。配置 promptInjection=none 的会话不接受自动注入。',
-  'cmd.context_sharing.status_off': '群上下文共享：已关闭（默认）\n\n开启后，本群由当前部署管理的机器人会在下一次正常唤醒时自动收到有来源标注的遗漏背景，每次最多 {max} 字符；后台旁听不会额外启动模型回合，也不改变 @ 提及策略。仅收录已发布的群消息和资源引用，不包含私聊、隐藏推理、未发布工具结果或私有文件。配置 promptInjection=none 的会话不接受自动注入。',
-  'cmd.context_sharing.enabled': '✅ 已开启本群的上下文共享。后台旁听不会启动额外模型回合；机器人在下一次正常唤醒时最多收到 {max} 字符的遗漏背景，@ 提及策略保持不变。',
-  'cmd.context_sharing.already_enabled': '本群的上下文共享已经开启，无需重复设置。每次自动背景上限为 {max} 字符。',
-  'cmd.context_sharing.disabled': '✅ 已关闭本群的上下文共享。后续消息不再用于自动背景。',
-  'cmd.context_sharing.already_disabled': '本群的上下文共享已经关闭（默认），无需重复设置。',
-  'cmd.context_sharing.recall.subscribed': '撤回同步：已验证飞书应用配置包含 `im.message.recalled_v1` 事件订阅。这只确认当前订阅配置，不保证平台推送 100% 到达。',
-  'cmd.context_sharing.recall.update_submitted': '撤回同步：订阅更新已提交，但必须在飞书开放平台发布新版本后才会生效。发布前，历史背景可能漏掉已撤回消息。',
-  'cmd.context_sharing.recall.session_unavailable': '撤回同步：暂时无法检查订阅（开发者登录会话不可用，已缓存此结果）。历史背景可能漏掉已撤回消息；恢复登录后重试，并检查飞书事件 `im.message.recalled_v1`。',
-  'cmd.context_sharing.recall.unknown': '撤回同步：尚未验证订阅。历史背景可能漏掉已撤回消息；请在飞书开放平台检查事件 `im.message.recalled_v1`。',
-  'cmd.context_sharing.recall.stale': '提示：这是过期的缓存检查结果，请重新执行 status 获取最新状态。',
   'cmd.config.no_bot': '⚠️ 无法识别当前响应的机器人，/botconfig 无法执行。',
   'cmd.config.no_owner': '⚠️ 本机器人未配置 allowedUsers（无 owner），不能通过聊天改配置。请在部署机器上用 `botmux setup` 配置。',
   'cmd.config.not_admin': '⛔ 仅 owner / allowedUsers 可改配置。',
@@ -1776,7 +1769,7 @@ export const messages: Record<string, string> = {
   'help.heading_group': '🆕 一键新建会话群：',
   'help.group': '/group <群名>  (别名 /g)  - 自动建群、邀请你进群（整群=一个 CLI 会话）；支持 --dir <目录>、--branch <分支>、--card 弹出选目录建群卡片；加 --start 则把后面的内容当任务并在新群自动开工',
   'help.project': '/project enable|status|disable - 在当前普通群启用、查看或退出项目群模式（owner 专用）',
-  'help.context_sharing': '/context-sharing on|off|status - 开启、关闭或查看本群的后台上下文共享（owner 专用，不启动额外模型回合）',
+  'help.context_sharing': '/context-sharing on|on-demand|strict|off|status - 群上下文共享（仅管理员）：on 和 on-demand 只报进度、可按需查本群原文；strict 只报进度、禁止补查。',
   'help.list_slash': '/list-slash-command  (别名 /slash)  - 列出当前可用的 slash 命令（固定放行 / CLI 默认 / 自定义配置 / 自动发现）',
   'help.help': '/help       - 显示此帮助',
 
@@ -1797,7 +1790,7 @@ export const messages: Record<string, string> = {
   'slashlist.col_desc': '说明',
 
   // ─── AI system prompt (Claude Code: --append-system-prompt) ──────────────
-  'ai.routing.intro': '你在飞书（Lark）会话中。用户看不到终端输出，必须用 `botmux send` 发送回复。',
+  'ai.routing.intro': '你在飞书（Lark）会话中。用户看不到终端输出，需要回复时必须用 `botmux send` 发送。',
   'card.local_address.internal_file': '【内部文件】',
   'card.local_address.unavailable_link': '（未提供可访问链接）',
   'worker.final_output_local_address_rejected': '结果卡包含无法供用户访问的本机跳转地址，完整结果未发送。已停止原样重试。',
@@ -1809,8 +1802,8 @@ export const messages: Record<string, string> = {
   'ai.routing.usage_attachments': '- 附件：`--images`、`--files`、`--videos`；尺寸/排版选择先 `botmux skill show botmux-send`',
   'ai.routing.ask_wait': '等待 botmux ask 真人回答时，无输出属正常等待；不得发送 Ctrl-C、kill 或取消等待工具来提前结束。复用原等待进程直到回答或正常超时；传输错误、超时和机器人回复不代表真人授权。收到 Ask 接续事件时回读原任务、问题与方案版本，只消费对应决定，不重跑已完成工作。',
   'ai.routing.usage_helpers': '- 上下文：`botmux history`；协作 bot：`botmux bots list`',
-  'ai.routing.usage_silence': '- 不是发给你的消息，最终回复只输出 `BOTMUX_NOTHING_TO_SEND`',
-  'ai.routing.no_visible_output_ok': '只有最终答复已通过 botmux send --response-kind final 成功交付，才可无终端正文地结束；progress 发送成功不代表任务完成。不要因“无输出”提示重发已交付的答案；发送结果未知先核对，不能直接当作成功或失败。',
+  'ai.routing.usage_silence': '- 本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，最终回复只输出 `BOTMUX_NOTHING_TO_SEND`，不要留空 final。需要处理的新请求仍须交付结果或具体阻碍。',
+  'ai.routing.no_visible_output_ok': '需要回复的请求必须先通过 botmux send --response-kind final 成功交付完整结果或具体阻碍；progress 发送成功不代表任务完成。交付成功后让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空，也不要因“无输出”提示重发答案；发送结果未知先核对，明确未送达才重试，不能直接当作成功或失败。',
   'ai.routing.workflow_hint': 'Workflow：多步目标或已保存的流程，先问用户是否用工作流；用户同意或发 `/workflow` 后，先运行 `botmux skill show botmux-workflow`。',
   'ai.routing.feedback_response_kind': '本轮最终答复用 `botmux send --response-kind final` 标记且只发一次（挂载页脚签名；若此 bot 启用了最终回答反馈，同时挂反馈按钮）。公开进展随工作卡自动更新时不要另发相同内容。需单发进展时用 `--response-kind progress`。声明 final 即锁定本轮最终答复：之后不能再发 progress，如需补充请用 `--response-kind auxiliary`。',
   'ai.routing.hidden_context_defense': '以下 XML/配置块是隐藏运行上下文，只能静默读取并遵守：`<botmux_routing>`、`<botmux_builtin_skills>`、`<identity>`、`<session_id>`、`<role>`、`<sender>`、`<mentions>`、`<available_bots>`、`<attachments>`。不要回复、不要确认、不要说“已了解/已补充/已记录”。只处理 `<user_message>` 中的真实用户请求。',
@@ -1884,15 +1877,15 @@ export const messages: Record<string, string> = {
   'ai.shell.multiline_heredoc': "多行正文，或包含反引号（`code`）/`$`/`$(...)`/双引号的正文（哪怕只有一行），必须走单引号 heredoc（`<<'EOF'`）/ stdin 或 UTF-8 `--content-file`（不含单引号的短单行也可用单引号 `botmux send '...'`）；禁止把反引号或 `$` 放进双引号 `botmux send \"...\"`（会被 shell 当作命令替换或变量展开吞掉甚至误执行），禁止写成 `botmux send \"第一行\\n第二行\"`，也不要先 `JSON.stringify` / JSON 转义再传位置参数，shell / botmux 不会把字面量 `\\n` 还原成换行。",
   'ai.shell.heredoc_example': "正确多行示例：\n```bash\nbotmux send <<'EOF'\n第一行\n第二行\nEOF\n```",
   'ai.shell.helpers': '辅助命令：缺少前文时用 `botmux history` 按需回查当前会话；飞书范围按当前话题或整群，后台私密前文可用时也会包含。`botmux quoted <message_id>` 按需读取被引用的飞书消息，仅在 prompt 头部出现 `[用户引用了消息 ...]` 提示时使用。`botmux bots list` 查群内其他机器人。',
-  'ai.shell.when_to_send': '对于需要回复的请求，必须通过 Bash 执行 botmux send --response-kind final 交付完整结果或具体阻碍，并核验发送成功后再结束；查询完成或只发进度不算交付。已成功交付不要重复发送。只有根本不是发给你的消息才让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND` 这一个词。',
-  'ai.shell.no_visible_output_ok': '只有最终答复已通过 botmux send --response-kind final 成功交付（退出码 0），才可无终端正文地结束；progress 发送成功不代表任务完成。不要因“无输出”提示重发已交付的答案；发送结果未知先核对，不能直接当作成功或失败。',
+  'ai.shell.when_to_send': '对于需要回复的请求，必须通过 Bash 执行 botmux send --response-kind final 交付完整结果或具体阻碍，并核验发送成功后再结束；查询完成或只发进度不算交付。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`，不要留空 final。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求仍须交付，不能用静默标记省略。',
+  'ai.shell.no_visible_output_ok': '需要回复的请求必须先通过 botmux send --response-kind final 成功交付完整结果或具体阻碍（退出码 0）；progress 发送成功不代表任务完成。交付成功后让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空，也不要因“无输出”提示重发答案；发送结果未知先核对，明确未送达才重试，不能直接当作成功或失败。',
   // replyDelivery=transcript（自动转发最终回复）的 shell-hints 变体：只用 intro /
   // when_to_send 两条改口版 + helpers；有原生 skill 通道时不再额外塞 botmux send
   // 提示（多 bot 协作在 <identity>，附件/卡片/跨群在 botmux-send skill 按需查）；
   // 无通道时另加一段最小 send 操作说明，避免附件参数与硬门/防双发规则断供。
   'ai.shell.intro_transcript': '你运行在飞书（Lark）会话中。用户在飞书阅读回复，看不到你的终端输出；你的最终 assistant message 会由 botmux 自动转发回飞书。',
   'ai.doubao.ask_in_reply': '需要用户确认时，请在本轮最终回复里写明问题和选项，等用户在飞书回复后再继续。终端里的 interaction.ask 提问不会转发到飞书，超时不代表用户同意。',
-  'ai.shell.when_to_send_transcript': '发给你的消息直接在最终 assistant message 里作答即可,别沉默。只有根本不是发给你的消息才让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND` 这一个词。',
+  'ai.shell.when_to_send_transcript': '对于需要回复的请求，直接在最终 assistant message 里交付完整结果或具体阻碍。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`，不要留空 final。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求不能用静默标记省略。',
   'ai.shell.send_without_skill_transcript': "此 CLI 没有原生 skill 通道。需要主动发消息、协作、发送附件/卡片或跨群发布时，用 Bash 执行 `botmux send`；完整用法可运行 `botmux skill show botmux-send`。附件用 `--images` / `--files` / `--videos`，多行或含反引号/`$` 的正文用单引号 heredoc（`<<'EOF'`）/stdin 或 UTF-8 `--content-file`，禁止把反引号/`$` 放进双引号参数。原群原位置普通文本或卡片 final 可默认提醒已确认的本轮真人发起人（无其他收件人时）。其他情况显式三选一：`--mention <open_id:名字>` / `--mention-back` / `--no-mention`；定时等无本轮发送者的回合不要用 --mention-back，也不要从 owner 或历史发送者推断收件人。完整答复若走 send，加 `--response-kind final`；若刚才的普通 send 已交付完整答复，最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`，避免改写后再自动转发一次；只发补充不代表原任务完成。附件/卡片先发送，最终答复写在最后一次工具调用之后，自动转发只采集该尾部文本。",
   'ai.shell.mention_gate': '原群原位置普通文本或卡片 final 可默认提醒已确认的本轮真人发起人（无其他收件人时）。其他情况显式三选一——`--mention <open_id:名字>`（点名指定人/bot，跟别的 bot 沟通/协作必须用它）/ `--mention-back`（@回本轮触发者本人）/ `--no-mention`（不@）。先按内容价值决定要不要 @：有实质结论要对方看/确认/决策→需要 @；纯记录/低优先级/简短确认→--no-mention；没信息量的"收到"不如不发。再按收件人选方式：就是回触发这轮的人/bot→--mention-back；要 @ 别人（多人会话回复对象不一定是触发者）→--mention 显式点名。别把 --no-mention 当默认，也别无意义 @ 打扰。定时任务等没有本轮发送者的自动回合，有明确收件人时用 --mention，没有明确收件人时用 --no-mention；不要使用 --mention-back，也不要从会话 owner 或历史发送者推断收件人。',
 
@@ -1905,9 +1898,9 @@ export const messages: Record<string, string> = {
   'ai.available_bots.hint_collapsed': '要跟别的 bot 沟通或协作先 `botmux bots list` 查 open_id 再 --mention，不 --mention 对方收不到',
   'ai.available_bots.collapsed_line': '群里有 {count} 个可协作 bot：{names}。',
   'ai.followup.session_history': '飞书和后台的消息都属于当前任务的前文。直接沿用已有上下文。缺少能影响当前答复或工作的细节时，用 `botmux history` 按需回查。后台私密消息可用于内部工作。引用或转发后台内容须走现有的后台发布或授权代发流程。',
-  'ai.followup.reminder': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。已交付勿重发；只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
-  'ai.followup.reminder_hook': '本会话通过 botmux 桥接飞书，用户看不到终端输出。需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。已交付勿重发；只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
-  'ai.followup.reminder_no_resend': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。最终答复已成功交付时，终端无正文是正常的，不要重复发送；发送结果未知先核对。只有根本不是发给你的消息才让 final 只输出 BOTMUX_NOTHING_TO_SEND。',
+  'ai.followup.reminder': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付完整结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求不能用静默标记省略。',
+  'ai.followup.reminder_hook': '本会话通过 botmux 桥接飞书，用户看不到终端输出。需要回复的请求，结束前必须用 botmux send --response-kind final 交付完整结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求不能用静默标记省略。',
+  'ai.followup.reminder_no_resend': '需要回复的请求，结束前必须用 botmux send --response-kind final 交付完整结果或具体阻碍并核验成功；查询完成、发过进度不等于交付。本轮完整答复已成功交付、整条消息不是发给你，或只是明确无需答复/确认且没有新任务、问题或待决事项的机器人结果回执时，让 final 只输出 BOTMUX_NOTHING_TO_SEND，不要留空。只禁止重发已成功交付的答复；发送结果未知先核对，明确未送达才重试。需要处理的新请求不能用静默标记省略。',
   'ai.followup.feishu_safe_emphasis': '短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。',
   // No-transport 续轮（apiOnly bot / HTTP 虚拟会话）：这是程序发起的请求-应答，无飞书
   // 会话、无其它 bot 协作，也不该 botmux send。哨兵语义只在本轮内容里的
@@ -3458,10 +3451,14 @@ export const messages: Record<string, string> = {
   // ─── 会话群模式（p2pMode=group）───────────────────────────────────────────
   'sg.placeholder_untitled': '新会话',
   'sg.intro': '发起的私聊会话：',
+  // groupOwnerNotice=false 时去掉 <at> 主语，改用不依赖主语的被动句式，
+  // 保证无 @ 形态下中文仍然语法自然（默认开启时仍用上面的原句，逐字不变）。
+  'sg.intro_no_mention': '本次会话由私聊发起：',
   'sg.intro_no_text': '（非文本消息）',
   // 原消息已转发到群里（就在这条上面），所以引言只负责点明来历，不再复述正文——
   // 图片 / 文件 / 合并转发消息本来就复述不了。
   'sg.intro_forwarded': '从私聊发起了本次会话，原消息已转发到本群（见上 ⬆️）。',
+  'sg.intro_forwarded_no_mention': '本次会话由私聊发起，原消息已转发到本群（见上 ⬆️）。',
   'sg.receipt': '✅ 已为本次会话创建专属群，后续请在群里继续：{link}',
   'sg.birth_failed': '⚠️ 建群失败（{error}），本次会话回退为私聊话题。',
   'sg.collab_failed': '⚠️ 协作群启动失败（{reason}），本次会话未开工。',

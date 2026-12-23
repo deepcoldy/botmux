@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import MarkdownIt from 'markdown-it';
 import {
+  isFinalOnlyOrigin,
   isGlobalRouterSurface,
   normalizeCardMarkdown,
   normalizeSuperAgentConfig,
@@ -59,6 +60,27 @@ describe('superagent model & config normalization', () => {
     });
     expect(normalizeSuperAgentConfig({ enabled: true, routerSessionMode: 'invalid' }).ok).toBe(false);
     expect(normalizeSuperAgentConfig({ enabled: true, routerHomeChatId: 'bad_chat' }).ok).toBe(false);
+  });
+
+  it('finalOnlyOriginChats 去重/trim、校验并在 normalize 返回白名单中往返保留', () => {
+    const res = normalizeSuperAgentConfig({
+      enabled: true,
+      finalOnlyOriginChats: [' oc_dm_owner ', 'oc_dm_owner', 'oc_other'],
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value?.finalOnlyOriginChats).toEqual(['oc_dm_owner', 'oc_other']);
+    expect(isFinalOnlyOrigin(res.value ?? undefined, 'oc_dm_owner')).toBe(true);
+    expect(isFinalOnlyOrigin(res.value ?? undefined, 'oc_other')).toBe(true);
+    expect(isFinalOnlyOrigin(res.value ?? undefined, 'oc_unlisted')).toBe(false);
+    expect(isFinalOnlyOrigin(undefined, 'oc_dm_owner')).toBe(false);
+
+    // 往返归一化不丢字段（dashboard / bot-registry 都会走 normalize）。
+    const roundTrip = normalizeSuperAgentConfig(JSON.parse(JSON.stringify(res.value)));
+    expect(roundTrip.ok && roundTrip.value?.finalOnlyOriginChats).toEqual(['oc_dm_owner', 'oc_other']);
+
+    expect(normalizeSuperAgentConfig({ enabled: true, finalOnlyOriginChats: 'bad' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, finalOnlyOriginChats: ['not_a_chat'] }).ok).toBe(false);
   });
 
   it('支持 globalScope=all_chats 与 excludedChatIds，并拒绝非法 globalScope', () => {
@@ -176,6 +198,22 @@ describe('superagent model & config normalization', () => {
       groupName: '支付超时专项群',
       ticket: { ticketId: 'T-9', title: '排查支付超时', workerChatId: 'oc_new_9', workerThreadRoot: 'om_9' },
     })).toContain('新建跟进群：支付超时专项群 (oc_new_9)');
+    expect(formatSuperAgentResult('relay', {
+      internalCompletion: true,
+      globalChatId: 'oc_dm_owner',
+      ticket: { ticketId: 'T-9' },
+    })).toContain('已内部同步 T-9 给全局 Router oc_dm_owner');
+    expect(formatSuperAgentResult('relay', {
+      internalCompletion: true,
+      internalSyncPending: true,
+      globalMessageId: '',
+      ticket: { ticketId: 'T-9' },
+    })).toContain('已保留 T-9 的内部完成事件');
+    expect(formatSuperAgentResult('relay', {
+      lateAfterClose: true,
+      globalMessageId: '',
+      ticket: { ticketId: 'T-9' },
+    })).toContain('已人工关闭，迟到回传仅保留历史记录');
   });
 });
 

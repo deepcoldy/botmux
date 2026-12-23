@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { buildCanonicalFinalReplyCard } from "../src/im/lark/md-card.js";
+import { markGroupContextCardPurpose } from "../src/im/lark/group-context-card.js";
 import { replyFooterPresentation } from "../src/services/reply-card-render.js";
 import {
   clearReplyFooterSessionHome, guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply,
@@ -8,6 +9,8 @@ import {
 
 const card = buildCanonicalFinalReplyCard({ brand: "", markdown: "答复",
   presentation: replyFooterPresentation({ replyFooterSession: true }, "a1b2c3d4-rest", "接口改造") });
+const compactCard = buildCanonicalFinalReplyCard({ brand: "", markdown: "答复", executionDurationMs: 5000,
+  presentation: replyFooterPresentation({ replyFooterSession: true, replyFooterCompact: true }, "a1b2c3d4-rest", "接口改造") });
 const kept = (content: string) => content.includes("接口改造") && !content.includes("sid:");
 const stripped = (content: string) => !content.includes("接口改造") && content.includes("sid: a1b2c3d4");
 
@@ -36,6 +39,16 @@ describe("outbound reply-footer session name backstop", () => {
     expect(stripped(guardReplyFooterSessionName({ userOpenId: "ou_asker" }, card, "interactive"))).toBe(true);
     // 非卡片内容不动。
     expect(guardReplyFooterSessionName({ chatId: "oc_other" }, "接口改造", "text")).toBe("接口改造");
+  });
+
+  it("swaps the leading name of a compact footer everywhere outside the session chat", () => {
+    setReplyFooterSessionHome("oc_home", ["om_root"], "a1b2c3d4-rest");
+    for (const sent of [compactCard, markGroupContextCardPurpose(markGroupContextCardPurpose(compactCard, "message"), "turn-message")]) {
+      expect(guardReplyFooterSessionName({ chatId: "oc_home" }, sent, "interactive")).toBe(sent);
+      for (const away of [{ chatId: "oc_other" }, { messageId: "om_foreign" }, { userOpenId: "ou_asker" }]) {
+        expect(stripped(guardReplyFooterSessionName(away, sent, "interactive"))).toBe(true);
+      }
+    }
   });
 
   it("treats a message newly created in the session chat as home", () => {

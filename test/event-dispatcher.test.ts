@@ -9618,7 +9618,12 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         promptText: 'please answer',
         customPrompt: 'Answer briefly',
         personalSubstitute: true,
-        ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
+        ownerPolicy: {
+          personal: true,
+          transport: 'plugin',
+          personalOwner: { openId: 'ou_sub' },
+          ownerSendSignature: '— personal',
+        },
       }),
     }));
   });
@@ -9841,6 +9846,76 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
       substituteTrigger: undefined,
     }));
+  });
+
+  it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform',
+    };
+    const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
+    await capturedHandlers['im.message.receive_v1'](ordinary);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(ordinary, expect.objectContaining({ substituteTrigger: undefined }));
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    handlers.handleNewTopic.mockClear();
+    const explicit = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm',
+      content: JSON.stringify({ text: '/ai hello again' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](explicit);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+      MY_APP_ID, 'om_platform_dm', expect.stringContaining('暂不支持个人私聊'),
+    ]);
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, keywords: undefined },
+    { label: 'keyword miss', paused: false, keywords: ['urgent'] },
+  ])('personalSubstitute platform: denied explicit P2P stays out of ordinary Bot execution after $label', async ({ paused, keywords }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.paused = paused;
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform', ...(keywords ? { keywords } : {}),
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: `om_platform_denied_${paused}`,
+      content: JSON.stringify({ text: '/ai ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
+  });
+
+  it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: false, dmRequirePrefix: true, transport: 'platform',
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm_disabled',
+      content: JSON.stringify({ text: '/ai ordinary bot question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // With DM substitution off the explicit-prefix DM must fall through to the
+    // Bot's own private-chat route instead of being consumed by the unsupported
+    // platform-P2P notice.
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0]).toBe(event);
+    const noticeCalls = mockReplyMessage.mock.calls.filter(call => String(call[2] ?? '').includes('暂不支持个人私聊'));
+    expect(noticeCalls).toHaveLength(0);
   });
 
   for (const chatMode of ['group', 'topic'] as const) {
@@ -19121,13 +19196,15 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await realRm(gcDataDir, { recursive: true, force: true });
   });
 
-  it('只与另一 bot 讨论和更正，随后本 bot 的唯一一次激活自动收到完整来源链', async () => {
+  it('旧群升级后只在被提及时激活，终端和 Codex 都不注入旁听正文', async () => {
     const chatId = 'oc_group_context_acceptance';
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always' });
     mockReadFileSync.mockImplementation((path: unknown) => String(path).endsWith('group-context-settings.json')
       ? JSON.stringify({ schemaVersion: 1, configs: { [chatId]: { enabled: true, mode: 'history', maxContextChars: 8000, retentionDays: 30, maxMessages: 10000 } } })
       : '[]');
-    await realMkdir(pathJoin(gcDataDir, 'group-context-delivery'), { recursive: true });
+    await realMkdir(pathJoin(gcDataDir, 'group-context-progress'), { recursive: true });
+    const { getGroupContextSettings } = await import('../src/services/group-context-settings-store.js');
+    setGroupContextSettingsResolver(getGroupContextSettings);
     const now = Date.now();
     const otherMention = [{ key: '@_peer', name: 'Peer', id: { open_id: OTHER_BOT_OPEN_ID } }];
     for (const [messageId, text, offset] of [
@@ -19147,6 +19224,7 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
 
+    expect(listGroupContextMessages(MY_APP_ID, chatId).messages).toHaveLength(0);
     const { prepareGroupContextForTurn } = await import('../src/services/group-context-runtime.js');
     const { buildNewTopicCliInput } = await import('../src/core/session-manager.js');
     let input: ReturnType<typeof buildNewTopicCliInput> | undefined;
@@ -19160,11 +19238,11 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await capturedHandlers['im.message.receive_v1'](trigger);
     await vi.waitFor(() => expect(input).toBeDefined());
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
-    expect(input!.content).toContain('取消蒸汽火车，保留瀑布');
-    expect(input!.content).toContain('同行建议');
-    expect(input!.content).toContain('sender_type="bot"');
+    expect(input!.content).toMatch(/<shared_group_context>[^<]*未核实[^<]*按需[^<]*本群原文/);
+    expect(input!.content).not.toMatch(/<shared_group_context>[^<]*(?:--view index|--no-download)/);
+    expect(input!.content).not.toMatch(/蒸汽火车|同行建议/);
     expect(input!.codexAppInput?.text).toBe('最终方案');
-    expect(JSON.stringify(input!.codexAppInput?.additionalContext)).toContain('取消蒸汽火车');
+    expect(JSON.stringify(input!.codexAppInput?.additionalContext)).not.toMatch(/蒸汽火车|同行建议/);
   });
 
   it('没 @ 本 bot 的群消息：进共享记录（唤醒与否仍由原路由决定，本钩子不参与）', async () => {

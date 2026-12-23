@@ -73,6 +73,21 @@ function parseBackendVariants(metadata: unknown): DebugModelCapabilities['backen
   return out.standard || out.max ? out : undefined;
 }
 
+const MODEL_NAME_PHRASE_MARKER = /[ ·•\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/**
+ * TraeX uses `config_name` for both custom-model labels and standard-catalog
+ * routing aliases. Promote only an unmistakably phrase-like custom name over a
+ * machine-like slug; standard aliases such as `gpt-6.2-astra-ap` must not
+ * replace the product-facing `GPT-6.2-Astra` slug in pickers.
+ */
+function preferredConfigNameLabel(slug: string, value: unknown): string {
+  const configName = typeof value === 'string' ? value.trim() : '';
+  if (!configName || configName === slug) return '';
+  return MODEL_NAME_PHRASE_MARKER.test(configName) && !MODEL_NAME_PHRASE_MARKER.test(slug)
+    ? configName : '';
+}
+
 export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] {
   let parsed: unknown;
   try {
@@ -88,6 +103,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     if (typeof entry !== 'object' || entry === null) continue;
     const record = entry as {
       slug?: unknown;
+      config_name?: unknown;
       visibility?: unknown;
       service_tiers?: unknown;
       supported_reasoning_levels?: unknown;
@@ -99,6 +115,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     const visibility = record.visibility;
     if (typeof slug !== 'string' || slug.length === 0) continue;
     if (visibility !== 'list') continue;
+    const displayName = preferredConfigNameLabel(slug, record.config_name);
     const serviceTiers = Array.isArray(record.service_tiers)
       ? record.service_tiers
         .map(tier => (typeof tier === 'object' && tier !== null
@@ -131,6 +148,7 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
     const backendVariants = parseBackendVariants(record.business_metadata);
     capabilities.push({
       slug,
+      ...(displayName && displayName !== slug ? { displayName } : {}),
       serviceTiers,
       ...(contextWindow ? { contextWindow } : {}),
       ...(contextVariants.length ? { contextVariants } : {}),
