@@ -232,6 +232,27 @@ export function decideOrdinaryImRejectionAction(
     : 'default';
 }
 
+/** Beyond-submission phases that only a native/structured receipt advances to. */
+const ORDINARY_IM_CONSUMED_PHASES: ReadonlySet<ExecutionPhase> = new Set([
+  'accepted',
+  'running',
+  'waiting_input',
+  'blocked',
+]);
+
+/** Whether this persisted row alone proves ordinary-IM input consumption.
+ * Failed/cancelled boundaries can precede submission even when the worker
+ * labels them native_terminal. Their earlier native-consumption receipts are
+ * settled separately; only native success is terminal ingestion proof. */
+export function isOrdinaryImExecutionConsumed(execution?: {
+  phase?: ExecutionPhase;
+  terminal?: { evidence?: string };
+}): boolean {
+  if (!execution?.phase) return false;
+  if (ORDINARY_IM_CONSUMED_PHASES.has(execution.phase)) return true;
+  return execution.phase === 'succeeded' && execution.terminal?.evidence === 'native_terminal';
+}
+
 export function decideCodexAppSettlementActivationToken(input: {
   queuedActivationPending: boolean;
   queuedActivationToken?: string;

@@ -321,7 +321,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
 
   it('re-queued in-flight inputs are reported only on an outage card, never as a message', async () => {
     const [{ ds, worker }, other] = sessions;
-    const requeued = { type: 'inflight_requeued', count: 1, message: '中断时还没处理完的 1 条消息已重新提交给 Codex。' };
+    const requeued = { type: 'inflight_requeued', count: 1, message: '中断时还没处理完的 1 条消息已移入 Codex 的恢复队列，仍需核对是否可提交。' };
     // Ordinary restart (no outage): nothing is posted.
     other!.worker.emit('message', requeued);
     await flush();
@@ -334,7 +334,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
     worker.emit('message', {
       type: 'restart_result', attemptId: restartsOf(worker)[0].attemptId, status: 'succeeded', category: 'prompt_ready',
     });
-    await waitFor(() => vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes('已重新提交给 Codex')), 'requeue note in card');
+    await waitFor(() => vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes('恢复队列')), 'requeue note in card');
     expect(repliesTo(ds.session.sessionId)).toHaveLength(1);
     expect(textReplies()).toEqual([]);
   });
