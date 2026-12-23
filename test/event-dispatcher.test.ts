@@ -19163,7 +19163,8 @@ describe('im.message.receive_v1 — 群聊上下文静默旁听（不改唤醒�
     await capturedHandlers['im.message.receive_v1'](trigger);
     await vi.waitFor(() => expect(input).toBeDefined());
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
-    expect(input!.content).toContain('botmux history');
+    expect(input!.content).toMatch(/<shared_group_context>[^<]*未核实[^<]*按需[^<]*本群原文/);
+    expect(input!.content).not.toMatch(/<shared_group_context>[^<]*(?:--view index|--no-download)/);
     expect(input!.content).not.toMatch(/蒸汽火车|同行建议/);
     expect(input!.codexAppInput?.text).toBe('最终方案');
     expect(JSON.stringify(input!.codexAppInput?.additionalContext)).not.toMatch(/蒸汽火车|同行建议/);

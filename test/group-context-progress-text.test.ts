@@ -2,19 +2,21 @@ import { describe, expect, it } from 'vitest';
 import { formatEarliest, progressHintText, progressUnverifiedFallback } from '../src/services/group-context-progress-text.js';
 
 describe('progress hint localization', () => {
-  it('only advertises lookup commands when allowed, even with no baseline or no new messages', () => {
+  it('keeps lookup guidance short and policy-aware in both locales, including unverified counts', () => {
     for (const locale of ['zh', 'en'] as const) {
       for (const verified of [true, false]) {
-        const options = { topic: true, verified, total: 0, locale };
-        expect(progressHintText('app', options)).not.toContain('botmux history');
+        const options = { topic: true, verified, total: 2, earliest: 1_800_000_000_000, locale };
+        expect(progressHintText('app', options)).toMatch(/禁止|disabled/);
         const hint = progressHintText('app', { ...options, allowHistoryLookup: true });
-        expect(hint).toContain('botmux history --scope session --view index');
-        expect(hint).toContain('botmux quoted');
+        expect(hint).toMatch(locale === 'zh' ? /按需.*本群原文/ : /group.*messages if needed/i);
+        expect(hint).not.toMatch(/botmux|--view|--no-download/);
+        expect(hint.length).toBeLessThan(locale === 'zh' ? 65 : 130);
         expect(hint).not.toContain('\n');
       }
     }
-    expect(progressUnverifiedFallback('app', true)).toContain('--no-download');
-    expect(progressUnverifiedFallback('app')).not.toContain('--no-download');
+    expect(progressUnverifiedFallback('app', true)).toMatch(/按需|if needed/);
+    expect(progressUnverifiedFallback('app', true)).not.toMatch(/botmux|--view|--no-download/);
+    expect(progressUnverifiedFallback('app')).toMatch(/禁止|disabled/);
   });
 
   it('renders the verified count and date/time with an explicit offset in both locales', () => {

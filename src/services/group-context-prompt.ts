@@ -128,10 +128,11 @@ function extractContextAttachmentPaths(text: string | undefined): string[] {
   return [...text.matchAll(CONTEXT_ATTACHMENT_PATH_IN_TEXT)].map(match => match[0]);
 }
 
-function discardQueuedHistory(payload: GroupContextDispatchPayload, sessionId: string, turnId: string, dataDir?: string, fallback?: string): void {
+function discardQueuedHistory(payload: GroupContextDispatchPayload, sessionId: string, turnId: string, dataDir?: string,
+  fallback?: string, verifiedEmpty = false): void {
   const previousPtyText = payload.content;
-  const strip = (text: string) => text.replace(/<shared_group_context trust="untrusted"[^>]*>[\s\S]*?<\/shared_group_context>/g, '')
-    .replace(/<shared_group_context>[^<]*<\/shared_group_context>/g, block => fallback ?? block);
+  const strip = (text: string, unwrapped = false) => text.replace(/<shared_group_context trust="untrusted"[^>]*>[\s\S]*?<\/shared_group_context>/g, '')
+    .replace(/<shared_group_context>[^<]*<\/shared_group_context>/g, block => verifiedEmpty && !unwrapped ? '' : fallback ?? block);
   const paths = new Set([
     ...(payload.localImages ?? []), ...(payload.attachments ?? []).map(item => item.path),
     ...(payload.codexAppInput?.localImages ?? []).map(item => item.path),
@@ -140,8 +141,8 @@ function discardQueuedHistory(payload: GroupContextDispatchPayload, sessionId: s
     ...extractContextAttachmentPaths(payload.content),
     ...extractContextAttachmentPaths(JSON.stringify(payload.codexAppInput?.additionalContext ?? {})),
   ].filter(path => /[/\\]context-[a-f0-9]{20}(?:\.[\w.]+)?$/.test(path)));
-  const clean = (text: string) => stripAllContextAttachmentLines(
-    paths.size ? stripAttachmentReferences(strip(text), [...paths]) : strip(text),
+  const clean = (text: string, unwrapped = false) => stripAllContextAttachmentLines(
+    paths.size ? stripAttachmentReferences(strip(text, unwrapped), [...paths]) : strip(text, unwrapped),
   );
   const context = payload.codexAppInput?.additionalContext;
   if (context) {
@@ -158,7 +159,7 @@ function discardQueuedHistory(payload: GroupContextDispatchPayload, sessionId: s
   // builder), so clean the tail as well as the prefix.
   const userStart = previousPtyText.indexOf('<user_message>');
   if (userStart < 0) {
-    payload.content = clean(previousPtyText);
+    payload.content = clean(previousPtyText, true);
   } else {
     const closeTag = '</user_message>';
     const userEnd = previousPtyText.indexOf(closeTag, userStart);
@@ -203,8 +204,8 @@ export function commitGroupContextDispatchIntoPayload(payload: GroupContextDispa
     }
     const prepared = readPreparedGroupContext(appId, chatId, turnId, dataDir, input.epoch);
     discardQueuedHistory(payload, input.sessionId, turnId, dataDir,
-      prepared?.progress ? undefined : progressUnverifiedFallback(appId, policy === 'on-demand'));
-    if (!prepared?.progress) return undefined;
+      prepared?.progress ? undefined : progressUnverifiedFallback(appId, policy === 'on-demand'), prepared?.progress?.verifiedEmpty);
+    if (!prepared?.progress || prepared.progress.verifiedEmpty) return undefined;
     const bound = readGroupContextDeliveryBinding(appId, chatId, turnId, dataDir, input.epoch);
     const binding = bound && bound.sessionId === input.sessionId ? bound : { appId, chatId, turnId, sessionId: input.sessionId, epoch: input.epoch,
       ...(input.workerGeneration !== undefined ? { workerGeneration: input.workerGeneration } : {}) };
@@ -321,7 +322,7 @@ export function groupContextForPrompt(input: {
         // binding's receipt. Still deliver the frozen background conservatively.
         logger.warn(`[group-context] delivery binding unavailable: ${error instanceof Error ? error.message : String(error)}`);
       }
-      return dispatchView(prepared);
+      return prepared.progress.verifiedEmpty ? undefined : dispatchView(prepared);
     }
   } catch { /* Keep the current task usable but make missing context explicit. */ }
   return {

@@ -736,6 +736,12 @@ export function readGroupContextDeliveryBinding(appId: string, chatId: string, t
   }
 }
 
+function confirmPreparedProgress(dataDir: string, input: GroupContextDeliveryBinding, prepared: PreparedGroupContext): void {
+  if (!prepared.progress) return;
+  const silent = prepared.progress.verifiedEmpty && !prepared.incomplete && prepared.body === '';
+  if (silent || prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
+}
+
 /** Call only after reliable evidence that this exact consumer turn completed.
  * Returns true for a matching confirmation, including an identical retry.
  * Missing, corrupt, expired or differently bound input fails closed. */
@@ -745,14 +751,14 @@ export function confirmGroupContextDelivery(input: GroupContextDeliveryBinding, 
     return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return false;
-      decodeRow(row);
+      const prepared = decodeRow(row);
       if (!bindingMatches(row, input)) return false;
+      if (prepared.progress?.verifiedEmpty && !validInteger(input.workerGeneration, 1)) return false;
       if (row.confirmed_at === null) {
         db.prepare(`UPDATE prepared_contexts SET confirmed_at = ?
           WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?`)
           .run(now, input.appId, input.chatId, input.turnId, row.snapshot_epoch, input.sessionId, input.epoch);
-        const prepared = decodeRow(row);
-        if (prepared.progress && prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
+        confirmPreparedProgress(dataDir, input, prepared);
         // Repeated coverage of an already consumed input is idempotent.
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
       }
@@ -790,7 +796,7 @@ export function confirmGroupContextNativeInput(
             input.sessionId, input.epoch, input.workerGeneration);
         if (Number(result.changes) !== 1) return false;
         const prepared = decodeRow(row);
-        if (prepared.progress && prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
+        confirmPreparedProgress(dataDir, input, prepared);
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
       }
       return true;

@@ -16,6 +16,7 @@ export interface ProgressCursor {
 export interface ProgressSnapshot {
   generation: string;
   advance: boolean;
+  verifiedEmpty?: true;
   scope: string;
   base: ProgressCursor | null;
   time: number;

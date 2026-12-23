@@ -245,18 +245,19 @@ export async function prepareGroupContextForTurn(request: GroupContextTurnReques
   const saved = saveGroupCount(dataDir, key, generation, generationSeq, base, { id: turnId, time: createTime }, count);
   if (!saved) return undefined;
   const verified = Boolean(count);
-  const hint = progressHintText(appId, {
+  const verifiedEmpty = count?.total === 0;
+  const body = verifiedEmpty ? '' : `<shared_group_context>${progressHintText(appId, {
     topic,
     allowHistoryLookup: current.allowHistoryLookup,
     verified,
     total: count?.total ?? 0,
     earliest: count?.earliest ?? null,
     cachedTotal: previous?.total ?? undefined,
-  });
-  return writePreparedGroupContext({ appId, chatId, turnId, createdAt: Date.now(), epoch,
-    body: `<shared_group_context>${hint}</shared_group_context>`,
+  })}</shared_group_context>`;
+  return writePreparedGroupContext({ appId, chatId, turnId, createdAt: Date.now(), epoch, body,
     includedSeqs: [], throughSeq: 0, incomplete: !verified,
-    progress: { scope, base, time: createTime, generation, advance: !base || !!count },
+    progress: { scope, base, time: createTime, generation, advance: !base || !!count,
+      ...(verifiedEmpty ? { verifiedEmpty: true } : {}) },
   }, dataDir);
 }
 
