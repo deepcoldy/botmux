@@ -1283,7 +1283,6 @@ import { startIssueOutboxPump } from './services/issue-outbox-pump.js';
 import type { CardActionData, CardHandlerDeps } from './im/lark/card-handler.js';
 import {
   parseWorkflowGrillTrigger,
-  buildWorkflowGrillPrompt,
   isLegacyTemplateCommand,
   LEGACY_TEMPLATE_RETIRED_MESSAGE,
   WORKFLOW_USAGE,
@@ -1427,6 +1426,8 @@ import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-se
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { evaluatePersonalSubstituteGate, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import {
+  buildPersonalBridgeWorkflowPrompt,
+  capPersonalBridgeExecutionText,
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
 } from './core/personal-substitute-inbound.js';
@@ -1528,7 +1529,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -9110,13 +9111,38 @@ async function submitQueuedMessage(
     message.messageId,
   );
   if (!isCurrent()) { rollbackReplyContext(); return false; }
+  // The awaits above (sender lookup, turn receipt, trusted-caller resolution)
+  // can cross a revocation. Re-check the human talk grant on the same predicate
+  // as the command handler immediately before IPC; a denial here is provably
+  // pre-dispatch, so the handler releases the reservation. Bot senders were
+  // authorized through evaluateBotTalk inside admission and are not re-judged
+  // by the human canTalk predicate.
+  if (message.senderType === 'user'
+    && !canTalk(ds.larkAppId, ds.chatId, message.senderId, undefined, message.senderUnionId, ds.chatType)) {
+    rollbackReplyContext();
+    return false;
+  }
   // Intentionally omit codexAppSteerable. The omission is frozen in the ledger
   // and carried across runner recovery; user-written text cannot enable it.
-  if (!sendWorkerInput(ds, input, message.messageId, {
-    notifyRejection: false,
-    ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
-    trustedCaller,
-  })) { rollbackReplyContext(); return false; }
+  // throwOnSendError lets a transport exception (which may have reached the
+  // worker) surface as an unknown outcome instead of a provable rejection: the
+  // command handler then keeps the durable reservation for recovery. The send
+  // layer has already rolled back its accepted dispatch ledger; roll back the
+  // outer reply/quote metadata too so a thrown handoff leaves no half state,
+  // then rethrow so quota settlement still treats the outcome as unknown.
+  let sent: boolean;
+  try {
+    sent = sendWorkerInput(ds, input, message.messageId, {
+      notifyRejection: false,
+      throwOnSendError: true,
+      ...(ds.chatType === 'p2p' && senderIsBot === false ? { deliveryPreview: text.slice(0, 80) } : {}),
+      trustedCaller,
+    });
+  } catch (error) {
+    rollbackReplyContext();
+    throw error;
+  }
+  if (!sent) { rollbackReplyContext(); return false; }
   ds.session.lastCallerOpenId = message.senderId;
   beginNewTurn(ds, text, message.messageId);
   rememberLastCliInput(ds, text, input, message.messageId);
@@ -9173,11 +9199,14 @@ const commandDeps: CommandHandlerDeps = {
         senderAppId: larkStampedBotSender ? message.senderAppId : undefined,
         promptContent: content,
         resolvePrompt,
-        ...(deferredQuota === 'codex-app-btw' ? { codexAppBtwQuota: true as const } : {}),
+        ...(deferredQuota === 'codex-app-btw' || deferredQuota === 'codex-app-queue' ? { codexAppBtwQuota: true as const } : {}),
       },
     );
   },
 };
+
+/** Test seam: drive the real command admission wiring for deferred quota modes. */
+export const __testOnly_commandAdmitTaskPrompt = commandDeps.admitTaskPrompt;
 
 /** Bind every reply produced by one slash-command invocation to the routing
  * decision already made for its inbound Lark message. Commands return before
@@ -31073,7 +31102,7 @@ async function runPassthroughCascade(args: {
           continue;
         }
         const sentAt = ds.cliReadyGeneration ?? 0;
-        deliverPassthroughToExistingSession(ds, item.cmd, item.content, anchor, larkAppId, {
+        deliverPassthroughToExistingSession(ds, item.cmd, capPersonalBridgeExecutionText(ctx, item.content), anchor, larkAppId, {
           messageId: parsed.messageId,
           replyRootId: args.replyRootId,
           senderOpenId: args.senderOpenId,
@@ -33052,8 +33081,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
     // Keep any paired forward seed as task context; `/t` only strips its own
     // routing prefix from the follow-up text.
-    content = composeForwardFollowupContent(forwardSeedContent, forceTopic.prompt);
-    parsed.content = forceTopic.prompt;
+    // Keep the full prompt in the command/classification lane. Only the copy
+    // that becomes pending/worker input is capped for personal-bridge ingress.
+    const forceTopicExecutionPrompt = capPersonalBridgeExecutionText(ctx, forceTopic.prompt);
+    content = composeForwardFollowupContent(forwardSeedContent, forceTopicExecutionPrompt);
+    parsed.content = forceTopicExecutionPrompt;
     cmdContent = forceTopic.prompt;
     logger.info(`[/t] Force-topic invocation: prompt="${forceTopic.prompt.substring(0, 60)}" (scope=${scope}, anchor=${anchor.substring(0, 12)}, repo=${topicSpec.workingDir ?? '-'}, model=${topicSpec.model ?? '-'}, effort=${topicSpec.reasoningEffort ?? '-'}, title=${topicSpec.title ? 'yes' : 'no'})`);
   }
@@ -33172,7 +33204,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       await sessionReply(anchor, WORKFLOW_USAGE, 'text', larkAppId);
       return;
     }
-    workflowGrillPrompt = buildWorkflowGrillPrompt(newTopicGrill.goal);
+    workflowGrillPrompt = buildPersonalBridgeWorkflowPrompt(ctx, newTopicGrill.goal);
     content = workflowGrillPrompt;
     // 保留原 cmdContent（"/workflow new …"）供 title/日志；/workflow 非注册命令，
     // 下面的 parseSlashCommandInvocation 会让它落到正常 spawn 路径。
@@ -34189,7 +34221,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           replyRootId,
           parsed,
           cmd,
-          commandContent,
+          commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId,
           substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
@@ -36258,7 +36290,7 @@ async function handleThreadReplyAdmittedInner(
       await sessionReply(anchor, WORKFLOW_USAGE, 'text', larkAppId);
       return;
     }
-    workflowPrompt = buildWorkflowGrillPrompt(threadGrill.goal);
+    workflowPrompt = buildPersonalBridgeWorkflowPrompt(ctx, threadGrill.goal);
   } else if (isLegacyTemplateCommand(cmdContent)) {
     await sessionReply(anchor, LEGACY_TEMPLATE_RETIRED_MESSAGE, 'text', larkAppId);
     return;
@@ -39116,7 +39148,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           replyRootId,
           parsed,
           cmd,
-          commandContent,
+          commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId: senderOpenId,
           substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
@@ -39181,7 +39213,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
-        deliverPassthroughToExistingSession(ds, cmd, commandContent, anchor, larkAppId, {
+        deliverPassthroughToExistingSession(ds, cmd, capPersonalBridgeExecutionText(ctx, commandContent), anchor, larkAppId, {
           messageId: parsed.messageId,
           sourceChatId: data?.message?.chat_id,
           replyRootId,
