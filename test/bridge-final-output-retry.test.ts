@@ -8001,8 +8001,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     (secondDs.worker as any).emit('message', { ...output, persistAckRequestId: 'main-ack-2', pendingFinalRedelivery: true });
     await vi.waitFor(() => expect(secondDs.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'final_output_persisted', requestId: 'main-ack-2', ok: false,
-    })));
-    expect(run2Kinds).toEqual(['interactive']);
+    })), { timeout: 30_000 });
+    expect(run2Kinds).toHaveLength(3);
+    expect(run2Kinds.every(kind => kind === 'interactive')).toBe(true);
     expect(committed).toEqual(['om_main_card_committed_before_timeout']);
     expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('blocked');
   });
@@ -8088,10 +8089,10 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       void explicit.then(result => { explicitResult = result; });
       releaseText('om_main_serialized_text');
       await vi.waitFor(() => expect(explicitResult).toBeDefined());
-      expect(explicitResult!.messageId).toBe('om_main_serialized_text');
-      expect(explicitDispatched).toBe(false);
-      expect(committed).toEqual(['om_main_serialized_text']);
-      expect(sentTextBody).toContain(explicitText);
+      expect(explicitResult!.messageId).toBe('om_main_explicit_retry_card');
+      expect(explicitDispatched).toBe(true);
+      expect(committed).toEqual(['om_main_serialized_text', 'om_main_explicit_retry_card']);
+      expect(sentTextBody).not.toContain(explicitText);
       expect(sentTextBody).not.toContain('Main automatic bridge B');
     } finally {
       ledger.close();

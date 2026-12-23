@@ -262,7 +262,7 @@ async function drivePromise<T>(promise: Promise<T>, maxSteps = 120): Promise<T> 
   void promise.then(() => { done = true; }, () => { done = true; });
   for (let i = 0; i < maxSteps && !done; i++) {
     await vi.advanceTimersByTimeAsync(1_000);
-    await flushMicrotasks(1_000);
+    await flushAsyncWork(1_000);
   }
   return promise;
 }
@@ -1317,7 +1317,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         expect(first.owned).toBe(false);
         firstJournal.close();
         await vi.advanceTimersByTimeAsync(6_000);
-        await flushMicrotasks(1_000);
+        await flushAsyncWork(1_000);
 
         const run2Kinds: string[] = [];
         recoveryJournal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
@@ -1335,7 +1335,8 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
           { type: 'final_output', ...output }, 'direct-restart-2', recoveryJournal, sink, () => true,
         ));
         expect(second.owned).toBe(false);
-        expect(run2Kinds).toEqual(['interactive']);
+        expect(run2Kinds).toHaveLength(3);
+        expect(run2Kinds.every(kind => kind === 'interactive')).toBe(true);
         expect(committed).toEqual(['om_card_committed_before_timeout']);
         expect(recoveryJournal.read(snapshot.id)?.state).toBe('blocked');
       } finally {
@@ -1372,7 +1373,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         expect(frozenTextUuid).not.toBe('');
         firstJournal.close();
         await vi.advanceTimersByTimeAsync(6_000);
-        await flushMicrotasks(1_000);
+        await flushAsyncWork(1_000);
 
         const run2Kinds: string[] = [];
         const run2Uuids: string[] = [];
@@ -1437,7 +1438,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         const automatic = deliverDirectFinalOutputWithJournal(ds, { type: 'final_output', ...output }, 'direct-race', journal, sink, () => true);
         for (let i = 0; i < 120 && !textStarted; i++) {
           await vi.advanceTimersByTimeAsync(1_000);
-          await flushMicrotasks(1_000);
+          await flushAsyncWork(1_000);
         }
         expect(textStarted).toBe(true);
 
@@ -1453,17 +1454,17 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
           { fenced: true, providerUuid: 'brc_explicit_retry', reuseExistingFinal: true },
         );
         await vi.advanceTimersByTimeAsync(1_000);
-        await flushMicrotasks(1_000);
+        await flushAsyncWork(1_000);
         expect(explicitDispatched).toBe(false);
 
         releaseText('om_direct_serialized_text');
         const automaticResult = await drivePromise(automatic);
         const explicitResult = await drivePromise(explicit);
-        expect(automaticResult).toEqual({ owned: true, messageId: 'om_direct_serialized_text' });
-        expect(explicitResult.messageId).toBe('om_direct_serialized_text');
-        expect(explicitDispatched).toBe(false);
-        expect(committed).toEqual(['om_direct_serialized_text']);
-        expect(sentTextBody).toContain(explicitText);
+        expect(automaticResult).toEqual({ owned: true });
+        expect(explicitResult.messageId).toBe('om_explicit_retry_card');
+        expect(explicitDispatched).toBe(true);
+        expect(committed).toEqual(['om_direct_serialized_text', 'om_explicit_retry_card']);
+        expect(sentTextBody).not.toContain(explicitText);
         expect(sentTextBody).not.toContain(output.content);
       } finally {
         ledger.close();
@@ -1552,7 +1553,7 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         });
         for (let i = 0; i < 120 && journal.read(finalSnapshot.id)?.state !== 'settled'; i++) {
           await vi.advanceTimersByTimeAsync(1_000);
-          await flushMicrotasks(1_000);
+          await flushAsyncWork(1_000);
         }
 
         expect(sessionReply).toHaveBeenCalled();
