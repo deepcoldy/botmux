@@ -154,6 +154,26 @@ describe('current-process start identity cache', () => {
     expect(readProcessStartIdentity(other)).toBe(raw);
   });
 
+  it('does not cache another process rendering captured across an ABA timezone toggle', () => {
+    onDarwinWithKernelBirth();
+    const other = process.pid + 1;
+    ps.output = `${rawLosAngeles}\n`;
+    ps.afterRead = () => {
+      host.timeZone = 'America/Los_Angeles';
+      host.timeZone = 'UTC0';
+      ps.afterRead = undefined;
+    };
+    // The first result still comes verbatim from the original ps path.
+    expect(readProcessStartIdentity(other)).toBe(rawLosAngeles);
+
+    // The zone is stably UTC again; a cached LA rendering would be wrong. The
+    // mismatched rendering must not be pinned, so the next read uses ps once more.
+    ps.output = `${raw}\n`;
+    expect(readProcessStartIdentity(other)).toBe(raw);
+    expect(readProcessStartIdentity(other)).toBe(raw);
+    expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ['the process became a zombie', () => { kernel.zombie = true; }],
     ['libproc is unavailable', () => { kernel.available = false; }],

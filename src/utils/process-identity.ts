@@ -231,6 +231,19 @@ function readDarwinKernelBirthInProcess(pid: number): string | undefined {
   }
 }
 
+/** True when a captured lstart rendering is exactly the kernel birth rendered
+ *  in the bracketed zone. Rejects an ABA zone toggle inside the ps window,
+ *  where the zone name matches on both sides but ps rendered in another zone. */
+function darwinRenderingMatchesBirth(value: string, birth: string, timeZone: string): boolean {
+  const dot = birth.indexOf('.');
+  if (dot <= 0) return false;
+  try {
+    return formatDarwinProcessLstart(BigInt(birth.slice(0, dot)), timeZone) === value;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Pollers re-read the same live process every second, and ps is a synchronous
  * spawn. Reuse the ps rendering while the kernel still reports the same
@@ -245,9 +258,13 @@ function readOtherDarwinProcessStartIdentity(pid: number, timeoutMs: number): st
   if (cached?.birth === birth && cached.timeZone === timeZone) return cached.value;
   otherDarwinStartIdentities.delete(pid);
   const value = readProcessStartIdentityUncached(pid, timeoutMs);
-  // The PID may have been recycled, or the host zone switched, while ps ran:
-  // keep only a value bracketed by the same kernel birth and zone.
-  if (value && readDarwinKernelBirthInProcess(pid) === birth && readPosixSystemTimeZone() === timeZone) {
+  // The PID may have been recycled, or the host zone switched (including an
+  // ABA toggle inside ps), while ps ran: keep only a rendering bracketed by
+  // the same kernel birth and zone and matching that zone's canonical format.
+  if (value
+    && readDarwinKernelBirthInProcess(pid) === birth
+    && readPosixSystemTimeZone() === timeZone
+    && darwinRenderingMatchesBirth(value, birth, timeZone)) {
     if (otherDarwinStartIdentities.size >= OTHER_DARWIN_START_IDENTITY_LIMIT) otherDarwinStartIdentities.clear();
     otherDarwinStartIdentities.set(pid, { birth, timeZone, value });
   }
