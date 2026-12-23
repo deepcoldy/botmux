@@ -466,6 +466,28 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     expect(texts()).toEqual(['kept:pending']);
     expect(texts(turn2)).toEqual(['kept:pending']);
   });
+
+  it('keeps a TaskUpdate completion from the prior turn when a later TodoWrite rewrites it completed', () => {
+    // A 先由 Task* 在本轮边界之前完成，之后 TodoWrite 整表重写又把 A 写成 completed；
+    // 完成时刻必须从 Task* 状态补回，不能被记成后一份快照的时间而算进本轮。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, todos(['A', 'pending']));
+    append(-7_000, taskUpdate('1', 'completed'));
+    append(1_000, todos(['A', 'completed'], ['B', 'pending']));
+    expect(texts(turn2)).toEqual(['B:pending']);
+    // 不带边界的整会话视图仍保留 A 的完成。
+    expect(texts()).toEqual(['A:completed', 'B:pending']);
+  });
+
+  it('ignores TaskUpdate for unknown ids so they cannot switch source away from a valid TodoWrite', () => {
+    append(-9_000, todos(['A', 'in_progress']));
+    append(-8_000, taskUpdate('999', 'deleted'));
+    expect(texts(turn2)).toEqual(['A:in_progress']);
+    append(-7_000, taskUpdate('998', 'in_progress'));
+    // 未知 ID 的更新不得新建空文本项，也不得让 Task* 来源以空清单覆盖有效快照。
+    expect(texts()).toEqual(['A:in_progress']);
+    expect(texts(turn2)).toEqual(['A:in_progress']);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {

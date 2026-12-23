@@ -264,17 +264,27 @@ export function newTodoFoldState(kind: TodoDialect): TodoFoldState {
   };
 }
 
-/** TodoWrite 每次重写整表：上一份里已完成的同名项沿用原完成时刻，新完成的记本条时间。 */
+/** TodoWrite 每次重写整表：上一份里已完成的同名项沿用原完成时刻，新完成的记本条时间。
+ *  若该完成实际先由 Task* 记录（同一任务跨来源，如 TaskUpdate 完成后又被 TodoWrite 重写），
+ *  从上一轮 Task 状态补回完成时刻，避免快照重写把上一轮的完成算进本轮。 */
 function snapshotCompletionTimes(state: TodoFoldState, snap: OpenTodos, atMs: number | undefined): Array<number | undefined> {
   const earlier = new Map<string, Array<number | undefined>>();
   state.latestSnapshot?.items.forEach((item, i) => {
     if (item.status !== 'completed') return;
     earlier.set(item.text, [...(earlier.get(item.text) ?? []), state.snapshotCompletedAtMs?.[i]]);
   });
+  const taskTimes = new Map<string, number[]>();
+  for (const task of state.claudeTasks?.tasks.values() ?? []) {
+    if (task.status !== 'completed' || task.completedAtMs === undefined) continue;
+    taskTimes.set(task.text, [...(taskTimes.get(task.text) ?? []), task.completedAtMs]);
+  }
   return snap.items.map(item => {
     if (item.status !== 'completed') return undefined;
     const times = earlier.get(item.text);
-    return times?.length ? times.shift() : atMs;
+    if (times?.length) return times.shift();
+    const fromTask = taskTimes.get(item.text);
+    if (fromTask?.length) return fromTask.shift();
+    return atMs;
   });
 }
 
@@ -378,30 +388,37 @@ function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
       } else if (name === 'taskupdate') {
         const id = taskIdString(block?.input?.taskId);
         const st = block?.input?.status;
-        if (id) {
-          ts.sawAnyTask = true;
-          mutated = true;
-          if (st === 'deleted') ts.tasks.delete(id);
-          else {
-            const norm = normalizeTodoStatus(st);
-            const cur = ts.tasks.get(id) ?? { status: 'pending' as TodoStatus, text: '' };
-            const newSubject = typeof block?.input?.subject === 'string' ? block.input.subject : cur.text;
-            const status = norm?.status ?? cur.status;
-            // 停止后又动了其中一步：那份清单接着做，同一次停止放弃的都算回来。
-            const { abandonedAtMs } = cur;
-            if (abandonedAtMs !== undefined) {
-              for (const task of ts.tasks.values()) if (task.abandonedAtMs === abandonedAtMs) delete task.abandonedAtMs;
-            }
-            const completedAtMs = status !== 'completed' ? undefined
-              : cur.status === 'completed' ? cur.completedAtMs : eventTimeMs(entry);
-            ts.tasks.set(id, {
-              status,
-              ...(completedAtMs !== undefined ? { completedAtMs } : {}),
-              ...(norm ? (norm.failed ? { failed: true as const } : {}) : (cur.failed ? { failed: true as const } : {})),
-              text: newSubject,
-            });
+        if (!id) continue;
+        if (st === 'deleted') {
+          // 只对确实存在的任务生效：未知 ID 的删除不能推进来源序号、把有效 TodoWrite 切到空 Task* 态。
+          if (ts.tasks.delete(id)) {
+            ts.sawAnyTask = true;
+            mutated = true;
           }
+          continue;
         }
+        const cur = ts.tasks.get(id);
+        // 未知 ID 的更新不新建空文本任务，也不成为 last-write-wins 的新来源
+        // （正常 transcript 里 TaskUpdate 必在 TaskCreate 的编号结果之后，缺任务只可能是残缺记录）。
+        if (!cur) continue;
+        ts.sawAnyTask = true;
+        mutated = true;
+        const norm = normalizeTodoStatus(st);
+        const newSubject = typeof block?.input?.subject === 'string' ? block.input.subject : cur.text;
+        const status = norm?.status ?? cur.status;
+        // 停止后又动了其中一步：那份清单接着做，同一次停止放弃的都算回来。
+        const { abandonedAtMs } = cur;
+        if (abandonedAtMs !== undefined) {
+          for (const task of ts.tasks.values()) if (task.abandonedAtMs === abandonedAtMs) delete task.abandonedAtMs;
+        }
+        const completedAtMs = status !== 'completed' ? undefined
+          : cur.status === 'completed' ? cur.completedAtMs : eventTimeMs(entry);
+        ts.tasks.set(id, {
+          status,
+          ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+          ...(norm ? (norm.failed ? { failed: true as const } : {}) : (cur.failed ? { failed: true as const } : {})),
+          text: newSubject,
+        });
       }
     } else if (block?.type === 'tool_result') {
       const forId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';

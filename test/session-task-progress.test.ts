@@ -925,6 +925,36 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     }
   });
 
+  it("keeps a resumed Agent whose new completion notice has no timestamp inside the current turn", () => {
+    // 第一代在本轮边界之前完成；本轮内 Agent 被恢复，随后收到一条没有时间戳的新完成通知。
+    // 恢复必须清掉上一代的 lastSettledAtMs，否则无时间戳的新完成沿用旧时刻，会被边界误隐藏。
+    const previous = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const sessionId = "01234567-89ab-4def-8123-456789abcdef";
+      const dir = join(root, ".claude", "projects", "-repo");
+      mkdirSync(dir, { recursive: true });
+      const at = (time: string) => `2026-12-04T${time}Z`;
+      const append = (...entries: unknown[]) =>
+        writeFileSync(join(dir, `${sessionId}.jsonl`), entries.map(entry => `${JSON.stringify(entry)}\n`).join(""), { flag: "a" });
+      append(
+        claudeLaunch("tu-agent", "Agent", at("00:00:00.000")),
+        claudeAsyncAck("tu-agent", "ag-1", at("00:00:01.000")),
+        claudeNotice({ agentId: "ag-1", timestamp: at("00:04:00.000"), result: "gen1" }),
+        claudeResume(at("00:05:00.000")),
+        claudeNotice({ agentId: "ag-1", timestamp: null, result: "gen2-new-result" }),
+      );
+      const turnStart = Date.parse(at("00:04:30.000"));
+      const children = readSessionTaskProgress({
+        cliId: "claude-code" as const, sessionId, cwd: "/repo", turnStartedAtMs: turnStart,
+      }).children.map(child => `${child.id}:${child.state}`);
+      expect(children).toContain("tu-agent:done");
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
   it("ignores api-request-blob copies in both the notification and async-ack directions", () => {
     const copiedLaunch = { ...claudeLaunch(), type: "api-request-blob" };
     expect(parseNativeSubagents([copiedLaunch], "claude")).toEqual([]);

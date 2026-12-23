@@ -378,6 +378,10 @@ function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
     item.state = 'running';
     item.generation = (item.generation ?? 1) + 1;
     item.generationStartedAtMs = eventTimeMs(entry) ?? item.lastSettledAtMs;
+    // 旧代际的完成时刻只属于上一轮：已移交 generationStartedAtMs 做代际/时间守卫，
+    // 这里清空。否则恢复后收到一条没有时间戳的新完成通知时，settle 不会刷新该时刻，
+    // 旧时刻会被本轮边界误判为「上一轮已结束」而把本轮新完成的子任务隐藏。
+    item.lastSettledAtMs = undefined;
   }
 }
 
