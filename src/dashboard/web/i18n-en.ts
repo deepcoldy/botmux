@@ -6806,7 +6806,7 @@ export const en: Record<keyof typeof zh, string> = {
   'roles.listenerPreviewButton': 'Preview',
   'listeners.preflightTitle': 'Text and image screening',
   'listeners.preflightEnabled': 'Enable screening',
-  'listeners.preflightHelp': 'Screen messages that match this group’s listener. Allowed messages start the agent with the listener prompt below. Direct @mentions follow the usual flow.',
+  'listeners.preflightHelp': 'Screen messages that match this group’s listener. Allowed messages start the agent with the listener prompt below. Direct @mentions follow the usual flow. If a Codex profile is selected, its model provider receives the text and images.',
   'listeners.preflightPrompt': 'Screening prompt',
   'listeners.preflightPlaceholder': 'Describe what to accept, when to ask for clarification, and what to skip.',
   'listeners.preflightPreview': 'Test one message',

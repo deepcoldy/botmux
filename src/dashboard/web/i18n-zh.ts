@@ -6812,7 +6812,7 @@ export const zh = {
   'roles.listenerPreviewButton': '预览',
   'listeners.preflightTitle': '启动前图文筛选',
   'listeners.preflightEnabled': '启用筛选',
-  'listeners.preflightHelp': '仅对本群命中监听规则的消息生效。放行后才按下方的监听提示词启动 Agent。直接 @ Bot 走原有流程。',
+  'listeners.preflightHelp': '仅对本群命中监听规则的消息生效。放行后才按下方的监听提示词启动 Agent。直接 @ Bot 走原有流程。如指定了 Codex profile，正文和图片会发给该配置的模型服务。',
   'listeners.preflightPrompt': '筛选 Prompt',
   'listeners.preflightPlaceholder': '填写受理条件、需要澄清的情况，以及应静默跳过的消息。',
   'listeners.preflightPreview': '试判一条',
