@@ -585,7 +585,7 @@ import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
-import { nativeFinalPublicationContent, outputDeliveryJournal, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
@@ -6137,8 +6137,8 @@ function deliverReadonlyTaskContinuationPending(
     }
   };
   const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-  const directSink = directJournal.sink(ds.session.sessionId, state.currentTurnId);
-  if (directSink?.kind === 'im') {
+  const directSink = directJournal.sink(ds.session.sessionId, state.logicalTurnId) ?? freezeOutputSink(ds, finalMessage);
+  if (directSink.kind === 'im') {
     void deliverDirectFinalOutputWithJournal(ds, finalMessage, tag(ds), directJournal, directSink, stillOwnsDelivery)
       .then(({ owned, messageId }) => onFinalDelivered(owned, messageId));
     return;
@@ -6169,15 +6169,15 @@ function deliverReadonlyTaskContinuationWarningPending(
     }
   };
   const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-  const directSink = directJournal.sink(ds.session.sessionId, state.logicalTurnId);
-  if (directSink?.kind === 'im') {
-    const warningMessage: Extract<WorkerToDaemon, { type: 'final_output' }> = {
-      type: 'final_output',
-      sessionId: ds.session.sessionId,
-      turnId: state.logicalTurnId,
-      content: readonlyTaskContinuationWarning(state),
-      lastUuid: `readonly-warning:${state.leaseId}`,
-    };
+  const warningMessage: Extract<WorkerToDaemon, { type: 'final_output' }> = {
+    type: 'final_output',
+    sessionId: ds.session.sessionId,
+    turnId: state.logicalTurnId,
+    content: readonlyTaskContinuationWarning(state),
+    lastUuid: `readonly-warning:${state.leaseId}`,
+  };
+  const directSink = directJournal.sink(ds.session.sessionId, state.logicalTurnId) ?? freezeOutputSink(ds, warningMessage);
+  if (directSink.kind === 'im') {
     void deliverDirectFinalOutputWithJournal(ds, warningMessage, tag(ds), directJournal, directSink, stillOwnsWarning)
       .then(({ owned, messageId }) => onWarningDelivered(owned, messageId));
     return;
@@ -21874,6 +21874,9 @@ function ordinaryImTurnIdsForWorker(worker: ChildProcess): Set<string> {
 }
 
 export function __testOnly_resetOrdinaryImDeliveries(): void {
+  directFinalOutputResetGeneration += 1;
+  universalOutputProcessors.clear();
+  __testOnly_closeOutputDeliveryJournals();
   for (const record of pendingOrdinaryImDeliveries.values()) {
     if (record.timer) clearTimeout(record.timer);
   }
@@ -34579,7 +34582,7 @@ function setupWorkerHandlers(
                       outputControl.record.sink.kind === 'im' ? outputControl.record.sink.context.target : preview.settledEntry.replyTarget)
                   : await (async () => {
                       const directJournal = journal ?? outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-                      const baseSink = directJournal.sink(ds.session.sessionId, finalOutputPolicyTurnId(msg));
+                      const baseSink = directJournal.sink(ds.session.sessionId, finalOutputPolicyTurnId(msg)) ?? freezeOutputSink(ds, msg);
                       if (baseSink?.kind === 'im') {
                         const sink = { ...baseSink, context: { ...baseSink.context, target: preview.settledEntry.replyTarget ?? baseSink.context.target } };
                         return (await deliverDirectFinalOutputWithJournal(ds, msg, t, directJournal, sink, ownsNativeDelivery)).owned;
@@ -34782,9 +34785,10 @@ function setupWorkerHandlers(
         }
         if (!outputControl) {
           const directJournal = journal ?? outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-          const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
-            ? directJournal.sink(ds.session.sessionId, policyTurnId) : undefined;
           const directFinalOutput = msg.sessionId ? finalOutput : { ...finalOutput, sessionId: ds.session.sessionId };
+          const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
+            ? directJournal.sink(ds.session.sessionId, policyTurnId) ?? freezeOutputSink(ds, directFinalOutput)
+            : undefined;
           if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, directFinalOutput)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
@@ -46357,6 +46361,8 @@ function finalOutputPersistAck(
  * The caller keeps its existing acknowledgement semantics through the mapped
  * result instead of invoking the unstructured delivery primitive directly.
  */
+let directFinalOutputResetGeneration = 0;
+
 async function deliverDirectFinalOutputWithJournal(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -46368,13 +46374,15 @@ async function deliverDirectFinalOutputWithJournal(
   let outcome: { owned: boolean; messageId?: string } = { owned: false };
   try {
     const normalized = msg.sessionId ? msg : { ...msg, sessionId: ds.session.sessionId };
+    const resetGeneration = directFinalOutputResetGeneration;
     const record = journal.accept(outputSnapshot(ds.larkAppId, normalized), sink);
     const coordinator = new OutputDeliveryCoordinator(journal);
     await coordinator.deliver(record, {
-      owns: isStillOwned,
+      owns: () => resetGeneration === directFinalOutputResetGeneration && isStillOwned(),
       process: (stored, control) => deliverFinalOutputWithOutputControl(
         ds, normalized, t, control,
         stored.sink.kind === 'im' ? stored.sink.context.target : sink.context.target,
+        { reconcileKnownFinal: true, allowSuppressedWithoutMessageId: true },
       ),
       settled: settled => { outcome = { owned: true, ...(settled.receipt?.messageId ? { messageId: settled.receipt.messageId } : {}) }; },
       rejected: () => { outcome = { owned: false }; },
@@ -46416,13 +46424,18 @@ function deliverFinalOutputWithShutdownDrain(
   }
 }
 
+/** Direct/V1 permanent rejections historically settle as suppressed without a
+ * provider message ID; keep that distinct from an unconfirmed delivery. */
+const DIRECT_FINAL_SUPPRESSED = 'output_delivery_suppressed';
+
 /** Acquire publication before the reply-card lock. Explicit CLI finals and
  * all automatic IM final producers therefore share one publication authority. */
 async function deliverFinalOutputWithOutputControl(
   ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>, t: string,
   control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
+  options?: { reconcileKnownFinal?: boolean; allowSuppressedWithoutMessageId?: boolean },
 ): Promise<OutputReceipt | undefined> {
-  const dispatch = async (): Promise<OutputReceipt | undefined> => {
+  const dispatch = async (recoveredFinalPublication = false, knownFinalMessageId?: string): Promise<OutputReceipt | undefined> => {
     const finish = beginFinalOutputDelivery(ds, msg.turnId);
     let frozenInitiator: ZeroPromptFinalInitiator | undefined;
     if (control.record.sink.kind === 'im' && sessionPromptInjection(ds) === 'none') {
@@ -46440,8 +46453,9 @@ async function deliverFinalOutputWithOutputControl(
         if (withdrawn) { reject(withdrawn); return; }
         resolve(ok ? { status: control.rejectedReason ? 'suppressed' : messageId || control.record.sink.kind === 'doc' ? 'delivered' : control.record.sink.kind === 'http' ? 'captured' : 'suppressed', ...(messageId ? { messageId } : {}), ...(control.rejectedReason ? { owner: `rejected:${control.rejectedReason}` } : {}) } : undefined);
       }, control.owns, target, undefined, frozenInitiator,
-        control.reusedPublication ? { omitImages: false, hadUncertainCardAttempt: true } : undefined,
-        undefined, control); }
+        { omitImages: false, ...(control.reusedPublication || recoveredFinalPublication ? { hadUncertainCardAttempt: true } : {}) },
+        undefined, control, undefined, undefined, undefined,
+        knownFinalMessageId ? { messageId: knownFinalMessageId } : undefined); }
       catch (error) { finish(); reject(error); }
     });
   };
@@ -46453,21 +46467,47 @@ async function deliverFinalOutputWithOutputControl(
     'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
       control.reusedPublication = execContext?.reusedPublication === true;
-      receipt = await dispatch();
-      if (!receipt?.messageId) throw new Error('output_publication_unconfirmed');
+      control.recoveredFinalPublication = execContext?.reusedPublication === true;
+      delete control.noSideEffectError;
+      receipt = await dispatch(control.recoveredFinalPublication);
+      if (!receipt?.messageId) {
+        if (control.rejectedReason && options?.allowSuppressedWithoutMessageId
+          && !control.recoveredFinalPublication) {
+          throw new Error(DIRECT_FINAL_SUPPRESSED);
+        }
+        if (control.recoveredFinalPublication && control.noSideEffectError !== undefined) {
+          throw control.noSideEffectError;
+        }
+        throw new Error('output_publication_unconfirmed');
+      }
       return receipt.messageId;
     }, { fenced: true, providerUuid: msg.codexAppSettlement ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50) : bridgeFinalOutputUuid(ds, msg), reuseExistingFinal: true,
       beforeDispatch: () => {
         if (!control.owns()) throw new Error('output_authority_changed');
         if (internalBridgeFinal) throw new OutputDeliveryTerminalError(INTERNAL_BRIDGE_FINAL_REJECTION);
       },
-      noSideEffect: error => error instanceof MessageWithdrawnError,
+      noSideEffect: error => error instanceof MessageWithdrawnError
+        || (control.recoveredFinalPublication === true && error === control.noSideEffectError)
+        || (options?.allowSuppressedWithoutMessageId === true && !control.recoveredFinalPublication
+          && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED),
     }).catch(error => {
       // The ledger preserves any earlier uncertain publication as FinalPublicationUnknownError.
+      if (options?.allowSuppressedWithoutMessageId && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED) {
+        return undefined;
+      }
       if (error instanceof MessageWithdrawnError) return undefined;
       throw error;
     }).finally(() => ledger.close());
-  if (!publication) return { status: 'suppressed', owner: 'rejected:message_withdrawn' };
+  if (!publication) {
+    return { status: 'suppressed', owner: control.rejectedReason ? `rejected:${control.rejectedReason}` : 'rejected:message_withdrawn' };
+  }
+  if (!receipt && options?.reconcileKnownFinal && publication.replayed) {
+    // Direct delivery historically completed unified/Oncall/dedupe
+    // acknowledgement even when the provider final already existed. Run that
+    // reconciliation with the known ID instead of skipping it behind the
+    // ledger replay fast-path; V2 keeps its existing settled-callback model.
+    receipt = await dispatch(false, publication.messageId);
+  }
   return receipt ?? { status: 'delivered', messageId: publication.messageId,
     ...(internalBridgeFinal ? { owner: REUSED_IM_FINAL_RECEIPT } : {}) };
 }
@@ -47342,6 +47382,7 @@ function deliverFinalOutput(
   frozenScheduledTurnId?: string,
   frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
   deliverySequence?: number,
+  knownFinalReceipt?: { messageId: string },
 ): void {
   const effortSequence = deliverySequence ?? ++nextReplyEffortDeliverySequence;
   if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
@@ -47434,7 +47475,7 @@ function deliverFinalOutput(
       setTimeout(() => deliverFinalOutput(
         ds, unresolvedMsg, t, next, onComplete, isStillOwned,
         frozenReplyTarget, frozenRenderSnapshot, frozenInitiator, imageFallback, handoff, outputControl,
-        scheduledTurnAuthority, remoteReply, effortSequence,
+        scheduledTurnAuthority, remoteReply, effortSequence, knownFinalReceipt,
       ), FINAL_OUTPUT_RETRY_BACKOFF_MS[next] ?? 0);
       return;
     }
@@ -48683,7 +48724,8 @@ function deliverFinalOutput(
         && !sendReplyFile
         && !substituteOwnerDelivery
         && !recoveredBackgroundMessageId
-        && !durableDelivery;
+        && !durableDelivery
+        && !knownFinalReceipt;
       const primaryUuidForFallback = outputControl?.publicationUuid ?? deliveryReplyOptions.uuid;
       const fallbackTextUuid = deriveCardTextFallbackUuid(primaryUuidForFallback, 'text');
       const fallbackMentionlessUuid = deriveCardTextFallbackUuid(primaryUuidForFallback, 'mentionless');
@@ -48766,7 +48808,7 @@ function deliverFinalOutput(
             : undefined;
           // Unified cards persist their own image downgrade. Managed VC replies
           // retain their audited payload; only legacy replies use this fallback.
-          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
+          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? knownFinalReceipt?.messageId ?? await (managedReceiver
             ? sendFinal(providerOutput.content)
             : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
         } catch (cardErr) {
@@ -49269,7 +49311,7 @@ function deliverFinalOutput(
         return;
       }
       logger.warn(`[${t}] Bridge final_output attempt ${next} failed (${err.message}); retrying in ${FINAL_OUTPUT_RETRY_BACKOFF_MS[next]}ms`);
-      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply, effortSequence);
+      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply, effortSequence, knownFinalReceipt);
     }
   };
   setTimeout(runDeliveryAttempt, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
@@ -49281,6 +49323,7 @@ function deliverFinalOutput(
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
 export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
 export const __testOnly_deliverDirectFinalOutputWithJournal = deliverDirectFinalOutputWithJournal;
+export const __testOnly_deliverReadonlyTaskContinuationPending = deliverReadonlyTaskContinuationPending;
 export const __testOnly_setupWorkerHandlers = setupWorkerHandlers;
 export const __testOnly_reserveWorkerGeneration = reserveWorkerGeneration;
 export const __testOnly_bindPreparedGroupContextWorker = bindPreparedGroupContextWorker;

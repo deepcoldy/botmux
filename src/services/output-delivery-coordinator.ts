@@ -11,6 +11,12 @@ export interface OutputDeliveryControl {
   record: OutputDeliveryRecord;
   publicationUuid?: string;
   reusedPublication?: boolean;
+  /** True when this dispatch reused a publication that already existed before
+   * the current process attempt; direct recovery keeps the same uncertainty. */
+  recoveredFinalPublication?: boolean;
+  /** A definite no-side-effect rejection during recovery, returned to the
+   * outer ledger so its FinalPublicationUnknownError fence stays intact. */
+  noSideEffectError?: unknown;
   rejectedReason?: string;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
   readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;

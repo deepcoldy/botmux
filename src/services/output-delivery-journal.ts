@@ -338,3 +338,11 @@ export function outputDeliveryJournal(dataDir: string, appId: string): OutputDel
   if (!journal || journal.isClosed) { journal = new OutputDeliveryJournal(dataDir, appId); journals.set(key, journal); }
   return journal;
 }
+
+/** Close cached connections between isolated test data directories. Removing
+ * the DB file alone leaves the old inode and its rows visible to existing
+ * connections, which would otherwise leak settled outputs into the next test. */
+export function __testOnly_closeOutputDeliveryJournals(): void {
+  for (const journal of journals.values()) journal.close();
+  journals.clear();
+}

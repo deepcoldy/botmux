@@ -153,6 +153,7 @@ import {
   __testOnly_deliverFinalOutput as deliverFinalOutput,
   __testOnly_deliverFinalOutputWithOutputControl as deliverFinalOutputWithOutputControl,
   __testOnly_deliverDirectFinalOutputWithJournal as deliverDirectFinalOutputWithJournal,
+  __testOnly_deliverReadonlyTaskContinuationPending as deliverReadonlyTaskContinuationPending,
 } from '../src/core/worker-pool.js';
 import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
@@ -1464,6 +1465,46 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         expect(sentTextBody).not.toContain(output.content);
       } finally {
         ledger.close();
+        journal.close();
+      }
+    });
+
+    it('uses the original logical sink for a readonly synthetic continuation final', async () => {
+      const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      try {
+        const ds = makeDs({ sessionOverrides: { sessionId: 'sid-readonly-logical' } });
+        const state = {
+          leaseId: 'lease-readonly-logical',
+          logicalTurnId: 'om_logical_source',
+          currentTurnId: 'om_synthetic_continuation',
+          currentDispatchAttempt: undefined,
+          currentWorkerGeneration: 1,
+          status: 'delivering',
+          pendingDelivery: { kind: 'completed', content: 'Continuation completed', startedAt: Date.now() },
+        } as any;
+        ds.session.readonlyTaskContinuation = state;
+        const originalTarget = { mode: 'thread' as const, rootMessageId: 'om_original_logical_root' };
+        journal.rememberSink(ds.session.sessionId, state.logicalTurnId,
+          { kind: 'im', chatId: 'oc_group_chat', chatType: 'group', context: { target: originalTarget } });
+
+        const sessionReply = vi.fn(async () => 'om_readonly_continuation_final');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        deliverReadonlyTaskContinuationPending(ds, state);
+        const finalSnapshot = outputSnapshot('cli_test', {
+          sessionId: ds.session.sessionId,
+          turnId: state.currentTurnId,
+          lastUuid: `readonly:${state.leaseId}:${state.currentTurnId}:`,
+          content: 'Continuation completed',
+        });
+        for (let i = 0; i < 120 && journal.read(finalSnapshot.id)?.state !== 'settled'; i++) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          await flushMicrotasks(1_000);
+        }
+
+        expect(sessionReply).toHaveBeenCalled();
+        expect(sessionReply.mock.calls[0][5].replyTarget).toEqual(originalTarget);
+        expect(journal.read(finalSnapshot.id)?.state).toBe('settled');
+      } finally {
         journal.close();
       }
     });

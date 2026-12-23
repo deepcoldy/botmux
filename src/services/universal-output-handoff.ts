@@ -60,6 +60,8 @@ export function outputSnapshot(appId: string, output: WorkerFinalOutput, now = D
     delete canonical.codexAppSettlement.completedAtMs;
     delete canonical.codexAppSettlement.durationMs;
   }
+  delete canonical.persistAckRequestId;
+  delete canonical.pendingFinalRedelivery;
   delete canonical.usage;
   // Display-only: a live emit and the journal-restored re-emit of the same
   // reply must stay one output; the first one persisted is what is delivered.
