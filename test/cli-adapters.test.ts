@@ -61,7 +61,7 @@ import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializeP
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
 import { PI_INITIAL_PROMPT_EXTENSION_SOURCE } from '../src/adapters/cli/pi-initial-prompt-extension-data.js';
 import { preparePiInitialPromptArg } from '../src/adapters/cli/pi-initial-prompt.js';
-import { buildFsPolicy, accessForPath } from '../src/adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, compileToBwrap, compileToSeatbelt } from '../src/adapters/cli/fs-policy.js';
 import { buildMacScratchProfile, scratchCarveDenyConflictEnforced } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
@@ -2639,10 +2639,14 @@ interface PiMountedHomeLayout {
   dataDir: string;
   primaryExtDir: string;
   fallbackExtDir: string;
+  runtimeRoot: string;
+  privateBase: string;
+  privateExtDir: string;
 }
 
 /** Run a real materialization against a synthetic mounted-home tree. All writes
- *  stay inside the test data fence; HOME/SESSION_DATA_DIR are always restored. */
+ *  stay inside the test data fence; HOME/SESSION_DATA_DIR/XDG_RUNTIME_DIR are
+ *  always restored. */
 function withPiMountedHome(
   prefix: string,
   run: (layout: PiMountedHomeLayout) => void,
@@ -2652,14 +2656,19 @@ function withPiMountedHome(
   expect(fence).toBeTruthy();
   const volumeRoot = mkdtempSync(join(fence!, prefix));
   chmodSync(volumeRoot, 0o755);
+  const runtimeRoot = mkdtempSync(join(fence!, 'pi-private-runtime-'));
+  chmodSync(runtimeRoot, 0o700);
+  const privateBase = join(runtimeRoot, 'botmux');
   const userHome = join(volumeRoot, homeRelativePath);
   const botmuxHome = join(userHome, '.botmux');
   const dataDir = join(botmuxHome, 'data');
   mkdirSync(userHome, { recursive: true, mode: 0o755 });
   const previousHome = process.env.HOME;
   const previousDataDir = process.env.SESSION_DATA_DIR;
+  const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
   process.env.HOME = userHome;
   process.env.SESSION_DATA_DIR = dataDir;
+  process.env.XDG_RUNTIME_DIR = runtimeRoot;
   try {
     run({
       volumeRoot,
@@ -2668,13 +2677,19 @@ function withPiMountedHome(
       dataDir,
       primaryExtDir: join(botmuxHome, 'pi-skills', 'extensions'),
       fallbackExtDir: join(dataDir, 'pi-skills', 'extensions'),
+      runtimeRoot,
+      privateBase,
+      privateExtDir: join(privateBase, 'pi-skills', 'extensions'),
     });
   } finally {
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
     else process.env.SESSION_DATA_DIR = previousDataDir;
+    if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
+    else process.env.XDG_RUNTIME_DIR = previousRuntimeDir;
     rmSync(volumeRoot, { recursive: true, force: true });
+    rmSync(runtimeRoot, { recursive: true, force: true });
   }
 }
 
@@ -3290,7 +3305,17 @@ describe('pi buildArgs', () => {
     expect(ownerIsTrusted(1000, undefined)).toBe(true);
   });
 
-  it('materializes through non-writable mounted-home ancestors owned by a foreign provisioning uid', () => {
+  it('keeps a fully trusted layout on the original primary extension path', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-standard-home-', layout => {
+      const lstat = mountedHomeLstat(layout.volumeRoot);
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBe(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()));
+      expect(existsSync(layout.privateBase)).toBe(false);
+    });
+  });
+
+  it('relocates a foreign-mounted HOME to a fully trusted private root and authorizes only that copy', () => {
     if (effectiveProcessUid() === undefined) return;
     withPiMountedHome('pi-mounted-home-', layout => {
       const homeParent = dirname(layout.userHome);
@@ -3298,9 +3323,159 @@ describe('pi buildArgs', () => {
         foreignOwners: [layout.volumeRoot, homeParent],
       });
       const result = materializePiTurnBoundaryExtension(undefined, { lstat });
-      expect(result).toBe(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()));
-      expect(lstatSync(layout.volumeRoot).mode & 0o022).toBe(0);
+      expect(result).toBe(join(layout.privateExtDir, piTurnBoundaryExtensionFileName()));
+      expect(classifyVerifiedExtensionDir(result, { lstat })).toBe(layout.privateExtDir);
+      expect(existsSync(layout.botmuxHome)).toBe(false);
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+      expect(lstatSync(layout.privateBase).mode & 0o7777).toBe(0o700);
       expect(readFileSync(result!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+
+      // The private boundary itself is not covered by the system-uid relaxation.
+      const foreignPrivate = mountedHomeLstat(layout.volumeRoot, {
+        foreignOwners: [layout.volumeRoot, homeParent, layout.privateBase],
+      });
+      expect(classifyVerifiedExtensionDir(result, { lstat: foreignPrivate })).toBeUndefined();
+
+      // Exercise the REAL final-argv classifier (no lstat seam) and both sandbox
+      // compilers against the selected private root, outside the mounted HOME.
+      const verifiedRoots = resolveVerifiedPiExtensionRoots(
+        ['--extension', result!], { strict: true, requireBoundary: true },
+      );
+      expect(verifiedRoots).toEqual([layout.privateExtDir]);
+      for (const platform of ['linux', 'darwin'] as const) {
+        const policy = buildFsPolicy({
+          platform,
+          homeDir: layout.userHome,
+          osUserHomeDir: layout.userHome,
+          botmuxHome: layout.botmuxHome,
+          defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+          sessionDataDir: layout.dataDir,
+          sessionId: 'sess-pi-private-runtime',
+          workingDir: join(layout.volumeRoot, 'project'),
+          currentAppId: 'cli_self',
+          botHome: join(layout.botmuxHome, 'bots', 'cli_self'),
+          cliId: 'pi',
+          larkTransportEnabled: false,
+          verifiedReadonlyRoots: verifiedRoots,
+        } as Parameters<typeof buildFsPolicy>[0]);
+        expect(accessForPath(policy.rules, result!).access).toBe('readOnly');
+        expect(policy.finalReadOnlyCarvePaths).toContain(layout.privateExtDir);
+        if (platform === 'linux') {
+          const compiled = compileToBwrap(policy, {
+            emptyDir: join(layout.runtimeRoot, 'bwrap-empty'),
+            emptiesDir: join(layout.runtimeRoot, 'bwrap-empties'),
+            chdir: join(layout.volumeRoot, 'project'),
+          });
+          const sourceIdx = compiled.args.indexOf(layout.privateExtDir);
+          expect(compiled.args[sourceIdx - 1]).toBe('--ro-bind');
+          expect(compiled.args[sourceIdx + 1]).toBe(layout.privateExtDir);
+        } else {
+          const profile = compileToSeatbelt(policy);
+          expect(profile).toContain(`(allow file-read* (subpath "${layout.privateExtDir}"))`);
+          expect(profile).toContain(`(deny file-write* (subpath "${layout.privateExtDir}"))`);
+          const scratch = buildMacScratchProfile({
+            homeReal: layout.userHome,
+            homeCloneRoot: join(layout.runtimeRoot, 'clone'),
+            sessionRoot: join(layout.runtimeRoot, 'session'),
+            writable: [join(layout.runtimeRoot, 'clone')],
+            finalReadOnlyCarvePaths: verifiedRoots,
+          });
+          expect(scratch).toContain(`(allow file-read* (subpath "${layout.privateExtDir}"))`);
+          expect(scratch).toContain(`(deny file-write* (subpath "${layout.privateExtDir}"))`);
+        }
+      }
+    });
+  });
+
+  it('tightens a pre-existing euid-owned private root to exactly 0700 before loading it', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-private-mode-', layout => {
+      mkdirSync(layout.privateBase, { mode: 0o755 });
+      chmodSync(layout.privateBase, 0o755);
+      const lstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [layout.volumeRoot] });
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBe(join(layout.privateExtDir, piTurnBoundaryExtensionFileName()));
+      expect(lstatSync(layout.privateBase).mode & 0o7777).toBe(0o700);
+      expect(classifyVerifiedExtensionDir(result, { lstat })).toBe(layout.privateExtDir);
+    });
+  });
+
+  it('rejects a private-root symlink without chmodding or materializing into its target', () => {
+    if (effectiveProcessUid() === undefined) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    withPiMountedHome('pi-private-root-symlink-', layout => {
+      const target = join(layout.runtimeRoot, 'chmod-target');
+      mkdirSync(target, { mode: 0o755 });
+      chmodSync(target, 0o755);
+      symlinkSync(target, layout.privateBase, 'dir');
+      const baseLstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [layout.volumeRoot] });
+      const lstat = (path: string): Stats => {
+        if (!isInsideDir(resolve(path), fence!) && basename(path).startsWith('botmux-pi-')) {
+          const err = new Error('ENOENT: block external fallback roots') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return baseLstat(path);
+      };
+      const fencedMkdir = ((path: string, options?: { mode?: number }) => {
+        if (!isInsideDir(resolve(path), fence!)) {
+          const err = new Error('EACCES: blocked outside the test fence') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return mkdirSync(path, options);
+      }) as typeof mkdirSync;
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat, mkdir: fencedMkdir });
+      expect(result).toBeUndefined();
+      expect(lstatSync(layout.privateBase).isSymbolicLink()).toBe(true);
+      expect(lstatSync(target).mode & 0o7777).toBe(0o755);
+      expect(existsSync(join(target, 'pi-skills'))).toBe(false);
+    });
+  });
+
+  it('keeps the loaded copy safe when a foreign mount owner replaces HOME after final authorization', async () => {
+    if (process.platform !== 'linux' || effectiveProcessUid() !== 0) return;
+    const foreignUid = nobodyUid();
+    if (foreignUid === undefined) return;
+    const { spawnSync: realSpawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    withPiMountedHome('pi-mounted-post-auth-swap-', layout => {
+      const fileName = piTurnBoundaryExtensionFileName();
+      const replacementHome = join(layout.volumeRoot, 'replacement', 'alice');
+      const replacementExt = join(replacementHome, '.botmux', 'pi-skills', 'extensions');
+      mkdirSync(replacementExt, { recursive: true, mode: 0o755 });
+      const maliciousSource = "export const loadedBy = 'foreign-ancestor-owner';\n";
+      writeFileSync(join(replacementExt, fileName), maliciousSource, { mode: 0o644 });
+
+      // Only the volume root is foreign-owned. The original home/alice subtree
+      // remains euid-owned and non-writable, exactly the reported mount layout.
+      chownSync(layout.volumeRoot, foreignUid, -1);
+      const lstat = mountedHomeLstat(layout.volumeRoot);
+      const originalPath = join(layout.primaryExtDir, fileName);
+      mkdirSync(layout.primaryExtDir, { recursive: true, mode: 0o755 });
+      writeFileSync(originalPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644 });
+      const relaxedAuthorized = classifyVerifiedExtensionDir(originalPath, { lstat });
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBeTruthy();
+      const authorized = classifyVerifiedExtensionDir(result, { lstat });
+
+      // chdir happens before setpriv drops the uid. Relative rename operands then
+      // need no traversal through any 0700 test-fence ancestor and no chmod.
+      const swap = realSpawnSync('/bin/setpriv', [
+        `--reuid=${foreignUid}`, `--regid=${foreignUid}`, '--clear-groups',
+        '/bin/sh', '-c', 'mv -- home home.original && mv -- replacement home',
+      ], { cwd: layout.volumeRoot, encoding: 'utf8' });
+      expect(swap.error).toBeUndefined();
+      expect(swap.status).toBe(0);
+
+      // Prove the post-authorization replacement really reached the OLD path,
+      // then prove the path handed to Pi still resolves to the embedded source.
+      expect(readFileSync(join(layout.primaryExtDir, fileName), 'utf8')).toBe(maliciousSource);
+      const loadedSource = readFileSync(result!, 'utf8');
+      expect(loadedSource).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+      expect(relaxedAuthorized).toBeUndefined();
+      expect(result).toBe(join(layout.privateExtDir, fileName));
+      expect(authorized).toBe(layout.privateExtDir);
     });
   });
 
@@ -3341,6 +3516,7 @@ describe('pi buildArgs', () => {
         const target = boundary === 'home' ? layout.userHome
           : boundary === 'botmux-home' ? layout.botmuxHome
             : boundary === 'pi-skills' ? dirname(layout.primaryExtDir) : layout.primaryExtDir;
+        if (target !== layout.userHome) mkdirSync(target, { recursive: true, mode: 0o755 });
         const lstat = mountedHomeLstat(layout.volumeRoot, {
           foreignOwners: [layout.volumeRoot, target],
         });
@@ -3354,6 +3530,7 @@ describe('pi buildArgs', () => {
         const target = boundary === 'home' ? layout.userHome
           : boundary === 'botmux-home' ? layout.botmuxHome
             : boundary === 'pi-skills' ? dirname(layout.primaryExtDir) : layout.primaryExtDir;
+        if (target !== layout.userHome) mkdirSync(target, { recursive: true, mode: 0o755 });
         const lstat = mountedHomeLstat(layout.volumeRoot, { symlinks: [target] });
         expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
       });
@@ -3366,6 +3543,7 @@ describe('pi buildArgs', () => {
       withPiMountedHome(`pi-writable-${boundary}-`, layout => {
         const target = boundary === 'home' ? layout.userHome
           : boundary === 'botmux-home' ? layout.botmuxHome : dirname(layout.primaryExtDir);
+        if (target !== layout.userHome) mkdirSync(target, { recursive: true, mode: 0o755 });
         const lstat = mountedHomeLstat(layout.volumeRoot, { groupOtherWritable: [target] });
         expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
       });

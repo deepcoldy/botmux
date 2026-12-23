@@ -233,11 +233,41 @@ function extensionStrictRoots(primaryHome: string, dataRoot: string): string[] {
   return [nearestRealPath(homedir()), primaryHome, dataRoot];
 }
 
-/** Result of preparing a materialization directory. `ok` means the chain exists
- *  and is trusted; `untrusted` means a security boundary was violated (caller must
- *  refuse, not relocate around it); `unwritable` means a safe chain could not be
- *  created/written (availability only, caller may try another root). */
-type ChainResult = 'ok' | 'untrusted' | 'unwritable';
+interface PrivateExtensionRoot {
+  /** The botmux-owned boundary that must be exactly 0700 and euid-owned. */
+  base: string;
+  dir: string;
+}
+
+/** Candidate extension roots outside a replaceable mounted HOME. XDG runtime is
+ * preferred; deterministic per-euid names under canonical system temp dirs are
+ * fallbacks. No directory is created here: the full chain is verified below. */
+function privateExtensionRootCandidates(): PrivateExtensionRoot[] {
+  const uid = effectiveProcessUid();
+  if (uid === undefined || process.platform === 'win32') return [];
+  const bases: string[] = [];
+  const xdgRuntime = process.env.XDG_RUNTIME_DIR;
+  if (xdgRuntime && isAbsolute(xdgRuntime)) {
+    // Canonicalize the PARENT only. Resolving the final botmux component here
+    // would follow a pre-planted symlink before lstat and could chmod its target.
+    bases.push(join(nearestRealPath(xdgRuntime), 'botmux'));
+  }
+  for (const tempRoot of ['/tmp', '/var/tmp']) {
+    bases.push(join(nearestRealPath(tempRoot), `botmux-pi-${uid}`));
+  }
+  return [...new Set(bases)].map(base => ({
+    base,
+    dir: join(base, 'pi-skills', 'extensions'),
+  }));
+}
+
+/** Result of preparing a materialization directory. `ok` means the whole chain
+ * is trusted without relaxation; `ok-relaxed` is usable ONLY as a signal to
+ * relocate because a foreign system ancestor can replace the verified subtree;
+ * `untrusted` means a security boundary was violated (caller must refuse, not
+ * relocate around it); `unwritable` means a safe chain could not be
+ * created/written (availability only, caller may try another root). */
+type ChainResult = 'ok' | 'ok-relaxed' | 'untrusted' | 'unwritable';
 
 /** Maximum audited path depth. Real paths are far shallower; a chain deeper than
  *  this is treated as untrusted rather than silently skipping unaudited ancestors. */
@@ -260,8 +290,9 @@ const MAX_CHAIN_DEPTH = 1024;
  * strict ownership resumes for every descendant so an attacker-created 0755
  * child cannot impersonate a system mount ancestor.
  *
- * Permission repair is limited to the final `extensions` directory — botmux's own
- * — and only when it is a real directory owned by this process. Every ancestor
+ * Permission repair is limited to botmux-owned directories: the final
+ * `extensions` directory and, when relocation is active, the euid-owned private
+ * runtime boundary (forced to 0700 and re-lstat'd). Every other ancestor
  * (HOME, custom root, `pi-skills`, OS dirs) is validate-only: an untrusted
  * ancestor makes us refuse without chmod'ing user/system directories.
  */
@@ -270,13 +301,18 @@ function ensureTrustedExtensionDir(
   mkdirImpl: typeof mkdirSync = mkdirSync,
   lstatImpl: (path: string) => Stats = lstatSync,
   strictRoots: readonly string[] = extensionStrictRoots(canonicalPiHomeDir(), canonicalSessionDataDir()),
+  privateRoot?: string,
 ): ChainResult {
   const uid = effectiveProcessUid();
   const abs = resolve(extDir);
   if (!abs.startsWith(sep)) return 'untrusted';
   const segments = abs.split(sep).filter(Boolean);
   if (segments.length > MAX_CHAIN_DEPTH) return 'untrusted';
+  const resolvedPrivateRoot = privateRoot ? resolve(privateRoot) : undefined;
+  if (resolvedPrivateRoot && !isAtOrBelow(abs, resolvedPrivateRoot)) return 'untrusted';
   const resolvedStrictRoots = strictRoots.map(root => resolve(root));
+  if (resolvedPrivateRoot) resolvedStrictRoots.push(resolvedPrivateRoot);
+  let usedRelaxedSystemAncestor = false;
 
   // Audit the filesystem root itself (the comment above claims the whole chain is
   // checked; the segment loop below starts at /<first>).
@@ -293,13 +329,19 @@ function ensureTrustedExtensionDir(
   for (let i = 0; i < segments.length; i++) {
     cur = i === 0 ? join(sep, segments[0]) : join(cur, segments[i]);
     const isFinal = i === segments.length - 1;
+    const isPrivateRoot = resolvedPrivateRoot === cur;
     let st: Stats;
     try {
       st = lstatImpl(cur);
     } catch {
+      // Once a foreign ancestor has made the original subtree replaceable, do
+      // not create anything below it. A missing tail has no existing descendant
+      // left to audit, so relocation is safe and avoids symlink-swap side effects.
+      if (usedRelaxedSystemAncestor) return 'ok-relaxed';
       // Missing component: every ancestor already verified → create just this one.
+      // A private root is born 0700; all other components retain the old mode.
       try {
-        mkdirImpl(cur, { mode: 0o755 });
+        mkdirImpl(cur, { mode: isPrivateRoot ? 0o700 : 0o755 });
       } catch (err) {
         // A concurrent creator may have won the race between lstat and mkdir
         // (EEXIST). That is not an unwritable root: re-stat and run the same
@@ -312,10 +354,33 @@ function ensureTrustedExtensionDir(
         return 'unwritable';
       }
     }
+    // The private boundary belongs to THIS euid, not merely root. Tighten only
+    // this botmux-named directory, then re-lstat so a racer cannot substitute a
+    // symlink or foreign directory between chmod and acceptance.
+    if (isPrivateRoot) {
+      const validPrivateRoot = (candidate: Stats): boolean =>
+        uid !== undefined && candidate.uid === uid
+        && candidate.isDirectory() && !candidate.isSymbolicLink()
+        && (candidate.mode & 0o7777) === 0o700;
+      if (!st.isDirectory() || st.isSymbolicLink() || uid === undefined || st.uid !== uid) {
+        return 'untrusted';
+      }
+      if ((st.mode & 0o7777) !== 0o700) {
+        if (usedRelaxedSystemAncestor) return 'ok-relaxed';
+        try {
+          chmodSync(cur, 0o700);
+          st = lstatImpl(cur);
+        } catch {
+          return 'unwritable';
+        }
+      }
+      if (!validPrivateRoot(st)) return 'untrusted';
+    }
     const strictOwnership = belowStickySharedDir
       || resolvedStrictRoots.some(root => isAtOrBelow(cur, root));
     const trust = strictOwnership ? strictUserDirectoryTrust(st, uid) : systemAncestorTrust(st, uid);
     if (trust === 'ok') {
+      if (!strictOwnership && !ownerIsTrusted(st.uid, uid)) usedRelaxedSystemAncestor = true;
       belowStickySharedDir ||= isStickySharedDirectory(st);
       continue;
     }
@@ -324,6 +389,9 @@ function ensureTrustedExtensionDir(
     // isDirectory() false) is never chmod'd: doing so would mutate a non-directory
     // entry the caller must instead reject as untrusted.
     if (isFinal && st.isDirectory() && uid !== undefined && st.uid === uid) {
+      // Do not chmod through a replaceable foreign ancestor either. The final
+      // euid-owned directory needs no repair because it will not be loaded.
+      if (usedRelaxedSystemAncestor) return 'ok-relaxed';
       try {
         chmodSync(cur, st.mode & ~0o022);
       } catch {
@@ -333,7 +401,7 @@ function ensureTrustedExtensionDir(
     }
     return 'untrusted';
   }
-  return 'ok';
+  return usedRelaxedSystemAncestor ? 'ok-relaxed' : 'ok';
 }
 
 /** Writer seam (defaults to the atomic temp+rename helper) so fault injection can
@@ -361,6 +429,27 @@ function writeAndVerifyExtension(
   return isVerifiedExtensionLeaf(extPath, lstatImpl) ? extPath : undefined;
 }
 
+/** Materialize only on a fully trusted chain whose botmux-owned private root is
+ * exactly 0700 and owned by this euid. A candidate that itself depends on the
+ * mounted-home relaxation is skipped rather than reintroducing the same race. */
+function materializePrivateExtension(
+  fileName: string,
+  writeExtension: ExtensionWriter,
+  mkdirImpl: typeof mkdirSync,
+  lstatImpl: (path: string) => Stats,
+  strictRoots: readonly string[],
+): string | undefined {
+  for (const candidate of privateExtensionRootCandidates()) {
+    const trust = ensureTrustedExtensionDir(
+      candidate.dir, mkdirImpl, lstatImpl, strictRoots, candidate.base,
+    );
+    if (trust !== 'ok') continue;
+    const result = writeAndVerifyExtension(candidate.dir, fileName, writeExtension, lstatImpl);
+    if (result) return result;
+  }
+  return undefined;
+}
+
 /** Materializes the embedded turn-boundary extension JS file.
  *
  *  Primary root is the policy-granted `<canonicalBotmuxHome>/pi-skills/extensions`.
@@ -370,6 +459,11 @@ function writeAndVerifyExtension(
  *  such as SESSION_DATA_DIR=/data → home `/`), we fall back to
  *  `<sessionDataDir>/pi-skills/extensions`, writable by construction and granted
  *  read-only by fs-policy (`${sessionDataDir}/pi-skills`).
+ *
+ *  If an otherwise-valid chain relies on a foreign system ancestor, neither
+ *  primary nor fallback is safe to load: its owner can replace the whole subtree
+ *  after verification. Relocate to a fully trusted per-euid 0700 runtime root.
+ *  A genuinely untrusted user boundary remains fatal and is never bypassed.
  *
  *  Returns undefined when no verified file can be produced; the adapter's
  *  buildArgs then THROWS and the session refuses to start (fail-closed security
@@ -387,6 +481,9 @@ export function materializePiTurnBoundaryExtension(
   const strictRoots = extensionStrictRoots(primaryHome, dataRoot);
   const primaryDir = join(primaryHome, 'pi-skills', 'extensions');
   const primaryTrust = ensureTrustedExtensionDir(primaryDir, mkdirImpl, lstatImpl, strictRoots);
+  if (primaryTrust === 'ok-relaxed') {
+    return materializePrivateExtension(fileName, writeExtension, mkdirImpl, lstatImpl, strictRoots);
+  }
   if (primaryTrust === 'ok') {
     const primary = writeAndVerifyExtension(primaryDir, fileName, writeExtension, lstatImpl);
     if (primary) return primary;
@@ -396,7 +493,11 @@ export function materializePiTurnBoundaryExtension(
 
   // Availability fallback: a botmux-managed pi-skills tree under the data root.
   const fallbackDir = join(dataRoot, 'pi-skills', 'extensions');
-  if (ensureTrustedExtensionDir(fallbackDir, mkdirImpl, lstatImpl, strictRoots) === 'ok') {
+  const fallbackTrust = ensureTrustedExtensionDir(fallbackDir, mkdirImpl, lstatImpl, strictRoots);
+  if (fallbackTrust === 'ok-relaxed') {
+    return materializePrivateExtension(fileName, writeExtension, mkdirImpl, lstatImpl, strictRoots);
+  }
+  if (fallbackTrust === 'ok') {
     const fallback = writeAndVerifyExtension(fallbackDir, fileName, writeExtension, lstatImpl);
     if (fallback) return fallback;
   }
@@ -575,17 +676,31 @@ const HASHED_EXTENSION_RE = /^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/;
  * paths (e.g. a custom resolver pointing at ~/.ssh/pi-ext.js) return undefined and
  * stay on the ordinary channel / existing install-root grant.
  */
-export function classifyVerifiedExtensionDir(extPath: string | undefined): string | undefined {
+export function classifyVerifiedExtensionDir(
+  extPath: string | undefined,
+  deps?: { mkdir?: typeof mkdirSync; lstat?: (path: string) => Stats },
+): string | undefined {
   if (!extPath || !isAbsolute(extPath)) return undefined;
   const dir = dirname(extPath);
   if (!HASHED_EXTENSION_RE.test(basename(extPath))) return undefined;
-  const managedRoots = [
-    join(canonicalPiHomeDir(), 'pi-skills', 'extensions'),
-    join(canonicalSessionDataDir(), 'pi-skills', 'extensions'),
+  const mkdirImpl = deps?.mkdir ?? mkdirSync;
+  const lstatImpl = deps?.lstat ?? lstatSync;
+  const primaryHome = canonicalPiHomeDir();
+  const dataRoot = canonicalSessionDataDir();
+  const privateRoots = privateExtensionRootCandidates();
+  const managedRoots: { dir: string; privateRoot?: string }[] = [
+    { dir: join(primaryHome, 'pi-skills', 'extensions') },
+    { dir: join(dataRoot, 'pi-skills', 'extensions') },
+    ...privateRoots.map(candidate => ({ dir: candidate.dir, privateRoot: candidate.base })),
   ];
-  if (!managedRoots.some(root => resolve(dir) === resolve(root))) return undefined;
-  if (ensureTrustedExtensionDir(dir) !== 'ok') return undefined;
-  if (!isVerifiedExtensionLeaf(extPath)) return undefined;
+  const matched = managedRoots.find(root => resolve(dir) === resolve(root.dir));
+  if (!matched) return undefined;
+  // A relaxed original tree is deliberately NOT an authorized load root. Private
+  // candidates additionally enforce their exact euid-owned 0700 boundary.
+  if (ensureTrustedExtensionDir(
+    matched.dir, mkdirImpl, lstatImpl, extensionStrictRoots(primaryHome, dataRoot), matched.privateRoot,
+  ) !== 'ok') return undefined;
+  if (!isVerifiedExtensionLeaf(extPath, lstatImpl)) return undefined;
   return dir;
 }
 
