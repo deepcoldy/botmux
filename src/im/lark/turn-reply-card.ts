@@ -18,6 +18,7 @@ import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
 import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
@@ -621,6 +622,27 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     else card.body.elements.splice(index, 1);
   }
   return serialized;
+}
+
+/** Put the task-progress block of an already published card onto its re-rendered
+ * copy, which must not have one yet. Once the turn is over the live checklist may
+ * belong to a later one, so the block is carried over instead of being read again. */
+export function keepPublishedTaskProgress(rendered: string, published: string | undefined): string {
+  if (!published) return rendered;
+  try {
+    const before = JSON.parse(published).body.elements as Array<{ element_id?: string }>;
+    const progress = before.filter(element => isTaskProgressElementId(element.element_id));
+    const card = JSON.parse(rendered);
+    const elements = card.body.elements as Array<{ element_id?: string }>;
+    if (!progress.length) return rendered;
+    // Same place as before: ahead of the first element that followed it and still exists.
+    const followers = before.slice(before.indexOf(progress.at(-1)!) + 1).map(element => element.element_id).filter(Boolean);
+    const index = elements.findIndex(element => followers.includes(element.element_id));
+    elements.splice(index < 0 ? elements.length : index, 0, ...progress);
+    return JSON.stringify(card);
+  } catch {
+    return rendered;
+  }
 }
 
 export function replyCardPresentation(
