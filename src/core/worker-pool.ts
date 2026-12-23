@@ -177,7 +177,7 @@ import {
 import { privateReplyEnabled } from './private-reply.js';
 import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
-import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
+import { codexPlanStart, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { codexProgressSummary } from '../im/lark/task-progress-elements.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
@@ -1401,6 +1401,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     cwd: ds.workingDir ?? ds.session.workingDir,
     fresh: opts?.fresh,
     planSinceMs: codexPlanStart(ds, resolvedCli),
+    turnStartedAtMs: currentTurnStartedAtMs(ds),
     turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
   });
   return {
@@ -35968,7 +35969,8 @@ function setupWorkerHandlers(
         starts.delete(key);
         // No lastProgressAtMs yet: "last activity" only ever comes from a real
         // turn_progress event, never from the write itself.
-        starts.set(key, { startedAtMs: msg.startedAtMs, workerGeneration });
+        starts.set(key, { startedAtMs: msg.startedAtMs, workerGeneration,
+          firstStartedAtMs: Math.min(previousExecution?.firstStartedAtMs ?? msg.startedAtMs, msg.startedAtMs) });
         observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
           msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         if (starts.size > 512) starts.delete(starts.keys().next().value!);
@@ -38504,6 +38506,7 @@ function setupWorkerHandlers(
             cwd: ds.workingDir ?? ds.session.workingDir,
             fresh: true,
             planSinceMs: codexPlanStart(ds, effectiveCliId),
+            turnStartedAtMs: currentTurnStartedAtMs(ds),
             turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
           }) ?? null;
           const digest = taskProgressDigest(nextProg);

@@ -557,6 +557,43 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 
+  it('sends a Claude answer card with only the steps of its own turn', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', taskProgressInCard: true,
+      }]));
+      const cliSessionId = '01234567-89ab-4def-8123-456789abcdef';
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', cliSessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: '/repo',
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      const projects = join(root, '.claude', 'projects', '-repo');
+      mkdirSync(projects, { recursive: true });
+      const admitted = store.read(key)!.createdAtMs;
+      const plan = (at: number, count: number, done: number) => JSON.stringify({
+        type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{ type: 'tool_use', id: 't', name: 'TodoWrite',
+          input: { todos: Array.from({ length: count }, (_, i) => ({ content: `step${i}`, status: i < done ? 'completed' : 'pending' })) } }] },
+      });
+      writeFileSync(join(projects, `${cliSessionId}.jsonl`), `${plan(admitted - 60_000, 4, 4)}\n${plan(admitted + 1, 7, 5)}\n`);
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const card = store.read(key)!.lastCard!;
+      expect(card).toContain('1/3');
+      expect(card).not.toContain('step0');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 75_000);
+
   it('applies modelDisplayNames and the short session ID on the no-daemon send fallback footer', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-footer-display-name-'));
     const dataDir = join(root, 'data');
