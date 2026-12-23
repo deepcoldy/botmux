@@ -11,7 +11,7 @@ import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
 import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
-import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { OutputDeliveryJournal, nativeFinalPublicationContent } from '../src/services/output-delivery-journal.js';
 import { OutputDeliveryCoordinator } from '../src/services/output-delivery-coordinator.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -1463,6 +1463,34 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         expect(committed).toEqual(['om_direct_serialized_text']);
         expect(sentTextBody).toContain(explicitText);
         expect(sentTextBody).not.toContain(output.content);
+      } finally {
+        ledger.close();
+        journal.close();
+      }
+    });
+
+    it('completes direct dedupe acknowledgement from a known ledger receipt without resending', async () => {
+      botConfigState.replyCardMode = 'legacy';
+      const output = { sessionId: 'sid-known-receipt', turnId: 'om_known_receipt', lastUuid: 'lu_known_receipt', content: 'Known final answer' };
+      const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
+      const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      try {
+        const snapshot = outputSnapshot('cli_test', { type: 'final_output', ...output } as any);
+        const record = journal.accept(snapshot, sink);
+        await drivePromise(ledger.execute(
+          { larkAppId: 'cli_test', sessionId: output.sessionId, turnId: output.turnId },
+          'final', nativeFinalPublicationContent(record), async () => 'om_known_final',
+          { fenced: true, providerUuid: 'bf_known_receipt', reuseExistingFinal: true },
+        ));
+
+        const ds = makeDs({ sessionOverrides: { sessionId: output.sessionId } });
+        const sessionReply = vi.fn(async () => 'om_forbidden_known_receipt_resend');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const result = await drivePromise(deliverDirectFinalOutputWithJournal(ds, { type: 'final_output', ...output }, 'known-receipt', journal, sink, () => true));
+        expect(result).toEqual({ owned: true, messageId: 'om_known_final' });
+        expect(sessionReply).not.toHaveBeenCalled();
+        expect(ds.lastBridgeEmittedUuid).toBe('sid-known-receipt:lu_known_receipt');
       } finally {
         ledger.close();
         journal.close();
