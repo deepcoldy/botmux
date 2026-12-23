@@ -1340,6 +1340,28 @@ describe('/queue prompt admission', () => {
       expect(submitQueuedMessage).not.toHaveBeenCalled();
     }
   });
+
+  it('keeps the reservation unsettled when dispatch throws an uncertain transport error', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: 'codex-app' }),
+      worker: { killed: false } as DaemonSession['worker'],
+    });
+    const message = makeLarkMessage('/queue keep this text', { senderType: 'user' });
+    const admitTaskPrompt = vi.fn(async () => true);
+    const quota = await import('../src/services/codex-app-btw-quota.js');
+    const settle = vi.spyOn(quota, 'settleCodexAppBtwQuota').mockResolvedValue(true);
+    // throwOnSendError surfaces a possibly-delivered transport failure as a rejection.
+    const submitQueuedMessage = vi.fn(async () => {
+      throw new Error('transport uncertain after peer read');
+    });
+    const deps = { ...makeDeps(ds), admitTaskPrompt, submitQueuedMessage };
+    await handleCommand('/queue', ROOT_ID, message, deps, LARK_APP_ID);
+    // Unknown outcome must not be refunded: the receipt stays active for recovery.
+    expect(settle).not.toHaveBeenCalled();
+    settle.mockRestore();
+    expect(deps.sessionReply.mock.calls[0]?.[0]).toBe(ROOT_ID);
+    expect(typeof deps.sessionReply.mock.calls[0]?.[1]).toBe('string');
+  });
 });
 
 describe('/list-slash-command config dir discovery', () => {
