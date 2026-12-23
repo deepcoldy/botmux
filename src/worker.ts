@@ -37095,12 +37095,17 @@ function handleVisibleStartupInteraction(data: string): boolean {
       // Historical ZMX scrollback and remote snapshots cannot authorise input.
       if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return 'stop';
       if (!backendScreenEvidenceIsAuthoritativeForMutation()) return 'stop';
+      let rawScreen: string;
       try {
-        return inspectClaudeFolderTrustDialog(captureBackendScreen(backendAtSchedule), { ...dialogContext, phase });
+        rawScreen = captureBackendScreen(backendAtSchedule);
       } catch {
         // A one-off capture-pane failure must not permanently drop a static dialog.
         return 'retry';
       }
+      // A blank / ANSI-only (e.g. clear-screen) capture is a transient redraw
+      // gap, not evidence the dialog is gone: retry and preserve the Down phase.
+      if (!rawScreen || !stripAnsiScreenText(rawScreen).trim()) return 'retry';
+      return inspectClaudeFolderTrustDialog(rawScreen, { ...dialogContext, phase });
     };
     const sendKey = (key: 'Down' | 'Enter'): boolean => {
       if (!current()) return false;

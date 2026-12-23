@@ -17,6 +17,7 @@ import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm } from '../src/core/cli-startup-blocker.js';
 import { inspectClaudeFolderTrustDialog } from '../src/core/claude-trust-dialog.js';
+import { stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { isCodexFamilyCliId } from '../src/adapters/cli/types.js';
 
 const workerSource = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
@@ -100,6 +101,7 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
   g.codexRestrictedGateOptionPresent = codexRestrictedGateOptionPresent;
   g.codexRestrictedGateReadyToConfirm = codexRestrictedGateReadyToConfirm;
   g.inspectClaudeFolderTrustDialog = inspectClaudeFolderTrustDialog;
+  g.stripAnsiScreenText = stripAnsiScreenText;
   g.hasExplicitClaudeFolderTrustDenial = () => claudeExplicitlyDenied;
   g.homedir = () => '/Users/macos';
   g.realpathSync = (path: string) => path;
@@ -703,6 +705,43 @@ describe('Claude home-folder trust confirmation', () => {
     // First 400ms tick hits the injected throw; the bounded retry confirms.
     vi.advanceTimersByTime(400 + 400);
     expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('retries the initial check when the first capture is an empty/blank string then recovers', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
+    let captureCalls = 0;
+    (globalThis as Record<string, unknown>).captureBackendScreen = () => {
+      captureCalls += 1;
+      return captureCalls === 1 ? '   \n  ' : CLAUDE_ORDINARY_YES;
+    };
+    const handler = extractTrustHandler();
+    handler('Yes, I trust this folder');
+    // First tick captures blank (a transient redraw); a later tick recovers.
+    vi.advanceTimersByTime(400 + 400);
+    expect(captureCalls).toBeGreaterThanOrEqual(2);
+    expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('keeps await-Yes when a post-Down capture is empty and confirms the recovered Yes', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    let captureCalls = 0;
+    (globalThis as Record<string, unknown>).captureBackendScreen = () => {
+      captureCalls += 1;
+      if (captureCalls === 1) return CLAUDE_HOME_NO; // initial
+      if (captureCalls === 2) return '';             // first post-Down blank
+      return CLAUDE_HOME_YES;                        // retry recovers
+    };
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(550); // initial Down + first post-Down blank capture
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(claudeAwaitYesValue, 'a blank capture must not clear the Down phase').toBe(true);
+    vi.advanceTimersByTime(300); // next retry captures Yes
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
     expect(trustHandledValue).toBe(true);
   });
 

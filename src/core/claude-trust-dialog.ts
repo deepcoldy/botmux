@@ -91,9 +91,9 @@ export function inspectClaudeFolderTrustDialog(
   const newTitle = titles[0]!.kind === 'new';
 
   // Claude prints the asked-about folder on the first non-empty line after the
-  // question. A wrapped/truncated path does not compare equal and fails closed.
+  // question. A title without its folder is a partially painted frame: retry.
   const folderLine = lines.slice(titleIndex + 1).find(candidate => candidate.trim());
-  if (!folderLine) return { kind: 'absent' };
+  if (!folderLine) return { kind: 'wait' };
   if (folderLine.trim() !== context.workingDir) return { kind: 'absent' };
 
   // Bind the option rows to THIS title's tail so a title/folder from one frame
