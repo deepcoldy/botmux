@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { config } from '../config.js';
 import type { LarkAttachment } from '../types.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
-import { confirmGroupProgress, type ProgressSnapshot } from './group-context-progress.js';
+import { confirmGroupProgress, isVerifiedEmptyMarker, type ProgressSnapshot } from './group-context-progress.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
 
 const RETENTION_MS = 30 * 86_400_000;
@@ -380,6 +380,12 @@ function normalizePrepared(value: unknown): PreparedGroupContext {
   const input = value as PreparedGroupContext;
   validateIdentity(input.appId, input.chatId, input.turnId);
   if (input.epoch !== undefined) validateIdentity(input.epoch);
+  const progressMarker = input.progress as { verifiedEmpty?: unknown } | undefined;
+  if (progressMarker && typeof progressMarker === 'object'
+    && Object.prototype.hasOwnProperty.call(progressMarker, 'verifiedEmpty')
+    && progressMarker.verifiedEmpty !== true) {
+    throw new Error('Invalid verifiedEmpty marker');
+  }
   if (!validInteger(input.createdAt, 0)
     || typeof input.body !== 'string' || input.body.length > 100_000
     || typeof input.incomplete !== 'boolean'
@@ -543,7 +549,11 @@ function seedConfirmedSources(db: DatabaseSyncLike): void {
   }
 }
 
-const transientStores = new Map<string, { db: DatabaseSyncLike; generations: Map<string, string> }>();
+const transientStores = new Map<string, { db: DatabaseSyncLike; generations: Map<string, string>; retired: Set<string> }>();
+
+export function isRetiredProgressTurn(dataDir: string, appId: string, chatId: string, turnId: string): boolean {
+  return transientStores.get(dataDir)?.retired.has(JSON.stringify([appId, chatId, turnId])) ?? false;
+}
 
 export function resetTransientGroupContextForTest(dataDir: string): void {
   transientStores.get(dataDir)?.db.close();
@@ -560,12 +570,19 @@ function withStore<T>(dataDir: string, key: { appId: string; chatId: string }, c
       const db = openDatabaseSyncOrThrow(':memory:');
       db.exec('PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;');
       ensureSchema(db);
-      store = { db, generations: new Map() };
+      store = { db, generations: new Map(), retired: new Set() };
       transientStores.set(dataDir, store);
     }
     const transient = store.db;
-    const generation = settings.progressGeneration ?? '';
+    const generation = JSON.stringify([settings.progressGeneration ?? '', settings.allowHistoryLookup === true]);
     if (store.generations.get(key.chatId) !== generation) {
+      const retired = transient.prepare('SELECT app_id, turn_id FROM prepared_contexts WHERE chat_id=? ORDER BY created_at')
+        .all(key.chatId) as Array<{ app_id: string; turn_id: string }>;
+      for (const row of retired) store.retired.add(JSON.stringify([row.app_id, key.chatId, row.turn_id]));
+      for (const identity of store.retired) {
+        if (store.retired.size <= MAX_BUNDLES) break;
+        store.retired.delete(identity);
+      }
       transient.prepare('DELETE FROM prepared_contexts WHERE chat_id=?').run(key.chatId);
       store.generations.set(key.chatId, generation);
     }
@@ -725,6 +742,23 @@ export function readGroupContextDeliveryBinding(appId: string, chatId: string, t
   }
 }
 
+function isSilentVerifiedEmpty(prepared: PreparedGroupContext): boolean {
+  return isVerifiedEmptyMarker(prepared.progress)
+    && prepared.incomplete === false
+    && prepared.body === ''
+    && prepared.throughSeq === 0
+    && prepared.includedSeqs.length === 0
+    && (prepared.nativeInputSeqs?.length ?? 0) === 0
+    && (prepared.sources?.length ?? 0) === 0
+    && (prepared.attachments?.length ?? 0) === 0;
+}
+
+function confirmPreparedProgress(dataDir: string, input: GroupContextDeliveryBinding, prepared: PreparedGroupContext): void {
+  if (!prepared.progress) return;
+  const silent = isSilentVerifiedEmpty(prepared);
+  if (silent || prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
+}
+
 /** Call only after reliable evidence that this exact consumer turn completed.
  * Returns true for a matching confirmation, including an identical retry.
  * Missing, corrupt, expired or differently bound input fails closed. */
@@ -734,14 +768,17 @@ export function confirmGroupContextDelivery(input: GroupContextDeliveryBinding, 
     return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return false;
-      decodeRow(row);
+      const prepared = decodeRow(row);
       if (!bindingMatches(row, input)) return false;
+            const claimsVerifiedEmpty = isVerifiedEmptyMarker(prepared.progress);
+      const silentVerifiedEmpty = isSilentVerifiedEmpty(prepared);
+      if (claimsVerifiedEmpty && !silentVerifiedEmpty) return false;
+      if (silentVerifiedEmpty && !validInteger(input.workerGeneration, 1)) return false;
       if (row.confirmed_at === null) {
         db.prepare(`UPDATE prepared_contexts SET confirmed_at = ?
           WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?`)
           .run(now, input.appId, input.chatId, input.turnId, row.snapshot_epoch, input.sessionId, input.epoch);
-        const prepared = decodeRow(row);
-        if (prepared.progress && prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
+        confirmPreparedProgress(dataDir, input, prepared);
         // Repeated coverage of an already consumed input is idempotent.
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
       }
@@ -769,8 +806,13 @@ export function confirmGroupContextNativeInput(
     return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return false;
-      decodeRow(row);
+      const prepared = decodeRow(row);
       if (!bindingMatches(row, input)) return false;
+      // The native-input receipt must not bypass the silent-empty invariant: a
+      // contradictory verifiedEmpty snapshot fails closed before any ledger
+      // write (no native_consumed_at, no source coverage, no cursor advance).
+      const claimsVerifiedEmpty = isVerifiedEmptyMarker(prepared.progress);
+      if (claimsVerifiedEmpty && !isSilentVerifiedEmpty(prepared)) return false;
       if (row.native_consumed_at === null) {
         const result = db.prepare(`UPDATE prepared_contexts SET native_consumed_at = ?, native_consumed_proof = ?
           WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?
@@ -779,7 +821,7 @@ export function confirmGroupContextNativeInput(
             input.sessionId, input.epoch, input.workerGeneration);
         if (Number(result.changes) !== 1) return false;
         const prepared = decodeRow(row);
-        if (prepared.progress && prepared.dispatch?.body === prepared.body) confirmGroupProgress(dataDir, input, prepared.progress);
+        confirmPreparedProgress(dataDir, input, prepared);
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
       }
       return true;

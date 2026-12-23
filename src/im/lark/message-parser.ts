@@ -1,6 +1,5 @@
 import type { LarkMessage, LarkMention } from '../../types.js';
 import { containsTraeLoginSecret } from '../../services/trae-login-message.js';
-import { replyFooterShortSessionId } from '../../services/reply-card-render.js';
 import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
 import { getAllBots, effectiveBotDisplayName } from '../../bot-registry.js';
@@ -19,6 +18,7 @@ import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
+import { isLabeledReplyFooterRecipients, isUnsignedReplyFooterLine, startsWithReplyFooterSessionName } from '../../services/reply-card-render.js';
 
 // Event data structure from WSClient im.message.receive_v1
 // sender is at data top-level, NOT inside data.message
@@ -1683,68 +1683,6 @@ function coalesceSplitFormatAFooterMarkers(paragraph: any[]): any[] {
   return out;
 }
 
-// compactReplyDuration() 的确定取值语法：'<1s'，或按 h/m/s 固定顺序拼接的整数
-// 单位（每个单位至多一次、可缺省，如 1h2m3s / 1h5s / 1m30s / 6s / 0s）。
-// 兜底页脚识别只接受这种确定时长；旧的 `⏳\s*\S.+` 会把「⏳ Queued」「⏳ 等待执行」
-// 这类以符号开头的普通正文末段误判成页脚并删除（复审 P2）。
-const COMPACT_DURATION_SOURCE = [
-  '<1s',
-  '\\d+h(?:\\d+m)?(?:\\d+s)?',
-  '\\d+m(?:\\d+s)?',
-  '\\d+s',
-].join('|');
-// sid 段是否为生产端真正会写出的短 ID：直接复用 replyFooterShortSessionId 的
-// 字符集、控制字符、well-formedness 与 8 UTF-16 单元上限，避免只同步字符集而漏掉长度。
-function isProductionShortSessionId(candidate: string): boolean {
-  return replyFooterShortSessionId(candidate) === candidate;
-}
-
-/** Judge whether a flattened single-text carrier-fallback paragraph is a real
- * compact reply-footer timing line. The first segment must be a symbol-led
- * strict duration (the anchor that rejects prose like "⏳ Queued"). The rest is
- * scanned segment-by-segment with U+2063-delimited session names consumed as
- * atomic tokens, because a session name may itself contain "·" / " · "
- * (e.g. "接口改造·v2"); a naive split on "·" would shred it. Every tail segment
- * must be a known production tail (twin timer, session id, delimiter-wrapped
- * session name, or recipient at-tag). Free text fails, so body prose is kept. */
-function isCompactTimingFooterLine(raw: string): boolean {
-  const text = raw.trim();
-  const duration = `(?:${COMPACT_DURATION_SOURCE})`;
-  const first = new RegExp(`^(?:⏳|⏱)\\s*${duration}`, 'u').exec(text);
-  if (!first) return false;
-  let pos = first[0].length;
-  const segmentPatterns: RegExp[] = [
-    new RegExp(`^(?:⏳|⏱)\\s*${duration}`, 'u'), // 配套计时
-    /^\u2063\u2063[^\u2063<>]+\u2063\u2063/u, // 定界符会话名（内部可含 ·）
-    // 会话名是末段时，右定界符会与尾部目的载体连成 12–17 个 U+2063 并被一起剥掉，
-    // 只剩左定界符；U+2063 前缀只可能来自页脚会话段，按终止形态接受。
-    /^\u2063\u2063[^\u2063<>]+/u,
-    /^(?:<at\s+id=[^>\s]+><\/at>)(?:\s+<at\s+id=[^>\s]+><\/at>)*/u, // 收件人
-  ];
-  while (pos < text.length) {
-    // 段间分隔符：可选空白 + 中点 + 可选空白（允许尾部悬空的 "·"）。
-    const separator = /^\s*·\s*/u.exec(text.slice(pos));
-    if (separator) {
-      pos += separator[0].length;
-      if (pos >= text.length) break;
-      continue;
-    }
-    if (/^\s+$/u.test(text.slice(pos))) break; // 只剩空白
-    const rest = text.slice(pos);
-    // sid 段：捕获完整候选并按生产语义校验（含 8 单元上限）。
-    const sidMatch = /^sid:\s*([\p{L}\p{N}\p{Extended_Pictographic}._:-]+)/u.exec(rest);
-    if (sidMatch) {
-      if (!isProductionShortSessionId(sidMatch[1]!)) return false;
-      pos += sidMatch[0].length;
-      continue;
-    }
-    const matched = segmentPatterns.find(re => re.exec(rest));
-    if (!matched) return false;
-    pos += matched.exec(rest)![0].length;
-  }
-  return true;
-}
-
 /** Recognize a Format A last paragraph whose sole signature evidence is a
  * trailing non-media purpose carrier (12–14× U+2063) stamped by
  * `markGroupContextCardPurpose` onto a reply-card footer, distinguishing known
@@ -1779,20 +1717,19 @@ function isTrailingPurposeCarrierFooterParagraph(paragraph: unknown[]): boolean 
   // Pure carrier-only fallback footer (<font color='grey'>\u2063×12..14</font>).
   if (nodes.length === 0) return true;
 
+  // Session / timing / recipient footers, judged by the producer's own segment
+  // rules. Mentions may arrive as tags inside one text node or as at nodes.
+  const line = nodes.map(node => node.tag === 'at' ? ' <at id=_></at>' : typeof node.text === 'string' ? node.text : '').join('');
+  if (nodes[0].tag === 'text' && startsWithReplyFooterSessionName(line)) return true;
+  if (nodes.every(node => node.tag === 'text' || node.tag === 'at') && isUnsignedReplyFooterLine(line)) return true;
+
   // Single-text shapes (including B→A simplified Markdown flattening).
   if (nodes.length === 1 && nodes[0]?.tag === 'text' && typeof nodes[0].text === 'string') {
     const text = nodes[0].text.trim();
     if (/^(?:(?:✨\s*)?Powered by\s+)?\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)(?:\s*·\s*\[[^\]]+\]\(https?:\/\/[^)\s]+\))?$/i.test(text)) {
       return true;
     }
-    if (/^(?:发送给：|Sent to:)\s*(?:<at\s+id=[^>\s]+><\/at>|@\S+)(?:\s+(?:<at\s+id=[^>\s]+><\/at>|@\S+))*$/i.test(text)) {
-      return true;
-    }
-    if (isCompactTimingFooterLine(text)) {
-      return true;
-    }
-    const sidOnly = /^sid:\s*(.+)$/u.exec(text);
-    if (sidOnly && isProductionShortSessionId(sidOnly[1]!)) {
+    if (isLabeledReplyFooterRecipients(text)) {
       return true;
     }
     if (/^(?:(?:耗时|执行|等待|Elapsed|Waiting|Duration)[:：\s]\S.+|(?:上下文|Context)\s+\S.+|↑\d.+)$/i.test(text)) {

@@ -127,6 +127,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   codexBrowser: boolean;
   codexBrowserAutoApproveOrigins: boolean;
   writableTerminalLinkInCard: boolean;
+  sessionHistoryLinkInCard: boolean;
   /** Codex / TRAE native-goal status card. Default false; only true persists. */
   goalStatusCard: boolean;
   /** Mid-turn replies (see BotConfig.followUpReply). Default false; only true persists. */
@@ -257,6 +258,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
+      sessionHistoryLinkInCard: c.sessionHistoryLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
@@ -327,6 +329,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: true,
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
+      sessionHistoryLinkInCard: false,
       goalStatusCard: false,
       followUpReply: false,
       foldBackgroundUpdates: true,
@@ -524,6 +527,7 @@ async function updateBotCardPrefsInternal(
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
+    apply(entry, 'sessionHistoryLinkInCard', patch.sessionHistoryLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
     apply(entry, 'followUpReply', patch.followUpReply);
     applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
@@ -627,6 +631,7 @@ async function updateBotCardPrefsInternal(
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
+        sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
@@ -748,6 +753,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.writableTerminalLinkInCard !== undefined) {
     bot.config.writableTerminalLinkInCard = patch.writableTerminalLinkInCard || undefined;
+  }
+  if (patch.sessionHistoryLinkInCard !== undefined) {
+    bot.config.sessionHistoryLinkInCard = patch.sessionHistoryLinkInCard || undefined;
   }
   if (patch.goalStatusCard !== undefined) {
     bot.config.goalStatusCard = patch.goalStatusCard || undefined;

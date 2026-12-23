@@ -147,6 +147,15 @@ vi.mock('../src/global-config.js', () => ({
   readGlobalConfigBestEffort: vi.fn(() => ({})),
 }));
 
+const legacyDelivery = vi.hoisted(() => ({
+  deliver: vi.fn(async () => 'delivered' as const),
+  schedule: vi.fn(),
+}));
+vi.mock('../src/core/legacy-tmates-delivery.js', () => ({
+  deliverLegacyTMatesNoticeWithFallback: legacyDelivery.deliver,
+  scheduleLegacyTMatesRetirementRetry: legacyDelivery.schedule,
+}));
+
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
@@ -154,6 +163,7 @@ import { deleteEphemeralCard, deleteMessage } from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 
@@ -251,6 +261,8 @@ beforeEach(() => {
   vi.mocked(deleteEphemeralCard).mockClear();
   vi.mocked(deleteMessage).mockClear();
   requestSessionRestartMock.mockClear();
+  legacyDelivery.deliver.mockClear();
+  legacyDelivery.schedule.mockClear();
   botWith({});
   vi.mocked(canTalk).mockReset();
   vi.mocked(canTalk).mockReturnValue(true);
@@ -370,6 +382,21 @@ describe('close card action', () => {
     await handleCardAction(actionData('close', ADMIN), depsWith(ds), LARK_APP_ID);
 
     expect(closeSessionMock).toHaveBeenCalledWith(SID, expect.anything());
+  });
+
+  it('reconciles the legacy TMates outbox after a card close without treating the toast as an IM ack', async () => {
+    closeSessionMock.mockResolvedValueOnce({
+      ok: true,
+      outcome: 'closed_with_residual',
+      alreadyClosed: false,
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+    });
+
+    const result = await handleCardAction(actionData('close', ADMIN), depsWith(makeDs()), LARK_APP_ID);
+
+    expect(result).toMatchObject({ toast: { type: 'warning' } });
+    expect(legacyDelivery.schedule).toHaveBeenCalledExactlyOnceWith(SID);
+    expect(legacyDelivery.deliver).not.toHaveBeenCalled();
   });
 
   it('lets a direct-message user close the session they opened', async () => {
@@ -578,6 +605,16 @@ describe('close card action', () => {
 
     expect(result).toBeUndefined();
     expect(closeSessionMock).not.toHaveBeenCalled();
+  });
+
+  it('shows the shared migration diagnostic when card resume refuses a legacy TMates row', async () => {
+    const { resumeSession } = await import('../src/core/session-manager.js');
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: false, error: 'legacy_tmates_retirement' });
+    const deps = depsWith(makeDs());
+
+    await handleCardAction(actionData('resume', ADMIN), deps, LARK_APP_ID);
+
+    expect(deps.sessionReply).toHaveBeenCalledExactlyOnceWith(ROOT, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID);
   });
 
   it('keeps restart operator-only for the session owner', async () => {

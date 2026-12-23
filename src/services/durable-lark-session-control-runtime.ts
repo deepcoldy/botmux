@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualForRow } from '../core/legacy-tmates.js';
 import type { DaemonSession } from '../core/types.js';
 import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
 import {
@@ -66,6 +67,7 @@ const TERMINAL_RESUME_REFUSALS = new Set([
   'anchor_occupied',
   'resume_start_failed',
   'workspace_retired',
+  'legacy_tmates_retirement',
   'deferred_unmaterialized',
   'adopt_unsupported',
   'not_found',
@@ -139,6 +141,9 @@ export interface DurableLarkSessionControlRuntimeOptions {
   buildBusyCloseCard?(session: Session, busy: SessionCloseBusyState, rootId: string): string;
   buildPendingCard?(action: 'close' | 'resume', session: Session): string;
   closeResidualText(residual: { reason?: string; taskId?: string }): string;
+  /** Route legacy retirement through its single delivery/ack owner instead of
+   * also enqueueing an unacked generic durable-control notice. */
+  reconcileLegacyTMatesRetirement?(sessionId: string): void;
   closeRefusedText(error: string, taskId?: string): string;
   resumeRefusedText(error: string, activeSessionId?: string, sessionId?: string): string;
   resumeReadinessPollMs?: number;
@@ -672,6 +677,11 @@ export function createDurableLarkSessionControlRuntime(
     // restore the Resume button together with the canonical closed commit.
     let resumeRollbackCard: string | undefined;
 
+    const hasReconciledLegacyTMatesRetirement = (): boolean => {
+      if (!options.reconcileLegacyTMatesRetirement) return false;
+      const current = options.getPersistedSession(control.sessionId) ?? session;
+      return legacyTMatesResidualForRow(current) !== undefined;
+    };
     const result = (
       status: 'closed' | 'active',
       cardJson?: string,
@@ -687,6 +697,7 @@ export function createDurableLarkSessionControlRuntime(
       ...(source === 'lark-command' && control.action === 'close' && status === 'closed'
         && !options.privateCard && session.chatType !== 'p2p' && session.scope !== 'chat'
         && control.rootId === session.rootMessageId && control.rootId.startsWith('om_')
+        && !hasReconciledLegacyTMatesRetirement()
         ? { noticeText: t('card.status.session_closed', undefined, localeForBot(options.larkAppId)) }
         : {}),
       ...extra,
@@ -940,6 +951,14 @@ export function createDurableLarkSessionControlRuntime(
                 const residual = closed.outcome === 'closed_with_residual'
                   ? closed.residual
                   : undefined;
+                const legacyTMatesRetirement = residual?.reason === LEGACY_TMATES_RESIDUAL_REASON
+                  && options.reconcileLegacyTMatesRetirement !== undefined;
+                if (legacyTMatesRetirement) {
+                  // The legacy pump owns delivery + versioned acknowledgement.
+                  // Enqueueing the same warning as generic durable noticeText would
+                  // create a second, unacked delivery owner and replay it at boot.
+                  options.reconcileLegacyTMatesRetirement!(control.sessionId);
+                }
                 return {
                   kind: 'completed' as const,
                   result: result(
@@ -950,7 +969,9 @@ export function createDurableLarkSessionControlRuntime(
                       ...(residual
                         ? {
                             residual: residual as DurableJson,
-                            noticeText: options.closeResidualText(residual),
+                            ...(!legacyTMatesRetirement
+                              ? { noticeText: options.closeResidualText(residual) }
+                              : {}),
                           }
                         : {}),
                     },

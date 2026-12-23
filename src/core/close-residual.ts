@@ -10,8 +10,11 @@
  * remote agent (holding an injected credential) was gone.
  *
  * Dependency-free on purpose: the web dashboard bundle imports it too, so it must
- * not drag in the daemon.
+ * not drag in the daemon. `legacy-tmates` is itself import-free, so the one
+ * wording import below keeps that property.
  */
+
+import { legacyTMatesResidualClause } from './legacy-tmates.js';
 
 /** A remote session the daemon closed LOCALLY but could not cancel. */
 export interface ParsedCloseResidual {
@@ -93,6 +96,9 @@ export function describeCloseResidual(residual: ParsedCloseResidual | undefined)
  */
 export function closeResidualClause(residual: ParsedCloseResidual | undefined): string {
   if (!residual) return '';
+  if (residual.reason === 'legacy_tmates_integration_removed') {
+    return legacyTMatesResidualClause(residual.taskId);
+  }
   return closeResidualIsLocal(residual)
     ? `本地可能残留带凭证的子进程未确认终止（${describeCloseResidual(residual)}），需人工核查该主机进程`
     : `远端会话未取消（${describeCloseResidual(residual)}），需人工清理`;

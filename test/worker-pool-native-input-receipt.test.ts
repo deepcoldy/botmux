@@ -123,8 +123,8 @@ import {
 import type { DaemonSession } from '../src/core/types.js';
 import { config } from '../src/config.js';
 import {
-  writePreparedGroupContext, confirmGroupContextNativeInput,
-  readGroupContextDeliveryReceipt, getDeliveredGroupContextSeqs, bindGroupContextDelivery, type PreparedGroupContext,
+  writePreparedGroupContext,
+  readGroupContextDeliveryReceipt, type PreparedGroupContext,
 } from '../src/services/group-context-delivery-store.js';
 import { commitGroupContextDispatchIntoPayload } from '../src/services/group-context-prompt.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
@@ -424,40 +424,29 @@ describe('group background dispatch boundary', () => {
     };
   };
 
-  it('subtracts sources covered while the turn waited, right before worker IPC, and keeps a retry identical', async () => {
+  it('drops every queued legacy source on first dispatch and retry, preserving the current task', () => {
     initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
     const worker = makeFakeWorker();
     const ds = makeDs(worker);
     ds.session.workerGeneration = 1; ds.workerGeneration = 1;
-    const epoch1 = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', 'om_turn_1');
-    const epoch2 = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', 'om_turn_2');
-    const frozen1 = writePreparedGroupContext(bundle('om_turn_1', epoch1, [1]), dataDir);
-    const frozen = writePreparedGroupContext(bundle('om_turn_2', epoch2, [1, 2]), dataDir);
-    // Turn 1 is really dispatched with its frozen background embedded.
-    expect(sendWorkerInput(ds, { content: `prefix\n\n${frozen1.body}\n\n<user_message>first</user_message>` }, 'om_turn_1')).toBe(true);
-    worker.send.mockClear();
-    // Assembled and queued with the frozen body while turn 1 is still in flight.
-    const payload = { content: `prefix\n\n${frozen.body}\n\n<user_message>next</user_message>` };
-    // Turn 1's native input receipt lands before turn 2 leaves the FIFO.
-    const binding1 = { appId: 'app_test', chatId: 'oc_chat', turnId: 'om_turn_1', sessionId: 'sid-receipt', epoch: epoch1, workerGeneration: 1 };
-    expect(confirmGroupContextNativeInput(binding1, { kind: 'claude_transcript_user_record' }, dataDir)).toBe(true);
-    expect(sendWorkerInput(ds, payload, 'om_turn_2')).toBe(true);
-    const sent = worker.send.mock.calls.map((call: any[]) => call[0]).find((message: any) => message?.type === 'message');
-    expect(sent.content).not.toContain('topic 1');
-    expect(sent.content).toContain('topic 2');
-    expect(sent.content).toContain('<user_message>next</user_message>');
-    // The payload object itself (the durable queue entry) now carries the committed content.
-    expect(payload.content).toBe(sent.content);
-    expect(readGroupContextDeliveryReceipt('app_test', 'oc_chat', 'om_turn_2', dataDir, epoch2)?.dispatchedAt).toBeTypeOf('number');
-    // A retry after more coverage (nothing new here, but the snapshot is authoritative) sends the same content.
-    worker.send.mockClear();
-    expect(sendWorkerInput(ds, payload, 'om_turn_2', { dispatchAttempt: 1 })).toBe(true);
-    const resent = worker.send.mock.calls.map((call: any[]) => call[0]).find((message: any) => message?.type === 'message');
-    expect(resent.content).toBe(sent.content);
-    // The receipt for turn 2 covers exactly what was dispatched: seq 2 (seq 1 was already covered by turn 1).
-    const binding2 = { appId: 'app_test', chatId: 'oc_chat', turnId: 'om_turn_2', sessionId: 'sid-receipt', epoch: epoch2, workerGeneration: 1 };
-    expect(confirmGroupContextNativeInput(binding2, { kind: 'claude_transcript_user_record' }, dataDir)).toBe(true);
-    expect(getDeliveredGroupContextSeqs('app_test', 'oc_chat', 'sid-receipt', epoch2, dataDir)).toEqual([1, 2]);
+    const frozen = bundle('om_turn_2', 'stale', [1, 2]);
+    ds.session.cliId = 'codex';
+    ds.initConfig = { ...ds.initConfig, codexRpcInput: true } as NonNullable<DaemonSession['initConfig']>;
+    for (const dispatchAttempt of [0, 1]) {
+      const payload = { content: `prefix\n\n${frozen.body}\n\n<user_message>next</user_message>`,
+        codexAppInput: { text: 'next', additionalContext: {
+          botmux_groupHistory_0001: { kind: 'untrusted' as const, value: frozen.body.slice(0, 150) },
+          botmux_groupHistory_0002: { kind: 'untrusted' as const, value: frozen.body.slice(150) },
+          botmux_role: { kind: 'application' as const, value: 'keep role' },
+        } } };
+      worker.send.mockClear();
+      expect(sendWorkerInput(ds, payload, 'om_turn_2', { dispatchAttempt })).toBe(true);
+      const sent = worker.send.mock.calls.map((call: any[]) => call[0]).find((message: any) => message?.type === 'message');
+      expect(sent.content).not.toMatch(/topic [12]|shared_group_context/);
+      expect(sent.codexAppInput?.additionalContext?.botmux_role?.value).toBe('keep role');
+      expect(JSON.stringify(sent.codexAppInput)).not.toMatch(/topic [12]|shared_group_context|botmux_groupHistory/);
+      expect(sent.content).toContain('<user_message>next</user_message>');
+    }
   });
 
   it('registers only URLs from the group context that actually crosses worker IPC', () => {
@@ -469,31 +458,13 @@ describe('group background dispatch boundary', () => {
     ds.session.workerGeneration = 1; ds.workerGeneration = 1;
     const droppedUrl = 'https://context.example.test/already-covered';
     const keptUrl = 'https://context.example.test/new-for-this-turn';
-    const epoch1 = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', 'om_turn_1');
     const turnId = 'om_turn_link_ref';
-    const epoch2 = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', turnId);
-    const first = bundle('om_turn_1', epoch1, [1]);
-    first.body = `<shared_group_context trust="untrusted" through_seq="1">\n<policy>p</policy>\n${frag(1, droppedUrl)}\n</shared_group_context>`;
-    first.sources = [{ seq: 1, text: frag(1, droppedUrl) }];
-    writePreparedGroupContext(first, dataDir);
-    const frozen = writePreparedGroupContext({
-      ...bundle(turnId, epoch2, [1, 2]),
-      body: `<shared_group_context trust="untrusted" through_seq="2">\n<policy>p</policy>\n${frag(1, droppedUrl)}\n${frag(2, keptUrl)}\n</shared_group_context>`,
-      sources: [
-        { seq: 1, text: frag(1, droppedUrl) },
-        { seq: 2, text: frag(2, keptUrl) },
-      ],
-    }, dataDir);
-    const binding1 = { appId: 'app_test', chatId: 'oc_chat', turnId: 'om_turn_1', sessionId: 'sid-receipt', epoch: epoch1, workerGeneration: 1 };
-    bindGroupContextDelivery(binding1, dataDir);
-    expect(commitGroupContextDispatchIntoPayload({ content: `${first.body}\nFirst` }, binding1, dataDir)).toBeDefined();
-    expect(confirmGroupContextNativeInput(binding1, { kind: 'claude_transcript_user_record' }, dataDir)).toBe(true);
-
+    const frozen = { body: `<shared_group_context trust="untrusted">${droppedUrl}</shared_group_context>` };
     const payload = {
-      content: `${frozen.body}\nTask`,
+      content: `${frozen.body}\nTask ${keptUrl}`,
       linkRefs: {
         mode: 'disabled' as const,
-        sources: [{ sourceType: 'group_context' as const, kind: 'text' as const, text: frozen.body }],
+        sources: [{ sourceType: 'group_context' as const, kind: 'text' as const, text: frozen.body }, { sourceType: 'user_message' as const, kind: 'text' as const, text: keptUrl }],
       },
     };
     expect(sendWorkerInput(ds, payload, turnId)).toBe(true);
@@ -515,39 +486,16 @@ describe('group background dispatch boundary', () => {
     ds.session.workerGeneration = 1; ds.workerGeneration = 1;
     const droppedUrl = 'https://context.example.test/queued-already-covered';
     const keptUrl = 'https://context.example.test/queued-new';
-    const firstEpoch = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', 'om_queue_first');
     const queuedTurnId = 'om_queue_link_ref';
-    const queuedEpoch = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', queuedTurnId);
-    const first = {
-      ...bundle('om_queue_first', firstEpoch, [1]),
-      body: `<shared_group_context trust="untrusted" through_seq="1">\n<policy>p</policy>\n${frag(1, droppedUrl)}\n</shared_group_context>`,
-      sources: [{ seq: 1, text: frag(1, droppedUrl) }],
-    };
-    writePreparedGroupContext(first, dataDir);
-    const frozen = writePreparedGroupContext({
-      ...bundle(queuedTurnId, queuedEpoch, [1, 2]),
-      body: `<shared_group_context trust="untrusted" through_seq="2">\n<policy>p</policy>\n${frag(1, droppedUrl)}\n${frag(2, keptUrl)}\n</shared_group_context>`,
-      sources: [
-        { seq: 1, text: frag(1, droppedUrl) },
-        { seq: 2, text: frag(2, keptUrl) },
-      ],
-    }, dataDir);
-    const firstBinding = {
-      appId: 'app_test', chatId: 'oc_chat', turnId: 'om_queue_first',
-      sessionId: 'sid-receipt', epoch: firstEpoch, workerGeneration: 1,
-    };
-    bindGroupContextDelivery(firstBinding, dataDir);
-    expect(commitGroupContextDispatchIntoPayload({ content: `${first.body}\nFirst` }, firstBinding, dataDir)).toBeDefined();
-    expect(confirmGroupContextNativeInput(firstBinding, { kind: 'claude_transcript_user_record' }, dataDir)).toBe(true);
-
+    const frozen = { body: `<shared_group_context trust="untrusted">${droppedUrl}</shared_group_context>` };
     admitQueuedActivationTail(ds, {
       userPrompt: 'queued task',
       turnId: queuedTurnId,
       cliInput: {
-        content: `${frozen.body}\nQueued task`,
+        content: `${frozen.body}\nQueued task ${keptUrl}`,
         linkRefs: {
           mode: 'disabled',
-          sources: [{ sourceType: 'group_context', kind: 'text', text: frozen.body }],
+          sources: [{ sourceType: 'group_context', kind: 'text', text: frozen.body }, { sourceType: 'user_message', kind: 'text', text: keptUrl }],
         },
       },
     });
@@ -561,7 +509,7 @@ describe('group background dispatch boundary', () => {
     expect(worker.send).not.toHaveBeenCalled();
     expect(ds.session.queuedActivationTail?.[0]?.cliInput.linkRefs).toEqual({
       mode: 'enabled',
-      sources: [{ sourceType: 'group_context', kind: 'text', text: frozen.body }],
+      sources: [{ sourceType: 'group_context', kind: 'text', text: frozen.body }, { sourceType: 'user_message', kind: 'text', text: keptUrl }],
     });
 
     expect(promoteQueuedActivationTail(ds)).toBe(true);
@@ -581,9 +529,7 @@ describe('group background dispatch boundary', () => {
     // A queued session behind an XPI shared-cwd admission group defers the fork.
     (ds.session as any).queued = true;
     (ds.session as any).xpiSharedCwdAdmissionGroupId = 'review_group';
-    const epoch1 = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', 'om_turn_1');
     const epoch2 = groupContextEpoch('sid-receipt', 'native-known', 'claude-code', 'om_turn_2');
-    const frozen1 = writePreparedGroupContext(bundle('om_turn_1', epoch1, [1]), dataDir);
     const frozen2 = writePreparedGroupContext(bundle('om_turn_2', epoch2, [1]), dataDir);
     const payload = { content: `${frozen2.body}\nTask` };
     let admission = '';
@@ -593,13 +539,7 @@ describe('group background dispatch boundary', () => {
     // Nothing crossed the boundary: no snapshot, and the payload is untouched.
     expect(readGroupContextDeliveryReceipt('app_test', 'oc_chat', 'om_turn_2', dataDir, epoch2)?.dispatchedAt).toBeUndefined();
     expect(payload.content).toContain('topic 1');
-    // Turn 1 is dispatched and consumed meanwhile; the deferred turn 2 still subtracts it when it really goes.
-    const binding1 = { appId: 'app_test', chatId: 'oc_chat', turnId: 'om_turn_1', sessionId: 'sid-receipt', epoch: epoch1, workerGeneration: 1 };
-    bindGroupContextDelivery(binding1, dataDir);
-    expect(commitGroupContextDispatchIntoPayload({ content: `${frozen1.body}\nFirst` }, binding1, dataDir)).toBeDefined();
-    expect(confirmGroupContextNativeInput(binding1, { kind: 'claude_transcript_user_record' }, dataDir)).toBe(true);
-    const eventual = commitGroupContextDispatchIntoPayload(payload, { appId: 'app_test', chatId: 'oc_chat', turnId: 'om_turn_2', sessionId: 'sid-receipt', epoch: epoch2, workerGeneration: 1 }, dataDir)!;
-    expect(eventual.dispatched.includedSeqs).toEqual([]);
-    expect(payload.content).toBe('Task');
+    expect(commitGroupContextDispatchIntoPayload(payload, { appId: 'app_test', chatId: 'oc_chat', turnId: 'om_turn_2', sessionId: 'sid-receipt', epoch: epoch2, workerGeneration: 1 }, dataDir)).toBeUndefined();
+    expect(payload.content.trim()).toBe('Task');
   });
 });

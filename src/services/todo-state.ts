@@ -19,7 +19,7 @@ import { resolveSessionTranscriptPath, type TranscriptPathQuery } from './transc
 import { CursorFooterRunTracker } from './cursor-footer-run.js';
 import { openQoderJsonlNoSymlinks } from './qoder-usage.js';
 import { openSafeRegularFileFd } from './safe-transcript-open.js';
-import { eventTimeMs, isClaudeUserInterruptEvent } from './claude-transcript.js';
+import { eventTimeMs, isClaudeApiRequestBlob, isClaudeUserInterruptEvent } from './claude-transcript.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed';
@@ -348,6 +348,8 @@ function abandonUnfinished(state: TodoFoldState, atMs: number | undefined): void
 /** 把单条已解析记录折叠进状态（就地修改）。 */
 export function foldTodoEntry(state: TodoFoldState, entry: any): void {
   if (state.kind === 'claude') {
+    // 请求副本会重复旧的工具调用且没有时间戳，折进来会打回状态、丢掉完成时刻。
+    if (isClaudeApiRequestBlob(entry)) return;
     const seq = (state.seq ?? 0) + 1;
     state.seq = seq;
     const entryAtMs = eventTimeMs(entry);

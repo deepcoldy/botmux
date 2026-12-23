@@ -21,6 +21,24 @@ export type QuotedReadMessage = RenderedQuotedMessage & {
   attachmentDownloadSkipped?: boolean;
 };
 
+export async function assertMessageOriginsAllowed(
+  items: unknown[], isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>,
+) {
+  if (!isChatBlocked) return;
+  const origins = new Set<string>();
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || !('chat_id' in item) || typeof item.chat_id !== 'string' || !item.chat_id) {
+      throw Object.assign(new Error('Context Sharing: 无法确认消息来源群，拒绝读取原文或附件。请用户补充必要信息。'), { exitCode: 1 });
+    }
+    origins.add(item.chat_id);
+  }
+  for (const chatId of origins) {
+    if (await isChatBlocked(chatId)) {
+      throw Object.assign(new Error('Context Sharing: 该消息所在群不允许读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
+    }
+  }
+}
+
 export async function readQuotedMessages(
   appId: string,
   options: QuotedReadOptions,
@@ -36,17 +54,6 @@ export async function readQuotedMessages(
     isChatBlocked?: (chatId: string | undefined) => boolean | Promise<boolean>;
   },
 ) {
-  const assertChatAllowed = async (chatId: unknown): Promise<void> => {
-    if (!deps.isChatBlocked) return;
-    // The policy is installed by the CLI. An unprovable origin chat must not
-    // be treated as an allowed non-progress group.
-    if (typeof chatId !== 'string' || !chatId) {
-      throw Object.assign(new Error('Context Sharing: 无法确认消息来源群，拒绝读取原文或附件。请用户补充必要信息。'), { exitCode: 1 });
-    }
-    if (await deps.isChatBlocked(chatId)) {
-      throw Object.assign(new Error('Context Sharing: 该消息所在群为进度模式，无法读取原文或下载附件。请用户补充必要信息。'), { exitCode: 1 });
-    }
-  };
   return withMessageReadContext(async () => {
     const results = await mapHistoryReads(options.messageIds, async messageId => {
       try {
@@ -60,16 +67,7 @@ export async function readQuotedMessages(
         // (the platform returns the whole flat descendant tree in detail.items)
         // BEFORE rendering/expansion/download. A descendant whose origin chat
         // cannot be proven fails closed too.
-        await assertChatAllowed(rawMessage.chat_id);
-        for (const item of Array.isArray(detail?.items) ? detail.items : []) {
-          if (!item || typeof item !== 'object') continue;
-          const record = item as Record<string, unknown>;
-          // Renderable merge-forward nodes can be keyed by upper_message_id and
-          // may omit their own message_id; authorize every message-like node.
-          const messageLike = 'message_id' in record || 'upper_message_id' in record
-            || 'root_id' in record || 'msg_type' in record || 'message_type' in record;
-          if (messageLike) await assertChatAllowed(record.chat_id);
-        }
+        await assertMessageOriginsAllowed(detail.items, deps.isChatBlocked);
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
         );
