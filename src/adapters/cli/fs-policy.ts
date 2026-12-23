@@ -73,6 +73,11 @@ export interface FsPolicy {
   /** Trusted native-capability files re-opened read-only AFTER finalDenyPaths.
    *  Used only for exact, daemon-computed paths; never populated from user grants. */
   finalReadOnlyCarvePaths?: string[];
+  /** When the context requested conflict recording instead of throwing (a
+   *  predicted reattach whose profile/argv are unused unless the backend
+   *  downgrades to fresh), the bidirectional carve/deny overlaps are returned
+   *  here so the authoritative fresh-spawn gate can fail closed. */
+  verifiedCarveConflicts?: { carve: string; deny: string }[];
   /** No-transport turns: caller-supplied allow paths (extraWrite / readonlyRoots /
    *  user RW+RO) that fell inside a Feishu-authority root and were dropped before
    *  merge (fail-closed). Empty/absent otherwise. The worker LOGS these so a
@@ -172,6 +177,13 @@ export interface FsPolicyContext {
    *  appended to finalReadOnlyCarvePaths so the Darwin scratch HOME seal re-opens
    *  them last. Keep this to exact verified directories, never broad parents. */
   verifiedReadonlyRoots?: readonly string[];
+  /** When true, a verified-carve/deny conflict is recorded on the returned
+   *  policy (`verifiedCarveConflicts`) instead of throwing FsPolicyConfigError.
+   *  Used for a PREDICTED persistent reattach, where the rebuilt policy/argv are
+   *  unused if the backend attaches to the live pane; the authoritative
+   *  fresh-spawn hook re-checks the recorded conflicts and fails closed if the
+   *  backend downgrades to a real fresh launch. Default false (throw). */
+  deferVerifiedCarveConflict?: boolean;
   /** Read-only roots the daemon generated for THIS session under
    *  sessionDataDir (runtime skill delivery dirs, Pi initial-prompt dir).
    *  Unlike readonlyRoots they are NOT dropped for a no-transport turn, but only
@@ -2083,7 +2095,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
     ],
   );
-  if (verifiedDenyConflicts.length > 0) {
+  if (verifiedDenyConflicts.length > 0 && !ctx.deferVerifiedCarveConflict) {
     const first = verifiedDenyConflicts[0]!;
     throw new FsPolicyConfigError(
       'verified-root-deny-conflict',
@@ -2096,6 +2108,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
 
   return {
     rules,
+    ...(ctx.deferVerifiedCarveConflict && verifiedDenyConflicts.length > 0
+      ? { verifiedCarveConflicts: verifiedDenyConflicts }
+      : {}),
     protectedDenyPaths: ctx.protectedDenyPaths,
     protectedReadOnlyPaths: ctx.protectedReadOnlyPaths,
     net: ctx.net !== false,

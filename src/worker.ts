@@ -53444,6 +53444,9 @@ async function spawnCliBody(
   // through sessionOwnedReadonlyRoots below). The verified array feeds fs-policy
   // verified roots and the Darwin RO carve.
   const piExtensionFlavor: 'pi' | 'omp' = cfg.cliId === 'oh-my-pi' ? 'omp' : 'pi';
+  // Carve/deny conflict deferred from buildFsPolicy during a predicted reattach;
+  // the authoritative validateFreshLaunch hook throws it if the backend goes fresh.
+  let piDeferredCarveConflictError: Error | undefined;
   const piExtensionVerifiedRoots: string[] =
     cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi'
       ? resolveVerifiedPiExtensionRoots(args, {
@@ -55259,6 +55262,9 @@ async function spawnCliBody(
       // Trust-verified adapter code roots: precise per-spawn, exempt from
       // no-transport dropAuthority; also fed to the Darwin final carve below.
       verifiedReadonlyRoots: piExtensionVerifiedRoots,
+      // Predicted reattach: don't let a historical carve/deny conflict abort
+      // recovery wiring; record it for the authoritative fresh-spawn hook.
+      deferVerifiedCarveConflict: willReattachPersistent,
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
       // User-configured Compiled Wiki roots NEVER enter here — they pass through
@@ -55304,6 +55310,16 @@ async function spawnCliBody(
         throw err;
       }
     })();
+    // Predicted reattach: a recorded carve/deny conflict is deferred to the
+    // authoritative fresh-spawn hook. Pure attach never calls the hook.
+    if (policy.verifiedCarveConflicts?.length) {
+      const first = policy.verifiedCarveConflicts[0]!;
+      piDeferredCarveConflictError = new Error(
+        `[file-sandbox] Pi extension root ${first.carve} overlaps an effective deny ${first.deny}; `
+        + 'denies take precedence over the extension carve.',
+      );
+      log(`[file-sandbox] deferred verified-carve conflict for predicted reattach ${cfg.sessionId}: ${first.carve} vs ${first.deny}`);
+    }
     // A no-transport turn drops caller allow paths (extraWrite / readonlyRoots /
     // user RW+RO) that fell inside a Feishu-authority root. Log the suppression so
     // it's diagnosable rather than a silent hole (codex).
@@ -57006,9 +57022,13 @@ async function spawnCliBody(
           // invokes this (it ignores bin/args).
           ...(cfg.cliId === 'pi' || cfg.cliId === 'oh-my-pi' ? {
             validateFreshLaunch: () => {
+              // A policy carve/deny conflict deferred for a predicted reattach
+              // must still abort if the backend authoritatively goes fresh.
+              if (piDeferredCarveConflictError) throw piDeferredCarveConflictError;
               resolveVerifiedPiExtensionRoots(args, {
                 daemonOwnedExtensionRoots: piInitialPromptReadonlyRoots,
                 strict: true,
+                requireBoundary: true,
                 flavor: piExtensionFlavor,
               });
             },

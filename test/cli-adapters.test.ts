@@ -3527,6 +3527,20 @@ describe('pi buildArgs', () => {
     }
   });
 
+  it('requireBoundary fails closed when a fresh launch lacks the boundary extension', () => {
+    // Predicted reattach skipped materialization and omitted --extension; if the
+    // backend downgrades to fresh, the authoritative gate must reject the missing
+    // boundary even though there is no unsupported extra.
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--version'], { strict: true, requireBoundary: true },
+    )).toThrow(/missing the botmux turn-boundary extension/);
+    // The daemon initial-prompt extension alone does not satisfy the boundary.
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--extension', '/data/pi-initial-prompts/sess/pi-initial-prompt-extension.mjs'],
+      { strict: true, requireBoundary: true, daemonOwnedExtensionRoots: ['/data/pi-initial-prompts/sess'] },
+    )).toThrow(/missing the botmux turn-boundary extension/);
+  });
+
   it('dedupes identical extension paths but rejects unrecognized/user paths', () => {
     // A repeated identical unrecognized path is deduped before the guard: the
     // unsupported list names it once.
@@ -3992,6 +4006,26 @@ describe('pi buildArgs', () => {
     })).toThrow(/Failed to resolve or materialize Pi turn-boundary extension/);
   });
 
+  it('does not throw on a predicted reattach when extension materialization fails (live-pane recovery)', () => {
+    // A live pane already runs its extension; rebuilt argv is ignored on pure
+    // attach. Materialization failure must not block recovery wiring. The fresh
+    // downgrade gate (validateFreshLaunch + requireBoundary) fails closed.
+    const adapterFailing = createPiAdapter('/bin/pi', () => undefined);
+    const args = adapterFailing.buildArgs({
+      sessionId: 'sess-pi-reattach',
+      resume: true,
+      reattach: true,
+    });
+    expect(args).not.toContain('--extension');
+    expect(args).not.toContain('/$bunfs/');
+    // Without the reattach hint the same failure still throws (fresh cold start).
+    expect(() => adapterFailing.buildArgs({
+      sessionId: 'sess-pi-fresh',
+      resume: false,
+      reattach: false,
+    })).toThrow(/Failed to resolve or materialize/);
+  });
+
   const defaultPiCoreCandidate = '/root/.local/share/fnm/node-versions/v22.21.1/installation/lib/node_modules/@earendil-works/pi-coding-agent/dist/core';
   const piCoreDir = (process.env.PI_CODING_AGENT_CORE_DIR && existsSync(join(process.env.PI_CODING_AGENT_CORE_DIR, 'resource-loader.js')))
     ? process.env.PI_CODING_AGENT_CORE_DIR
@@ -4262,6 +4296,21 @@ describe('oh-my-pi buildArgs', () => {
       sessionId: 'sess-omp-fail',
       resume: false,
     })).toThrow(/Failed to resolve or materialize Pi turn-boundary extension for OMP/);
+  });
+
+  it('does not throw on OMP predicted reattach when extension materialization fails', () => {
+    const adapterFailing = createOhMyPiAdapter('/bin/omp', () => undefined);
+    const args = adapterFailing.buildArgs({
+      sessionId: 'sess-omp-reattach',
+      resume: true,
+      reattach: true,
+    });
+    expect(args).not.toContain('--extension');
+    expect(() => adapterFailing.buildArgs({
+      sessionId: 'sess-omp-fresh',
+      resume: false,
+      reattach: false,
+    })).toThrow(/Failed to resolve or materialize/);
   });
 
   it('preserves native OMP system prompt array and appends Botmux routing in before_agent_start', () => {

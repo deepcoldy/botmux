@@ -2872,8 +2872,27 @@ describe('verified extension carve vs explicit deny precedence', () => {
     }
   });
 
-  it('emits mandatory deny regexes AFTER the final carve allow so regex secrets stay denied', () => {
-    // A mandatory credential regex that can match inside the carve subtree must
+  it('records (instead of throwing) a carve conflict in defer mode for predicted reattach', () => {
+    // A live-pane reattach does not use the rebuilt policy; the conflict must be
+    // returned for the authoritative fresh-spawn hook to enforce, not abort the
+    // recovery wiring.
+    const cfgPath = `${extRoot}/bots.json`;
+    const policy = buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      loadedBotsConfigPath: cfgPath,
+      deferVerifiedCarveConflict: true,
+    }));
+    expect(policy.verifiedCarveConflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ carve: extRoot, deny: cfgPath }),
+    ]));
+    // Default (no defer) still throws.
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      loadedBotsConfigPath: cfgPath,
+    }))).toThrowError(FsPolicyConfigError);
+  });
+
+  it('emits mandatory deny regexes AFTER the final carve allow so regex secrets stay denied', () => {    // A mandatory credential regex that can match inside the carve subtree must
     // win under Seatbelt last-match-wins, even though the whole carve is allowed.
     const regex = `^${extRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/secret-.*$`;
     const policy = buildFsPolicy(ctx({

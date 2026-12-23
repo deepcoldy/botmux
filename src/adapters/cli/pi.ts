@@ -514,6 +514,13 @@ export interface ResolvePiExtensionRootsOptions {
   /** Which Pi-family CLI's option syntax to parse for arity-aware value
    *  skipping. `pi` (default) and `oh-my-pi` have different value options. */
   flavor?: 'pi' | 'omp';
+  /** Require at least one botmux turn-boundary extension (trust-verified hash
+   *  dir or the absolute bundled source) in argv. Used by the authoritative
+   *  fresh-spawn gate so a predicted-reattach that skipped materialization and
+   *  then downgrades to a real fresh launch fails closed instead of starting
+   *  without the boundary extension. The daemon initial-prompt extension alone
+   *  does not satisfy this. */
+  requireBoundary?: boolean;
 }
 
 export function resolveVerifiedPiExtensionRoots(
@@ -524,11 +531,13 @@ export function resolveVerifiedPiExtensionRoots(
   const distinct = [...new Set(extractAllPiExtensionArgvPaths(args, { flavor: options.flavor }))];
   const roots: string[] = [];
   const unsupported: string[] = [];
+  let boundarySeen = false;
   const bundledSource = bundledSourceTurnBoundaryPath();
   for (const extPath of distinct) {
     const verifiedDir = classifyVerifiedExtensionDir(extPath);
     if (verifiedDir) {
       roots.push(verifiedDir);
+      boundarySeen = true;
       continue;
     }
     if (isDaemonOwnedInitialPromptExtension(extPath, options.daemonOwnedExtensionRoots ?? [])) {
@@ -542,6 +551,7 @@ export function resolveVerifiedPiExtensionRoots(
     // cfg.workingDir (or the scratch clone cwd), which can be a different file.
     // Botmux's own injected path is always absolute (import.meta.url-derived).
     if (isAbsolute(extPath) && bundledSource && resolve(extPath) === resolve(bundledSource)) {
+      boundarySeen = true;
       continue;
     }
     unsupported.push(extPath);
@@ -556,6 +566,16 @@ export function resolveVerifiedPiExtensionRoots(
       `Unsupported --extension path(s) for Pi/OMP: ${unsupported.join(', ')}. `
       + 'Botmux authorizes only its trust-verified turn-boundary extension and the '
       + 'session-owned initial-prompt extension; remove the extra --extension from CLI_EXTRA_ARGS.',
+    );
+  }
+  // Authoritative fresh gate: a real fresh Pi/OMP launch always carries the
+  // boundary extension. If a predicted reattach skipped materialization and the
+  // backend downgraded to fresh, fail closed here rather than launch unprotected.
+  if (options.requireBoundary && !boundarySeen) {
+    throw new Error(
+      'Pi/OMP fresh launch is missing the botmux turn-boundary extension; '
+      + 'refusing to start without it (reattach materialization was skipped and the '
+      + 'launch downgraded to fresh).',
     );
   }
   return [...new Set(roots)];
@@ -894,6 +914,7 @@ export function createPiAdapter(
       projectTrusted,
       promptInjection,
       sandboxSessionDir,
+      reattach,
     }) {
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
       const botmuxAppendPrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
@@ -921,12 +942,23 @@ export function createPiAdapter(
       // cannot predict runtime project trust decisions. Appending via the extension
       // after native discovery completes preserves 100% faithful native project trust
       // resolution while cleanly injecting Botmux rules.
-      const turnBoundaryExt = resolveExtensionPath();
+      let turnBoundaryExt = resolveExtensionPath();
       if (!turnBoundaryExt) {
-        throw new Error(
-          'Failed to resolve or materialize Pi turn-boundary extension; ' +
-          'refusing to start without extension to avoid suppressing native APPEND_SYSTEM.md discovery',
-        );
+        // A predicted pure reattach does not launch a new Pi process (the live
+        // pane keeps its own extension), so a transient materialization/trust
+        // failure must not block recovery re-wiring. Omit the flag for the
+        // rebuilt argv; if the backend authoritatively downgrades to a fresh
+        // spawn, the worker's validateFreshLaunch hook re-checks and fails closed.
+        if (reattach) {
+          logger.warn('pi: turn-boundary extension unavailable during predicted reattach; '
+            + 'omitting from rebuilt argv (live pane unaffected; fresh downgrade is gated)');
+          turnBoundaryExt = undefined;
+        } else {
+          throw new Error(
+            'Failed to resolve or materialize Pi turn-boundary extension; '
+            + 'refusing to start without extension to avoid suppressing native APPEND_SYSTEM.md discovery',
+          );
+        }
       }
 
       if (env && promptInjection === 'none') clearBotmuxPromptEnv(env);
