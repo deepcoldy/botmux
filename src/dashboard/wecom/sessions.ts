@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
+import { compactText } from '../../core/session-message-preview.js';
 import { fleetProcessIdentityRuntime, type FleetProcessIdentityRuntime } from '../../core/fleet-process-identity.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
@@ -337,6 +338,12 @@ export class WecomDashboardSessions {
     // Terminal and takeover need the same thing: a live worker this row's proxy belongs to (one identity read).
     const attachable = online && !closed && !lock && typeof row.workerPid === 'number' && Boolean(this.runtime.readIdentity(row.workerPid))
       && Number.isInteger(row.proxyPort);
+    // Match the Lark producer contract: `preview*Text` is the capped one-line
+    // summary (120 user / 220 bot); the raw text stays in `preview*FullText`
+    // for `view=single`/tooltip. Without this the list payload carries the
+    // full transcript twice and the packed size win collapses for WeCom.
+    const userPreviewFull = latest?.message?.text ?? latest?.request?.envelope?.rawText ?? '';
+    const botPreviewFull = latest?.result ?? '';
     const result: WecomSessionRow = {
       sessionId: encodeWecomSessionId(scope.id, scope.coreIdentity, native),
       provider: 'wecom',
@@ -375,10 +382,10 @@ export class WecomDashboardSessions {
       },
       controlGeneration: generation ?? 'pending',
       ...(lock ? { managementState: lock } : {}),
-      previewUserText: latest?.message?.text ?? latest?.request?.envelope?.rawText ?? '',
-      previewUserFullText: latest?.message?.text ?? latest?.request?.envelope?.rawText ?? '',
-      previewBotText: latest?.result ?? '',
-      previewBotFullText: latest?.result ?? '',
+      previewUserText: compactText(userPreviewFull, 120),
+      previewUserFullText: userPreviewFull,
+      previewBotText: compactText(botPreviewFull, 220),
+      previewBotFullText: botPreviewFull,
       previewBotState: latest?.result ? 'replied' : 'pending',
     };
     for (const field of ['model', 'kanbanColumn', 'kanbanColumnAt', 'kanbanPosition', 'repoName', 'gitBranch', 'lastTurn', 'hasUnsettledTask']) {

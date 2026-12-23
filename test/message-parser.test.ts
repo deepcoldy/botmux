@@ -14,6 +14,7 @@ import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, 
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
 import { markGroupContextCardPurpose } from '../src/im/lark/group-context-card.js';
+import { QODER_REASONING_EFFORTS } from '../src/services/qoder-model-catalog.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -1351,6 +1352,262 @@ describe('Interactive card parsing: footer stripped structurally (custom brand)'
 
     expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文\n末段正文');
     expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文\n末段正文');
+  });
+
+  const carrierFallbackCard = (lastParagraph: string) => ({
+    elements: [
+      [{ tag: 'text', text: '第一段正文' }],
+      // Only the 12-char purpose carrier signs the paragraph; the ordinary
+      // four-character footer marker is absent, so the single-text footer
+      // allowlist is the only thing deciding footer vs body.
+      [{ tag: 'text', text: `${lastParagraph}${'\u2063'.repeat(12)}` }],
+    ],
+  });
+
+  it.each([
+    ['hourglass seconds', '⏳ 6s'],
+    ['hourglass sub-second', '⏳ <1s'],
+    ['hourglass combined units', '⏳ 1h2m3s'],
+    ['hourglass hours+seconds', '⏳ 1h5s'],
+    ['hourglass minutes+seconds', '⏳ 1m30s'],
+    ['hourglass with execution timer', '⏳ 6s · ⏱ 1m'],
+    ['hourglass timer with sid', '⏳ 6s · ⏱ 1m · sid: 1a2b3c4d'],
+    ['execution timer', '⏱ 1m'],
+    ['execution timer combined', '⏱ 8m36s'],
+    ['sid 7 hanzi units', '⏱ 6s · sid: 请保留这一整段'],
+    ['sid 8 hanzi units', '⏱ 6s · sid: 请保留这一整段正'],
+    ['sid 8 ascii units', '⏱ 6s · sid: 12345678'],
+    ['standalone sid 7 hanzi units', 'sid: 请保留这一整段'],
+    ['standalone sid 8 hanzi units', 'sid: 请保留这一整段正'],
+    ['sid emoji boundary 8 utf16 units', '⏱ 6s · sid: 😀abcdef'],
+    ['legacy localized wait', '等待 6s'],
+  ])('strips a valid compact telemetry footer in the carrier fallback: %s', (_label, footerText) => {
+    const card = carrierFallbackCard(footerText);
+    expect(extractCardContent(JSON.stringify(card))).toBe('第一段正文');
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toBe('第一段正文');
+  });
+
+  it.each([
+    ['hourglass status word', '⏳ Queued'],
+    ['bold hourglass status', '⏳ **Queued**'],
+    ['localized status prose', '⏳ 等待执行'],
+    ['english status sentence', '⏳ Waiting for a response'],
+    ['ordinary hourglass prose', '⏳ please keep this prose'],
+    ['duration-like prefix plus prose', '⏳ 6s please keep this prose'],
+    ['stopwatch status word', '⏱ Queued'],
+    ['stopwatch ordinary prose', '⏱ please keep this prose'],
+    // sid 形状但超过生产端 8 UTF-16 单元上限，是正文而非合法短 ID（复审 R4）。
+    ['overlong unicode sid prose', '⏱ 6s · sid: 请保留这一整段正文'],
+    ['overlong ascii sid', '⏱ 6s · sid: 123456789'],
+    ['emoji pushes sid over 8 units', '⏱ 6s · sid: 😀abcdefg'],
+    ['sid-only overlong unicode with punctuation', 'sid: 请保留这一整段正文（9 个汉字）'],
+    ['standalone overlong unicode sid', 'sid: 请保留这一整段正文'],
+    ['delimited text the name sanitizer would rewrite', '\u2063\u2063please *keep* this\u2063\u2063 · ⏱ 6s'],
+    ['trailing delimited text the name sanitizer would rewrite', '⏱ 6s · \u2063\u2063please *keep* this\u2063\u2063 · <at id=ou_x></at>'],
+    ['trailing open-delimited text the name sanitizer would rewrite', '⏱ 6s · \u2063\u2063please *keep* this'],
+    ['duration the footer never writes', '⏱ 90s'],
+    ['timing plus prose segment', '⏱ 6s · please keep this prose'],
+    ['timing plus prose around a mention', '⏱ 6s · ask <at id=ou_x></at> to confirm'],
+    ['timing plus bare name', '⏱ 6s · @someone'],
+    ['timings in reverse order', '⏱ 6s · ⏳ 6s'],
+    ['sid label with prose', 'sid: abc please keep this prose'],
+    ['sid longer than a short ID', '⏱ 6s · sid: abcdefghi'],
+    ['sid with Markdown', '⏱ 6s · sid: a[b](c'],
+    ['overlong sid before usage-like prose', 'sid: 请保留这一整段正文 · 上下文 待补充'],
+    ['sid before prose led by the usage label', 'sid: abc · Context is missing from the report'],
+    ['sid before localized prose led by the usage label', 'sid: 会话 · 上下文 3 个问题待修'],
+    ['sid before prose led by an arrow', 'sid: 会话 · ↑3 个问题待修'],
+    ['sid before a usage value running into prose', 'sid: abc · Context 100/1K is too small'],
+    ['usage followed by localized prose', 'sid: a1b2c3d4 · 上下文 150K/200K (75%) · 建议先压缩再继续'],
+    ['usage followed by prose', 'sid: a1b2c3d4 · Context 100K · please restart this session'],
+    ['usage followed by bold prose', 'sid: a1b2c3d4 · 上下文 100/1K · **重要** 请看'],
+    ['usage followed by a bold word', 'sid: a1b2c3d4 · 上下文 100/1K · **重要**'],
+    ['usage followed by bold prose after a no-break space', 'sid: a1b2c3d4 · 上下文 100/1K · **重要**\u00a0请看'],
+    ['usage followed by bold prose in parentheses', 'sid: a1b2c3d4 · 上下文 100/1K · **重要** (请看)'],
+    ['usage and timing followed by prose', 'sid: a1b2c3d4 · 上下文 100/1K · ⏱ 6s · 请看'],
+    ['usage segments out of order', 'sid: a1b2c3d4 · 上下文 100/1K · 7d 5% · 5h 18%'],
+    ['usage followed by a percentage the footer never writes', 'sid: a1b2c3d4 · 上下文 100/1K · 5h 180%'],
+    ['sid and timing on separate lines', 'sid: abc\n· ⏱ 6s'],
+    ['sid and mention on separate lines', 'sid: abc\n· <at id=ou_x></at>'],
+    ['timing and sid on separate lines', '⏱ 6s ·\nsid: abc'],
+    ['sid label and value on separate lines', 'sid:\nabc'],
+    ['timing symbol and value on separate lines', '⏱\n6s'],
+    ['separator without spaces', 'sid: abc·⏱ 6s'],
+    ['timing plus a labelled bare name', '⏱ 6s · 发送给：@Owner'],
+    ['sid and usage on separate lines', 'sid: abc\n· 上下文 100/1K'],
+    ['sid plus prose segment', 'sid: a1b2c3d4 · please keep this prose · ⏱ 6s'],
+    ['name without delimiters', '接口改造 · ⏱ 6s'],
+    ['delimited text inside prose', '看 \u2063\u2063接口改造\u2063\u2063 · ⏱ 6s'],
+    ['delimited name followed by prose', '\u2063\u2063接口改造\u2063\u2063 please keep this prose'],
+    ['body line above a delimited name', '\u2063\u2063接口改造\u2063\u2063 · ⏱ 6s\nplease keep this prose'],
+  ])('keeps a symbol-led body paragraph in the carrier fallback: %s', (_label, bodyText) => {
+    const card = carrierFallbackCard(bodyText);
+    expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${bodyText}`);
+    expect(parseApiMessage(makeMsg('interactive', card)).content).toContain(bodyText);
+  });
+
+  // 用真实 card builder 产出完整页脚，再模拟「目的载体是唯一签名证据」的 Format A
+  // 单文本平铺，防止手写尾段枚举与生产组合漂移（复审 R2）。
+  it.each([
+    ['execution timer + recipient', { executionDurationMs: 60_000 }],
+    ['wait + execution timer + recipient', { waitingDurationMs: 6_000, executionDurationMs: 60_000 }],
+    ['timer + dot/colon sid + recipient', { executionDurationMs: 6_000, shortSessionId: 'abc.def-' }],
+    ['timer + unicode sid + recipient', { executionDurationMs: 6_000, shortSessionId: '接口改造-res' }],
+    ['timer + emoji sid + recipient', { executionDurationMs: 6_000, shortSessionId: '😀abcdef' }],
+    // 会话名内部允许含 "·" / " · "（#5844 用例 接口改造·v2），定界符扫描必须整体消费。
+    ['timer + middot session name + recipient', { executionDurationMs: 6_000, shortSessionId: 'a1b2c3d4', sessionName: '接口改造·v2' }],
+    ['timer + spaced-middot session name + recipient', { executionDurationMs: 6_000, shortSessionId: 'a1b2c3d4', sessionName: '名称 · 带空格' }],
+  ])('builder-generated carrier fallback strips the full compact tail: %s', (_label, timing) => {
+    const raw = buildCanonicalFinalReplyCard({
+      markdown: '正文内容',
+      brand: '',
+      recipientOpenId: 'ou_test',
+      executionDurationMs: timing.executionDurationMs,
+      waitingDurationMs: timing.waitingDurationMs,
+      presentation: {
+        footerPreferences: { replyFooterCompact: true, replyFooterSession: true },
+        shortSessionId: timing.shortSessionId,
+        sessionName: timing.sessionName,
+      },
+    }) as string;
+    const marked = JSON.parse(markGroupContextCardPurpose(raw, 'message') as string);
+    const footer = marked.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    // 只移除一次独立的四段签名标记，完整保留尾部目的载体，再平铺成单文本段。
+    const flattened = footer.content
+      .replace(REPLY_CARD_FOOTER_MARKER, '')
+      .replace(/<\/?font[^>]*>/g, '');
+    const formatA = {
+      elements: [
+        [{ tag: 'text', text: '正文内容' }],
+        [{ tag: 'text', text: flattened }],
+      ],
+    };
+    expect(extractCardContent(JSON.stringify(formatA))).toBe('正文内容');
+  });
+
+  it.each([
+    ['plain count', { usedTokens: 100 }],
+    ['count and window', { usedTokens: 100, windowTokens: 1000 }],
+    ['decimal count with percentage', { usedTokens: 67_500, windowTokens: 1_000_000, percentUsed: 7 }],
+    ['quota, credits and cost', { usedTokens: 100 }, { quota: { fiveHourPercent: 18, sevenDayPercent: 100 }, credits: 2, cost: { amount: 1234.5, currency: 'usd' as const } }],
+    ['tiny cost', { usedTokens: 100 }, { cost: { amount: 0.001, currency: 'cny' as const } }],
+    ['backend variant', { usedTokens: 100 }, { modelBackendVariant: 'max' as const }],
+    ['selected effort', { usedTokens: 100 }, { reasoningEffortSource: 'selected' as const }],
+    ['last-run effort on a display name', { usedTokens: 100 }, { reasoningEffort: 'xhigh', reasoningEffortSource: 'last-execution' as const,
+      modelDisplayName: 'Demo Model 4', modelDisplayNameModel: 'demo-model' }],
+    // strongRuntimeLabel 会把 [1m] 转义后的右括号移到加粗闭框之外（**name\[1m**\] med），兜底识别仍要认得出。
+    ['bracket suffix model', { usedTokens: 100, windowTokens: 1_000_000 }, { model: 'claude-fable-5-1[1m]', reasoningEffort: 'xhigh' }],
+  ])('strips a compact footer whose usage follows the leading short ID: %s', (_label, context, extra = {}) => {
+    for (const locale of ['zh', 'en'] as const) for (const recipientOpenId of [undefined, 'ou_test']) {
+      const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
+        markdown: '正文内容', brand: '', locale, recipientOpenId, executionDurationMs: 6000,
+        usage: { context, tokens: null, model: 'demo-model', reasoningEffort: 'medium', ...extra },
+        presentation: replyFooterPresentation({ replyFooterCompact: true, replyFooterSession: true }, 'a1b2c3d4'),
+      }), 'message');
+      const line = JSON.parse(card).body.elements.at(-1).content.replace(/<\/?font[^>]*>/g, '').replace(REPLY_CARD_FOOTER_MARKER, '');
+      expect(line).toMatch(/^sid: a1b2c3d4 · (?:上下文|Context) /);
+      expect(extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }))).toBe('正文内容');
+    }
+  });
+
+  // Qoder 全档位都要认：auto/ultracode 不在通用档位里，且 ultracode 不能被 ultra 前缀抢先匹配。
+  it.each(QODER_REASONING_EFFORTS)('strips a Qoder compact footer effort %s in the unsigned fallback', effort => {
+    const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
+      markdown: '正文内容', brand: '', locale: 'zh', recipientOpenId: 'ou_test', executionDurationMs: 6000,
+      usage: { context: { usedTokens: 100 }, tokens: null, model: 'qoder-model', reasoningEffort: effort as any },
+      presentation: replyFooterPresentation({ replyFooterCompact: true, replyFooterSession: true }, 'a1b2c3d4'),
+    }), 'message');
+    const line = JSON.parse(card).body.elements.find((el: any) => el.element_id === 'botmux_reply_footer').content
+      .replace(/<\/?font[^>]*>/g, '').replace(REPLY_CARD_FOOTER_MARKER, '');
+    expect(extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }))).toBe('正文内容');
+  });
+
+  it.each([
+    'sid: a1b2c3d4 · 上下文 100 · **m** auto please review this',
+    'sid: a1b2c3d4 · 上下文 100 · **m** ultracode is fast',
+  ])('keeps a bold prose segment that only looks like a new effort: %s', line => {
+    const card = { elements: [
+      [{ tag: 'text', text: '第一段正文' }],
+      [{ tag: 'text', text: `${line}${'⁣'.repeat(12)}` }],
+    ] };
+    expect(extractCardContent(JSON.stringify(card))).toBe(`第一段正文\n${line}`);
+  });
+
+  it.each(['\u2063\u2063接口改造\u2063\u2063\n', 'sid: abc\n', '⏱ 6s\n'])('keeps text that puts a structured mention on its own line: %j', text => {
+    const card = { elements: [[{ tag: 'text', text: '第一段正文' }],
+      [{ tag: 'text', text }, { tag: 'at', user_id: 'ou_x', user_name: 'Owner' }, { tag: 'text', text: '\u2063'.repeat(13) }]] };
+    expect(extractCardContent(JSON.stringify(card))).toContain('@Owner');
+  });
+
+  it('keeps a compact footer whose usage carries a custom extension segment', () => {
+    const card = markGroupContextCardPurpose(buildCanonicalFinalReplyCard({
+      markdown: '正文内容', brand: '', locale: 'zh',
+      usage: { context: { usedTokens: 100 }, tokens: null, extensionSegments: ['自定义一段'] },
+      presentation: replyFooterPresentation({ replyFooterCompact: true, replyFooterSession: true }, 'a1b2c3d4'),
+    }), 'message');
+    const signed = JSON.parse(card).body.elements.at(-1).content.replace(/<\/?font[^>]*>/g, '');
+    const read = (line: string) => extractCardContent(JSON.stringify({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] }));
+    expect(read(signed)).toBe('正文内容');
+    expect(read(signed.replace(REPLY_CARD_FOOTER_MARKER, ''))).toBe('正文内容\nsid: a1b2c3d4 · 上下文 100 · 自定义一段');
+  });
+
+  describe('carrier fallback for footers produced by the real card builder', () => {
+    type FooterCase = { sessionId?: string; name?: string; compact?: boolean; usage?: boolean; to?: boolean; waiting?: number; execution?: number };
+    const NAME = '接口 改造 · v2';
+    /** Footer text after stamping, flattened to one line as Format A does. */
+    const footerLine = (c: FooterCase): string => {
+      const card = buildCanonicalFinalReplyCard({
+        markdown: '正文内容', brand: '', locale: 'zh', recipientOpenId: c.to === false ? undefined : 'ou_test',
+        ...(c.usage ? { usage: { context: null, tokens: null, model: 'demo-model', reasoningEffort: 'medium' } } : {}),
+        presentation: {
+          ...replyFooterPresentation({ replyFooterCompact: c.compact !== false, replyFooterSession: !!c.sessionId }, c.sessionId, c.name),
+          timing: { executionDurationMs: c.execution, waitingDurationMs: c.waiting },
+        },
+      });
+      const footer = JSON.parse(markGroupContextCardPurpose(card, 'message')).body.elements
+        .find((el: any) => el.element_id === 'botmux_reply_footer');
+      return footer.content.replace(/<\/?font[^>]*>/g, '');
+    };
+    const flatten = (line: string) => ({ elements: [[{ tag: 'text', text: '正文内容' }], [{ tag: 'text', text: line }]] });
+    /** Mentions as structured nodes, the other shape Format A uses. */
+    const flattenWithAtNodes = (line: string) => ({ elements: [[{ tag: 'text', text: '正文内容' }],
+      line.split(/(<at id=ou_test><\/at>)/).filter(Boolean).map(part => part.startsWith('<at')
+        ? { tag: 'at', user_id: 'ou_test', user_name: 'Owner' } : { tag: 'text', text: part })] });
+
+    it.each<[string, FooterCase]>([
+      ['execution + recipient', { execution: 60_000 }],
+      ['waiting + execution + recipient', { waiting: 6000, execution: 60_000 }],
+      ['waiting only + recipient', { waiting: 6000 }],
+      ...['a1b2c3d4', 'abc.def-', 'abc:def-', '接口改造-res', '😀abcdef'].flatMap((sessionId): Array<[string, FooterCase]> => [
+        [`short ID ${sessionId}`, { sessionId, execution: 6000, to: false }],
+        [`short ID ${sessionId} + recipient`, { sessionId, waiting: 6000, execution: 6000 }],
+      ]),
+      ['short ID only', { sessionId: 'abc.def-', to: false }],
+      ['session name + timing', { sessionId: 'a1b2c3d4', name: NAME, execution: 6000, to: false }],
+      ['session name + timing + recipient', { sessionId: 'a1b2c3d4', name: NAME, waiting: 6000, execution: 6000 }],
+      ['session name + model + timing + recipient', { sessionId: 'a1b2c3d4', name: NAME, usage: true, waiting: 6000, execution: 6000 }],
+      ['session name only', { sessionId: 'a1b2c3d4', name: NAME, to: false }],
+    ])('strips %s', (_label, c) => {
+      const signed = footerLine(c);
+      const unsigned = signed.replace(REPLY_CARD_FOOTER_MARKER, '');
+      expect(unsigned).not.toMatch(/(?<!\u2063)\u2063{4}(?!\u2063)/);
+      for (const line of [signed, unsigned]) {
+        for (const card of [flatten(line), flattenWithAtNodes(line)]) {
+          expect(extractCardContent(JSON.stringify(card))).toBe('正文内容');
+        }
+      }
+      if (c.to !== false) {
+        expect(isFooterOnlyBotCardMention({ msg_type: 'interactive', content: JSON.stringify(flatten(unsigned)) })).toBe(true);
+        expect(isFooterOnlyBotCardMention({ msg_type: 'interactive', content: JSON.stringify(flattenWithAtNodes(unsigned)) })).toBe(true);
+      }
+    });
+
+    it.each(['⏱ 1m · 发送给：<at id=ou_test></at>', '⏳ 6s · sid: abc.def- · Sent to: <at id=ou_test></at>', '⏳ 6s · ⏱ 1m · Sent to: <at id=ou_test></at> <at id=ou_other></at>',
+      `⏱ 6s · \u2063\u2063${NAME}\u2063\u2063 · <at id=ou_test></at>`,
+      // 早先的卡片名字在末尾时，右定界符和用途标记连在一起被剥掉，只剩左定界符。
+      `⏱ 6s · \u2063\u2063${NAME}`])('strips labelled recipients and the earlier segment order: %s', line => {
+      expect(extractCardContent(JSON.stringify(carrierFallbackCard(line)))).toBe('第一段正文');
+    });
   });
 
   it('still strips a genuine signed footer even when followed by a split trailing purpose carrier (#5724)', () => {

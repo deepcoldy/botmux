@@ -26,6 +26,7 @@ describe('Insights summary refresh in Chromium', () => {
   let held: Route[];
   let holdDetail: boolean;
   let detail: Route | undefined;
+  let summaryUrls: string[];
 
   beforeAll(async () => {
     const result = await build({
@@ -46,6 +47,7 @@ describe('Insights summary refresh in Chromium', () => {
     held = [];
     holdDetail = false;
     detail = undefined;
+    summaryUrls = [];
     page = await browser.newPage({ viewport: { width: 1200, height: 860 } });
     await page.route(`${origin}/**`, route => {
       const { pathname } = new URL(route.request().url());
@@ -60,6 +62,7 @@ describe('Insights summary refresh in Chromium', () => {
         body: ['design-tokens.css', 'style.css'].map(name => readFileSync(`src/dashboard/web/${name}`, 'utf8')).join('\n'),
       });
       if (pathname === '/api/insights/summary') {
+        summaryUrls.push(route.request().url());
         if (response === 'offline') return route.fulfill({ status: 503, json: { error: 'temporarily_unavailable' } });
         if (response === 'denied') return route.fulfill({ status: 403, json: { error: 'host_admin_required' } });
         if (response === 'hold') { held.push(route); return Promise.resolve(); }
@@ -91,6 +94,16 @@ describe('Insights summary refresh in Chromium', () => {
     await expect.poll(() => render.textContent({ timeout: 1800 })).toBe(title);
     return render;
   }
+
+  it('uses the SWR-friendly read on mount and forces revalidation from the refresh button', async () => {
+    await openDetails();
+    expect(summaryUrls).toHaveLength(1);
+    expect(new URL(summaryUrls[0]!).searchParams.has('refresh')).toBe(false);
+
+    await page.locator('#insight-refresh').click();
+    await expect.poll(() => summaryUrls.length).toBe(2);
+    expect(new URL(summaryUrls[1]!).searchParams.get('refresh')).toBe('1');
+  });
 
   it.each(['offline', 'malformed', 'bad-row', 'bad-aggregate', 'bad-suggestion'] as const)('keeps the selected session and marks prior results after a %s response', async fault => {
     const heading = await openDetails();

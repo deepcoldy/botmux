@@ -92,6 +92,7 @@ describe('real CLI send into a running reply card', () => {
           timeout: 30_000,
         });
         expect(result.status, String(result.stderr)).toBe(0);
+        if (cliId === 'codex-app') expect(String(result.stderr)).not.toContain('--response-kind final');
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
@@ -103,6 +104,7 @@ describe('real CLI send into a running reply card', () => {
     { cliId: 'traex', timing: 'first', unified: true },
     { cliId: 'traex', timing: 'final', unified: true },
     { cliId: 'codex', timing: 'final', unified: true },
+    { cliId: 'codex-app', timing: 'final', unified: true },
     { cliId: 'codex', timing: 'final', unified: true, notify: true },
     { cliId: 'claude-code', timing: 'final', unified: false },
   ])('keeps a bare send as progress and attaches Oncall to the final answer ($cliId/$timing/$unified notify=$notify)', async ({ cliId, timing, unified, notify }) => {
@@ -137,6 +139,8 @@ describe('real CLI send into a running reply card', () => {
       else {
         expect(String(unclassified.stdout)).not.toContain('CAPTURE_REPLY=');
         expect(String(unclassified.stdout)).toContain('"delivered":false');
+        if (cliId === 'codex-app') expect(String(unclassified.stderr)).not.toContain('--response-kind final');
+        else expect(String(unclassified.stderr)).toContain('--response-kind final');
       }
       if (!unified) return;
       expect(store.read(key)).toMatchObject({ progress: ['A complete answer.'] });
@@ -552,6 +556,43 @@ describe('real CLI send into a running reply card', () => {
       expect(voiceValues[0].source_turn_id).toBe(stamp);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
+
+  it('sends a Claude answer card with only the steps of its own turn', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', taskProgressInCard: true,
+      }]));
+      const cliSessionId = '01234567-89ab-4def-8123-456789abcdef';
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', cliSessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: '/repo',
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      const projects = join(root, '.claude', 'projects', '-repo');
+      mkdirSync(projects, { recursive: true });
+      const admitted = store.read(key)!.createdAtMs;
+      const plan = (at: number, count: number, done: number) => JSON.stringify({
+        type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{ type: 'tool_use', id: 't', name: 'TodoWrite',
+          input: { todos: Array.from({ length: count }, (_, i) => ({ content: `step${i}`, status: i < done ? 'completed' : 'pending' })) } }] },
+      });
+      writeFileSync(join(projects, `${cliSessionId}.jsonl`), `${plan(admitted - 60_000, 4, 4)}\n${plan(admitted + 1, 7, 5)}\n`);
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const card = store.read(key)!.lastCard!;
+      expect(card).toContain('1/3');
+      expect(card).not.toContain('step0');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 75_000);
 
   it('applies modelDisplayNames and the short session ID on the no-daemon send fallback footer', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-footer-display-name-'));
@@ -1246,6 +1287,8 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
     { name: 'remote on + bound', remoteAccess: true, bound: true, linked: true },
     { name: 'remote on + unbound', remoteAccess: true, bound: false, linked: false },
     { name: 'remote off + bound', remoteAccess: false, bound: true, linked: false },
+    // 新默认：config 里没有 remoteAccess 键，但 platform.json 有效 → 仍走平台入口。
+    { name: 'remote unset + bound defaults on', remoteAccess: undefined, bound: true, linked: true },
   ])('$name', async ({ remoteAccess, bound, linked }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-local-console-'));
     const dataDir = join(root, 'data');

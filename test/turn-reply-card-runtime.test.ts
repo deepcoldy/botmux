@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
@@ -27,6 +27,7 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { PI_TURN_BOUNDARY_CUSTOM_TYPE } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { KimiActivityObserver } from '../src/services/kimi-cot.js';
 import { makeKimiSession, toolTurn } from './helpers/kimi-wire-fixture.js';
+import { claudeTwoTurnTasks } from './helpers/claude-two-turn-tasks.js';
 import { applyNativeReasoningObservation } from '../src/core/native-reasoning-observation.js';
 
 vi.mock('../src/config.js', () => ({ config: {
@@ -34,7 +35,7 @@ vi.mock('../src/config.js', () => ({ config: {
 } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), getBotBrand: () => 'feishu', normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}), uploadFile: vi.fn(), replyMessage: vi.fn(), sendMessage: vi.fn(),
   MessageWithdrawnError: class extends Error {},
@@ -83,6 +84,57 @@ describe('reply-card runtime eligibility and recovery', () => {
     vi.mocked(observePublishedGroupMessage).mockClear();
   });
   afterEach(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+
+  it.each(['sandbox', 'private'] as const)('keeps the %s delivery fence when freezing a historical card', async fence => {
+    const ds = session();
+    Object.assign(ds.session, { larkAppId: ds.larkAppId, chatType: 'group', scope: 'thread' });
+    const send = vi.fn(async () => 'om_fence');
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode', dispatchAttempt: 4 };
+    await updateTurnReplyCard(ds, key.turnId, { kind: 'start' }, send, { dispatchAttempt: 4 });
+    await updateTurnReplyCard(ds, key.turnId, { kind: 'next_step', nextStep: { text: 'draft', payload: 'p', sig: 's', editable: true } }, send, { dispatchAttempt: 4 });
+    const store = new TurnReplyCardStore(dir);
+    vi.mocked(updateMessage).mockClear();
+    if (fence === 'sandbox') ds.session.sandbox = true;
+    else writeRoleReplyPrivately(ds.larkAppId, ds.chatId, true);
+    await updateTurnReplyCard(ds, key.turnId, { kind: 'next_step_sent', messageId: 'om_fence', payload: 'p', sig: 's', prompt: 'confirmed' }, send, { dispatchAttempt: 4 });
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'draft' });
+    expect(store.read(key)?.nextStep?.sent).toBeUndefined();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    if (fence === 'private') writeRoleReplyPrivately(ds.larkAppId, ds.chatId, false);
+  });
+
+  it.each(['sandbox', 'readIsolation', 'private'] as const)('rechecks %s enabled while a freeze is awaiting preparation', async fence => {
+    const ds = session();
+    Object.assign(ds.session, { larkAppId: ds.larkAppId, chatType: 'group', scope: 'thread' });
+    const send = vi.fn(async () => 'om_wait_fence');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'next_step', nextStep: { text: 'draft', payload: 'p', sig: 's', editable: true } }, send);
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const prepare = TurnReplyCardStore.prototype.prepare;
+    const spy = vi.spyOn(TurnReplyCardStore.prototype, 'prepare').mockImplementation(async function(...args) {
+      const result = await prepare.apply(this, args);
+      entered.resolve();
+      await proceed.promise;
+      return result;
+    });
+    vi.mocked(updateMessage).mockClear();
+    try {
+      const running = updateTurnReplyCard(ds, 'om_mode', { kind: 'next_step_sent', messageId: 'om_wait_fence', payload: 'p', sig: 's', prompt: 'confirmed' }, send);
+      const rejected = expect(running).rejects.toThrow('no longer owns delivery');
+      await entered.promise;
+      if (fence === 'private') writeRoleReplyPrivately(ds.larkAppId, ds.chatId, true);
+      else Object.assign(bot.config, { [fence]: true });
+      proceed.resolve();
+      await rejected;
+      expect(updateMessage).not.toHaveBeenCalled();
+      expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' })?.nextStep?.sent).toBeUndefined();
+    } finally {
+      proceed.resolve(); spy.mockRestore();
+      if (fence === 'private') writeRoleReplyPrivately(ds.larkAppId, ds.chatId, false);
+    }
+  });
 
   it('sanitizes rendered cards, patches and generated overflow while preserving raw transcript facts', async () => {
     const ds = session({ workingDir: '/custom/project' });
@@ -1141,6 +1193,92 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(replyCardModeFor(remote)).toBe('legacy');
     const substitute = session({ scope: 'chat', currentReplyTarget: { turnId: 'om_mode', rootMessageId: 'om_root', updatedAt: '', substitute: true } });
     expect(replyCardModeFor(substitute)).toBe('legacy');
+  });
+
+  it('shows only this turn\'s Claude steps on the live card and again after a restart recovery', async () => {
+    const sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    vi.stubEnv('HOME', dir);
+    const projects = join(dir, '.claude', 'projects', '-repo');
+    mkdirSync(projects, { recursive: true });
+    Object.assign(bot.config, { taskProgressInCard: true });
+    const write = (at: number, ...statuses: string[]) => appendFileSync(join(projects, `${sessionId}.jsonl`),
+      JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{
+        type: 'tool_use', id: 't', name: 'TodoWrite',
+        input: { todos: statuses.map((status, i) => ({ content: `step${i}`, status })) },
+      }] } }) + '\n');
+    const ds = session({ workingDir: '/repo' });
+    Object.assign(ds.session, { sessionId, workingDir: '/repo' });
+    write(Date.now() - 60_000, 'completed', 'completed', 'completed', 'completed');
+    const send = vi.fn(async (_body: string) => 'om_progress');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    expect(send.mock.calls[0][0]).not.toContain('step0');
+    write(Date.now() + 1, 'completed', 'completed', 'completed', 'completed', 'completed', 'in_progress', 'pending');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'refresh' }, send);
+    expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('1/3');
+    vi.mocked(getSession).mockReturnValue(ds.session);
+    try {
+      await settleTurnReplyCards(ds);
+      const recovered = vi.mocked(updateMessage).mock.calls.at(-1)?.[2] as string;
+      expect(recovered).toContain('执行状态待确认');
+      expect(recovered).toContain('1/3');
+      expect(recovered).not.toContain('step0');
+    } finally { vi.mocked(getSession).mockReset(); }
+  });
+
+  it('does not count the five steps and two subagents the previous question finished', async () => {
+    const sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    vi.stubEnv('HOME', dir);
+    Object.assign(bot.config, { taskProgressInCard: true });
+    const ds = session({ workingDir: '/repo', currentTurnId: 'om_second' });
+    Object.assign(ds.session, { sessionId, workingDir: '/repo' });
+    const tasks = claudeTwoTurnTasks(dir, sessionId, '/repo', Date.now());
+    tasks.finishFirst(1, 2, 3, 4, 5);
+    const send = vi.fn(async (_body: string) => 'om_second_card');
+    await updateTurnReplyCard(ds, 'om_second', { kind: 'start' }, send);
+    const at = Date.now() + 1;
+    for (let id = 6; id <= 10; id++) tasks.create(at, id, `second-${id}`);
+    for (const id of [6, 7, 8]) tasks.update(at, id, 'completed');
+    await updateTurnReplyCard(ds, 'om_second', { kind: 'refresh' }, send);
+    const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId, turnId: 'om_second' })!.lastCard!;
+    expect(card).toContain('进行中 · 3/5');
+    expect(card).not.toMatch(/first|子任务|已完成前/);
+  });
+
+  it('starts the second question of a topic at its own steps, keeping leftovers and dropping deleted ones', async () => {
+    const sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    vi.stubEnv('HOME', dir);
+    Object.assign(bot.config, { taskProgressInCard: true });
+    const ds = session({ workingDir: '/repo', currentTurnId: 'om_second' });
+    Object.assign(ds.session, { sessionId, workingDir: '/repo' });
+    const start = Date.now();
+    const tasks = claudeTwoTurnTasks(dir, sessionId, '/repo', start);
+    tasks.finishFirst(1, 2, 3, 4);
+    const send = vi.fn(async (_body: string) => 'om_second_card');
+    await updateTurnReplyCard(ds, 'om_second', { kind: 'start' }, send);
+    const at = Date.now() + 1;
+    for (let id = 6; id <= 10; id++) tasks.create(at, id, `second-${id}`);
+    const plan = async () => {
+      await updateTurnReplyCard(ds, 'om_second', { kind: 'refresh' }, send);
+      const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId, turnId: 'om_second' })!.lastCard!;
+      return JSON.parse(card).body.elements.find((e: any) => e.element_id === 'botmux_turn_plan')?.content as string;
+    };
+    // Step 5 was left over from the first question, so it is still this turn's business.
+    tasks.update(at, 6, 'completed');
+    let shown = await plan();
+    expect(shown).toContain('进行中 · 1/6');
+    expect(shown).toContain('first-5');
+    expect(shown).not.toMatch(/first-[1-4]|first agent|已完成前/);
+    // Finishing it now counts; deleting a step takes it off the list.
+    tasks.update(at, 5, 'completed');
+    tasks.update(at, 10, 'deleted');
+    shown = await plan();
+    expect(shown).toContain('进行中 · 2/5');
+    expect(shown).not.toContain('second-10');
+    // A subagent of this turn is listed, the two finished before it are not.
+    tasks.subagent(at, 'agent-3', 'second agent', false);
+    shown = await plan();
+    expect(shown).toContain('second agent');
+    expect(shown).not.toContain('first agent');
   });
 
   it('freezes a visible card on disconnect and accepts the recovered native terminal', async () => {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
@@ -181,6 +181,7 @@ export type TurnReplyCardEvent =
   | { kind: 'refresh' }
   /** Set or clear the next-step row; valid after the terminal edge too. */
   | { kind: 'next_step'; nextStep?: import('../im/lark/next-step-card.js').NextStepButton }
+  | { kind: 'next_step_sent'; messageId: string; payload: string; sig: string; prompt: string }
   /** Set or clear the「本轮回顾」panel; valid after the terminal edge too. */
   | { kind: 'recap'; markdown?: string }
   | { kind: 'recover'; beforeMs?: number; orphanAskIds?: string[]; /** Durable turn-send evidence reconciles an interrupted card to a delivered final. */ finalDelivery?: 'card' | 'external' };
@@ -220,6 +221,11 @@ export function collapseThinkingActivity(items: readonly ReplyCardActivity[], de
 
 export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>): boolean {
   return ['completed', 'failed', 'cancelled', 'ambiguous', 'superseded'].includes(record.phase);
+}
+
+/** Task-progress boundary of this card's own turn; admission time until it starts. */
+export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'startedAtMs' | 'createdAtMs'>): number {
+  return record.startedAtMs ?? record.createdAtMs;
 }
 
 export interface TurnReplyCardTransport {
@@ -275,6 +281,24 @@ export class TurnReplyCardStore {
   }
 
   private path(key: TurnReplyCardKey): string { return join(this.directory, `${this.id(key)}.json`); }
+
+  findByMessageId(larkAppId: string, messageId: string): TurnReplyCardRecord | undefined {
+    if (!existsSync(this.directory)) return undefined;
+    if (lstatSync(this.directory).isSymbolicLink()) throw new Error('Unsafe reply-card directory');
+    for (const file of readdirSync(this.directory)) {
+      if (!/^[0-9a-f]{32}\.json$/.test(file)) continue;
+      try {
+        const path = join(this.directory, file);
+        const stat = lstatSync(path);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        const key = JSON.parse(readFileSync(path, 'utf8')) as TurnReplyCardKey;
+        if (key.larkAppId !== larkAppId || this.id(key) + '.json' !== file) continue;
+        const record = this.read(key);
+        if (record?.messageId === messageId && !record.withdrawn) return record;
+      } catch { /* An unrelated damaged record must not block other cards. */ }
+    }
+    return undefined;
+  }
 
   read(key: TurnReplyCardKey): TurnReplyCardRecord | undefined {
     const path = this.path(key);
@@ -393,6 +417,10 @@ export class TurnReplyCardStore {
       if (!record) throw new Error('Reply-card turn was not prepared by the daemon');
       await io.beforeEffect();
       let event = typeof inputEvent === 'function' ? inputEvent() : inputEvent;
+      if (event.kind === 'next_step_sent' && (record.messageId !== event.messageId
+        || record.nextStep?.payload !== event.payload || record.nextStep?.sig !== event.sig)) {
+        return { messageId: record.messageId, delivered: false, record };
+      }
       // Quiet-window ticks may only repaint an existing live message. Check
       // inside the writer lock so a racing terminal or Ask always wins.
       if (event.kind === 'phase' && event.existingOnly && (!record.messageId || record.withdrawn
@@ -633,8 +661,14 @@ export class TurnReplyCardStore {
           delete record.stage;
         }
       } else if (event.kind === 'next_step') {
-        if (event.nextStep) record.nextStep = event.nextStep;
-        else delete record.nextStep;
+        // Submission is terminal for this row, including publications already
+        // preparing outside the store lock with a different signed token.
+        if (!record.nextStep?.sent) {
+          if (event.nextStep) record.nextStep = event.nextStep;
+          else delete record.nextStep;
+        }
+      } else if (event.kind === 'next_step_sent') {
+        record.nextStep = { ...record.nextStep!, text: event.prompt, sent: true };
       } else if (event.kind === 'recap') {
         if (event.markdown) record.recap = { markdown: event.markdown };
         else delete record.recap;

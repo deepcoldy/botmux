@@ -41,7 +41,7 @@ import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, repl
 import { supportsTaskSummary } from '../services/task-progress-activity.js';
 import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
-  normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
+  normalizeReplyCardMode, replyCardIsTerminal, replyCardTurnStartedAtMs, supportsUnifiedReplyCardCli, TurnReplyCardStore,
   type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey, type TurnReplyCardRecord,
 } from '../services/turn-reply-card.js';
 import type { OutputSink } from '../services/output-delivery-journal.js';
@@ -275,9 +275,17 @@ export async function updateTurnReplyCard(
     }) => void;
   } = {},
 ) {
-  const mode = replyCardModeFor(ds, turnId);
-  if (mode === 'legacy') return undefined;
+  if (event.kind === 'next_step_sent' && (privateReplyEnabled(ds.session) || replyCardSandboxBlocked(ds))) return undefined;
   const key = replyCardKey(ds, turnId, options.dispatchAttempt);
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  // A submitted row belongs to the already-published historical card, even
+  // after admission starts a new turn or the configured display mode changes.
+  const submittedRecord = event.kind === 'next_step_sent' ? store.read(key) : undefined;
+  if (event.kind === 'next_step_sent' && (!submittedRecord || submittedRecord.withdrawn
+    || submittedRecord.messageId !== event.messageId || submittedRecord.chatId !== ds.chatId
+    || submittedRecord.rootId !== sessionAnchorId(ds))) return undefined;
+  const mode = submittedRecord?.mode ?? replyCardModeFor(ds, turnId);
+  if (mode === 'legacy') return undefined;
   const acknowledged = new Map<string, 'primary' | 'attachment'>();
   const publication = (output: TurnResult['output'], status: TurnDeliveryReceipt['status'], reason?: string): void => {
     if (event.kind !== 'final') return;
@@ -290,7 +298,6 @@ export async function updateTurnReplyCard(
       });
     } catch {}
   };
-  const store = new TurnReplyCardStore(config.session.dataDir);
   const session = ds.session;
   const chatId = ds.chatId;
   const anchor = sessionAnchorId(ds);
@@ -318,6 +325,7 @@ export async function updateTurnReplyCard(
       || ds.larkAppId !== key.larkAppId || ds.session.sessionId !== key.sessionId
       || ds.chatId !== chatId || sessionAnchorId(ds) !== anchor
       || getBot(ds.larkAppId).config.apiOnly || isSilentScheduledTurn(ds, turnId)
+      || (event.kind === 'next_step_sent' && (privateReplyEnabled(session) || replyCardSandboxBlocked(ds)))
       || (ds.chatType !== 'p2p' && oncallPrivateIntakeEnabled(getBot(ds.larkAppId).config.oncallGroup, chatId))) {
       throw new Error('Reply-card turn no longer owns delivery');
     }
@@ -434,6 +442,7 @@ export async function updateTurnReplyCard(
     beforeCreate: () => prepareReplyCardNativeThinking(ds, turnId, options.dispatchAttempt, options.owns),
     nativeThinkingLive: () => cotMessageCarriesTurn(ds, { turnId, dispatchAttempt: options.dispatchAttempt ?? replyCardDispatchAttempt(ds, turnId) }),
     send: async (body, uuid) => {
+      if (event.kind === 'next_step_sent') throw new Error('Submitted next step must not create a card');
       body = stripReplyFooterSessionNameUnlessHome(body);
       body = prepareLocalAddressContent(body, 'interactive', localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       const messageId = await send(body, 'interactive', uuid, beforeEffect);
@@ -454,6 +463,7 @@ export async function updateTurnReplyCard(
     },
     isWithdrawn: error => error instanceof MessageWithdrawnError,
     forceVisible: options.forceVisible || ds.cotForced,
+    forcePatch: event.kind === 'next_step_sent',
     render: (record: import('../services/turn-reply-card.js').TurnReplyCardRecord) => {
       const cfg = getBot(ds.larkAppId).config;
       const presentation = replyCardPresentation(cfg, ds.chatId);
@@ -470,6 +480,7 @@ export async function updateTurnReplyCard(
         fresh: event.kind === 'final' || event.kind === 'terminal',
         turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
         planSinceMs,
+        turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
       const locale = localeForBot(ds.larkAppId);
       const raw = buildTurnReplyCard(record, {
@@ -1020,6 +1031,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
         cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,
+        turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
       return prepareLocalAddressContent(buildTurnReplyCard(state, {
         ...replyCardPresentation(botCfg, record.chatId),

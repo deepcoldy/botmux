@@ -80,7 +80,7 @@ botmux unbind --all                         # 解绑全部平台
 
 - `botmux bind` / `botmux unbind` 只能在宿主终端里执行。在 AI CLI 会话里执行会被拒绝，免得 AI 拿到绑定凭证或修改机器归属。
 - 在同一平台重复绑定是安全的，该平台的机器身份（machineId）不变；不同平台各自生成独立的 machineId。绑定信息存在 `~/.botmux/platform.json`，同时保留旧版可读取的主平台字段。
-- 如果你没设置过「远程访问终端」（`remoteAccess`），绑定时会顺带打开它：会话终端、卡片上的终端按钮和 webhook 地址都换成平台链接。想用回本机链接，到 Dashboard「通用设置 → 访问权限」里关掉，见 [全局设置](/global-settings)。
+- 绑定中心化平台后，「远程访问终端」（`remoteAccess`）默认开启：只要 `~/.botmux/platform.json` 存在有效绑定且没有显式设为 `false`，会话终端、卡片上的终端按钮、Dashboard 入口和 webhook 地址就换成平台链接。因此旧版绑定过、或 `config.json` 重建过但平台绑定仍在的机器，升级后也会自动用上平台链接，无需重新绑定。想用回本机链接，到 Dashboard「通用设置 → 访问权限」里关闭（会持久写入 `remoteAccess: false`，重绑也不会覆盖），见 [全局设置](/global-settings)。未绑定平台时该开关不生效，所有链接仍走本机/自建反代。
 
 ## 自己部署
 

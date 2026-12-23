@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isCliStartupFailure } from '../src/core/cli-startup-failure.js';
+import { isCliStartupFailure, startupExitHint } from '../src/core/cli-startup-failure.js';
 const waiting = { code: 1, fresh: true, ready: false, argvTurnUnstarted: false,
   structuredInputWaiting: true, nativeInputSeen: false, elapsedMs: 2_000 };
 describe('observed CLI startup exit classification', () => {
@@ -23,5 +23,23 @@ describe('observed CLI startup exit classification', () => {
   });
   it('retains argv opening failure evidence after a heuristic ready edge', () => {
     expect(isCliStartupFailure({ ...waiting, ready: true, elapsedMs: 120_000, argvTurnUnstarted: true })).toBe(true);
+  });
+});
+
+describe('startup exit log categories', () => {
+  it.each([
+    [undefined, 'no_output'], ['SQLITE_BUSY', 'database_busy'],
+    ['pool timed out while waiting for an open connection', 'database_busy'],
+    ['no space left on device', 'storage_full'], ['Too many open files', 'open_file_limit'],
+    ['permission denied', 'permission_denied'], ['unexpected argument', 'invalid_argument'],
+    ['connection timed out', 'timeout'], ['prompt text', 'unclassified'],
+  ])('emits only a fixed label for %s', (line, expected) => {
+    expect(startupExitHint(line && line + ' private-value')).toBe(expected);
+  });
+  it('falls back to the stderr ring only when the tail is blank', () => {
+    expect(startupExitHint('  ', 'x: no space left on device')).toBe('storage_full');
+    expect(startupExitHint(undefined, 'database is locked')).toBe('database_busy');
+    expect(startupExitHint('', '  ')).toBe('no_output');
+    expect(startupExitHint('prompt text', 'database is locked')).toBe('unclassified');
   });
 });

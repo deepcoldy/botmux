@@ -46,23 +46,46 @@ function receipt(worker: any, type = 'codex_cli_effort_result') {
   const msg = worker.send.mock.calls.at(-1)[0];
   worker.emit('message', { type, requestId: msg.requestId, status: 'future_only', reason: type === 'codex_cli_effort_result' ? 'cli_next_turn' : undefined });
 }
-it('uses the Antigravity card variant on restart and cold resume without changing the unpinned effort', () => {
+it('omits standalone effort when pinning an Antigravity built-in tier variant and restores unpinned effort on clear', () => {
   const { ds, worker } = fixture('antigravity');
-  bot.model = 'gemini-4-neon-medium';
+  bot.model = 'gemini-4-neon';
   ds.session.reasoningEffort = 'medium';
   const variant = 'gemini-4-neon-high';
   writeSessionModelPin(ds, { model: variant, source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
 
   requestSessionRestart(ds, { source: 'card', notify: async () => {} });
-  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', model: variant, reasoningEffort: 'high' });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', model: variant, reasoningEffort: null });
 
   __testOnly_resetRestartCoordinator();
   store.init(app);
   const row = store.getOwnedSession(ds.session.sessionId)!;
   const restored = { ...ds, worker: null, session: row };
-  expect(__testOnly_sessionAgentConfig(restored, bot)).toMatchObject({ model: variant, reasoningEffort: 'high' });
+  expect(__testOnly_sessionAgentConfig(restored, bot)).toMatchObject({ model: variant, reasoningEffort: undefined });
   writeSessionModelPin(restored, undefined);
   expect(__testOnly_sessionAgentConfig(restored, bot).reasoningEffort).toBe('medium');
+});
+
+it('purges an out-of-table Antigravity effort on a base model but keeps it for tier models', () => {
+  // P2-4 regression: the Antigravity keep exemption must be scoped to models that
+  // encode the tier in the id. A legacy ultra on an unsuffixed base model is
+  // refuted by the static table and must be purged from the session row.
+  const bad = agyNoPinFixture('ultra');
+  bot.model = 'gemini-4-neon';
+  const badLaunch = __testOnly_sessionAgentConfig({ ...bad.ds, worker: null }, bot);
+  expect(badLaunch.reasoningEffort).toBeUndefined();
+  expect(store.getOwnedSession(bad.ds.session.sessionId)?.reasoningEffort).toBeUndefined();
+
+  // A mismatched level on a tier model is retained for the switch-back restore,
+  // while this launch still omits --effort via the resolver.
+  const tier = agyNoPinFixture('medium');
+  bot.model = 'gemini-4-neon-high';
+  tier.ds.session.model = 'gemini-4-neon-high';
+  tier.ds.activeModel = 'gemini-4-neon-high';
+  tier.ds.initConfig.model = 'gemini-4-neon-high';
+  const tierLaunch = __testOnly_sessionAgentConfig({ ...tier.ds, worker: null }, bot);
+  expect(tierLaunch.model).toBe('gemini-4-neon-high');
+  expect(tierLaunch.reasoningEffort).toBeUndefined();
+  expect(store.getOwnedSession(tier.ds.session.sessionId)?.reasoningEffort).toBe('medium');
 });
 
 /** A genuinely never-pinned Antigravity session (the shared `fixture()` always
@@ -70,12 +93,12 @@ it('uses the Antigravity card variant on restart and cold resume without changin
 function agyNoPinFixture(effort: string | undefined = 'medium') {
   bot.cliId = 'antigravity';
   const s = store.createSession('chat', crypto.randomUUID(), 'topic');
-  Object.assign(s, { larkAppId: app, cliId: 'antigravity', model: 'gemini-4-neon-medium', backendType: 'tmux',
+  Object.assign(s, { larkAppId: app, cliId: 'antigravity', model: 'gemini-4-neon', backendType: 'tmux',
     ...(effort === undefined ? {} : { reasoningEffort: effort }), agentFrozen: true });
   store.updateSession(s);
   const worker: any = Object.assign(new EventEmitter(), { killed: false, send: vi.fn(), kill: vi.fn() });
-  const ds: any = { session: s, worker, workerReady: true, cliReady: true, workerGeneration: 1, activeModel: 'gemini-4-neon-medium',
-    initConfig: { cliId: 'antigravity', backendType: 'tmux', model: 'gemini-4-neon-medium', ...(effort === undefined ? {} : { reasoningEffort: effort }) },
+  const ds: any = { session: s, worker, workerReady: true, cliReady: true, workerGeneration: 1, activeModel: 'gemini-4-neon',
+    initConfig: { cliId: 'antigravity', backendType: 'tmux', model: 'gemini-4-neon', ...(effort === undefined ? {} : { reasoningEffort: effort }) },
     activeReasoningEffort: effort, larkAppId: app, chatId: 'chat', lastScreenStatus: 'idle', hasHistory: true };
   return { ds, worker };
 }
@@ -139,12 +162,12 @@ it('#5289 entryAgent -thinking snapshot omits stale effort on cold launch and re
 
 it('#5289 keeps the original no-pin effort behaviour for effort-capable Antigravity models', () => {
   const { ds } = agyNoPinFixture('medium');
-  bot.model = 'gemini-4-neon-high';
+  bot.model = 'gemini-4-neon';
   // No-pin supported models keep the historical empty patch (worker retains
   // its snapshot); the cold-launch resolver still carries the level explicitly.
   expect(latestPinEffortForRespawn(ds)).toEqual({});
   const launch = __testOnly_sessionAgentConfig({ ...ds, worker: null }, bot);
-  expect(launch).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'medium' });
+  expect(launch).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'medium' });
 });
 
 it('#5289 re-asserts the saved level once after a thinking-null clears the worker snapshot', () => {
@@ -154,7 +177,7 @@ it('#5289 re-asserts the saved level once after a thinking-null clears the worke
   // cleared snapshot through the usual empty patch.
   const { ds } = agyNoPinFixture('medium');
   const snapshot: { model?: string; reasoningEffort?: string } = {
-    model: 'gemini-4-neon-medium', reasoningEffort: 'medium',
+    model: 'gemini-4-neon', reasoningEffort: 'medium',
   };
   bot.model = 'gemini-3.1-pro-low-thinking';
   const thinkingPatch = latestPinEffortForRespawn(ds);
@@ -163,7 +186,7 @@ it('#5289 re-asserts the saved level once after a thinking-null clears the worke
   applyWorkerLaunchModel(snapshot, thinkingPatch);
   expect(snapshot.reasoningEffort).toBeUndefined();
 
-  bot.model = 'gemini-4-neon-high';
+  bot.model = 'gemini-4-neon';
   const restorePatch = latestPinEffortForRespawn(ds);
   expect(restorePatch).toEqual({ reasoningEffort: 'medium' });
   expect(ds.antigravityEffortClearedForRespawn).toBe(false);
@@ -690,6 +713,27 @@ it('shows the current TraeX topic selection separately from a waiting model pin'
   expect(ds.session.modelPin.effort).toBe('high');
 });
 
+it('does not describe a retained tier-model effort as the current pin-note selection', () => {
+  // R4-P3: current model is a tier id that encodes the level and launches without
+  // --effort; the retained session medium must not appear as the active choice.
+  const base = {
+    session: {
+      cliId: 'antigravity' as const,
+      reasoningEffort: 'medium',
+      modelPin: { model: 'gemini-4-neon', effort: 'high', source: 'card', setBy: 'owner', setAt: new Date().toISOString() },
+    },
+  } as any;
+  const tierDs = { ...base, activeModel: 'gemini-4-neon-high' } as any;
+  expect(resolveSessionModelPinView(tierDs, { cliId: 'antigravity' } as any)?.pendingEffortNote).toBeUndefined();
+
+  // Positive control: on a different effort-capable base current model the
+  // retained level is still reported as the current selection alongside the pin.
+  const baseDs = { ...base, activeModel: 'gemini-4-carbon' } as any;
+  const note = resolveSessionModelPinView(baseDs, { cliId: 'antigravity' } as any)?.pendingEffortNote;
+  expect(note).toContain('medium');
+  expect(note).toContain('high');
+});
+
 it.each([
   ['ds.adoptedFrom', (ds: any) => { ds.adoptedFrom = { source: 'external' }; }],
   ['session.adoptedFrom', (ds: any) => { ds.session.adoptedFrom = { source: 'external' }; }],
@@ -795,7 +839,7 @@ it('#5300 preserves antigravityEffortClearedForRespawn when restart IPC fails an
   __testOnly_resetRestartCoordinator();
   ds.workerReady = true;
   ds.cliReady = true;
-  bot.model = 'gemini-4-neon-high';
+  bot.model = 'gemini-4-neon';
   worker.send.mockImplementationOnce(() => {
     throw new Error('ipc channel closed');
   });
@@ -809,7 +853,7 @@ it('#5300 preserves antigravityEffortClearedForRespawn when restart IPC fails an
   requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
   expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
     type: 'restart',
-    model: 'gemini-4-neon-high',
+    model: 'gemini-4-neon',
     reasoningEffort: 'medium',
   });
   expect(ds.antigravityEffortClearedForRespawn).toBe(false);

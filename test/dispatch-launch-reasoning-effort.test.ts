@@ -54,6 +54,7 @@ vi.mock('../src/services/session-store.js', async (importOriginal) => {
 import {
   __testOnly_sessionAgentConfig as sessionAgentConfig,
 } from '../src/core/worker-pool.js';
+import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
 import { createDispatchLaunchSession, init as initSessionStore } from '../src/services/session-store.js';
 import { config } from '../src/config.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -193,5 +194,40 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const ds = makeDs(session);
     const cfg = sessionAgentConfig(ds, { cliId: 'codex', model: 'gpt-6-luna' } as any);
     expect(cfg.reasoningEffort).toBeUndefined();
+  });
+});
+
+describe('resolveDispatchLaunchSpec Antigravity inherited effort', () => {
+  const detectModels = async () => ['gemini-4-neon', 'gemini-4-neon-high', 'gemini-pro-orchestrator'];
+  it('omits an inherited effort for a model-only tier override instead of rejecting', async () => {
+    const resolved = await resolveDispatchLaunchSpec({
+      requested: { model: 'gemini-4-neon-high' },
+      target: { cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' },
+      detectModels,
+    });
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) throw new Error(resolved.error);
+    expect(resolved.effective).toEqual({ model: 'gemini-4-neon-high' });
+    expect(resolved.requested).toEqual({ model: 'gemini-4-neon-high' });
+  });
+
+  it('omits an inherited effort for an orchestrator override', async () => {
+    const resolved = await resolveDispatchLaunchSpec({
+      requested: { model: 'gemini-pro-orchestrator' },
+      target: { cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' },
+      detectModels,
+    });
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) throw new Error(resolved.error);
+    expect(resolved.effective.reasoningEffort).toBeUndefined();
+  });
+
+  it('still rejects an explicitly requested incompatible effort', async () => {
+    const resolved = await resolveDispatchLaunchSpec({
+      requested: { model: 'gemini-4-neon-high', reasoningEffort: 'high' },
+      target: { cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' },
+      detectModels,
+    });
+    expect(resolved.ok).toBe(false);
   });
 });

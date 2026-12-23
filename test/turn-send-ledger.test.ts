@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { TurnSendLedger, turnSendLedgerSessionDir } from '../src/services/turn-send-ledger.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity } from '../src/core/turn-request-identity.js';
+import {
+  scheduleResultTargetSerializationTurnId,
+  scheduleResultTargetTurnId,
+} from '../src/core/schedule-result-ledger-key.js';
 
 const key = {
   larkAppId: 'cli_test',
@@ -27,6 +31,32 @@ describe('TurnSendLedger', () => {
       expect(reopened.requiresOriginalImReply({ ...key, dispatchAttempt: 2 })).toBe(true);
       expect(reopened.requiresOriginalImReply({ ...key, larkAppId: 'cli_other' })).toBe(false);
       expect(reopened.requiresOriginalImReply({ ...key, turnId: 'turn_other' })).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('lists finals from legacy flat ledger records for the cross-turn matcher', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-list-legacy-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyKey = { larkAppId: 'cli_legacy', sessionId: 'session_legacy', turnId: 'turn_legacy' };
+      await ledger.execute(legacyKey, 'final', 'legacy final', async () => 'om_legacy', {
+        sentAtMs: 1_700_000_000_000,
+      });
+      // Move the session-scoped record to the pre-session-layout flat path.
+      const sessionDir = turnSendLedgerSessionDir(root, legacyKey.sessionId);
+      const file = readdirSync(sessionDir).find(name => name.endsWith('.json'))!;
+      renameSync(join(sessionDir, file), join(root, 'turn-send-ledger', file));
+
+      const records = ledger.listFinalsForSession({
+        larkAppId: legacyKey.larkAppId,
+        sessionId: legacyKey.sessionId,
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]?.final?.messageId).toBe('om_legacy');
+      // Other apps/sessions stay filtered out.
+      expect(ledger.listFinalsForSession({ larkAppId: 'cli_other', sessionId: legacyKey.sessionId })).toHaveLength(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -472,6 +502,83 @@ describe('TurnSendLedger', () => {
       expect(result).toEqual({ removed: 2, retained: 0 });
       expect(existsSync(ledger.recordPath(completedKey))).toBe(false);
       expect(existsSync(ledger.recordPath(rejectedKey))).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes old scheduled-result reservations without deleting a live target order', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    try {
+      const ledger = new TurnSendLedger(dataDir);
+      const target = { kind: 'user' as const, id: 'ou_a' };
+      const targetKey = { ...key,
+        turnId: scheduleResultTargetTurnId('schedule:task', target, 'answer') };
+      const serializationKey = { ...key,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:task', target) };
+      const orphanKey = { ...key,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:orphan', target) };
+      const reservationPath = (reservationKey: typeof serializationKey) => join(
+        ledger.sessionDirectory(reservationKey.sessionId),
+        `.schedule-result-event-${ledger.id(reservationKey)}.json`,
+      );
+
+      const eventAtMs = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      await ledger.execute(targetKey, 'final', 'done', async () => 'om_done', { scheduleResultEventAtMs: eventAtMs });
+      await ledger.reserveScheduleResultEventAtMs(orphanKey);
+      const targetReservation = reservationPath(serializationKey);
+      const orphanReservation = reservationPath(orphanKey);
+      expect(existsSync(targetReservation)).toBe(true);
+      expect(existsSync(orphanReservation)).toBe(true);
+
+      const now = Date.now();
+      await expect(ledger.pruneCompleted(now)).resolves.toEqual({ removed: 0, retained: 1 });
+      expect(existsSync(targetReservation)).toBe(true);
+      expect(existsSync(orphanReservation)).toBe(true);
+
+      const future = now + 31 * 24 * 60 * 60_000;
+      await expect(ledger.pruneCompleted(future)).resolves.toEqual({ removed: 1, retained: 0 });
+      expect(existsSync(targetReservation)).toBe(false);
+      expect(existsSync(orphanReservation)).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an expired-mtime reservation while its target record still survives', async () => {
+    // The mtime gate alone would remove an old reservation once the horizon
+    // passes; the live-record mapping is the only thing retaining it when the
+    // record is pinned by an acceptance marker (e.g. an uncertain protected arm).
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    try {
+      const ledger = new TurnSendLedger(dataDir);
+      const target = { kind: 'user' as const, id: 'ou_live' };
+      const targetKey = { ...key,
+        turnId: scheduleResultTargetTurnId('schedule:task-live', target, 'answer') };
+      const serializationKey = { ...key,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:task-live', target) };
+      const reservationPath = join(
+        ledger.sessionDirectory(serializationKey.sessionId),
+        `.schedule-result-event-${ledger.id(serializationKey)}.json`,
+      );
+
+      const eventAtMs = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      await ledger.execute(targetKey, 'final', 'done-live', async () => 'om_live',
+        { scheduleResultEventAtMs: eventAtMs });
+      ledger.retainFinal(targetKey);
+
+      const future = Date.now() + 31 * 24 * 60 * 60_000;
+      const result = await ledger.pruneCompleted(future);
+      expect(result.removed).toBe(0);
+      expect(existsSync(ledger.recordPath(targetKey))).toBe(true);
+      expect(existsSync(reservationPath)).toBe(true);
+
+      // Releasing the pin lets the expired record and its now-unmatched
+      // reservation be swept together.
+      ledger.releaseRetainedFinal(targetKey);
+      await expect(ledger.pruneCompleted(future + 1)).resolves.toEqual({ removed: 1, retained: 0 });
+      expect(existsSync(ledger.recordPath(targetKey))).toBe(false);
+      expect(existsSync(reservationPath)).toBe(false);
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

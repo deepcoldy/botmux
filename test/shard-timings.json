@@ -825,6 +825,7 @@
     "test/dashboard-link-resolve.test.ts": 0.01,
     "test/dashboard-listener-draft.test.ts": 0.01,
     "test/dashboard-listener-filters.test.ts": 0.01,
+    "test/dashboard-locale-loading.test.ts": 0.2,
     "test/dashboard-locate.test.ts": 0.01,
     "test/dashboard-managed-spawn-process-tree.test.ts": 0.04,
     "test/dashboard-managed-spawn.test.ts": 0.59,

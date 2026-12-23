@@ -113,6 +113,7 @@ export const messages: Record<string, string> = {
   // 流式状态卡主按钮行首位的精简文案：完整标签在窄卡主行太占地方。
   'card.btn.terminal': '🖥️ 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
+  'card.btn.open_session_workspace': '打开会话工作台',
   'card.group_join.title': '入群预排查',
   'card.group_join.working': '入群预排查 · 进行中',
   'card.group_join.completed': '入群预排查 · 已完成',
@@ -829,6 +830,7 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.owner_only': '⚠️ 只有配置的个人替身本人可以暂停或恢复本人代答。',
   'cmd.personalSubstitute.paused': '⏸️ 已暂停本会话的个人替身本人代答。显式触发前缀也不会绕过此暂停。',
   'cmd.personalSubstitute.resumed': '▶️ 已恢复本会话的个人替身本人代答；其它触发、静默和外群规则仍然生效。',
+  'cmd.personalSubstitute.platform_p2p_unsupported': 'AI 分身的中心化平台通道暂不支持个人私聊：目标 Bot 无法进入两人私聊。请改用目标 Bot 所在的群聊，或切换到插件桥接通道。',
   'cmd.stop.sent': '⏹ 已发送停止信号（^C），会话保留',
   'cmd.stop.fork_pending': '分叉仍在初始化，停止信号尚未发送。请等待分叉完成，或用 /close 取消这个新会话；原会话会保留。',
   'cmd.stop.unsupported': '⚠️ 当前 CLI 模式不支持 /stop（实验性 RPC 输入 / 远程后端），请用 /close 关闭会话',
@@ -2362,7 +2364,7 @@ export const messages: Record<string, string> = {
   'worker.ordinary_recovery_outcome_unverified': '⚠️ {cliName} 自动续跑后迟迟没有收到结果（终端已空闲），无法确认是否完成。Botmux 已停止自动处理，避免重复外部操作；请检查 Web 终端，需要时点失败卡上的「重试」或发送新的消息。',
   'worker.ordinary_recovery_queued_unrecovered': '⚠️ {cliName} 执行失败。当时正在自动恢复上一条消息，这一条没有自动续跑；请检查 Web 终端，需要时点失败卡上的「重试」或重新发送。',
   'worker.ordinary_recovery_non_retryable': '⚠️ {cliName} 本轮执行失败，且当前错误不能安全自动续跑。为避免重复外部操作，Botmux 已停止自动处理；请检查 Web 终端和模型服务状态后，再发送一条消息继续。',
-  'worker.claude_terminal_failure_unrecovered': '⚠️ Claude 本轮因模型服务错误中断（{errorCode}），当前投递通道未启动自动续跑。请检查 Web 终端后重试，或发送一条消息继续。',
+  'worker.claude_terminal_failure_unrecovered': '⚠️ {cliName} 本轮因模型服务错误中断（{errorCode}），当前投递通道未启动自动续跑。请检查 Web 终端后重试，或发送一条消息继续。',
   'worker.local_turn_failed': '⚠️ {cliName} 执行失败（{errorCode}）。失败的这一轮没有对应的飞书消息（例如在终端里直接输入的内容，或接续上一轮的输出），所以不会自动重试。请检查 Web 终端，需要时重新发送。',
   'worker.claude_stop_failure_unsettled': '⚠️ {cliName} 因 API 错误中断了这一轮（{errorCode}），但 botmux 没能把这次中断对应到正在跟踪的回合，所以不会自动续跑，任务可能停在中途。请检查 Web 终端，需要时回复「继续」。',
   'worker.kimi_cache_expiry.auto_started': '🗜️ {cliName} 提示上下文缓存已过期，已按本会话的「缓存过期自动压缩」选择 Compact and continue：压缩完成后会继续处理刚才的消息。',
@@ -3449,10 +3451,14 @@ export const messages: Record<string, string> = {
   // ─── 会话群模式（p2pMode=group）───────────────────────────────────────────
   'sg.placeholder_untitled': '新会话',
   'sg.intro': '发起的私聊会话：',
+  // groupOwnerNotice=false 时去掉 <at> 主语，改用不依赖主语的被动句式，
+  // 保证无 @ 形态下中文仍然语法自然（默认开启时仍用上面的原句，逐字不变）。
+  'sg.intro_no_mention': '本次会话由私聊发起：',
   'sg.intro_no_text': '（非文本消息）',
   // 原消息已转发到群里（就在这条上面），所以引言只负责点明来历，不再复述正文——
   // 图片 / 文件 / 合并转发消息本来就复述不了。
   'sg.intro_forwarded': '从私聊发起了本次会话，原消息已转发到本群（见上 ⬆️）。',
+  'sg.intro_forwarded_no_mention': '本次会话由私聊发起，原消息已转发到本群（见上 ⬆️）。',
   'sg.receipt': '✅ 已为本次会话创建专属群，后续请在群里继续：{link}',
   'sg.birth_failed': '⚠️ 建群失败（{error}），本次会话回退为私聊话题。',
   'sg.collab_failed': '⚠️ 协作群启动失败（{reason}），本次会话未开工。',
