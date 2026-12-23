@@ -468,6 +468,7 @@ export interface CardUsageSnapshot {
    *  this snapshot for the same reason as `modelFallback`: every live-card call
    *  site already forwards it. Absent ⇒ unsupported here, toggle not rendered. */
   idleAutoCompact?: { enabled: boolean; minutes: number };
+  codexAppFollowUpMode?: { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean };
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
    *  Code only. Absent ⇒ unsupported here, toggle not rendered. */
   kimiCacheExpiryAutoCompact?: { enabled: boolean };

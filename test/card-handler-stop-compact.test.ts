@@ -63,6 +63,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
   updateSession: vi.fn(),
+  setCodexAppFollowUpMode: vi.fn(),
   createSession: vi.fn(),
   getSession: vi.fn(),
 }));
@@ -283,6 +284,58 @@ beforeEach(() => {
   vi.mocked(codexAppStopCardTarget).mockReturnValue(undefined);
   vi.mocked(canOperate).mockReset();
   vi.mocked(canOperate).mockReturnValue(true);
+});
+
+describe('default follow-up mode on the live Codex App card', () => {
+  const makeLive = () => makeDs({ streamCardNonce: 'live-nonce', sessionOverrides: { cliId: 'codex-app' } });
+  const toggle = (ds: DaemonSession, desired: string, revision: unknown = ds.session.codexAppFollowUpMode?.revision ?? 0) => {
+    const data = actionData('set_codex_app_follow_up_mode');
+    data.context.open_message_id = ds.streamCardId;
+    Object.assign(data.action.value, { desired, revision, card_nonce: ds.streamCardNonce });
+    return data;
+  };
+
+  it('repaints the current card after a save, retry, or stale click without resubmitting inputs', async () => {
+    const ds = makeLive();
+    const store = await import('../src/services/session-store.js');
+    const { scheduleCardPatch } = await import('../src/core/worker-pool.js');
+    vi.mocked(scheduleCardPatch).mockClear();
+    const save = vi.mocked(store.setCodexAppFollowUpMode).mockReset()
+      .mockReturnValueOnce('saved').mockReturnValueOnce('unchanged').mockReturnValueOnce('stale');
+    for (const result of ['success', 'success', 'warning']) {
+      expect((await handleCardAction(toggle(ds, 'queue', 7), depsWith(ds), LARK_APP_ID)).toast.type).toBe(result);
+    }
+    expect(save.mock.calls).toEqual(Array.from({ length: 3 }, () => [ds.session, 'queue', 7]));
+    expect(scheduleCardPatch).toHaveBeenCalledTimes(3);
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['nonce', 'card', 'permissions', 'transfer', 'write failure', 'group policy', 'invalid revision'] as const)(
+    'leaves the mode unchanged for %s', async reason => {
+      const ds = makeLive();
+      const data = toggle(ds, 'queue');
+      const store = await import('../src/services/session-store.js');
+      const save = vi.mocked(store.setCodexAppFollowUpMode).mockReset();
+      if (reason === 'nonce') data.action.value.card_nonce = 'old';
+      if (reason === 'card') data.context.open_message_id = 'om_old';
+      if (reason === 'permissions') vi.mocked(canOperate).mockReturnValue(false);
+      if (reason === 'transfer') isSessionTransferringMock.mockReturnValue(true);
+      if (reason === 'invalid revision') Object.assign(data.action.value, { revision: '0' });
+      if (reason === 'write failure') save.mockImplementationOnce(() => { throw new Error('write failed'); });
+      const lookup = vi.mocked(getBot).getMockImplementation()!;
+      if (reason === 'group policy') vi.mocked(getBot).mockImplementation((...args) => {
+        const bot = lookup(...args);
+        return { ...bot, config: { ...bot.config, groupSerialInput: { [ds.chatId]: true } } };
+      });
+      try {
+        expect((await handleCardAction(data, depsWith(ds), LARK_APP_ID)).toast.type).toBe('warning');
+        expect(ds.session.codexAppFollowUpMode).toBeUndefined();
+        expect(save).toHaveBeenCalledTimes(reason === 'write failure' ? 1 : 0);
+      } finally {
+        vi.mocked(getBot).mockImplementation(lookup);
+      }
+    },
+  );
 });
 
 // ─── stop_turn ────────────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { normalizeBackendType } from '../../src/core/backend-type.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
@@ -384,6 +385,8 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
+  if (key === 'codexAppSteerFields') return codexAppSteerFields;
   if (key === 'doubaoTurnTools') return (scope[key] ??= new DoubaoTurnTools());
   if (key === 'readClaudeCapacityObservationPrefix') return readClaudeCapacityObservationPrefix;
   if (key === 'readClaudeCapacityObservationAppend') return readClaudeCapacityObservationAppend;

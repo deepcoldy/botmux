@@ -314,6 +314,11 @@ function waitFor(
     }, timeoutMs);
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup();
+      // A fail-closed worker can emit its expected error and exit between polls.
+      if (predicate()) {
+        resolvePromise();
+        return;
+      }
       rejectPromise(new Error(`worker exited early (${code ?? signal})\n${logs.join('')}`));
     };
     const cleanup = () => {
@@ -1405,7 +1410,11 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally { await stopChild(child); }
   }, CASE_TIMEOUT_MS);
 
-  it.each(['steer', 'steer-429'])('settles only the last member of an ordered steer group with the real outcome (%s)', async behavior => {
+  it.each([
+    { behavior: 'steer', receiveOnly: false },
+    { behavior: 'steer-429', receiveOnly: false },
+    { behavior: 'steer', receiveOnly: true },
+  ])('settles only the last member of an ordered steer group ($behavior, receive-only root $receiveOnly)', async ({ behavior, receiveOnly }) => {
     // Blocking 1 end-to-end through the worker: two follow-ups steer into an open
     // turn/start (the `steer` fixture holds the turn open until the 2nd steer,
     // then completes). The worker must expand the one native completion into
@@ -1493,7 +1502,7 @@ describe('Codex App worker queued-turn attribution', () => {
       larkAppSecret: 'secret',
       turnId: 'om_sup_1',
       codexAppDispatchId: 'dispatch-sup-1',
-      codexAppSteerable: true,
+      ...(receiveOnly ? { codexAppReceiveSteer: true as const } : { codexAppSteerable: true as const }),
     };
 
     try {
@@ -1615,7 +1624,11 @@ describe('Codex App worker replacement durable handoff', () => {
       .toHaveLength(1);
   }, CASE_TIMEOUT_MS);
 
-  it.each([false, true])('checks the recovered caller across a build mismatch (foreign backlog %s)', async backlog => {
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+  ])('checks the recovered caller across a build mismatch (foreign backlog %s, receive-only root %s)', async (backlog, receiveOnly) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-upgrade-follow-'));
     tempDirs.add(root);
     const fakeCodex = join(root, 'fake-codex');
@@ -1626,9 +1639,10 @@ describe('Codex App worker replacement durable handoff', () => {
     tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
     const env = { FAKE_CODEX_LOG: log, FAKE_CODEX_BEHAVIOR: 'steer-started-first', FAKE_CODEX_VERSION: '0.144.6' };
     const trustedCaller = { requestLarkAppId: 'app_worker_replacement', requestUserOpenId: 'ou_owner', senderType: 'user' as const };
+    const steerPolicy = receiveOnly ? { codexAppReceiveSteer: true as const } : { codexAppSteerable: true as const };
     const entry = {
       dispatchId: 'dispatch-root', turnId: 'om_root', state: 'prepared' as const, content: 'root',
-      codexAppInput: { text: 'root', clientUserMessageId: 'om_root' }, codexAppSteerable: true as const,
+      codexAppInput: { text: 'root', clientUserMessageId: 'om_root' }, ...steerPolicy,
       requesterOpenId: trustedCaller.requestUserOpenId, requesterIsBot: false,
       replyTargetSenderOpenId: 'ou_quoted', replyTargetSenderIsBot: false,
     };
@@ -1643,7 +1657,7 @@ describe('Codex App worker replacement durable handoff', () => {
     const first = launch(firstLogs, firstMessages);
     first.send(replacementInit(sessionId, fakeCodex, entry.content, {
       env, turnId: entry.turnId, runnerBuildId: 'old', codexAppDispatchId: entry.dispatchId,
-      codexAppSteerable: true, promptCodexAppInput: entry.codexAppInput,
+      ...steerPolicy, promptCodexAppInput: entry.codexAppInput,
     }));
     const live = (msgs: WorkerToDaemon[]) => msgs.some(m => m.type === 'codex_app_interrupt_target'
       && m.target?.replyTurnId === entry.turnId);

@@ -19,6 +19,7 @@ import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken, isOrdinaryImExecutionConsumed } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
@@ -214,6 +215,8 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
+  if (key === 'codexAppSteerFields') return codexAppSteerFields;
   if (key === 'isProviderRecoveryCli') return isProviderRecoveryCli;
   // R7 #5/#4: eligibility's capability guard and the running-owner attach
   // preserve branch erase module imports/bindings under source slicing; wire the

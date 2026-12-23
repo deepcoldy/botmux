@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -37979,7 +37980,7 @@ function restoreCodexAppAttestedTurn(
       || entry.turnId !== reservations[0].turnId
       || entry.dispatchAttempt !== reservations[0].dispatchAttempt
       || entry.crossChatOrigin
-      || entry.codexAppSteerable !== true || entry.requesterIsBot !== false
+      || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
       || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId) return;
   const caller: TrustedCaller = {
     requestLarkAppId: lastInitConfig.larkAppId, requestUserOpenId: sender, senderType: 'user',
@@ -39239,7 +39240,7 @@ async function handleTrustedCodexAppMarker(
             entry.dispatchId === prepared[index].dispatchId
             && entry.turnId === prepared[index].turnId
             && entry.dispatchAttempt === prepared[index].dispatchAttempt)
-          && prepared[0].codexAppSteerable === true;
+          && codexAppRootCanReceiveSteer(prepared[0]);
         if (!recoverable) {
           rejectCodexAppControlMarker('steer_superseded final has no proven completion boundary');
           return false;
@@ -44246,7 +44247,7 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || codexAppTurnDispatchQueue.size() !== 1 || !reservation?.codexAppSteerable) return;
   if (entry.turnId !== cap.turnId || entry.turnId !== reservation.turnId || entry.dispatchId !== reservation.dispatchId
       || entry.dispatchAttempt !== undefined || reservation.dispatchAttempt !== undefined || entry.crossChatOrigin
-      || !entry.codexAppSteerable || entry.requesterIsBot !== false
+      || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
       || typeof entry.requesterOpenId !== 'string' || !entry.requesterOpenId.startsWith('ou_')
       || entry.requesterOpenId !== caller.requestUserOpenId) return;
   return cap.token;
@@ -46641,7 +46642,7 @@ async function flushPending(): Promise<void> {
             item.replyTurnId,
             // R4-B4: COPY the frozen steer authorization onto the reservation so a
             // superseded settlement can verify the exact head is a steerable turn.
-            item.codexAppSteerable ? true : undefined,
+            codexAppRootCanReceiveSteer(item) ? true : undefined,
             item.linkRefMode,
           )
         : undefined;
@@ -46924,7 +46925,7 @@ async function flushPending(): Promise<void> {
               {
                 turnId: item.turnId,
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
-                ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
+                ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
               },
             ), recordScheduledHold),
@@ -47113,7 +47114,7 @@ async function flushPending(): Promise<void> {
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
                   ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
-                ...(item.codexAppSteerable ? { codexAppSteerable: true } : {}),
+                ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
                 ...(submitGuard ? { submitGuard } : {}),
               },
@@ -48323,6 +48324,7 @@ function sendToPty(
     linkRefMode?: 'observe' | 'enabled';
     codexAppDispatchId?: string;
     codexAppSteerable?: true;
+    codexAppReceiveSteer?: true;
     activeTurnSteer?: true;
     steerSenderOpenId?: string;
     queuedActivationToken?: string;
@@ -48372,7 +48374,7 @@ function sendToPty(
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
-    ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
+    ...codexAppSteerFields(opts),
     ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
     ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.queuedActivationToken ? { queuedActivationToken: opts.queuedActivationToken } : {}),
@@ -67804,7 +67806,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               // reservation is steerable=false while the daemon ledger head is
               // true, so a legitimate superseded settlement would be rejected and
               // the crash-replay chain wedges.
-              ...(entry.codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+              ...(codexAppRootCanReceiveSteer(entry) ? { codexAppSteerable: true as const } : {}),
             })),
         );
       }
@@ -68121,7 +68123,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             codexAppDispatchId: entry.dispatchId,
             // COPY the frozen steer authorization from the ledger entry; never
             // recompute it on recovery (codex decision A).
-            ...(entry.codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+            ...codexAppSteerFields(entry),
             queuedActivationToken: entry.queuedActivationToken
               ?? (recoveredAcceptedEntries.length === 1
                 ? msg.queuedActivationToken
@@ -68270,7 +68272,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             // fold follow-ups into THIS turn (the runner's canSteer requires the
             // group root — accepted[0] — to be steerable). Without this the first
             // turn of a codex-app session could never absorb a follow-up steer.
-            ...(msg.codexAppSteerable ? { codexAppSteerable: true } : {}),
+            ...codexAppSteerFields(msg),
             ...(initialNativeSessionTitle ? { nativeSessionTitle: initialNativeSessionTitle } : {}),
             enqueuedAt: typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0
               ? msg.enqueuedAt
@@ -69210,7 +69212,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             durablePrimaryInbox: msg.durablePrimaryInbox,
             linkRefMode: msg.linkRefMode,
             codexAppDispatchId: msg.codexAppDispatchId,
-            ...(msg.codexAppSteerable ? { codexAppSteerable: true } : {}),
+            ...codexAppSteerFields(msg),
             ...(msg.activeTurnSteer ? { activeTurnSteer: true } : {}),
             ...(msg.steerSenderOpenId ? { steerSenderOpenId: msg.steerSenderOpenId } : {}),
             ...(msg.atMostOnce ? { atMostOnce: true } : {}),

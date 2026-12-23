@@ -36,7 +36,7 @@ import { InternalTaskRuntimeStore } from './core/internal-task-runtime-store.js'
 import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskIngressConfig } from './services/internal-task-protocol.js';
 import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
-import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
+import { codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { isDutyTurn } from './utils/duty-turn.js';
 import { streamingCardSession } from './core/session-history-link.js';
 import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
@@ -1145,7 +1145,7 @@ import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
-import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
+import { isSerialGroupInput, resolveThreadReplyCodexAppSteerPolicy, trustedSessionController } from './core/trusted-session-controller.js';
 import { resolveBotToBotSerialInput } from './core/bot-to-bot-serial-input.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
@@ -27272,7 +27272,7 @@ function buildReservedInitialInput(
   );
   // R5-B1-1: COPY the frozen new-topic steer authorization onto the opening
   // payload — never inferred here. Only an explicit upstream `true` carries over.
-  if (ds.pendingCodexAppSteerable === true) built.codexAppSteerable = true;
+  Object.assign(built, codexAppSteerFields({ codexAppSteerable: ds.pendingCodexAppSteerable, codexAppReceiveSteer: ds.pendingCodexAppReceiveSteer }));
   if (typeof ds.pendingPromptEnqueuedAt === 'number'
     && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0) {
     built.enqueuedAt = ds.pendingPromptEnqueuedAt;
@@ -27295,6 +27295,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingTrustedCaller = undefined;
   ds.pendingSender = undefined;
   ds.pendingCodexAppSteerable = undefined;
+  ds.pendingCodexAppReceiveSteer = undefined;
   ds.pendingLinkRefMode = undefined;
   ds.pendingFollowUps = undefined;
   ds.pendingFollowUpTurnId = undefined;
@@ -27893,7 +27894,7 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
   try {
     if (ds.worker && !ds.worker.killed) {
       accepted = sendWorkerInput(ds, head.cliInput, head.turnId, {
-        ...(head.codexAppSteerable ? { codexAppSteerable: true } : {}),
+        ...codexAppSteerFields(head),
         ...(head.caller ? { trustedCaller: head.caller } : {}),
       });
     } else if (ds.adoptedFrom) {
@@ -27908,7 +27909,7 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
         onIpcDispatchAttempted: () => { ipcDispatchAttempted = true; },
       }) === 'accepted';
     } else {
-      accepted = forkWorker(ds, head.cliInput, {
+      accepted = forkWorker(ds, { ...head.cliInput, ...codexAppSteerFields(head) }, {
         resume: head.resume,
         turnId: head.turnId,
         atMostOnce: true,
@@ -28783,7 +28784,7 @@ async function driveNextXpiSharedCwdTurn(
       });
       if (admission.kind !== 'acquired') return false;
       accepted = sendWorkerInput(ds, next.record.cliInput, next.record.turnId, {
-        ...(next.record.cliInput.codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+        ...codexAppSteerFields(next.record.cliInput),
         atMostOnce: true,
         trustedCaller: next.record.caller,
       });
@@ -37079,8 +37080,7 @@ async function handleThreadReplyAdmittedInner(
   // the PTY/TUI queue gate). The thread-reply auto-create branch has
   // ds === undefined (the opening turn is being born, no active turn to cut
   // into), so the group gate must not suppress its opening steer fact.
-  const groupSerialBlocksCodexSteer = ds !== undefined && isSerialGroupInput(ds, threadTrustedCaller);
-  const codexAppSteerable = !groupSerialBlocksCodexSteer && computeCodexAppSteerable({
+  const steerPolicy = resolveThreadReplyCodexAppSteerPolicy(ds, threadTrustedCaller, {
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
     humanSender: parsed.senderType === 'user',
@@ -37160,7 +37160,7 @@ async function handleThreadReplyAdmittedInner(
         // R5-B1-1: freeze the admission-time steer authorization onto this earliest
         // (initialStartPending follower) tail entry — the strip-proof admit rebuild
         // then preserves it through promote/repark. Only a plain-human turn is true.
-        if (codexAppSteerable) followUp.codexAppSteerable = true;
+        Object.assign(followUp, steerPolicy);
         if (turnTrustedCaller) followUp.trustedCaller = turnTrustedCaller;
         return followUp;
       },
@@ -37274,7 +37274,8 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingSender = followUpSender;
         // R6-B1: this inbound becomes the durable opening — freeze its plain-human
         // steer authorization so the repo-selected opening isn't forced-serial.
-        ds.pendingCodexAppSteerable = codexAppSteerable ? true : undefined;
+        ds.pendingCodexAppSteerable = steerPolicy.codexAppSteerable;
+        ds.pendingCodexAppReceiveSteer = steerPolicy.codexAppReceiveSteer;
         const existingSetup = ds.session.pendingRepoSetup;
         stagePendingRepoSetup(ds, {
           mode: existingSetup?.mode ?? 'picker',
@@ -37322,7 +37323,7 @@ async function handleThreadReplyAdmittedInner(
         ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
         ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
         // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
-        if (codexAppSteerable) exactFollowUp.codexAppSteerable = true;
+        Object.assign(exactFollowUp, steerPolicy);
         if (turnTrustedCaller) exactFollowUp.trustedCaller = turnTrustedCaller;
         // No await separates this arrival from its admission, so the FIFO
         // order is stamped by the admit itself.
@@ -37617,7 +37618,8 @@ async function handleThreadReplyAdmittedInner(
       // opening metadata. buildReservedInitialInput COPIES this onto the built
       // opening payload; forkReservedInitialSession never infers it (that shared
       // helper is also used by bot-added / scheduler / system bootstrap).
-      ...(codexAppSteerable ? { pendingCodexAppSteerable: true as const } : {}),
+      pendingCodexAppSteerable: steerPolicy.codexAppSteerable,
+      pendingCodexAppReceiveSteer: steerPolicy.codexAppReceiveSteer,
       ownerOpenId,
       currentTurnTitle: autoCreateTitle,
       workingDir: pinnedWorkingDir,
@@ -37849,7 +37851,7 @@ async function handleThreadReplyAdmittedInner(
     ));
   }
 
-  // codexAppSteerable was computed ONCE above (R5-B1-1), before every admission /
+  // steerPolicy was computed ONCE above (R5-B1-1), before every admission /
   // fork branch; reuse that frozen value for the live-worker / worker-null split.
 
   // A concurrent external start can make the worker live while this re-entry is
@@ -38016,7 +38018,7 @@ async function handleThreadReplyAdmittedInner(
         title: stripCrossPrincipalAsToken(parsed.content).text,
         cliInput,
         resume: ds.hasHistory,
-        ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+        ...steerPolicy,
       });
       // The exact opening payload is now owned by the durable principal-lane FIFO.
       acceptClaimedInitialUserTurn();
@@ -38038,6 +38040,7 @@ async function handleThreadReplyAdmittedInner(
         if (!threadTrustedCaller) {
           throw new Error('grouped XPI input has no trusted caller');
         }
+        Object.assign(cliInput, steerPolicy);
         xpiAdmission = admitLiveXpiSharedCwdTurn({
           ds,
           turnId: parsed.messageId,
@@ -38070,7 +38073,7 @@ async function handleThreadReplyAdmittedInner(
                 durablePrimaryInbox: true as const,
               }
             : {}),
-          ...(codexAppSteerable ? { codexAppSteerable: true } : {}),
+          ...steerPolicy,
           ...(durablePrimaryActiveTurnSteer ? { activeTurnSteer: true as const } : {}),
           ...(durablePrimaryActiveTurnSteer && threadTrustedCaller?.requestUserOpenId
             ? { steerSenderOpenId: threadTrustedCaller.requestUserOpenId }
@@ -38345,7 +38348,7 @@ async function handleThreadReplyAdmittedInner(
           // opening payload so the worker-null re-fork path carries it exactly like
           // the live-worker path (admission computed once at line ~18431; COPIED
           // here, never re-inferred). System/recovery openings keep it absent.
-          if (codexAppSteerable) currentFollowUp.codexAppSteerable = true;
+          Object.assign(currentFollowUp, steerPolicy);
           if (turnTrustedCaller) currentFollowUp.trustedCaller = turnTrustedCaller;
           return currentFollowUp;
         },
@@ -38577,6 +38580,13 @@ async function handleThreadReplyAdmittedInner(
         logger.warn(`[${tag(ds)}] Legacy queued dashboard task has no clean-input text; using the full legacy activation prompt`);
       }
     }
+    // R4-B1: freeze the admission-time steer authorization onto this opening
+    // payload — but ONLY for a genuine interactive current turn, never a
+    // queued-dashboard / durable-tail SYSTEM opening (those own the first
+    // turn and are forced-serial).
+    if (!ds.adoptedFrom && !queuedDashboardTurn && !queuedHasDurableTail) {
+      Object.assign(wrappedInput, steerPolicy);
+    }
     if (!queuedHasDurableTail && !ctx.completionProposalContinuation) {
       await noteTurnReceived(ds, parsed.messageId, parsed.content, reforkSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     }
@@ -38592,7 +38602,7 @@ async function handleThreadReplyAdmittedInner(
         title: stripCrossPrincipalAsToken(parsed.content).text,
         cliInput: wrappedInput,
         resume: openingResume,
-        ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+        ...steerPolicy,
       });
       // The durable FIFO owns this exact opening even if driving it later fails.
       acceptClaimedInitialUserTurn();
@@ -38673,13 +38683,6 @@ async function handleThreadReplyAdmittedInner(
         if (reforkAccepted) reforkTurn?.markAccepted();
         reforkTurn?.markForkReturned(reforkAccepted);
       } else {
-        // R4-B1: freeze the admission-time steer authorization onto this opening
-        // payload — but ONLY for a genuine interactive current turn, never a
-        // queued-dashboard / durable-tail SYSTEM opening (those own the first
-        // turn and are forced-serial). Admission computed once (~18431); COPIED.
-        if (codexAppSteerable && !queuedDashboardTurn && !queuedHasDurableTail) {
-          wrappedInput.codexAppSteerable = true;
-        }
         if (reforkTrustedCaller && !queuedHasDurableTail) {
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }

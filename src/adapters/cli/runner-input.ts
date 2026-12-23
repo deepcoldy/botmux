@@ -80,7 +80,7 @@ export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean | { upgradeSteerToken: string },
+  codexAppSteerable?: boolean | { upgradeSteerToken: string } | { receiveOnly: true },
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   localImages?: readonly string[],
@@ -88,7 +88,7 @@ export function encodeRunnerInput(
 ): string {
   const normalizedLocalImages = normalizeRunnerLocalImages(localImages);
   const payload = {
-    ...(typeof codexAppSteerable === 'object' && codexAppSteerable
+    ...(typeof codexAppSteerable === 'object' && 'upgradeSteerToken' in codexAppSteerable
       ? { type: 'upgrade_steer', upgradeSteerToken: codexAppSteerable.upgradeSteerToken }
       : { type: 'message' }),
     content,
@@ -96,7 +96,9 @@ export function encodeRunnerInput(
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
-    ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+    ...(typeof codexAppSteerable === 'object' && 'receiveOnly' in codexAppSteerable
+      ? { codexAppReceiveSteer: true as const }
+      : codexAppSteerable ? { codexAppSteerable: true as const } : {}),
     ...(trustedCaller ? { trustedCaller } : {}),
     ...(normalizedLocalImages ? { localImages: normalizedLocalImages } : {}),
   };
@@ -140,7 +142,7 @@ export async function writeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean | { upgradeSteerToken: string },
+  codexAppSteerable?: boolean | { upgradeSteerToken: string } | { receiveOnly: true },
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   maxLineBytes?: number,

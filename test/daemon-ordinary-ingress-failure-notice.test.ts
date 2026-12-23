@@ -226,6 +226,7 @@ import {
   setActiveSessionsRegistry,
   stampIdleSinceAt,
   initWorkerPool,
+  __testOnly_resetOrdinaryImDeliveries,
   __testOnly_setupWorkerHandlers,
   __testOnly_setSuspendBackingVerifier,
   suspendWorker,
@@ -1457,9 +1458,11 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
   });
 
   it.each([
-    { mode: 'leased', leaseHeld: true, expectedForkCalls: 0 },
-    { mode: 'refork-rejected', leaseHeld: false, expectedForkCalls: 1 },
-  ])('preserves an inline mention through dead-worker shared-cwd restart dispatch ($mode)', async ({ mode, leaseHeld, expectedForkCalls }) => {
+    { mode: 'dead-leased', live: false, leaseHeld: true, expectedForkCalls: 0 },
+    { mode: 'live-leased', live: true, leaseHeld: true, expectedForkCalls: 0 },
+    { mode: 'live-acquired', live: true, leaseHeld: false, expectedForkCalls: 0 },
+    { mode: 'refork-rejected', live: false, leaseHeld: false, expectedForkCalls: 1 },
+  ])('preserves the inline mention and Queue policy through shared-cwd dispatch ($mode)', async ({ mode, live, leaseHeld, expectedForkCalls }) => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;
     process.env.BOTMUX_XPI_ENABLED = 'true';
     const anchor = `om_thread_inline_refork_restart_${mode}`;
@@ -1471,9 +1474,15 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     ds.hasHistory = true;
     ds.session.cliSessionId = `native-refork-restart-${mode}`;
     Object.assign(ds.session, {
+      cliId: 'codex-app',
+      codexAppFollowUpMode: { mode: 'queue', revision: 1 },
       xpiSharedCwdAdmissionGroupId: groupId,
       xpiSharedCwdAdmissionCoordinatorSessionId: coordinatorId,
     });
+    if (live) {
+      ds.worker = { killed: false, connected: true, send: vi.fn() };
+      ds.workerGeneration = ds.session.workerGeneration = 1;
+    }
     const coordinator = {
       sessionId: coordinatorId,
       chatId: CHAT,
@@ -1509,8 +1518,15 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       const queued = mocks.sessions.get(ds.session.sessionId)
         .xpiSharedCwdQueuedTurns?.find((turn: any) => turn.turnId === turnId);
       expect(mocks.forkWorker).toHaveBeenCalledTimes(expectedForkCalls);
-      expect(queued).toMatchObject({ turnId, explicitMention: true, dispatchState: 'queued' });
+      expect(queued).toMatchObject({
+        turnId,
+        explicitMention: true,
+        dispatchState: mode === 'live-acquired' ? 'attempting' : 'queued',
+        cliInput: { codexAppReceiveSteer: true },
+      });
+      expect(queued.cliInput.codexAppSteerable).toBeUndefined();
       expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
+      if (mode === 'live-acquired') return;
 
       // Restart loses only runtime memory; the durable queue survives.
       ds.turnExplicitMentions = new Set<string>();
@@ -1529,9 +1545,10 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
 
       expect(await driveNextXpiSharedCwdTurn(groupId)).toBe(true);
       expect(send).toHaveBeenCalledTimes(1);
-      expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'message', turnId });
+      expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'message', turnId, codexAppReceiveSteer: true });
       expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
     } finally {
+      __testOnly_resetOrdinaryImDeliveries();
       if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
       else process.env.BOTMUX_XPI_ENABLED = previousXpi;
     }

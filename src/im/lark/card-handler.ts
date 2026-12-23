@@ -225,6 +225,7 @@ import { setSubstituteEnabledForChat } from '../../services/substitute-chat-togg
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
+import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -6502,6 +6503,30 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       logToggle({ next, path: 'callback', restored, unavailable });
       try { return JSON.parse(cardJson); } catch { /* fall through */ }
       return;
+    }
+
+    if (actionType === 'set_codex_app_follow_up_mode') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const desired = value?.desired;
+      const revision: unknown = value?.revision;
+      const state = ds ? codexAppFollowUpModeState(ds) : undefined;
+      if (!ds || !larkAppId || ds.larkAppId !== larkAppId || !operatorOpenId || !state
+        || ds.session.status !== 'active' || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || !cardMessageId?.startsWith('om_') || cardMessageId !== ds.streamCardId
+        || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (desired !== 'steer' && desired !== 'queue')
+        || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+        return { toast: { type: 'warning', content: t('card.follow_up.unavailable', undefined, loc) } };
+      }
+      if (state.groupLocked) return { toast: { type: 'warning', content: t('card.follow_up.group_locked', undefined, loc) } };
+      let result;
+      try { result = sessionStore.setCodexAppFollowUpMode(ds.session, desired, revision); }
+      catch {
+        return { toast: { type: 'warning', content: t('card.follow_up.save_failed', undefined, loc) } };
+      }
+      scheduleCardPatch(ds, buildStreamingCardJson(ds), undefined, { userInitiated: true });
+      if (result === 'stale') return { toast: { type: 'warning', content: t('card.follow_up.stale', undefined, loc) } };
+      return { toast: { type: 'success', content: t(`card.follow_up.saved_${desired}`, undefined, loc) } };
     }
 
     // Native header clicks are local to each viewer. Only this explicit
