@@ -52,6 +52,7 @@ import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuid
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
 import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
+import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -251,6 +252,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'resolveNextForkLaunchFacts') return resolveNextForkLaunchFacts;
   if (key === 'cliModelMayKeepReasoningEffort') return cliModelMayKeepReasoningEffort;
   if (key === 'config') return { terminalEffortWriteback: false, session: { dataDir: getHarnessDataDir() } };
+  // finalOnly 发送前守卫被 deliverFinalOutput / output-control 切片引用；源切片
+  // 抹掉模块导入，接真实绑定。夹具 dataDir 为空（无 superagent.sqlite）且普通
+  // turnId 不带 sa-relay 前缀时立即放行，不改变既有夹具行为。
+  if (key === 'checkFinalOnlyRouterDelivery') return checkFinalOnlyRouterDelivery;
   if (key === 'nativeFinalPublicationContent') return nativeFinalPublicationContent;
   if (key === 'ProtectedResultStore') return ProtectedResultStore;
   // #5563: the plugin_result_delivery slice computes host readProtection via

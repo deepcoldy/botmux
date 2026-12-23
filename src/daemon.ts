@@ -5353,6 +5353,13 @@ async function prepareSubstituteModeAdmission(
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
+      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== (mode.personalSubstitute.transport ?? 'plugin')) {
+        return 'personal_transport_changed';
+      }
+      if (mode.personalSubstitute.transport === 'platform'
+          && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
+        return 'personal_owner_identity_required';
+      }
       const decision = evaluatePersonalSubstituteGate({
         mode,
         chatType: evidence.chatType,
@@ -5415,6 +5422,13 @@ async function prepareSubstituteModeAdmission(
   }
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
+    ...(mode?.personalSubstitute ? {
+      transport: mode.personalSubstitute.transport ?? 'plugin' as const,
+      personalOwner: {
+        ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
+        ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
+      },
+    } : {}),
     ...(mode?.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
     ...(trigger.personalEvidence?.bridge ? {
       personalBridge: {
@@ -13911,7 +13925,16 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     && (action === 'pause' || action === 'remove' || action === 'done')) || botPolicyTopicManager;
   if (!hostAdmin && !currentHumanAdmin && !currentHumanTalkerOwner && !providerActorAdmin
     && !potentialScheduledSelfManager) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_current_human_required' });
+    // Distinguish an authenticated human who lacks operator/creator permission
+    // from a turn with no current human (bot/scheduled turn): returning
+    // `current_human_required` when a human actually spoke misleads both the
+    // agent and the user into thinking the thread lost human binding.
+    return jsonRes(res, 403, {
+      ok: false,
+      error: currentHuman
+        ? 'schedule_mutation_operator_denied'
+        : 'schedule_mutation_current_human_required',
+    });
   }
   if (!authority) return jsonRes(res, 404, { ok: false, error: 'schedule_not_found' });
   if (potentialScheduledSelfManager && action === 'remove' && authority.state === 'revoked') {
@@ -46159,6 +46182,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       replyMessage(cfg.larkAppId, targetMessageId, text, 'text', replyInThread ?? false, uuid),
     replyCard: (targetMessageId, cardJson, replyInThread, uuid) =>
       replyMessage(cfg.larkAppId, targetMessageId, cardJson, 'interactive', replyInThread ?? false, uuid),
+    // 复用现有独立 Owner 诊断私信通道：只发不带原始结果的简短同步失败说明。
+    notifyOwner: async content => {
+      const owner = resolveWorkerAdmissionOwner(cfg.larkAppId, { getBot, getOwnerOpenId });
+      if (!owner) return false;
+      await sendUserMessage(cfg.larkAppId, owner, content, 'text', undefined, { timeoutMs: 10_000 });
+      return true;
+    },
     deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
       chatId: input.chatId,
@@ -46183,6 +46213,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       attachments: [],
       ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
       sessionTitle: input.sessionTitle ?? 'Super-Agent 全局路由',
+      ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
     })),

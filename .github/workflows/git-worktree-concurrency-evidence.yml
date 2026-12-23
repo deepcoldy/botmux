@@ -1,0 +1,37 @@
+name: Git worktree concurrency evidence
+
+# Direct, unsuppressed run of the known load-sensitive null-HEAD recovery tests
+# on the original failing runner shape (GitHub-hosted ubuntu-latest). The regular
+# Bun shard runner only expands output for failed files, so the contention-aware
+# readiness budget line (cpus / CI_CONSTRAINED / READY_TIMEOUT_MS) is otherwise
+# invisible on success. This job streams the single file's full output so the
+# effective budget branch is recorded. Path-scoped: it only runs when this test
+# changes, and is also manually dispatchable for evidence runs.
+on:
+  pull_request:
+    paths:
+      - test/git-worktree-concurrency.test.ts
+      - scripts/run-bun-tests.mjs
+      - .github/workflows/git-worktree-concurrency-evidence.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  git-worktree-evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.5.0
+      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+      - name: Record runner git version
+        run: git --version
+      - name: Run git-worktree concurrency tests directly (full output)
+        run: bun test test/git-worktree-concurrency.test.ts --timeout=180000

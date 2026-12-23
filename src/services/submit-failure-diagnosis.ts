@@ -350,3 +350,20 @@ export function shouldWaitThroughBusyTurn(state: {
   if (state.diagnosisReason === 'session_locked') return false;
   return state.waitsSoFar < (state.maxWaits ?? SUBMIT_BUSY_TURN_MAX_WAITS);
 }
+
+/**
+ * Whether an input the CLI may still hold in its own queue (`maybeQueued`)
+ * deserves more time before the missing record counts as a failure. Unlike the
+ * busy-turn wait this needs no busy screen, and it lasts as long as the queue
+ * evidence does: the record can only appear once the running turn ends. The
+ * queued input may be someone else's, so a screen that explains the missing
+ * record wins, and `maxWaitMs` keeps a lost message from staying silent.
+ */
+export function shouldWaitForCliQueue(state: {
+  diagnosisReason: SubmitFailureDiagnosisReason;
+  waitedMs: number;
+  maxWaitMs: number;
+}): boolean {
+  if (state.waitedMs >= state.maxWaitMs) return false;
+  return state.diagnosisReason === 'still_active' || state.diagnosisReason === 'unknown';
+}

@@ -236,4 +236,48 @@ describe('personal substitute admission source freeze', () => {
       expect(result.rejection).toBe(testCase.expected);
     }
   });
+
+  it('freezes the default plugin transport and authenticated owner identity', async () => {
+    const result = await admit(personalTrigger(), mode(true));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true, transport: 'plugin', personalOwner: { openId: 'ou_owner_a' },
+    });
+  });
+
+  it('rejects a transport flip that arrives while trust lookup is waiting', async () => {
+    let current = mode(true);
+    const deferred = deferredTrust();
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'plugin' };
+    const pending = admit(trigger, () => current, { trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    current = mode(true, { transport: 'platform' });
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBe('personal_transport_changed');
+    expect(result.trigger.ownerPolicy).toEqual({ personal: true, transport: 'plugin' });
+  });
+
+  it('keeps a stable platform turn on the platform channel', async () => {
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    const result = await admit(trigger, mode(true, { transport: 'platform' }));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' },
+    });
+  });
+
+  it('rejects an App-target platform turn before it can execute without an owner identity', async () => {
+    const trigger = personalTrigger();
+    trigger.target = { appId: 'cli_peer' };
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    const result = await admit(trigger, mode(true, {
+      transport: 'platform', targets: [{ appId: 'cli_peer' }, { openId: 'ou_owner_a' }],
+    }));
+    expect(result.rejection).toBe('personal_owner_identity_required');
+    expect(result.gate).not.toHaveBeenCalled();
+    expect(result.trigger.replyAsOwner).not.toBe(true);
+  });
 });
