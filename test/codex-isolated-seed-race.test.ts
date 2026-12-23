@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import * as atomicWrite from '../src/utils/atomic-write.js';
 const boundary = { beforeWrite: undefined as undefined | ((path: string) => void) };
 import { CODEX_AGENTS_SEED_MARKER_FILE, resyncIsolatedCodexConfig, seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import * as codexAuthSync from '../src/services/codex-auth-sync.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
@@ -872,4 +873,178 @@ it('cancels instruction seeding and clears its fresh marker when a config-only r
   expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
   expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
   expect(readdirSync(codex).filter(n => n.endsWith('.tmp') || n.endsWith('.seed') || n.endsWith('.lock'))).toEqual([]);
+});
+
+// R2 P2-1: the host has no config.toml (so the config hardlink cancel branch
+// never runs), but a config-only resync wins config.toml before the seed's
+// initial marker settles. The seed must not publish its stale instructions.
+it('does not seed instructions when a config-only resync wins config despite no host config', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-r2-no-host-config-'));
+  roots.push(root);
+  const host = join(root, 'host', '.codex');
+  const resyncHost = join(root, 'resync-host');
+  mkdirSync(host, { recursive: true });
+  mkdirSync(resyncHost, { recursive: true });
+  writeFileSync(join(host, 'AGENTS.md'), 'old base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'old override\n');
+  writeFileSync(join(resyncHost, 'config.toml'), 'model = "confirmed-resync-only"\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let markerCalls = 0;
+  let pinned = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    if (!pinned && basename(String(args[0])) === CODEX_AGENTS_SEED_MARKER_FILE) {
+      markerCalls += 1;
+      if (markerCalls === 1) {
+        // BEFORE the seed's initial marker write: config-only resync lands first.
+        pinned = true;
+        const res = resyncIsolatedCodexConfig({
+          botHome,
+          hostConfigPath: join(resyncHost, 'config.toml'),
+          hostAgentsPath: join(resyncHost, 'AGENTS.md'),
+          hostAgentsOverridePath: join(resyncHost, 'AGENTS.override.md'),
+          expectedHostAgents: false,
+          expectedHostAgentsOverride: false,
+        });
+        expect(res).toMatchObject({ ok: true });
+      }
+    }
+    return realWrite(...args);
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome: join(root, 'host'), mode: 'isolated', log() {} });
+  expect(pinned).toBe(true);
+  expect(readFileSync(join(codex, 'config.toml'), 'utf8')).toBe('model = "confirmed-resync-only"\n');
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
+});
+
+// R2 P2-2: a config-only resync clears the marker AFTER the base staging
+// marker is written but before the base link. The final marker fence must block
+// the stale base publish.
+it('blocks the stale base link when resync clears the marker after base staging', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-r2-base-gap-'));
+  roots.push(root);
+  const host = join(root, 'host', '.codex');
+  const resyncHost = join(root, 'resync-host');
+  mkdirSync(host, { recursive: true });
+  mkdirSync(resyncHost, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'seed-cfg\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'old base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'old override\n');
+  writeFileSync(join(resyncHost, 'config.toml'), 'confirmed-resync-only\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let pinned = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    const out = realWrite(...args);
+    const data = typeof args[1] === 'string' ? args[1] : '';
+    if (!pinned && basename(String(args[0])) === CODEX_AGENTS_SEED_MARKER_FILE
+      && /"base":\{"state":"staging"/.test(data)) {
+      pinned = true;
+      const res = resyncIsolatedCodexConfig({
+        botHome,
+        hostConfigPath: join(resyncHost, 'config.toml'),
+        hostAgentsPath: join(resyncHost, 'AGENTS.md'),
+        hostAgentsOverridePath: join(resyncHost, 'AGENTS.override.md'),
+        expectedHostAgents: false,
+        expectedHostAgentsOverride: false,
+      });
+      expect(res).toMatchObject({ ok: true });
+    }
+    return out;
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome: join(root, 'host'), mode: 'isolated', log() {} });
+  expect(pinned).toBe(true);
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+});
+
+// R2 P2-2: same gap for the higher-precedence override.
+it('blocks the stale override link when resync clears the marker after override staging', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-r2-override-gap-'));
+  roots.push(root);
+  const host = join(root, 'host', '.codex');
+  const resyncHost = join(root, 'resync-host');
+  mkdirSync(host, { recursive: true });
+  mkdirSync(resyncHost, { recursive: true });
+  writeFileSync(join(host, 'config.toml'), 'seed-cfg\n');
+  writeFileSync(join(host, 'AGENTS.md'), 'old base\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'old override\n');
+  writeFileSync(join(resyncHost, 'config.toml'), 'confirmed-resync-only\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realWrite = atomicWrite.atomicWriteFileSync;
+  let pinned = false;
+  vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((...args) => {
+    const out = realWrite(...args);
+    const data = typeof args[1] === 'string' ? args[1] : '';
+    if (!pinned && basename(String(args[0])) === CODEX_AGENTS_SEED_MARKER_FILE
+      && /"override":\{"state":"staging"/.test(data)) {
+      pinned = true;
+      const res = resyncIsolatedCodexConfig({
+        botHome,
+        hostConfigPath: join(resyncHost, 'config.toml'),
+        hostAgentsPath: join(resyncHost, 'AGENTS.md'),
+        hostAgentsOverridePath: join(resyncHost, 'AGENTS.override.md'),
+        expectedHostAgents: false,
+        expectedHostAgentsOverride: false,
+      });
+      expect(res).toMatchObject({ ok: true });
+    }
+    return out;
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome: join(root, 'host'), mode: 'isolated', log() {} });
+  expect(pinned).toBe(true);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+});
+
+// H1: firstProvision is captured before the lock. A config-only resync that
+// wins the lock first commits config.toml before the seed body's lstat, so the
+// seed sees targetAbsent=false but still has stale firstProvision=true and
+// would publish its own fresh-marker instructions. The broad fresh-marker
+// cancel gate must catch this ordering too.
+it('H1: config-only resync winning before the seed body cancels stale instruction publish', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-r2-h1-'));
+  roots.push(root);
+  const host = join(root, 'host', '.codex');
+  const resyncHost = join(root, 'resync-host');
+  mkdirSync(host, { recursive: true });
+  mkdirSync(resyncHost, { recursive: true });
+  // Seed host has instructions but NO config.toml.
+  writeFileSync(join(host, 'AGENTS.md'), 'SEED-BASE\n');
+  writeFileSync(join(host, 'AGENTS.override.md'), 'SEED-OVERRIDE\n');
+  writeFileSync(join(resyncHost, 'config.toml'), 'RESYNC-CONFIG-ONLY\n');
+  const botHome = join(root, 'bot');
+  const codex = join(botHome, 'codex');
+
+  const realProvision = codexAuthSync.provisionCodexAuth;
+  vi.spyOn(codexAuthSync, 'provisionCodexAuth').mockImplementation((opts) => {
+    const home = realProvision(opts);
+    // Provision created codex/ but the seed has not taken the lock or run its
+    // body lstat yet: a config-only resync wins config.toml here.
+    const res = resyncIsolatedCodexConfig({
+      botHome: opts.botHome,
+      hostConfigPath: join(resyncHost, 'config.toml'),
+      hostAgentsPath: join(resyncHost, 'AGENTS.md'),
+      hostAgentsOverridePath: join(resyncHost, 'AGENTS.override.md'),
+      expectedHostAgents: false,
+      expectedHostAgentsOverride: false,
+    });
+    expect(res).toMatchObject({ ok: true });
+    return home;
+  });
+
+  seedIsolatedCodexHome({ botHome, hostHome: join(root, 'host'), mode: 'isolated', log() {} });
+  expect(readFileSync(join(codex, 'config.toml'), 'utf8')).toBe('RESYNC-CONFIG-ONLY\n');
+  expect(existsSync(join(codex, 'AGENTS.md'))).toBe(false);
+  expect(existsSync(join(codex, 'AGENTS.override.md'))).toBe(false);
+  expect(existsSync(join(codex, CODEX_AGENTS_SEED_MARKER_FILE))).toBe(false);
 });

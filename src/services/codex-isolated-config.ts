@@ -51,6 +51,38 @@ interface AgentsSeedPendingMarker {
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const MARKER_WRITE_ABORTED = Symbol('marker_write_aborted');
 
+/**
+ * Process-local reentrancy for the codex seed/resync lock. Production callers
+ * run seed in a worker process and resync in the daemon/dashboard process, so
+ * cross-process exclusion comes from the O_EXCL file lock. The synchronous
+ * sections never interleave inside one process; the set only lets the
+ * in-process interleaving fixtures (which invoke resync from inside a seed
+ * write hook) re-enter instead of self-deadlocking. The marker fences below
+ * make those same logical interleavings safe even on the reentrant path.
+ */
+const codexSeedLockHeld = new Set<string>();
+
+function withCodexSeedLock<T>(codexHome: string, fn: () => T, maxWaitMs = 30_000): T {
+  const lockTarget = join(codexHome, CODEX_SEED_LOCK_TARGET);
+  if (codexSeedLockHeld.has(lockTarget)) return fn();
+  return withFileLockSync(lockTarget, () => {
+    codexSeedLockHeld.add(lockTarget);
+    try {
+      return fn();
+    } finally {
+      codexSeedLockHeld.delete(lockTarget);
+    }
+  }, { maxWaitMs });
+}
+
+/** True only while the pending marker is still this attempt's live journal. */
+function markerAttemptAlive(markerPath: string, attemptId: string): boolean {
+  const live = readPendingSeedMarker(markerPath);
+  return live.kind === 'valid'
+    && live.marker.attemptId === attemptId
+    && live.marker.settled !== true;
+}
+
 function sha256Hex(body: Buffer): string {
   return createHash('sha256').update(body).digest('hex');
 }
@@ -280,17 +312,13 @@ export function seedIsolatedCodexHome(opts: SeedIsolatedCodexHomeOptions): strin
     log: opts.log,
     ...(opts.hostHome ? { globalCodexHome: join(opts.hostHome, '.codex') } : {}),
   });
-  // Serialize concurrent cold starts of the SAME bot home. The marker CAS only
-  // fences JavaScript-level interleaving; across worker processes the
-  // preRename→rename window and shared attempt id let a losing caller clear the
-  // journal while the winner is still publishing. The lock makes the whole
-  // inspect→seed→journal section one critical section; a crashed holder's stale
-  // lock is reclaimed by withFileLockSync.
-  return withFileLockSync(
-    join(codexHome, CODEX_SEED_LOCK_TARGET),
-    () => seedIsolatedCodexHomeLocked(opts, codexHome, firstProvision),
-    { maxWaitMs: 30_000 },
-  );
+  // Serialize concurrent cold starts of the SAME bot home and share the lock
+  // with explicit resync so a user-confirmed re-sync is serialized against a
+  // seed that read an older host snapshot. The marker CAS plus publish fences
+  // cover the synchronous interleavings the in-process fixtures inject; the
+  // file lock closes the cross-process check→publish window. A crashed
+  // holder's stale lock is reclaimed by withFileLockSync.
+  return withCodexSeedLock(codexHome, () => seedIsolatedCodexHomeLocked(opts, codexHome, firstProvision));
 }
 
 function seedIsolatedCodexHomeLocked(
@@ -392,6 +420,27 @@ function seedIsolatedCodexHomeLocked(
       return codexHome;
     }
   }
+  // A fresh seed attempt that did not itself publish config.toml but finds
+  // config.toml present now has lost to a concurrent config-only resync (or
+  // operator): it can happen whether the resync won before this call's body
+  // lstat (stale pre-lock firstProvision) or during preparation. That writer
+  // owns the group; clear the marker WE created and return without layering
+  // stale host instructions. A recovery call (no fresh marker) or the normal
+  // host-config seed (seedConfig) is unaffected.
+  if (!seedConfig && createdInitialMarker !== null) {
+    let configPresent = false;
+    try {
+      lstatSync(cfgDst);
+      configPresent = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (configPresent) {
+      opts.log(`[codex-config] skip instruction seed: config.toml won by a concurrent writer`);
+      clearRegularSeedMarker(markerPath, createdInitialMarker.attemptId);
+      return codexHome;
+    }
+  }
   const configExistsNow = !targetAbsent || seedConfig;
   const existingMarker = readPendingSeedMarker(markerPath);
 
@@ -473,6 +522,10 @@ function seedIsolatedCodexHomeLocked(
                   return true;
                 }
               }
+              // Final cancellation fence: a config-only resync can clear the
+              // marker after our staging write and before this link. Do not
+              // publish a stale instruction into a cancelled group.
+              if (!markerAttemptAlive(markerPath, currentMarker.attemptId)) return true;
               return false;
             },
           },
@@ -520,6 +573,9 @@ function seedIsolatedCodexHomeLocked(
               } else if (current !== null) {
                 return true;
               }
+              // Final cancellation fence (see base guard): a resync that cleared
+              // the marker after staging must stop this stale override link.
+              if (!markerAttemptAlive(markerPath, currentMarker.attemptId)) return true;
               return false;
             },
           },
@@ -835,6 +891,24 @@ export function resyncIsolatedCodexConfig(opts: {
     }
   }
   const codexHome = secureCodexHome(opts.botHome);
+  const now = opts.now ?? new Date();
+  // Share the seed lock so a worker cold-start seed and a Dashboard resync are
+  // mutually excluded across processes. The publish fences in the seed cover
+  // the in-process hook interleavings; this lock closes the real window.
+  return withCodexSeedLock(
+    codexHome,
+    () => resyncIsolatedCodexConfigLocked(codexHome, configBody, hostAgents, hostOverride, now),
+    5_000,
+  );
+}
+
+function resyncIsolatedCodexConfigLocked(
+  codexHome: string,
+  configBody: Buffer,
+  hostAgents: Buffer | null,
+  hostOverride: Buffer | null,
+  now: Date,
+): CodexConfigResyncResult {
   const target = join(codexHome, CODEX_CONFIG_FILE);
   const current = readRegularFileNoFollow(target);
   if (current === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
@@ -844,7 +918,6 @@ export function resyncIsolatedCodexConfig(opts: {
   const overrideTarget = join(codexHome, CODEX_AGENTS_OVERRIDE_FILE);
   const overrideCurrent = Buffer.isBuffer(hostOverride) ? readRegularFileNoFollow(overrideTarget) : null;
   if (overrideCurrent === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
-  const now = opts.now ?? new Date();
   const replace = (path: string, file: string, body: Buffer, existing: Buffer | null): string | null => {
     let backupPath: string | null = null;
     if (existing !== null) {
