@@ -442,7 +442,8 @@ import {
 import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
-import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
+import { botInjectedEnv, buildSessionChildEnv, inheritBotEnv } from './core/env-policy.js';
+import { LEGACY_TMATES_PROFILE_ENV_KEY } from './core/per-bot-env.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
 import { prepareBytedcliTracePath } from './services/oncall-trace-bytedcli.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
@@ -50047,7 +50048,11 @@ async function spawnCliBody(
     || (cfg.backendType !== 'tmux' && cfg.backendType !== 'hc'))) {
     throw new Error('Runtime plugin requires a fresh local tmux or hc launch');
   }
-  const harnessEnv = launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env;
+  const harnessEnv = botInjectedEnv(
+    launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env,
+    cfg.envPolicy,
+    cfg.protectedMcpPolicy,
+  );
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -51145,6 +51150,9 @@ async function spawnCliBody(
       ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       ...riffCfg.env,
     };
+    // Raw backend env merges last and therefore needs the same removed-profile
+    // fence as the already-normalized inherited/per-bot layers.
+    delete mergedEnv[LEGACY_TMATES_PROFILE_ENV_KEY];
     if (silentListener) {
       mergedEnv.BOTMUX_SESSION_ID = cfg.sessionId;
       mergedEnv.BOTMUX_CHAT_ID = cfg.chatId;
@@ -51252,7 +51260,7 @@ async function spawnCliBody(
           ? `${publicBase.replace(/\/$/, '')}/s/${sessionId}${RIFF_HOST_TOOLS_ROUTE}`
           : `http://${host.includes(':') ? `[${host}]` : host}:${address.port}${RIFF_HOST_TOOLS_ROUTE}`);
         if (!isValidRiffHostToolsUrl(url)) throw new Error('riff_host_endpoint_invalid');
-        const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
+        const env: NodeJS.ProcessEnv = { ...inheritBotEnv(process.env, cfg.envPolicy), BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
         if (cfg.larkHosted) env.BOTMUX_LARK_HOSTED = '1';

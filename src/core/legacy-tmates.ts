@@ -54,16 +54,18 @@ export interface LegacyTMatesSessionLike {
 }
 
 /**
- * True only for a session that was actually a TMates remote session. The
- * durable provider state is authoritative. For the wrapper fallback the frozen
- * launch snapshot has strict authority: when `cliLaunchSnapshot` exists, its
- * `wrapperCli: null` means "explicitly no wrapper" and must NOT fall through to
- * the row's stale `wrapperCli` (mirrors the old `sessionWrapperCli` contract).
- * Only a row without a launch snapshot uses the persisted row wrapper.
+ * True only for a session that was actually a TMates remote session. A
+ * persisted provider value is authoritative in BOTH directions: any present
+ * non-TMates provider (including an explicitly null corrupt value) forbids the
+ * wrapper fallback. Only a row with no provider metadata uses the frozen launch
+ * snapshot / row wrapper. When `cliLaunchSnapshot` exists, its `wrapperCli:null`
+ * means "explicitly no wrapper" and must NOT fall through to the row's stale
+ * `wrapperCli` (mirrors the old `sessionWrapperCli` contract).
  */
 export function sessionIsLegacyTMates(session: LegacyTMatesSessionLike | null | undefined): boolean {
   if (!session) return false;
-  if (session.remoteBackendState?.provider === LEGACY_TMATES_PROVIDER) return true;
+  const provider = session.remoteBackendState?.provider;
+  if (provider !== undefined) return provider === LEGACY_TMATES_PROVIDER;
   if (session.cliLaunchSnapshot) {
     return isLegacyTMatesWrapper(session.cliLaunchSnapshot.wrapperCli);
   }
@@ -128,6 +130,18 @@ export function legacyTMatesResidualForRow(
     reason: LEGACY_TMATES_RESIDUAL_REASON,
     ...(remoteTaskIds.length ? { taskId: remoteTaskIds.join(', ') } : {}),
   };
+}
+
+/**
+ * Whether a closed row must stay closed and continuity must create a fresh
+ * session. This covers both newly parked permanent residuals and older rows:
+ * R2 pending-only markers replay as a residual, while pre-outbox TMates rows
+ * are recognized by their authoritative provider / frozen wrapper metadata.
+ */
+export function sessionHasLegacyTMatesRetirement(
+  session: LegacyTMatesSessionLike | null | undefined,
+): boolean {
+  return legacyTMatesResidualForRow(session) !== undefined || sessionIsLegacyTMates(session);
 }
 
 /** IDs represented by a CloseResidual task label (numeric ids never contain commas). */

@@ -195,6 +195,7 @@ import {
 } from './principal-lane-recovery.js';
 import {
   legacyTMatesRemoteTaskIds,
+  sessionHasLegacyTMatesRetirement,
   sessionIsLegacyTMates,
   type LegacyTMatesRetirementStartupNotice,
 } from './legacy-tmates.js';
@@ -6083,7 +6084,7 @@ export async function resumeSession(
   let session = sessionStore.getSession(sessionId);
   if (!session) return { ok: false, error: 'not_found' };
   if (session.workspaceRetirement) return { ok: false, error: 'workspace_retired' };
-  if (session.legacyTMatesResidual) return { ok: false, error: 'legacy_tmates_retirement' };
+  if (sessionHasLegacyTMatesRetirement(session)) return { ok: false, error: 'legacy_tmates_retirement' };
   if (session.status !== 'closed') return { ok: false, error: 'not_closed' };
 
   // Plan B: a VC meeting agent is an ordinary chat-scope session, so a closed one
@@ -6121,6 +6122,7 @@ export async function resumeSession(
   const latest = sessionStore.getSession(sessionId);
   if (!latest) return { ok: false as const, error: 'not_found' as const };
   if (latest.workspaceRetirement) return { ok: false as const, error: 'workspace_retired' as const };
+  if (sessionHasLegacyTMatesRetirement(latest)) return { ok: false as const, error: 'legacy_tmates_retirement' as const };
   if (latest.status !== 'closed') return { ok: false as const, error: 'not_closed' as const };
   if (latest.deferredScheduleRun
     && !readDeferredTopicBinding(config.session.dataDir, latest.sessionId)) {

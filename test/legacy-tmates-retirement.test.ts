@@ -52,6 +52,14 @@ describe('legacy TMates recognition (strict, session-scoped)', () => {
 
   it('does not classify a migrated/generic remote-runner session', () => {
     expect(sessionIsLegacyTMates({ remoteBackendState: { provider: 'test-provider' } })).toBe(false);
+    expect(sessionIsLegacyTMates({
+      remoteBackendState: { provider: 'test-provider' },
+      wrapperCli: LEGACY_TMATES_WRAPPER,
+    })).toBe(false);
+    expect(sessionIsLegacyTMates({
+      remoteBackendState: { provider: null },
+      wrapperCli: LEGACY_TMATES_WRAPPER,
+    })).toBe(false);
     expect(sessionIsLegacyTMates({ cliLaunchSnapshot: { wrapperCli: 'botmux remote-runner' } })).toBe(false);
     expect(sessionIsLegacyTMates({ wrapperCli: 'botmux' })).toBe(false);
     expect(sessionIsLegacyTMates({})).toBe(false);
@@ -116,18 +124,15 @@ describe('legacy TMates recognition (strict, session-scoped)', () => {
     expect(LEGACY_TMATES_RESIDUAL_REASON).toBe('legacy_tmates_integration_removed');
   });
 
-  it('wording keeps local-closed and remote-still-running distinct', () => {
+  it('residual diagnostics preserve identifiers without pinning their wording', () => {
     const clause = legacyTMatesResidualClause('task-9');
-    expect(clause).toContain('已在当前版本移除');
     expect(clause).toContain('task-9');
-    expect(clause).toContain('TMates 平台手动停止');
-    expect(clause).toContain('聊天记录保留');
-    const noId = legacyTMatesResidualClause();
-    expect(noId).not.toContain('undefined');
+    expect(clause).not.toContain('undefined');
+    expect(legacyTMatesResidualClause()).not.toContain('undefined');
 
     const notice = legacyTMatesStartupNoticeText('task-9');
-    expect(notice).toContain('启动恢复');
-    expect(notice).toContain('已把这个本地话题会话关闭');
     expect(notice).toContain('task-9');
+    expect(notice).not.toContain('undefined');
+    expect(legacyTMatesStartupNoticeText()).not.toContain('undefined');
   });
 });

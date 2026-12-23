@@ -13,6 +13,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { isAntigravityExistingAppServerConfig, isCodexExistingAppServerConfig } from '../core/existing-app-server.js';
 import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { normalizeBackendType } from '../core/backend-type.js';
+import { sessionHasLegacyTMatesRetirement } from '../core/legacy-tmates.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
@@ -3796,11 +3797,15 @@ export function closeSession(
 export function reactivateClosedSession(
   sessionId: string,
 ): { ok: true; session: Session }
-| { ok: false; error: 'not_found' | 'not_closed' | 'workspace_retired' } {
+| { ok: false; error: 'not_found' | 'not_closed' | 'workspace_retired' | 'legacy_tmates_retirement' } {
   loadForWrite();
   const session = sessions.get(sessionId);
   if (!session) return { ok: false, error: 'not_found' };
   if (session.workspaceRetirement) return { ok: false, error: 'workspace_retired' };
+  // Final durable fence immediately before status='active'. The caller also
+  // checks before and after its anchor lock, but this write-side check closes
+  // the remaining admission window for old and pending-only legacy rows.
+  if (sessionHasLegacyTMatesRetirement(session)) return { ok: false, error: 'legacy_tmates_retirement' };
   if (session.status !== 'closed') return { ok: false, error: 'not_closed' };
 
   // Durable first (see closeSession): the reactivated row is committed before

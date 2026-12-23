@@ -24,6 +24,7 @@
  */
 import type { Session } from '../types.js';
 import { storedSessionAnchorId } from './types.js';
+import { sessionHasLegacyTMatesRetirement } from './legacy-tmates.js';
 
 export type TopicSessionMode = 'resume' | 'fresh';
 
@@ -70,7 +71,7 @@ export function withBotSessionDirective(content: string, mode: TopicSessionMode)
 export function topicResumeBlockReason(session: Session): string | undefined {
   if (session.status !== 'closed') return 'not_closed';
   if (session.userClosedAt) return 'user_closed';
-  if (session.legacyTMatesResidual) return 'legacy_tmates_retirement';
+  if (sessionHasLegacyTMatesRetirement(session)) return 'legacy_tmates_retirement';
   if (session.workspaceRetirement) return 'workspace_retired';
   if (session.title?.startsWith('Adopt:') || session.adoptedFrom) return 'adopt_unsupported';
   return undefined;

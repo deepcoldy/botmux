@@ -66,7 +66,7 @@ import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
 import { pluginCommandGateway, renderPluginCommandHelp } from './plugins/commands/runtime.js';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual, parseCloseResidual } from './close-residual.js';
-import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualTaskIds } from './legacy-tmates.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualClause, legacyTMatesResidualTaskIds } from './legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from './legacy-tmates-delivery.js';
 import * as sessionStore from '../services/session-store.js';
 import { markReportReplyInput } from './report-source-reply.js';
@@ -2697,6 +2697,7 @@ function resumeResultMessage(
     case 'deferred_unmaterialized': return t('card.action.resume_deferred_unmaterialized', undefined, loc);
     case 'resume_cancelled': return t('card.action.resume_cancelled', undefined, loc);
     case 'workspace_retired': return t('card.action.resume_workspace_retired', undefined, loc);
+    case 'legacy_tmates_retirement': return `⚠️ ${legacyTMatesResidualClause()}`;
     case 'resume_start_failed': return t('card.action.resume_start_failed', undefined, loc);
     case 'resume_reconciliation_required': return t('card.action.resume_reconciliation_required', undefined, loc);
     default: return t('cmd.adopt.resume_not_found', undefined, loc);

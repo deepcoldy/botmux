@@ -11,6 +11,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import * as primaryContracts from '../src/core/session-contract-primary.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 
 const sessionTagCommandMocks = vi.hoisted(() => ({
   snapshot: vi.fn(),
@@ -3382,6 +3383,20 @@ describe('handleCommand', () => {
     } else {
       expect(deps.sessionReply).not.toHaveBeenCalled();
     }
+  });
+
+  it('/resume maps the legacy TMates refusal to the shared migration diagnostic', async () => {
+    const closed = makeSession({ status: 'closed', cliId: 'remote-runner' });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: false, error: 'legacy_tmates_retirement' });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    expect(deps.sessionReply).toHaveBeenCalledWith(
+      ROOT_ID, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID, 'msg_001',
+    );
   });
 
   it('uses the resume-specific scratch notice with the local-resume workaround for another anchor', async () => {

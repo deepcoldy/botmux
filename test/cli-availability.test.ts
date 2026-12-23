@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ALL_CLI_IDS } from '../src/adapters/cli/registry.js';
 import { locateExecutable } from '../src/utils/executable.js';
+import { legacyTMatesUnavailableReason } from '../src/core/legacy-tmates.js';
 import {
   checkCliAvailability,
   checkCliAvailabilityAsync,
@@ -526,15 +527,14 @@ describe('legacy TMates wrapper availability (PR #5995 retirement)', () => {
   it('reports the removed wrapper unavailable with a migration reason (sync)', () => {
     const result = checkCliAvailability(legacyInput, { shellFallback: false });
     expect(result.available).toBe(false);
-    expect(result.reason).toContain('TMates');
-    expect(result.reason).toContain('切换');
+    expect(result.reason).toBe(legacyTMatesUnavailableReason());
   });
 
   it('reports the removed wrapper unavailable (async probe)', async () => {
     const result = await checkCliAvailabilityAsync(legacyInput);
     expect(result.available).toBe(false);
     expect(result.status).toBe('unavailable');
-    expect(result.reason).toContain('tmates-runner');
+    expect(result.reason).toBe(legacyTMatesUnavailableReason());
   });
 
   it('preliminary probe also flags it unavailable', () => {
@@ -545,7 +545,7 @@ describe('legacy TMates wrapper availability (PR #5995 retirement)', () => {
 
   it('does not flag a generic botmux wrapper as TMates', () => {
     const result = checkCliAvailability({ cliId: 'remote-runner' as const, wrapperCli: 'botmux remote-runner' }, { shellFallback: false });
-    expect(result.reason ?? '').not.toContain('TMates Managed Agent 集成已移除');
+    expect(result.reason).not.toBe(legacyTMatesUnavailableReason());
   });
 
   it('recognizes surrounding whitespace in the legacy wrapper', () => {

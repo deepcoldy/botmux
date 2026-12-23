@@ -1171,10 +1171,11 @@ import {
 } from './core/xpi-shared-cwd-admission.js';
 import {
   isLegacyTMatesWrapper,
+  legacyTMatesResidualClause,
   legacyTMatesStartupNoticeText,
   type LegacyTMatesRetirementStartupNotice,
 } from './core/legacy-tmates.js';
-import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery } from './core/legacy-tmates-delivery.js';
+import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery, scheduleLegacyTMatesRetirementRetry } from './core/legacy-tmates-delivery.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -44205,6 +44206,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               action,
               localeForBot(cfg.larkAppId),
             ),
+            reconcileLegacyTMatesRetirement: sessionId => {
+              try {
+                scheduleLegacyTMatesRetirementRetry(sessionId);
+              } catch (error) {
+                // The durable marker remains authoritative; startup restore will
+                // retry even if arming the runtime pump fails here.
+                logger.warn(
+                  `[legacy-tmates] could not arm runtime retirement delivery session=${sessionId.slice(0, 8)}: `
+                  + `${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            },
             closeResidualText: residual => {
               const loc = localeForBot(cfg.larkAppId);
               return tr(
@@ -44239,6 +44252,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                       }, loc)
                     : '',
                 }, loc);
+              }
+              if (error === 'legacy_tmates_retirement') {
+                return `⚠️ ${legacyTMatesResidualClause()}`;
               }
               const key = error === 'workspace_retired'
                 ? 'card.action.resume_workspace_retired'

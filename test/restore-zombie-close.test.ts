@@ -2547,6 +2547,27 @@ describe('restoreActiveSessions — legacy TMates retirement (PR #5995)', () => 
     expect(closeSession).not.toHaveBeenCalled();
   });
 
+  it('does not retire a non-TMates provider merely because its row retains the old wrapper', async () => {
+    const s = seedLegacyTMates('om_custom_provider_stale_wrapper');
+    // Keep the ordinary CLI/wrapper mismatch gates neutral: this test isolates
+    // legacy identification, not the independent "config changed" close policy.
+    bot.cliId = 'remote-runner';
+    bot.wrapperCli = 'botmux tmates-runner';
+    s.remoteBackendState!.provider = 'test-provider';
+    // No cliLaunchSnapshot: the durable provider alone must suppress the wrapper fallback.
+    delete s.cliLaunchSnapshot;
+    sessionStore.updateSession(s);
+    sessionStore.init('app_test');
+    const map = new Map<string, DaemonSession>();
+    wp.registry = map;
+
+    const notices = await restoreActiveSessions(map);
+
+    expect(closeSession).not.toHaveBeenCalledWith(s.sessionId);
+    expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
+    expect((notices ?? []).filter((n: { kind?: string }) => n.kind === 'legacy_tmates_retirement')).toEqual([]);
+  });
+
   it('quarantines instead of notifying when the retirement close is refused', async () => {
     const s = seedLegacyTMates('om_tmates_refused');
     const map = new Map<string, DaemonSession>();

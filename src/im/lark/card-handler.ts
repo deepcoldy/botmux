@@ -33,7 +33,7 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
-import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualTaskIds } from '../../core/legacy-tmates.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualClause, legacyTMatesResidualTaskIds } from '../../core/legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from '../../core/legacy-tmates-delivery.js';
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
@@ -5237,6 +5237,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // so the old wording rendered "远端会话 undefined 未被取消" and pointed the
         // operator at a nonexistent remote session (round-11 P1-2).
         const legacyTMates = closed.residual.reason === LEGACY_TMATES_RESIDUAL_REASON;
+        if (legacyTMates) {
+          // A card toast has no durable message id, so do not ack it as an IM
+          // delivery. Reconcile unconditionally: the shared pump will deliver
+          // and acknowledge the outbox, or retire an already-acked stale timer.
+          scheduleLegacyTMatesRetirementRetry(targetSessionId);
+        }
         return {
           toast: {
             type: 'warning',
@@ -5380,6 +5386,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           await sessionReply(rootId, t('card.action.resume_cancelled', undefined, locDsResume));
         } else if (result.error === 'workspace_retired') {
           await sessionReply(rootId, t('card.action.resume_workspace_retired', undefined, locDsResume));
+        } else if (result.error === 'legacy_tmates_retirement') {
+          await sessionReply(rootId, `⚠️ ${legacyTMatesResidualClause()}`);
         } else if (result.error === 'codex_unarchive_failed') {
           await sessionReply(rootId, t('card.action.resume_codex_unarchive_failed', undefined, locDsResume));
         } else if (result.error === 'resume_start_failed') {

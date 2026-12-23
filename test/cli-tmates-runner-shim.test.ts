@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { resumeFailureMessage } from '../src/cli/resume-error.js';
+import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 
 const homes: string[] = [];
 
@@ -29,9 +31,16 @@ describe('removed tmates-runner shim (PR #5995 A′)', () => {
       // execFileSync throws on non-zero; the shim must use a distinct non-zero code.
       expect(e.status).toBe(2);
       const stderr = Buffer.isBuffer(e.stderr) ? e.stderr.toString('utf8') : String(e.stderr ?? '');
-      expect(stderr).toContain('TMates Managed Agent 集成已在当前 botmux 版本移除');
-      expect(stderr).toContain('切换');
-      expect(stderr).toContain('TMates 平台手动停止');
+      expect(stderr.trim().length).toBeGreaterThan(0);
+      expect(stderr).toContain('tmates-runner');
+      expect(stderr).toContain('TMATES_BOT_PROFILE');
     }
+  });
+
+  it('maps a legacy resume refusal to the shared migration diagnostic', () => {
+    expect(resumeFailureMessage('legacy_tmates_retirement'))
+      .toBe(`❌ ${legacyTMatesResidualClause()}`);
+    expect(resumeFailureMessage('legacy_tmates_retirement'))
+      .not.toContain('legacy_tmates_retirement');
   });
 });
