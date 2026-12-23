@@ -14,7 +14,7 @@ const usable = process.platform === 'linux' && spawnSync('bwrap', ['--unshare-us
   '--proc', '/proc', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '/usr/bin/true']).status === 0;
 
 describe('strict launch support', () => {
-  const valid = { platform: 'linux', backendType: 'pty', cliId: 'claude-code', sandbox: 'oncall', identityModel: 'proven', loopbackShared: true };
+  const valid = { platform: 'linux', backendType: 'tmux', cliId: 'claude-code', sandbox: 'oncall', identityModel: 'proven', loopbackShared: true };
   it.each([{ platform: 'darwin' }, { backendType: 'remote' }, { sandbox: 'scratch' }, { cliId: 'seed' }, { cliId: 'relay' }, { cliId: 'pi' },
     { adopt: true }, { reattach: true }, { sharedAuthentication: true }, { loopbackShared: false }, { identityModel: 'single' },
     { hostMcpEntries: 1 }, { rpc: true }, { externalAppServer: 'host' }, { launchMode: 'shell' }, { wrapperCli: 'host-wrapper' }])('rejects unsupported launch %j', delta => {
@@ -74,7 +74,7 @@ it.skipIf(!usable).each([false, true])('real direct sandbox (tmux args file=%s) 
     expect(pid, stderr).toBeDefined();
     const observed = observeBytedcliLinuxContainment(pid!, contract)!;
     expect(observed.pidNamespace).not.toBe(readlinkSync('/proc/self/ns/pid'));
-    const ds = { session: { sessionId: 's', status: 'active', backendType: 'pty', workerGeneration: 1 }, worker: { pid: process.pid },
+    const ds = { session: { sessionId: 's', status: 'active', backendType: 'tmux', workerGeneration: 1 }, worker: { pid: process.pid },
       workerGeneration: 1, initConfig: { bytedcliContainment: contract }, localProcessAttestation: { cliPid: pid, cliProcStart: observed.cliProcStart, cliSpawnGeneration: 1 } } as any;
     const input = { sessionId: 's', contract, cliPid: pid!, cliProcStart: observed.cliProcStart!, cliSpawnGeneration: 1 };
     expect(createBytedcliContainmentReport(input)).toBeUndefined();

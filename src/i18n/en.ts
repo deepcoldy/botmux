@@ -831,6 +831,7 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.owner_only': '⚠️ Only the configured personal-substitute owner can pause or resume owner-identity replies.',
   'cmd.personalSubstitute.paused': '⏸️ Personal owner-identity replies are paused in this chat. Explicit trigger prefixes cannot bypass this pause.',
   'cmd.personalSubstitute.resumed': '▶️ Personal owner-identity replies resumed in this chat. Trigger, presence and external-chat rules still apply.',
+  'cmd.personalSubstitute.platform_p2p_unsupported': 'The central-platform AI substitute transport does not support personal DMs: the target Bot cannot join a two-person chat. Use a group containing the target Bot, or switch to the plugin bridge transport.',
   'cmd.stop.sent': '⏹ Stop signal sent (^C), session kept alive',
   'cmd.stop.fork_pending': 'The fork is still initializing; no stop signal was sent. Wait for it to finish, or use /close to cancel this new session. The original session is preserved.',
   'cmd.stop.unsupported': '⚠️ /stop is not supported for this CLI mode (experimental RPC input / remote backend). Use /close to end the session.',
@@ -2110,6 +2111,12 @@ export const messages: Record<string, string> = {
   'card.reply_actions.close_confirm': 'Confirm close',
   'card.reply_actions.disconnect_confirm': 'Confirm disconnect',
   'card.reply_actions.cancel': 'Cancel',
+  'card.close_busy.confirm_title': 'Close this busy session?',
+  'card.close_busy.reason_main': 'The session is currently running a task',
+  'card.close_busy.reason_queued': 'Queued input is still waiting to run',
+  'card.close_busy.reason_background': '{count} background subtasks are still running',
+  'card.close_busy.confirm_text': 'Closing the session will immediately interrupt or discard this unfinished work. Close anyway?',
+  'card.close_busy.confirm_button': 'Close session',
   'card.voice.toast_wait': '🔊 Generating a voice summary, hang tight…',
   'card.voice.toast_already': '🔊 A voice summary for this reply is already on the way.',
   'card.voice.toast_session_gone': '⚠️ Session is offline; cannot generate a voice summary.',
@@ -2367,7 +2374,7 @@ export const messages: Record<string, string> = {
   'worker.ordinary_recovery_outcome_unverified': '⚠️ {cliName} produced no result after the automatic continuation (the terminal is idle), so completion cannot be confirmed. Botmux stopped automatic handling to avoid repeating external actions; check the Web Terminal, then press Retry on the failure card or send a new message.',
   'worker.ordinary_recovery_queued_unrecovered': '⚠️ {cliName} failed. The previous message was being recovered automatically at the time, so this one was not continued; check the Web Terminal, then press Retry on the failure card or send it again.',
   'worker.ordinary_recovery_non_retryable': '⚠️ This {cliName} turn failed, and the current error cannot be retried safely. Botmux stopped automatic processing to avoid repeating external side effects. Check the Web Terminal and model-service status, then send a message to continue.',
-  'worker.claude_terminal_failure_unrecovered': '⚠️ This Claude turn stopped with a model-service error ({errorCode}). This delivery channel did not start an automatic continuation. Check the Web Terminal, then retry or send a message to continue.',
+  'worker.claude_terminal_failure_unrecovered': '⚠️ This {cliName} turn stopped with a model-service error ({errorCode}). This delivery channel did not start an automatic continuation. Check the Web Terminal, then retry or send a message to continue.',
   'worker.local_turn_failed': '⚠️ {cliName} failed ({errorCode}). The failed turn has no matching Lark message (for example input typed in the terminal, or output continuing the previous turn), so it is not retried automatically. Check the Web Terminal and resend if needed.',
   'worker.claude_stop_failure_unsettled': '⚠️ {cliName} stopped this turn on an API error ({errorCode}), but botmux could not match the interruption to the turn it was tracking, so it is not continued automatically and the task may have stopped midway. Check the Web Terminal and reply "continue" if needed.',
   'worker.kimi_cache_expiry.auto_started': '🗜️ {cliName} reported an expired context cache. Per this session\'s "Auto-compact on cache expiry", Compact and continue was picked: the held message continues once compaction finishes.',
@@ -3448,8 +3455,13 @@ export const messages: Record<string, string> = {
   // ─── Session-group mode (p2pMode=group) ───────────────────────────────────
   'sg.placeholder_untitled': 'New conversation',
   'sg.intro': 'started this conversation from DM:',
+  // groupOwnerNotice=false drops the <at> subject; the impersonal passive form
+  // stays grammatical without it (the default-on path keeps the original string
+  // verbatim, prefixed by the @-mention).
+  'sg.intro_no_mention': 'This conversation was started from a DM:',
   'sg.intro_no_text': '(non-text message)',
   'sg.intro_forwarded': 'started this conversation from DM — the original message is forwarded above ⬆️',
+  'sg.intro_forwarded_no_mention': 'This conversation was started from a DM — the original message is forwarded above ⬆️',
   'sg.receipt': '✅ Created a dedicated group for this conversation — continue there: {link}',
   'sg.birth_failed': '⚠️ Group creation failed ({error}); falling back to a DM topic for this conversation.',
   'sg.collab_failed': '⚠️ Collaboration group failed to start ({reason}); this conversation did not begin.',

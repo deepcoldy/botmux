@@ -1,6 +1,6 @@
 /**
  * End to end through a real worker: the composed session env overlay reaches
- * the CLI process. Removals win over the host env (pty) and over the managed
+ * the CLI process. Removals win over the host env (hc) and over the managed
  * tmux server's frozen global env (tmux); set values arrive; botmux's own
  * session identity is untouched; the launched CLI is stamped with the
  * fingerprint the daemon sent.
@@ -12,18 +12,21 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnBunScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 
 const hasTmux = process.platform === 'linux' && spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0;
-const backends = ['pty', ...(hasTmux ? ['tmux'] : [])] as const;
+const backends = [
+  ...(hasTmux ? ['tmux'] : []),
+  ...(process.env.BOTMUX_HC_TEST_BIN ? ['hc'] : []),
+] as const;
 
 // The fake CLI writes the report with writeFileSync: truncate-create makes the
 // path exist before the bytes land. Waiting on existsSync() and then parsing
 // synchronously hits that empty window under the tmux backend (JSON Parse
 // error: Unexpected EOF). Poll until the content is a complete JSON object —
 // same race and same fix as strict-env-worker.integration.test.ts (#2386).
-function waitForJsonReport(path: string, timeoutMs: number): Record<string, unknown> | null {
+async function waitForJsonReport(path: string, timeoutMs: number): Promise<Record<string, unknown> | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
@@ -33,7 +36,7 @@ function waitForJsonReport(path: string, timeoutMs: number): Record<string, unkn
       // Not created yet / empty truncate window / partially written JSON — keep polling.
     }
     if (Date.now() >= deadline) return null;
-    spawnSync('sleep', ['0.05']);
+    await new Promise(resolve => setTimeout(resolve, 50));
   }
 }
 
@@ -88,10 +91,13 @@ setTimeout(() => {}, 30000);
         env: { ...env, LEAKED_SERVER_TOKEN: 'server-sentinel' },
       });
     }
-    const worker = spawnNodeTsScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const worker = backendType === 'hc'
+      ? spawnBunScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+      : spawnNodeTsScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     let diagnostics = '';
     worker.stdout?.on('data', data => diagnostics += String(data));
     worker.stderr?.on('data', data => diagnostics += String(data));
+    worker.on('error', error => { diagnostics += `\nworker spawn error: ${String(error)}\n`; });
     try {
       worker.send({
         type: 'init', sessionId, chatId: 'virtual_probe', rootMessageId: 'oc_probe', workingDir: dir,
@@ -105,8 +111,8 @@ setTimeout(() => {}, 30000);
         envFingerprint: 'fp-session-env-test',
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none',
       });
-      const seen = waitForJsonReport(report, 25_000);
-      expect(seen, diagnostics).not.toBeNull();
+      const seen = await waitForJsonReport(report, 25_000);
+      if (!seen) throw new Error(`fake CLI did not publish its report; worker=${JSON.stringify({ pid: worker.pid, connected: worker.connected, exitCode: worker.exitCode, signalCode: worker.signalCode })}\n${diagnostics}`);
       expect(seen.HOST_KEPT, diagnostics).toBe('kept');
       expect(seen.SET_BY_LAYER).toBe('layer-value');
       expect(seen.LEAKED_HOST_TOKEN).toBeNull();
@@ -126,7 +132,7 @@ setTimeout(() => {}, 30000);
       await vi.waitFor(() => expect(existsSync(stamp) && readFileSync(stamp, 'utf8'), diagnostics).toBe('fp-session-env-test'), { timeout: 10_000 });
     } finally {
       const exited = once(worker, 'exit');
-      if (worker.connected) worker.send({ type: 'close' });
+      try { if (worker.connected) worker.send({ type: 'close' }, () => {}); } catch { /* it may have exited after the connected check */ }
       // With any tmux call still in flight, before the test's files go below.
       const killTimeout = setTimeout(() => { void killProcessTree(worker); }, 5000);
       try { if (worker.exitCode === null && worker.signalCode === null) await exited; }

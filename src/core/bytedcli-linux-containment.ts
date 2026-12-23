@@ -77,7 +77,7 @@ export function assertBytedcliLaunchSupported(input: {
   protectedMcpPolicy?: import('./protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy;
 }): void {
   if (input.hostMcpRuntime?.entries.length) assertHostRestrictedMcpRuntime(input.hostMcpRuntime, input.hostReadOnlyMcpTools, input.protectedMcpPolicy);
-  if (input.platform !== 'linux' || !['pty', 'tmux'].includes(input.backendType)
+  if (input.platform !== 'linux' || !['tmux', 'hc'].includes(input.backendType)
     || !['claude-code', 'codex'].includes(input.cliId) || input.sandbox !== 'oncall'
     || input.adopt || input.reattach || input.wrapperCli || input.sharedAuthentication || input.rpc || input.externalAppServer || input.launchMode
     || (input.loopbackShared === false && input.attestedLoopback !== true) || input.identityModel && input.identityModel !== 'proven'

@@ -5724,6 +5724,12 @@ export function BotAgentSection(props: {
   const [modelBackendVariant, setModelBackendVariant] = useState<'' | 'standard' | 'max'>(bot.modelBackendVariant ?? '');
   const [modelBackendVariantTouched, setModelBackendVariantTouched] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>(bot.reasoningEffort ?? '');
+  // Tracks explicit user edits to the effort picker. Antigravity tier/orchestrator
+  // models encode the tier in the model id and the loaded config filters a legacy
+  // persisted level out of `bot.reasoningEffort`; an untouched save must omit the
+  // field so the server inherits/keeps the disk pair instead of treating the empty
+  // picker as an explicit clear.
+  const [reasoningEffortTouched, setReasoningEffortTouched] = useState(false);
   const [serviceTier, setServiceTier] = useState<'' | 'default' | 'priority' | 'ultrafast'>(bot.serviceTier ?? '');
   const [serviceTierTouched, setServiceTierTouched] = useState(false);
   const currentAgentAppId = useRef(providerBotKey(bot));
@@ -5800,6 +5806,7 @@ export function BotAgentSection(props: {
     setModelBackendVariant(bot.modelBackendVariant ?? '');
     setModelBackendVariantTouched(false);
     setReasoningEffort(bot.reasoningEffort ?? '');
+    setReasoningEffortTouched(false);
     setCodexProfile(bot.codexProfile ?? '');
     setCodexProfileTouched(false);
     setCodexProfileAutoCleared(false);
@@ -6209,7 +6216,16 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...(cliSupportsReasoningEffort(cliKey)
+          // An untouched Antigravity picker omits the field so the server keeps
+          // the disk pair (a tier/orchestrator model filters the legacy level
+          // out of the loaded config; it must survive unrelated saves and
+          // restore when switching back to a base model). Other CLIs keep the
+          // always-send contract so an invalid historical level is purged.
+          ? (reasoningEffortTouched || saveCliId !== 'antigravity'
+            ? { reasoningEffort: effectiveReasoningEffort }
+            : {})
+          : { reasoningEffort: '' }),
         ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
           ? { serviceTier: effectiveServiceTier }
           : {}),
@@ -6482,6 +6498,7 @@ export function BotAgentSection(props: {
           agentSelectionKey: res.body.selectionKey ?? 'riff',
         });
         setReasoningEffort(res.body.reasoningEffort ?? '');
+        setReasoningEffortTouched(false);
         setServiceTier(res.body.serviceTier ?? '');
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));
         setNativeModel(savedNativePolicy?.model?.mode === 'custom' ? savedNativePolicy.model.value : '');
@@ -6853,7 +6870,10 @@ export function BotAgentSection(props: {
                   value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
                 }] : []),
               ]}
-              onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
+              onChange={next => {
+                setReasoningEffortTouched(true);
+                setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra');
+              }}
             />
           </div>
         </div>
@@ -6911,6 +6931,7 @@ export function BotAgentSection(props: {
           modelSettings={autoModelSettings} capabilities={detectedModels?.modelCapabilities}
           timeoutSeconds={autoTimeoutSeconds} cooldownSeconds={autoCooldownSeconds}
           candidates={modelCandidates.filter(candidate => candidate.toLowerCase() !== 'auto')}
+          modelLabels={modelLabels}
           busy={agentBusy} onModels={models => {
             const current = autoDraftRef.current;
             const settings = Object.fromEntries(models.filter(Boolean).map(model => {
@@ -11176,7 +11197,6 @@ const BACKEND_TYPE_OPTIONS: Array<{ value: string; labelKey: string; hintKey: st
   { value: 'zellij', labelKey: 'botDefaults.backendZellij', hintKey: 'botDefaults.backendZellijHint' },
   { value: 'zmx', labelKey: 'botDefaults.backendZmx', hintKey: 'botDefaults.backendZmxHint' },
   { value: 'hc', labelKey: 'botDefaults.backendHc', hintKey: 'botDefaults.backendHcHint' },
-  { value: 'pty', labelKey: 'botDefaults.backendPty', hintKey: 'botDefaults.backendPtyHint' },
 ];
 
 function BackendTypeSection(props: { supportedValues?:readonly string[]; bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null }) {
@@ -14013,6 +14033,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedWorkerApp = current?.defaultWorkerAppId ?? '';
   const savedGlobalChatsKey = JSON.stringify(current?.globalChatIds ?? []);
   const savedExcludedChatsKey = JSON.stringify(current?.excludedChatIds ?? []);
+  const savedFinalOnlyOriginChatsKey = JSON.stringify(current?.finalOnlyOriginChats ?? []);
   const savedInlineTickets = String(current?.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets);
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
@@ -14026,6 +14047,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [defaultWorkerAppId, setDefaultWorkerAppId] = useState(savedWorkerApp);
   const [globalChatIds, setGlobalChatIds] = useState<string[]>(() => current?.globalChatIds ?? []);
   const [excludedChatIds, setExcludedChatIds] = useState<string[]>(() => current?.excludedChatIds ?? []);
+  const [finalOnlyOriginChats, setFinalOnlyOriginChats] = useState<string[]>(() => current?.finalOnlyOriginChats ?? []);
   const [maxInlineTickets, setMaxInlineTickets] = useState(savedInlineTickets);
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
@@ -14039,6 +14061,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const workerBotPickerId = useId();
   const globalChatsPickerId = useId();
   const excludedChatsPickerId = useId();
+  const finalOnlyOriginChatsPickerId = useId();
 
   useEffect(() => {
     setRouterSessionMode(savedRouterMode);
@@ -14049,6 +14072,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setDefaultWorkerAppId(savedWorkerApp);
     setGlobalChatIds(JSON.parse(savedGlobalChatsKey) as string[]);
     setExcludedChatIds(JSON.parse(savedExcludedChatsKey) as string[]);
+    setFinalOnlyOriginChats(JSON.parse(savedFinalOnlyOriginChatsKey) as string[]);
     setMaxInlineTickets(savedInlineTickets);
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
@@ -14056,7 +14080,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
-    savedGlobalChatsKey, savedExcludedChatsKey, savedInlineTickets, savedMaxHandbacks,
+    savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
     savedStickyMs, savedRouterPrompt,
   ]);
 
@@ -14076,6 +14100,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   function buildPayload(): Record<string, unknown> {
     const cleanGlobalChats = [...new Set(globalChatIds.map(s => s.trim()).filter(Boolean))];
     const cleanExcludedChats = [...new Set(excludedChatIds.map(s => s.trim()).filter(Boolean))];
+    const cleanFinalOnlyOriginChats = [...new Set(finalOnlyOriginChats.map(s => s.trim()).filter(Boolean))];
     return {
       enabled: true,
       routerSessionMode,
@@ -14084,6 +14109,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       includeDm,
       ...(cleanGlobalChats.length > 0 ? { globalChatIds: cleanGlobalChats } : {}),
       ...(cleanExcludedChats.length > 0 ? { excludedChatIds: cleanExcludedChats } : {}),
+      ...(cleanFinalOnlyOriginChats.length > 0 ? { finalOnlyOriginChats: cleanFinalOnlyOriginChats } : {}),
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
@@ -14096,7 +14122,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const noRouterHome = '__superagent_auto_router_home__';
   const noWorkerChat = '__superagent_no_worker_chat__';
   const knownChatIds = new Set((chats ?? []).map(chat => chat.chatId));
-  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds].filter(id => id && !knownChatIds.has(id)))]
+  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds, ...finalOnlyOriginChats].filter(id => id && !knownChatIds.has(id)))]
     .map(chatId => ({ chatId }));
   const allGroupOptions = [...(chats ?? []), ...extraChatEntries];
   const routerHomeOptions = [{ chatId: noRouterHome, name: tr('botDefaults.superAgentRouterHomeAuto') }, ...allGroupOptions];
@@ -14258,6 +14284,23 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               emptyLabel={tr('botDefaults.stewardChatEmpty')}
               selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
               onChange={value => setExcludedChatIds(Array.isArray(value) ? value : [])}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentFinalOnlyChatsHelp')}>{tr('botDefaults.superAgentFinalOnlyChats')}</FieldTitle>
+            <SearchableGroupPicker
+              id={finalOnlyOriginChatsPickerId}
+              label={tr('botDefaults.superAgentFinalOnlyChats')}
+              groups={allGroupOptions}
+              value={finalOnlyOriginChats}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setFinalOnlyOriginChats(Array.isArray(value) ? value : [])}
             />
           </div>
 
@@ -18168,8 +18211,8 @@ export function networkPolicyTemplate(bot: Pick<BotDefaultsRow, 'sandboxNetworkH
  *  default falls back to a local backend). */
 export function networkPolicyUnsupported(bot: Pick<BotDefaultsRow, 'cliId' | 'sandboxNetworkPolicyPlatform' | 'backendType' | 'defaultBackendType' | 'sandboxMode' | 'sandbox'>): { key: string; params?: Record<string, string> } | undefined {
   if (bot.sandboxNetworkPolicyPlatform !== 'linux') return { key: 'botDefaults.networkUnsupportedPlatform', params: { platform: String(bot.sandboxNetworkPolicyPlatform ?? '?') } };
-  const backend = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType) ?? 'pty';
-  if (backend !== 'pty') return { key: 'botDefaults.networkUnsupportedBackend', params: { backend } };
+  const backend = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType) ?? 'tmux';
+  if (backend !== 'tmux' && backend !== 'hc') return { key: 'botDefaults.networkUnsupportedBackend', params: { backend } };
   const mode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
   if (mode !== 'oncall') return { key: 'botDefaults.networkUnsupportedMode', params: { mode } };
   return undefined;

@@ -54,8 +54,10 @@ if (${JSON.stringify(options.crashFirstLaunch === true)}
   && fs.readFileSync(${JSON.stringify(launched)}, 'utf8').trim().split('\\n').length === 1) process.exit(1);
 setInterval(() => {}, 1000);
 `, { mode: 0o755 });
+  const backendType = options.crashFirstLaunch && process.env.BOTMUX_HC_TEST_BIN ? 'hc' : 'tmux';
   const { child, loaded } = spawnLoadedSourceWorker({
     cwd: resolve('.'), env: { ...process.env, HOME: root, SESSION_DATA_DIR: data },
+    runtime: backendType === 'hc' ? 'bun' : 'node',
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   const contract = options.sessionContract ? (() => {
@@ -162,7 +164,7 @@ setInterval(() => {}, 1000);
     await loaded;
     child.send({
       type: 'init', sessionId: 'opencode-notice', chatId: 'oc_test', rootMessageId: 'om_root',
-      larkAppId: 'app_test', larkAppSecret: 'test', workingDir: root, backendType: 'pty',
+      larkAppId: 'app_test', larkAppSecret: 'test', workingDir: root, backendType,
       cliId: 'opencode', cliVersion, cliPathOverride: cli, turnId: initialTurnId,
       ...(options.initDispatchAttempt !== undefined ? { dispatchAttempt: options.initDispatchAttempt } : {}),
       ...(contract ? {
@@ -282,7 +284,7 @@ it('keeps a suppressed replay pending across restart without visible input', asy
   }, { initDispatchAttempt: 1 });
 }, TEST_TIMEOUT_MS);
 
-it('preserves suppressed replay attribution across a crash respawn', async () => {
+it.skipIf(!process.env.BOTMUX_HC_TEST_BIN)('preserves suppressed replay attribution across a crash respawn', async () => {
   await withOpenCodeWorker('1.17.11', 'om_silent', async h => {
     const reports = () => h.messages.filter(msg => msg.type === 'user_notify'
       && msg.cliLaunchNotice && typeof msg.message === 'string');

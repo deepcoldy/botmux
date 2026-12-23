@@ -1935,8 +1935,8 @@ describe('executeScheduledTask — live-session injection', () => {
       const active = new Map<string, DaemonSession>();
       const existing = liveSession('idle');
       existing.session.cliId = 'claude-code';
-      existing.session.backendType = 'pty' as never;
-      existing.initConfig = { cliId: 'claude-code', backendType: 'pty' } as DaemonSession['initConfig'];
+      existing.session.backendType = 'tmux' as never;
+      existing.initConfig = { cliId: 'claude-code', backendType: 'tmux' } as DaemonSession['initConfig'];
       active.set(sessionKey(ROOT, APP), existing);
       getActiveSessionsRegistryMock.mockReturnValue(active);
 

@@ -182,6 +182,7 @@ import { cliSupportsNativeUsage } from '../services/transcript-resolver.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { emitHookEventLocal, parseHookCommand } from '../services/hook-runner.js';
 import {
+  ANTIGRAVITY_REASONING_EFFORTS,
   catalogReasoningEffortsForModel,
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
@@ -7590,12 +7591,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const page = resolved.authorizeUrl;
     const tag = resolved.error.match(/\[reason=[a-z_]+\]/)?.[0];
     if (!delegated && ds && !ephemeralWorkflow && definitelyNotAuthorized(resolved.error)) {
-      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender,
+      const asked = await askPlatformToAuthorize({ botConfig: bot, openId: sender, tools: ['lark-cli'],
         sessionId: params.sessionId, turnId: senderTurnId,
         replyAnchor: platformAuthorizationReplyAnchorFor(ds, senderTurnId),
         inPlaceDelivery: directPlatformAuthorizationDelivery({
           ds, botConfig: bot, openId: sender, turnId: senderTurnId,
-          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId } : {}),
+          ...(sender === baseSender && !botActorOwner ? { continuationTurnId: turnId, boundLarkOnDemand: true } : {}),
           sessionDataDir: config.session.dataDir, isCurrent: credentialRequestStillCurrent,
         }),
         isCurrent: credentialRequestStillCurrent });
@@ -16360,7 +16361,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
         // Same pairing rule as the worker spawn: a remote CLI id dictates its
         // backend even with no explicit backendType; reconcile a local CLI on a
         // remote backend. cfg.mojo carries the provably-remote proof.
-        const sBackendType = resolvePairedBackendId(sCfg.cliId, sCfg.backendType, config.daemon.backendType) ?? 'pty';
+        const sBackendType = resolvePairedBackendId(sCfg.cliId, sCfg.backendType, config.daemon.backendType) ?? 'tmux';
         // Worker spawn gate: a LOCAL backend can still refuse a file sandbox
         // (herdr / zellij / zmx / orca; local mojo without a remote proof).
         const sSandboxCapable = backendSandboxCompatibilityError({
@@ -16420,7 +16421,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandboxNetworkProxyEnv: (() => {
       try {
         const botConfig = getBot(cachedLarkAppId).config;
-        const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'pty') as BackendType;
+        const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'tmux') as BackendType;
         // Same env view the worker's policy pre-check sees, so the template's
         // proxy hint includes the global sessionEnv layer and is never stale.
         return proxyEnvKeys(sessionNetworkPolicyEnvView(process.env, botConfig, backendType));
@@ -17713,6 +17714,14 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     let committedQoderPermissionMode: QoderPermissionMode | undefined;
     let committedDisableCliBypass = false;
     let qoderBypassMemoryPublish = false;
+    // Authoritative committed model/effort/variant for ordered in-lock memory
+    // publication. The post-rmw mirror must not reassign these after unlock,
+    // where a delayed Dashboard write could invert a concurrent /config commit.
+    let committedPairMemory: {
+      model?: string;
+      reasoningEffort?: BotConfig['reasoningEffort'];
+      modelBackendVariant?: BotConfig['modelBackendVariant'];
+    } | undefined;
     const r = await rmwBotEntry<{
       error?: string;
       message?: string;
@@ -17882,9 +17891,42 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           ? modelBackendVariant
           : entryUsesBackendVariantCli ? storedModelBackendVariant : undefined)
         : undefined;
+      const entryModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
+      // Antigravity matches model ids case-insensitively; a case-only rewrite is
+      // the same tier and must not count as a real switch that drops legacy effort.
+      const modelChangedForEffort = selected.cliId === 'antigravity'
+        ? (model || undefined)?.toLowerCase() !== entryModel?.toLowerCase()
+        : (model || undefined) !== entryModel;
+      const antigravityModelOrCliChanged = selected.cliId !== entry.cliId || modelChangedForEffort;
       let nextReasoningEffort = supportsReasoningEffort
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
+      let clearedIncompatibleEffort = false;
+      // When the form omits reasoningEffort (untouched picker / API), the
+      // inherited disk value is not an explicit choice in this request. Reconcile
+      // it against the FINAL target model instead of rejecting the save:
+      // - tier/orchestrator ids encode the level and a verified low/medium/high
+      //   legacy value is restorable, so an unchanged pair keeps it on disk;
+      // - a real model/CLI change clears the inherited value;
+      // - a permanently illegal level (xhigh/max/ultra) is purged even on an
+      //   unchanged base model. Explicitly submitted incompatible values still
+      // fail closed in the validation below.
+      if (!reasoningEffortFieldPresent && selected.cliId === 'antigravity'
+          && nextReasoningEffort) {
+        const inheritedEffort = nextReasoningEffort;
+        // The final model write below sets entry.model = model only when non-empty
+        // and otherwise deletes it (CLI default). Judge capability against the same
+        // final model, not the old entryModel: clearing the model must not make a
+        // recoverable high look incompatible with the previous tier id.
+        const targetModelForEffort = model || undefined;
+        if (!cliModelSupportsReasoningEffort('antigravity', targetModelForEffort, inheritedEffort)) {
+          nextReasoningEffort = undefined;
+          const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(inheritedEffort);
+          if (antigravityModelOrCliChanged || !effortIsVerifiedAgyLevel) {
+            clearedIncompatibleEffort = true;
+          }
+        }
+      }
       let fixedTraexEfforts: string[] | undefined;
       if (selected.cliId === 'traex' && model.toLowerCase() !== TRAEX_AUTO_MODEL_ID && nextReasoningEffort
         && (nextModelBackendVariant || !cliModelSupportsReasoningEffort('traex', model, nextReasoningEffort))) {
@@ -18036,7 +18078,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         else delete entry.reasoningEffort;
       }
       if (remoteCleared.modelBackendVariant) delete entry.modelBackendVariant;
-      if (remoteCleared.reasoningEffort) delete entry.reasoningEffort;
+      if (remoteCleared.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
       if (!supportsServiceTier) delete entry.serviceTier;
       else if (serviceTierFieldPresent) {
         if (serviceTier) entry.serviceTier = serviceTier;
@@ -18136,6 +18178,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
       committedDisableCliBypass = entry.disableCliBypass === true;
       qoderBypassMemoryPublish = true;
+      committedPairMemory = {
+        model: model || undefined,
+        reasoningEffort: !supportsReasoningEffort ? undefined : (nextReasoningEffort ?? undefined),
+        modelBackendVariant: supportsModelBackendVariant ? nextModelBackendVariant : undefined,
+      };
       return { write: true, result: { nextReasoningEffort, nextServiceTier, nextModelBackendVariant, nextNativeSubagentRuntimeState, nextTraexAutoModel, nextCodexRpcInput, remoteCleared } };
     }, {
       onCommitted: () => {
@@ -18147,6 +18194,13 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         const committedBot = getBot(larkAppId);
         committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
         committedBot.config.disableCliBypass = committedDisableCliBypass;
+        // Model/effort/variant are published under the lock in commit order too,
+        // so a delayed Dashboard mirror cannot invert a concurrent /config commit.
+        if (committedPairMemory) {
+          committedBot.config.model = committedPairMemory.model;
+          committedBot.config.modelBackendVariant = committedPairMemory.modelBackendVariant;
+          committedBot.config.reasoningEffort = committedPairMemory.reasoningEffort;
+        }
       },
     });
     if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
@@ -18178,14 +18232,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     if (selected.wrapperCli) bot.config.wrapperCli = selected.wrapperCli;
     else bot.config.wrapperCli = undefined;
     bot.config.cliLaunchMode = selected.cliLaunchMode;
-    bot.config.model = model || undefined;
+    // model / modelBackendVariant / reasoningEffort are published in onCommitted
+    // in commit order; mirroring them here post-lock could invert a concurrent
+    // /config commit (Dashboard × /config cross-entry interleaving).
     bot.config.traexAutoModel = r.result.nextTraexAutoModel;
     bot.config.codexRpcInput = r.result.nextCodexRpcInput;
-    bot.config.modelBackendVariant = supportsModelBackendVariant
-      ? r.result.nextModelBackendVariant
-      : undefined;
-    if (!supportsReasoningEffort) bot.config.reasoningEffort = undefined;
-    else bot.config.reasoningEffort = r.result.nextReasoningEffort ?? undefined;
     if (!supportsServiceTier) bot.config.serviceTier = undefined;
     else bot.config.serviceTier = r.result.nextServiceTier ?? undefined;
     updateBotNativeSubagentRuntime(
@@ -18270,7 +18321,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       readIsolationSupported: readIsolationEnforceableFor(bot.config),
       // The summary must follow the just-saved CLI/backend pairing without a full page reload.
       localSandboxApplies: localSandboxApplies(
-        resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'pty',
+        resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'tmux',
         bot.config.mojo,
       ),
       effectiveSandboxMode: effectiveBotSandboxMode(bot.config),
@@ -19575,7 +19626,7 @@ function dashboardSandboxEnvForce(): 'oncall' | 'scratch' | null {
  * leg, still honouring readIsolation (it implies oncall).
  */
 function effectiveBotSandboxMode(cfg: BotConfig): SandboxMode {
-  const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'pty';
+  const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'tmux';
   try {
     return resolveLocalSandboxMode({
       backendType,
@@ -20214,7 +20265,7 @@ botConfigPutRoute<{ policy?: unknown }>('/api/bot-sandbox-network-policy', 'sand
     const policy = botConfig.sandboxNetworkPolicy;
     // Same env view the worker's policy pre-check evaluates (daemon env +
     // composed global/bot session overlay), so warnings predict the refusal.
-    const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'pty') as BackendType;
+    const backendType = (resolvePairedBackendId(botConfig.cliId, botConfig.backendType, config.daemon.backendType) ?? 'tmux') as BackendType;
     return { ok: true, sandboxNetworkPolicy: policy ?? null, warnings: policy ? networkPolicyWarnings(policy, sessionNetworkPolicyEnvView(process.env, botConfig, backendType)) : [] };
   },
 });
@@ -20382,7 +20433,7 @@ ipcRoute('PUT', '/api/bot-backend-type', requireBoundBot(async (req, res) => {
   }
   const r = await backendTypeStore.updateBotBackendType(cachedLarkAppId, next);
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason });
-  jsonRes(res, 200, { ok: true, backendType: r.backendType, effectiveBackendType, version: availability.version });
+  jsonRes(res, 200, { ok: true, backendType: r.backendType, effectiveBackendType: availability.backendType, version: availability.version });
 }));
 
 // 实时切换 UI 语言（locale），无需重启 daemon。`botmux lang` / Dashboard 语言开关

@@ -129,6 +129,7 @@ export const TURN_SEND_LEDGER_COMPLETED_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const TURN_SEND_LEDGER_PRUNE_INTERVAL_MS = 24 * 60 * 60_000;
 const TURN_SEND_LEDGER_PRUNE_MARKER = '.completed-prune';
 const TURN_SEND_LEDGER_RECORD_RE = /^[a-f0-9]{32}\.json$/;
+const SCHEDULE_RESULT_RESERVATION_RE = /^\.schedule-result-event-[a-f0-9]{32}\.json$/;
 // Session ids become a directory name. The leading alphanumeric rules out `.`,
 // `..` and the dot-prefixed prune marker/lock files at the ledger root.
 const TURN_SEND_LEDGER_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -252,6 +253,33 @@ export class TurnSendLedger {
 
   private scheduleResultEventReservationPath(key: TurnSendLedgerKey): string {
     return join(this.sessionDirectory(key.sessionId), `.schedule-result-event-${this.id(key)}.json`);
+  }
+
+  private scheduleResultReservationPathForRecord(record: TurnSendLedgerRecord): string | undefined {
+    if (!record.turnId.startsWith('schedule-result:')) return undefined;
+    const separator = record.turnId.lastIndexOf(':');
+    if (separator <= 'schedule-result:'.length) return undefined;
+    const targetPrefix = record.turnId.slice(0, separator);
+    return this.scheduleResultEventReservationPath({
+      larkAppId: record.larkAppId,
+      sessionId: record.sessionId,
+      turnId: `${targetPrefix}:serialization`,
+    });
+  }
+
+  private scheduleResultReservationPaths(): string[] {
+    const paths: string[] = [];
+    for (const name of readdirSync(this.directory).sort()) {
+      if (!TURN_SEND_LEDGER_SESSION_RE.test(name)) continue;
+      const sessionDirectory = join(this.directory, name);
+      const stat = lstatSync(sessionDirectory);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      for (const file of readdirSync(sessionDirectory)
+        .filter(entry => SCHEDULE_RESULT_RESERVATION_RE.test(entry)).sort()) {
+        paths.push(join(sessionDirectory, file));
+      }
+    }
+    return paths;
   }
 
   /** Reserve a durable per-target event order in a short critical section. This
@@ -427,6 +455,34 @@ export class TurnSendLedger {
   readFinalForAttempt(key: TurnSendLedgerKey): TurnSendLedgerRecord['final'] {
     const record = this.read(key);
     return record?.dispatchAttempt === key.dispatchAttempt ? record?.final : undefined;
+  }
+
+  /** Completed finals recorded for one session. Terminal receipts use this to
+   *  detect a final that already answered the same visible position after a
+   *  queued duplicate turn's inbound message arrived, so that turn cannot
+   *  later post a contradictory "no reply needed" receipt. */
+  listFinalsForSession(filter: { larkAppId: string; sessionId: string }): TurnSendLedgerRecord[] {
+    const records: TurnSendLedgerRecord[] = [];
+    const collect = (directory: string): void => {
+      let directoryStat;
+      try { directoryStat = lstatSync(directory); } catch { return; }
+      if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return;
+      for (const file of readdirSync(directory).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+        try {
+          const record = this.readPath(join(directory, file));
+          if (record.larkAppId !== filter.larkAppId || record.sessionId !== filter.sessionId || !record.final) continue;
+          records.push(record);
+        } catch {
+          // A torn or foreign record must not hide a valid final for another turn.
+        }
+      }
+    };
+    // Current per-session layout.
+    try { collect(this.sessionDirectory(filter.sessionId)); } catch { /* unsafe path */ }
+    // Legacy flat layout (<ledger-root>/<hash>.json): readFinalForAttempt still
+    // reads it via legacyPath, so the cross-turn matcher must see it too.
+    collect(this.directory);
+    return records;
   }
 
   private write(key: TurnSendLedgerKey, record: TurnSendLedgerRecord): void {
@@ -637,7 +693,40 @@ export class TurnSendLedger {
         retained++;
       }
     }
+    await this.pruneScheduleResultReservations(cutoffMs);
     return { removed, retained };
+  }
+
+  private async pruneScheduleResultReservations(cutoffMs: number): Promise<void> {
+    const reservationPaths = this.scheduleResultReservationPaths();
+    if (reservationPaths.length === 0) return;
+
+    const liveReservationPaths = new Set<string>();
+    for (const path of this.recordPaths()) {
+      const reservationPath = this.scheduleResultReservationPathForRecord(this.readPath(path));
+      if (reservationPath) liveReservationPaths.add(reservationPath);
+    }
+
+    for (const path of reservationPaths) {
+      if (liveReservationPaths.has(path)) continue;
+      try {
+        await withFileLock(path, async () => {
+          if (!existsSync(path) || liveReservationPaths.has(path)) return;
+          const stat = lstatSync(path);
+          if (!stat.isFile() || stat.isSymbolicLink()) {
+            throw new Error('Unsafe scheduled-result event reservation');
+          }
+          // A new reservation atomically refreshes mtime while holding this same
+          // lock. Recent files stay even when their publication record has not
+          // appeared yet; an old file can safely rebuild from current records.
+          if (stat.mtimeMs > cutoffMs) return;
+          unlinkSync(path);
+        }, { maxWaitMs: 0 });
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
+        // A live reservation is publishing; the next daily sweep can retry.
+      }
+    }
   }
 
   /**

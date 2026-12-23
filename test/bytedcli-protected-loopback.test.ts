@@ -65,7 +65,7 @@ describe('ByteCloud through the protected loopback relay', () => {
     const facts = { platform: 'linux' as const, binding: true, sandboxEngaged: true, loopbackShared: false };
     expect(resolveIdentityStorageModel(facts)).toBe('single');
     expect(resolveIdentityStorageModel({ ...facts, attestedLoopback: true })).toBe('proven');
-    const launch = { platform: 'linux', backendType: 'pty', cliId: 'codex', sandbox: 'oncall', loopbackShared: false, identityModel: 'proven' };
+    const launch = { platform: 'linux', backendType: 'tmux', cliId: 'codex', sandbox: 'oncall', loopbackShared: false, identityModel: 'proven' };
     expect(() => assertBytedcliLaunchSupported(launch)).toThrow();
     expect(() => assertBytedcliLaunchSupported({ ...launch, attestedLoopback: true })).not.toThrow();
     expect(() => assertBytedcliLaunchSupported({ ...launch, attestedLoopback: true, sharedAuthentication: true })).toThrow();

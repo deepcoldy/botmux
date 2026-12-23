@@ -65,7 +65,7 @@ function receipt(text) {
 }
 // Idle blink: recorded logo-only chunks after the first turn settled.
 const lastTurnEnd = turns[0].events.findLast(e => e.kind === 'rollout' && e.record?.payload?.type === 'task_complete')?.t ?? 0;
-// node-pty splits callbacks anywhere, even inside a control sequence
+// Terminal transports split callbacks anywhere, even inside a control sequence
 // ("\x1b[23;1H\x1b[" + "J"). Only a chunk whose both edges sit on sequence
 // boundaries of the joined stream may loop; a fragment would replay a cursor
 // move without the rest of its redraw.

@@ -231,10 +231,10 @@ describe('qodercli transcript auto-delivery and zero-prompt capability', () => {
     expect(supportsTranscriptReplyDeliveryForBot('qodercli', { sandbox: 'scratch' })).toBe(true);
 
     expect(supportsZeroPromptInjection('qodercli')).toBe(true);
-    expect(supportsZeroPromptInjection('qodercli', { backendType: 'pty', sandbox: 'oncall' })).toBe(true);
+    expect(supportsZeroPromptInjection('qodercli', { backendType: 'tmux', sandbox: 'oncall' })).toBe(true);
     expect(supportsZeroPromptInjection('qodercli', { backendType: 'tmux', sandbox: 'scratch' })).toBe(true);
     expect(supportsZeroPromptInjection('qodercli', { backendType: 'zmx', sandbox: 'scratch' })).toBe(true);
-    expect(zeroPromptInjectionUnsupportedReason('qodercli', { backendType: 'pty', sandbox: 'scratch' })).toBeNull();
+    expect(zeroPromptInjectionUnsupportedReason('qodercli', { backendType: 'tmux', sandbox: 'scratch' })).toBeNull();
     expect(zeroPromptInjectionUnsupportedReason('qodercli', { backendType: 'riff' })).toBe('backend_unsupported');
 
     expect(botConfigInvariantError({

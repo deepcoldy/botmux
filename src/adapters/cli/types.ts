@@ -88,6 +88,10 @@ export type SubmitRecheckResult = boolean | {
   /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** With `submitted: false`: the CLI may still hold this input in its own
+   *  queue. Weak evidence, only good for postponing the verdict: it neither
+   *  confirms this submit nor says anything about resending it. */
+  maybeQueued?: boolean;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -188,7 +192,9 @@ export interface SkillDeliveryCapability {
 }
 
 export interface McpGatewayInstallSpec {
-  /** Stable CLI-global config file that receives the single `botmux` entry. */
+  /** 默认写入 CLI 全局配置，session-flag 只在启动参数中投递。 */
+  readonly delivery?: 'global-config' | 'session-flag';
+  /** 全局配置路径。会话投递时仅用于定位待清理的旧条目。 */
   readonly configPath: string;
   readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
@@ -377,12 +383,11 @@ export interface CliAdapter {
     /** Claude Code only: prompt-cache lifetime written into the process-level
      *  `--settings` as `promptCacheTtl` (global ⊕ bot `promptCache`). */
     promptCacheTtl?: import('../../services/prompt-cache-policy.js').PromptCacheTtl;
-    /** Claude Code only: opt-in MCP isolation from the bot's `claudeCode`
-     *  block. When strict, the adapter emits `--strict-mcp-config` and an
-     *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
+    /** 当前受管进程已有可用的 MCP Gateway host。 */
+    mcpGatewayActive?: boolean;
+    /** Claude Code 的 strict 模式通过 --strict-mcp-config 和 --mcp-config 限制可用 server。 */
     claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
-    /** Effective Claude Code .claude.json used for strict MCP config. Existing
-     * BOT_HOME redirects point at their own gateway, not the previous global copy. */
+    /** strict MCP 读取白名单定义的实际 .claude.json，包含 BOT_HOME 重定向。 */
     claudeStateJsonPath?: string;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
@@ -1447,6 +1452,7 @@ export interface CliAdapter {
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
 
+
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch
    *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
@@ -1670,6 +1676,9 @@ export interface StructuredBridgeDrainContext {
   /** Antigravity shared Server: multiple external writers require exact input
    *  matching, native user-turn identity, and fail-closed overlap handling. */
   sharedServerMode?: boolean;
+  /** Optional lower timestamp bound (ms) for arming shared-server overlap
+   *  blocking during `split-live` history replay. */
+  sharedTurnOverlapSinceMs?: number;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */

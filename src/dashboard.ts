@@ -3,6 +3,11 @@ import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
 import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
+import {
+  acceptsPackedSessionPage,
+  packSessionRows,
+  projectSessionRowsForList,
+} from './dashboard/session-list-transport.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -88,6 +93,7 @@ import {
   roleWriteShouldInvalidate,
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
+import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -279,7 +285,7 @@ import {
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -315,7 +321,13 @@ import type { WorkspaceMetadata } from './core/workspace-metadata.js';
 import { deleteWhiteboard, listWhiteboards, readWhiteboard, whiteboardEnabled } from './services/whiteboard-store.js';
 import { isLocalDevInstall, botmuxVersionAt, diskVersionAt, botmuxCliEntryAt, botmuxInstallRoot, bakedBinaryVersion } from './utils/install-info.js';
 import { formatRunningDaemonsRestartSummary } from './utils/daemon-version-display.js';
-import { checkNode, detectBotmuxInstalls, resolveCurrentVersion, resolveCurrentVersionAt } from './utils/install-diagnostics.js';
+import {
+  checkNode,
+  detectBotmuxInstalls,
+  resolveCurrentVersion,
+  resolveCurrentVersionAt,
+  invalidateResolveCurrentVersionCache,
+} from './utils/install-diagnostics.js';
 import {
   fetchLatestVersion,
   fetchReleaseLatestVersion,
@@ -494,6 +506,11 @@ import {
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
+import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
+import {
+  handlePersonalSubstitutePlatformStatusApi,
+  validatePersonalSubstitutePlatformConfig,
+} from './dashboard/personal-substitute-platform-api.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -1567,6 +1584,28 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
   onRefreshError: error => logger.warn(`[dashboard] groups matrix refresh failed: ${String(error)}`),
 });
+async function buildAggregatedInsightsSummary(limit: number): Promise<SafeInsightOverview> {
+  // Per-daemon timeout + isolate failures: an upstream insight parse can be
+  // heavy, so a slow/hung daemon must not stall the aggregated summary. A
+  // timed-out / errored chunk drops to null and is filtered out below.
+  const chunks = await Promise.all(registry.list().map(async d => {
+    try {
+      const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
+      });
+      if (!upstream.ok) return null;
+      const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
+      return body?.overview ?? null;
+    } catch {
+      return null;
+    }
+  }));
+  return mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+}
+const insightsSummaryCache = createInsightsSummaryCache(buildAggregatedInsightsSummary, {
+  onRefreshError: error => logger.warn(`[dashboard] insights summary refresh failed: ${String(error)}`),
+});
 let groupsRosterSignature = botsRosterSignature(registry.list());
 registry.on((online) => {
   const next = botsRosterSignature(online);
@@ -1869,6 +1908,7 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
     }>;
@@ -2091,6 +2131,7 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
   });
@@ -2616,9 +2657,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
-  const remoteAccess = global.remoteAccess === true;
-  // Use the same config snapshot for both switches: an environment override in
-  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  // 展示值与所有链接派生点同源：已绑定且未显式 false 才为 true（缺省随绑定默认开）。
+  // 同一个布尔再传给 OAuth 回调派生，保证设置开关、回调基址与实际链接口径一致。
+  const remoteAccess = isRemoteAccessEnabled();
   const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const botSnapshot = settingsBotSnapshot();
@@ -2835,6 +2876,14 @@ async function disableCrossPrincipalInterruptionOnAllDaemons(): Promise<void> {
 // the board and its authenticated event streams, never the settings document.
 const currentTitleMode = () => readGlobalConfig().dashboard?.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE;
 const titleModeListeners = new Set<() => void>();
+const personalSubstitutePlatformApiDeps = {
+  readPersonal: () => readGlobalConfig().personalSubstitute,
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readBinding: (platformUrl?: string) => platformUrl === undefined
+    ? readPlatformBinding()
+    : readPlatformBindingByUrl(platformUrl),
+  probe: probeLarkCapabilities,
+};
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2844,6 +2893,8 @@ settingsWriteApplierDeps.isAutoUpdateSupportedInstall = dashboardAutoUpdateSuppo
 settingsWriteApplierDeps.validateCodexNotifierTargetBotAppId = validateCodexNotifierTargetBotAppId;
 settingsWriteApplierDeps.validateHostOverloadAlertTargetBotAppId = validateHostOverloadAlertTargetBotAppId;
 settingsWriteApplierDeps.validatePersonalSubstituteTarget = validatePersonalSubstituteTarget;
+settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
+  validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
@@ -3205,6 +3256,9 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
     throw e;
   }
   const after = gitHeadSha(dir);
+  // The update rewrites HEAD/refs in this same process; drop the cached
+  // describe result for this checkout before reading the post-update version.
+  invalidateResolveCurrentVersionCache(dir);
   const newVersion = resolveCurrentVersionAt(dir);
   return { dir, changed: before === '' || after === '' ? true : before !== after, oldVersion, newVersion, head: after, backupRef };
 }
@@ -3789,11 +3843,22 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
     path: globalConfigPath(),
     mutation: async () => {
       invalidateGlobalConfigCache();
-      const current = normalizePluginIdList(readGlobalConfig().plugins) ?? [];
-      assertPluginBindingTransition(pluginId, enabled, current);
-      if (enabled) materializePlugin(pluginId);
-      const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-      mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+      // Compose from the latest on-disk plugins list inside the global lock so
+      // two concurrent enable/disable toggles cannot overwrite each other's id
+      // (#5997). Validation/materialization stay in the same critical section
+      // and still abort the write when the transition is illegal.
+      updateGlobalConfigBlock('plugins', (rawPlugins) => {
+        // Fail fast on a corrupt/unreadable document BEFORE the materialize
+        // side effect: the helper's composition read is forgiving (returns {}),
+        // while mergeGlobalConfigUnlocked's strict read would only reject after
+        // this updater ran. Mirrors the pre-#5997 readGlobalConfig() failure.
+        assertGlobalConfigReadable();
+        const current = normalizePluginIdList(rawPlugins) ?? [];
+        assertPluginBindingTransition(pluginId, enabled, current);
+        if (enabled) materializePlugin(pluginId);
+        const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+        return next.length > 0 ? next : null;
+      });
     },
   });
 }
@@ -6073,7 +6138,10 @@ const server = createServer(async (req, res) => {
       ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6121,7 +6189,10 @@ const server = createServer(async (req, res) => {
         : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6268,7 +6339,19 @@ const server = createServer(async (req, res) => {
       const sessionTitleMode = url.searchParams.get('view') === 'board'
         && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
         ? currentTitleMode() : undefined;
-      return jsonRes(res,200,{...page,...providerFields,sessionTitleMode,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
+      const view = url.searchParams.get('view');
+      const listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      const packed = acceptsPackedSessionPage(req.headers.accept) && (view === 'board' || view === 'closed')
+        ? packSessionRows(listRows)
+        : undefined;
+      res.setHeader('vary', 'Accept');
+      return jsonRes(res,200,{
+        ...page,
+        ...providerFields,
+        sessionTitleMode,
+        ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
+        sessions: packed ? packed.sessions : listRows,
+      });
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -6368,23 +6451,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
-      // Per-daemon timeout + isolate failures: an upstream insight parse can be
-      // heavy, so a slow/hung daemon must not stall the aggregated summary. A
-      // timed-out / errored chunk drops to null and is filtered out below.
-      const chunks = await Promise.all(registry.list().map(async d => {
-        try {
-          const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
-          });
-          if (!upstream.ok) return null;
-          const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
-          return body?.overview ?? null;
-        } catch {
-          return null;
-        }
-      }));
-      const overview = mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+      const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });
       return jsonRes(res, 200, { ok: true, overview });
     }
     if (req.method === 'GET' && url.pathname === '/api/schedules') {
@@ -6401,6 +6468,9 @@ const server = createServer(async (req, res) => {
       // zone), so the web schedule/overview lists match cron/card/CLI displays.
       return jsonRes(res, 200, { schedules, timezone: scheduleTimeZone() });
     }
+    if (await handlePersonalSubstitutePlatformStatusApi(
+      req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();
       // `authed` lets the Settings page disable toggles for read-only
@@ -6469,13 +6539,14 @@ const server = createServer(async (req, res) => {
         ? rawRetryIds.filter((value): value is string => typeof value === 'string') : [];
       try {
         const deps = defaultPersonalSubstituteMigrationDeps();
-        deps.writeGlobal = async personal => {
+        deps.validatePlatform = config => validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
+        deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
             mutation: async () => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
-              writePersonalSubstituteMigrationConfig(personal);
+              writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
             },
           });
         };
@@ -7375,8 +7446,15 @@ const server = createServer(async (req, res) => {
         path: globalConfigPath(),
         mutation: async () => {
           invalidateGlobalConfigCache();
-          const currentSkills = readGlobalConfig().skills ?? {};
-          mergeGlobalConfig({ skills: { ...currentSkills, ...patch } });
+          // Merge the patch over the latest on-disk skills block inside the
+          // global lock; concurrent updates to trustProjectSkills/delivery
+          // (or another subkey) must not drop each other (#5997).
+          updateGlobalConfigBlock('skills', (currentSkills) => ({
+            ...(currentSkills && typeof currentSkills === 'object' && !Array.isArray(currentSkills)
+              ? currentSkills as Record<string, unknown>
+              : {}),
+            ...patch,
+          }));
         },
       });
       return jsonRes(res, 200, { ok: true, ...dashboardSkillsPayload() });

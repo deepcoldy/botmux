@@ -8,6 +8,7 @@ import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 vi.mock('../src/dashboard/web/dashboard-api.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/dashboard/web/dashboard-api.js')>()),
   sendJson: vi.fn(),
+  requestJson: vi.fn(),
 }));
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 

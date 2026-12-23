@@ -11,18 +11,31 @@ const TOOL_RESULT_MAX_BYTES = 1_200;
 const TOOL_NAME_MAX_BYTES = 120;
 const STREAM_CHUNK_TARGET_CHARS = 120;
 
+// UTF-16 slice that never leaves a dangling high surrogate at the cut.
+function sliceWhole(text: string, end: number): string {
+  const prefix = text.slice(0, end);
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? prefix.slice(0, -1) : prefix;
+}
+
 function bounded(value: unknown, max: number): string {
   const text = typeof value === 'string' ? value.trim() : '';
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  if (text.length <= max) return text;
+  const prefix = sliceWhole(text, max - 1);
+  return prefix.endsWith('…') ? prefix : `${prefix}…`;
 }
 
 function boundedRaw(value: unknown, max: number): string {
   const text = typeof value === 'string' ? value : '';
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  if (text.length <= max) return text;
+  const prefix = sliceWhole(text, max - 1);
+  return prefix.endsWith('…') ? prefix : `${prefix}…`;
 }
 
-function capUtf8(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+function capUtf8Detailed(text: string, maxBytes: number): { text: string; syntheticEllipsis: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { text, syntheticEllipsis: false };
+  }
   const ellipsis = '…';
   let result = '';
   let bytes = Buffer.byteLength(ellipsis, 'utf8');
@@ -32,7 +45,14 @@ function capUtf8(text: string, maxBytes: number): string {
     result += character;
     bytes += characterBytes;
   }
-  return `${result}${ellipsis}`;
+  if (result.endsWith(ellipsis)) {
+    return { text: result, syntheticEllipsis: false };
+  }
+  return { text: `${result}${ellipsis}`, syntheticEllipsis: true };
+}
+
+function capUtf8(text: string, maxBytes: number): string {
+  return capUtf8Detailed(text, maxBytes).text;
 }
 
 function boundedUtf8(value: unknown, maxChars: number, maxBytes: number): string {
@@ -337,16 +357,20 @@ export class CodexAppCotCollector {
     const previousFull = state.full;
     const merged = `${previousFull}${nextDelta}`;
     const charTruncated = merged.length > THINKING_MAX_CHARS;
-    const charBounded = charTruncated ? `${merged.slice(0, THINKING_MAX_CHARS - 1)}…` : merged;
+    const charPrefix = charTruncated ? sliceWhole(merged, THINKING_MAX_CHARS - 1) : merged;
+    const charSynthetic = charTruncated && !charPrefix.endsWith('…');
+    const charBounded = charSynthetic ? `${charPrefix}…` : charPrefix;
     const byteTruncated = Buffer.byteLength(charBounded, 'utf8') > THINKING_MAX_BYTES;
-    const nextFull = byteTruncated ? capUtf8(charBounded, THINKING_MAX_BYTES) : charBounded;
+    const byteCap = byteTruncated ? capUtf8Detailed(charBounded, THINKING_MAX_BYTES) : undefined;
+    const nextFull = byteCap ? byteCap.text : charBounded;
+    const trailingSynthetic = byteCap ? byteCap.syntheticEllipsis : charSynthetic;
     state.full = nextFull;
     // Re-capping can yield the verbatim same string when the dropped boundary
     // char and the appended marker are both "…" (a real ellipsis sitting exactly
     // at the cap limit). Its provenance must stay "real emitted prose", so keep
     // the previous flag rather than re-labeling it synthetic.
     if (!existing || nextFull !== previousFull) {
-      state.capped = charTruncated || byteTruncated;
+      state.capped = trailingSynthetic;
     }
     if (charTruncated || byteTruncated) {
       state.truncated = true;
@@ -561,7 +585,12 @@ export function boundedPublicCommentary(input: string): string | undefined {
   if (containsMemoryCitationTag(prose)) return;
   // Cap by code point before the byte budget so a surrogate pair stays intact.
   const prefix = Array.from(prose.trim().slice(0, 802));
-  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
+  let capped = prefix.join('');
+  if (prefix.length > 400) {
+    const head = prefix.slice(0, 399).join('');
+    capped = head.endsWith('…') ? head : `${head}…`;
+  }
+  return boundedUtf8(capped, 800, 1200);
 }
 
 export interface CodexAppCotMarker {

@@ -46,7 +46,7 @@ function createWorkerHarness(opts: {
   const emittedTurnTerminals = new TurnTerminalDeduper();
   const turnExecutionClock = new TurnExecutionClock();
   const localPassthroughTurnTracker = new LocalPassthroughTurnTracker();
-  const backend = { id: 'pty-backend' };
+  const backend = { id: 'hc' };
 
   const scope: Record<string, unknown> = {
     sessionId: 'sess-local-pt',
@@ -60,7 +60,7 @@ function createWorkerHarness(opts: {
       runnerFramedInput: opts.runnerFramedInput ?? false,
       reliableTurnTerminal: true,
     },
-    effectiveBackendType: opts.effectiveBackendType ?? 'pty',
+    effectiveBackendType: opts.effectiveBackendType ?? 'hc',
     backend,
     cliSpawnGeneration: 1,
     cliLifetimeNonce: 1,

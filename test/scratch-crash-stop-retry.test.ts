@@ -27,6 +27,7 @@ describe.skipIf(!runtime)('scratch sandbox retry after a crash-loop stop (real m
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
+import { privateNamespaceTmuxEnv, settlePrivateNamespaceTmux } from './test/helpers/private-namespace-tmux.js';
 const base = ${JSON.stringify(base)};
 const work = join(base, 'work');
 mkdirSync(work);
@@ -45,8 +46,11 @@ writeFileSync(cli, "#!/usr/bin/env node\\nconst fs = require('fs');\\nif (proces
   + "if (retried) setInterval(() => {}, 1000); else setTimeout(() => process.exit(3), 300);\\n", { mode: 0o755 });
 const messages = [];
 let logs = '';
+const { tmuxRoot, env: workerEnv } = privateNamespaceTmuxEnv(base, {
+  ...process.env, HOME: join(base, 'home'), SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1',
+});
 const worker = spawnNodeTsScript('src/worker.ts', [], {
-  env: { ...process.env, HOME: join(base, 'home'), SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1' },
+  env: workerEnv,
   stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
 });
 worker.on('message', m => messages.push(m));
@@ -63,7 +67,7 @@ const readJson = (file) => { try { return JSON.parse(readFileSync(file, 'utf8'))
 const merged = () => readJson(join(tree, 'scratch.json'))?.merged ?? join(tree, 'root');
 const mounted = (dir) => readFileSync('/proc/self/mountinfo', 'utf8').split('\\n').some(l => l.split(' ')[4] === dir);
 worker.send({ type: 'init', sessionId: sid, chatId: 'oc_fixture', rootMessageId: 'om_fixture', workingDir: work,
-  cliId: 'claude-code', cliPathOverride: cli, backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret' });
+  cliId: 'claude-code', cliPathOverride: cli, backendType: 'tmux', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret' });
 const crashed = await waitFor(() => messages.some(m => m.type === 'claude_exit'), 60_000);
 const first = readJson(join(tree, 'outbox', 'report-first.json'));
 writeFileSync(stayUp, '');
@@ -76,6 +80,7 @@ await waitFor(() => { retry = readJson(join(tree, 'outbox', 'report-retry.json')
 await new Promise(r => setTimeout(r, 1_000));
 const mergedStillMounted = mounted(merged());
 worker.kill('SIGKILL');
+settlePrivateNamespaceTmux(tmuxRoot, base, workerEnv);
 console.log(JSON.stringify({
   crashed, first, retry, mergedStillMounted,
   errors: messages.filter(m => m.type === 'error').map(m => m.message),

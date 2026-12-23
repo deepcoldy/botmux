@@ -3,25 +3,22 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 /**
- * The musl (Alpine) binary is a SHIPPED artifact whose native differs from every
- * other platform's: `pty.node` is embedded at compile time and node-pty has no
- * linux prebuild, so it is compiled against whatever libc the builder runs on. A
- * glibc native inside a musl binary builds cleanly and fails only when the native
- * is dlopen'd — on the user's machine.
+ * The musl (Alpine) binary is a SHIPPED artifact whose Bun runtime and canvas
+ * native must match musl. herdr-core is different: its pinned Linux executables
+ * are fully static, so the exact same verified asset is embedded in glibc and
+ * musl builds and is executed by __hc-smoke on the target.
  *
  * That artifact was originally gated ONLY in release.yml, which runs on tag push.
- * So a PR could change the build script, the embed plugin, or node-pty's version
- * and the musl leg was first exercised during a release, after npm had published.
- * ci.yml now carries a musl job too.
+ * So a PR could change the build script or embed plugin and the musl leg was first
+ * exercised during a release, after npm had published. ci.yml now carries a musl job too.
  *
  * WHAT THESE TESTS DEFEND: not the YAML's shape, but the claim "the PR gate is not
  * weaker than the release gate for musl". Every assertion below corresponds to a
  * step whose removal would leave CI green while silently un-gating musl:
  *   • no musl job at all              → back to release-only discovery
  *   • builds a non-musl target        → gates the wrong artifact
- *   • no readelf linkage check        → a glibc native ships inside a musl binary
- *   • no smoke run                    → compiles but never executes it (and the
- *     smoke run is what proves the native LOADS — see the dlopen note below)
+ *   • no target execution             → a wrong-libc runtime/native ships
+ *   • no embedded hc smoke            → an absent or invalid static asset ships
  *
  * Deliberately parsed as text rather than YAML: the assertions are about specific
  * commands being present, and a text match cannot be satisfied by a structurally
@@ -63,11 +60,11 @@ describe('ci.yml — the musl artifact is gated on PRs, not only at release', ()
   // checks below are kept deliberately, but only as labelled REGRESSION PINS for one
   // specific known-bad implementation — never as the primary guarantee.
 
-  it('MECHANISM: builds in a musl environment and proves the native is musl-linked', () => {
+  it('MECHANISM: builds in a musl environment and executes the embedded static hc', () => {
     // Implementation-agnostic on purpose: satisfied by `docker run`, by a job-level
     // container on an all-x64 matrix, or by a future musl-capable runner. What it
-    // does NOT tolerate is compiling the musl target on glibc, which is the actual
-    // hazard — `pty.node` is embedded at build time and would be the wrong libc.
+    // does NOT tolerate is compiling the musl target on glibc: Bun and canvas
+    // would carry the wrong libc even though the static herdr-core asset is shared.
     const job = CI_CODE.slice(CI_CODE.indexOf('bun-binary-musl:'));
 
     // A musl ENVIRONMENT, and note carefully why this is not just /musl/: the word
@@ -77,10 +74,9 @@ describe('ci.yml — the musl artifact is gated on PRs, not only at release', ()
     // actual musl image reference instead.
     expect(job).toMatch(/(?:container:\s*|docker run[\s\S]{0,400}?)[\w./:-]*alpine/);
 
-    // The linkage must be PROVEN, not assumed. This is the load-bearing assertion:
-    // it is what rejects the glibc-built-musl shape, because the workflow's own
-    // readelf gate then fails closed at build time on a native lacking libc.musl.
-    expect(job).toMatch(/readelf[\s\S]*libc/);
+    // herdr-core is fully static on Linux, so glibc and musl deliberately share
+    // the same SHA256-pinned asset. Bun and canvas still build on musl itself.
+    expect(job).toContain('__hc-smoke');
 
     expect(job).toContain('--target bun-linux-x64-musl');     // the musl artifact
   });
@@ -105,11 +101,8 @@ describe('ci.yml — the musl artifact is gated on PRs, not only at release', ()
   });
 
   it('EXECUTES the musl binary through the shared smoke script', () => {
-    // Running it is what proves the embedded native loads: dist/cli.js statically
-    // imports node-pty (via the backends) and node-pty dlopens the native at
-    // MODULE scope. Verified by mutation — corrupting the embedded pty.node makes
-    // the smoke script die on its FIRST check with ERR_DLOPEN_FAILED, before any
-    // check passes. So "the binary ran at all" already covers dlopen.
+    // The shared script executes the compiled runtime and its terminal path;
+    // __hc-smoke above additionally releases and executes the embedded static hc.
     expect(CI_CODE).toMatch(/node scripts\/smoke-bun-binary\.mjs dist-bin\/botmux-linux-x64-musl/);
   });
 
@@ -166,7 +159,9 @@ describe('release.yml — the musl legs stay wired into the publish chain', () =
     // an alpine IMAGE reference, not a bare /musl/ which the target name satisfies.
     const job = RELEASE_CODE.slice(RELEASE_CODE.indexOf('bun-binaries-musl:'));
     expect(job).toMatch(/(?:container:\s*|docker run[\s\S]{0,400}?)[\w./:-]*alpine/);
-    expect(job).toMatch(/readelf[\s\S]*libc/);
+    // Same static asset on both libc variants; the complete binary then runs
+    // the shared Bun.Terminal + embedded-hc smoke in each musl environment.
+    expect(RELEASE_CODE).toContain('__hc-smoke');
   });
 
   it('REGRESSION PIN: musl legs carry no job-level container (arm64 breaks in one)', () => {

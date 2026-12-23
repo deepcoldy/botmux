@@ -21,6 +21,13 @@ import { extractLarkBusinessCode, LARK_CODE_FORWARD_RESTRICTED } from './lark-er
 import { buildOncallGroupColumn } from './oncall-card-actions.js';
 import { attachOncallGroupButton, type OncallCardContext } from './oncall-card-button.js';
 import { assertPrivateOncallCardAccess, oncallCardUnchangeable } from './oncall-context.js';
+import { getSession } from '../../services/session-store.js';
+import { replyFooterHomeAnchorForRecord, stripReplyFooterSessionNameForRecord } from './reply-footer-home.js';
+
+function sessionRowForFooter(sessionId: string | undefined) {
+  if (!sessionId) return undefined;
+  try { return getSession(sessionId); } catch { return undefined; }
+}
 
 /** Feedback readback drops button behaviors. Rebuild from current persisted
  * session state, including cards from earlier turns. */
@@ -92,6 +99,7 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
     try {
       if (key && record?.messageId === carrier.messageId) {
         const { buildTurnReplyCard, replyCardPresentation } = await import('./turn-reply-card.js');
+        const footerHomeAnchor = replyFooterHomeAnchorForRecord(record, sessionRowForFooter(record.sessionId));
         await cards.update(key, { kind: 'refresh' }, {
           beforeEffect: () => {
             options.beforeWrite?.();
@@ -99,18 +107,24 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
             if (current?.chatId !== carrier.chatId || current.questionId !== carrier.questionId) throw new Error('Reply card question changed');
           },
           send: async () => { throw new Error('An Oncall refresh cannot create a reply card'); },
-          patch,
+          patch: (id, card) => patch(id, stripReplyFooterSessionNameForRecord(record, footerHomeAnchor, card)),
           isWithdrawn: () => false,
           render: state => compose(buildTurnReplyCard(state, { ...replyCardPresentation(getBot(carrier.appId).config, carrier.chatId), canStop: false })),
         });
       } else if (carrier.cardJson) {
-        // Legacy cards do not have the turn store's serialized render-and-patch.
+        // Legacy cards have no unified store record. Trust only the actual
+        // delivery target captured with the source; rootId/sessionAnchorId is a
+        // prepared anchor, and sources persisted without that proof fail closed.
         const raw = carrier.cardJson;
+        const legacyRecord = { chatId: carrier.chatId, sessionId: carrier.sessionId, rootId: carrier.rootId,
+          messageId: carrier.messageId, deliveredTarget: carrier.deliveredTarget };
+        const footerHomeAnchor = replyFooterHomeAnchorForRecord(legacyRecord, sessionRowForFooter(carrier.sessionId));
         const cardKey = createHash('sha256').update(JSON.stringify([carrier.appId, carrier.messageId])).digest('hex');
         const lock = join(config.session.dataDir, 'oncall-groups', `card-${cardKey}`);
         await withFileLock(lock, async () => {
           options.beforeWrite?.();
-          await patch(carrier.messageId, compose(raw));
+          const card = stripReplyFooterSessionNameForRecord(legacyRecord, footerHomeAnchor, compose(raw));
+          await patch(carrier.messageId, card);
         });
       }
     } catch (error) {

@@ -205,7 +205,7 @@ setInterval(() => {
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     turnId: 'turn-idle-init',
     larkAppId: 'app_turn_idle',

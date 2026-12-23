@@ -953,7 +953,7 @@ describe('bot-config store', () => {
   });
 
   it.each([undefined, 'reject', 'trusted-egress'])('network policy with proxyMode %s persists atomically; clear restores legacy network', async proxyMode => {
-    const { registry, store } = await loaded({ sandbox: true, backendType: 'pty', sandboxNetwork: false });
+    const { registry, store } = await loaded({ sandbox: true, backendType: 'tmux', sandboxNetwork: false });
     const spec = store.findConfigField('sandboxNetworkPolicy')!;
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, ...(proxyMode !== undefined ? { proxyMode } : {}) };
     expect(store.coerceConfigValue(spec, JSON.stringify(policy))).toMatchObject({ ok: true, value: policy });
@@ -967,8 +967,8 @@ describe('bot-config store', () => {
     expect((await store.applyConfigField('app_default', spec, policy)).ok).toBe(true);
     expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     expect(registry.getBot('app_default').config.sandboxNetworkPolicy).toEqual(policy);
-    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'tmux')).toMatchObject({ ok: false });
-    expect(readConfig().backendType).toBe('pty');
+    expect(await store.applyConfigField('app_default', store.findConfigField('backendType')!, 'riff')).toMatchObject({ ok: false });
+    expect(readConfig().backendType).toBe('tmux');
     expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
     expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     expect(readConfig().sandboxNetwork).toBe(false);
@@ -976,13 +976,12 @@ describe('bot-config store', () => {
 
   it.runIf(process.platform === 'linux')('judges a network policy on the backend new sessions launch on (daemon default when not overridden)', async () => {
     const policy = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
-    // No override: new sessions run on the daemon default (tmux), where the
-    // worker refuses the policy. Saving must not report success.
+    // No override: new sessions run on the daemon default (tmux), which supports
+    // the controlled oncall launch wrapper just like hc.
     {
       const { store } = await loaded({ sandbox: true });
-      const result = await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy);
-      expect(result).toMatchObject({ ok: false, reason: expect.stringContaining('tmux 后端') });
-      expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
+      expect((await store.applyConfigField('app_default', store.findConfigField('sandboxNetworkPolicy')!, policy)).ok).toBe(true);
+      expect(readConfig().sandboxNetworkPolicy).toEqual(policy);
     }
     process.env.BACKEND_TYPE = 'pty';
     try {
@@ -1005,7 +1004,7 @@ describe('bot-config store', () => {
       expect(readConfig()).not.toHaveProperty('sandboxNetworkPolicy');
     }
     // A local CLI on a daemon whose default backend is remote is paired back
-    // onto pty, so the policy is valid and saving succeeds.
+    // onto the local tmux default, so the policy is valid and saving succeeds.
     process.env.BACKEND_TYPE = 'riff';
     try {
       const { store } = await loaded({ sandbox: true, cliId: 'claude-code' });
@@ -1901,6 +1900,222 @@ describe('bot-config store', () => {
     expect(r3).toEqual({ ok: true, envKeys: [] });
     expect(readConfig().env).toBeUndefined();
     expect(registry.getBot('app_default').config.env).toBeUndefined();
+  });
+
+  it('does not let a stale reasoningEffort post-lock write resurrect after a newer model cleanup', async () => {
+    // P2-1 overlap regression: an older reasoningEffort write whose post-lock
+    // continuation is delayed until after a newer model switch has cleared the
+    // disk effort must not assign the stale level back into live memory. The
+    // memory publication is owned by onCommitted in commit order.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'low' });
+    const appId = 'app_default';
+    const effortSpec = store.findConfigField('reasoningEffort')!;
+    const modelSpec = store.findConfigField('model')!;
+
+    // `node:fs` 的 promises 对象与 file-lock 使用的 node:fs/promises 是同一实现，
+    // 且作为 CJS 互操作对象其属性可被 spy 替换（ESM 命名空间本身不可配置）。
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseOldRelease: () => void = () => {};
+    const oldReleaseHeld = new Promise<void>(resolve => { releaseOldRelease = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest); // perform the real release so the newer write can acquire
+        await oldReleaseHeld;            // pause the older request's post-lock continuation
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const oldWrite = store.applyConfigField(appId, effortSpec, 'medium');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+
+      const newWrite = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+      expect(newWrite.ok).toBe(true);
+      expect(readConfig().reasoningEffort).toBeUndefined();
+      expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+
+      releaseOldRelease();
+      await oldWrite;
+
+      expect(readConfig().reasoningEffort).toBeUndefined();
+      expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseOldRelease();
+    }
+  });
+
+  it('keeps a restorable legacy effort when rewriting the same Antigravity tier model', async () => {
+    // R2-P2-3: a same-value model/CLI rewrite is not a real switch; the verified
+    // low/medium/high legacy level on a tier id must survive so a later switch to
+    // a base model can restore it.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    const appId = 'app_default';
+    const modelSpec = store.findConfigField('model')!;
+    const cliSpec = store.findConfigField('cli')!;
+
+    const sameModel = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+    expect(sameModel.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+
+    // Re-selecting the same CLI via the cli field must also preserve it.
+    const sameCli = await store.applyConfigField(appId, cliSpec, 'antigravity');
+    expect(sameCli.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+    // Runtime memory stays filtered (tier encodes the level), disk keeps it.
+    expect(registry.getBot(appId).config.reasoningEffort).toBeUndefined();
+  });
+
+  it('treats a case-only Antigravity model rewrite as the same tier and keeps legacy effort', async () => {
+    // R4-P2-2: Antigravity ids match case-insensitively; Gemini-4-Neon-High and
+    // gemini-4-neon-high are the same tier, so the restorable effort must survive.
+    const { store } = await loaded({ cliId: 'antigravity', model: 'Gemini-4-Neon-High', reasoningEffort: 'high' });
+    const modelSpec = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', modelSpec, 'gemini-4-neon-high');
+    expect(r.ok).toBe(true);
+    expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high', reasoningEffort: 'high' });
+  });
+
+  it('purges a permanently illegal Antigravity level on an unchanged base-model rewrite', async () => {
+    const { store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'ultra' });
+    const modelSpec = store.findConfigField('model')!;
+    const r = await store.applyConfigField('app_default', modelSpec, 'gemini-4-neon');
+    expect(r.ok).toBe(true);
+    expect(readConfig().reasoningEffort).toBeUndefined();
+  });
+
+  it('does not let a delayed tier-switch model/effort write overwrite a newer base+high commit', async () => {
+    // R2-P2-1 reverse interleaving: A switches base+high -> tier (clears effort)
+    // and its post-lock continuation is held after the real lock release. B then
+    // switches back to base and C writes high. Releasing A must not roll live
+    // memory back to tier+undefined even though disk is base+high.
+    const { registry, store } = await loaded({ cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' });
+    const appId = 'app_default';
+    const modelSpec = store.findConfigField('model')!;
+    const effortSpec = store.findConfigField('reasoningEffort')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aTier = store.applyConfigField(appId, modelSpec, 'gemini-4-neon-high');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      expect(readConfig()).toMatchObject({ model: 'gemini-4-neon-high' });
+      expect(readConfig().reasoningEffort).toBeUndefined();
+
+      const bBase = await store.applyConfigField(appId, modelSpec, 'gemini-4-neon');
+      expect(bBase.ok).toBe(true);
+      const cHigh = await store.applyConfigField(appId, effortSpec, 'high');
+      expect(cHigh.ok).toBe(true);
+
+      expect(readConfig()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(registry.getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+
+      releaseA();
+      await aTier;
+
+      expect(readConfig()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+      expect(registry.getBot(appId).config).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' });
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
+  it('does not let a delayed modelBackendVariant value write overwrite a newer value commit', async () => {
+    // R3-P2-1 value->value: A writes max and is held after its real lock release;
+    // B writes standard; releasing A must not roll live memory back to max.
+    const { registry, store } = await loaded({ cliId: 'traex', modelBackendVariant: 'standard' });
+    const appId = 'app_default';
+    const variantSpec = store.findConfigField('modelBackendVariant')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aMax = store.applyConfigField(appId, variantSpec, 'max');
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      const bStandard = await store.applyConfigField(appId, variantSpec, 'standard');
+      expect(bStandard.ok).toBe(true);
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+
+      releaseA();
+      await aMax;
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
+  });
+
+  it('does not let a delayed modelBackendVariant clear overwrite a newer value commit', async () => {
+    // R3-P2-1 clear->value: A clears the variant and is held; B writes standard;
+    // releasing A must not clear the newer live value.
+    const { registry, store } = await loaded({ cliId: 'traex', modelBackendVariant: 'standard' });
+    const appId = 'app_default';
+    const variantSpec = store.findConfigField('modelBackendVariant')!;
+
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseA: () => void = () => {};
+    const aReleaseHeld = new Promise<void>(resolve => { releaseA = resolve; });
+    let gateArmed = false;
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest);
+        await aReleaseHeld;
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+
+    try {
+      const aClear = store.applyConfigField(appId, variantSpec, null);
+      await vi.waitFor(() => expect(gateArmed).toBe(true));
+      expect(readConfig().modelBackendVariant).toBeUndefined();
+      const bStandard = await store.applyConfigField(appId, variantSpec, 'standard');
+      expect(bStandard.ok).toBe(true);
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+
+      releaseA();
+      await aClear;
+      expect(readConfig().modelBackendVariant).toBe('standard');
+      expect(registry.getBot(appId).config.modelBackendVariant).toBe('standard');
+    } finally {
+      unlinkSpy.mockRestore();
+      releaseA();
+    }
   });
 
   it('rejects reserved env keys (BOTMUX_*/GROK_HOME/CODEX_HOME) instead of silent drop', async () => {

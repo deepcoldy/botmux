@@ -39,11 +39,15 @@ on:
       - 'scripts/test-process-reaper.mjs'
       - 'scripts/ci-net-retry.mjs'
       - 'scripts/build-bun-binary.mjs'
+      - 'scripts/hc-build-assets.mjs'
       - 'scripts/bun-native-embed-plugin.mjs'
       - 'scripts/check-bun-version.mjs'
       - 'scripts/generate-dashboard-embed.mjs'
       - 'scripts/resolve-canvas-native.mjs'
       - 'src/standalone-entry.ts'
+      - 'src/setup/ensure-hc.ts'
+      - 'src/setup/hc-*'
+      - 'src/core/data-dir.ts'
       - 'src/sandbox-network-runner.ts'
       - 'src/adapters/backend/sandbox.ts'
       - 'src/adapters/backend/mojo-types.ts'
@@ -85,6 +89,7 @@ on:
       - 'src/services/plugin-registry-store.ts'
       - 'src/utils/atomic-write.ts'
       - 'src/utils/child-env.ts'
+      - 'src/utils/pty.ts'
       - 'src/utils/darwin-libproc.ts'
       - 'src/utils/darwin-runtime-directory.ts'
       - 'src/utils/executable.ts'
@@ -112,6 +117,12 @@ on:
       - 'test/unit-global-setup.ts'
       - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
+      - 'test/helpers/dashboard-i18n-register.ts'
+      - 'src/dashboard/web/i18n.ts'
+      - 'src/dashboard/web/i18n-zh.ts'
+      - 'src/dashboard/web/i18n-en.ts'
+      - 'src/dashboard/web/bytedcli-config-messages.ts'
+      - 'src/services/oncall-improvement/cli-diagnostics.ts'
   push:
     branches:
       - master
@@ -128,11 +139,15 @@ on:
       - 'scripts/test-process-reaper.mjs'
       - 'scripts/ci-net-retry.mjs'
       - 'scripts/build-bun-binary.mjs'
+      - 'scripts/hc-build-assets.mjs'
       - 'scripts/bun-native-embed-plugin.mjs'
       - 'scripts/check-bun-version.mjs'
       - 'scripts/generate-dashboard-embed.mjs'
       - 'scripts/resolve-canvas-native.mjs'
       - 'src/standalone-entry.ts'
+      - 'src/setup/ensure-hc.ts'
+      - 'src/setup/hc-*'
+      - 'src/core/data-dir.ts'
       - 'src/sandbox-network-runner.ts'
       - 'src/adapters/backend/sandbox.ts'
       - 'src/adapters/backend/mojo-types.ts'
@@ -174,6 +189,7 @@ on:
       - 'src/services/plugin-registry-store.ts'
       - 'src/utils/atomic-write.ts'
       - 'src/utils/child-env.ts'
+      - 'src/utils/pty.ts'
       - 'src/utils/darwin-libproc.ts'
       - 'src/utils/darwin-runtime-directory.ts'
       - 'src/utils/executable.ts'
@@ -201,6 +217,12 @@ on:
       - 'test/unit-global-setup.ts'
       - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
+      - 'test/helpers/dashboard-i18n-register.ts'
+      - 'src/dashboard/web/i18n.ts'
+      - 'src/dashboard/web/i18n-zh.ts'
+      - 'src/dashboard/web/i18n-en.ts'
+      - 'src/dashboard/web/bytedcli-config-messages.ts'
+      - 'src/services/oncall-improvement/cli-diagnostics.ts'
 
 permissions:
   contents: read
@@ -249,5 +271,5 @@ jobs:
             ip addr add 10.0.2.3/32 dev lo
             ip -6 addr add 2606:4700::100/128 dev lo nodad
             ip -6 addr add fd55::1/128 dev lo nodad
-            bun run test test/sandbox-network-linux.test.ts
+            bun test test/sandbox-network-linux.test.ts --timeout=30000
           '

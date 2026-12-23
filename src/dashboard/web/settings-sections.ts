@@ -83,6 +83,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: 'settings-personal-substitute', module: 'settings.moduleGeneral', section: 'settings.sectionPersonalSubstitute', fields: [
     'settings.personalSubstituteEnabled',
     'settings.personalSubstituteTarget',
+    'settings.personalSubstituteTransportGroup',
     'settings.personalSubstituteChatScope',
     'settings.personalSubstituteTriggerPrefixes',
     'settings.personalSubstituteDutyEnabled',

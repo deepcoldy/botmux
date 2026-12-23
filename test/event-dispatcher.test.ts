@@ -82,7 +82,7 @@ vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
   return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, claimDropNotice: breakerAdmit.notice, humanMessage: vi.fn() }) } };
 });
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -3917,6 +3917,87 @@ describe('Lark event dispatcher — durable primary processor', () => {
       expect(handlers.handleCardAction).not.toHaveBeenCalled();
       expect(enqueuePrimary).not.toHaveBeenCalled();
       expect(pendingPrimaryControlCard).toHaveBeenCalledWith(enqueued.data);
+      runtime.close();
+    },
+  );
+
+  it.each([{ confirm_busy: '1' }, { busy_close_cancel: '1' }])(
+    'keeps busy-close confirm/cancel on the authorized durable control lane: %j',
+    async marker => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const handlers = makeHandlers();
+      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+      const authorizePrimaryControl = vi.fn(() => true);
+      const runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl,
+          authorizePrimaryControl,
+        },
+      );
+      runtime.connect();
+      const value = {
+        action: 'close',
+        session_id: 'session-primary',
+        root_id: 'om_primary_root',
+        ...marker,
+      };
+      const result = await capturedHandlers['card.action.trigger']({
+        event_id: `evt_${Object.keys(marker)[0]}`,
+        action: { value },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_primary_lifecycle' },
+      });
+
+      expect(result).toMatchObject({ toast: { type: 'info' } });
+      expect(authorizePrimaryControl).toHaveBeenCalledOnce();
+      expect(enqueuePrimaryControl).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ action: expect.objectContaining({ value }) }),
+      }));
+      expect(handlers.handleCardAction).not.toHaveBeenCalled();
+      runtime.close();
+    },
+  );
+
+  it.each(['confirm_busy', 'busy_close_cancel'])(
+    'keeps an operator-only busy-close %s callback on the private card handler',
+    async marker => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      const handlers = makeHandlers();
+      const enqueuePrimaryControl = vi.fn(async () => ({ kind: 'inserted' as const }));
+      const runtime = createLarkEventDispatcherRuntime(
+        MY_APP_ID,
+        'secret',
+        handlers,
+        'feishu',
+        undefined,
+        {
+          enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+          enqueuePrimaryControl,
+          authorizePrimaryControl: () => true,
+        },
+      );
+      runtime.connect();
+      await capturedHandlers['card.action.trigger']({
+        event_id: `evt_private_${marker}`,
+        action: { value: {
+          action: 'close',
+          session_id: 'session-primary',
+          root_id: 'om_primary_root',
+          visibility: 'private',
+          [marker]: '1',
+        } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_private_confirm' },
+      });
+
+      await vi.waitFor(() => expect(handlers.handleCardAction).toHaveBeenCalledOnce());
+      expect(enqueuePrimaryControl).not.toHaveBeenCalled();
       runtime.close();
     },
   );
@@ -9537,7 +9618,12 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         promptText: 'please answer',
         customPrompt: 'Answer briefly',
         personalSubstitute: true,
-        ownerPolicy: { personal: true, ownerSendSignature: '— personal' },
+        ownerPolicy: {
+          personal: true,
+          transport: 'plugin',
+          personalOwner: { openId: 'ou_sub' },
+          ownerSendSignature: '— personal',
+        },
       }),
     }));
   });
@@ -9760,6 +9846,76 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
       substituteTrigger: undefined,
     }));
+  });
+
+  it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform',
+    };
+    const ordinary = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', content: JSON.stringify({ text: 'hello' }) });
+    await capturedHandlers['im.message.receive_v1'](ordinary);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(ordinary, expect.objectContaining({ substituteTrigger: undefined }));
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    handlers.handleNewTopic.mockClear();
+    const explicit = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm',
+      content: JSON.stringify({ text: '/ai hello again' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](explicit);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+      MY_APP_ID, 'om_platform_dm', expect.stringContaining('暂不支持个人私聊'),
+    ]);
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, keywords: undefined },
+    { label: 'keyword miss', paused: false, keywords: ['urgent'] },
+  ])('personalSubstitute platform: denied explicit P2P stays out of ordinary Bot execution after $label', async ({ paused, keywords }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.paused = paused;
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, dmRequirePrefix: true, transport: 'platform', ...(keywords ? { keywords } : {}),
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: `om_platform_denied_${paused}`,
+      content: JSON.stringify({ text: '/ai ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledOnce();
+    expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
+  });
+
+  it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: false, dmRequirePrefix: true, transport: 'platform',
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId: 'om_platform_dm_disabled',
+      content: JSON.stringify({ text: '/ai ordinary bot question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    // With DM substitution off the explicit-prefix DM must fall through to the
+    // Bot's own private-chat route instead of being consumed by the unsupported
+    // platform-P2P notice.
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic.mock.calls[0][0]).toBe(event);
+    const noticeCalls = mockReplyMessage.mock.calls.filter(call => String(call[2] ?? '').includes('暂不支持个人私聊'));
+    expect(noticeCalls).toHaveLength(0);
   });
 
   for (const chatMode of ['group', 'topic'] as const) {
@@ -16053,10 +16209,14 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   });
 
   it('为慢插件先 ACK 再更新原卡片', async () => {
+    // Leave a full second between the explicit ACK cutoff and the plugin
+    // response. The old 2500/2700ms pair could invert under full-suite load,
+    // producing the normal fast-card empty ACK instead of the timeout toast.
+    setupBotState({ cardActionAckTimeoutMs: 500 });
     const token = 'slow-fixture-token';
     const logPath = `/tmp/botmux-card-action-slow-${process.pid}-${Date.now()}.ndjson`;
     const child = spawnTsScript(resolve('test/fixtures/plugin-card-action-service.ts'), [
-      '0', '/botmux/card-actions/v1', token, 'card', logPath, '2700',
+      '0', '/botmux/card-actions/v1', token, 'card', logPath, '1500',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     try {
       const port = await new Promise<number>((resolvePort, reject) => {

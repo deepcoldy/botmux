@@ -196,6 +196,7 @@ console.log(JSON.stringify({
     const run = runInPrivateMountNs(`${PRELUDE}
 import { SCRATCH_SUBMOUNT_OVERLAY_LIMIT } from './src/adapters/backend/scratch-sandbox.js';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
+import { privateNamespaceTmuxEnv, settlePrivateNamespaceTmux } from './test/helpers/private-namespace-tmux.js';
 const base = ${JSON.stringify(base)};
 for (let i = 0; i < SCRATCH_SUBMOUNT_OVERLAY_LIMIT + 6; i++) tmpfs(join(base, 'many', 'm' + String(i).padStart(3, '0')));
 const work = join(base, 'work');
@@ -217,8 +218,11 @@ writeFileSync(cli, "#!/usr/bin/env node\\nconst fs = require('fs');\\nif (proces
   + "setInterval(() => {}, 1000);\\n", { mode: 0o755 });
 const messages = [];
 let logs = '';
+const { tmuxRoot, env: workerEnv } = privateNamespaceTmuxEnv(base, {
+  ...process.env, HOME: join(base, 'home'), SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1',
+});
 const worker = spawnNodeTsScript('src/worker.ts', [], {
-  env: { ...process.env, HOME: join(base, 'home'), SESSION_DATA_DIR: dataDir, BOTMUX_SANDBOX: 'scratch', BOTMUX_NO_CLAIM: '1' },
+  env: workerEnv,
   stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
 });
 worker.on('message', m => messages.push(m));
@@ -230,7 +234,7 @@ const waitFor = async (pred, ms) => {
   return pred();
 };
 worker.send({ type: 'init', sessionId: 'overflow-notice', chatId: 'oc_fixture', rootMessageId: 'om_fixture', workingDir: work,
-  cliId: 'claude-code', cliPathOverride: cli, backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret' });
+  cliId: 'claude-code', cliPathOverride: cli, backendType: 'tmux', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret' });
 const ready = await waitFor(() => messages.some(m => m.type === 'ready' || m.type === 'error'), 45_000);
 const tree = join(dataDir, 'sandboxes', 'overflow-notice');
 const readJson = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
@@ -254,6 +258,7 @@ const second = await generation(first.meta?.createdAt);
 const restarted = !!second.report;
 await new Promise(r => setTimeout(r, 500));
 worker.kill('SIGKILL');
+settlePrivateNamespaceTmux(tmuxRoot, base, workerEnv);
 console.log(JSON.stringify({
   ready, restarted,
   errors: messages.filter(m => m.type === 'error').map(m => m.message),

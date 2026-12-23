@@ -373,7 +373,7 @@ export interface SessionRowFilters {
 export function filterSessionRows<T extends Record<string, any>>(
   rows: readonly T[],
   filters: SessionRowFilters,
-  options: { keepClosed: boolean },
+  options: { keepClosed: boolean; contentMatches?: { has(sessionId: string): boolean } },
 ): T[] {
   const q = filters.q.trim().toLowerCase();
   const scope = resolveSessionScope(filters.scope, options.keepClosed);
@@ -387,7 +387,7 @@ export function filterSessionRows<T extends Record<string, any>>(
     else if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
     if (filters.bot && providerBotKey(s) !== filters.bot) return false;
     if (filters.chat && String(s.chatId ?? '') !== filters.chat) return false;
-    if (q && !sessionSearchText(s).includes(q)) return false;
+    if (q && !sessionSearchText(s).includes(q) && !options.contentMatches?.has(String(s.sessionId))) return false;
     return true;
   });
 }

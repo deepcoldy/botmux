@@ -14,6 +14,8 @@ import type {
   DashboardGlobalConfig,
   GlobalConfig,
   MaintenanceConfig,
+  CodexNotifierGlobalConfig,
+  HostOverloadAlertGlobalConfig,
 } from '../global-config.js';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -33,12 +35,10 @@ import {
   mergeDashboardConfig,
   mergeGlobalConfig,
   mergeMaintenanceConfig,
+  normalizeGlobalConfig,
   parseMaintenancePatch,
   readGlobalConfig,
   setGlobalLocale,
-  writeCodexNotifierConfig,
-  writeHostOverloadAlertConfig,
-  writePersonalSubstituteConfig,
   writeScheduleBotGrantConfig,
   writeGlobalTaskRoutingConfig,
   patchGlobalTaskRoutingConfig,
@@ -49,6 +49,7 @@ import {
   SESSION_CLEANUP_MIN_INTERVAL_MINUTES,
   type SessionCleanupGlobalConfig,
   type SessionCleanupHours,
+  updateGlobalConfigBlock,
 } from '../global-config.js';
 import {
   BOT_LOOP_BREAKER_LIMIT_MAX,
@@ -69,7 +70,12 @@ import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
-import { normalizePersonalSubstituteConfig } from '../core/personal-substitute-config.js';
+import {
+  normalizePersonalSubstituteConfig,
+  PERSONAL_SUBSTITUTE_CONFIG_KEYS,
+  type PersonalSubstituteGlobalConfig,
+} from '../core/personal-substitute-config.js';
+import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 /**
  * Snapshot returned by `resolveDashboardSettings` — mirrors the existing
@@ -266,12 +272,16 @@ export interface SettingsWriteApplierDeps {
   /** Atomic write of global-level fields (repoPickerMode / scheduleTimeZone / …).
    *  Mirrors the real `mergeGlobalConfig`: a `null` value deletes that key. */
   mergeGlobalConfig: (patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>) => void;
-  /** Replace known notifier fields while preserving future sibling keys on disk. */
-  writeCodexNotifierConfig: (config: import('../global-config.js').CodexNotifierGlobalConfig) => void;
-  /** Replace known host-overload-alert fields while preserving future sibling keys. */
-  writeHostOverloadAlertConfig: (config: import('../global-config.js').HostOverloadAlertGlobalConfig) => void;
-  /** Replace known personal-substitute fields while preserving future keys. */
-  writePersonalSubstituteConfig: (config: import('../global-config.js').PersonalSubstituteGlobalConfig) => void;
+  /** Locked read-latest → mutate one block → atomic write (#5997). Used for
+   *  partial block merges so concurrent edits to sibling subfields survive.
+   *  Pass `readNormalized` to compose from the normalized projection (matching
+   *  the legacy `readGlobalConfig()` source) so invalid hand-edited fields the
+   *  normalizer drops are not carried into the write. */
+  updateGlobalConfigBlock: <K extends keyof GlobalConfig>(
+    key: K,
+    update: (current: unknown) => GlobalConfig[K] | null | undefined,
+    options?: { readNormalized?: boolean },
+  ) => GlobalConfig[K] | undefined;
   /** Write the bot-grant entry; defaults are removed, other scheduleDelegation keys kept. */
   writeScheduleBotGrantConfig: (patch: Parameters<typeof writeScheduleBotGrantConfig>[0]) => void;
   /** Validate and write the machine-wide task-routing block (null clears it). */
@@ -315,6 +325,10 @@ export interface SettingsWriteApplierDeps {
     appId: string,
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Live fail-closed probe used only when enabling the central platform transport. */
+  validatePersonalSubstitutePlatform?: (
+    config: import('../global-config.js').PersonalSubstituteGlobalConfig,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   /** Reconcile the stable core Hook command before enabling notification. */
   installCodexNotifierHook?: () => void;
   /** locked_only currently depends on macOS IORegistry. */
@@ -338,9 +352,7 @@ export function defaultSettingsWriteApplierDeps(
     readGlobalConfig,
     mergeDashboardConfig,
     mergeGlobalConfig,
-    writeCodexNotifierConfig,
-    writeHostOverloadAlertConfig,
-    writePersonalSubstituteConfig,
+    updateGlobalConfigBlock,
     writeScheduleBotGrantConfig,
     writeGlobalTaskRoutingConfig,
     patchGlobalTaskRoutingConfig,
@@ -409,6 +421,7 @@ export type ApplySettingsWriteError =
   | 'codexNotifier_target_owner_missing'
   | 'codexNotifier_platform_unsupported'
   | 'codexNotifier_hook_install_failed'
+  | 'codexNotifier_config_changed'
   | 'codexNotifier_mixed_patch_unsupported'
   | 'invalid_hostOverloadAlert'
   | 'invalid_hostOverloadAlert_enabled'
@@ -420,6 +433,8 @@ export type ApplySettingsWriteError =
   | 'hostOverloadAlert_target_apiOnly'
   | 'hostOverloadAlert_target_owner_missing'
   | 'hostOverloadAlert_target_offline'
+  | 'hostOverloadAlert_config_changed'
+  | 'hostOverloadAlert_mixed_patch_unsupported'
   | 'invalid_noVisibleOutputHint'
   | 'invalid_crossPrincipalInterruption'
   | 'invalid_scheduleBotGrants'
@@ -555,6 +570,79 @@ function isWritableDirectory(path: string): boolean {
   }
 }
 
+type BlockValidation<T> = (candidate: T) => Promise<
+  { ok: true } | { ok: false; error: ApplySettingsWriteError }
+>;
+
+interface ValidatedBlockChange<T> {
+  /** Fully normalized candidate that has passed the current validation round. */
+  candidate: T;
+  /** Apply only this request's explicit operations to a freshly read raw block. */
+  apply: (current: unknown) => Record<string, unknown>;
+  revalidate: BlockValidation<T>;
+}
+
+/** The locked composition observed a different candidate. Carry that latest
+ * candidate out of the synchronous lock so the original async validators can
+ * run against it before the next write attempt; never write the stale one. */
+class ConfigCandidateChanged<T> extends Error {
+  constructor(readonly candidate: T) {
+    super('settings_config_candidate_changed');
+  }
+}
+
+class SettingsWriteFailure extends Error {
+  constructor(readonly reason: ApplySettingsWriteError) {
+    super(reason);
+  }
+}
+
+function mutableConfigBlock(current: unknown): Record<string, unknown> {
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? { ...(current as Record<string, unknown>) }
+    : {};
+}
+
+/** Persist the normalized known fields over the latest raw block, preserving
+ * unknown/future keys but never copying stale known fields from the request. */
+function replaceKnownBlock<T extends object>(
+  current: unknown,
+  knownKeys: readonly string[],
+  normalized: T,
+): T {
+  const next = mutableConfigBlock(current);
+  for (const key of knownKeys) delete next[key];
+  return { ...next, ...normalized } as T;
+}
+
+/** Optimistic validation without holding the synchronous file lock across
+ * async bot/platform probes. A concurrent sibling write causes a revalidation
+ * of the NEW combined candidate, so both requests can succeed without losing
+ * either update. Continuous contention fails closed after a bounded number of
+ * rounds instead of writing a candidate that was never validated. */
+async function persistValidatedBlock<T>(
+  change: ValidatedBlockChange<T>,
+  persist: (expected: T) => void,
+  changedError: ApplySettingsWriteError,
+): Promise<{ ok: true } | { ok: false; error: ApplySettingsWriteError }> {
+  let expected = change.candidate;
+  const maxRevalidations = 3;
+  for (let round = 0; ; round += 1) {
+    try {
+      persist(expected);
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof SettingsWriteFailure) return { ok: false, error: error.reason };
+      if (!(error instanceof ConfigCandidateChanged)) throw error;
+      if (round >= maxRevalidations) return { ok: false, error: changedError };
+      const candidate = error.candidate as T;
+      const validation = await change.revalidate(candidate);
+      if (!validation.ok) return validation;
+      expected = candidate;
+    }
+  }
+}
+
 export async function applySettingsWrite(
   body: unknown,
   deps: SettingsWriteApplierDeps,
@@ -571,6 +659,23 @@ export async function applySettingsWrite(
     && Object.keys(obj).some(key => key !== 'codexNotifier')
   ) {
     return { ok: false, error: 'codexNotifier_mixed_patch_unsupported' };
+  }
+  // These blocks may need another async validation round after locked
+  // composition. Keep them single-block requests: returning that late failure
+  // after an unrelated section committed would falsely report the whole PUT as
+  // unsuccessful. Reject before any section can persist (no rollback of a
+  // concurrent sibling save is ever attempted).
+  if (
+    Object.hasOwn(obj, 'hostOverloadAlert')
+    && Object.keys(obj).some(key => key !== 'hostOverloadAlert')
+  ) {
+    return { ok: false, error: 'hostOverloadAlert_mixed_patch_unsupported' };
+  }
+  if (
+    Object.hasOwn(obj, 'personalSubstitute')
+    && Object.keys(obj).some(key => key !== 'personalSubstitute')
+  ) {
+    return { ok: false, error: 'personalSubstitute_mixed_patch_unsupported' };
   }
 
   let groupNamePrefixPatch: string | null | undefined;
@@ -814,155 +919,183 @@ export async function applySettingsWrite(
     patch.crossPrincipalInterruption = obj.crossPrincipalInterruption;
   }
 
-  let codexNotifierPatch: import('../global-config.js').CodexNotifierGlobalConfig | undefined;
+  let codexNotifierChange: ValidatedBlockChange<CodexNotifierGlobalConfig> | undefined;
   if ('codexNotifier' in obj) {
     const raw = obj.codexNotifier;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_codexNotifier' };
     }
     const incoming = raw as Record<string, unknown>;
-    const next = { ...(deps.readGlobalConfig().codexNotifier ?? {}) };
-    if ('enabled' in incoming) {
-      if (typeof incoming.enabled !== 'boolean') {
-        return { ok: false, error: 'invalid_codexNotifier_enabled' };
-      }
-      next.enabled = incoming.enabled;
+    if ('enabled' in incoming && typeof incoming.enabled !== 'boolean') {
+      return { ok: false, error: 'invalid_codexNotifier_enabled' };
     }
-    if ('targetBotAppId' in incoming) {
-      if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') {
-        delete next.targetBotAppId;
-      } else if (typeof incoming.targetBotAppId === 'string' && incoming.targetBotAppId.trim()) {
-        next.targetBotAppId = incoming.targetBotAppId.trim();
-      } else {
-        return { ok: false, error: 'invalid_codexNotifier_targetBotAppId' };
-      }
+    if ('targetBotAppId' in incoming
+      && incoming.targetBotAppId !== null
+      && incoming.targetBotAppId !== ''
+      && !(typeof incoming.targetBotAppId === 'string' && incoming.targetBotAppId.trim())) {
+      return { ok: false, error: 'invalid_codexNotifier_targetBotAppId' };
     }
-    if ('notifyWhen' in incoming) {
-      if (incoming.notifyWhen !== 'locked_only' && incoming.notifyWhen !== 'always') {
-        return { ok: false, error: 'invalid_codexNotifier_notifyWhen' };
-      }
-      next.notifyWhen = incoming.notifyWhen;
+    if ('notifyWhen' in incoming && incoming.notifyWhen !== 'locked_only' && incoming.notifyWhen !== 'always') {
+      return { ok: false, error: 'invalid_codexNotifier_notifyWhen' };
     }
     if (!('enabled' in incoming) && !('targetBotAppId' in incoming) && !('notifyWhen' in incoming)) {
       return { ok: false, error: 'invalid_codexNotifier' };
     }
-    const shouldValidateCodexNotifierTarget = 'targetBotAppId' in incoming
-      || ('enabled' in incoming && incoming.enabled === true);
-    if (next.targetBotAppId && shouldValidateCodexNotifierTarget && deps.validateCodexNotifierTargetBotAppId) {
-      const validation = await deps.validateCodexNotifierTargetBotAppId(next.targetBotAppId, {
-        requireReady: next.enabled === true,
-      });
-      if (!validation.ok) return { ok: false, error: validation.error || 'codexNotifier_target_unknown' };
-    }
-    if (next.enabled === true) {
-      if (!next.targetBotAppId) return { ok: false, error: 'codexNotifier_target_required' };
-      const notifyWhen = next.notifyWhen === 'always' ? 'always' : 'locked_only';
-      if (notifyWhen === 'locked_only' && deps.isCodexNotifierPlatformSupported?.() === false) {
-        return { ok: false, error: 'codexNotifier_platform_unsupported' };
+    // Reuse the request's explicit operations for the preview and the locked
+    // write. The pre-await preview is never itself handed to a full-block writer.
+    const apply = (current: unknown): Record<string, unknown> => {
+      const next = mutableConfigBlock(current);
+      if ('enabled' in incoming) next.enabled = incoming.enabled as boolean;
+      if ('targetBotAppId' in incoming) {
+        if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete next.targetBotAppId;
+        else next.targetBotAppId = (incoming.targetBotAppId as string).trim();
       }
-    }
-    codexNotifierPatch = next;
+      if ('notifyWhen' in incoming) next.notifyWhen = incoming.notifyWhen as 'locked_only' | 'always';
+      return next;
+    };
+    const next = apply(deps.readGlobalConfig().codexNotifier ?? {}) as CodexNotifierGlobalConfig;
+    const shouldValidateTarget = 'targetBotAppId' in incoming
+      || ('enabled' in incoming && incoming.enabled === true);
+    const revalidate: BlockValidation<CodexNotifierGlobalConfig> = async candidate => {
+      if (candidate.targetBotAppId && shouldValidateTarget && deps.validateCodexNotifierTargetBotAppId) {
+        const validation = await deps.validateCodexNotifierTargetBotAppId(candidate.targetBotAppId, {
+          requireReady: candidate.enabled === true,
+        });
+        if (!validation.ok) return { ok: false, error: (validation.error || 'codexNotifier_target_unknown') as ApplySettingsWriteError };
+      }
+      if (candidate.enabled === true) {
+        if (!candidate.targetBotAppId) return { ok: false, error: 'codexNotifier_target_required' };
+        const notifyWhen = candidate.notifyWhen === 'always' ? 'always' : 'locked_only';
+        if (notifyWhen === 'locked_only' && deps.isCodexNotifierPlatformSupported?.() === false) {
+          return { ok: false, error: 'codexNotifier_platform_unsupported' };
+        }
+      }
+      return { ok: true };
+    };
+    const validation = await revalidate(next);
+    if (!validation.ok) return validation;
+    codexNotifierChange = { candidate: next, apply, revalidate };
   }
 
-  let hostOverloadAlertPatch: import('../global-config.js').HostOverloadAlertGlobalConfig | undefined;
+  let hostOverloadAlertChange: ValidatedBlockChange<HostOverloadAlertGlobalConfig> | undefined;
   if ('hostOverloadAlert' in obj) {
     const raw = obj.hostOverloadAlert;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_hostOverloadAlert' };
     }
     const incoming = raw as Record<string, unknown>;
-    const next = { ...(deps.readGlobalConfig().hostOverloadAlert ?? {}) };
-    if ('enabled' in incoming) {
-      if (typeof incoming.enabled !== 'boolean') {
-        return { ok: false, error: 'invalid_hostOverloadAlert_enabled' };
-      }
-      next.enabled = incoming.enabled;
+    if ('enabled' in incoming && typeof incoming.enabled !== 'boolean') {
+      return { ok: false, error: 'invalid_hostOverloadAlert_enabled' };
     }
-    if ('targetBotAppId' in incoming) {
-      if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') {
-        delete next.targetBotAppId;
-      } else if (typeof incoming.targetBotAppId === 'string' && incoming.targetBotAppId.trim()) {
-        next.targetBotAppId = incoming.targetBotAppId.trim();
-      } else {
-        return { ok: false, error: 'invalid_hostOverloadAlert_targetBotAppId' };
-      }
+    if ('targetBotAppId' in incoming
+      && incoming.targetBotAppId !== null
+      && incoming.targetBotAppId !== ''
+      && !(typeof incoming.targetBotAppId === 'string' && incoming.targetBotAppId.trim())) {
+      return { ok: false, error: 'invalid_hostOverloadAlert_targetBotAppId' };
     }
-    if ('enterLoadRatio' in incoming) {
-      if (incoming.enterLoadRatio === null || incoming.enterLoadRatio === undefined) {
-        delete next.enterLoadRatio;
-      } else if (typeof incoming.enterLoadRatio === 'number' && Number.isFinite(incoming.enterLoadRatio) && incoming.enterLoadRatio > 0) {
-        next.enterLoadRatio = incoming.enterLoadRatio;
-      } else {
-        return { ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' };
-      }
+    if ('enterLoadRatio' in incoming
+      && incoming.enterLoadRatio !== null
+      && incoming.enterLoadRatio !== undefined
+      && !(typeof incoming.enterLoadRatio === 'number' && Number.isFinite(incoming.enterLoadRatio) && incoming.enterLoadRatio > 0)) {
+      return { ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' };
     }
-    if ('enterMemUsedFrac' in incoming) {
-      if (incoming.enterMemUsedFrac === null || incoming.enterMemUsedFrac === undefined) {
-        delete next.enterMemUsedFrac;
-      } else if (
-        typeof incoming.enterMemUsedFrac === 'number'
-        && Number.isFinite(incoming.enterMemUsedFrac)
-        && incoming.enterMemUsedFrac > 0
-        && incoming.enterMemUsedFrac <= 1
-      ) {
-        next.enterMemUsedFrac = incoming.enterMemUsedFrac;
-      } else {
-        return { ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' };
-      }
+    if ('enterMemUsedFrac' in incoming
+      && incoming.enterMemUsedFrac !== null
+      && incoming.enterMemUsedFrac !== undefined
+      && !(typeof incoming.enterMemUsedFrac === 'number' && Number.isFinite(incoming.enterMemUsedFrac)
+        && incoming.enterMemUsedFrac > 0 && incoming.enterMemUsedFrac <= 1)) {
+      return { ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' };
     }
     if (!('enabled' in incoming) && !('targetBotAppId' in incoming)
       && !('enterLoadRatio' in incoming) && !('enterMemUsedFrac' in incoming)) {
       return { ok: false, error: 'invalid_hostOverloadAlert' };
     }
+    const apply = (current: unknown): Record<string, unknown> => {
+      const next = mutableConfigBlock(current);
+      if ('enabled' in incoming) next.enabled = incoming.enabled as boolean;
+      if ('targetBotAppId' in incoming) {
+        if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete next.targetBotAppId;
+        else next.targetBotAppId = (incoming.targetBotAppId as string).trim();
+      }
+      for (const key of ['enterLoadRatio', 'enterMemUsedFrac'] as const) {
+        if (!(key in incoming)) continue;
+        if (incoming[key] === null || incoming[key] === undefined) delete next[key];
+        else next[key] = incoming[key] as number;
+      }
+      return next;
+    };
+    const next = apply(deps.readGlobalConfig().hostOverloadAlert ?? {}) as HostOverloadAlertGlobalConfig;
     // Validate the target when it's being set OR when enabling. On enable the
     // target daemon must be online (requireReady) or the alert can't be sent.
     const shouldValidateTarget = 'targetBotAppId' in incoming
       || ('enabled' in incoming && incoming.enabled === true);
-    if (next.targetBotAppId && shouldValidateTarget && deps.validateHostOverloadAlertTargetBotAppId) {
-      const validation = await deps.validateHostOverloadAlertTargetBotAppId(next.targetBotAppId, {
-        requireReady: next.enabled === true,
-      });
-      if (!validation.ok) return { ok: false, error: (validation.error as ApplySettingsWriteError) || 'hostOverloadAlert_target_unknown' };
-    }
-    if (next.enabled === true && !next.targetBotAppId) {
-      return { ok: false, error: 'hostOverloadAlert_target_required' };
-    }
-    hostOverloadAlertPatch = next;
+    const revalidate: BlockValidation<HostOverloadAlertGlobalConfig> = async candidate => {
+      if (candidate.targetBotAppId && shouldValidateTarget && deps.validateHostOverloadAlertTargetBotAppId) {
+        const validation = await deps.validateHostOverloadAlertTargetBotAppId(candidate.targetBotAppId, {
+          requireReady: candidate.enabled === true,
+        });
+        if (!validation.ok) return { ok: false, error: (validation.error as ApplySettingsWriteError) || 'hostOverloadAlert_target_unknown' };
+      }
+      if (candidate.enabled === true && !candidate.targetBotAppId) {
+        return { ok: false, error: 'hostOverloadAlert_target_required' };
+      }
+      return { ok: true };
+    };
+    const validation = await revalidate(next);
+    if (!validation.ok) return validation;
+    hostOverloadAlertChange = { candidate: next, apply, revalidate };
   }
 
-  let personalSubstitutePatch: import('../global-config.js').PersonalSubstituteGlobalConfig | undefined;
+  let personalSubstituteChange: ValidatedBlockChange<PersonalSubstituteGlobalConfig> | undefined;
   if ('personalSubstitute' in obj) {
     const raw = obj.personalSubstitute;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
     const incoming = raw as Record<string, unknown>;
-    const current = deps.readGlobalConfig().personalSubstitute ?? { enabled: false };
-    const merged: Record<string, unknown> = {
-      ...current,
-      ...incoming,
-      enabled: incoming.enabled ?? current.enabled ?? false,
-    };
-    for (const [key, value] of Object.entries(incoming)) {
-      if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
-          || key === 'customPrompt') && value === '')) {
-        delete merged[key];
+    // Preserve the legacy merge/default/delete rules, but reapply them to the
+    // latest raw block in the write lock. Unknown keys from the REQUEST are
+    // still dropped by strict normalization; unknown keys already on disk survive.
+    const apply = (current: unknown): Record<string, unknown> => {
+      const currentBlock = mutableConfigBlock(current);
+      const merged: Record<string, unknown> = {
+        ...currentBlock,
+        ...incoming,
+        enabled: (incoming.enabled as boolean | undefined) ?? currentBlock.enabled ?? false,
+      };
+      for (const [key, value] of Object.entries(incoming)) {
+        if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
+            || key === 'customPrompt') && value === '')) {
+          delete merged[key];
+        }
       }
-    }
-    if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
+      if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
+      return merged;
+    };
+    let candidate: PersonalSubstituteGlobalConfig;
     try {
-      personalSubstitutePatch = normalizePersonalSubstituteConfig(merged, { strict: true })!;
+      candidate = normalizePersonalSubstituteConfig(
+        apply(deps.readGlobalConfig().personalSubstitute ?? { enabled: false }),
+        { strict: true },
+      )!;
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'invalid_personalSubstitute';
       return { ok: false, error: reason as ApplySettingsWriteError };
     }
-    if (personalSubstitutePatch.targetBotAppId && deps.validatePersonalSubstituteTarget) {
-      const validation = await deps.validatePersonalSubstituteTarget(
-        personalSubstitutePatch.targetBotAppId,
-        personalSubstitutePatch,
-      );
-      if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
-    }
+    const revalidate: BlockValidation<PersonalSubstituteGlobalConfig> = async next => {
+      if (next.targetBotAppId && deps.validatePersonalSubstituteTarget) {
+        const validation = await deps.validatePersonalSubstituteTarget(next.targetBotAppId, next);
+        if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
+      }
+      if (deps.validatePersonalSubstitutePlatform) {
+        const validation = await deps.validatePersonalSubstitutePlatform(next);
+        if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };
+      }
+      return { ok: true };
+    };
+    const validation = await revalidate(candidate);
+    if (!validation.ok) return validation;
+    personalSubstituteChange = { candidate, apply, revalidate };
   }
 
   let scheduleBotGrantPatch: Parameters<typeof writeScheduleBotGrantConfig>[0] | undefined;
@@ -1043,21 +1176,28 @@ export async function applySettingsWrite(
     if (hasHandoffIdentity && typeof wf.handoffIdentity !== 'boolean') {
       return { ok: false, error: 'invalid_workflow_handoffIdentity' };
     }
-    // Merge over existing so a future sibling key in the workflow block survives.
-    const next: Record<string, unknown> = { ...(deps.readGlobalConfig().workflow ?? {}) };
-    if (hasEnabled) next.enabled = wf.enabled;
-    if (hasNodeExecutor) {
-      // Only the non-default value is stored: switching back to `ephemeral`
-      // removes the key so an untouched install keeps no trace of it.
-      if (wf.nodeExecutor === 'bot') next.nodeExecutor = 'bot';
-      else delete next.nodeExecutor;
-    }
-    if (hasHandoffIdentity) {
-      // Same rule: off is the default and leaves no key behind.
-      if (wf.handoffIdentity === true) next.handoffIdentity = true;
-      else delete next.handoffIdentity;
-    }
-    deps.mergeGlobalConfig({ workflow: Object.keys(next).length > 0 ? next as GlobalConfig['workflow'] : null });
+    // Merge over the latest on-disk block inside the global lock so a concurrent
+    // edit to another workflow subkey (or a future sibling) cannot be lost (#5997).
+    deps.updateGlobalConfigBlock('workflow', (currentBlock) => {
+      const next: Record<string, unknown> = {
+        ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+          ? currentBlock as Record<string, unknown>
+          : {}),
+      };
+      if (hasEnabled) next.enabled = wf.enabled;
+      if (hasNodeExecutor) {
+        // Only the non-default value is stored: switching back to `ephemeral`
+        // removes the key so an untouched install keeps no trace of it.
+        if (wf.nodeExecutor === 'bot') next.nodeExecutor = 'bot';
+        else delete next.nodeExecutor;
+      }
+      if (hasHandoffIdentity) {
+        // Same rule: off is the default and leaves no key behind.
+        if (wf.handoffIdentity === true) next.handoffIdentity = true;
+        else delete next.handoffIdentity;
+      }
+      return Object.keys(next).length > 0 ? next as GlobalConfig['workflow'] : null;
+    }, { readNormalized: true });
     touched = true;
   }
 
@@ -1067,18 +1207,18 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_sessionCleanup' };
     }
     const sc = raw as Record<string, unknown>;
-    // Merge over the validated existing block so a partial patch (e.g. just the
-    // toggle) keeps the other supported fields.
-    const next: SessionCleanupGlobalConfig = { ...(deps.readGlobalConfig().sessionCleanup ?? {}) };
+    // Validate the incoming patch first (returns the outer error code); the
+    // disk block is read and merged inside the global lock below (#5997).
+    const patch: Partial<SessionCleanupGlobalConfig> = {};
     if ('archiveCodex' in sc) {
       if (typeof sc.archiveCodex !== 'boolean') return { ok: false, error: 'invalid_sessionCleanup_archiveCodex' };
-      next.archiveCodex = sc.archiveCodex;
+      patch.archiveCodex = sc.archiveCodex;
     }
     if ('enabled' in sc) {
       if (typeof sc.enabled !== 'boolean') {
         return { ok: false, error: 'invalid_sessionCleanup_enabled' };
       }
-      next.enabled = sc.enabled;
+      patch.enabled = sc.enabled;
     }
     if ('olderThanHours' in sc) {
       if (
@@ -1087,7 +1227,7 @@ export async function applySettingsWrite(
       ) {
         return { ok: false, error: 'invalid_sessionCleanup_olderThanHours' };
       }
-      next.olderThanHours = sc.olderThanHours as SessionCleanupHours;
+      patch.olderThanHours = sc.olderThanHours as SessionCleanupHours;
     }
     if ('intervalMinutes' in sc) {
       if (
@@ -1097,12 +1237,17 @@ export async function applySettingsWrite(
       ) {
         return { ok: false, error: 'invalid_sessionCleanup_intervalMinutes' };
       }
-      next.intervalMinutes = Math.floor(sc.intervalMinutes);
+      patch.intervalMinutes = Math.floor(sc.intervalMinutes);
     }
-    if (!('archiveCodex' in sc) && !('enabled' in sc) && !('olderThanHours' in sc) && !('intervalMinutes' in sc)) {
+    if (Object.keys(patch).length === 0) {
       return { ok: false, error: 'invalid_sessionCleanup' };
     }
-    deps.mergeGlobalConfig({ sessionCleanup: next });
+    deps.updateGlobalConfigBlock('sessionCleanup', (currentBlock) => ({
+      ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+        ? currentBlock as SessionCleanupGlobalConfig
+        : {}),
+      ...patch,
+    }), { readNormalized: true });
     touched = true;
   }
 
@@ -1118,12 +1263,14 @@ export async function applySettingsWrite(
         return { ok: false, error: 'invalid_botLoopBreaker' };
       }
       const blb = raw as Record<string, unknown>;
-      const next: BotLoopBreakerConfig = { ...(deps.readGlobalConfig().botLoopBreaker ?? {}) };
+      // Validate the patch first; merge over the latest disk block inside the
+      // global lock so a concurrent partial edit keeps both fields (#5997).
+      const patch: Partial<BotLoopBreakerConfig> = {};
       if ('enabled' in blb) {
         if (typeof blb.enabled !== 'boolean') {
           return { ok: false, error: 'invalid_botLoopBreaker_enabled' };
         }
-        next.enabled = blb.enabled;
+        patch.enabled = blb.enabled;
       }
       if ('limit' in blb) {
         if (
@@ -1134,12 +1281,17 @@ export async function applySettingsWrite(
         ) {
           return { ok: false, error: 'invalid_botLoopBreaker_limit' };
         }
-        next.limit = blb.limit;
+        patch.limit = blb.limit;
       }
-      if (!('enabled' in blb) && !('limit' in blb)) {
+      if (Object.keys(patch).length === 0) {
         return { ok: false, error: 'invalid_botLoopBreaker' };
       }
-      deps.mergeGlobalConfig({ botLoopBreaker: next });
+      deps.updateGlobalConfigBlock('botLoopBreaker', (currentBlock) => ({
+        ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+          ? currentBlock as BotLoopBreakerConfig
+          : {}),
+        ...patch,
+      }), { readNormalized: true });
       touched = true;
     }
   }
@@ -1186,17 +1338,18 @@ export async function applySettingsWrite(
     if (typeof multiTopic.enabled !== 'boolean') {
       return { ok: false, error: 'invalid_multiTopic_enabled' };
     }
-    if (multiTopic.taskTreeCard !== undefined && typeof multiTopic.taskTreeCard !== 'boolean') {
+    const multiTopicEnabled = multiTopic.enabled;
+    const taskTreeCard = multiTopic.taskTreeCard;
+    if (taskTreeCard !== undefined && typeof taskTreeCard !== 'boolean') {
       return { ok: false, error: 'invalid_multiTopic_taskTreeCard' };
     }
-    const current = deps.readGlobalConfig().multiTopic ?? {};
-    deps.mergeGlobalConfig({
-      multiTopic: {
-        ...current,
-        enabled: multiTopic.enabled,
-        ...(typeof multiTopic.taskTreeCard === 'boolean' ? { taskTreeCard: multiTopic.taskTreeCard } : {}),
-      },
-    });
+    deps.updateGlobalConfigBlock('multiTopic', (currentBlock) => ({
+      ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+        ? currentBlock as Record<string, unknown>
+        : {}),
+      enabled: multiTopicEnabled,
+      ...(typeof taskTreeCard === 'boolean' ? { taskTreeCard } : {}),
+    }), { readNormalized: true });
     touched = true;
   }
 
@@ -1224,23 +1377,29 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_vcMeetingAgent' };
     }
     const vc = raw as Record<string, unknown>;
-    const currentVcMeetingAgent = deps.readGlobalConfig().vcMeetingAgent ?? {};
-    const next = { ...currentVcMeetingAgent };
-    if ('enabled' in vc) {
-      if (typeof vc.enabled !== 'boolean') {
-        return { ok: false, error: 'invalid_vcMeetingAgent_enabled' };
-      }
-      next.enabled = vc.enabled;
-    }
-    // 全局「会议事件接收 Bot」已退役（daemon 侧 2026-08 起忽略该 pin，见
-    // vcMeetingAgentGlobalListenerAppId）：每个 VC-active 的 bot 处理自己收到的
-    // 会议事件，接不接收改由 bots.json 的 per-bot `vcMeetingAgent.enabled` 控制。
-    // 这里显式擦掉历史残留，避免配置里留一个谁都不读的字段误导人。
-    if (next.listenerBotAppId !== undefined) delete next.listenerBotAppId;
     if (!('enabled' in vc)) {
       return { ok: false, error: 'invalid_vcMeetingAgent_enabled' };
     }
-    deps.mergeGlobalConfig({ vcMeetingAgent: next });
+    if (typeof vc.enabled !== 'boolean') {
+      return { ok: false, error: 'invalid_vcMeetingAgent_enabled' };
+    }
+    // Read-merge-write the block inside the global lock so the form toggle does
+    // not clobber concurrent sibling subfields (e.g. consumerCatalog written
+    // by the shared-catalog path) (#5997).
+    deps.updateGlobalConfigBlock('vcMeetingAgent', (currentBlock) => {
+      const next: Record<string, unknown> = {
+        ...(currentBlock && typeof currentBlock === 'object' && !Array.isArray(currentBlock)
+          ? currentBlock as Record<string, unknown>
+          : {}),
+      };
+      next.enabled = vc.enabled;
+      // 全局「会议事件接收 Bot」已退役（daemon 侧 2026-08 起忽略该 pin，见
+      // vcMeetingAgentGlobalListenerAppId）：每个 VC-active 的 bot 处理自己收到的
+      // 会议事件，接不接收改由 bots.json 的 per-bot `vcMeetingAgent.enabled` 控制。
+      // 这里显式擦掉历史残留，避免配置里留一个谁都不读的字段误导人。
+      delete next.listenerBotAppId;
+      return next;
+    }, { readNormalized: true });
     touched = true;
   }
 
@@ -1393,27 +1552,62 @@ export async function applySettingsWrite(
     touched = true;
   }
 
-  // Hook 是 notifier 唯一的外部副作用；等整份请求完成校验后再安装和持久化，
-  // 避免同一 PUT 的其他字段无效时返回失败却已经开启通知。
-  if (codexNotifierPatch) {
-    if (codexNotifierPatch.enabled === true) {
-      try {
-        deps.installCodexNotifierHook?.();
-      } catch {
-        return { ok: false, error: 'codexNotifier_hook_install_failed' };
-      }
-    }
-    deps.writeCodexNotifierConfig(codexNotifierPatch);
+  if (codexNotifierChange) {
+    const change = codexNotifierChange;
+    const result = await persistValidatedBlock(change, expected => {
+      deps.updateGlobalConfigBlock('codexNotifier', current => {
+        const candidate = normalizeGlobalConfig({ codexNotifier: change.apply(current) }).codexNotifier ?? {};
+        if (canonicalJson(candidate) !== canonicalJson(expected)) throw new ConfigCandidateChanged(candidate);
+        // Install the Hook only after the latest combined candidate has passed
+        // the stability check, immediately before its config write. The updater
+        // throw aborts persistence when installation fails, as before.
+        if (candidate.enabled === true) {
+          try {
+            deps.installCodexNotifierHook?.();
+          } catch {
+            throw new SettingsWriteFailure('codexNotifier_hook_install_failed');
+          }
+        }
+        return replaceKnownBlock(current, ['enabled', 'targetBotAppId', 'notifyWhen'], candidate);
+      });
+    }, 'codexNotifier_config_changed');
+    if (!result.ok) return result;
     touched = true;
   }
 
-  if (hostOverloadAlertPatch) {
-    deps.writeHostOverloadAlertConfig(hostOverloadAlertPatch);
+  if (hostOverloadAlertChange) {
+    const change = hostOverloadAlertChange;
+    const result = await persistValidatedBlock(change, expected => {
+      deps.updateGlobalConfigBlock('hostOverloadAlert', current => {
+        const candidate = normalizeGlobalConfig({ hostOverloadAlert: change.apply(current) }).hostOverloadAlert ?? {};
+        if (canonicalJson(candidate) !== canonicalJson(expected)) throw new ConfigCandidateChanged(candidate);
+        return replaceKnownBlock(
+          current,
+          ['enabled', 'targetBotAppId', 'enterLoadRatio', 'enterMemUsedFrac'],
+          candidate,
+        );
+      });
+    }, 'hostOverloadAlert_config_changed');
+    if (!result.ok) return result;
     touched = true;
   }
 
-  if (personalSubstitutePatch) {
-    deps.writePersonalSubstituteConfig(personalSubstitutePatch);
+  if (personalSubstituteChange) {
+    const change = personalSubstituteChange;
+    const result = await persistValidatedBlock(change, expected => {
+      deps.updateGlobalConfigBlock('personalSubstitute', current => {
+        let candidate: PersonalSubstituteGlobalConfig;
+        try {
+          candidate = normalizePersonalSubstituteConfig(change.apply(current), { strict: true })!;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : 'invalid_personalSubstitute';
+          throw new SettingsWriteFailure(reason as ApplySettingsWriteError);
+        }
+        if (canonicalJson(candidate) !== canonicalJson(expected)) throw new ConfigCandidateChanged(candidate);
+        return replaceKnownBlock(current, PERSONAL_SUBSTITUTE_CONFIG_KEYS, candidate);
+      });
+    }, 'personalSubstitute_config_changed');
+    if (!result.ok) return result;
     touched = true;
   }
 

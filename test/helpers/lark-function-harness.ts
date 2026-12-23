@@ -4,6 +4,7 @@ import ts from 'typescript';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
 import { config } from '../../src/config.js';
 import { prepareLarkMentionContent, prepareLarkMentionNode } from '../../src/im/lark/mention-policy.js';
+import { guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply } from '../../src/im/lark/reply-footer-home.js';
 
 /** Isomorphic twin of client.ts's module-private `protectedFinalReceipt`.
  * A sliced function loses sibling declarations, so reply/send slices resolve
@@ -27,6 +28,10 @@ const HARNESS_MODULE_IMPORTS: Record<string, unknown> = {
   // sliced functions otherwise resolve these free variables to undefined.
   prepareLarkMentionContent,
   prepareLarkMentionNode,
+  // Outbound reply-footer session-name backstop; inert unless a send process registered its session home.
+  guardReplyFooterSessionName,
+  noteReplyFooterHomeMessage,
+  noteReplyFooterHomeReply,
 };
 
 /** Execute a real client function without starting its module dependencies.

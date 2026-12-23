@@ -47,9 +47,9 @@ describe('parseCollabPreflightRequest', () => {
 });
 
 describe('declaresDurableTurnOutputReceipt', () => {
-  it('PTY 家族（缺省/pty）与 tmux 声明能力，其余不声明', () => {
+  it('本地持久后端（tmux/hc）声明能力，其余不声明', () => {
     expect(declaresDurableTurnOutputReceipt(undefined)).toBe(true);
-    expect(declaresDurableTurnOutputReceipt('pty')).toBe(true);
+    expect(declaresDurableTurnOutputReceipt('hc')).toBe(true);
     expect(declaresDurableTurnOutputReceipt('tmux')).toBe(true);
     expect(declaresDurableTurnOutputReceipt('herdr')).toBe(false);
     expect(declaresDurableTurnOutputReceipt('zellij')).toBe(false);

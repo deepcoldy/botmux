@@ -147,7 +147,7 @@ function endOf(record: HcTerminalRecord): HcEnd {
   };
 }
 
-/** PtyBackend's convention: a signal death has no code; anything else has one. */
+/** Terminal exit convention: a signal death has no code; anything else has one. */
 function exitStatus(end: HcEnd | null): { code: number | null; signal: string | null } {
   if (end?.signal != null) return { code: end.exit_code, signal: String(end.signal) };
   return { code: end?.exit_code ?? 1, signal: null };
@@ -358,6 +358,9 @@ export class HcBackend implements SessionBackend {
     this.rows = opts.rows;
     const core = prepareHcSyncCore(this.target, this.env);
     const started = startHcCoreSync(core);
+    // Authoritative fresh creation branch: re-run the worker's strict launch
+    // validation (prediction-based early pass may have been lenient).
+    if (!this._isReattach) opts.validateFreshLaunch?.({ bin, args });
     const record = this._isReattach
       ? this.verifyExistingTerminal(core, opts)
       : this.createTerminal(core, bin, args, opts);

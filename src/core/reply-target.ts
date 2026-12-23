@@ -1,6 +1,6 @@
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import type { DaemonSession } from './types.js';
-import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, Session, TurnParticipant } from '../types.js';
+import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, ReplyTargetsPrunedRecord, Session, TurnParticipant } from '../types.js';
 import { clearStreamingCardPostSlots } from './streaming-card-post-slot.js';
 
 /** Merge participants by open_id, keeping the richest label (a later entry can
@@ -86,8 +86,8 @@ export function buildTurnParticipantsFrom(
 
 export type SessionReplyTarget =
   | { mode: 'plain'; chatId: string }
-  | { mode: 'thread'; rootMessageId: string }
-  | { mode: 'quote'; rootMessageId: string };
+  | { mode: 'thread'; rootMessageId: string; chatId?: string }
+  | { mode: 'quote'; rootMessageId: string; chatId?: string };
 
 /** Stable key for one visible Lark destination. Keep the reply mode in the key:
  * a quoted top-level reply and a reply inside that message's thread share the
@@ -133,27 +133,60 @@ export function resolveInboundReplyTarget(args: {
  * still matches exactly; it never borrows a later turn's sender. */
 export const REPLY_TARGETS_MAX = 32;
 
+/** Bound on the durable per-turn admission map. It only needs to outlive the
+ *  replyTargets eviction window for late terminal receipts; a few hundred small
+ *  entries are negligible. */
+const EVICTED_ADMISSIONS_MAX = 512;
+
+export type PrunedThroughField = string | ReplyTargetsPrunedRecord | undefined;
+
+/** Milliseconds of the high-water mark (`through`) for participant-window logic.
+ *  Accepts the legacy plain-ISO field and the structured prune record. */
+export function parsePrunedThroughMs(field: PrunedThroughField): number {
+  if (!field) return NaN;
+  if (typeof field === 'string') return Date.parse(field);
+  return Date.parse(field.through);
+}
+
+/** Exact admission time of a specific turn from a structured prune record. */
+export function prunedEvictedAdmittedAtMs(field: PrunedThroughField, turnId: string): number | undefined {
+  if (!field || typeof field === 'string') return undefined;
+  const iso = field.evictedAt?.[turnId];
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** Keep only the newest `max` admission entries (ISO timestamps sort lexically). */
+function capEvictedAdmissions(evictedAt: Record<string, string>, max: number): Record<string, string> {
+  const entries = Object.entries(evictedAt);
+  if (entries.length <= max) return evictedAt;
+  entries.sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  return Object.fromEntries(entries.slice(-max));
+}
+
 /** Prune `targets` down to REPLY_TARGETS_MAX oldest-first, IN PLACE, and return
- *  the new prune high-water mark = max(existing watermark, latest `updatedAt`
- *  among the entries actually evicted). Both replyTargets writers
- *  (beginReplyTargetTurn + trigger-final-suppression's inheritTriggerReplyAnchor)
- *  MUST route eviction through here so a pruned sibling can never silently
- *  under-count a turn's participant window — `botmux send` compares the returned
- *  watermark against the turn window to decide incompleteness.
+ *  the structured prune result: `through` is the new high-water mark = max
+ *  (previous watermark, latest evicted `updatedAt`), while `evictedAt` preserves
+ *  the exact admission time of the batch's evicted turns. Both replyTargets
+ *  writers (beginReplyTargetTurn + trigger-final-suppression's
+ *  inheritTriggerReplyAnchor) route eviction through
+ *  {@link commitReplyTargetPrune} so the ISO watermark stays a plain string for
+ *  older readers and the evicted admissions accumulate in a separate field.
  *
  *  `pinnedTurnIds` lists turns whose routing record a LIVE built-in CronCreate
  *  task (or a running background task) still reports into (see
- *  {@link replyTargetPinnedTurnIds}): those entries are
- *  exempt from eviction even past REPLY_TARGETS_MAX, otherwise a task created
- *  in topic A loses its replyTargets record after 32 newer turns and its next
- *  scheduled fire falls back to the group top level — no restart required. */
+ *  {@link replyTargetPinnedTurnIds}): those entries are exempt from eviction even
+ *  past REPLY_TARGETS_MAX, otherwise a task created in topic A loses its
+ *  replyTargets record after 32 newer turns and its next scheduled fire falls
+ *  back to the group top level — no restart required. */
 export function pruneReplyTargets(
   targets: Record<string, ReplyTargetEntry>,
   prevPrunedThrough: string | undefined,
   pinnedTurnIds: ReadonlySet<string> = EMPTY_PINNED_SET,
-): string | undefined {
+): ReplyTargetsPrunedRecord | undefined {
   const keys = Object.keys(targets);
-  if (keys.length <= REPLY_TARGETS_MAX) return prevPrunedThrough;
+  if (keys.length <= REPLY_TARGETS_MAX) return undefined;
   // Pinned entries survive regardless of the bound; only unpinned records are
   // eviction candidates and they are merely brought DOWN to REPLY_TARGETS_MAX
   // (pinned ones are extra slots, so a session with P live cron tasks may hold
@@ -163,13 +196,87 @@ export function pruneReplyTargets(
     .sort((a, b) => (targets[a].updatedAt < targets[b].updatedAt ? -1 : 1));
   const overflow = unpinned.length - REPLY_TARGETS_MAX;
   const evict = overflow > 0 ? unpinned.slice(0, overflow) : [];
-  let watermark = prevPrunedThrough;
+  if (evict.length === 0) return undefined;
+  let through: string | undefined = prevPrunedThrough;
+  const evictedAt: Record<string, string> = {};
   for (const k of evict) {
     const ts = targets[k].updatedAt;
-    if (!watermark || watermark < ts) watermark = ts;
+    if (ts) {
+      // Preserve the exact admission time so a late terminal receipt can bound
+      // its same-position final even after this entry is gone from replyTargets.
+      evictedAt[k] = ts;
+      if (!through || through < ts) through = ts;
+    }
     delete targets[k];
   }
-  return watermark;
+  return { through: through ?? '', evictedAt: capEvictedAdmissions(evictedAt, EVICTED_ADMISSIONS_MAX) };
+}
+
+/** Merge older accumulated admissions with the just-evicted batch. The current
+ *  batch is the set a late terminal receipt is most likely to still need, so it
+ *  is retained in full first; history fills only the remaining slots (newest
+ *  first). Trimming purely by timestamp could drop a freshly evicted old turn. */
+function mergeEvictedAdmissions(
+  history: Record<string, string>,
+  batch: Record<string, string>,
+  max: number,
+): Record<string, string> {
+  const batchKeys = Object.keys(batch);
+  if (batchKeys.length >= max) return capEvictedAdmissions(batch, max);
+  const historyBudget = max - batchKeys.length;
+  const historyEntries = Object.entries(history)
+    .filter(([key]) => !(key in batch))
+    .sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  const keptHistory = Object.fromEntries(historyEntries.slice(-historyBudget));
+  return { ...keptHistory, ...batch };
+}
+
+/** Migrate the brief R3 interim shape (an object stored in the watermark field)
+ *  back to the plain ISO string + separate evicted-at map. Runs on every commit,
+ *  even when nothing is newly evicted, so an upgraded session self-heals. */
+function normalizeLegacyPruneField(
+  session: Pick<Session, 'replyTargetsPrunedThrough' | 'replyTargetsEvictedAt'>,
+): void {
+  const current = session.replyTargetsPrunedThrough as unknown;
+  if (!current || typeof current === 'string') return;
+  const record = current as ReplyTargetsPrunedRecord;
+  if (typeof record.through === 'string') session.replyTargetsPrunedThrough = record.through;
+  if (record.evictedAt && Object.keys(record.evictedAt).length > 0) {
+    session.replyTargetsEvictedAt = {
+      ...(session.replyTargetsEvictedAt ?? {}),
+      ...record.evictedAt,
+    };
+  }
+}
+
+/** Apply a prune to a persisted session: keep `replyTargetsPrunedThrough` as the
+ *  original ISO high-water string (old daemon/CLI readers keep parsing it) and
+ *  accumulate exact evicted admissions in the separate, new optional field. */
+export function commitReplyTargetPrune(
+  session: Pick<Session, 'replyTargetsPrunedThrough' | 'replyTargetsEvictedAt'>,
+  targets: Record<string, ReplyTargetEntry>,
+  pinnedTurnIds: ReadonlySet<string> = EMPTY_PINNED_SET,
+): void {
+  normalizeLegacyPruneField(session);
+  const pruned = pruneReplyTargets(
+    targets,
+    session.replyTargetsPrunedThrough as string | undefined,
+    pinnedTurnIds,
+  );
+  if (pruned) {
+    if (pruned.through) session.replyTargetsPrunedThrough = pruned.through;
+    session.replyTargetsEvictedAt = mergeEvictedAdmissions(
+      session.replyTargetsEvictedAt ?? {},
+      pruned.evictedAt ?? {},
+      EVICTED_ADMISSIONS_MAX,
+    );
+  } else if (session.replyTargetsEvictedAt) {
+    // No new eviction this call, but normalization may have migrated history;
+    // keep the accumulated map bounded.
+    session.replyTargetsEvictedAt = capEvictedAdmissions(
+      session.replyTargetsEvictedAt, EVICTED_ADMISSIONS_MAX,
+    );
+  }
 }
 
 const EMPTY_PINNED_SET: ReadonlySet<string> = new Set();
@@ -596,6 +703,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     turnReplyContexts: ds.session.turnReplyContexts,
     replyTargets: ds.session.replyTargets,
     replyTargetsPrunedThrough: ds.session.replyTargetsPrunedThrough,
+    replyTargetsEvictedAt: ds.session.replyTargetsEvictedAt,
   });
   const prior = pickTurnReplyTarget(ds.session, sourceTurnId);
   const context = frozenReplyContextForTurn(ds, sourceTurnId);
@@ -617,8 +725,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     } : {}),
     updatedAt: new Date().toISOString(),
   } };
-  ds.session.replyTargetsPrunedThrough = pruneReplyTargets(targets,
-    ds.session.replyTargetsPrunedThrough, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
   ds.session.replyTargets = targets;
   return () => { Object.assign(ds.session, previous); };
 }
@@ -710,11 +817,7 @@ export function beginReplyTargetTurn(
     ...(opts?.participantsIncomplete ? { participantsIncomplete: true } : {}),
     ...(opts?.crossChatOrigin ? { crossChatOrigin: opts.crossChatOrigin } : {}),
   };
-  ds.session.replyTargetsPrunedThrough = pruneReplyTargets(
-    targets,
-    ds.session.replyTargetsPrunedThrough,
-    replyTargetPinnedTurnIds(ds),
-  );
+  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
   ds.session.replyTargets = targets;
 
   if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic)) return;
@@ -848,7 +951,7 @@ export function collectTurnWindowParticipants(
   }
   // A prune whose watermark reaches into this window means an evicted sibling
   // could have carried a counterpart we can no longer see → under-count risk.
-  const prunedMs = s.replyTargetsPrunedThrough ? Date.parse(s.replyTargetsPrunedThrough) : NaN;
+  const prunedMs = parsePrunedThroughMs(s.replyTargetsPrunedThrough);
   if (!Number.isNaN(prunedMs) && (Number.isNaN(windowLo) || prunedMs >= windowLo)) incomplete = true;
   return { participants: dedupeParticipants(collected), incomplete };
 }

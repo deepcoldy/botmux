@@ -1001,6 +1001,11 @@ export class ZmxBackend implements SessionBackend {
       this.lastOpts = frozenOpts;
     }
 
+    // Authoritative fresh branch: re-run strict launch validation. ZMX never
+    // downgrades a stale reattach to fresh (it throws above), so this is a true
+    // new process; a prediction-lenient early pass must still be re-checked.
+    if (!this.reattaching) opts.validateFreshLaunch?.({ bin, args });
+
     logger.debug(
       `[zmx:${this.sessionName}] spawn ${this.reattaching ? 'reattach' : 'fresh'} ` +
       `bin=${bin} args=${JSON.stringify(args)} cwd=${opts.cwd}`,
@@ -2550,7 +2555,7 @@ function createZmxLaunchPayload(bin: string, args: string[], opts: SpawnOpts): Z
 
 /**
  * Env for the one-shot client that CREATES a fresh session. Unlike the
- * node-pty backends (which force TERM via `name: 'xterm-256color'`), zmx sets
+ * Bun.Terminal backends (which force TERM via `name: 'xterm-256color'`), zmx sets
  * no TERM of its own: the forkpty child inherits the create client's env
  * verbatim, and the daemon/worker env arrives here with TERM scrubbed at the
  * pm2 boundary (INVOKER_TERMINAL_ENV_KEYS). Left absent, every CLI in the

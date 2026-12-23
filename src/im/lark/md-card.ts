@@ -20,7 +20,7 @@
  */
 
 import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
-import { normalizeReplyConsoleUrl, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -1008,6 +1008,8 @@ export function cardUsageFooterSegment(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+const COMPACT_EFFORT_LABELS: Readonly<Record<string, string>> = { medium: 'med', minimal: 'min' };
+
 /** Format the effort token for the runtime identity segment and apply the
  *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
  *  unmapped model-label branches. The mapped `Name (Effort)` form capitalizes
@@ -1018,9 +1020,12 @@ function runtimeEffortLabel(
   locale: Locale | undefined,
   capitalize: boolean,
   showSource: boolean,
+  abbreviate = false,
 ): string {
-  const compact = compactRuntimeLabel(reasoningEffort, 10);
-  if (!compact) return '';
+  const raw = compactRuntimeLabel(reasoningEffort, 10);
+  if (!raw) return '';
+  // 紧凑页脚只缩写超过 4 个字母的档位（medium → med、minimal → min），其余本来就短，原样保留。
+  const compact = abbreviate ? (COMPACT_EFFORT_LABELS[raw.toLowerCase()] ?? raw) : raw;
   const effort = capitalize
     ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
     : compact;
@@ -1084,7 +1089,7 @@ function strongRuntimeLabel(label: string): string {
 export function cardUsageRuntimeSegment(
   usage: CardUsageSnapshot,
   locale?: Locale,
-  options: { showEffortSource?: boolean } = {},
+  options: { showEffortSource?: boolean; compact?: boolean } = {},
 ): string | null {
   // Strip a leading `provider/` routing prefix (e.g. `model_hub/es1_orange_o48`
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
@@ -1097,7 +1102,7 @@ export function cardUsageRuntimeSegment(
   if (mappedName) {
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
     // The effort-source qualifier is preserved exactly as on the raw-ID path.
-    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false);
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false, options.compact === true);
     return `${strongRuntimeLabel(model)}${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
@@ -1105,7 +1110,7 @@ export function cardUsageRuntimeSegment(
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false);
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false, options.compact === true);
   const tail = [variant, effortLabel].filter(Boolean);
   return `${strongRuntimeLabel(model)}${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
@@ -1257,7 +1262,7 @@ export function buildReplyCardFooter(opts: {
   if (opts.usage) {
     const usageSeg = !policy.usage ? null : cardUsageFooterSegment(opts.usage, opts.locale);
     if (usageSeg) { parts.push(usageSeg); hasUsage = true; }
-    const runtimeSeg = !policy.model ? null : cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource });
+    const runtimeSeg = !policy.model ? null : cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource, compact: policy.compact });
     if (runtimeSeg) { parts.push(runtimeSeg); hasUsage = true; }
   }
   const durationMs = opts.presentation?.timing?.executionDurationMs ?? opts.executionDurationMs;
@@ -1266,7 +1271,7 @@ export function buildReplyCardFooter(opts: {
   const hasWaiting = typeof waitingMs === 'number' && Number.isFinite(waitingMs) && waitingMs >= 0;
   const duration = (ms: number) => policy.compact ? compactReplyDuration(ms) : formatReplyDuration(ms, opts.locale);
   if (hasWaiting && (!policy.compact || waitingMs > 5000)) {
-    parts.push(t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale));
+    parts.push(policy.compact ? `⏳ ${duration(waitingMs)}` : t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale));
   }
   if (hasDuration) {
     parts.push(policy.compact ? `⏱ ${duration(durationMs)}`
@@ -1274,7 +1279,11 @@ export function buildReplyCardFooter(opts: {
         { duration: duration(durationMs) }, opts.locale));
   }
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
-  if (shortSessionId) parts.push(`sid: ${shortSessionId}`);
+  // 有名字只显示名字，没有名字退回短 ID；发出本会话话题时由出口兜底换回短 ID。
+  const sessionSeg = replyFooterSessionSegment(
+    policy.session ? normalizeReplyFooterSessionName(opts.presentation?.sessionName) : undefined,
+    shortSessionId || undefined);
+  if (sessionSeg) parts.push(sessionSeg);
   // 收件人必须排最后，确保 Format A 中的 @ 位于签名标记之后，或独占整段。
   const recipientOpenIds = !policy.recipients ? [] : [...new Set((opts.recipientOpenIds ?? []).filter(Boolean))];
   const hasRecipient = recipientOpenIds.length > 0;
@@ -1298,7 +1307,7 @@ export function buildReplyCardFooter(opts: {
   // repo link as ordinary content, matching the long-standing "brand-only is
   // undecidable, keep it" contract). Any footer carrying usage, timing, or a recipient
   // is still signed.
-  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient || !!shortSessionId;
+  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient || !!sessionSeg;
   let signedContent: string;
   if (!signMarker) {
     signedContent = parts.join(' · '); // brand/console only — no marker
@@ -1306,7 +1315,9 @@ export function buildReplyCardFooter(opts: {
     signedContent = `${parts[0]} ·${REPLY_CARD_FOOTER_MARKER} ${parts.slice(1).join(' · ')}`;
   } else {
     // usage-only / recipient-only (brand disabled) — still marked for parsing.
-    signedContent = `${parts[0]}${REPLY_CARD_FOOTER_MARKER}`;
+    // 只剩会话名一段时，名字右定界符（2 个 U+2063）与签名之间隔一个空格，
+    // 否则连成 6 个，用途标记替换后长度错位、去名后又少 2 个，卡片用途会被认错。
+    signedContent = `${parts[0]}${parts[0] === sessionSeg && hasReplyFooterSessionName(sessionSeg) ? ' ' : ''}${REPLY_CARD_FOOTER_MARKER}`;
   }
   const content = `<font color='grey'>${signedContent}</font>`;
   return {
@@ -1347,7 +1358,7 @@ export function buildReplyCardFooterElements(
       controls.push({ tag: 'markdown', text_size: 'notation', content: `<font color='grey'>${runtime}</font>` });
     }
     const effort = runtimeEffortLabel(opts.usage.reasoningEffort, opts.usage.reasoningEffortSource,
-      opts.locale, false, policy.effortSource);
+      opts.locale, false, policy.effortSource, policy.compact);
     controls.push({
       tag: 'select_static', type: 'text',
       placeholder: { tag: 'plain_text', content: effort || t('card.effort.select', undefined, opts.locale) },

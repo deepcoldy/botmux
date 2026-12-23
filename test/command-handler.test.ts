@@ -43,7 +43,7 @@ import { isSessionGroup } from '../src/services/session-groups-store.js';
 // ─── Mock external modules ──────────────────────────────────────────────────
 
 // Command routing must not load or start a native terminal through transitive imports.
-vi.mock('node-pty', () => ({ spawn: vi.fn(() => { throw new Error('unexpected native terminal spawn'); }) }));
+vi.mock('../src/utils/pty.js', () => ({ spawn: vi.fn(() => { throw new Error('unexpected native terminal spawn'); }) }));
 
 // Mock node builtins that command-handler imports directly
 // Global bot registry as seen via bots-info.json (the deployment-wide source the
@@ -8225,9 +8225,90 @@ describe('handleCommand', () => {
 
       const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
       expect(said).toHaveLength(2);
-      for (const reply of said) expect(reply).toContain('未结算');
+      // /cd 仍走切换工作目录的旧拦截文案；/restart 改为按实际阻塞属主（这里是
+      // queued_todo）给出区分文案，不再统一误称 Codex App 未结算。
+      expect(said[0]).toContain('未结算');
+      expect(said[1]).toContain('排队');
+      expect(said[1]).not.toContain('Codex App');
       expect(requestSessionRestart).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
+    });
+
+    it('words a normal staged repo picker as a repo choice, not a queued todo', async () => {
+      // Production's normal picker path sets pendingRepo and stages the opening
+      // (stagePendingRepoSetup writes both queued=true and pendingRepoSetup).
+      // pendingRepo makes onlyUnstartedOpeningHolds() false, so /restart reaches
+      // the ownership guard instead of the missing-dir /repo interception.
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: true,
+        worker: null,
+        hasHistory: false,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        session: makeSession({
+          queued: true,
+          queuedPrompt: 'first prompt',
+          pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), deps, LARK_APP_ID);
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('仓库选择');
+      expect(said[0]).not.toContain('排队中的待办');
+      expect(requestSessionRestart).not.toHaveBeenCalled();
+    });
+
+    it('does not ask for a repo choice during auto-worktree preparation', async () => {
+      // Auto-worktree staging already chose the repo (mode auto_worktree,
+      // pendingRepo true, worktreeCreating). /restart must not re-request a pick.
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: true,
+        worker: null,
+        hasHistory: false,
+        initialStartPending: false,
+        workingDir: '/tmp',
+        worktreeCreating: true,
+        session: makeSession({
+          queued: true,
+          queuedPrompt: 'first prompt',
+          pendingRepoSetup: { mode: 'auto_worktree', baseDir: '/tmp/proj', turnId: 'turn-1', prompt: 'first prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), deps, LARK_APP_ID);
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).not.toContain('仓库选择');
+      expect(requestSessionRestart).not.toHaveBeenCalled();
+    });
+
+    it('words the promoted pre-ACK window as the pending first message, not a repo pick', async () => {
+      // After queuedForkSnapshot promotion: queued=false, activation head pending,
+      // initialStartPending=true, pendingRepoSetup retained until adapter ACK.
+      vi.mocked(existsSync).mockReturnValue(true);
+      const ds = makeDaemonSession({
+        pendingRepo: true,
+        worker: null,
+        hasHistory: false,
+        initialStartPending: true,
+        workingDir: '/tmp',
+        session: makeSession({
+          queued: false,
+          queuedActivationPending: true,
+          pendingRepoSetup: { mode: 'picker', turnId: 'turn-1', prompt: 'first prompt' },
+        } as any),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/restart', ROOT_ID, makeLarkMessage('/restart'), deps, LARK_APP_ID);
+      const said = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain('首条消息');
+      expect(said[0]).not.toContain('仓库选择');
+      expect(requestSessionRestart).not.toHaveBeenCalled();
     });
 
     it('should prompt to run /repo first when index given but no cached scan', async () => {

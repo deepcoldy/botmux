@@ -121,7 +121,7 @@ function globalLayerWithConflicts(): { layer: EnvLayer; conflicts: string[] } {
 }
 
 export function globalSessionEnvView(opts: SessionEnvViewOptions = {}): SessionEnvScopeView & { scope: 'global' } {
-  const { baseline, redactedHostKeys } = sessionEnvBaseline();
+  const { baseline, redactedHostKeys } = sessionEnvBaseline(undefined, opts.baseEnv);
   const { layer, conflicts } = globalLayerWithConflicts();
   return {
     scope: 'global',
@@ -353,7 +353,7 @@ function isAdoptedSession(ds: DaemonSession): boolean {
 }
 
 function sessionBackendType(ds: DaemonSession): BackendType {
-  return ds.initConfig?.backendType ?? ds.session.backendType ?? 'pty';
+  return ds.initConfig?.backendType ?? ds.session.backendType ?? 'tmux';
 }
 
 /** Sessions of this daemon whose CLI is running now (botmux-launched only). */

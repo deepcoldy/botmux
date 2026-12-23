@@ -387,6 +387,8 @@ import { noteDurableIngressWaiting } from './core/durable-ingress-wait.js';
 import { permanentStartupFailureCloseOperationId } from './core/worker-start-failure.js';
 import { requestDurableSessionControl } from './services/durable-session-control-request.js';
 import { buildSessionControlPendingCard } from './im/lark/session-control-pending-card.js';
+import { buildBusyCloseConfirmCard } from './im/lark/close-busy-confirm.js';
+import { guardCloseEffectWithBusyConfirmation } from './core/session-close-busy-runtime.js';
 import {
   createDurableGroupContextRecallFacade,
   readDurableGroupContextRecalls,
@@ -1088,6 +1090,7 @@ import {
 import {
   runDetachedBotTurnAdmission,
   runDetachedBotTurnMutation,
+  SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
   tryWithBotTurnMutation,
   withBotTurnAdmission,
   withBotTurnMutation,
@@ -1534,6 +1537,7 @@ import { decideDocCommentEdit } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
+import { normalizeBackendType } from './core/backend-type.js';
 import {
   abortRemoteShutdownFleet,
   canAbortVerifiedExitedRemotePreparation,
@@ -2189,7 +2193,6 @@ function vcMeetingBootBackingMissing(sessionId: string, destroy: boolean): boole
   const liveBackend = ds ? getSessionPersistentBackendType(ds) : undefined;
   const persistedSession = ds?.session ?? sessionStore.getSession(sessionId);
   const persistedBackend = liveBackend ?? persistedSession?.backendType;
-  if (persistedBackend === 'pty') return true;
   const backendTypes: readonly PersistentBackendType[] = isSuspendableBackendType(persistedBackend)
     ? [persistedBackend]
     : VC_MEETING_PERSISTENT_BACKENDS.filter(vcMeetingPersistentBackendAvailable);
@@ -2835,9 +2838,9 @@ function createVcMeetingRuntimeLeaseRecovery(deps: VcMeetingRuntimeLeaseRecovery
 export const __testOnly_createVcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery;
 
 function resolveVcMeetingMissingPersistentScope(sessionId: string): VcMeetingRuntimePersistentScope {
-  const backendType = sessionStore.getSession(sessionId)?.backendType;
+  const backendType = normalizeBackendType(sessionStore.getSession(sessionId)?.backendType);
   if (isSuspendableBackendType(backendType)) return backendType;
-  return backendType === 'pty' ? 'none' : 'unknown';
+  return 'unknown';
 }
 
 export const __testOnly_vcMeetingPersistentScope = {
@@ -2857,8 +2860,7 @@ const vcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery({
   resolvePersistentScope(ds) {
     const backendType = getSessionPersistentBackendType(ds);
     if (backendType) return backendType;
-    const explicit = ds.initConfig?.backendType ?? ds.session.backendType;
-    return explicit === 'pty' ? 'none' : 'unknown';
+    return 'unknown';
   },
   resolveMissingPersistentScope: resolveVcMeetingMissingPersistentScope,
   resolvePersistentTarget(sessionId, ds) {
@@ -5351,6 +5353,13 @@ async function prepareSubstituteModeAdmission(
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
+      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== (mode.personalSubstitute.transport ?? 'plugin')) {
+        return 'personal_transport_changed';
+      }
+      if (mode.personalSubstitute.transport === 'platform'
+          && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
+        return 'personal_owner_identity_required';
+      }
       const decision = evaluatePersonalSubstituteGate({
         mode,
         chatType: evidence.chatType,
@@ -5413,6 +5422,13 @@ async function prepareSubstituteModeAdmission(
   }
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
+    ...(mode?.personalSubstitute ? {
+      transport: mode.personalSubstitute.transport ?? 'plugin' as const,
+      personalOwner: {
+        ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
+        ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
+      },
+    } : {}),
     ...(mode?.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
     ...(trigger.personalEvidence?.bridge ? {
       personalBridge: {
@@ -13909,7 +13925,16 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     && (action === 'pause' || action === 'remove' || action === 'done')) || botPolicyTopicManager;
   if (!hostAdmin && !currentHumanAdmin && !currentHumanTalkerOwner && !providerActorAdmin
     && !potentialScheduledSelfManager) {
-    return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_current_human_required' });
+    // Distinguish an authenticated human who lacks operator/creator permission
+    // from a turn with no current human (bot/scheduled turn): returning
+    // `current_human_required` when a human actually spoke misleads both the
+    // agent and the user into thinking the thread lost human binding.
+    return jsonRes(res, 403, {
+      ok: false,
+      error: currentHuman
+        ? 'schedule_mutation_operator_denied'
+        : 'schedule_mutation_current_human_required',
+    });
   }
   if (!authority) return jsonRes(res, 404, { ok: false, error: 'schedule_not_found' });
   if (potentialScheduledSelfManager && action === 'remove' && authority.state === 'revoked') {
@@ -31140,7 +31165,7 @@ function deliverPassthroughToExistingSession(
     // A failed IPC enqueue must not replace the business turn's reply binding.
     // beginReplyTargetTurn replaces its maps rather than mutating the old maps.
     const sessionBindingKeys = ['quoteTargetId', 'quoteTargetSenderOpenId', 'quoteTargetSenderIsBot',
-      'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyThreadAliases',
+      'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyTargetsEvictedAt', 'replyThreadAliases',
       'currentReplyTarget', 'lastCallerOpenId'];
     const savedBinding = [
       ...sessionBindingKeys.map(key => ({ target: ds.session, key, descriptor: Object.getOwnPropertyDescriptor(ds.session, key) })),
@@ -44109,6 +44134,22 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               ds,
               ds.session.suspendedColdResume ? 'idle' : undefined,
             ),
+            guardCloseEffect: (sessionId, effect) => guardCloseEffectWithBusyConfirmation(
+              () => findActiveBySessionId(sessionId),
+              effect,
+              action => tryWithBotTurnMutation(
+                cfg.larkAppId,
+                SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
+                action,
+              ),
+            ),
+            buildBusyCloseCard: (session, busy, rootId) => buildBusyCloseConfirmCard({
+              sessionId: session.sessionId,
+              rootId,
+              larkAppId: session.larkAppId ?? cfg.larkAppId,
+              chatId: session.chatId,
+              cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId ?? cfg.cliId,
+            }, busy, localeForBot(cfg.larkAppId)),
             buildPendingCard: action => buildSessionControlPendingCard(
               action,
               localeForBot(cfg.larkAppId),
@@ -46141,6 +46182,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       replyMessage(cfg.larkAppId, targetMessageId, text, 'text', replyInThread ?? false, uuid),
     replyCard: (targetMessageId, cardJson, replyInThread, uuid) =>
       replyMessage(cfg.larkAppId, targetMessageId, cardJson, 'interactive', replyInThread ?? false, uuid),
+    // 复用现有独立 Owner 诊断私信通道：只发不带原始结果的简短同步失败说明。
+    notifyOwner: async content => {
+      const owner = resolveWorkerAdmissionOwner(cfg.larkAppId, { getBot, getOwnerOpenId });
+      if (!owner) return false;
+      await sendUserMessage(cfg.larkAppId, owner, content, 'text', undefined, { timeoutMs: 10_000 });
+      return true;
+    },
     deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
       chatId: input.chatId,
@@ -46165,6 +46213,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       attachments: [],
       ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
       sessionTitle: input.sessionTitle ?? 'Super-Agent 全局路由',
+      ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
     })),

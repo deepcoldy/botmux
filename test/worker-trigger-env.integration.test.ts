@@ -41,7 +41,7 @@ setInterval(() => {}, 1000);
     const exited = new Promise<void>(done => child.once('exit', () => done()));
     const sessionId = randomUUID();
     child.send({ type: 'init', sessionId, chatId: `http_async_${sessionId}`, rootMessageId: '', workingDir: home,
-      cliId, cliPathOverride: cli, backendType: 'pty', prompt: '', apiOnly: true,
+      cliId, cliPathOverride: cli, backendType: 'tmux', prompt: '', apiOnly: true,
       larkAppId: 'fixture-bot', larkAppSecret: '', ...(key ? { triggerEnv: { PROVIDER_API_KEY: key } } : {}),
     } satisfies DaemonToWorker);
     return { child, exited, key, logs, report };

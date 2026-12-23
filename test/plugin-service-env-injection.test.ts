@@ -413,12 +413,14 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
       BOTMUX_WRAPPER_BIN: '/live/.botmux/bin',
       BOTMUX_BIN: '/live/.botmux/bin/botmux',
       BOTMUX_DATA_DIR: '/live/.botmux/data',
+      BOTMUX_LARK_HOSTED: '1',
       KEEP_ME: '1',
     };
     fenceHomeRootedEnv(home, env);
     expect(env.BOTMUX_WRAPPER_BIN).toBeUndefined();
     expect(env.BOTMUX_BIN).toBeUndefined();
     expect(env.BOTMUX_DATA_DIR).toBeUndefined();
+    expect(env.BOTMUX_LARK_HOSTED).toBeUndefined();
     expect(env.KEEP_ME).toBe('1');
   });
 

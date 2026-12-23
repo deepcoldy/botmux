@@ -232,6 +232,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.superAgentDefaultWorkerApp',
       'botDefaults.superAgentGlobalChats',
       'botDefaults.superAgentExcludedChats',
+      'botDefaults.superAgentFinalOnlyChats',
       'botDefaults.superAgentMaxInline',
       'botDefaults.superAgentMaxHandbacks',
       'botDefaults.superAgentStickyMs',
@@ -551,7 +552,7 @@ export function codexArchiveInapplicableReason(
   if (bot.wrapperCli) return 'wrapper';
   if ((bot.effectiveSandboxMode ?? bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off')) === 'scratch') return 'scratch';
   const backend = bot.backendType || bot.defaultBackendType;
-  if (backend && backend !== 'pty' && backend !== 'tmux' && backend !== 'hc') return 'backend';
+  if (backend && backend !== 'tmux' && backend !== 'hc') return 'backend';
   return null;
 }
 

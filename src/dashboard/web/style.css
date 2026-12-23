@@ -18960,8 +18960,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
 }
 
 .personal-substitute-bridge-status {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  align-items: start;
   gap: 9px;
   margin: 10px 0;
   padding: 10px 12px;
@@ -19027,6 +19027,148 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-color: color-mix(in srgb, var(--warning) 36%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 7%, var(--surface));
   color: var(--warning);
+}
+
+.personal-substitute-transport {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.personal-substitute-transport-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.personal-substitute-transport-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.personal-substitute-transport-option.is-selected {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+
+.personal-substitute-transport-option > input {
+  flex: none;
+  margin-top: 3px;
+}
+
+.personal-substitute-transport-option > span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.personal-substitute-transport-option small,
+.personal-substitute-plugin-list small {
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-platform-status {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.personal-substitute-platform-status > p,
+.personal-substitute-platform-probe > p,
+.personal-substitute-owner-follow > p {
+  margin: 0;
+}
+
+.personal-substitute-platform-probe {
+  display: grid;
+  gap: 8px;
+}
+
+.personal-substitute-platform-probe > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--surface-muted, var(--surface));
+}
+
+.personal-substitute-platform-probe > div > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-platform-probe > div > strong {
+  flex: none;
+}
+
+.personal-substitute-platform-probe .is-ready > strong,
+.personal-substitute-owner-follow.is-ready > span {
+  color: var(--success);
+}
+
+.personal-substitute-platform-probe .is-unavailable > strong,
+.personal-substitute-owner-follow.is-unavailable > span {
+  color: var(--warning);
+}
+
+.personal-substitute-platform-authorize,
+.personal-substitute-owner-follow > a {
+  width: fit-content;
+  font-weight: 700;
+}
+
+.personal-substitute-owner-follow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-owner-follow > p,
+.personal-substitute-owner-follow > a {
+  grid-column: 1 / -1;
+}
+
+.personal-substitute-plugin-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.personal-substitute-plugin-list > li {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+  color: var(--fg);
+}
+
+.personal-substitute-plugin-list > li > span {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.personal-substitute-bridge-status > .settings-help {
+  color: var(--muted);
 }
 
 .personal-substitute-migration {
@@ -19263,7 +19405,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
 @media (max-width: 760px) {
   .personal-substitute-policy-grid,
   .personal-substitute-two-column,
-  .personal-substitute-toggle-grid {
+  .personal-substitute-toggle-grid,
+  .personal-substitute-transport-options {
     grid-template-columns: minmax(0, 1fr);
   }
 

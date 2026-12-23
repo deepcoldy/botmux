@@ -1833,6 +1833,10 @@ function cardActionMessageId(data: any): string | undefined {
 }
 
 const PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS = new Set([
+  // Busy-close confirmation AND its cancellation both intentionally use
+  // action:'close'. The durable resolver re-checks confirm_busy before any
+  // close effect, while busy_close_cancel becomes an authorized no-op that
+  // restores the live card on the same owner-routed control lane.
   'close',
   'restart',
   'resume',
@@ -3053,6 +3057,11 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
+      transport: cfg.personalSubstitute.transport ?? 'plugin',
+      personalOwner: {
+        ...(target.openId ? { openId: target.openId } : {}),
+        ...(target.unionId ? { unionId: target.unionId } : {}),
+      },
       ...(cfg.ownerSendSignature !== undefined ? { ownerSendSignature: cfg.ownerSendSignature } : {}),
     },
   };
@@ -9912,6 +9921,34 @@ export function createLarkEventDispatcherRuntime(
       // per-chat toggle disk read entirely for bots that never configured a
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
+      if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
+          && substituteCfg?.personalSubstitute?.transport === 'platform'
+          && substituteCfg.personalSubstitute.enableDm !== false) {
+        const platformP2pText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        // Explicit intent is consumed independently of the admission gates: a
+        // paused/keyword-rejected personal request must never become a Bot turn.
+        if (matchPersonalSubstitutePrefix(platformP2pText, substituteCfg.personalSubstitute.triggerPrefixes)) {
+          const identity = {
+            openId: sender.sender_id?.open_id,
+            userId: sender.sender_id?.user_id,
+            unionId: sender.sender_id?.union_id,
+            senderType: sender.sender_type,
+          };
+          const knownOwnerEcho = isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId);
+          if (knownOwnerEcho || isSignedPersonalSubstituteMessage(
+            substituteCfg, identity, platformP2pText, getBot(larkAppId).config.steward?.ownerSendSignature,
+          )) return;
+          await replyMessage(
+            larkAppId,
+            messageId,
+            t('cmd.personalSubstitute.platform_p2p_unsupported', undefined, localeForBot(larkAppId)),
+            'text',
+          ).catch(error => logger.debug(`[personal-substitute:${larkAppId}] platform P2P notice failed: ${error instanceof Error ? error.message : String(error)}`));
+          return;
+        }
+      }
       const substituteMention = chatType === 'group' ? resolveSubstituteMention(substituteCfg, message) : undefined;
       // A mentionless explicit prefix is an addressed personal-substitute request,
       // including when per-chat/chat-mode gates prevent trigger resolution below.
@@ -11828,9 +11865,17 @@ export function createLarkEventDispatcherRuntime(
       logCardActionDiagnostics('dispatcher', data, normalized);
       data = normalized;
       const actionType = cardActionType(data);
+      // A separate operator-only busy-close card cannot join the public
+      // canonical-card durable lane. Only its explicit second-step decisions
+      // use the direct private handler; an UNCONFIRMED private lifecycle click
+      // keeps the existing fail-closed durable-primary behavior.
+      const privateBusyCloseDecision = actionType === 'close'
+        && data?.action?.value?.visibility === 'private'
+        && (data?.action?.value?.confirm_busy === '1' || data?.action?.value?.busy_close_cancel === '1');
       if (
         runtimeOptions.enqueuePrimary
         && actionType
+        && !privateBusyCloseDecision
         && PRIMARY_UNSAFE_SESSION_LIFECYCLE_ACTIONS.has(actionType)
         && (actionType !== 'toggle_display'
           || (data?.action?.value?.visibility !== 'private'

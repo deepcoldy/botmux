@@ -83,7 +83,7 @@ describe('worker rename receipt timeout', () => {
     expect(h.scope.send).not.toHaveBeenCalled();
   });
 
-  it.each(['pty', 'tmux', 'hc'])('preserves queued input and the exact native thread on %s, once', effectiveBackendType => {
+  it.each(['tmux', 'hc'])('preserves queued input and the exact native thread on %s, once', effectiveBackendType => {
     const h = recoveryHarness({ effectiveBackendType });
     expect(h.recover('settled')).toBe(true);
     expect(h.scope.pendingMessages).toEqual([h.followUp]);
@@ -415,7 +415,7 @@ describe('closing a session during rename recovery', () => {
     vi.useFakeTimers();
     const scope: Record<string, any> = {
       closeRequested: false, lastInitConfig: { cliId, workingDir: '/fixture' },
-      backend: { destroySession }, effectiveBackendType: 'pty',
+      backend: { destroySession }, effectiveBackendType: 'tmux',
       cliSpawnGeneration: 1, cliRestartEpoch: 0, consecutiveInWorkerRestarts: 0,
       intentionallyRetiredBackends: new WeakSet(), submitFailureChains: new Map(),
       inputDeliveryEvidence: new Map(), queuedActivationReceipts: new Map(),

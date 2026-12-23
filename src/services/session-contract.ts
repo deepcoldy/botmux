@@ -45,7 +45,7 @@ export interface RuntimeExecutionContinuationFailure {
  * botmux, so neither can supply the required physical process proof. hc runs
  * botmux's own pane launcher as a local process on this host, like tmux. The
  * host gate and the Worker rotation gate must use this same set. */
-export const TRAEX_CONTINUATION_BACKENDS = ['pty', 'tmux', 'zellij', 'herdr', 'hc'] as const;
+export const TRAEX_CONTINUATION_BACKENDS = ['tmux', 'zellij', 'herdr', 'hc'] as const;
 export interface RuntimeIdentity {
   backend: string;
   physicalId: string;

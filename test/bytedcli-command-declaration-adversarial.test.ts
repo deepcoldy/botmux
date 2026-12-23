@@ -51,9 +51,9 @@ async function fixture() {
   let onAudit: ((record: BytedcliAuditRecord) => Promise<void>) | undefined;
   const mints: string[] = [], runs: Array<{ at: number; signal: AbortSignal; argv: readonly string[] }> = [], recorded: BytedcliAuditRecord[] = [];
   const session: any = {
-    session: { sessionId: 'declaration-review', status: 'active', backendType: 'pty' }, larkAppId: 'cli_review', chatId: 'oc_review', workerGeneration: 1,
+    session: { sessionId: 'declaration-review', status: 'active', backendType: 'tmux' }, larkAppId: 'cli_review', chatId: 'oc_review', workerGeneration: 1,
     worker: { pid: process.pid, killed: false },
-    localProcessAttestation: { backendType: 'pty', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
+    localProcessAttestation: { backendType: 'tmux', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'turn', identityTurnId: 'identity',
       trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_review' }, preexistingProcessIdentities: [`${process.pid}:${start}`] },
   };

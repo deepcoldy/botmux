@@ -61,7 +61,7 @@ export function shouldArmPiSubmitReadyGate(state: {
  *  for this first cut: raw PTY and tmux pipe. zellij is an attach-client PTY
  *  showing rendered output (OSC passthrough is not established), and
  *  Herdr/Zmx are snapshot-only; all keep their existing native readiness. */
-const RAW_OSC_BACKENDS = new Set(['pty', 'tmux']);
+const RAW_OSC_BACKENDS = new Set(['tmux', 'hc']);
 
 /** Whether an env value is a usable nonce. The extension applies the same
  *  check before it emits anything, so a hand-edited env cannot inject a
