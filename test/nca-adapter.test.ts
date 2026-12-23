@@ -46,6 +46,11 @@ describe('NCA local CLI adapter', () => {
       };
       const defaultPath = transcript(join(home, '.nca', 'harness'));
       expect(adapter.bridgeSpec?.locate.bySessionId(NATIVE_ID)).toBe(defaultPath);
+      const nativePath = join(dirname(defaultPath), 'session.v2.jsonl');
+      writeFileSync(nativePath, '');
+      expect(adapter.bridgeSpec?.locate.bySessionId(NATIVE_ID)).toBeUndefined();
+      rmSync(defaultPath);
+      expect(adapter.bridgeSpec?.locate.bySessionId(NATIVE_ID)).toBe(nativePath);
       expect(adapter.authPaths).toEqual(['~/.nca']);
 
       const configuredHome = join(home, 'custom');
@@ -161,10 +166,10 @@ describe('NCA local CLI adapter', () => {
     try {
       mkdirSync(oldDir, { recursive: true });
       mkdirSync(newDir, { recursive: true });
-      writeFileSync(join(newDir, 'session.jsonl'), '');
+      writeFileSync(join(newDir, 'session.v2.jsonl'), '');
       probe.mockImplementation(pid => pid === 6 ? [newLock] : []);
       const adapter = createCliAdapterSync('nca');
-      expect(adapter.bridgeSpec?.locate.byPid(1)).toBe(join(newDir, 'session.jsonl'));
+      expect(adapter.bridgeSpec?.locate.byPid(1)).toBe(join(newDir, 'session.v2.jsonl'));
       probe.mockImplementation(pid => pid === 1 ? [oldLock] : pid === 6 ? [newLock] : []);
       expect(adapter.bridgeSpec?.locate.byPid(1)).toBeUndefined();
     } finally {

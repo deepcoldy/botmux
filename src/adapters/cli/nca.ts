@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import { snapshotChildPids } from '../../core/session-discovery.js';
+import { hasRebuiltHeader } from '../../services/nca-session-v2.js';
 import { drainNcaTranscript } from '../../services/nca-transcript.js';
 import { listProcessOpenFiles } from '../../utils/process-open-files.js';
 import { delay } from '../../utils/timing.js';
@@ -119,6 +120,13 @@ function ncaInstallLayout(bin: string): NcaInstallLayout {
   return { readonlyRoots, executables };
 }
 
+function transcriptAt(dir: string, id: string): string | undefined {
+  const legacy = join(dir, 'session.jsonl');
+  const native = join(dir, 'session.v2.jsonl');
+  if (!existsSync(native)) return legacy; // A newly opened writer may not have appended yet.
+  return !existsSync(legacy) || hasRebuiltHeader(native, id) ? native : undefined;
+}
+
 function isThreadId(id: string | undefined): id is string {
   return id !== undefined && THREAD_ID.test(id);
 }
@@ -140,7 +148,8 @@ function findOwnedNcaTranscripts(pid: number): Array<{ id: string; path: string 
       for (const file of listProcessOpenFiles(processId, { skipDeleted: true }) ?? []) {
         const id = WRITER_LOCK.exec(file)?.[1];
         if (isThreadId(id)) {
-          const path = join(dirname(file), 'session.jsonl');
+          const path = transcriptAt(dirname(file), id);
+          if (!path) return []; // Ambiguous writer; do not substitute another thread.
           owned.set(path, { id, path });
         }
       }
@@ -202,8 +211,8 @@ export const ncaBridgeSpec: StructuredBridgeSpec = {
       // The npm TUI keeps the owned app server under ~/.nca/harness.
       const home = ncaHarnessHome();
       if (!isAbsolute(home)) return undefined;
-      const path = join(home, 'v3', 'sessions', id, 'session.jsonl');
-      return existsSync(path) ? path : undefined;
+      const path = transcriptAt(join(home, 'v3', 'sessions', id), id);
+      return path && existsSync(path) ? path : undefined;
     },
     byPid(pid) {
       const owned = findOwnedNcaTranscripts(pid);
