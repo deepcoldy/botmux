@@ -565,9 +565,11 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       || element.element_id === 'botmux_turn_control_0' || element.element_id === 'botmux_feedback'
       || element.element_id === 'botmux_reply_footer' || element.element_id === 'botmux_reply_actions');
     const insertAt = anchorIndex < 0 ? card.body.elements.length : anchorIndex;
+    const turnEnd = terminal ? (record.phase === 'completed' ? {} : { label: phaseLabels[record.phase] }) : undefined;
     const planElements = buildTaskProgressElements(presentation.taskProgress, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: autoCollapse,
+      turnEnd,
       codexSummary: presentation.codexSummary && !terminal && !record.finalCard,
       includeLeadingDivider: !autoCollapse && insertAt > 0,
       locale: presentation.locale,
@@ -582,6 +584,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         const collapsedFallback = buildTaskProgressElements(presentation.taskProgress, {
           elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
           collapsed: true,
+          turnEnd,
           locale: presentation.locale,
         });
         card.body.elements.splice(insertAt, 0, ...(collapsedFallback as any));
