@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -70,5 +70,43 @@ describe('v2 session bridge', () => {
     writeFileSync(file, head.all);
     expect(hasRebuiltHeader(file, session)).toBe(true);
     expect(hasRebuiltHeader(file, 'other')).toBe(false);
+  });
+
+  it('discards a group whose sequence is discontinuous instead of publishing its records', () => {
+    const { file, group } = fixture();
+    const g = group(['turn/start', { turn: 'T' }], ['turn/end', { turn: 'T', status: 'completed' }]);
+    const rows = g.rows.split('\n').filter(Boolean);
+    const second = JSON.parse(rows[1]);
+    second.seq += 5;
+    writeFileSync(file, `${rows[0]}\n${JSON.stringify(second)}\n${g.marker}`);
+    const result = drainNcaTranscript(file, 0);
+    expect(result.events).toEqual([]);
+    // The malformed group is consumed, so the next drain cannot spin on it.
+    expect(result.newOffset).toBeGreaterThan(0);
+  });
+
+  it('re-reads a group the writer truncates and rewrites after an open drain', () => {
+    const { file, group } = fixture();
+    const open = group(['turn/start', { turn: 'T' }]);
+    writeFileSync(file, open.rows);
+    const pending = drainNcaTranscript(file, 0);
+    expect(pending.events).toEqual([]);
+    expect(pending.newOffset).toBe(0);
+    truncateSync(file, 0);
+    writeFileSync(file, open.all);
+    const committed = drainNcaTranscript(file, pending.newOffset, pending.state);
+    expect(committed.events.filter(e => e.kind === 'turn_bind')).toHaveLength(1);
+    expect(drainNcaTranscript(file, committed.newOffset, committed.state).events).toEqual([]);
+  });
+
+  it('drops a suffix whose text_from lands inside a UTF-8 sequence instead of emitting replacement bytes', () => {
+    const { file, group, attempt } = fixture();
+    // '前缀答复' is 12 bytes; offset 7 is the continuation byte 0xAD of '答'.
+    writeFileSync(file, group(['turn/start', { turn: 'T' }]).all
+      + attempt('a', '前缀答复').all
+      + group(['attempt/accepted', { attempt: 'a', text_from: 7 }]).all
+      + group(['turn/end', { turn: 'T', status: 'completed' }]).all);
+    const final = drainNcaTranscript(file, 0).events.at(-1);
+    expect(final).toMatchObject({ kind: 'assistant_final', text: '' });
   });
 });

@@ -179,6 +179,31 @@ describe('NCA local CLI adapter', () => {
     }
   });
 
+  it('fails closed on byPid when a coexisting log is ambiguous, even with another writer', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-nca-ambiguous-'));
+    const ambiguousDir = join(root, 'v3', 'sessions', NATIVE_ID);
+    const otherId = '11111111-2222-3333-4444-555555555555';
+    const otherDir = join(root, 'v3', 'sessions', otherId);
+    const ambiguousLock = join(ambiguousDir, 'writer.lock');
+    const otherLock = join(otherDir, 'writer.lock');
+    const probe = vi.spyOn(processOpenFiles, 'listProcessOpenFiles');
+    try {
+      mkdirSync(ambiguousDir, { recursive: true });
+      mkdirSync(otherDir, { recursive: true });
+      // Both logs present but the rebuilt header is not committed yet.
+      writeFileSync(join(ambiguousDir, 'session.jsonl'), '{"version":1}\n');
+      writeFileSync(join(ambiguousDir, 'session.v2.jsonl'), '');
+      // A second, unambiguous legacy writer must not be substituted.
+      writeFileSync(join(otherDir, 'session.jsonl'), '');
+      probe.mockReturnValue([ambiguousLock, otherLock]);
+      const adapter = createCliAdapterSync('nca');
+      expect(adapter.bridgeSpec?.locate.byPid(1)).toBeUndefined();
+    } finally {
+      probe.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('recognizes the prompt when NCA draws each word at a separate terminal position', () => {
     const adapter = createCliAdapterSync('nca');
     const rendered = '›\x1b[39;3HAsk\x1b[39;7HNCA\x1b[39;11Hto\x1b[39;14Hdo\x1b[39;17Hanything';
