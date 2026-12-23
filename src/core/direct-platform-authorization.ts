@@ -23,6 +23,7 @@ import {
 import { findActiveBySessionId } from './worker-pool.js';
 import {
   platformAuthorizationContinuation,
+  type AuthorizationCompletion,
 } from './platform-authorization-continuation.js';
 
 export interface DirectPlatformAuthorizationDeliveryOptions {
@@ -108,9 +109,21 @@ export function directPlatformAuthorizationDelivery(
     try { botName = getBot(ds.larkAppId).botName || botName; } catch { /* id remains a safe label */ }
     const uuid = `platform-authorization:${ds.session.sessionId}:${turnId}:${request.requestId}`;
     let delivery: { kind: 'ephemeral' | 'message'; messageId: string };
-    const completeCard = async () => {
-      const done = buildPlatformAuthorizationCard({ ...cardInput, done: true }, locale);
-      const beforeWrite = () => { if (!requestCurrent()) throw new Error('authorization wait superseded'); };
+    const completeCard = async (completion: AuthorizationCompletion) => {
+      const done = buildPlatformAuthorizationCard({ ...cardInput, completion }, locale);
+      const beforeWrite = () => {
+        if (!requestCurrent()) throw new Error('authorization wait superseded');
+        // The controller rechecks liveness before deciding the outcome, but a
+        // human turn / new CLI input / queued follow-up can land in the window
+        // before the actual Lark write. For an uncertain/manual result the old
+        // card must not be delivered after that intervention; a confirmed
+        // submission stays truthful and keeps the weaker route fence.
+        if (completion !== 'submitted'
+          && (ds.lastHumanMessageAt !== humanAt || ds.lastCliInputTurnId !== lastInputAt
+            || ds.pendingPrompt || ds.pendingFollowUps?.length || ds.pendingFollowUpTurnIds?.length)) {
+          throw new Error('authorization wait superseded');
+        }
+      };
       if (delivery.kind === 'message') {
         try {
           await updateMessage(ds.larkAppId, delivery.messageId, done, { beforeWrite });
@@ -118,8 +131,14 @@ export function directPlatformAuthorizationDelivery(
         } catch {
           // A withdrawn/expired ordinary card gets a short private completion
           // notice instead of leaving the person without any completion signal.
-          await sendUserMessage(ds.larkAppId, openId,
-            locale === 'en' ? '✅ Platform authorization completed.' : '✅ 平台授权已完成。',
+          // Reuse the rendered card body so an uncertain result keeps its
+          // check-first wording rather than being downgraded to a generic success.
+          let notice = locale === 'en' ? '✅ Platform authorization completed.' : '✅ 平台授权已完成。';
+          try {
+            const body = JSON.parse(done)?.elements?.[0]?.text?.content;
+            if (typeof body === 'string' && body.trim()) notice = body;
+          } catch { /* keep the generic notice */ }
+          await sendUserMessage(ds.larkAppId, openId, notice,
             'text', `${uuid}:done`, undefined, { beforeWrite });
           return;
         }
@@ -147,7 +166,7 @@ export function directPlatformAuthorizationDelivery(
     // direct manual hint. The initial card intentionally uses the cautious
     // pending wording rather than promising a restart (the write can still be
     // in flight when the wait is superseded); the completion card confirms
-    // continuation only after registration and credential refresh.
+    // continuation only after worker submission.
     const cardInput = {
       services: request.tools, botName, machineName,
       authorizeUrl: request.authorizeUrl, schedule,

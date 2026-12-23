@@ -102,7 +102,7 @@ import { normalizeQoderPermissionMode, type QoderPermissionMode } from '../../se
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
-import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import { isProviderRecoveryCli, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import {
   capabilitiesOf,
   credentialSourceOf,
@@ -2913,8 +2913,11 @@ export function BotDefaultsCard(props: {
             {bot.cliId === 'claude-code' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('prompt-cache')}><PromptCacheSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
-            {/* 暂态故障自动续跑只接 Claude Code 的普通轮次（Codex 容量续跑另有开关）。 */}
-            {bot.cliId === 'claude-code' ? (
+            {/* 暂态故障自动续跑接 Claude Code 与 Antigravity 终端模式的普通轮次（Codex 容量续跑另有开关）。
+                Antigravity ACP 传输在 daemon eligibility 与 worker 原生读取中均不挂接，
+                展示并保存该设置只会成为无效开关，故对 ACP Bot 隐藏（与远端 CLI 假选择同处理）。 */}
+            {isProviderRecoveryCli(bot.cliId)
+              && !(bot.cliId === 'antigravity' && bot.antigravityTransport === 'acp') ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('provider-recovery')}><ProviderRecoverySection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('startup-commands')}><StartupCommandsSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
@@ -16674,7 +16677,9 @@ function ProviderRecoverySection(props: { bot: BotDefaultsRow; patchBot: PatchBo
         scope="bot"
         value={props.bot.providerRecovery ?? null}
         globalValue={globals.providerRecovery}
-        promptCacheTtl={resolvePromptCachePolicy(globals.promptCache ?? undefined, props.bot.promptCache ?? undefined).ttl}
+        promptCacheTtl={props.bot.cliId === 'claude-code'
+          ? resolvePromptCachePolicy(globals.promptCache ?? undefined, props.bot.promptCache ?? undefined).ttl
+          : undefined}
         disabled={busy}
         onSave={save}
       />

@@ -124,7 +124,7 @@ import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
 import { botActorOwnerAuditLine, hasConfiguredBotOwnerAttestation, resolveConfiguredBotOwnerActor, sameVerifiedBotActorOwner } from './core/bot-actor-owner-actor.js';
-import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver } from './core/ask-broker.js';
+import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver, listPendingAsks } from './core/ask-broker.js';
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
@@ -259,6 +259,7 @@ import {
   getConfiguredOwnerOpenId,
   getOwnerOpenId,
   getStrictOwnerOpenId,
+  ownerUnionIdVerdict,
   getBotBrand,
   getDashboardAdminOpenIds,
   findOncallChat,
@@ -749,6 +750,7 @@ import {
   getDaemonStreamingCardUsageSnapshot,
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
+  streamingStatusCardSuppressed,
   sessionAcceptsDirectCommand,
   scheduleActiveRuntimePatch,
   postTurnStartingCard,
@@ -790,7 +792,7 @@ import {
   rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
-import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
 import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
@@ -1026,6 +1028,15 @@ import { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentit
 import { BYTEDCLI_RENEWAL_SWEEP_MS, renewExpiringBytedcliIdentities } from './core/bytedcli-identity-renewal.js';
 import type { IdentityStorageModel } from './core/lark-tool-binding.js';
 import { getLarkToolDelegation, rememberLarkToolDelegation } from './core/lark-tool-delegation.js';
+import {
+  mintOwnerReadDelegation,
+  verifyWorkerOwnerReadDelegation,
+  ownerReadDelegationEnabledForWorker,
+  rememberOwnerReadTurnDelegation,
+  ownerReadDelegationAuditLine,
+  type OwnerReadTurnIdentity,
+  type SignedOwnerReadDelegation,
+} from './core/owner-read-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
 import { noteSessionPrincipal, sessionPrincipalOpenId } from './core/session-principal.js';
@@ -8598,6 +8609,26 @@ function autoCompactEligible(ds: DaemonSession): boolean {
   return isAutoCompactEligible(autoCompactSnapshot(ds));
 }
 
+const ABANDONED_ASK_MS = 24 * 60 * 60_000;
+
+/** An ask card of this session still waits for its answer. A deadline ask stops
+ *  holding once its deadline passes: the broker settles the live timer, but a
+ *  restored host-managed ask that never started its delivery timer can stay
+ *  listed past its deadline, so the gate must not wait on it forever. One with
+ *  no deadline may never get an answer: a later message from a person, or a
+ *  day, ends the wait. */
+function awaitsAskAnswer(ds: DaemonSession, now = Date.now()): boolean {
+  const parsedDurableHumanAt = ds.session.lastHumanMessageAt ? Date.parse(ds.session.lastHumanMessageAt) : 0;
+  const durableHumanAt = Number.isFinite(parsedDurableHumanAt) ? parsedDurableHumanAt : 0;
+  // Ordinary startup restore leaves the runtime-only numeric field absent.
+  // Honor both clocks so a later human message cannot be forgotten at restart.
+  const lastHumanAt = Math.max(ds.lastHumanMessageAt ?? 0, durableHumanAt);
+  return listPendingAsks().some(ask => ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId
+    && (ask.deadlineAt !== 0
+      ? ask.deadlineAt > now
+      : (now - ask.createdAt < ABANDONED_ASK_MS && lastHumanAt <= ask.createdAt)));
+}
+
 function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot {
   const effectiveCliId = ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
   const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
@@ -8607,7 +8638,15 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
     workerReady: ds.workerReady === true,
     cliReady: ds.cliReady === true,
     idle: ds.lastScreenStatus === 'idle',
-    streamCardSettled: !ds.streamCardPending,
+    // Only posting the live card clears the pending mark, so a turn that posts
+    // none (cards off for the bot or chat) would keep it for good.
+    streamCardSettled: !ds.streamCardPending
+      || streamingStatusCardSuppressed(ds, ds.streamCardPendingTurnId)
+      || (ds.streamCardPendingConfigSuppressed === true && ds.streamCardId !== CARD_POSTING_SENTINEL),
+    turnStarting: idleAutoCompactTurnStarting(ds),
+    idleCompactInFlight: idleAutoCompactInFlight(ds),
+    pendingAsk: awaitsAskAnswer(ds),
+    awaitingAuthorization: authorizationContinuationHolds(ds),
     transferring: isSessionTransferring(ds),
     // A quota fallback switch owns the session through its commit point (the
     // held terminal is settled and the old CLI is retired before the
@@ -46247,6 +46286,86 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   });
   setDecisionCardService(decisionBoard);
 
+  async function mintSuperAgentOwnerRead(input: {
+    routerAppId: string;
+    routerSessionId?: string;
+    routerTurnId: string;
+    ticketId: string;
+    turnId: string;
+    workerAppId: string;
+    workerChatId: string;
+    workerThreadRoot?: string;
+    requesterOpenId?: string;
+    requesterIsOwner?: boolean;
+  }): Promise<SignedOwnerReadDelegation | undefined> {
+    const policy = readGlobalConfig().ownerReadDelegation;
+    if (!ownerReadDelegationEnabledForWorker(policy, input.workerAppId)) return;
+    if (input.requesterIsOwner === false) return;
+    let routerOwnerOpenId: string | undefined;
+    try { routerOwnerOpenId = getOwnerOpenId(input.routerAppId); } catch { routerOwnerOpenId = undefined; }
+    if (!routerOwnerOpenId) return;
+    return mintOwnerReadDelegation({
+      secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir),
+      config: policy,
+      routerAppId: input.routerAppId,
+      ...(input.routerSessionId ? { routerSessionId: input.routerSessionId } : {}),
+      routerTurnId: input.routerTurnId,
+      ticketId: input.ticketId,
+      turnId: input.turnId,
+      workerAppId: input.workerAppId,
+      workerChatId: input.workerChatId,
+      ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+      requesterOpenId: input.requesterOpenId,
+      routerOwnerOpenId,
+      resolveUnionId: (appId, openId) => resolveUnionIdFromOpenId(appId, openId),
+    });
+  }
+
+  async function verifySuperAgentWorkerOwnerRead(input: {
+    workerAppId: string;
+    raw: unknown;
+    ticketId?: string;
+    turnId: string;
+    workerChatId: string;
+    workerThreadRoot?: string;
+  }): Promise<OwnerReadTurnIdentity | undefined> {
+    const policy = readGlobalConfig().ownerReadDelegation;
+    if (!policy?.enabled) return;
+    let ownerOpenId: string | undefined;
+    try { ownerOpenId = getOwnerOpenId(input.workerAppId); } catch { ownerOpenId = undefined; }
+    const result = await verifyWorkerOwnerReadDelegation({
+      secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir),
+      config: policy,
+      raw: input.raw,
+      workerAppId: input.workerAppId,
+      ticketId: input.ticketId ?? '',
+      turnId: input.turnId,
+      workerChatId: input.workerChatId,
+      ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
+      workerOwnerOpenId: ownerOpenId,
+      workerOwnerUnionMatches: async unionId => {
+        if (!ownerOpenId) return false;
+        const verdict = ownerUnionIdVerdict(input.workerAppId, ownerOpenId, unionId);
+        if (verdict === 'match') return true;
+        if (verdict === 'mismatch') return false;
+        try { return (await resolveUnionIdFromOpenId(input.workerAppId, ownerOpenId)) === unionId; } catch { return false; }
+      },
+    });
+    if (!result.ok) {
+      logger.info(ownerReadDelegationAuditLine({
+        route: 'worker-deliver', appId: input.workerAppId, sessionId: '-', turnId: input.turnId,
+        result: `refused:${result.reason}`,
+      }));
+      return;
+    }
+    logger.info(ownerReadDelegationAuditLine({
+      route: 'worker-deliver', appId: input.workerAppId, sessionId: '-', turnId: input.turnId,
+      owner: result.identity.ownerOpenId, source: 'delegated',
+      managedProfileAppId: result.identity.managedProfileAppId, result: 'accepted',
+    }));
+    return result.identity;
+  }
+
   // Super-Agent 全局路由服务（默认关闭；只有 superAgent.enabled === true 时才激活入站拦截与懒建库）
   const superAgent = createSuperAgentService({
     larkAppId: cfg.larkAppId,
@@ -46254,6 +46373,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     getConfig: () => getBot(cfg.larkAppId).config.superAgent,
     isOwnerOpenId: openId => !!openId && getDashboardAdminOpenIds(cfg.larkAppId).includes(openId),
     getRouterOwnerOpenId: () => getDashboardAdminOpenIds(cfg.larkAppId)[0],
+    mintOwnerReadDelegation: mintSuperAgentOwnerRead,
     // 私聊对任意人开放（p2pOpen 或未配白名单的 open 模式）时，Super-Agent 的 DM 面
     // 与管理 CLI 必须再叠加 Owner 闸，防止非 Owner 私聊看到/操作全局工单。
     isDmOpenToEveryone: () => {
@@ -46298,21 +46418,38 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       await sendUserMessage(cfg.larkAppId, owner, content, 'text', undefined, { timeoutMs: 10_000 });
       return true;
     },
-    deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
-      larkAppId: cfg.larkAppId,
-      chatId: input.chatId,
-      turnId: input.turnId,
-      prompt: input.prompt,
-      announcement: { texts: [], images: [] },
-      attachments: [],
-      ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
-      sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
-      ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
-      ...(input.resumeSessionId ? { resumeClosedSessionId: input.resumeSessionId } : {}),
-      ...(input.workingDir ? { workingDir: input.workingDir } : {}),
-    }, activeSessions, refreshCliVersion, {
-      prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
-    })),
+    deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, async () => {
+      const ownerReadIdentity = input.ownerReadDelegation
+        ? await verifySuperAgentWorkerOwnerRead({
+            workerAppId: cfg.larkAppId,
+            raw: input.ownerReadDelegation,
+            ticketId: input.ticketId,
+            turnId: input.turnId,
+            workerChatId: input.chatId,
+            ...(input.threadRootId ? { workerThreadRoot: input.threadRootId } : {}),
+          })
+        : undefined;
+      return deliverOwnerBatchTurn({
+        larkAppId: cfg.larkAppId,
+        chatId: input.chatId,
+        turnId: input.turnId,
+        prompt: input.prompt,
+        announcement: { texts: [], images: [] },
+        attachments: [],
+        ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
+        sessionTitle: input.sessionTitle ?? 'Super-Agent 子线程',
+        ...(input.threadRootId ? { threadRootId: input.threadRootId } : {}),
+        ...(input.resumeSessionId ? { resumeClosedSessionId: input.resumeSessionId } : {}),
+        ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+        ...(ownerReadIdentity ? { ownerReadDelegation: ownerReadIdentity } : {}),
+      }, activeSessions, refreshCliVersion, {
+        prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
+        // Always bind (undefined clears any stale entry for this exact turn), so a
+        // re-delivery without a verified delegation cannot reuse an earlier one.
+        bindOwnerReadDelegation: (session, turnId) => rememberOwnerReadTurnDelegation(
+          config.session.dataDir, session.session.sessionId, turnId, ownerReadIdentity),
+      });
+    }),
     deliverLocalRouterTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
       chatId: input.chatId,

@@ -691,6 +691,55 @@ describe('#3748 Scenario 1: recheck=false + authoritative structured-transcript 
   });
 });
 
+describe('NCA transcript floor evidence in queued activation settlement', () => {
+  const receipt = {
+    submitted: true as const,
+    cliSessionId: 'sid',
+    transcriptFloorOffset: 485,
+    transcriptFloorPath: '/v2/session.v2.jsonl',
+    transcriptFloorFileIdentity: '7:9',
+  };
+  function expectFloorNotify(h: ReturnType<typeof createActivationSubmitHarness>) {
+    const notify = h.scope.codexBridgeNotifyCliSessionId;
+    expect(notify).toHaveBeenCalled();
+    for (const [sid, options] of notify.mock.calls) {
+      expect(sid).toBe('sid');
+      expect(options).toMatchObject({
+        transcriptFloorOffset: 485,
+        transcriptFloorPath: '/v2/session.v2.jsonl',
+        transcriptFloorFileIdentity: '7:9',
+      });
+    }
+    expect(h.queuedActivationReceipts.size()).toBe(0);
+    expect(h.submitFailureChains.size()).toBe(0);
+    expect(h.ackMessages()).toHaveLength(1);
+  }
+
+  it('keeps the evidence when the activation observer settles before the deferred chain', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({ cliId: 'nca' });
+    h.recheck.mockResolvedValue(receipt);
+    await h.flush();
+    expect(h.queuedActivationReceipts.size()).toBe(1);
+    expect(h.submitFailureChains.size()).toBe(1);
+    await vi.advanceTimersToNextTimerAsync();
+    expectFloorNotify(h);
+  });
+
+  it('keeps the evidence when the deferred chain settles before the observer', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({ cliId: 'nca' });
+    let releaseObserver!: (value: typeof receipt) => void;
+    const observerPending = new Promise<typeof receipt>(resolve => { releaseObserver = resolve; });
+    h.recheck.mockImplementationOnce(() => observerPending).mockResolvedValue(receipt);
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    releaseObserver(receipt);
+    await Promise.resolve();
+    expectFloorNotify(h);
+  });
+});
+
 describe('#3748 Scenario 2: partial submission, short fingerprint, provisional start, and mismatched evidence do NOT clear journal', () => {
   it('refuses to settle on Claude #3747 partial split (30-char prefix match, fullContentMatch=false) and emits visible activation warning', async () => {
     vi.useFakeTimers();

@@ -1750,6 +1750,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
         suspended,
         expect.anything(),
         expect.objectContaining({ resume: true, turnId: result.triggerId }),
+        expect.objectContaining({ onAdmission: expect.any(Function) }),
       );
     });
 
@@ -2616,7 +2617,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
 
     expect(res).toMatchObject({ ok: true, action: 'queued', target: { sessionId: 'sess_existing', chatId: CHAT } });
     expect(mockCreateSession).not.toHaveBeenCalled();
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('follow:') }, { resume: true, turnId: expect.stringMatching(/^trg_/) });
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('follow:') }, { resume: true, turnId: expect.stringMatching(/^trg_/) }, expect.objectContaining({ onAdmission: expect.any(Function) }));
   });
 
   it('keeps an existing session in its own directory when the request carries options.workingDir', async () => {
@@ -2679,6 +2680,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       ds,
       expect.objectContaining({ codexAppInput: { text: '外部事件触发' } }),
       expect.objectContaining({ resume: true }),
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -2863,6 +2865,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       ds,
       expect.objectContaining({ content: expect.stringContaining('follow:') }),
       { resume: true, turnId: 'vcd_dormant_session_delivery', dispatchAttempt: 5 },
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -2892,6 +2895,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
         turnId: 'vcd_restored_generation_delivery',
         dispatchAttempt: 6,
       },
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -2921,6 +2925,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
         codexAppInput: { text: '外部事件触发' },
       }),
       { resume: true, turnId: 'vcd_clean_dormant_delivery', dispatchAttempt: 6 },
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -2950,7 +2955,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const promise = triggerSessionTurn(req, { larkAppId: APP, activeSessions });
     await vi.waitFor(() => expect(ds.pendingWaitPromises?.size).toBe(1));
     const [turnId, waiter] = [...ds.pendingWaitPromises!.entries()][0]!;
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('follow:') }, { resume: true, turnId });
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('follow:') }, { resume: true, turnId }, expect.objectContaining({ onAdmission: expect.any(Function) }));
     waiter.resolve('done');
     await expect(promise).resolves.toMatchObject({ ok: true, action: 'completed', output: { content: 'done' } });
     expect(mockCreateSession).not.toHaveBeenCalled();
@@ -2992,7 +2997,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(result).toMatchObject({ ok: true, target: { sessionId: 'sess_existing' } });
     expect(activeSessions.get(key)).toBe(resumed);
     expect(mockCreateSession).not.toHaveBeenCalled();
-    expect(mockForkWorker).toHaveBeenCalledWith(resumed, expect.anything(), expect.objectContaining({ resume: true }));
+    expect(mockForkWorker).toHaveBeenCalledWith(resumed, expect.anything(), expect.objectContaining({ resume: true }), expect.objectContaining({ onAdmission: expect.any(Function) }));
   });
 
   it('keeps the opening reservation and buffers when new-session fork pre-accept throws', async () => {
@@ -3098,6 +3103,7 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
       ds,
       expect.objectContaining({ content: expect.stringContaining('follow:') }),
       expect.objectContaining({ resume: true, turnId }),
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 

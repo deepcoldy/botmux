@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { resolve } from 'node:path';
 import { createDashboardLocaleChanger } from '../src/dashboard/web/locale-change.js';
 import type { DashboardLocale } from '../src/dashboard/web/i18n.js';
+import { spawnSyncBunTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
-const dictionaryMock = vi.hoisted(() => ({ attempts: 0 }));
+const ROOT = resolve(import.meta.dirname, '..');
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -36,22 +38,34 @@ describe('dashboard production locale bootstrap', () => {
   });
 
   it('evicts a failed dictionary import so the same locale can retry', async () => {
-    vi.resetModules();
-    dictionaryMock.attempts = 0;
-    vi.doMock('../src/dashboard/web/i18n-en.js', () => {
-      dictionaryMock.attempts += 1;
-      if (dictionaryMock.attempts === 1) throw new Error('temporary dictionary failure');
-      return { en: { 'test.localeRetry': 'loaded' } };
+    // Bun caches static mock factories across resetModules. Keep the original
+    // module-evaluation rejection in a fresh process, where the failed dynamic
+    // import itself must be evicted before the second attempt can succeed.
+    const result = spawnSyncBunTsEvalWithRepoImports(`
+      import { mock } from 'bun:test';
+      let attempts = 0;
+      mock.module('./src/dashboard/web/i18n-en.js', () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('temporary dictionary failure');
+        return { en: { 'test.localeRetry': 'loaded' } };
+      });
+      const runtime = await import('./src/dashboard/web/i18n.js');
+      let firstRejected = false;
+      try { await runtime.ensureDashboardLocale('en'); } catch { firstRejected = true; }
+      let secondResolved = false;
+      try { await runtime.ensureDashboardLocale('en'); secondResolved = true; } catch {}
+      const translated = runtime.createDashboardTranslator('en')('test.localeRetry');
+      process.stdout.write('LOCALE_RESULT=' + JSON.stringify({ firstRejected, secondResolved, attempts, translated }));
+    `, { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    const marker = String(result.stdout).split('\n').find(line => line.startsWith('LOCALE_RESULT='));
+    expect(marker).toBeDefined();
+    expect(JSON.parse(marker!.slice('LOCALE_RESULT='.length))).toEqual({
+      firstRejected: true,
+      secondResolved: true,
+      attempts: 2,
+      translated: 'loaded',
     });
-    try {
-      const runtime = await import('../src/dashboard/web/i18n.js');
-      await expect(runtime.ensureDashboardLocale('en')).rejects.toThrow();
-      await expect(runtime.ensureDashboardLocale('en')).resolves.toBeUndefined();
-      expect(dictionaryMock.attempts).toBe(2);
-      expect(runtime.createDashboardTranslator('en')('test.localeRetry')).toBe('loaded');
-    } finally {
-      vi.doUnmock('../src/dashboard/web/i18n-en.js');
-    }
   });
 });
 
