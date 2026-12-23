@@ -18,6 +18,7 @@ import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PR
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
 import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
  *
@@ -14784,6 +14785,17 @@ async function cmdSend(
   }
   const catchupAdvanced = preCatchupTurnId !== (originTurnId ?? currentTurnId)
     || preCatchupDispatchAttempt !== originDispatchAttempt;
+  // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
+  const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
+    dataDir: resolveDataDir(),
+    routerAppId: s.larkAppId,
+    turnId: currentTurnId ?? originTurnId,
+    targetChatId: overrideChatId ?? s.chatId,
+  });
+  if (finalOnlyGuardReason) {
+    console.error(`botmux send: 已抑制过期或已关闭 Super-Agent 完成事件的最终发送（${finalOnlyGuardReason}）`);
+    process.exit(0);
+  }
   // Snapshot mid-turn absorbed queued turns BEFORE any provider I/O so a
   // follow-up arriving/absorbed while Lark HTTP is in flight can never be
   // silently settled by a final formulated before it existed.

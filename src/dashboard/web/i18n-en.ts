@@ -5816,6 +5816,8 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.superAgentChatsPlaceholder': 'Select groups (search by name or oc_...)',
   'botDefaults.superAgentChatsSelected': '{count} selected',
   'botDefaults.superAgentExcludedChatsHelp': 'Chats excluded from global routing even under all_chats (e.g. on-call or alert groups).',
+  'botDefaults.superAgentFinalOnlyChats': 'Final-result-only origin chats',
+  'botDefaults.superAgentFinalOnlyChatsHelp': 'Chats that receive no routing receipts, relay progress cards, or passthrough receipts; worker results are summarized by the global Router and only the final result or essential blockers are delivered. Leave empty to keep the original cards and receipts.',
   'botDefaults.superAgentMaxInline': 'Max inline tickets',
   'botDefaults.superAgentMaxHandbacks': 'Max handbacks',
   'botDefaults.superAgentStickyMs': 'Sticky window (ms)',

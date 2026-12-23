@@ -5821,6 +5821,8 @@ export const zh = {
   'botDefaults.superAgentChatsPlaceholder': '选择群聊（可搜索群名或 oc_...）',
   'botDefaults.superAgentChatsSelected': '已选 {count} 个群',
   'botDefaults.superAgentExcludedChatsHelp': '即便开启 all_chats 也永不触发全局路由的群（例如值班/告警群）。',
+  'botDefaults.superAgentFinalOnlyChats': '只收最终结果的来源群',
+  'botDefaults.superAgentFinalOnlyChatsHelp': '命中的群不接收路由回执、relay 进展卡或直通回执，Worker 结果由全局 Router 汇总后只交付最终结果或必要的阻碍说明；默认不选即保持原有卡片与回执行为。',
   'botDefaults.superAgentMaxInline': '内联工单上限',
   'botDefaults.superAgentMaxHandbacks': 'Handback 上限',
   'botDefaults.superAgentStickyMs': '粘性窗口 (ms)',

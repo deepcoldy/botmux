@@ -46182,6 +46182,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       replyMessage(cfg.larkAppId, targetMessageId, text, 'text', replyInThread ?? false, uuid),
     replyCard: (targetMessageId, cardJson, replyInThread, uuid) =>
       replyMessage(cfg.larkAppId, targetMessageId, cardJson, 'interactive', replyInThread ?? false, uuid),
+    // 复用现有独立 Owner 诊断私信通道：只发不带原始结果的简短同步失败说明。
+    notifyOwner: async content => {
+      const owner = resolveWorkerAdmissionOwner(cfg.larkAppId, { getBot, getOwnerOpenId });
+      if (!owner) return false;
+      await sendUserMessage(cfg.larkAppId, owner, content, 'text', undefined, { timeoutMs: 10_000 });
+      return true;
+    },
     deliverLocalWorkerTurn: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,
       chatId: input.chatId,
@@ -46206,6 +46213,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       attachments: [],
       ...(input.ownerOpenId ? { ownerOpenId: input.ownerOpenId } : {}),
       sessionTitle: input.sessionTitle ?? 'Super-Agent 全局路由',
+      ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, turnId) => prepareTurnCliIdentity(session, turnId),
     })),
