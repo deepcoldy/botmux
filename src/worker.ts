@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-import { readProfile as readTMatesProfile } from './adapters/tmates/client.js';
-import { isTMatesSelection } from './adapters/tmates/selection.js';
-import { resolveRunnerPath } from './adapters/cli/runner-path.js';
-import { resolveCliSpawn } from './core/self-spawn.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -296,7 +292,6 @@ import {
 } from './services/restart-interruption.js';
 import { revalidateRestoredTaskContinuation } from './core/task-continuation-caller.js';
 import { appendUnsentInputs, removeTakenUnsentInputs, isPlainCliInput, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
-import { reuseTMatesFinal, tmatesFinalAttempt } from './services/tmates-final-handoff.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
 import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
@@ -447,7 +442,8 @@ import {
 import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
-import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
+import { botInjectedEnv, buildSessionChildEnv, inheritBotEnv } from './core/env-policy.js';
+import { LEGACY_TMATES_PROFILE_ENV_KEY } from './core/per-bot-env.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
 import { prepareBytedcliTracePath } from './services/oncall-trace-bytedcli.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection, resolveClaudeAdvisorLaunch } from './services/claude-advisor-session.js';
@@ -20492,7 +20488,6 @@ function deliverRemoteTurnFinal(
   linkRefMode?: 'observe' | 'enabled',
   onPersisted?: (ok: boolean) => void,
   pendingFinalRedelivery = false,
-  tmatesReplay?: { dispatchAttempt?: number },
 ): void {
   if (!text.trim()) {
     onPersisted?.(true);
@@ -20514,7 +20509,7 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
-  const dispatchAttempt = tmatesReplay ? tmatesReplay.dispatchAttempt : mark?.dispatchAttempt
+  const dispatchAttempt = mark?.dispatchAttempt
     ?? (turnId === currentBotmuxTurnId ? currentBotmuxDispatchAttempt : undefined);
   // adoptMode is structurally impossible for mojo (no pane to adopt); passing
   // the real flag keeps this call identical in shape to the other gate callers.
@@ -20557,12 +20552,6 @@ function deliverRemoteTurnFinal(
     onPersisted?.(true);
     return;
   }
-  if (tmatesReplay && onPersisted && universalOutputHandoff && lastInitConfig?.larkAppId
-      && process.env.SESSION_DATA_DIR && reuseTMatesFinal(
-        process.env.SESSION_DATA_DIR, lastInitConfig.larkAppId,
-        { type: 'final_output', sessionId, turnId, lastUuid: turnId, content: postContent, dispatchAttempt },
-        universalOutputHandoff, onPersisted,
-      )) return;
   const persistAckRequestId = onPersisted ? `final-persist:${randomUUID()}` : undefined;
   if (persistAckRequestId && onPersisted) awaitFinalPersisted(persistAckRequestId, onPersisted);
   send({
@@ -50059,7 +50048,11 @@ async function spawnCliBody(
     || (cfg.backendType !== 'tmux' && cfg.backendType !== 'hc'))) {
     throw new Error('Runtime plugin requires a fresh local tmux or hc launch');
   }
-  const harnessEnv = launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env;
+  const harnessEnv = botInjectedEnv(
+    launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env,
+    cfg.envPolicy,
+    cfg.protectedMcpPolicy,
+  );
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -51157,6 +51150,9 @@ async function spawnCliBody(
       ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       ...riffCfg.env,
     };
+    // Raw backend env merges last and therefore needs the same removed-profile
+    // fence as the already-normalized inherited/per-bot layers.
+    delete mergedEnv[LEGACY_TMATES_PROFILE_ENV_KEY];
     if (silentListener) {
       mergedEnv.BOTMUX_SESSION_ID = cfg.sessionId;
       mergedEnv.BOTMUX_CHAT_ID = cfg.chatId;
@@ -51264,7 +51260,7 @@ async function spawnCliBody(
           ? `${publicBase.replace(/\/$/, '')}/s/${sessionId}${RIFF_HOST_TOOLS_ROUTE}`
           : `http://${host.includes(':') ? `[${host}]` : host}:${address.port}${RIFF_HOST_TOOLS_ROUTE}`);
         if (!isValidRiffHostToolsUrl(url)) throw new Error('riff_host_endpoint_invalid');
-        const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
+        const env: NodeJS.ProcessEnv = { ...inheritBotEnv(process.env, cfg.envPolicy), BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
         if (cfg.larkHosted) env.BOTMUX_LARK_HOSTED = '1';
@@ -53381,6 +53377,7 @@ async function spawnCliBody(
   let perBotSettingsFilePath: string | undefined;
   if (cliAdapter.claudeDataDir && cfg.env && process.env.SESSION_DATA_DIR) {
     const sanitized = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+    delete sanitized.TMATES_BOT_PROFILE;
     if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(sanitized);
     if (Object.keys(sanitized).length > 0) {
       perBotSettingsEnv = sanitized;
@@ -53402,6 +53399,9 @@ async function spawnCliBody(
         ...(credentialSourceFiles ? { exclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
       })
     : botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
+  // Strip the removed credential locator before ANY early adapter probe,
+  // settings generation or buildArgs copy can capture it.
+  delete perBotInjectEnv.TMATES_BOT_PROFILE;
   // `--server` discovers through the child's HOME. Pin it to the same durable
   // source the daemon used for List/Get; merely fixing worker-side path
   // resolution would still let the real agy process attach elsewhere.
@@ -53485,6 +53485,8 @@ async function spawnCliBody(
   // so its weaker/differently-configured fallback gate cannot reverse an
   // `unconfirmed` drop.
   let codexAppPinGateDrop: CodexAppPinGateDrop | undefined;
+  const codexLaunchBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  delete codexLaunchBaseEnv.TMATES_BOT_PROFILE;
   const launchReasoningEffort = isCodexFamilyCliId(cfg.cliId) && cfg.reasoningEffort && !remoteWsUrl
       && !cfg.adoptMode && !willReattachPersistent
       && !(codexAppResume && !codexAppResumePinsEffort)
@@ -53494,7 +53496,7 @@ async function spawnCliBody(
       // Same CODEX_HOME the child gets below (read-isolation home, then the
       // instance-pool binding): the catalogue depends on its config.toml.
       codexLaunchCatalogEnv({
-        base: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+        base: codexLaunchBaseEnv,
         botEnv: perBotInjectEnv,
         isolatedCodexHome: isolationBotHome && !claudeDataDir ? isolatedCodexHome : undefined,
         instanceBinding: cfg.cliInstanceBinding,
@@ -53707,6 +53709,7 @@ async function spawnCliBody(
       ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
       : cfg.envUnset;
   const buildArgsBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  delete buildArgsBaseEnv.TMATES_BOT_PROFILE;
   const launchAdditionalDirs = (() => {
     if (scratchRequested) return [];
     const legacyMapped = migrateLegacySandboxFields({
@@ -54072,12 +54075,14 @@ async function spawnCliBody(
   // Older callers interpret this retired flag as a required socket contract.
   // Never let a stale daemon environment poison an unprotected CLI launch.
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
+  // TMates Managed Agent was removed. Its profile path points at a private file
+  // holding a JWT; strip it from BOTH the inherited daemon env and the per-bot
+  // env for every launch, including bots that migrated to another adapter, so
+  // the legacy credential path cannot leak into a different CLI's child.
+  delete childEnv.TMATES_BOT_PROFILE;
+  delete perBotInjectEnv.TMATES_BOT_PROFILE;
   applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
-  if (!isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
-    delete childEnv.TMATES_BOT_PROFILE;
-    delete perBotInjectEnv.TMATES_BOT_PROFILE;
-  }
   const runtimeBinding = workerSessionEventScope?.contextBinding();
   if (runtimeBinding) childEnv.BOTMUX_RUNTIME_BINDING_ID = runtimeBinding.bindingId;
   else delete childEnv.BOTMUX_RUNTIME_BINDING_ID;
@@ -54804,15 +54809,6 @@ async function spawnCliBody(
         ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
         : undefined,
     });
-    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
-      // Only the matching, bundled runner should ever receive a TMates profile.
-      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
-      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
-      spawnBin = launch.command;
-      spawnArgs = launch.args;
-      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
-      return { applied: true };
-    }
     let aidenCodexShimDir: string | undefined;
     // Session identity has NO channel other than the shim: when trigger-user
     // auth / Lark tool binding injects the non-prefixed identity keys
@@ -59487,24 +59483,16 @@ async function spawnCliBody(
       );
     }
   }, args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
-  backend.onPendingFinal?.(bindSessionRuntimeCallback(async (final) => {
+  backend.onPendingFinal?.(bindSessionRuntimeCallback((final) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) return;
     log(`Re-delivering unconfirmed remote final for turn ${final.turnId.substring(0, 12)}`);
     try {
-      const replay = isTMatesSelection(cfg.cliId, cfg.wrapperCli)
-        ? { dispatchAttempt: tmatesFinalAttempt(cfg.remoteBackendState, final.turnId) } : undefined;
-      if (replay) {
-        const mode = await restoreLinkRefModeThroughHost({ turnId: final.turnId, ...replay });
-        if (fatalWorkerErrorPending || backend !== observedBackend) return;
-        rememberTurnLinkRefMode(final.turnId, replay.dispatchAttempt, mode);
-      }
       deliverRemoteTurnFinal(
         final.content,
         final.turnId,
         undefined,
         acknowledgeRemoteFinalWhenPersisted(observedBackend, final.turnId, true),
         true,
-        replay,
       );
     } catch (err) {
       log(`Remote final re-delivery failed: ${err instanceof Error ? err.message : String(err)}`);
