@@ -8,8 +8,6 @@ import {
   extractOpencodeSessionIdFromEnv,
   findAncestorSessionMarkerContext,
   findAuthenticatedAncestorSessionContext,
-  findLiveAntigravitySharedSessionMarkerContext,
-  findLiveOpencode2SharedSessionMarkerContext,
   findLiveSharedServerSessionMarkerContext,
   isLiveSessionMarkerProcessZombie,
   markerBelongsToLiveProcess,
@@ -875,7 +873,7 @@ describe('resolveSessionContext() Antigravity shared-server fallback', () => {
     })).toEqual({ sessionId: 'sid-shared', turnId: 'om_same_session' });
   });
 
-  it('findLiveAntigravitySharedSessionMarkerContext returns markerPid and turn tuple without capability', () => {
+  it('findLiveSharedServerSessionMarkerContext returns markerPid and turn tuple without capability', () => {
     const liveStart = readProcessStartIdentity(process.pid);
     expect(liveStart).toBeTruthy();
     seedPersistedSessionRows(dir, 'cli_agy_a', {
@@ -896,7 +894,7 @@ describe('resolveSessionContext() Antigravity shared-server fallback', () => {
       procStart: liveStart,
     });
 
-    const resolved = findLiveAntigravitySharedSessionMarkerContext(dir, undefined, {
+    const resolved = findLiveSharedServerSessionMarkerContext(dir, undefined, {
       ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
     });
     expect(resolved).toEqual({
@@ -909,7 +907,7 @@ describe('resolveSessionContext() Antigravity shared-server fallback', () => {
     expect((resolved as Record<string, unknown>)?.capability).toBeUndefined();
 
     // Conflicting explicit envSessionId fails closed.
-    expect(findLiveAntigravitySharedSessionMarkerContext(dir, 'sid-other', {
+    expect(findLiveSharedServerSessionMarkerContext(dir, 'sid-other', {
       ANTIGRAVITY_CONVERSATION_ID: CONV_ID,
     })).toBeNull();
   });
@@ -1005,7 +1003,16 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
       linkRefMode: 'enabled',
     });
 
-    const resolved = findLiveOpencode2SharedSessionMarkerContext(dir, undefined, {
+    expect(resolveSessionContext(dir, 'sid-stale-ambient', 1, undefined, {
+      OPENCODE_SESSION_ID: OPENCODE_SID,
+    })).toEqual({
+      sessionId: 'sid-oc2',
+      turnId: 'om_oc2_turn_1',
+      dispatchAttempt: 2,
+      linkRefMode: 'enabled',
+    });
+
+    const resolved = findLiveSharedServerSessionMarkerContext(dir, 'sid-stale-ambient', {
       OPENCODE_SESSION_ID: OPENCODE_SID,
     });
     expect(resolved).toEqual({
@@ -1018,7 +1025,7 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
     expect((resolved as Record<string, unknown>)?.capability).toBeUndefined();
   });
 
-  it('fails closed on mismatched envSessionId, non-opencode2 rows, closed sessions, and duplicate active matches', () => {
+  it('lets unique opencode2 identity outrank stale env while invalid and duplicate bindings fail closed', () => {
     const liveStart = readProcessStartIdentity(process.pid);
     expect(liveStart).toBeTruthy();
     seedPersistedSessionRows(dir, 'cli_oc2_a', {
@@ -1040,9 +1047,16 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
       turnId: 'om_wrong_cli',
       procStart: liveStart,
     });
-    expect(findLiveOpencode2SharedSessionMarkerContext(dir, undefined, {
+    expect(findLiveSharedServerSessionMarkerContext(dir, undefined, {
       OPENCODE_SESSION_ID: OPENCODE_SID,
     })).toBeNull();
+    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+      OPENCODE_SESSION_ID: OPENCODE_SID,
+    })).toBeNull();
+    // No active opencode2 match: OpenCode v1 keeps its explicit-env behavior.
+    expect(resolveSessionContext(dir, 'sid-v1', 1, undefined, {
+      OPENCODE_SESSION_ID: OPENCODE_SID,
+    })).toEqual({ sessionId: 'sid-v1' });
 
     seedPersistedSessionRows(dir, 'cli_oc2_a', {
       'sid-oc2-1': {
@@ -1057,12 +1071,16 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
       turnId: 'om_oc2_live',
       procStart: liveStart,
     });
-    expect(findLiveOpencode2SharedSessionMarkerContext(dir, 'sid-other', {
+    expect(findLiveSharedServerSessionMarkerContext(dir, 'sid-stale-ambient', {
       OPENCODE_SESSION_ID: OPENCODE_SID,
-    })).toBeNull();
-    expect(resolveSessionContext(dir, 'sid-other', 1, undefined, {
+    })).toEqual({
+      sessionId: 'sid-oc2-1',
+      turnId: 'om_oc2_live',
+      markerPid: process.pid,
+    });
+    expect(resolveSessionContext(dir, 'sid-stale-ambient', 1, undefined, {
       OPENCODE_SESSION_ID: OPENCODE_SID,
-    })).toEqual({ sessionId: 'sid-other' });
+    })).toEqual({ sessionId: 'sid-oc2-1', turnId: 'om_oc2_live' });
 
     seedPersistedSessionRows(dir, 'cli_oc2_b', {
       'sid-oc2-2': {
@@ -1072,12 +1090,26 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
         cliSessionId: OPENCODE_SID,
       },
     });
-    expect(findLiveOpencode2SharedSessionMarkerContext(dir, undefined, {
+    expect(findLiveSharedServerSessionMarkerContext(dir, 'sid-stale-ambient', {
       OPENCODE_SESSION_ID: OPENCODE_SID,
     })).toBeNull();
-    expect(resolveSessionContext(dir, undefined, 1, undefined, {
+    expect(resolveSessionContext(dir, 'sid-stale-ambient', 1, undefined, {
       OPENCODE_SESSION_ID: OPENCODE_SID,
     })).toBeNull();
+  });
+
+  it('does not fall back to ambient env when the OpenCode identity store is unreadable', () => {
+    seedPersistedSessionRows(dir, 'cli_oc2_a', {
+      'sid-oc2': {
+        sessionId: 'sid-oc2', status: 'active', cliId: 'opencode2', cliSessionId: OPENCODE_SID,
+      },
+    });
+    const corruptStore = join(dir, 'session-stores', 'cli_z_corrupt');
+    mkdirSync(corruptStore, { recursive: true });
+    writeFileSync(join(corruptStore, 'sessions.db'), 'not a sqlite database');
+    const env = { OPENCODE_SESSION_ID: OPENCODE_SID };
+    expect(findLiveSharedServerSessionMarkerContext(dir, 'sid-stale-ambient', env)).toBeNull();
+    expect(resolveSessionContext(dir, 'sid-stale-ambient', 1, undefined, env)).toBeNull();
   });
 
   it('findLiveSharedServerSessionMarkerContext fails closed when Antigravity and OpenCode 2 ids conflict, and succeeds when only one matches', () => {
@@ -1129,6 +1161,6 @@ describe('OpenCode 2 shared-service resolution via OPENCODE_SESSION_ID', () => {
     expect(resolveSessionContext(dir, 'sid-oc2', 1, undefined, {
       ANTIGRAVITY_CONVERSATION_ID: AGY_CONV_ID,
       OPENCODE_SESSION_ID: OPENCODE_SID,
-    })).toEqual({ sessionId: 'sid-oc2' });
+    })).toBeNull();
   });
 });

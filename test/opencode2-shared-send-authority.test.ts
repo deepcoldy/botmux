@@ -1,0 +1,153 @@
+/** Real CLI provider-capture regressions for OpenCode 2 shared-service send
+ * authority: fresh native identity outranks stale service-start env, and a
+ * final may not degrade to a turn-less ordinary send without a live marker. */
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { readProcessStartIdentity } from '../src/core/session-marker.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { spawnSyncTsScript, spawnTsEval } from './helpers/ts-runner.js';
+
+const SEND_CAPTURE = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
+const NATIVE_AMBIENT = 'ses_ambientAAAAAAAAAAAAAAAA';
+const NATIVE_CURRENT = 'ses_currentBBBBBBBBBBBBBBBB';
+const roots: string[] = [];
+const children: Array<ReturnType<typeof spawnTsEval>> = [];
+
+afterEach(() => {
+  for (const child of children.splice(0)) child.kill('SIGKILL');
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function makeWorld() {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-oc2-send-authority-'));
+  roots.push(root);
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const botsConfig = join(root, 'bots.json');
+  writeFileSync(botsConfig, JSON.stringify([
+    { larkAppId: 'cli_ambient', larkAppSecret: 'fake-a', cliId: 'opencode2', replyCardMode: 'legacy' },
+    { larkAppId: 'cli_current', larkAppSecret: 'fake-b', cliId: 'opencode2', replyCardMode: 'legacy' },
+  ]));
+  seedPersistedSessionRows(dataDir, 'cli_ambient', {
+    sid_ambient: {
+      sessionId: 'sid_ambient', status: 'active', cliId: 'opencode2', cliSessionId: NATIVE_AMBIENT,
+      larkAppId: 'cli_ambient', chatId: 'oc_ambient', rootMessageId: 'om_root_ambient',
+      scope: 'thread', chatType: 'group', workingDir: root,
+    },
+  });
+  seedPersistedSessionRows(dataDir, 'cli_current', {
+    sid_current: {
+      sessionId: 'sid_current', status: 'active', cliId: 'opencode2', cliSessionId: NATIVE_CURRENT,
+      larkAppId: 'cli_current', chatId: 'oc_current', rootMessageId: 'om_root_current',
+      scope: 'thread', chatType: 'group', workingDir: root,
+      turnReplyContexts: {
+        om_current_live_turn: { target: { mode: 'thread', rootMessageId: 'om_current_live_topic' } },
+      },
+    },
+  });
+
+  const first = spawnTsEval('setInterval(() => {}, 60000)', { stdio: 'ignore' });
+  const second = spawnTsEval('setInterval(() => {}, 60000)', { stdio: 'ignore' });
+  children.push(first, second);
+  const firstStart = readProcessStartIdentity(first.pid!);
+  const secondStart = readProcessStartIdentity(second.pid!);
+  expect(firstStart).toBeTruthy();
+  expect(secondStart).toBeTruthy();
+  const markersDir = join(dataDir, '.botmux-cli-pids');
+  mkdirSync(markersDir, { recursive: true });
+  const writeMarker = (pid: number, body: Record<string, unknown>) => {
+    writeFileSync(join(markersDir, String(pid)), JSON.stringify(body));
+  };
+  const liveTurnMarker = (procStart: string) => ({
+    sessionId: 'sid_current', turnId: 'om_current_live_turn', procStart,
+  });
+
+  const run = (extraEnv: Record<string, string> = {}) => {
+    const result = spawnSyncTsScript(SEND_CAPTURE, [
+      'send', '--no-mention', '--response-kind', 'final', 'current-session-answer',
+    ], {
+      cwd: join(__dirname, '..'),
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        PATH: process.env.PATH!,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTS_CONFIG: botsConfig,
+        OPENCODE_SESSION_ID: NATIVE_CURRENT,
+        ...extraEnv,
+      },
+    });
+    const requests = String(result.stdout).split('\n')
+      .filter(line => line.startsWith('CAPTURE_REPLY='))
+      .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)) as { path: string });
+    return { result, requests };
+  };
+
+  return {
+    dataDir, markersDir, first, second, firstStart: firstStart!, secondStart: secondStart!,
+    writeMarker, liveTurnMarker, run,
+  };
+}
+
+describe('OpenCode 2 shared-service send authority', () => {
+  it('uses the current native session and live turn instead of the stale ambient session', () => {
+    const world = makeWorld();
+    world.writeMarker(world.first.pid!, world.liveTurnMarker(world.firstStart));
+    const sent = world.run({
+      BOTMUX_SESSION_ID: 'sid_ambient',
+      BOTMUX_LARK_APP_ID: 'cli_ambient',
+      BOTMUX_CHAT_ID: 'oc_ambient',
+      BOTMUX_ROOT_MESSAGE_ID: 'om_root_ambient',
+      BOTMUX_SESSION_SCOPE: 'thread',
+      BOTMUX_TURN_ID: 'om_ambient_stale_turn',
+    });
+    expect(sent.result.status, String(sent.result.stderr)).toBe(0);
+    expect(sent.requests.map(request => request.path)).toEqual([
+      '/open-apis/im/v1/messages/om_current_live_topic/reply',
+    ]);
+    expect(sent.requests.some(request => request.path.includes('om_root_ambient'))).toBe(false);
+
+    const ledger = new TurnSendLedger(world.dataDir);
+    try {
+      expect(ledger.read({
+        larkAppId: 'cli_current', sessionId: 'sid_current', turnId: 'om_current_live_turn',
+      })?.final).toBeDefined();
+    } finally {
+      ledger.close();
+    }
+    expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
+  }, 60_000);
+
+  it('rejects final without a unique live turn and performs no provider write or final ledger write', () => {
+    const world = makeWorld();
+    const cases: Array<[string, () => void]> = [
+      ['missing marker', () => {}],
+      ['dead marker', () => world.writeMarker(999_999_999, {
+        sessionId: 'sid_current', turnId: 'om_current_live_turn', procStart: '12345',
+      })],
+      ['duplicate live markers', () => {
+        world.writeMarker(world.first.pid!, world.liveTurnMarker(world.firstStart));
+        world.writeMarker(world.second.pid!, world.liveTurnMarker(world.secondStart));
+      }],
+      ['recycled marker birth', () => world.writeMarker(world.first.pid!, {
+        sessionId: 'sid_current', turnId: 'om_current_live_turn', procStart: '1',
+      })],
+      ['live marker without a current turn', () => world.writeMarker(world.first.pid!, {
+        sessionId: 'sid_current', procStart: world.firstStart,
+      })],
+    ];
+    for (const [label, arrange] of cases) {
+      rmSync(world.markersDir, { recursive: true, force: true });
+      mkdirSync(world.markersDir, { recursive: true });
+      arrange();
+      const sent = world.run();
+      expect(sent.result.status, `${label}: ${String(sent.result.stderr)}`).toBe(2);
+      expect(sent.requests, label).toEqual([]);
+      expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_current.jsonl')), label).toBe(false);
+    }
+  }, 90_000);
+});

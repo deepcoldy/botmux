@@ -116,6 +116,19 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
         lastHeartbeat: Date.now(),
       }));
 
+      seedPersistedSessionRows(dataDir, 'cli_a_other', {
+        'sid-ambient': {
+          sessionId: 'sid-ambient',
+          larkAppId: 'cli_a_other',
+          chatId: 'oc_ambient',
+          rootMessageId: 'om_root_ambient',
+          chatType: 'group',
+          scope: 'thread',
+          status: 'active',
+          cliId: 'opencode2',
+          cliSessionId: 'ses_ambientAAAAAAAAAAAAAAAA',
+        },
+      });
       seedPersistedSessionRows(dataDir, 'cli_z_oc2_target', {
         'sid-oc2-shared': {
           sessionId: 'sid-oc2-shared',
@@ -157,15 +170,17 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
         },
       });
 
-      // 2) Forwarded client BOTMUX_SESSION_ID matching OPENCODE_SESSION_ID with a
-      // stale spawn-time BOTMUX_TURN_ID: live thin-client marker turnId wins.
+      // 2) A stale service-start BOTMUX_SESSION_ID must not veto the current
+      // per-invocation native identity or its live thin-client turnId.
       targetDaemonReqs.length = 0;
       const contWithStaleTurn = await runCliCleanEnv(dataDir, ['continuation', 'start'], {
         OPENCODE_SESSION_ID: OPENCODE_SID,
-        BOTMUX_SESSION_ID: 'sid-oc2-shared',
+        BOTMUX_SESSION_ID: 'sid-ambient',
+        BOTMUX_LARK_APP_ID: 'cli_a_other',
         BOTMUX_TURN_ID: 'om_stale_turn_0',
       });
       expect(contWithStaleTurn.status, contWithStaleTurn.stderr).toBe(0);
+      expect(wrongDaemonReqs).toEqual([]);
       expect(targetDaemonReqs).toContainEqual({
         method: 'POST',
         url: '/api/sessions/sid-oc2-shared/continuation',
@@ -176,8 +191,8 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
         },
       });
 
-      // 3) Ordinary `botmux send` with only OPENCODE_SESSION_ID resolves live
-      // thin-client marker (`linkRefMode: enabled`) and routes to the right daemon.
+      // 3) `botmux send` with the same stale ambient env still resolves the
+      // current native session, daemon, and live marker (`linkRefMode: enabled`).
       writeFileSync(join(markersDir, String(thinClient.pid!)), JSON.stringify({
         sessionId: 'sid-oc2-shared',
         turnId: 'om_live_oc2_turn',
@@ -193,6 +208,9 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
         '--no-mention',
       ], {
         OPENCODE_SESSION_ID: OPENCODE_SID,
+        BOTMUX_SESSION_ID: 'sid-ambient',
+        BOTMUX_LARK_APP_ID: 'cli_a_other',
+        BOTMUX_TURN_ID: 'om_stale_turn_0',
       });
       expect(send.stderr).not.toContain('无法推断 session-id');
       expect(wrongDaemonReqs).toEqual([]);

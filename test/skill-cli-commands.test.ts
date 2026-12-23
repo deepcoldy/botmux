@@ -1294,4 +1294,37 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
       OPENCODE_SESSION_ID: ocSid,
     }, conflict)).toBeUndefined();
   });
+
+  it('lets a unique OpenCode 2 native binding outrank stale explicit env but preserves v1 fallback', () => {
+    const ocSid = 'ses_0123456789abcdef0123456789';
+    const agyUuid = '278299f3-8715-4d67-b7e6-35d28d2f4f74';
+    const native = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? 's-current' : undefined);
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, native)).toBe('s-current');
+    expect(native).toHaveBeenCalledWith({ cliId: 'opencode2', cliSessionId: ocSid });
+
+    // No opencode2 hit: this may be OpenCode v1, so explicit env remains valid.
+    const v1 = vi.fn(() => undefined);
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 's-v1', OPENCODE_SESSION_ID: ocSid,
+    }, v1)).toBe('s-v1');
+
+    const ambiguous = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? ['s-a', 's-b'] : undefined);
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, ambiguous)).toBeUndefined();
+
+    const conflict = vi.fn((opts: { cliId: string }) => opts.cliId === 'opencode2' ? 's-current' : 's-agy');
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient',
+      ANTIGRAVITY_CONVERSATION_ID: agyUuid,
+      OPENCODE_SESSION_ID: ocSid,
+    }, conflict)).toBeUndefined();
+
+    const unreadable = vi.fn(() => { throw new Error('store unreadable'); });
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
+    }, unreadable)).toBeUndefined();
+  });
 });
