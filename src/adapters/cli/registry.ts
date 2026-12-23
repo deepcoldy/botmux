@@ -494,6 +494,9 @@ export function isDshOfficialRunnerCliId(
   cliId: string | null | undefined,
   dshRuntime?: 'official' | 'tui',
 ): boolean {
+  // dsh-web always runs the auto-delivering Web Gateway runner; the legacy
+  // dshRuntime tui toggle applies only to bare `dsh`.
+  if (cliId === 'dsh-web') return true;
   return cliId === 'dsh' && dshRuntime !== 'tui';
 }
 
