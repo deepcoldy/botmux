@@ -22,6 +22,7 @@ import { isRemoteBackendId } from '../../core/remote-cli-ids.js';
 import { runtimePathOverride } from '../../adapters/cli/runtime.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions, normalizeCustomModels } from '../../core/model-value-pattern.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
+import { disambiguateModelLabels, uniquifyOptionTexts } from '../../utils/model-labels.js';
 
 export interface ModelPickerLoad {
   /** Missing entries and an unavailable query both mean unknown, never idle. */
@@ -242,17 +243,8 @@ export function disambiguateCardModelLabels(
   if (!labels) return undefined;
   const effectiveName = (slug: string): string =>
     Object.prototype.hasOwnProperty.call(labels, slug) ? labels[slug]! : slug;
-  const counts = new Map<string, number>();
-  for (const slug of models) {
-    const name = effectiveName(slug);
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  const out: Record<string, string> = {};
-  for (const slug of models) {
-    const name = effectiveName(slug);
-    out[slug] = counts.get(name)! > 1 ? `${name} (${slug})` : name;
-  }
-  return out;
+  // 多轮消歧保证不同 slug 的可见文案永不相撞（含原始名恰好等于生成后缀的情况）。
+  return disambiguateModelLabels(models, effectiveName);
 }
 
 function resolveModelChoiceLabels(
@@ -263,7 +255,8 @@ function resolveModelChoiceLabels(
   if (cliId !== 'qodercli') {
     if (!extra) return extra;
     // 非 Qoder 的 live 标签同样过控制字符/长度边界；非法条目丢弃后回退 slug。
-    const sanitized: Record<string, string> = {};
+    // null 原型避免 __proto__/constructor 等键写入时落到原型上。
+    const sanitized: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const [slug, raw] of Object.entries(extra)) {
       const label = sanitizeCardModelLabel(raw);
       if (label && label !== slug) sanitized[slug] = label;
@@ -825,6 +818,12 @@ export function buildSessionModelPickerCard(
   const resolvedLabels = resolveModelChoiceLabels(cliId, labelScope, modelLabels);
   const labels = disambiguateCardModelLabels(labelScope, resolvedLabels) ?? resolvedLabels;
   const effort = !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
+  // 最终文案（含「当前」标记）再做一轮唯一性保证，避免装饰后缀与某个原始名相撞。
+  const currentSuffix = observationIsCurrent ? ` ${t('card.reply_actions.model_current', undefined, loc)}` : '';
+  const sessionOptions = uniquifyOptionTexts(safeModels.map(model => ({
+    value: model,
+    text: modelOptionLabel(model, load, loc, labels) + (observationIsCurrent && model === observedModel ? currentSuffix : ''),
+  })));
   const binding = {
     session_id: ds.session.sessionId, root_id: rootId, lark_app_id: ds.larkAppId, chat_id: ds.chatId,
     ...(claude ? { claude_settings_version: claudeSettingsPickerVersion(ds), picker_action: action,
@@ -875,14 +874,7 @@ export function buildSessionModelPickerCard(
           tag: 'select_static',
           placeholder: { tag: 'plain_text', content: selection ? displayModelName(selection, labels) : t(claude ? 'card.models.cli_default' : 'card.reply_actions.model', undefined, loc) },
           ...(selection && safeModels.includes(selection) ? { initial_option: selection } : {}),
-          options: safeModels.map(model => ({
-            text: {
-              tag: 'plain_text',
-              content: modelOptionLabel(model, load, loc, labels)
-                + (observationIsCurrent && model === observedModel ? ` ${t('card.reply_actions.model_current', undefined, loc)}` : ''),
-            },
-            value: model,
-          })),
+          options: sessionOptions.map(option => ({ text: { tag: 'plain_text', content: option.text }, value: option.value })),
           value: { action, ...binding },
         }],
       }] : [{ tag: 'markdown', content: t(resolveEmptyModelHintKey(ds), undefined, loc) }]),
@@ -1081,8 +1073,11 @@ export function buildDefaultModelPickerCard(
   const labelScope = currentModel && !limited.includes(currentModel) ? [currentModel, ...limited] : limited;
   const resolvedLabels = resolveModelChoiceLabels(cliId, labelScope, modelLabels);
   const labels = disambiguateCardModelLabels(labelScope, resolvedLabels) ?? resolvedLabels;
-  const choices = [{ text: t('card.models.cli_default', undefined, loc), value: CONFIG_UNSET },
-    ...limited.map(model => ({ text: modelOptionLabel(model, load, loc, labels), value: model }))];
+  // 最终文案（含 CLI 默认哨兵与负载后缀）再做唯一化，哨兵在首位故保持干净。
+  const choices = uniquifyOptionTexts([
+    { text: t('card.models.cli_default', undefined, loc), value: CONFIG_UNSET },
+    ...limited.map(model => ({ text: modelOptionLabel(model, load, loc, labels), value: model })),
+  ]);
   const initial = currentModel && choices.some(c => c.value === currentModel) ? currentModel
     : (customModelsOnly || replaceBuiltIn) && currentModel ? undefined : CONFIG_UNSET;
   const efforts = reasoning ? reasoningEffortsForCliModel(reasoning.cliId, currentModel) : [];
