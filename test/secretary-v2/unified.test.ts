@@ -197,30 +197,51 @@ describe('owner identity factor classification', () => {
     sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId, ...over },
   });
 
-  it('classifies matching open_id + union as owner and a different open_id as other', () => {
+  it('requires BOTH factors to match for owner', () => {
     expect(classifySecretaryOwner(binding, ownerSender())).toBe('owner');
-    expect(classifySecretaryOwner(binding, ownerSender({ open_id: 'ou_stranger' }))).toBe('other');
   });
 
-  it('flags a missing or conflicting union factor as anomaly (fail closed, not legacy)', () => {
+  it('flags any partial match as anomaly (missing or conflicting factor)', () => {
     expect(classifySecretaryOwner(binding, ownerSender({ union_id: undefined }))).toBe('anomaly');
     expect(classifySecretaryOwner(binding, ownerSender({ union_id: '' }))).toBe('anomaly');
     expect(classifySecretaryOwner(binding, ownerSender({ union_id: 'on_other' }))).toBe('anomaly');
+    // union 匹配但 open_id 缺失 / 冲突：同样是不对称，必须 fail-closed。
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: undefined }))).toBe('anomaly');
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: 'ou_other' }))).toBe('anomaly');
+  });
+
+  it('returns other only when neither factor matches', () => {
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: 'ou_stranger', union_id: 'on_stranger' }))).toBe('other');
+    expect(classifySecretaryOwner(binding, { sender_type: 'user', sender_id: {} })).toBe('other');
+  });
+
+  const dmCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, chatType: 'p2p', messageId: 'om_dm', scope: 'chat', anchor: owner.dmChatId };
+  const groupCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: 'oc_group', chatType: 'group', messageId: 'om_g', scope: 'chat', anchor: 'oc_group' };
+  const textData = (sender: unknown, text = '查进度', chatId = owner.dmChatId, messageId = 'om_dm') => ({
+    sender,
+    message: { message_id: messageId, chat_id: chatId, chat_type: chatId === owner.dmChatId ? 'p2p' : 'group', message_type: 'text', content: JSON.stringify({ text }) },
   });
 
   it('detects anomaly only for an otherwise-eligible owner candidate in DM or @ group', () => {
-    const dmCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, chatType: 'p2p', messageId: 'om_dm', scope: 'chat', anchor: owner.dmChatId };
-    const dmData = { sender: ownerSender({ union_id: undefined }), message: { message_id: 'om_dm', chat_id: owner.dmChatId, chat_type: 'p2p', message_type: 'text' } };
-    expect(secretaryIdentityAnomaly(binding, dmData, dmCtx, false)).toBe(true);
-
-    const groupCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: 'oc_group', chatType: 'group', messageId: 'om_g', scope: 'chat', anchor: 'oc_group' };
-    const groupData = { sender: ownerSender({ union_id: 'on_other' }), message: { message_id: 'om_g', chat_id: 'oc_group', chat_type: 'group', message_type: 'text' } };
+    expect(secretaryIdentityAnomaly(binding, textData(ownerSender({ union_id: undefined })), dmCtx, false)).toBe(true);
+    const groupData = textData(ownerSender({ union_id: 'on_other' }), '查进度', 'oc_group', 'om_g');
     expect(secretaryIdentityAnomaly(binding, groupData, groupCtx, true)).toBe(true);
-    // Not @-mentioned in a group → not a candidate → legacy path stays neutral.
+    // 未 @ 的群消息不是候选 → 保持旧路径。
     expect(secretaryIdentityAnomaly(binding, groupData, groupCtx, false)).toBe(false);
-    // A different open_id is never an anomaly (must stay on the legacy path).
-    const strangerData = { sender: ownerSender({ open_id: 'ou_x', union_id: undefined }), message: groupData.message };
-    expect(secretaryIdentityAnomaly(binding, strangerData, groupCtx, true)).toBe(false);
+    // 双因子都不匹配的陌生人不是 anomaly（走普通旧路径鉴权）。
+    const stranger = textData(ownerSender({ open_id: 'ou_x', union_id: 'on_x' }), '查进度', 'oc_group', 'om_g');
+    expect(secretaryIdentityAnomaly(binding, stranger, groupCtx, true)).toBe(false);
+  });
+
+  it('does not flag commands or special workflows even with a partial identity', () => {
+    const badUnion = ownerSender({ union_id: undefined });
+    const helpCtx = { ...dmCtx, commandTrigger: true };
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion, '/help'), helpCtx, false)).toBe(false);
+    // /secretary off 正文是斜杠命令，即使没有 commandTrigger 标记也不吞。
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion, '/secretary off'), dmCtx, false)).toBe(false);
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion), { ...dmCtx, messageListener: true }, false)).toBe(false);
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion), { ...dmCtx, oncallPrivateIntake: true }, false)).toBe(false);
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion), { ...dmCtx, promptOverride: { prompt: 'x' } as never }, false)).toBe(false);
   });
 });
 

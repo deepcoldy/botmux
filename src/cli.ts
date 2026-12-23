@@ -14804,15 +14804,19 @@ async function cmdSend(
   // 个人助理模式保持会话隔离、不启用秘书共用会话：绑定私聊里的原有跨群 send
   // 必须照旧放行，不能套用「秘书主会话禁止改投」。
   const secretaryAppIdForGuard = originSession?.larkAppId ?? s.larkAppId;
-  // 注意：cmdSend 后面（oncall 段）有一个同名的局部 `const { getBot } = await
-  // import(...)`，会在整个函数作用域遮蔽顶层导入；这里在其声明之前不能直接引用
-  // getBot（TDZ），故用独立名字动态导入读取 assistantMode。
+  // 个人助理模式的权威事实源是磁盘上的 live bots.json：普通无 send-cred 的 CLI
+  // 路径不会 registerBot，内存 getBot 会抛 "Bot not registered"。lookupCliLiveBotConfig
+  // 直接 loadBotConfigs()，在该路径也能读到 assistantMode；读不到才按非助理处理。
   let secretaryAssistantMode = false;
   try {
-    const { getBot: getBotConfigForGuard } = await import('./bot-registry.js');
-    secretaryAssistantMode = getBotConfigForGuard(secretaryAppIdForGuard)?.config?.assistantMode === true;
+    const liveLookup = lookupCliLiveBotConfig(secretaryAppIdForGuard);
+    secretaryAssistantMode = liveLookup.status === 'loaded' && liveLookup.live?.assistantMode === true;
   } catch { secretaryAssistantMode = false; }
-  if (!secretaryAssistantMode && (secretaryRequest !== undefined || (originSession?.chatType === 'p2p' && secretaryRedirect))) {
+  // 既有 secretary_ 请求一旦产生就始终保留来源绑定/改投约束，即使之后模式切到
+  // assistantMode；只有不带 secretary_ 的普通助理发送才豁免跨群改投限制。
+  const secretaryGuardNeeded = secretaryRequest !== undefined
+    || (originSession?.chatType === 'p2p' && secretaryRedirect && !secretaryAssistantMode);
+  if (secretaryGuardNeeded) {
     const { getBinding } = await import('./secretary-v2/bindings.js');
     const binding = getBinding(sendDataDir, secretaryAppIdForGuard);
     if (secretaryRequest !== undefined || binding?.status === 'on' && binding.dmChatId === originSession?.chatId) {
@@ -15805,7 +15809,8 @@ async function cmdSend(
     process.exit(2);
   }
   let publicOrigin: import('./secretary-v2/unified.js').SecretaryOrigin | undefined;
-  if (secretaryRequest !== undefined && !secretaryAssistantMode) {
+  // 既有 secretary_ 请求始终走草稿/公开转换，不因当前 assistantMode 切换而豁免。
+  if (secretaryRequest !== undefined) {
     const { SecretaryRequests } = await import('./secretary-v2/unified.js');
     const { getBinding } = await import('./secretary-v2/bindings.js');
     const binding = getBinding(sendDataDir, s.larkAppId);

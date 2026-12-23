@@ -47,38 +47,73 @@ export function unifiedBinding(dataDir: string, appId: string) {
 
 /**
  * Classify the sender identity for the unified intake.
- * - `other`: open_id is not the bound owner → leave the legacy route untouched.
- * - `owner`: app-scoped open_id matches AND the (present) union_id matches.
- * - `anomaly`: open_id matches the bound owner but the union factor is missing
- *   or conflicts. The event is signed by Feishu, so this is not a stranger;
- *   silently dropping it into the legacy group session would switch reply
- *   policy without consent. Callers must fail closed (visible notice + consume).
+ * - `owner`: BOTH app-scoped open_id and tenant union_id exactly match the binding.
+ * - `anomaly`: exactly one factor matches (the other is missing or conflicts).
+ *   The event is signed by Feishu, so this is not a random stranger; silently
+ *   dropping it into the legacy group session would switch reply policy without
+ *   consent. Callers must fail closed (visible notice + consume).
+ * - `other`: neither factor matches → leave the legacy route untouched.
  */
-export type SecretaryOwnerIdentity = 'other' | 'owner' | 'anomaly';
+export type SecretaryOwnerIdentity = 'owner' | 'anomaly' | 'other';
 export function classifySecretaryOwner(binding: SecretaryBinding, sender: any): SecretaryOwnerIdentity {
   const senderId = sender?.sender_id ?? sender?.id;
   const openId = typeof senderId?.open_id === 'string' ? senderId.open_id : undefined;
-  if (openId !== binding.ownerOpenId) return 'other';
   const unionId = typeof senderId?.union_id === 'string' ? senderId.union_id : '';
-  if (unionId && unionId !== binding.ownerUnionId) return 'anomaly';
-  if (!unionId) return 'anomaly';
-  return 'owner';
+  const openMatches = openId === binding.ownerOpenId;
+  const unionMatches = unionId.length > 0 && unionId === binding.ownerUnionId;
+  if (openMatches && unionMatches) return 'owner';
+  if (openMatches || unionMatches) return 'anomaly';
+  return 'other';
+}
+
+interface SecretaryCandidateGate {
+  text: string;
+  body: string;
+  group: boolean;
+  topicId?: string;
 }
 
 /**
- * True only when an open_id-matching owner event is otherwise a secretary
- * candidate (bound DM text, or a text @-mention in a group/topic) but carries
- * a missing/conflicting union factor. Used to fail closed before legacy routing.
+ * Shared "is this a normal owner text intake?" eligibility, independent of the
+ * identity factor. Both the strict unified path and the fail-closed anomaly
+ * path MUST use this so commands (/help, /secretary …), message listeners,
+ * oncall/private-intake, prompt override and other special workflows are never
+ * consumed by the identity check.
  */
-export function secretaryIdentityAnomaly(binding: SecretaryBinding, data: any, ctx: RoutingContext, mentioned: boolean): boolean {
-  if (binding.status !== 'on' || ctx.larkAppId !== binding.secretaryAppId) return false;
+function secretaryCandidateGate(
+  binding: SecretaryBinding, data: any, ctx: RoutingContext, mentioned: boolean,
+): SecretaryCandidateGate | null {
   const sender = data?.sender;
   const message = data?.message;
-  if (sender?.sender_type !== 'user' || message?.message_type !== 'text') return false;
-  if (message?.chat_id !== ctx.chatId || message?.message_id !== ctx.messageId) return false;
-  const candidate = ctx.chatType === 'p2p' ? ctx.chatId === binding.dmChatId : mentioned;
-  if (!candidate) return false;
-  return classifySecretaryOwner(binding, sender) === 'anomaly';
+  if (binding.status !== 'on' || ctx.larkAppId !== binding.secretaryAppId || sender?.sender_type !== 'user') return null;
+  if (message?.chat_id !== ctx.chatId || message?.message_id !== ctx.messageId || message?.chat_type !== ctx.chatType) return null;
+  if (!/^om_[\w-]+$/.test(ctx.messageId)) return null;
+  if (ctx.messageListener || ctx.substituteTrigger || ctx.runtimeRoutingAnchor
+    || ctx.commandTrigger || ctx.forceTopicApplied || ctx.promptOverride || ctx.oncallPrivateIntake || ctx.personalBridgeInbound
+    || ctx.vcMeetingImTurnOrigin || ctx.crossChatThreadFollowUp || ctx.askTextReplyOnly || ctx.forwardSeedData) return null;
+  if (message?.message_type !== 'text') return null;
+  const group = ctx.chatType === 'group';
+  if (group ? !mentioned || ctx.chatId === binding.dmChatId : ctx.chatId !== binding.dmChatId) return null;
+  let text: unknown;
+  try { text = JSON.parse(message.content).text; } catch { return null; }
+  if (typeof text !== 'string') return null;
+  const body = text.replace(/^(?:\s*@_user_\d+\s*)+/, '').trim();
+  // Slash commands and pasted OAuth/code URLs stay on their original route.
+  if (!body || body.startsWith('/') || (/^https?:\/\//i.test(body) && /[?&]code=/.test(body))) return null;
+  const topicId = group && message.thread_id ? message.root_id || ctx.recoveredThreadRootId || message.message_id : undefined;
+  return { text, body, group, ...(topicId ? { topicId } : {}) };
+}
+
+/**
+ * True only when an otherwise-eligible owner candidate carries a partial /
+ * conflicting identity factor (one of open_id/union_id matches, the other does
+ * not). Used to fail closed before legacy routing. Commands and special
+ * workflows are excluded by the shared gate.
+ */
+export function secretaryIdentityAnomaly(binding: SecretaryBinding, data: any, ctx: RoutingContext, mentioned: boolean): boolean {
+  const gate = secretaryCandidateGate(binding, data, ctx, mentioned);
+  if (!gate) return false;
+  return classifySecretaryOwner(binding, data?.sender) === 'anomaly';
 }
 
 function needsPrivateReview(text: string): boolean {
@@ -90,30 +125,18 @@ function needsPrivateReview(text: string): boolean {
 }
 
 export function secretaryInput(binding: SecretaryBinding, data: any, ctx: RoutingContext, mentioned: boolean) {
-  const sender = data?.sender;
-  const message = data?.message;
-  if (binding.status !== 'on' || ctx.larkAppId !== binding.secretaryAppId || sender?.sender_type !== 'user'
-    || sender.sender_id?.open_id !== binding.ownerOpenId || sender.sender_id?.union_id !== binding.ownerUnionId
-    || message?.chat_id !== ctx.chatId || message?.message_id !== ctx.messageId || message?.chat_type !== ctx.chatType
-    || !/^om_[\w-]+$/.test(ctx.messageId) || ctx.messageListener || ctx.substituteTrigger || ctx.runtimeRoutingAnchor
-    || ctx.commandTrigger || ctx.forceTopicApplied || ctx.promptOverride || ctx.oncallPrivateIntake || ctx.personalBridgeInbound
-    || ctx.vcMeetingImTurnOrigin || ctx.crossChatThreadFollowUp || ctx.askTextReplyOnly || ctx.forwardSeedData
-    || message.message_type !== 'text') return null;
-  const group = ctx.chatType === 'group';
-  if (group ? !mentioned || ctx.chatId === binding.dmChatId : ctx.chatId !== binding.dmChatId) return null;
-  let text: unknown;
-  try { text = JSON.parse(message.content).text; } catch { return null; }
-  if (typeof text !== 'string') return null;
-  const body = text.replace(/^(?:\s*@_user_\d+\s*)+/, '').trim();
-  if (!body || body.startsWith('/') || /^https?:\/\//i.test(body) && /[?&]code=/.test(body)) return null;
-  const topicId = group && message.thread_id ? message.root_id || ctx.recoveredThreadRootId || message.message_id : undefined;
+  const gate = secretaryCandidateGate(binding, data, ctx, mentioned);
+  if (!gate) return null;
+  // 双因子必须全部匹配；任一因子缺失/冲突由 secretaryIdentityAnomaly 走 fail-closed。
+  if (classifySecretaryOwner(binding, data?.sender) !== 'owner') return null;
+  const { text, body, group, topicId } = gate;
   const origin: SecretaryOrigin = {
     requestId: sha256Hex(JSON.stringify([ctx.larkAppId, binding.revision, ctx.chatId, ctx.messageId])).slice(0, 24),
     revision: binding.revision, chatId: ctx.chatId, messageId: ctx.messageId, createdAt: Date.now(),
     ...(group ? { inputDigest: sha256Hex(text) } : {}),
     ...(group && !needsPrivateReview(body)
       ? { allowPublicReply: true as const } : {}),
-    ...(topicId ? { topicId, threadId: message.thread_id } : {}),
+    ...(topicId ? { topicId, threadId: data?.message?.thread_id } : {}),
   };
   const turnId = group ? `secretary_${origin.requestId}` : ctx.messageId;
   const target: RoutingContext = {
@@ -123,7 +146,7 @@ export function secretaryInput(binding: SecretaryBinding, data: any, ctx: Routin
   };
   const projected = group ? { ...data, message: {
     message_id: turnId, chat_type: 'p2p', chat_id: binding.dmChatId, message_type: 'text',
-    content: message.content, mentions: message.mentions, create_time: message.create_time,
+    content: data.message.content, mentions: data.message.mentions, create_time: data.message.create_time,
   } } : data;
   return { target, projected, origin, group, text: text.trim() };
 }
