@@ -61,6 +61,7 @@ const CLAUDE_ORDINARY_YES = [
 // The handler's free variables, injected as globals for the eval'd copy.
 let trustHandledValue = false;
 let claudePendingValue = false;
+let claudeAwaitYesValue = false;
 let claudeExplicitlyDenied = false;
 let restrictedGateHandledValue = false;
 let restrictedArmedValue = false;
@@ -79,6 +80,11 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
     configurable: true,
     get: () => claudePendingValue,
     set: (v: boolean) => { claudePendingValue = v; },
+  });
+  Object.defineProperty(globalThis, 'claudeTrustAwaitYes', {
+    configurable: true,
+    get: () => claudeAwaitYesValue,
+    set: (v: boolean) => { claudeAwaitYesValue = v; },
   });
   Object.defineProperty(globalThis, 'restrictedFolderGateHandled', {
     configurable: true,
@@ -100,6 +106,7 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
   g.activeClaudeStateJsonPath = '/tmp/test-claude.json';
   g.cliAdapter = { claudeStateJsonPath: '/tmp/test-claude.json' };
   g.CLAUDE_HOME_TRUST_RECHECK_MS = 150;
+  g.CLAUDE_TRUST_DOWN_RECHECK_MAX_ATTEMPTS = 6;
   g.isCodexFamilyCliId = isCodexFamilyCliId;
   // Evidence-authority gates the production timer consults before sending.
   g.backendScreenEvidenceIsAuthoritativeForMutation = () => mutationAuthoritative;
@@ -466,6 +473,7 @@ describe('Claude home-folder trust confirmation', () => {
     vi.useFakeTimers();
     trustHandledValue = false;
     claudePendingValue = false;
+    claudeAwaitYesValue = false;
     claudeExplicitlyDenied = false;
     restrictedGateHandledValue = false;
     restrictedArmedValue = false;
@@ -548,10 +556,11 @@ describe('Claude home-folder trust confirmation', () => {
     authoritativeScreen = CLAUDE_HOME_NO;
     const handler = extractTrustHandler();
     handler(CLAUDE_HOME_NO);
-    vi.advanceTimersByTime(550);
+    // Advance past the 400ms arm + all six 150ms post-Down rechecks.
+    vi.advanceTimersByTime(400 + 6 * 150 + 50);
     expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
     expect(trustHandledValue).toBe(false);
-    expect(claudePendingValue).toBe(false);
+    expect(claudePendingValue, 'retry window exhausted releases the arm').toBe(false);
   });
 
   it('fails closed when the operator leaves the dialog after Down', () => {
@@ -617,6 +626,102 @@ describe('Claude home-folder trust confirmation', () => {
     handler(CLAUDE_HOME_NO);
     vi.advanceTimersByTime(550);
     expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(trustHandledValue).toBe(false);
+  });
+
+  it('confirms HOME after a slow repaint that lands Yes just after the first 150ms check', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    // First post-Down capture at +150ms is still the No frame (slow redraw).
+    vi.advanceTimersByTime(150);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    // The Yes frame repaints later and arrives as a new chunk.
+    authoritativeScreen = CLAUDE_HOME_YES;
+    handler(CLAUDE_HOME_YES);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('confirms a HOME Yes frame that arrives after the Down recheck window via the retained await-Yes phase', () => {
+    const sendSpecialKeys = vi.fn();
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    // Let the whole bounded recheck window elapse while the screen stays No.
+    vi.advanceTimersByTime(400 + 6 * 150 + 50);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down']]);
+    expect(claudePendingValue).toBe(false);
+    expect(claudeAwaitYesValue, 'our Down phase is retained').toBe(true);
+    // The slow repaint finally lands as a fresh Yes chunk after the window.
+    authoritativeScreen = CLAUDE_HOME_YES;
+    handler(CLAUDE_HOME_YES);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('does not latch trustHandled when the initial Enter delivery fails and retries on the next frame', () => {
+    let enterAttempts = 0;
+    const sendSpecialKeys = vi.fn((key: string) => {
+      if (key === 'Enter') {
+        enterAttempts += 1;
+        return enterAttempts >= 2; // first delivery reports failure, second succeeds
+      }
+      return true;
+    });
+    installClaude({ sendSpecialKeys }, { workingDir: '/workspace/repo' });
+    authoritativeScreen = CLAUDE_ORDINARY_YES;
+    const handler = extractTrustHandler();
+    handler('Yes, I trust this folder');
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
+    expect(trustHandledValue, 'a failed delivery must not latch trustHandled').toBe(false);
+    // The dialog is still up; a later trust frame must be allowed to retry.
+    handler('Yes, I trust this folder');
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls.filter(c => c[0] === 'Enter')).toHaveLength(2);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('does not latch when the post-Down Enter delivery fails and retries on a later Yes frame', () => {
+    let enterAttempts = 0;
+    const sendSpecialKeys = vi.fn((key: string) => {
+      if (key === 'Down') authoritativeScreen = CLAUDE_HOME_YES;
+      if (key === 'Enter') {
+        enterAttempts += 1;
+        return enterAttempts >= 2;
+      }
+      return true;
+    });
+    installClaude({ sendSpecialKeys });
+    authoritativeScreen = CLAUDE_HOME_NO;
+    const handler = extractTrustHandler();
+    handler(CLAUDE_HOME_NO);
+    vi.advanceTimersByTime(550);
+    expect(sendSpecialKeys.mock.calls[0]).toEqual(['Down']);
+    expect(trustHandledValue, 'a failed post-Down Enter must not latch').toBe(false);
+    // A later Yes frame retries delivery.
+    handler(CLAUDE_HOME_YES);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys.mock.calls).toEqual([['Down'], ['Enter'], ['Enter']]);
+    expect(trustHandledValue).toBe(true);
+  });
+
+  it('propagates a false write() result so the fallback backend can retry', () => {
+    const write = vi.fn(() => false);
+    installClaude({ write }, { workingDir: '/workspace/repo' });
+    authoritativeScreen = CLAUDE_ORDINARY_YES;
+    const handler = extractTrustHandler();
+    handler('Yes, I trust this folder');
+    vi.advanceTimersByTime(400);
+    expect(write).toHaveBeenCalledWith('\r');
     expect(trustHandledValue).toBe(false);
   });
 

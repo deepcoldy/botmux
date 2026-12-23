@@ -95,6 +95,26 @@ describe('detectCliStartupBlocker', () => {
     expect(detectCliStartupBlocker(screen)).toBeNull();
   });
 
+  it('attributes both trust wordings to every Claude-family fork including Relay', () => {
+    const legacy = [
+      'Quick safety check: Is this a project you created or one you trust?',
+      '❯ 1. Yes, I trust this folder',
+      '  2. No, exit',
+    ].join('\n');
+    const modern = [
+      'Trust this folder?',
+      '/workspace/repo',
+      '❯ No, exit',
+      '  Yes, I trust this folder',
+    ].join('\n');
+    for (const cliId of ['claude-code', 'seed', 'genius', 'relay']) {
+      expect(detectCliStartupBlocker(legacy, cliId)?.rule, cliId).toBe('claude-folder-trust');
+      expect(detectCliStartupBlocker(modern, cliId)?.rule, cliId).toBe('claude-folder-trust');
+    }
+    // A CLI id that is not in either allowlist must not be claimed as Claude.
+    expect(detectCliStartupBlocker(modern, 'some-other-cli')).toBeNull();
+  });
+
   it('does not fire on the Claude Code composer those questions lead to', () => {
     expect(detectCliStartupBlocker(fixture('claude-2.1.310-composer.txt'))).toBeNull();
   });

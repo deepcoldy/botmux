@@ -8094,18 +8094,26 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_dir_mode', message: 'dirMode 必须是 fixed 或 card' });
       }
       const dirMode = dirModeRaw === 'fixed' ? 'fixed' as const : dirModeRaw === 'card' ? 'card' as const : undefined;
-      // 仅新建 fixed 的空值使用可自动创建的独立 workspace；card 空值仍扫描 ~，
-      // 显式路径保持原有的存在性校验，不改变存量 Bot 的运行时回落。
-      const directory = validateNewBotWorkingDir(
-        typeof parsed.workingDir === 'string' ? parsed.workingDir : undefined,
-        // 克隆最终采用源 Bot 目录；这里只做旧式存在性检查，绝不创建会被
-        // cloneBotConfig 覆盖的默认 workspace。
-        typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim() ? undefined : dirMode,
-      );
-      if (!directory.validation.ok) {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${directory.validation.path}` });
+      const rawWorkingDir = typeof parsed.workingDir === 'string' ? parsed.workingDir : undefined;
+      const isCloneRequest = typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim().length > 0;
+      // Only a NEW fixed bot with a BLANK directory opts into the isolated
+      // workspace that this one path may create. Every other case keeps the
+      // historical list-aware validation: card scan roots may be a
+      // comma-separated list, and clones ultimately adopt the source dir.
+      let workingDir: string;
+      if (!isCloneRequest && dirMode === 'fixed' && !rawWorkingDir?.trim()) {
+        const directory = validateNewBotWorkingDir(undefined, 'fixed');
+        if (!directory.validation.ok) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${directory.validation.path}` });
+        }
+        workingDir = directory.workingDir;
+      } else {
+        workingDir = rawWorkingDir?.trim() || '~';
+        const badWorkingDirs = invalidWorkingDirs({ workingDir });
+        if (badWorkingDirs.length > 0) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${badWorkingDirs.join(', ')}` });
+        }
       }
-      const workingDir = directory.workingDir;
       const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
       const appName = typeof parsed.appName === 'string' && parsed.appName.trim() ? parsed.appName.trim() : undefined;
       if (appName && Array.from(appName).length > 64) {

@@ -77,13 +77,14 @@ const RULES: readonly StartupBlockerRule[] = [
     folderAfter: /Do you trust the contents of this directory\?/,
   },
   {
-    // Claude Code 2.1.x / Seed / Genius. Newer builds use "Trust this folder?"
+    // Claude Code and its Claude-family forks (Seed / Genius / Relay, all built
+    // via createClaudeFamilyAdapter). Newer builds use "Trust this folder?"
     // (including the session-only $HOME form) instead of "Quick safety check".
     // Antigravity shares the newer wording, so rule order is not an identity
     // signal: cliIds (and a missing-id refusal) keeps both attributions exact.
     rule: 'claude-folder-trust',
     kind: 'folder_trust',
-    cliIds: ['claude-code', 'seed', 'genius'],
+    cliIds: ['claude-code', 'seed', 'genius', 'relay'],
     all: [/(?:Quick safety check: Is this a project you created or one you trust\?|Trust this folder\?)/, dialogLine('Yes, I trust this folder')],
   },
   {
