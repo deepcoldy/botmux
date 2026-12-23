@@ -30,6 +30,7 @@ import {
   type ImUserBridgeInboundPollResponse,
 } from './plugins/im-user-bridge/protocol.js';
 import type { RoutingContext } from '../im/lark/event-dispatcher.js';
+import { buildWorkflowGrillPrompt } from '../im/lark/workflow-slash-command.js';
 
 const DEDUP_TTL_MS = 10 * 60_000;
 const DEDUP_FALLBACK_BUCKET_MS = 60_000;
@@ -397,6 +398,25 @@ export interface PersonalSubstituteInboundDeliveryOptions {
   log?: Pick<typeof logger, 'info'>;
 }
 
+/** Apply the bridge protocol cap only after full-text routing/classification.
+ * Other Bot/CLI ingress keeps its existing payload semantics. */
+export function capPersonalBridgeExecutionText(
+  ctx: Pick<RoutingContext, 'personalBridgeInbound'>,
+  text: string,
+): string {
+  return ctx.personalBridgeInbound === true
+    ? truncateInboundTextForModel(text, PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH)
+    : text;
+}
+
+/** Shared by both daemon workflow entries after the full goal was classified. */
+export function buildPersonalBridgeWorkflowPrompt(
+  ctx: Pick<RoutingContext, 'personalBridgeInbound'>,
+  goal: string,
+): string {
+  return capPersonalBridgeExecutionText(ctx, buildWorkflowGrillPrompt(goal));
+}
+
 /** Route one authenticated bridge message through the ordinary daemon ingress.
  * The claim is rolled back only when the route throws before its shared ingress
  * box records durable admission; post-admission UX failures must not requeue it. */
@@ -430,19 +450,9 @@ export function createPersonalSubstituteInboundDelivery(
       const messageId = message.openMessageId ?? message.providerMessageId;
       const chatId = admission.chatId;
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
-      // Admission/dedup/signature/pause classification above ran on the full text.
-      // Cap only the copy that enters daemon routing: the command lane feeds
-      // /goal pendingRawInput (raw_input worker payload), /workflow prompt
-      // expansion and resume delivery, none of which pass through the
-      // promptText cap below. The full text survives in personalEvidence.gateText
-      // for the post-async policy revalidation. Reuse the original reference
-      // for the common short case so no extra allocation is needed.
-      const routedText = truncateInboundTextForModel(
-        message.text,
-        PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
-      );
-      const routedMessage = routedText === message.text ? message : { ...message, text: routedText };
-      const data = personalSubstituteInboundLarkEvent(routedMessage);
+      // Keep the full event through every daemon routing/classification pass.
+      // Only the post-classification execution payload is capped by the daemon.
+      const data = personalSubstituteInboundLarkEvent(message);
       const topic = message.chatMode === 'topic';
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
       const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;

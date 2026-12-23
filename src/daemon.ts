@@ -1276,7 +1276,6 @@ import { startIssueOutboxPump } from './services/issue-outbox-pump.js';
 import type { CardActionData, CardHandlerDeps } from './im/lark/card-handler.js';
 import {
   parseWorkflowGrillTrigger,
-  buildWorkflowGrillPrompt,
   isLegacyTemplateCommand,
   LEGACY_TEMPLATE_RETIRED_MESSAGE,
   WORKFLOW_USAGE,
@@ -1420,6 +1419,8 @@ import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-se
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { evaluatePersonalSubstituteGate, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import {
+  buildPersonalBridgeWorkflowPrompt,
+  capPersonalBridgeExecutionText,
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
 } from './core/personal-substitute-inbound.js';
@@ -31008,7 +31009,7 @@ async function runPassthroughCascade(args: {
           continue;
         }
         const sentAt = ds.cliReadyGeneration ?? 0;
-        deliverPassthroughToExistingSession(ds, item.cmd, item.content, anchor, larkAppId, {
+        deliverPassthroughToExistingSession(ds, item.cmd, capPersonalBridgeExecutionText(ctx, item.content), anchor, larkAppId, {
           messageId: parsed.messageId,
           replyRootId: args.replyRootId,
           senderOpenId: args.senderOpenId,
@@ -32992,8 +32993,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
     // Keep any paired forward seed as task context; `/t` only strips its own
     // routing prefix from the follow-up text.
-    content = composeForwardFollowupContent(forwardSeedContent, forceTopic.prompt);
-    parsed.content = forceTopic.prompt;
+    // Keep the full prompt in the command/classification lane. Only the copy
+    // that becomes pending/worker input is capped for personal-bridge ingress.
+    const forceTopicExecutionPrompt = capPersonalBridgeExecutionText(ctx, forceTopic.prompt);
+    content = composeForwardFollowupContent(forwardSeedContent, forceTopicExecutionPrompt);
+    parsed.content = forceTopicExecutionPrompt;
     cmdContent = forceTopic.prompt;
     logger.info(`[/t] Force-topic invocation: prompt="${forceTopic.prompt.substring(0, 60)}" (scope=${scope}, anchor=${anchor.substring(0, 12)}, repo=${topicSpec.workingDir ?? '-'}, model=${topicSpec.model ?? '-'}, effort=${topicSpec.reasoningEffort ?? '-'}, title=${topicSpec.title ? 'yes' : 'no'})`);
   }
@@ -33112,7 +33116,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       await sessionReply(anchor, WORKFLOW_USAGE, 'text', larkAppId);
       return;
     }
-    workflowGrillPrompt = buildWorkflowGrillPrompt(newTopicGrill.goal);
+    workflowGrillPrompt = buildPersonalBridgeWorkflowPrompt(ctx, newTopicGrill.goal);
     content = workflowGrillPrompt;
     // 保留原 cmdContent（"/workflow new …"）供 title/日志；/workflow 非注册命令，
     // 下面的 parseSlashCommandInvocation 会让它落到正常 spawn 路径。
@@ -34132,7 +34136,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           replyRootId,
           parsed,
           cmd,
-          commandContent,
+          commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId,
           substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
@@ -36206,7 +36210,7 @@ async function handleThreadReplyAdmittedInner(
       await sessionReply(anchor, WORKFLOW_USAGE, 'text', larkAppId);
       return;
     }
-    workflowPrompt = buildWorkflowGrillPrompt(threadGrill.goal);
+    workflowPrompt = buildPersonalBridgeWorkflowPrompt(ctx, threadGrill.goal);
   } else if (isLegacyTemplateCommand(cmdContent)) {
     await sessionReply(anchor, LEGACY_TEMPLATE_RETIRED_MESSAGE, 'text', larkAppId);
     return;
@@ -39069,7 +39073,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           replyRootId,
           parsed,
           cmd,
-          commandContent,
+          commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId: senderOpenId,
           substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
@@ -39134,7 +39138,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
-        deliverPassthroughToExistingSession(ds, cmd, commandContent, anchor, larkAppId, {
+        deliverPassthroughToExistingSession(ds, cmd, capPersonalBridgeExecutionText(ctx, commandContent), anchor, larkAppId, {
           messageId: parsed.messageId,
           sourceChatId: data?.message?.chat_id,
           replyRootId,
