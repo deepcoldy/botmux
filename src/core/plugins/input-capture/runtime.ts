@@ -206,7 +206,9 @@ export function createInputCaptureRuntime(options: InputCaptureOptions) {
       return bindings[0]?.anchor;
     },
     capture(event: { messageId: string; chatId: string; anchor: string; senderOpenId: string; threadId?: string;
-      memberUnionId?: string; text: string; attachments?: CaptureAttachment[]; botSender: boolean }): boolean {
+      memberUnionId?: string; text: string; attachments?: CaptureAttachment[]; botSender: boolean;
+      /** 消息的发送时间（毫秒）。补收和重推会把旧消息送到登记之后。 */
+      sentAt?: number }): boolean {
       if (event.botSender || !valid(event.messageId) || !valid(event.senderOpenId)
         || event.threadId !== undefined && (!validThread(event.threadId) || !event.anchor.startsWith('om_'))
         || typeof event.text !== 'string' || !event.text.trim() && !event.attachments?.length) return false;
@@ -228,6 +230,8 @@ export function createInputCaptureRuntime(options: InputCaptureOptions) {
       const binding = state.bindings.find(b => b.active && b.chatId === event.chatId
         && b.anchor === event.anchor && b.ownerOpenId === event.senderOpenId);
       if (!binding) return false;
+      // 提问登记之前说的话不是它的回答，按普通消息处理。
+      if (event.sentAt !== undefined && event.sentAt < Date.parse(binding.createdAt)) return false;
       if (event.attachments?.length && !binding.captureAttachments) return false;
       const attachments = parseCaptureAttachments(event.attachments);
       // Once a binding owns a route, invalidated authority must not turn it into
