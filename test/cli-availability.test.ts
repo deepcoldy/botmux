@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ALL_CLI_IDS } from '../src/adapters/cli/registry.js';
 import { locateExecutable } from '../src/utils/executable.js';
+import { legacyTMatesUnavailableReason } from '../src/core/legacy-tmates.js';
 import {
   checkCliAvailability,
   checkCliAvailabilityAsync,
@@ -517,5 +518,38 @@ describe('whether a daemon that cannot launch its CLI stays out of Feishu event 
       .toBeUndefined();
     expect(existsSync(doctorRan)).toBe(false);
     expect(sleep).not.toHaveBeenCalled();
+  });
+});
+
+describe('legacy TMates wrapper availability (PR #5995 retirement)', () => {
+  const legacyInput = { cliId: 'remote-runner' as const, wrapperCli: 'botmux tmates-runner' };
+
+  it('reports the removed wrapper unavailable with a migration reason (sync)', () => {
+    const result = checkCliAvailability(legacyInput, { shellFallback: false });
+    expect(result.available).toBe(false);
+    expect(result.reason).toBe(legacyTMatesUnavailableReason());
+  });
+
+  it('reports the removed wrapper unavailable (async probe)', async () => {
+    const result = await checkCliAvailabilityAsync(legacyInput);
+    expect(result.available).toBe(false);
+    expect(result.status).toBe('unavailable');
+    expect(result.reason).toBe(legacyTMatesUnavailableReason());
+  });
+
+  it('preliminary probe also flags it unavailable', () => {
+    const result = preliminaryCliAvailability(legacyInput);
+    expect(result.available).toBe(false);
+    expect(result.status).toBe('unavailable');
+  });
+
+  it('does not flag a generic botmux wrapper as TMates', () => {
+    const result = checkCliAvailability({ cliId: 'remote-runner' as const, wrapperCli: 'botmux remote-runner' }, { shellFallback: false });
+    expect(result.reason).not.toBe(legacyTMatesUnavailableReason());
+  });
+
+  it('recognizes surrounding whitespace in the legacy wrapper', () => {
+    const result = checkCliAvailability({ ...legacyInput, wrapperCli: '  botmux tmates-runner  ' }, { shellFallback: false });
+    expect(result.available).toBe(false);
   });
 });

@@ -61,27 +61,23 @@ A plain `/group` or the Dashboard "New group" flow creates an ordinary group ins
 The owner or a human in `allowedUsers` @-mentions any bot managed by this deployment in the group and sends:
 
 ```text
-@bot /context-sharing on       # enable
+@bot /context-sharing on       # report counts and allow lookup in this group
+@bot /context-sharing on-demand # same as on
+@bot /context-sharing strict   # block lookups, keep counts and timestamps
 @bot /context-sharing status   # check status
 @bot /context-sharing off      # disable
 ```
 
 - One switch covers this group on this deployment. Mention rules stay the same and listening never starts a model. DMs and API virtual sessions are unsupported; `promptInjection=none` suppresses the hint.
 - Each bot stores one progress row for the main chat and one per native thread. On activation it recounts messages in Lark between the last confirmed trigger and the current one. It skips its own messages, recalls and runtime status posts, but includes substantive replies from other bots. Progress advances only after delivery is confirmed. New arrivals during that wait count next time.
+- A verified zero suppresses the hint but still advances progress on delivery confirmation. For new messages, the hint shows only the scope, count, earliest time and whether lookup is allowed.
 - Without a baseline, including on a new machine, the first hint is unverified. Confirmation establishes the baseline. After a restart the bot recounts. Timeouts, missing pages or missing boundaries never turn an unknown count into zero. If a boundary cannot be recovered, toggling off and on resets progress for the entire group.
-- In progress mode, `botmux history` and `botmux quoted` refuse to fetch original messages or download attachments. Provide any necessary context in the current request. This boundary does not cover that request or external client transcripts.
+- With on-demand reads, the bot can check the recent session index for missing context and use `botmux quoted MESSAGE_ID --no-download` for relevant messages. Explicit quotes can skip the index. No messages are injected automatically, but the client may retain lookup results.
+- Strict mode blocks `botmux history` and `botmux quoted`, including attachment downloads. This does not restrict the current request or independent tools.
 
-![History and quoted reads blocked in progress mode](/img/group-context-progress-cli.png)
+![History and quoted reads in on-demand and strict modes with simulated Feishu data](/img/group-context-progress-cli.png)
 
-Groups newly enabled with `/context-sharing on` use progress mode. Groups already enabled before the upgrade without an explicit `mode` keep the legacy message cache and are not switched automatically. Existing caches and attachments are not deleted. Only explicit `mode: "history"` retains the legacy message cache (by default, 24,000 characters per turn and 30 days or 10,000 messages per group); explicit `mode: "progress"` selects progress mode. Only history mode shows **recall sync** diagnostics on enable and `status`:
-
-| Result | Meaning |
-|---|---|
-| `subscribed` | The Lark app is verified to subscribe to the `im.message.recalled_v1` event (configuration only; doesn't guarantee every push arrives) |
-| `update_submitted` | The subscription was submitted; you still need to publish a new app version in the Lark Developer Console |
-| unknown / login session unavailable / stale | Historical background may temporarily keep recalled messages; check that event in the Developer Console, then rerun `status` |
-
-Turning the switch off does no subscription check or setup.
+**Upgrading**: Groups previously receiving full history (no `mode` or `mode: "history"`) now receive counts and can look up messages on demand. No history or attachments are injected. Existing restricted progress groups stay restricted until an administrator sends `on`. Changing permissions resets the count baseline. Disabled groups stay off. Old caches and files are not removed. Upgrade replicas together; old processes still apply their previous rules.
 
 ## Team scope: finding bots on other people's machines
 

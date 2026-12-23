@@ -959,8 +959,10 @@ export class HerdrBackend implements SessionBackend {
           + `refusing to silently start a fresh (unwrapped) generation`,
         );
       } else if (herdrUsesManagedAgentFacade()) {
+        opts.validateFreshLaunch?.({ bin, args });
         this.paneId = this.startPaneAgent(bin, args, opts);
       } else {
+        opts.validateFreshLaunch?.({ bin, args });
         const envArgs = this.opts.ownsSession === false
           ? envCommandArgs(this.childEnv ?? {})
           : [];

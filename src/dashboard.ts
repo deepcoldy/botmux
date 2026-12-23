@@ -161,6 +161,7 @@ import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
+import { sessionHistoryRedirect } from './core/session-history-route.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { handleSuperAgentApi } from './dashboard/superagent-api.js';
 import { SUPERAGENT_EXTERNAL_INBOUND_ROUTE } from './core/superagent/service.js';
@@ -285,7 +286,7 @@ import {
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -3843,11 +3844,22 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
     path: globalConfigPath(),
     mutation: async () => {
       invalidateGlobalConfigCache();
-      const current = normalizePluginIdList(readGlobalConfig().plugins) ?? [];
-      assertPluginBindingTransition(pluginId, enabled, current);
-      if (enabled) materializePlugin(pluginId);
-      const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-      mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+      // Compose from the latest on-disk plugins list inside the global lock so
+      // two concurrent enable/disable toggles cannot overwrite each other's id
+      // (#5997). Validation/materialization stay in the same critical section
+      // and still abort the write when the transition is illegal.
+      updateGlobalConfigBlock('plugins', (rawPlugins) => {
+        // Fail fast on a corrupt/unreadable document BEFORE the materialize
+        // side effect: the helper's composition read is forgiving (returns {}),
+        // while mergeGlobalConfigUnlocked's strict read would only reject after
+        // this updater ran. Mirrors the pre-#5997 readGlobalConfig() failure.
+        assertGlobalConfigReadable();
+        const current = normalizePluginIdList(rawPlugins) ?? [];
+        assertPluginBindingTransition(pluginId, enabled, current);
+        if (enabled) materializePlugin(pluginId);
+        const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+        return next.length > 0 ? next : null;
+      });
     },
   });
 }
@@ -5644,8 +5656,15 @@ const server = createServer(async (req, res) => {
         h5: dashboardH5AuthConfig,
       })
       : null;
-    if (boardEntry) {
-      res.writeHead(302, { location: boardEntry, 'cache-control': 'no-store' });
+    const historyEntry = (req.method === 'GET' || req.method === 'HEAD') && decision.kind !== 'allow+set-cookie'
+      ? sessionHistoryRedirect(url.pathname)
+      : undefined;
+    const historyLogin = historyEntry && (!requestIdentity || requestIdentity.anonymous)
+      ? buildPlatformDashboardLoginUrl(url.pathname)
+      : undefined;
+    const dashboardEntry = boardEntry ?? historyLogin ?? historyEntry;
+    if (dashboardEntry) {
+      res.writeHead(302, { location: dashboardEntry, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -7435,8 +7454,15 @@ const server = createServer(async (req, res) => {
         path: globalConfigPath(),
         mutation: async () => {
           invalidateGlobalConfigCache();
-          const currentSkills = readGlobalConfig().skills ?? {};
-          mergeGlobalConfig({ skills: { ...currentSkills, ...patch } });
+          // Merge the patch over the latest on-disk skills block inside the
+          // global lock; concurrent updates to trustProjectSkills/delivery
+          // (or another subkey) must not drop each other (#5997).
+          updateGlobalConfigBlock('skills', (currentSkills) => ({
+            ...(currentSkills && typeof currentSkills === 'object' && !Array.isArray(currentSkills)
+              ? currentSkills as Record<string, unknown>
+              : {}),
+            ...patch,
+          }));
         },
       });
       return jsonRes(res, 200, { ok: true, ...dashboardSkillsPayload() });

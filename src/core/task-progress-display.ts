@@ -79,6 +79,21 @@ export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
   return execution && execution.workerGeneration === ds.workerGeneration ? execution.startedAtMs : null;
 }
 
+/** Start of the turn on the live streaming card. Unified cards use their own
+ * durable record instead. Undefined (not started, or observed before a daemon
+ * restart) keeps the session-wide view. */
+export function currentTurnStartedAtMs(ds: DaemonSession): number | undefined {
+  const turnId = executionDisplayTurnId(ds);
+  if (!turnId) return;
+  const source = sessionExecutionSource(ds);
+  const high = ds.turnDispatchAttemptHighWater;
+  const attempt = high?.turnId === turnId ? high.dispatchAttempt
+    : source?.turnId === turnId ? source.dispatchAttempt : undefined;
+  const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
+  return execution?.firstStartedAtMs ?? execution?.startedAtMs
+    ?? ds.turnReceivedAtMs?.get(turnId);
+}
+
 export function readRenderableSessionTaskProgress(opts: {
   larkAppId: string | undefined;
   sessionId: string;
@@ -88,6 +103,7 @@ export function readRenderableSessionTaskProgress(opts: {
   fresh?: boolean;
   turnReceivedAtMs?: number;
   planSinceMs?: number | null;
+  turnStartedAtMs?: number;
   dataDir?: string;
 }): SessionTaskProgressSnapshot | undefined {
   const resolved = resolveBotTaskProgressConfig(opts.larkAppId);
@@ -114,6 +130,7 @@ export function readRenderableSessionTaskProgress(opts: {
     fresh: opts.fresh,
     turnReceivedAtMs: opts.turnReceivedAtMs,
     planSinceMs: opts.planSinceMs,
+    turnStartedAtMs: opts.turnStartedAtMs,
   });
   return shouldRenderTaskProgress(snapshot, resolved.minSteps) ? snapshot : undefined;
 }

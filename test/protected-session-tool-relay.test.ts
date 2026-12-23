@@ -9,13 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import { runRemoteRunnerSessionTool } from '../src/services/remote-runner-session-tool.js';
 import { protectedSessionToolRelayOptions } from '../src/services/protected-session-tool-read.js';
+import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { prepareDirectSandbox, startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
 import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { managedOriginCapabilityPath, managedOriginScopedCapabilityPath, RELAY_ORIGIN_CAPABILITY_BASENAME, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { revokeProtectedTurnForTest } from './helpers/protected-turn-revocation.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { withFileLockSync } from '../src/utils/file-lock.js';
 import type { RemoteRunnerSessionToolRequest } from '../src/adapters/backend/remote-runner-protocol.js';
@@ -78,7 +79,7 @@ afterEach(() => {
 });
 
 async function run(request: RemoteRunnerSessionToolRequest, options: {
-  protected?: boolean; turnId?: string; targetType?: string; revoke?: boolean; capability?: string; unlinkFailure?: boolean;
+  protected?: boolean; turnId?: string; targetType?: string; revoke?: boolean; capability?: string; unlinkFailure?: boolean; rotateLookup?: boolean;
 } = {}) {
   const attachments = join(root, 'host-attachments'); mkdirSync(attachments, { recursive: true });
   const turnId = options.turnId ?? TURN;
@@ -88,6 +89,7 @@ async function run(request: RemoteRunnerSessionToolRequest, options: {
     env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
       BOTMUX_LARK_APP_ID: APP, BOTMUX_ATTACHMENTS_ROOT: attachments, BOTMUX_TEST_CAPTURE_HTTP: '1',
       BOTMUX_TEST_TARGET_TYPE: options.targetType ?? 'text', BOTMUX_TEST_AUTHORITY_FILE: authorityFile,
+      ...(options.rotateLookup ? { BOTMUX_TEST_ROTATE_LOOKUP: '1' } : {}),
       ...(options.revoke ? { BOTMUX_TEST_REVOKE_ON_PERMISSION: '1' } : {}),
       ...(options.unlinkFailure ? { BOTMUX_TEST_UNLINK_FAILURE: '1' } : {}) },
     ...(options.protected === false ? {} : { protectedRead: { callerOpenId: 'ou_requester', userUnionId: 'on_requester',
@@ -145,6 +147,91 @@ async function runInsideRealBwrap(args: string[], options: { targetType?: string
 }
 
 describe('protected host relay through the real session-tool CLI', () => {
+  it('does not let a strict caller switch to an on-demand session for reads', async () => {
+    const source = 'strict-source';
+    seedPersistedSessionRows(dataDir, APP, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
+      larkAppId: APP, chatId: 'oc_foreign', rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
+    await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
+      const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
+        env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: source, BOTMUX_LARK_APP_ID: APP, BOTMUX_TEST_CAPTURE_HTTP: '1' }, timeout: 15_000,
+      });
+      let output = '';
+      child.stdout.on('data', chunk => { output += String(chunk); });
+      child.stderr.on('data', chunk => { output += String(chunk); });
+      const [exitCode] = await once(child, 'close');
+      expect(exitCode, output).toBe(1);
+      expect(output).toContain('当前查阅策略不允许');
+      expect(output).not.toContain('CAPTURE_PROVIDER=');
+    }
+  }, 40_000);
+
+  it('allows a same-chat session override under on-demand reads', async () => {
+    const source = 'same-chat-source';
+    seedPersistedSessionRows(dataDir, APP, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
+      larkAppId: APP, chatId: CHAT, rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
+      const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
+        env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: source, BOTMUX_LARK_APP_ID: APP, BOTMUX_TEST_CAPTURE_HTTP: '1' }, timeout: 15_000,
+      });
+      let output = '';
+      child.stdout.on('data', chunk => { output += String(chunk); });
+      child.stderr.on('data', chunk => { output += String(chunk); });
+      const [exitCode] = await once(child, 'close');
+      // The context gate must pass the same-chat override and reach Feishu;
+      // protected-result redaction of the body is covered by the relay tests.
+      expect(exitCode, output).toBe(0);
+      expect(output).not.toContain('当前查阅策略不允许');
+      expect(output).toContain('CAPTURE_PROVIDER=');
+    }
+  }, 40_000);
+
+  it('does not expand a foreign merge-forward child during on-demand history reads', async () => {
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
+    const result = completed(await run({ tool: 'history', limit: 20, scope: 'thread' }, { targetType: 'merge_forward' }));
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).retrieval.detailFailures).toContain('om_forward');
+    expect(result.stdout).not.toContain('FOREIGN_CHILD_BODY');
+  }, 30_000);
+
+  it('drops pending reads when lookup is revoked and granted again before delivery', async () => {
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    for (const request of [
+      { tool: 'history', limit: 20, scope: 'thread' },
+      { tool: 'quoted', messageId: 'om_protected', download: false },
+    ] as const) {
+      const result = completed(await run(request, { rotateLookup: true }));
+      expect(result.exitCode, result.stderr).toBe(1);
+      expect(result.stderr).toContain('查阅策略已变更');
+      expect(result.stdout).not.toContain(SECRET);
+    }
+  }, 45_000);
+
+  it('allows on-demand history and quotes without loosening protected reads, then blocks both in strict mode', async () => {
+    const requests = [
+      { tool: 'history', limit: 20, scope: 'thread' },
+      { tool: 'quoted', messageId: 'om_protected', download: false },
+    ] as const;
+    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    for (const request of requests) {
+      const result = completed(await run(request));
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain(SECRET);
+      expect(result.stdout).not.toContain(OTHER_SECRET);
+    }
+    await setGroupContextSettings(CHAT, { allowHistoryLookup: false }, dataDir);
+    for (const request of requests) {
+      const result = completed(await run(request));
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).not.toContain(SECRET);
+    }
+  }, 60_000);
+
   it('projects a Data MCP result header through the real quoted CLI even with an analysis grant', async () => {
     rmSync(join(dataDir, 'protected-results-v1'), { recursive: true, force: true });
     const store = new ProtectedResultStore(dataDir);

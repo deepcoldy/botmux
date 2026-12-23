@@ -14,6 +14,7 @@ import {
   globalConfigPath,
   mergeGlobalConfig,
   readGlobalConfig,
+  updateGlobalConfigBlock,
   workflowNodeExecutorMode,
 } from '../src/global-config.js';
 import { applySettingsWrite, type SettingsWriteApplierDeps } from '../src/dashboard/settings-write-applier.js';
@@ -37,6 +38,7 @@ function realDeps(): SettingsWriteApplierDeps {
   return {
     readGlobalConfig,
     mergeGlobalConfig,
+    updateGlobalConfigBlock,
     resolveDashboardSettings: () => ({}) as any,
   } as unknown as SettingsWriteApplierDeps;
 }

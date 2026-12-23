@@ -45,12 +45,25 @@ const original = {
       statusText: 'OK', headers: {}, config };
   } else if (url.pathname === '/open-apis/im/v1/messages') {
     data = { code: 0, data: { has_more: false, page_token: '', items: [message(targetId), message('om_other', OTHER_SECRET)] } };
+    if (targetType === 'merge_forward') data.data.items.push({ ...message('om_forward'), msg_type: 'merge_forward', body: { content: '{}' } });
   } else if (url.pathname.includes('/im/v1/messages/')) {
     const id = decodeURIComponent(url.pathname.split('/').at(-1));
     data = { code: 0, data: { items: [id === original.message_id ? original : message(id, id === 'om_other' ? OTHER_SECRET : SECRET,
       id === targetId ? targetType : 'text')] } };
+    if (id === 'om_forward') data.data.items = [
+      { ...message(id), msg_type: 'merge_forward', body: { content: '{}' } },
+      { ...message('om_child', 'FOREIGN_CHILD_BODY'), upper_message_id: id, chat_id: 'oc_foreign' },
+    ];
   } else if (url.pathname.includes('/cardkit/')) data = { code: 999, msg: 'synthetic card merge unavailable' };
   else throw new Error(`Unexpected protected-read SDK request: ${method} ${url.pathname}`);
+  if (process.env.BOTMUX_TEST_ROTATE_LOOKUP === '1' && url.pathname.includes('/im/v1/messages')) {
+    delete process.env.BOTMUX_TEST_ROTATE_LOOKUP;
+    const settings = new URL('../../src/services/group-context-settings-store.ts', import.meta.url).href;
+    const { setGroupContextSettings } = globalThis.Bun ? await import(settings) : await tsImport(settings, import.meta.url);
+    for (const allowHistoryLookup of [false, true]) {
+      await setGroupContextSettings(chatId, { allowHistoryLookup }, process.env.SESSION_DATA_DIR);
+    }
+  }
   if (process.env.BOTMUX_TEST_CAPTURE_HTTP === '1') console.error(`CAPTURE_PROVIDER=${method}:${url.pathname}`);
   return { data, status: 200, statusText: 'OK', headers: {}, config };
 };
