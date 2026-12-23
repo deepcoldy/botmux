@@ -394,6 +394,31 @@ describe('POST /api/sessions/:sessionId/close', () => {
     expect(closeSpy).not.toHaveBeenCalled();
   });
 
+  it('replays the permanent legacy TMates residual after its notice was acknowledged', async () => {
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(undefined);
+    vi.spyOn(sessionStore, 'getSession').mockReturnValue({
+      sessionId: 's-closed-legacy-tmates',
+      status: 'closed',
+      backendType: 'remote-runner',
+      larkAppId: 'app-legacy',
+      legacyTMatesResidual: { remoteTaskIds: ['123456', '4242'], retiredAt: '2026-01-01T00:00:00Z' },
+      // The pending notice is already gone; the remote risk is still permanent.
+      legacyTMatesRetirementNotice: undefined,
+    } as never);
+    const closeSpy = vi.spyOn(workerPool, 'closeSession');
+
+    const res = await postClose('s-closed-legacy-tmates', { auth: 'signed', authRequired: true });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456, 4242' },
+      alreadyClosed: true,
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+
   it('denies receiver-session self-close through the ordinary capability aperture', async () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-receiver', vcMeetingReceiver: { meetingId: 'm' } },

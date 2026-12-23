@@ -1,4 +1,3 @@
-import { remoteRunnerForLaunch } from '../adapters/tmates/selection.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -377,6 +376,13 @@ import {
   isSharedAdoptSession,
 } from './shared-adopt.js';
 import { closeResidualClause } from './close-residual.js';
+import {
+  LEGACY_TMATES_PROVIDER,
+  LEGACY_TMATES_RESIDUAL_REASON,
+  legacyTMatesRemoteTaskIds,
+  legacyTMatesResidualForRow,
+  sessionIsLegacyTMates,
+} from './legacy-tmates.js';
 import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
@@ -14519,6 +14525,8 @@ type RemoteClosePreparation =
       runnerRequestId?: string;
       taskId?: string;
       residual?: CloseResidual;
+      /** Legacy TMates retirement outbox to atomically persist with the close. */
+      legacyTMatesRetirement?: { remoteTaskIds?: readonly string[] };
       /** Move this still-uncancellable lineage into the PARKED slot as part of the
        *  durable close, so the residual decision survives and replays. */
       parkMojoLineage?: string;
@@ -15473,9 +15481,6 @@ async function wakeRemoteRunnerWorkerForExplicitClose(
     const operationId = controllerForSession(ds)?.operation()?.operationId;
     if (operationId) remoteRunnerCloseWakeOperations.set(ds, operationId);
     const accepted = forkImpl(ds, '', true, {
-      // A TMates close worker must not resume polling and publish a final
-      // between completing its handshake and receiving cancel.
-      ...(ds.session.remoteBackendState?.provider === 'tmates' ? { remoteResumeMode: 'close-control' as const } : {}),
       // A close request must not leave a delayed wake callback behind after it
       // has already returned failure. This also disables marginal-memory
       // reclaim/re-entry, which shares the same explicit no-defer gate.
@@ -15569,6 +15574,54 @@ async function prepareRemoteRunnerExplicitClose(
       error: 'remote_runner_row_inconsistent',
       retryable: true,
       effect: 'not_dispatched',
+    };
+  }
+  // Legacy TMates rows: the integration and its remote cancel protocol were
+  // removed. No worker/control plane can handshake or cancel the cloud task, so
+  // the normal wake would fail closed with remote_runner_worker_missing forever
+  // and leave the row stuck active. Retire the LOCAL row deterministically and
+  // report a REMOTE residual (the task may still run) instead. Keyed on the
+  // persisted session signature only, so migrated bots' new sessions never match.
+  const runtimeProvider = ds?.session?.remoteBackendState?.provider;
+  const storedProvider = stored.remoteBackendState?.provider;
+  const providerConflict = ds?.session && stored && ds.session !== stored
+    && runtimeProvider !== storedProvider;
+  // A live/current provider always outranks either alias's historical wrapper.
+  // Conflicting providers must use the generic close path (and fail closed):
+  // an old TMates identity can never excuse skipping cancellation of a custom
+  // Remote Runner. Only missing provider metadata falls back to the wrapper.
+  const authoritativeProvider = ds?.session ? runtimeProvider : storedProvider;
+  const legacyTMates = !providerConflict && (
+    authoritativeProvider === LEGACY_TMATES_PROVIDER
+    || (authoritativeProvider === undefined && (
+      sessionIsLegacyTMates(session)
+      || (ds?.session && stored && ds.session !== stored && sessionIsLegacyTMates(stored))
+    ))
+  );
+  if (legacyTMates) {
+    const remoteTaskIds = legacyTMatesRemoteTaskIds(session);
+    // A runtime alias can lag the durable row during rebuild/restore. Never
+    // drop run ids that only exist in the authoritative stored provider state.
+    if (ds?.session && stored && ds.session !== stored) {
+      for (const id of legacyTMatesRemoteTaskIds(stored)) {
+        if (!remoteTaskIds.includes(id)) remoteTaskIds.push(id);
+      }
+    }
+    const taskId = remoteTaskIds.length ? remoteTaskIds.join(', ') : undefined;
+    logger.warn(
+      `[${session.sessionId.substring(0, 8)}] Retiring legacy TMates session locally; `
+      + `remote task cannot be cancelled by this version${taskId ? ` (${taskId})` : ''}`,
+    );
+    return {
+      ok: true,
+      ...(taskId ? { taskId } : {}),
+      residual: {
+        reason: LEGACY_TMATES_RESIDUAL_REASON,
+        ...(taskId ? { taskId } : {}),
+      },
+      // Persisted atomically with status=closed so the user-facing warning is
+      // retried across crashes / IM failures until delivery is confirmed.
+      legacyTMatesRetirement: { remoteTaskIds },
     };
   }
   if (!ds || !ownsControl() || !remoteRunnerCloseWorkerReady(ds)) {
@@ -19541,7 +19594,8 @@ export interface CloseResidual {
   reason:
     | 'mojo_lineage_quarantined'
     | 'local_subtree_unprovable_on_platform'
-    | 'local_subtree_boundary_unproven';
+    | 'local_subtree_boundary_unproven'
+    | 'legacy_tmates_integration_removed';
   /** Present only for a REMOTE residual; a local one has no remote id to name. */
   taskId?: string;
 }
@@ -19967,16 +20021,30 @@ async function closeSessionBody(
         cleanupBridgeMarkers: !hadLiveWorker,
         ...(opts?.workspaceRetirement ? { workspaceRetirement: opts.workspaceRetirement } : {}),
         ...(prepared.parkMojoLineage ? { parkMojoLineage: prepared.parkMojoLineage } : {}),
+        ...(prepared.legacyTMatesRetirement
+          ? { parkLegacyTMatesRetirement: prepared.legacyTMatesRetirement }
+          : {}),
         // Park a LOCAL residual so an idempotent re-close still reports it — the
-        // journal (its runtime home) is wiped by this same transaction.
+        // journal (its runtime home) is wiped by this same transaction. Remote
+        // residuals (incl. legacy TMates) are not local-subtree proofs and must
+        // not be parked into the local-residual union.
         ...(prepared.residual
-          && prepared.residual.reason !== 'mojo_lineage_quarantined'
+          && (prepared.residual.reason === 'local_subtree_unprovable_on_platform'
+              || prepared.residual.reason === 'local_subtree_boundary_unproven')
           ? { parkLocalResidual: prepared.residual.reason }
           : {}),
         ...(isOwnedRiffClose || clearMojoLineage || prepared.parkMojoLineage
           ? { clearRiffParentTaskId: true }
           : {}),
       });
+      const committedLegacyTMatesRow = sessionStore.getOwnedSession(sessionId);
+      if (ds && committedLegacyTMatesRow && ds.session !== committedLegacyTMatesRow) {
+        // closeSession commits through the canonical store object. Mirror the
+        // two new fields onto a distinct runtime alias so later metadata writes
+        // cannot carry a pre-park/pre-ack snapshot back over the durable row.
+        ds.session.legacyTMatesResidual = structuredClone(committedLegacyTMatesRow.legacyTMatesResidual);
+        ds.session.legacyTMatesRetirementNotice = structuredClone(committedLegacyTMatesRow.legacyTMatesRetirementNotice);
+      }
       if (ds?.queuedActivationTailReleaseRetryTimer) {
         clearTimeout(ds.queuedActivationTailReleaseRetryTimer);
         ds.queuedActivationTailReleaseRetryTimer = undefined;
@@ -20497,7 +20565,10 @@ async function closeSessionBody(
   const closeResidual = isOwnedMojoClose
     ? (mojoCloseResidualForRow(sessionStore.getOwnedSession(sessionId) ?? stored ?? ds?.session)
       ?? prepared.residual)
-    : undefined;
+    // Keep the pre-existing remote-runner result shape unchanged except for the
+    // legacy TMates retirement, whose remote residual must reach the caller.
+    : legacyTMatesResidualForRow(sessionStore.getOwnedSession(sessionId) ?? stored ?? ds?.session)
+      ?? (prepared.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON ? prepared.residual : undefined);
   if (closeResidual) {
     return {
       ok: true,
@@ -31840,7 +31911,7 @@ function forkWorkerPrepared(
     // or resume it against a different tenant/workspace than the one holding its
     // remote session.
     backendConfig: botCfg.backendType === 'remote-runner' || agentCfg.cliId === 'remote-runner'
-      ? remoteRunnerForLaunch(agentCfg.cliId, agentCfg.wrapperCli, botCfg.remoteRunner)
+      ? botCfg.remoteRunner
       : botCfg.backendType === 'mojo' || agentCfg.cliId === 'mojo'
         ? sessionMojoConfig(ds, botCfg, { freeze: true }).config
         // Decide herdr from the resolved backend: it can come from the session

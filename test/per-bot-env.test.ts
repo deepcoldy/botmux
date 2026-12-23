@@ -53,6 +53,7 @@ describe('sanitizePerBotEnv()', () => {
     expect(
       sanitizePerBotEnv({
         BOTMUX_SESSION_ID: 'hijack',
+        TMATES_BOT_PROFILE: '/retired/private-profile.json',
         BOTMUX_CHAT_ID: 'x',
         BOTMUX: '0',
         LARK_APP_ID: 'cli_x',
@@ -119,12 +120,13 @@ describe('droppedReservedPerBotEnvKeys()', () => {
       droppedReservedPerBotEnvKeys({
         CLAUDE_CONFIG_DIR: '/tmp/claude',
         CODEX_HOME: '/tmp/codex',
+        TMATES_BOT_PROFILE: '/retired/private-profile.json',
         BOTMUX_SESSION_ID: 'hijack',
         ANTHROPIC_BASE_URL: 'https://api.z.ai/api/anthropic',
         '1BAD': 'x',
         OK_OBJ: { nested: true },
       }),
-    ).toEqual(['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'BOTMUX_SESSION_ID']);
+    ).toEqual(['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'TMATES_BOT_PROFILE', 'BOTMUX_SESSION_ID']);
   });
 
   it('is empty for non-reserved or non-object input', () => {

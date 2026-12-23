@@ -1,4 +1,3 @@
-import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
 import { RETIRED_CLIS, retiredCliNotice } from '../adapters/cli/retired-cli.js';
@@ -830,8 +829,5 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
     }
   }
 
-  if (out.apiOnly && isTMatesSelection(out.cliId, out.wrapperCli)) {
-    throw new Error('TMates requires a Feishu/Lark bot.');
-  }
   return normalizeBotConfig(out) as T;
 }

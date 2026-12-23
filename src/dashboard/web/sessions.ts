@@ -18,6 +18,7 @@ import { loadJson, type LoadFailure } from './load-failure.js';
 import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
 import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
 import { hasManualSessionTitle } from '../../core/session-title-content.js';
+import { legacyTMatesResidualClause } from '../../core/legacy-tmates.js';
 
 export { sessionDisplayTitle };
 
@@ -56,6 +57,7 @@ export function sessionSupportReason(row: Record<string, any>, translate: typeof
 
 export function resumeErrorMessage(reason: unknown, translate: typeof t = t): string {
   if (reason === 'workspace_retired') return translate('sessions.resumeWorkspaceRetired');
+  if (reason === 'legacy_tmates_retirement') return legacyTMatesResidualClause();
   return `${translate('sessions.resumeFailed')}: ${reason}`;
 }
 

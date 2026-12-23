@@ -1,4 +1,3 @@
-import { isTMatesSelection } from '../../adapters/tmates/selection.js';
 import { ensureHc } from '../../setup/ensure-hc.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
@@ -252,7 +251,7 @@ export async function preflightWecomOnboarding(raw: Record<string, unknown>): Pr
     throw new Error('wecom_invalid_backend');
   }
   const selection = resolveCliSelection(typeof raw.cliId === 'string' && raw.cliId.trim() ? raw.cliId.trim() : 'codex');
-  if (isTMatesSelection(selection.cliId, selection.wrapperCli) || !checkCliAvailability(selection).available) {
+  if (!checkCliAvailability(selection).available) {
     throw new Error('wecom_cli_unavailable');
   }
   let backend: 'hc' | 'tmux' = requestedBackend;
