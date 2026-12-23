@@ -14,6 +14,7 @@ export function observeDshWebTurn(
   requestId: string,
   publish: (event: DshJournalEvent) => void,
   finish: (reason: string) => void,
+  onAccept?: () => void,
 ) {
   let id: string | undefined;
   let currentTurn: number | undefined;
@@ -83,6 +84,10 @@ export function observeDshWebTurn(
             queued = undefined;
             removed = false;
             interruptedClaim = false;
+            // The prompt is now a durable journal user message: the native
+            // session identity is real and the preamble-bearing first turn has
+            // been taken by DSH, even if the turn later stalls or times out.
+            onAccept?.();
           }
           break;
         }

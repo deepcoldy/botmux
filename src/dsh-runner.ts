@@ -518,6 +518,15 @@ let webSession: DshWebSession | undefined;
 let activeTurn: PendingTurn | undefined;
 let shuttingDown = false;
 let firstTurn = true;
+// The native session id is published once per runner process, independent of
+// whether the first preamble-bearing turn actually reached the model.
+let nativeThreadPublished = false;
+function publishNativeThread(): void {
+  if (nativeThreadPublished) return;
+  nativeThreadPublished = true;
+  recordNativeSessionMayExist();
+  emitMarker('thread', { threadId: dshSessionId });
+}
 let unstartedMarker: string | undefined;
 const UNSTARTED_MARKER = '.botmux-before-first-prompt';
 const UNSTARTED_STATE = 'before-first-prompt-v1\n';
@@ -777,29 +786,33 @@ function refreshTurnIdleWatchdog(turn: PendingTurn): void {
 }
 
 async function deliverWebPrompt(turn: PendingTurn, content: string): Promise<void> {
-  const publishSession = () => {
-    if (activeTurn !== turn || !firstTurn) return;
-    recordNativeSessionMayExist();
-    emitMarker('thread', { threadId: dshSessionId });
-    firstTurn = false;
+  // Consume the first-turn identity preamble only once DSH durably accepted the
+  // prompt (persistent user/message) or the model started emitting output. A
+  // queued removal before execution must leave firstTurn set so the next turn
+  // resends the preamble. Publishing the native thread is separate and happens
+  // for any attributable terminal, including a no-output canceled/error turn.
+  const acceptFirstTurn = () => {
+    publishNativeThread();
+    if (firstTurn) firstTurn = false;
   };
   const reason = await webSession!.prompt({
     requestId: turn.webRequestId!, content, signal: turn.webLifetime!.signal,
+    onAccept() {
+      if (activeTurn === turn) acceptFirstTurn();
+    },
     event(event) {
       if (activeTurn === turn) {
         // A blank DSH session and an HTTP prompt receipt may still be in
         // memory before DSH checkpoints its first step to disk.
-        if (event.type !== 'turn/end') publishSession();
+        if (event.type !== 'turn/end') acceptFirstTurn();
         processTurnNotification(turn, 'session.event', { event });
       }
     },
   });
-  // Any attributable terminal (completed/canceled/error) means the DSH session
-  // already exists and has a durable identity. Publish it even when the first
-  // turn produced no model/tool output and ended on a bare turn/end or removal,
-  // so the native takeover link and restart resume bind the session; this also
-  // commits firstTurn so the next turn does not repeat the identity preamble.
-  publishSession();
+  // Terminal fallback: the DSH session exists for every attributable terminal.
+  // Publish identity only — do NOT consume firstTurn here, since a queued
+  // removal/error may never have run the preamble-bearing prompt.
+  publishNativeThread();
   processTurnNotification(turn, 'session.status', { status: 'idle', reason });
 }
 
@@ -1027,7 +1040,7 @@ async function main(): Promise<void> {
     if (await webSession.initialize()) {
       if (args.resumeSessionId) {
         firstTurn = false;
-        emitMarker('thread', { threadId: dshSessionId });
+        publishNativeThread();
       }
     }
     if (!shuttingDown) {

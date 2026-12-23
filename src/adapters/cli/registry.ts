@@ -455,6 +455,17 @@ export function resolveEffectiveCliId(
   return (cliId === 'dsh' && dshRuntime === 'tui' ? 'dsh-tui' : cliId) as CliId;
 }
 
+/**
+ * Whether a CLI's native conversation id is an exact target that must survive
+ * the tier-2 repeated-restart fresh-demotion path. DSH SDK and DSH Web both
+ * address one stable server/SDK session (`session-<botmux id>` or the resumed
+ * native id); dropping `--resume` would silently create a different Host
+ * conversation. The PTY `dsh-tui` variant is intentionally excluded.
+ */
+export function cliKeepsExactResumeAcrossRestarts(cliId: string | undefined): boolean {
+  return cliId === 'dsh' || cliId === 'dsh-web';
+}
+
 const nativeSessionWebAdapters = new Map<string, () => CliAdapter>([['dsh-web', createDshWebAdapter]]);
 
 export function hasNativeSessionWeb(cliId: string | undefined): boolean {

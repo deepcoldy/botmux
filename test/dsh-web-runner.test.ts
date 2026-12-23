@@ -48,13 +48,15 @@ interface FakeGateway {
   url: string;
   close: () => Promise<void>;
   prompts: string[];
-  setTerminal: (kind: 'aborted' | 'error' | 'completed') => void;
+  setTerminal: (kind: TerminalKind) => void;
 }
+
+type TerminalKind = 'aborted' | 'error' | 'completed' | 'queued-cancel' | 'stall';
 
 function startFakeGateway(cwd: string): Promise<FakeGateway> {
   const journal: Array<{ type: 'event'; event: Record<string, unknown> }> = [];
   let seq = 0;
-  let terminal: 'aborted' | 'error' | 'completed' = 'aborted';
+  let terminal: TerminalKind = 'aborted';
   const prompts: string[] = [];
   const peers = new Set<WebSocket>();
 
@@ -88,9 +90,21 @@ function startFakeGateway(cwd: string): Promise<FakeGateway> {
         } else if (endpoint === 'session/prompt') {
           const text = request.content?.[0]?.text ?? '';
           prompts.push(text);
+          const rpcId = request.requestId as string;
           // Deliver the terminal turn after the unary response is in flight.
           setImmediate(() => {
-            append('user/message', { id: `m-${seq}`, source: { rpcId: request.requestId } });
+            if (terminal === 'queued-cancel') {
+              // Insert our input, then remove it from the queue as canceled with
+              // NO durable user/message: the model never ran the first prompt.
+              append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'q-0', source: { rpcId } }] });
+              append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' });
+              return;
+            }
+            append('user/message', { id: `m-${seq}`, source: { rpcId } });
+            if (terminal === 'stall') {
+              // Durable acceptance, then no further output; the runner timeout ends it.
+              return;
+            }
             if (terminal === 'completed') {
               append('assistant/message', { message: { content: [{ type: 'text', text: 'ok' }] } });
               append('turn/end', { turn: 1, reason: { kind: 'completed' } });
@@ -145,13 +159,14 @@ interface Spawned {
   stderr: string;
 }
 
-function spawnWebRunner(home: string, gatewayUrl: string, tokenFile: string): Spawned {
+function spawnWebRunner(home: string, gatewayUrl: string, tokenFile: string, extraArgs: string[] = []): Spawned {
   const child = spawnTsScript(RUNNER_PATH, [
     '--session-id', 'web-session',
     '--web-gateway', gatewayUrl,
     '--web-token-file', tokenFile,
     '--cwd', home,
     '--bot-name', 'WebTestBot',
+    ...extraArgs,
   ], {
     cwd: process.cwd(),
     env: { ...process.env, HOME: home, DSH_HOME: join(home, '.dsh') },
@@ -225,5 +240,53 @@ describe('dsh-runner web first-turn terminal identity', () => {
     expect(gw.prompts.length).toBeGreaterThanOrEqual(2);
     expect(gw.prompts[0]).toContain('botmux_identity');
     expect(gw.prompts[1]).not.toContain('botmux_identity');
+  }, 60_000);
+
+  it('keeps the preamble for the next turn when the first queued input is canceled before user/message', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-web-runner-'));
+    homes.push(home);
+    const tokenFile = join(home, 'token');
+    writeFileSync(tokenFile, 'A'.repeat(43), { mode: 0o600 });
+    const gw = await startFakeGateway(home);
+    gw.setTerminal('queued-cancel');
+    gateways.push(gw);
+
+    const h = spawnWebRunner(home, gw.url, tokenFile);
+    children.push(h);
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'process_ready'), 20_000, 'process_ready');
+
+    h.child.stdin!.write(makeFrame('queued-first'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 1, 25_000, 'canceled final');
+    // Identity is still published for the existing session.
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'thread').length).toBeGreaterThanOrEqual(1);
+
+    // Second turn runs; the preamble must be resent because the first never ran.
+    gw.setTerminal('completed');
+    h.child.stdin!.write(makeFrame('second'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 2, 25_000, 'second final');
+
+    expect(gw.prompts.length).toBeGreaterThanOrEqual(2);
+    expect(gw.prompts[0]).toContain('botmux_identity');
+    expect(gw.prompts[1]).toContain('botmux_identity');
+  }, 60_000);
+
+  it('publishes the thread when durable user/message is followed by a turn timeout', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-web-runner-'));
+    homes.push(home);
+    const tokenFile = join(home, 'token');
+    writeFileSync(tokenFile, 'A'.repeat(43), { mode: 0o600 });
+    const gw = await startFakeGateway(home);
+    gw.setTerminal('stall');
+    gateways.push(gw);
+
+    const h = spawnWebRunner(home, gw.url, tokenFile, ['--turn-timeout-ms', '1000']);
+    children.push(h);
+    await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'process_ready'), 20_000, 'process_ready');
+
+    h.child.stdin!.write(makeFrame('stalled'));
+    await waitFor(() => parseMarkers(h.stdout).filter(m => m.kind === 'final').length >= 1, 25_000, 'timeout final');
+
+    const markers = parseMarkers(h.stdout);
+    expect(markers.filter(m => m.kind === 'thread').length, `stdout: ${h.stdout.slice(-800)}`).toBeGreaterThanOrEqual(1);
   }, 60_000);
 });

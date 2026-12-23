@@ -96,6 +96,7 @@ export class DshWebSession {
   async prompt(input: {
     requestId: string; content: string; signal: AbortSignal;
     event: (event: DshJournalEvent) => void;
+    onAccept?: () => void;
   }): Promise<string> {
     const { sessionId } = this.options;
     const { signal } = input;
@@ -112,7 +113,7 @@ export class DshWebSession {
       if (event.seq <= publishedThrough) return;
       input.event(event);
       publishedThrough = event.seq;
-    }, reason => { outcome = reason; });
+    }, reason => { outcome = reason; }, input.onAccept);
     let turn = observer();
     this.observedRequestId = input.requestId;
     const record = (event: DshJournalEvent) => {
