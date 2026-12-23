@@ -7,7 +7,7 @@ import { config } from '../src/config.js';
 import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { __testOnly_resetLarkGate, executeWithLarkGate } from '../src/im/lark/api-gate.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
-import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { TurnReplyCardStore, ReplyCardWithdrawnError } from '../src/services/turn-reply-card.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
 import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
@@ -1471,8 +1471,8 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
       }
     });
 
-    it('completes direct dedupe acknowledgement from a known ledger receipt without resending', async () => {
-      botConfigState.replyCardMode = 'legacy';
+    it.each(['legacy', 'unified'] as const)('completes direct dedupe acknowledgement from a known ledger receipt without resending: %s', async mode => {
+      botConfigState.replyCardMode = mode;
       const output = { sessionId: 'sid-known-receipt', turnId: 'om_known_receipt', lastUuid: 'lu_known_receipt', content: 'Known final answer' };
       const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
       const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
@@ -1495,6 +1495,30 @@ describe('deliverFinalOutput: 230099 card rejection -> in-place safe plain-text 
         expect(ds.lastBridgeEmittedUuid).toBe('sid-known-receipt:lu_known_receipt');
       } finally {
         ledger.close();
+        journal.close();
+      }
+    });
+
+    it('settles a direct unified withdrawal as a suppressed terminal receipt', async () => {
+      botConfigState.replyCardMode = 'unified';
+      const output = { sessionId: 'sid-direct-withdrawn', turnId: 'om_direct_withdrawn', lastUuid: 'lu_direct_withdrawn', content: 'Withdrawn final answer' };
+      const sink = { kind: 'im' as const, chatId: 'oc_group_chat', chatType: 'group' as const, context: { target: { mode: 'thread' as const, rootMessageId: 'om_root_topic' } } };
+      const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+      try {
+        const ds = makeDs({ sessionOverrides: { sessionId: output.sessionId } });
+        const sessionReply = vi.fn(async () => 'om_withdrawn_working_card');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        await updateTurnReplyCard(ds, output.turnId, { kind: 'start' }, sessionReply);
+        updateMessageMock.mockRejectedValue(new ReplyCardWithdrawnError());
+        const result = await drivePromise(deliverDirectFinalOutputWithJournal(ds, { type: 'final_output', ...output }, 'direct-withdrawn', journal, sink, () => true));
+        expect(result).toEqual({ owned: true });
+        expect(ds.lastBridgeEmittedUuid).toBe('sid-direct-withdrawn:lu_direct_withdrawn');
+        const snapshot = outputSnapshot('cli_test', { type: 'final_output', ...output } as any);
+        const record = journal.read(snapshot.id);
+        expect(record?.state).toBe('settled');
+        expect(record?.receipt).toMatchObject({ status: 'suppressed', owner: 'rejected:message_withdrawn' });
+        expect(sessionReply).toHaveBeenCalledTimes(1);
+      } finally {
         journal.close();
       }
     });

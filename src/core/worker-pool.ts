@@ -452,7 +452,7 @@ import {
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
-import { ReplyCardWithdrawnError, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, hasPreparedGroupContext, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
@@ -48778,9 +48778,18 @@ function deliverFinalOutput(
         }
       }
 
+      const knownUnifiedReceiptRecord = knownFinalReceipt && (!msg.kind || msg.kind === 'bridge')
+        && replyCardModeFor(ds, msg.turnId) !== 'legacy'
+        ? readUnifiedFallbackRecord()
+        : undefined;
+      const canReuseKnownUnifiedRecord = !!knownFinalReceipt
+        && knownUnifiedReceiptRecord?.messageId === knownFinalReceipt.messageId
+        && knownUnifiedReceiptRecord.finalDelivered === true
+        && replyCardIsTerminal(knownUnifiedReceiptRecord);
       const willTryUnifiedReply = !activePlainTextFallback
         && !(recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff || substituteOwnerDelivery)
-        && !managedReceiver && (!msg.kind || msg.kind === 'bridge');
+        && !managedReceiver && (!msg.kind || msg.kind === 'bridge')
+        && (!knownFinalReceipt || canReuseKnownUnifiedRecord);
       let unifiedReply: Awaited<ReturnType<typeof updateTurnReplyCard>> | undefined;
       let deliveredAsPlainText = false;
       let messageId: string;
@@ -48808,7 +48817,7 @@ function deliverFinalOutput(
             : undefined;
           // Unified cards persist their own image downgrade. Managed VC replies
           // retain their audited payload; only legacy replies use this fallback.
-          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? knownFinalReceipt?.messageId ?? await (managedReceiver
+          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
             ? sendFinal(providerOutput.content)
             : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
         } catch (cardErr) {
@@ -49133,6 +49142,7 @@ function deliverFinalOutput(
         return;
       }
       if (err instanceof ReplyCardWithdrawnError) {
+        if (outputControl) outputControl.rejectedReason = 'message_withdrawn';
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'message_withdrawn'));
