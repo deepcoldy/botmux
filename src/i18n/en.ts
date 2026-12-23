@@ -2553,6 +2553,7 @@ export const messages: Record<string, string> = {
   'setup.dir.repo_picker_hint': 'New topics pop a card to select a scanned git repo before starting',
   'setup.dir.scan_prompt': 'Repo scan root directories (comma-separated for multiple) [~]: ',
   'setup.dir.default_prompt': 'Default working directory (new topics start here) [~]: ',
+  'setup.dir.default_prompt_workspace': 'Default working directory (new topics start here) [~/botmux-workspace; created if missing]: ',
 
   'setup.owner.title': 'Admin (owner)',
   'setup.owner.help_1': 'Required. At least one admin who can operate the bot, comma-separated for multiple.',

@@ -532,7 +532,7 @@ export const zh = {
   'botOnboarding.dirModeCard': '每次选择仓库',
   'botOnboarding.dirLabelFixed': '默认工作目录',
   'botOnboarding.dirLabelCard': '仓库扫描根目录',
-  'botOnboarding.dirPlaceholderFixed': '默认 ~（家目录），需为 daemon 主机上已存在的目录',
+  'botOnboarding.dirPlaceholderFixed': '默认 ~/botmux-workspace，缺失时自动创建；也可填写 daemon 主机上的已有目录',
   'botOnboarding.dirPlaceholderCard': '如 ~/projects，卡片列出其下的 git 仓库；需在 daemon 主机上存在',
   'botOnboarding.modelLabel': '模型（可选）',
   'botOnboarding.startScan': '扫码并添加',
