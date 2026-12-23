@@ -478,7 +478,14 @@ import { resolveInboundAudio } from './im/lark/audio-transcribe.js';
 import { expandMergeForward } from './im/lark/merge-forward.js';
 import { bindResourcesToMessage, composeForwardFollowupContent, mergeMessageMentions } from './im/lark/forward-followup-content.js';
 import { buildQuoteHint, quoteHintLookupAllowed } from './im/lark/quote-hint.js';
-import { buildTopicThreadContext } from './im/lark/topic-root-context.js';
+import {
+  advanceTopicContextHintPendingTurn,
+  buildInboundTopicContext,
+  isBareSelfMention,
+  isMessageMentioningSelf,
+  isTopicContextHintStillPending,
+  recordTopicContextHintPending,
+} from './im/lark/topic-root-context.js';
 import { logger } from './utils/logger.js';
 import { errorMessage } from './utils/error-message.js';
 import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
@@ -33351,22 +33358,44 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
     + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
-  // 普通群「对已有消息发起话题再 @」：入站是话题内回复（root_id 指向另一条更早
-  // 的话题根消息），bot 从未留存该话题历史，且正文里没有任何信号表明存在话题根+
-  // 前情。首轮注入一行 hint（非全文、零网络请求），提示 CLI 可用 `botmux history`
-  // 按需拉取话题历史（对齐 quote hint 的「提示+按需」模式，避免无条件全量预取+
-  // 下载所有历史附件+长话题只取最旧 50 条且把 50 当精确总数的问题）。gate 已证明
-  // 这是话题回复，无需再发网络探测。coalesced forward 已自带上下文不注入。仅首轮
-  // — 后续 handleThreadReply 回合 CLI 已在首轮拿到该 hint，不重复注入。
-  const topicThreadContext = (lookupPolicy === 'normal' && !zeroPromptInjectionForBot(larkAppId) && parsed.rootId && parsed.rootId !== parsed.messageId && !ctx.forwardSeedData)
-    ? buildTopicThreadContext(localeForBot(larkAppId))
-    : '';
-  // 话题 hint 同样前置到 codex-app 结构化 sidecar lane（与 quote hint 一致双 lane
-  // 下发），否则 codex-app（clean input）bot 走 sidecar 时会静默丢掉该 hint。
-  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + (workflowGrillPrompt ?? '');
+  // 话题入站上下文与空 @ 引导（纯同步、零首轮网络探测）：用权威的 thread_id 话题
+  // 判定（避免普通群主时间线引用误判成话题回复，同时覆盖根消息被撤回 / 根恢复），
+  // 遵循 `/context-sharing` 查阅策略（normal / on-demand / strict），按 session
+  // scope 区分提示，并为仅 @ 本 bot 且无额外正文的空 @ 补充引用安全引导。
+  const bareSelfMention = !isBareForceTopic && isBareSelfMention({
+    msgType: parsed.msgType,
+    content: parsed.content,
+    rawPostContent: parsed.rawPostContent,
+    mentions: parsed.mentions,
+    self: { botOpenId: selfBotForHeader.botOpenId, larkAppId },
+    resourceCount: resources.length,
+    hasForwardSeed: !!ctx.forwardSeedData,
+    hasPromptRewrite: Boolean(explicit || newTopicCommandPrompt || workflowGrillPrompt || messageListener || substituteTrigger || forceTopic),
+  });
+  const topicContextResult = buildInboundTopicContext({
+    scope,
+    chatType,
+    messageId: parsed.messageId,
+    rootId: parsed.rootId,
+    parentId: parsed.parentId,
+    threadId: parsed.threadId,
+    recoveredThreadRootId: ctx.recoveredThreadRootId,
+    hasActiveSession: false,
+    bareSelfMention,
+    hasQuoteHint: codexAppQuoteContext.length > 0,
+    lookupPolicy,
+    hasForwardSeed: !!ctx.forwardSeedData,
+    suppressed: zeroPromptInjectionForBot(larkAppId) || !!ctx.crossChatThreadFollowUp,
+    locale: localeForBot(larkAppId),
+  });
+  const topicThreadContext = topicContextResult.topicHint;
+  const bareMentionContext = topicContextResult.bareMentionHint;
+  // 话题 hint 与空 @ 引导同样前置到 codex-app 结构化 sidecar lane（与 quote hint
+  // 一致双 lane 下发），否则 codex-app（clean input）bot 走 sidecar 时会静默丢失。
+  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + bareMentionContext + (workflowGrillPrompt ?? '');
   const promptContent = zeroPromptInjectionForBot(larkAppId)
     ? zeroPromptTaskContent(content, larkAppId, parsed.rootId ?? parsed.messageId)
-    : topicThreadContext + codexAppQuoteContext + codexAppApplicationContext + content;
+    : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + content;
 
   // Resolve sender identity for <sender> tag injection. The first call to
   // resolveSender for an unseen open_id may await contact.v3.user.get with a
@@ -33674,6 +33703,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (persistedWorkingDir) {
     ds.session.workingDir = persistedWorkingDir;
     sessionStore.updateSession(ds.session);
+  }
+  if (topicContextResult.emittedTopicHint) {
+    recordTopicContextHintPending(ds, replyAnchorId, now);
   }
   const substituteReplyMode = substituteTrigger
     ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
@@ -36806,7 +36838,54 @@ async function handleThreadReplyAdmittedInner(
   }
 
   const ds = dsPre;
-  const baseQuoteAndBotContext = quoteHint + botSenderPrefix + reportHint;
+  const topicHintCheckNow = Date.now();
+  const threadSelf = { botOpenId: getBotOpenId(larkAppId), larkAppId };
+  const threadExplicitlyMentionedSelf = isMessageMentioningSelf({
+    rawMessage: data?.message,
+    msgType: parsed.msgType,
+    rawPostContent: parsed.rawPostContent,
+    mentions: parsed.mentions,
+    self: threadSelf,
+  });
+  const threadBareSelfMention = !ctx.completionProposalContinuation
+    && !ctx.cascadeBodyReentry
+    && !ctx.effortTaskReentry
+    && isBareSelfMention({
+      msgType: parsed.msgType,
+      content: parsed.content,
+      rawPostContent: parsed.rawPostContent,
+      mentions: parsed.mentions,
+      self: threadSelf,
+      resourceCount: resources.length,
+      hasForwardSeed: !!ctx.forwardSeedData,
+      hasPromptRewrite: Boolean(explicit || threadCommandPrompt || workflowPrompt || listenerPrompt || substituteTrigger),
+    });
+  const threadTopicHintStillPending = isTopicContextHintStillPending(ds, topicHintCheckNow);
+  const threadTopicContextResult = buildInboundTopicContext({
+    scope,
+    chatType: ctxChatType ?? (data?.message?.chat_type === 'p2p' ? 'p2p' : 'group'),
+    messageId: parsed.messageId,
+    rootId: parsed.rootId,
+    parentId: parsed.parentId,
+    threadId: parsed.threadId,
+    recoveredThreadRootId: ctx.recoveredThreadRootId,
+    hasActiveSession: Boolean(ds),
+    sessionHasPriorHistory: Boolean(ds && (ds.hasHistory || ds.session.cliSessionId)),
+    topicHintAlreadyIssued: threadTopicHintStillPending,
+    soloSession: ds?.soloSession === true,
+    explicitlyMentionedThisBot: threadExplicitlyMentionedSelf,
+    bareSelfMention: threadBareSelfMention,
+    hasQuoteHint: quoteHint.length > 0,
+    lookupPolicy,
+    hasForwardSeed: !!ctx.forwardSeedData,
+    suppressed: zeroInjection
+      || !!crossChatOrigin
+      || !!ctx.completionProposalContinuation
+      || !!ctx.cascadeBodyReentry
+      || !!ctx.effortTaskReentry,
+    locale: localeForBot(larkAppId),
+  });
+  const baseQuoteAndBotContext = threadTopicContextResult.topicHint + quoteHint + threadTopicContextResult.bareMentionHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
   const promptContent = workflowPrompt !== undefined
@@ -36914,11 +36993,17 @@ async function handleThreadReplyAdmittedInner(
   // reply cards to whoever triggered this turn — matters in oncall groups
   // where the caller is often not the session owner).
   const callerOpenId = inboundSenderOpenId;
+  const previousTopicContextHintPending = ds?.topicContextHintPending;
   if (ds) {
     // Resource preparation can still abort. Publish the exact newer input only
     // once it reaches the same admission boundary as the activity clock.
     noteTurnInputActivity(ds, parsed.messageId, turnInputOrder);
     markSessionActivity(ds, Date.now(), { human: parsed.senderType === 'user' && !isForeignBot && !ctx.crossChatThreadFollowUp });
+    if (threadTopicContextResult.emittedTopicHint) {
+      recordTopicContextHintPending(ds, parsed.messageId, Date.now());
+    } else if (threadTopicContextResult.dedupedTopicHint) {
+      advanceTopicContextHintPendingTurn(ds, parsed.messageId);
+    }
     // quoteTargetId changes every inbound message (always a new message_id), so
     // — unlike lastCallerOpenId — persist unconditionally. Powers `botmux send`'s
     // default chat-scope quote chain + --mention-back.
@@ -37554,6 +37639,9 @@ async function handleThreadReplyAdmittedInner(
       newDs.session.workingDir = pinnedWorkingDir;
       sessionStore.updateSession(newDs.session);
     }
+    if (threadTopicContextResult.emittedTopicHint) {
+      recordTopicContextHintPending(newDs, parsed.messageId, now);
+    }
     const substituteReplyMode = substituteTrigger
       ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
       : 'thread';
@@ -38066,7 +38154,12 @@ async function handleThreadReplyAdmittedInner(
         }
       }
     } finally {
-      if (!accepted) rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
+      if (!accepted) {
+        if (ds.topicContextHintPending?.turnId === parsed.messageId) {
+          ds.topicContextHintPending = previousTopicContextHintPending;
+        }
+        rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
+      }
       // A refused/dead worker leaves the opening lease owned by this handler;
       // the function-wide finally returns it after XPI rollback completes.
     }

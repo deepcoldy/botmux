@@ -1017,6 +1017,12 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** In-memory dedup witness for consecutive rapid group-topic `@mention`
+   *  context hints. Tracks the turn that most recently emitted (or continued a
+   *  busy burst after) a topic-context hint so back-to-back `@mention`s before
+   *  the bot settles do not repeat the hint. Re-arms automatically once the
+   *  turn completes/idles or the worker exits. Never persisted. */
+  topicContextHintPending?: { turnId: string; at: number };
   /** Display only. The opening @ may be a reply inside an existing thread.
    * Unlike pendingTurnId this survives dequeue, without changing reply routing. */
   openingDisplayTurnId?: string;

@@ -12,6 +12,7 @@ import { isTopicHeader, isTopicHeaderError, parseTopicHeader } from '../src/core
 import { isLegacyTemplateCommand, parseWorkflowGrillTrigger } from '../src/im/lark/workflow-slash-command.js';
 import { PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH as CAP } from '../src/core/plugins/im-user-bridge/protocol.js';
 import { buildNewTopicCliInput } from '../src/core/session-manager.js';
+import { buildInboundTopicContext, isBareSelfMention } from '../src/im/lark/topic-root-context.js';
 
 const NOW = Date.parse('2026-12-23T00:00:00Z');
 const mode = composeEffectiveSubstituteMode('cli_target', {
@@ -120,7 +121,8 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   ingressGapApplicationContext: () => '',
   dispatchProtocolApplicationContext: async () => '',
   secretaryV2ApplicationContext: async () => '',
-  buildTopicThreadContext: () => '',
+  isBareSelfMention,
+  buildInboundTopicContext,
   groupContextReadPolicy: () => 'strict',
   zeroPromptTaskContent: (text: string) => text,
   tr: (key: string) => key,
