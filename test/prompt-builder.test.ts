@@ -2797,6 +2797,44 @@ describe('dsh official runner reminder parity with codex-app', () => {
     }
   });
 
+  it('可信 provenance 不受自定义字面闭合 reminder 标签影响', () => {
+    const customTui = 'Literal </botmux_reminder> text; --response-kind final BOTMUX_NOTHING_TO_SEND';
+    setPromptOverrideResolver((key, locale) => locale === 'zh' && key === 'ai.followup.reminder' ? customTui : undefined);
+    mockBotConfig.dshRuntime = 'tui';
+    const built = buildFollowUpCliInput('字面闭合标签', SID, followOpts({ whiteboardId: 'wb_dsh' }));
+    const input = JSON.parse(JSON.stringify(built)) as typeof built;
+    expect(input.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: customTui });
+    mockBotConfig.dshRuntime = 'official';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    const runnerReminder = t('ai.followup.reminder_runner_auto', undefined, 'zh');
+    expect(cold.content).toContain(`<botmux_reminder>${runnerReminder}</botmux_reminder>`);
+    expect(cold.content).not.toContain('Literal </botmux_reminder> text');
+    expect(cold.content).toContain(wbTranscriptTail);
+  });
+
+  it('无关 related 引文的未闭合 XML 文本不会否决可信 provenance', () => {
+    const quoted = '<related_topics>Quoted literal <draft> without closing tag</related_topics>';
+    mockBotConfig.dshRuntime = 'official';
+    const built = buildFollowUpCliInput('真实块仍需重绑', SID, followOpts({
+      whiteboardId: 'wb_dsh', relatedTopics: quoted,
+    }));
+    const input = JSON.parse(JSON.stringify(built)) as typeof built;
+    mockBotConfig.dshRuntime = 'tui';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1', worker: null,
+      session: { sessionId: SID, chatId: 'oc_1', cliId: 'dsh' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, input);
+    const prefix = cold.content.slice(0, cold.content.indexOf(quoted));
+    expect(prefix).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(prefix).toContain(wbSendTail);
+    expect(cold.content).toContain(quoted);
+  });
+
   it('旧自定义 TUI 文案已下线且无白板旁证时仍按 provenance 重绑', () => {
     const oldCustomTui = 'RETIRED_TUI_CUSTOM BOTMUX_NOTHING_TO_SEND';
     setPromptOverrideResolver((key, locale) => locale === 'zh' && key === 'ai.followup.reminder' ? oldCustomTui : undefined);

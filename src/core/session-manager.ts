@@ -4114,6 +4114,61 @@ function matchingDshWhiteboardTail(
     candidate.tail.length > 0 && block.endsWith(`${candidate.tail}${closing}`));
 }
 
+/** Trusted builder provenance is authoritative even when arbitrary customized
+ * or quoted text is not valid XML. Used only when the structural parser cannot
+ * read the header; well-formed headers keep the top-level disambiguation path. */
+function rebindDshFollowUpDeliveryFromProvenance(
+  input: CliTurnPayload,
+  targetRuntime: 'official' | 'tui',
+  locale: Locale,
+): CliTurnPayload {
+  const provenance = input.dshFollowUpDelivery;
+  if (!provenance || provenance.runtime === targetRuntime) return input;
+  const userEnvelopeAt = input.content.indexOf('<user_message>');
+  if (userEnvelopeAt < 0) return input;
+  const header = input.content.slice(0, userEnvelopeAt);
+  const oldReminder = `<botmux_reminder>${provenance.reminder}</botmux_reminder>`;
+  const reminderKey = targetRuntime === 'official'
+    ? 'ai.followup.reminder_runner_auto'
+    : resolveConditionalLine('ai.followup.reminder_no_resend', config.noVisibleOutputHint)
+      ? 'ai.followup.reminder_no_resend'
+      : 'ai.followup.reminder';
+  const reminderText = t(reminderKey, undefined, locale);
+  const reminder = `<botmux_reminder>${reminderText}</botmux_reminder>`;
+  const targetTail = t(targetRuntime === 'official'
+    ? 'ai.whiteboard.block_tail_transcript'
+    : 'ai.whiteboard.block_tail_send', undefined, locale);
+
+  let searchAt = 0;
+  while (searchAt < header.length) {
+    const reminderAt = header.indexOf(oldReminder, searchAt);
+    if (reminderAt < 0) break;
+    const reminderEnd = reminderAt + oldReminder.length;
+    searchAt = reminderEnd;
+    if (!provenance.whiteboardTail) {
+      return {
+        ...input,
+        content: `${header.slice(0, reminderAt)}${reminder}${header.slice(reminderEnd)}${input.content.slice(userEnvelopeAt)}`,
+        dshFollowUpDelivery: { runtime: targetRuntime, reminder: reminderText },
+      };
+    }
+    if (!header.slice(reminderEnd).startsWith('\n\n<whiteboard')) continue;
+    const whiteboardAt = reminderEnd + 2;
+    const oldTailWithClose = `${provenance.whiteboardTail}\n</whiteboard>`;
+    const tailAt = header.indexOf(oldTailWithClose, whiteboardAt);
+    if (tailAt < 0) continue;
+    const whiteboardEnd = tailAt + oldTailWithClose.length;
+    const oldBlock = header.slice(whiteboardAt, whiteboardEnd);
+    const rebound = `${oldBlock.slice(0, oldBlock.length - oldTailWithClose.length)}${targetTail}\n</whiteboard>`;
+    return {
+      ...input,
+      content: `${header.slice(0, reminderAt)}${reminder}\n\n${rebound}${header.slice(whiteboardEnd)}${input.content.slice(userEnvelopeAt)}`,
+      dshFollowUpDelivery: { runtime: targetRuntime, reminder: reminderText, whiteboardTail: targetTail },
+    };
+  }
+  return input;
+}
+
 /** Pure whole-payload transform shared by cold-fork preparation and live queued
  * activation promotion. Persistence/reference updates stay at those call sites. */
 export function rebindDshFollowUpDeliveryForRuntime(
@@ -4121,18 +4176,19 @@ export function rebindDshFollowUpDeliveryForRuntime(
   targetRuntime: 'official' | 'tui',
   locale: Locale,
 ): CliTurnPayload {
+  const provenance = input.dshFollowUpDelivery;
+  if (provenance?.runtime === targetRuntime) return input;
   const userEnvelopeAt = input.content.indexOf('<user_message>');
   if (userEnvelopeAt < 0) return input;
   const header = input.content.slice(0, userEnvelopeAt);
   const blocks = topLevelPromptXmlBlocks(header);
-  if (!blocks) return input;
+  if (!blocks) return rebindDshFollowUpDeliveryFromProvenance(input, targetRuntime, locale);
   const reminders = blocks.filter(block => block.name === 'botmux_reminder'
     && block.inner.includes('BOTMUX_NOTHING_TO_SEND'));
-  if (reminders.length !== 1) return input;
+  if (reminders.length !== 1) return rebindDshFollowUpDeliveryFromProvenance(input, targetRuntime, locale);
   const reminderBlock = reminders[0]!;
   const whiteboard = blocks.find(block => block.name === 'whiteboard'
     && block.start === reminderBlock.end + 2 && header.slice(reminderBlock.end, block.start) === '\n\n');
-  const provenance = input.dshFollowUpDelivery;
   const whiteboardText = whiteboard ? header.slice(whiteboard.start, whiteboard.end) : undefined;
   const matchedTail = whiteboardText ? matchingDshWhiteboardTail(whiteboardText, locale) : undefined;
 
