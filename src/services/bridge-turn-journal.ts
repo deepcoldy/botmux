@@ -89,6 +89,7 @@ export interface BridgeTurnJournalEntry {
   scheduledFrontier?: {
     activeDaemonTaskIds?: string[];
     scheduleDaemonTaskIds?: string[];
+    oneShotScheduleTaskIds?: string[];
     ignoredDaemonTaskIds?: string[];
   };
   /** Exact native user record already attributed before a persistent reattach. */
@@ -367,6 +368,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
       const validScheduledFrontier = scheduledFrontier === undefined || (isJsonObject(scheduledFrontier)
         && validStringArray(scheduledFrontier.activeDaemonTaskIds)
         && validStringArray(scheduledFrontier.scheduleDaemonTaskIds)
+        && validStringArray(scheduledFrontier.oneShotScheduleTaskIds)
         && validStringArray(scheduledFrontier.ignoredDaemonTaskIds));
       const scheduled = {
         ...(validScheduledFire && isJsonObject(scheduledFire) ? { scheduledFire: {
@@ -378,6 +380,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         ...(validScheduledFrontier && isJsonObject(scheduledFrontier) ? { scheduledFrontier: {
           ...(Array.isArray(scheduledFrontier.activeDaemonTaskIds) ? { activeDaemonTaskIds: [...new Set(scheduledFrontier.activeDaemonTaskIds as string[])] } : {}),
           ...(Array.isArray(scheduledFrontier.scheduleDaemonTaskIds) ? { scheduleDaemonTaskIds: [...new Set(scheduledFrontier.scheduleDaemonTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.oneShotScheduleTaskIds) ? { oneShotScheduleTaskIds: [...new Set(scheduledFrontier.oneShotScheduleTaskIds as string[])] } : {}),
           ...(Array.isArray(scheduledFrontier.ignoredDaemonTaskIds) ? { ignoredDaemonTaskIds: [...new Set(scheduledFrontier.ignoredDaemonTaskIds as string[])] } : {}),
         } } : {}),
       };

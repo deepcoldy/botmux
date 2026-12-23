@@ -16578,19 +16578,28 @@ interface AntigravityFooterTurnBaseline {
   preExistingDaemonCap: number;
   /** Standing `IsDaemon: true` task IDs already recorded when this turn started. */
   daemonIdsAtStart?: readonly string[];
-  /** Subset of `daemonIdsAtStart` launched via `schedule(IsDaemon: true)`
-   *  (seeded into send-mode disk replay so custom cron prompts never retire them). */
+  /** Subset of `daemonIdsAtStart` launched via `schedule(IsDaemon: true)` or
+   *  as a one-shot `schedule(DurationSeconds)` timer. */
   scheduleDaemonIdsAtStart?: readonly string[];
+  /** Subset of `scheduleDaemonIdsAtStart` that are one-shot timers (retire on
+   *  their first wakeup fire in send-mode disk replay). */
+  oneShotScheduleIdsAtStart?: readonly string[];
+  /** Optional `TimerCondition` preemption metadata for `oneShotScheduleIdsAtStart`. */
+  oneShotScheduleTimersAtStart?: readonly NonNullable<AntigravityTranscriptState['oneShotScheduleTimers']>[number][];
   /** Pending daemon kills carried from an earlier turn/interrupt in send mode. */
   pendingDaemonKillsAtStart?: readonly { taskId: string; stepIndex?: number }[];
   /** Surviving subset of `daemonIdsAtStart` proven by send-mode disk replay. */
   observedSurvivingStartDaemonIds?: readonly string[];
-  /** Standing `IsDaemon: true` task IDs proven launched during THIS turn
-   *  (from bridge `currentTurnDaemonTaskIds` once this turn started in the
-   *  bridge, or from send-mode direct disk replay). */
+  /** Standing `IsDaemon: true` / one-shot schedule task IDs proven launched during
+   *  THIS turn (from bridge `currentTurnDaemonTaskIds` once this turn started in
+   *  the bridge, or from send-mode direct disk replay). */
   observedTurnDaemonIds?: readonly string[];
   /** Schedule-daemon IDs observed by send-mode disk replay (carried to next turn). */
   observedScheduleDaemonIds?: readonly string[];
+  /** One-shot schedule timer IDs observed by send-mode disk replay (carried to next turn). */
+  observedOneShotScheduleIds?: readonly string[];
+  /** Optional `TimerCondition` metadata observed by send-mode disk replay. */
+  observedOneShotScheduleTimers?: readonly NonNullable<AntigravityTranscriptState['oneShotScheduleTimers']>[number][];
   /** Pending daemon kills observed by send-mode disk replay (carried to next turn). */
   observedPendingDaemonKills?: readonly { taskId: string; stepIndex?: number }[];
   /** Count of ordinary (non-daemon) command tasks currently tracked pending in
@@ -16720,6 +16729,8 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const bridgeActiveDaemons = bridgeState?.activeDaemonTaskIds ?? [];
   const bridgeScheduleDaemons = bridgeState?.scheduleDaemonTaskIds ?? [];
+  const bridgeOneShotSchedules = bridgeState?.oneShotScheduleTaskIds ?? [];
+  const bridgeOneShotTimers = bridgeState?.oneShotScheduleTimers ?? [];
   const previousSurvivingStart = previous
     ? (previous.observedSurvivingStartDaemonIds !== undefined
       ? previous.observedSurvivingStartDaemonIds
@@ -16737,6 +16748,22 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       ? [...(previous.scheduleDaemonIdsAtStart ?? []), ...(previous.observedScheduleDaemonIds ?? [])]
       : []),
   ])].filter(id => carriedDaemons.includes(id));
+  const carriedOneShotSchedules = [...new Set([
+    ...bridgeOneShotSchedules,
+    ...(!bridgeActive && (!parsedRawCount || count > 0) && previous && previous.cliSpawnGeneration === cliSpawnGeneration
+      ? [...(previous.oneShotScheduleIdsAtStart ?? []), ...(previous.observedOneShotScheduleIds ?? [])]
+      : []),
+  ])].filter(id => carriedScheduleDaemons.includes(id));
+  const carriedOneShotTimers = (bridgeActive
+    ? bridgeOneShotTimers
+    : ((!parsedRawCount || count > 0) && previous && previous.cliSpawnGeneration === cliSpawnGeneration
+      ? (previous.observedOneShotScheduleTimers ?? previous.oneShotScheduleTimersAtStart ?? [])
+      : []))
+    .filter(timer => carriedOneShotSchedules.includes(timer.taskId))
+    .map(timer => ({
+      ...timer,
+      ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+    }));
   const carriedPendingKills = !bridgeActive
     && (!parsedRawCount || count > 0)
     && previous && previous.cliSpawnGeneration === cliSpawnGeneration
@@ -16764,6 +16791,8 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     sawIncrease: false,
     ...(carriedDaemons.length ? { daemonIdsAtStart: carriedDaemons } : {}),
     ...(carriedScheduleDaemons.length ? { scheduleDaemonIdsAtStart: carriedScheduleDaemons } : {}),
+    ...(carriedOneShotSchedules.length ? { oneShotScheduleIdsAtStart: carriedOneShotSchedules } : {}),
+    ...(carriedOneShotTimers.length ? { oneShotScheduleTimersAtStart: carriedOneShotTimers } : {}),
     ...(carriedPendingKills.length ? { pendingDaemonKillsAtStart: carriedPendingKills } : {}),
   };
 }
@@ -16913,16 +16942,70 @@ function accountedAntigravityFooterDaemons(
     // isReattach lasts for the worker's lifetime, so this branch also covers
     // every later turn written by this worker, not just the restored one.
     // Without a turn baseline a recovered daemon ID may be stale (a dev server
-    // that exited silently), so ordinary daemons get no credit here. A standing
-    // `schedule(IsDaemon: true)` cron cannot exit on its own: it retires only
-    // through a confirmed kill, which the transcript-reconciled state tracks.
-    // Crediting those keeps one scheduled cron from holding every turn of a
-    // reattached worker as working; any footer slot beyond them still holds.
+    // or a one-shot timer that exited silently while detached), so only
+    // standing `schedule(IsDaemon: true)` crons get unconditional reattach
+    // credit. Once this worker has a matching turn baseline, live one-shot
+    // `schedule(DurationSeconds)` timers are also credited (bounded by preCap /
+    // newDaemonCap) so a post-restart turn does not deadlock on a sleeping timer.
     const scheduleDaemons = new Set(bridgeState?.scheduleDaemonTaskIds ?? []);
+    const oneShotSchedules = new Set(bridgeState?.oneShotScheduleTaskIds ?? []);
     const liveCrons = new Set(currentBridgeDaemons.filter(id =>
-      scheduleDaemons.has(id) && !pendingDaemonKillIds.has(id)));
+      scheduleDaemons.has(id) && !oneShotSchedules.has(id) && !pendingDaemonKillIds.has(id)));
+    let liveOneShotCredit = 0;
+    if (baselineMatchesCurrent) {
+      const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
+      const preCap = baseline.preExistingDaemonCap ?? baseline.count;
+      if (bridgeActive) {
+        if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
+        const activeSet = new Set(currentBridgeDaemons);
+        const newTurnIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id =>
+          activeSet.has(id) && !pendingDaemonKillIds.has(id)));
+        // Only pre-existing standing crons occupy pre-turn baseline slots; a cron
+        // launched during THIS turn must not reduce the preCap budget for
+        // pre-existing one-shot timers.
+        const preExistingCrons = [...liveCrons].filter(id => !newTurnIds.has(id)).length;
+        const newCronsInTurn = liveCrons.size - preExistingCrons;
+        const preCapForOneShot = Math.max(0, preCap - preExistingCrons);
+        const newOneShotIds = new Set([...newTurnIds].filter(id => oneShotSchedules.has(id)));
+        const survivingNewRaw = newOneShotIds.size;
+        const survivingNew = baseline.newDaemonCap !== undefined
+          ? Math.min(Math.max(0, baseline.newDaemonCap - newCronsInTurn), survivingNewRaw)
+          : survivingNewRaw;
+        const preExistingOneShotCount = currentBridgeDaemons.filter(id =>
+          oneShotSchedules.has(id) && !newOneShotIds.has(id) && !pendingDaemonKillIds.has(id)).length;
+        liveOneShotCredit = Math.min(preCapForOneShot, preExistingOneShotCount) + survivingNew;
+      } else {
+        const startScheduleIds = new Set(baseline.scheduleDaemonIdsAtStart ?? []);
+        const startOneShots = new Set(baseline.oneShotScheduleIdsAtStart ?? []);
+        const observedScheduleIds = new Set(baseline.observedScheduleDaemonIds ?? []);
+        const observedOneShots = new Set(baseline.observedOneShotScheduleIds ?? []);
+        const survivingStart = baseline.observedSurvivingStartDaemonIds ?? baseline.daemonIdsAtStart ?? [];
+        const preExistingCrons = survivingStart.filter(id =>
+          startScheduleIds.has(id) && !startOneShots.has(id)).length;
+        const preCapForOneShot = Math.max(0, preCap - preExistingCrons);
+        const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
+          ? baseline.observedSurvivingStartDaemonIds.filter(id => startOneShots.has(id)).length
+          : startOneShots.size;
+        const newTurnIds = baseline.observedTurnDaemonIds ?? [];
+        const newCronsInTurn = newTurnIds.filter(id =>
+          observedScheduleIds.has(id) && !observedOneShots.has(id)).length;
+        const survivingNewRaw = newTurnIds.filter(id => observedOneShots.has(id)).length;
+        const survivingNew = baseline.newDaemonCap !== undefined
+          ? Math.min(Math.max(0, baseline.newDaemonCap - newCronsInTurn), survivingNewRaw)
+          : survivingNewRaw;
+        liveOneShotCredit = Math.min(preCapForOneShot, survivingPreExistingRaw) + survivingNew;
+      }
+    } else {
+      // On a reattached worker without a turn baseline, one-shot timers still
+      // have transcript-tracked retirement (single wakeup fire, confirmed kill,
+      // TimerCondition preemption, or global cancel), so live transcript-tracked
+      // one-shot timers remain credited across turns while standing dev servers
+      // stay uncredited.
+      liveOneShotCredit = currentBridgeDaemons.filter(id =>
+        oneShotSchedules.has(id) && !pendingDaemonKillIds.has(id)).length;
+    }
     const scheduledLive = scheduledOwnerLiveDaemonIds();
-    return Math.min(rawFooterTasks, Math.max(liveCrons.size, scheduledLive?.size ?? 0));
+    return Math.min(rawFooterTasks, Math.max(liveCrons.size + liveOneShotCredit, scheduledLive?.size ?? 0));
   }
   if (baselineMatchesCurrent) {
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
@@ -20013,6 +20096,7 @@ function checkpointAntigravityScheduledRecovery(): void {
       scheduledFrontier: {
         ...(state.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...new Set(state.activeDaemonTaskIds)] } : {}),
         ...(state.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...new Set(state.scheduleDaemonTaskIds)] } : {}),
+        ...(state.oneShotScheduleTaskIds?.length ? { oneShotScheduleTaskIds: [...new Set(state.oneShotScheduleTaskIds)] } : {}),
         ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...new Set(state.ignoredDaemonTaskIds)] } : {}),
       },
       markTimeMs: Date.now(),
@@ -20062,6 +20146,15 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
       ...current,
       activeDaemonTaskIds: [...(scanned.activeDaemonTaskIds ?? [])],
       scheduleDaemonTaskIds: [...(scanned.scheduleDaemonTaskIds ?? [])],
+      ...(scanned.oneShotScheduleTaskIds?.length
+        ? { oneShotScheduleTaskIds: [...scanned.oneShotScheduleTaskIds] } : {}),
+      ...(scanned.oneShotScheduleTimers?.length
+        ? {
+            oneShotScheduleTimers: scanned.oneShotScheduleTimers.map(timer => ({
+              ...timer,
+              ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+            })),
+          } : {}),
       ignoredDaemonTaskIds: [...(scanned.ignoredDaemonTaskIds ?? [])],
       ...(scanned.pendingDaemonKills?.length
         ? { pendingDaemonKills: scanned.pendingDaemonKills.map(entry => ({ ...entry })) } : {}),
@@ -25689,10 +25782,21 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
             if (anchorValid && probeBaseline.transcriptOffset !== undefined) {
               const startIds = probeBaseline.daemonIdsAtStart ?? [];
               const startScheduleIds = probeBaseline.scheduleDaemonIdsAtStart ?? [];
+              const startOneShotIds = probeBaseline.oneShotScheduleIdsAtStart ?? [];
+              const startOneShotTimers = probeBaseline.oneShotScheduleTimersAtStart ?? [];
               const startPendingKills = probeBaseline.pendingDaemonKillsAtStart ?? [];
               const initialReplayState: AntigravityTranscriptState = {
                 ...(startIds.length ? { ignoredDaemonTaskIds: [...startIds], activeDaemonTaskIds: [...startIds] } : {}),
                 ...(startScheduleIds.length ? { scheduleDaemonTaskIds: [...startScheduleIds] } : {}),
+                ...(startOneShotIds.length ? { oneShotScheduleTaskIds: [...startOneShotIds] } : {}),
+                ...(startOneShotTimers.length
+                  ? {
+                      oneShotScheduleTimers: startOneShotTimers.map(timer => ({
+                        ...timer,
+                        ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+                      })),
+                    }
+                  : {}),
                 ...(startPendingKills.length
                   ? { pendingDaemonKills: startPendingKills.map(entry => ({ ...entry })) }
                   : {}),
@@ -25710,6 +25814,15 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
                 }
                 probeBaseline.observedScheduleDaemonIds = replay.state.scheduleDaemonTaskIds?.length
                   ? [...replay.state.scheduleDaemonTaskIds]
+                  : undefined;
+                probeBaseline.observedOneShotScheduleIds = replay.state.oneShotScheduleTaskIds?.length
+                  ? [...replay.state.oneShotScheduleTaskIds]
+                  : undefined;
+                probeBaseline.observedOneShotScheduleTimers = replay.state.oneShotScheduleTimers?.length
+                  ? replay.state.oneShotScheduleTimers.map(timer => ({
+                    ...timer,
+                    ...(timer.timerCondition ? { timerCondition: { ...timer.timerCondition } } : {}),
+                  }))
                   : undefined;
                 probeBaseline.observedPendingDaemonKills = replay.state.pendingDaemonKills?.length
                   ? replay.state.pendingDaemonKills.map(entry => ({ ...entry }))
@@ -27005,6 +27118,8 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           ? { activeDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.activeDaemonTaskIds] } : {}),
         ...(scheduledFrontierEntry?.scheduledFrontier?.scheduleDaemonTaskIds?.length
           ? { scheduleDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.scheduleDaemonTaskIds] } : {}),
+        ...(scheduledFrontierEntry?.scheduledFrontier?.oneShotScheduleTaskIds?.length
+          ? { oneShotScheduleTaskIds: [...scheduledFrontierEntry.scheduledFrontier.oneShotScheduleTaskIds] } : {}),
         ...(scheduledFrontierEntry?.scheduledFrontier?.ignoredDaemonTaskIds?.length
           ? { ignoredDaemonTaskIds: [...scheduledFrontierEntry.scheduledFrontier.ignoredDaemonTaskIds] } : {}),
       }
