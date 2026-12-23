@@ -70,6 +70,8 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       dsh: 'none',
       // PTY-driven TUI variant of dsh; no skills dir of its own.
       'dsh-tui': 'none',
+      // Web Gateway variant: the DSH Host owns skills/model, BotMux ships none.
+      'dsh-web': 'none',
       mira: 'none', mir: 'none', copilot: 'none', kimi: 'none', riff: 'none',
       'remote-runner': 'none',
       // The initial TUI adapter leaves CodeM's own native skills untouched;

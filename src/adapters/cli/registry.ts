@@ -467,8 +467,6 @@ export function nativeSessionWebAdapter(cliId: string | undefined): CliAdapter |
 
 /** Synchronous version for use in worker process. */
 export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): CliAdapter {
-  const nativeWeb = nativeSessionWebAdapter(id);
-  if (nativeWeb) return nativeWeb;
   switch (id.toLowerCase() as CliId) {
     case 'claude-code': return createClaudeCodeAdapter(pathOverride, opts?.configDir || undefined);
     case 'seed': return createSeedAdapter(pathOverride);
@@ -500,6 +498,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'riff': return createRiffAdapter(pathOverride);
     case 'reasonix': return createReasonixAdapter(pathOverride);
     case 'dsh': return createDshAdapter(pathOverride);
+    case 'dsh-web': return createDshWebAdapter();
     case 'dsh-tui': return createDshTuiAdapter(pathOverride);
     case 'mojo': return createMojoAdapter(pathOverride);
     case 'minimax': return createMinimaxAdapter(pathOverride);

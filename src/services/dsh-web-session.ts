@@ -3,6 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DshGatewayRpcError, DshGatewayUnavailable, DshWebGateway, type DshJournalEvent } from './dsh-web-gateway.js';
 import { dshEventInputs, observeDshWebTurn } from './dsh-web-turn.js';
 
+/** Consecutive reconnect attempts with no new journal progress before giving up. */
+const MAX_CONSECUTIVE_RECONNECT_FAILURES = 7;
+
 interface DshState { cursor: number; active?: boolean; queue?: Array<{ id: string; rpcId?: string }> | null }
 interface DshSelection { model?: string }
 interface DshProjections {
@@ -113,10 +116,22 @@ export class DshWebSession {
       turn.apply(event);
       if (turn.firstStepSeq !== undefined) this.options.canCreate = false;
       cursor = event.seq;
+      if (event.seq > attemptBaseline) attemptAdvanced = true;
     };
     let removalCut: number | undefined;
     let activate = false;
-    for (let retries = 0; ; retries++) {
+    // Counts consecutive attempts that recovered NO new journal progress. A
+    // successful reconnect that replays newer events resets it, so a long turn
+    // with intermittent recoverable stalls is not killed by a fixed whole-turn
+    // attempt budget. Connect/open/ACK alone never reset it; the outer `signal`
+    // (the runner's turn timeout when configured) remains the whole-turn bound,
+    // and the per-frame idle watchdog bounds a fully silent attempt.
+    let consecutiveFailures = 0;
+    let attemptBaseline = cursor;
+    let attemptAdvanced = false;
+    for (;;) {
+      attemptBaseline = cursor;
+      attemptAdvanced = false;
       try {
         const gateway = await this.connect(signal);
         await this.ensureSession(gateway, signal);
@@ -185,7 +200,13 @@ export class DshWebSession {
         signal.throwIfAborted();
         if (!(error instanceof DshGatewayUnavailable)) throw error;
         this.close();
-        if (retries >= 7) throw new Error('DSH API Gateway reconnect timed out');
+        // Productive recovery (new contiguous journal progress) restarts the
+        // no-progress streak; a connect/open/idle failure with no new event does not.
+        if (attemptAdvanced) consecutiveFailures = 0;
+        else consecutiveFailures += 1;
+        if (consecutiveFailures >= MAX_CONSECUTIVE_RECONNECT_FAILURES) {
+          throw new Error('DSH API Gateway reconnect timed out');
+        }
         const receiptSeq = this.receipts.get(requestId);
         if (receiptSeq !== undefined && turn.firstStepSeq === undefined) {
           // A restart can replace an unflushed inbox entry with a repaired
@@ -195,7 +216,7 @@ export class DshWebSession {
           outcome = undefined;
           turn = observer();
         }
-        await delay(Math.min(250 * 2 ** retries, 2_000), undefined, { signal });
+        await delay(Math.min(250 * 2 ** consecutiveFailures, 2_000), undefined, { signal });
       }
     }
   }
