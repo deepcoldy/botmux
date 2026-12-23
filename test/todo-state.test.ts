@@ -514,6 +514,16 @@ describe('readSessionOpenTodos (Claude 按轮去掉早先完成的步骤)', () =
     append(1_000, todos([long, 'completed'], ['B', 'pending']));
     expect(texts(turn2)).toEqual(['B:pending']);
   });
+
+  it('uses the new Task completion time when a snapshot reopened the step before re-completion', () => {
+    // Task 完成(-8s) -> TodoWrite 重开 in_progress(-7s) -> 本轮内 TaskUpdate 再完成(+1s，最后事件，
+    // Task* 来源胜出)。此时不得沿用 -8s 的旧完成时刻把它过滤掉。
+    append(-9_000, taskCreate('c1', 'A'), createResult('c1', 1));
+    append(-8_000, taskUpdate('1', 'completed'));
+    append(-7_000, todos(['A', 'in_progress']));
+    append(1_000, taskUpdate('1', 'completed'));
+    expect(texts(turn2)).toEqual(['A:completed']);
+  });
 });
 
 describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {

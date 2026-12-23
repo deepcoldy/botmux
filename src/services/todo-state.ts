@@ -331,7 +331,7 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
         }
       }
     }
-    if (state.claudeTasks && foldClaudeTaskEntry(state.claudeTasks, entry)) state.latestTaskSeq = seq;
+    if (state.claudeTasks && foldClaudeTaskEntry(state.claudeTasks, entry, state.snapshotReopenAtMs)) state.latestTaskSeq = seq;
     if (isClaudeUserInterruptEvent(entry)) abandonUnfinished(state, eventTimeMs(entry));
     return;
   }
@@ -394,7 +394,7 @@ export function parseOpenTodos(entries: any[], kind: TodoDialect): OpenTodos | n
 
 // ── Claude Code 内建 Task* 工具（本 botmux 环境）的增量重放 ────────────────────
 /** 返回任务表是否有变动，供与 TodoWrite 比新旧。 */
-function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
+function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any, reopenAt?: Map<string, number>): boolean {
   const content = claudeContentBlocks(entry);
   if (!content) return false;
   let mutated = false;
@@ -433,8 +433,17 @@ function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
         if (abandonedAtMs !== undefined) {
           for (const task of ts.tasks.values()) if (task.abandonedAtMs === abandonedAtMs) delete task.abandonedAtMs;
         }
-        const completedAtMs = status !== 'completed' ? undefined
-          : cur.status === 'completed' ? cur.completedAtMs : eventTimeMs(entry);
+        const entryAtMs = eventTimeMs(entry);
+        let completedAtMs: number | undefined;
+        if (status !== 'completed') completedAtMs = undefined;
+        else if (cur.status !== 'completed') completedAtMs = entryAtMs;
+        else {
+          // 重复的 completed 更新通常沿用首次完成时刻；但若其间 TodoWrite 已把同名步骤
+          // 重开（重开时刻晚于旧完成），本次 TaskUpdate 是重开后的新完成，应记本条时间。
+          const reopenedAt = reopenAt?.get(cleanTodoText(newSubject));
+          completedAtMs = reopenedAt !== undefined && cur.completedAtMs !== undefined
+            && reopenedAt > cur.completedAtMs ? entryAtMs : cur.completedAtMs;
+        }
         ts.tasks.set(id, {
           status,
           ...(completedAtMs !== undefined ? { completedAtMs } : {}),
