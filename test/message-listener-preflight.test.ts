@@ -231,10 +231,6 @@ apps = true
       writeFileSync(file, bad);
       expect((await screen()).decision).toBe('unavailable');
     }
-    writeFileSync(file, profile());
-    rmSync(join(home, 'catalog.json'));
-    symlinkSync(join(home, 'auth.json'), join(home, 'catalog.json'));
-    expect((await screen()).decision).toBe('unavailable');
     expect(mocks.startHost).not.toHaveBeenCalled();
     expect(JSON.stringify(warn.mock.calls)).not.toMatch(/SECRET|example-key|host-login|screening-profile-/);
   });
@@ -284,6 +280,39 @@ apps = true
     for (const env of [capability.mock.calls[0][0].probeBaseEnv!, mocks.startHost.mock.calls[0][0]]) {
       for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) expect(env[key]).toBeUndefined();
     }
+  });
+
+  it.each([
+    ['auth.json', 'catalog.json'],
+    ['catalog.json', 'auth.json'],
+  ])('rejects %s pointing to %s before copying the catalog', async (link, target) => {
+    const { screen } = fixture();
+    writeFileSync(join(home, target), '{"models":[],"tokens":{"access_token":"host-only"}}');
+    rmSync(join(home, link));
+    symlinkSync(target, join(home, link));
+    expect((await screen()).decision).toBe('unavailable');
+    expect(mocks.startHost).not.toHaveBeenCalled();
+  });
+
+  it('requires a login symlink to resolve to a file distinct from the catalog', async () => {
+    const { screen } = fixture();
+    rmSync(join(home, 'auth.json'));
+    symlinkSync('login.json', join(home, 'auth.json'));
+    expect((await screen()).decision).toBe('unavailable');
+    expect(mocks.startHost).not.toHaveBeenCalled();
+    writeFileSync(join(home, 'login.json'), 'host-only');
+    expect((await screen()).decision).toBe('allow');
+  });
+
+  it('rejects a login symlink loop but permits an absent login file', async () => {
+    const { screen } = fixture();
+    const login = join(home, 'auth.json');
+    rmSync(login);
+    symlinkSync('auth.json', login);
+    expect((await screen()).decision).toBe('unavailable');
+    expect(mocks.startHost).not.toHaveBeenCalled();
+    rmSync(login);
+    expect((await screen()).decision).toBe('allow');
   });
 
   it('rejects a login file with a case alias as the catalog', async () => {

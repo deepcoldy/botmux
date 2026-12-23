@@ -1,4 +1,4 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { opendir } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -156,8 +156,11 @@ function readProfileFile(home: string, name: string, limit: number, excludeLogin
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.ino !== before.ino || stat.dev !== before.dev || stat.size > limit) fail('file_changed');
     if (excludeLogin) {
-      // On case-insensitive volumes different spellings can name the same login.
-      const login = lstatSync(join(home, 'auth.json'), { throwIfNoEntry: false });
+      // An absent login is valid. A login symlink must resolve, and its target
+      // must not be the catalog we opened, even under a different name.
+      const loginPath = join(home, 'auth.json');
+      const entry = lstatSync(loginPath, { throwIfNoEntry: false });
+      const login = entry?.isSymbolicLink() ? statSync(loginPath) : entry;
       if (login && stat.dev === login.dev && stat.ino === login.ino) fail('invalid_catalog');
     }
     const buffer = Buffer.alloc(stat.size + 1);
