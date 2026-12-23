@@ -1307,6 +1307,8 @@ export const messages: Record<string, string> = {
   'cmd.oncall.unbind_failed': '⚠️ 解绑失败：{reason}',
   'cmd.oncall.unbind_not_bound': '当前 bot 在本群未绑定 oncall。（已记录解绑意图，default-oncall 不会再自动绑此群）',
   'cmd.oncall.unbind_success': '✅ 已解除 oncall 绑定。下次开新话题将恢复默认仓库选择卡片流程。',
+  'cmd.oncall.lock_timeout': '⚠️ 记忆/配置操作等待锁超时，写入可能已完成，也可能未完成。请先使用 /oncall status 确认当前状态，再决定是否重试。',
+  'cmd.oncall.state_write_unknown': '⚠️ 记忆/配置状态写入失败，本次操作可能已生效，也可能未生效。请先使用 /oncall status 确认当前状态，再决定是否重试。',
   'cmd.oncall.unknown_sub': '未知子命令：{sub}\n支持：/oncall bind <path> | /oncall unbind | /oncall status',
   'cmd.project.no_bot': '⚠️ 无法识别当前响应的机器人，/project 无法执行。',
   'cmd.project.no_chat': '⚠️ 无法识别当前群聊，/project 无法执行。',

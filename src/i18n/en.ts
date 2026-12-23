@@ -1310,6 +1310,8 @@ export const messages: Record<string, string> = {
   'cmd.oncall.unbind_failed': '⚠️ Unbind failed: {reason}',
   'cmd.oncall.unbind_not_bound': 'This bot is not bound to oncall in this group. (Unbind intent recorded — default-oncall won\'t auto-bind this group again.)',
   'cmd.oncall.unbind_success': '✅ Oncall binding released. The next new topic will fall back to the default repo-selection flow.',
+  'cmd.oncall.lock_timeout': '⚠️ Timed out waiting for the memory/config lock. The write may or may not have completed. Run /oncall status to check the current state before deciding whether to retry.',
+  'cmd.oncall.state_write_unknown': '⚠️ The memory/config state write failed; the operation may or may not have taken effect. Run /oncall status to check the current state before deciding whether to retry.',
   'cmd.oncall.unknown_sub': 'Unknown subcommand: {sub}\nSupported: /oncall bind <path> | /oncall unbind | /oncall status',
   'cmd.project.no_bot': '⚠️ Cannot identify the responding bot — /project aborted.',
   'cmd.project.no_chat': '⚠️ Cannot identify the current chat — /project aborted.',

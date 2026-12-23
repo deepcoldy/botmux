@@ -927,7 +927,8 @@ import { syncHostedOAuthTransport } from '../src/im/lark/hosted/hosted-oauth-cli
 import { generateAuthUrl, getTokenStatus, resolveUserToken, resolveOAuthRedirectUri, listAuthorizedUsers, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES } from '../src/utils/user-token.js';
 import { DocSubscriptionPermissionError, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../src/im/lark/doc-comment.js';
 import { putDocSubscription, removeDocSubscription, listAllDocSubscriptions, getDocSubscription } from '../src/services/doc-subs-store.js';
-import { bindOncall, getOncallStatus } from '../src/services/oncall-store.js';
+import { bindOncall, unbindOncall, getOncallStatus } from '../src/services/oncall-store.js';
+import { BotMemoryError } from '../src/services/bot-memory.js';
 import {
   findVcMeetingPreparationByChat,
   getVcMeetingPreparation,
@@ -14311,6 +14312,63 @@ describe('handleCommand', () => {
       expect(bindOncall).not.toHaveBeenCalled();
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('路径不是目录');
+    });
+
+    it.each([
+      { action: 'bind', code: 'lock_timeout', key: 'cmd.oncall.lock_timeout' },
+      { action: 'unbind', code: 'lock_timeout', key: 'cmd.oncall.lock_timeout' },
+      { action: 'bind', code: 'state_write_failed', key: 'cmd.oncall.state_write_unknown' },
+      { action: 'unbind', code: 'state_write_failed', key: 'cmd.oncall.state_write_unknown' },
+      { action: 'bind', code: 'compile_aborted', key: 'cmd.oncall.bind_failed' },
+      { action: 'unbind', code: 'compile_aborted', key: 'cmd.oncall.unbind_failed' },
+    ] as const)('maps /oncall $action BotMemoryError($code) to the stable receipt key (#5680)', async ({ action, code, key }) => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      const status = code === 'lock_timeout' || code === 'state_write_failed' ? (code === 'lock_timeout' ? 409 : 500) : 409;
+      const failure = new BotMemoryError(status, code);
+      if (action === 'bind') vi.mocked(bindOncall).mockRejectedValueOnce(failure);
+      else vi.mocked(unbindOncall).mockRejectedValueOnce(failure);
+      const deps = makeDeps(makeDaemonSession());
+      const command = action === 'bind' ? '/oncall bind /home/testuser/projects/foo' : '/oncall unbind';
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+
+      // Exactly one receipt, generated from the same i18n table so the test
+      // pins the error-code -> message-key mapping rather than wording.
+      const expected = key === 'cmd.oncall.bind_failed' || key === 'cmd.oncall.unbind_failed'
+        ? t(key, { reason: code }, 'zh')
+        : t(key, undefined, 'zh');
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(expected);
+      expect(replies[0]![1]).not.toContain('已绑定 oncall');
+      expect(replies[0]![1]).not.toContain('已解除 oncall 绑定');
+      // Outcome-unknown receipts must never claim the operation definitively failed.
+      if (key !== 'cmd.oncall.bind_failed' && key !== 'cmd.oncall.unbind_failed') {
+        expect(replies[0]![1]).toContain('/oncall status');
+        expect(replies[0]![1]).not.toMatch(/绑定失败|解绑失败/);
+      }
+    });
+
+    it('maps a raw FileLockTimeoutError from the coordinator-less bind path to the outcome-unknown receipt', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(bindOncall).mockRejectedValueOnce(new FileLockTimeoutError('/tmp/retention.lock', 1234, 5000));
+      const deps = makeDeps(makeDaemonSession());
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall bind /home/testuser/projects/foo'), deps, LARK_APP_ID);
+
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(t('cmd.oncall.lock_timeout', undefined, 'zh'));
+    });
+
+    it('does not map an unrelated error into the oncall receipt (outer log-only catch keeps its semantics)', async () => {
+      vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('boom'));
+      const deps = makeDeps(makeDaemonSession());
+
+      await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
+      // The structural guard must not swallow ordinary errors into a receipt;
+      // handleCommand's outer catch logs them without a chat reply.
+      expect(vi.mocked(deps.sessionReply)).not.toHaveBeenCalled();
     });
   });
 
