@@ -235,7 +235,7 @@ import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lar
 import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from './session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from './session-mutation-guard.js';
 import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
@@ -5166,7 +5166,7 @@ export async function handleCommand(
         if (hasProtectedSessionMutationOwnership(ds)) {
           await sessionReply(
             rootId,
-            '当前 Codex App 仍有未结算消息，暂不能切换工作目录；请等待本轮完成或关闭会话。',
+            sessionMutationBlockedMessage(ds, 'switch_working_dir'),
           );
           break;
         }
@@ -5182,9 +5182,11 @@ export async function handleCommand(
             candidate => candidate.session.sessionId === targetSessionId
               && candidate.session.status === 'active',
           );
-          if (!current) return 'gone' as const;
+          if (!current) return { status: 'gone' as const };
           if (hasProtectedSessionMutationOwnership(current)) {
-            return onlyUnstartedOpeningHolds(current) ? 'opening_needs_repo' as const : 'pending' as const;
+            return onlyUnstartedOpeningHolds(current)
+              ? { status: 'opening_needs_repo' as const }
+              : { status: 'pending' as const, message: sessionMutationBlockedMessage(current, 'switch_working_dir') };
           }
           const suspended = !current.adoptedFrom
             && suspendWorker(current, 'working_dir_changed');
@@ -5194,20 +5196,20 @@ export async function handleCommand(
           // refork 仍按旧仓库组合推导、无视新目录。
           current.session.riffRepoDirs = undefined;
           sessionStore.updateSession(current.session);
-          return 'switched' as const;
+          return { status: 'switched' as const };
         });
-        if (switched === 'opening_needs_repo') {
+        if (switched.status === 'opening_needs_repo') {
           await replyOpeningNeedsRepo();
           break;
         }
-        if (switched === 'pending') {
+        if (switched.status === 'pending') {
           await sessionReply(
             rootId,
-            '当前 Codex App 仍有未结算消息，暂不能切换工作目录；请等待本轮完成或关闭会话。',
+            switched.message,
           );
           break;
         }
-        if (switched === 'gone') {
+        if (switched.status === 'gone') {
           await replyNoSession(replyHere, loc);
           break;
         }
@@ -5339,7 +5341,7 @@ export async function handleCommand(
           && hasProtectedSessionMutationOwnership(ds)) {
           await sessionReply(
             rootId,
-            '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
+            sessionMutationBlockedMessage(ds, 'switch_repo'),
           );
           break;
         }
@@ -5616,7 +5618,11 @@ export async function handleCommand(
                   return { ok: false as const, error: 'session_replaced' as const };
                 }
                 if (hasProtectedSessionMutationOwnership(current)) {
-                  return { ok: false as const, error: 'dispatch_pending' as const };
+                  return {
+                    ok: false as const,
+                    error: 'dispatch_pending' as const,
+                    message: sessionMutationBlockedMessage(current, 'switch_repo'),
+                  };
                 }
                 if (onlyLoopsResetInFlight.has(current)) {
                   return { ok: false as const, error: 'reset_inflight' as const };
@@ -5802,7 +5808,7 @@ export async function handleCommand(
               } else if (switched.error === 'dispatch_pending') {
                 await sessionReply(
                   rootId,
-                  '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
+                  switched.message ?? sessionMutationBlockedMessage(ds!, 'switch_repo'),
                 );
               } else if (switched.error === 'close_residual') {
                 const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
@@ -10220,7 +10226,11 @@ export async function startCodexAppThreadSession(
     );
     if (!current || current !== ds) return { status: 'gone' as const };
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
-      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+      return {
+        status: 'pending' as const,
+        anchor: sessionAnchorId(current),
+        message: sessionMutationBlockedMessage(current, 'switch_native_thread'),
+      };
     }
     const previousSession = structuredClone(current.session);
     const previousOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(previousSession);
@@ -10316,7 +10326,7 @@ export async function startCodexAppThreadSession(
   if (switched.status === 'pending') {
     await sessionReply(
       switched.anchor,
-      '当前 Codex App 仍有未结算消息，不能切换原生 thread；请等待本轮完成或先关闭会话。',
+      switched.message,
     );
     return;
   }
@@ -10820,7 +10830,11 @@ export async function startAdoptSession(
     );
     if (!current || current !== ds) return { status: 'gone' as const };
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
-      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+      return {
+        status: 'pending' as const,
+        anchor: sessionAnchorId(current),
+        message: sessionMutationBlockedMessage(current, 'adopt_external'),
+      };
     }
     const captureAdoptLineage = () => ({
       workingDir: current.workingDir,
@@ -10922,7 +10936,7 @@ export async function startAdoptSession(
   if (adopted.status === 'pending') {
     await sessionReply(
       adopted.anchor,
-      '当前 Codex App 仍有未结算消息，不能切换到外部会话；请等待本轮完成或先关闭会话。',
+      adopted.message,
     );
     return;
   }
@@ -11117,7 +11131,11 @@ export async function startResumeImportSession(
     );
     if (!current || current !== ds) return { status: 'gone' as const };
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
-      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+      return {
+        status: 'pending' as const,
+        anchor: sessionAnchorId(current),
+        message: sessionMutationBlockedMessage(current, 'import_external'),
+      };
     }
     const owningAppId = current.larkAppId || larkAppId;
     const botConfig = owningAppId ? getBot(owningAppId).config : undefined;
@@ -11283,7 +11301,7 @@ export async function startResumeImportSession(
   if (resumed.status === 'pending') {
     await sessionReply(
       resumed.anchor,
-      '当前 Codex App 仍有未结算消息，不能导入外部会话；请等待本轮完成或先关闭会话。',
+      resumed.message,
     );
     return;
   }

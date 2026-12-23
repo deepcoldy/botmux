@@ -3071,7 +3071,9 @@ describe('repo select card — working-directory recovery', () => {
 
       await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
 
-      expect(repliedText(sessionReply)).toContain('待提交');
+      expect(repliedText(sessionReply)).toContain('排队中的待办消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
       expect(ds.pendingRepo).toBe(false);
@@ -3084,20 +3086,50 @@ describe('repo select card — working-directory recovery', () => {
 
       await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
 
-      expect(repliedText(sessionReply)).toContain('待提交');
+      expect(repliedText(sessionReply)).toContain('排队中的待办消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
     });
 
-    it('an ordinary repo card (not the recovery card) keeps the old refusal', async () => {
+    it('an ordinary repo card (not the recovery card) keeps the owner-specific refusal', async () => {
       const ds = makeRefusedOpeningDs();
       ds.workingDirRecovery = undefined;
       const { deps, sessionReply } = makeDeps(ds);
 
       await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
 
-      expect(repliedText(sessionReply)).toContain('待提交');
+      expect(repliedText(sessionReply)).toContain('仓库选择');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.pendingRepo).toBe(false);
+    });
+
+    it('reports the post-gate blocking owner when a card repo switch loses the mutation gate race', async () => {
+      const ds = makeDs({
+        pendingRepo: false,
+        workingDir: '/repos/alpha',
+        repoCardMessageId: 'om_card',
+      });
+      const { deps, sessionReply } = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      const holder = withBotTurnMutation(APP_ID, async () => {
+        await gateHeld;
+        ds.session.principalLaneQueuedTurns = [{ turnId: 'om_raced_turn' } as any];
+      });
+
+      const pending = handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
+      await Promise.resolve();
+      releaseGate();
+      await Promise.all([holder, pending]);
+
+      expect(repliedText(sessionReply)).toContain('排队中的消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.workingDir).toBe('/repos/alpha');
     });
   });
 
