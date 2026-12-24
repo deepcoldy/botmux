@@ -467,7 +467,8 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
+import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
@@ -2269,6 +2270,8 @@ function syncWorkerDisplayMode(ds: DaemonSession): void {
 export interface WorkerSessionReplyOptions {
   /** Recheck caller ownership inside each provider write attempt. */
   beforeWrite?: () => void | Promise<void>;
+  /** Cap gate-internal rate-limit retries (e.g. 0 for live cosmetic progress). */
+  maxRateLimitRetries?: number;
   /** Bound native author of this public model output; runtime notices omit it. */
   groupContextAuthorOrigin?: GroupContextDeliveryBinding;
   /** Per-delivery lookup cache, shared only across this send pipeline. */
@@ -10866,8 +10869,8 @@ function postUnifiedReplyPlaceholder(
   eventKind: 'refresh' | 'start' = 'refresh',
 ): Promise<boolean> {
   return updateTurnReplyCard(ds, turnId, { kind: eventKind },
-    (body, type, uuid, beforeWrite) => sessionReply(sessionAnchorId(ds), body, type, ds.larkAppId, turnId, { uuid, beforeWrite }),
-    { dispatchAttempt: replyCardDispatchAttempt(ds, turnId) })
+    (body, type, uuid, beforeWrite, sendOpts) => sessionReply(sessionAnchorId(ds), body, type, ds.larkAppId, turnId, { uuid, beforeWrite, ...sendOpts }),
+    { dispatchAttempt: replyCardDispatchAttempt(ds, turnId), liveProgress: true })
     .then(result => !!result).catch(error => {
       logger.warn(`[reply-card] initial card: ${error instanceof Error ? error.message : String(error)}`);
       return false;
@@ -12154,6 +12157,33 @@ function captureStreamingCardPatchFence(
  * any previously queued value — only the latest state matters). Returns
  * whether the PATCH was accepted for immediate or queued delivery.
  */
+type StreamingCardRateLimitBackoff = {
+  cardId: string;
+  streak: number;
+  untilMs: number;
+  timer?: ReturnType<typeof setTimeout>;
+};
+const streamingCardRateLimitBackoffs = new WeakMap<DaemonSession, StreamingCardRateLimitBackoff>();
+const trackedStreamingCardBackoffSessions = new Set<DaemonSession>();
+
+function isLiveStreamingProgressStatus(status: StreamStatus | undefined): boolean {
+  return status === 'working' || status === 'analyzing' || status === 'starting' || status === 'stalled';
+}
+
+function clearStreamingCardRateLimitBackoff(ds: DaemonSession): void {
+  const backoff = streamingCardRateLimitBackoffs.get(ds);
+  if (backoff?.timer) clearTimeout(backoff.timer);
+  streamingCardRateLimitBackoffs.delete(ds);
+  trackedStreamingCardBackoffSessions.delete(ds);
+}
+
+/** Test-only: cancel any armed streaming-card rate-limit backoff timers. */
+export function __testOnly_clearStreamingCardRateLimitBackoffs(): void {
+  for (const ds of [...trackedStreamingCardBackoffSessions]) {
+    clearStreamingCardRateLimitBackoff(ds);
+  }
+}
+
 export function scheduleCardPatch(
   ds: DaemonSession,
   cardJson: string,
@@ -12241,6 +12271,36 @@ export function scheduleCardPatch(
   // coalesces into the same latest-wins slot before it can be delivered.
   ds.pendingCardUserInitiated =
     ds.pendingCardUserInitiated === true || opts?.userInitiated === true;
+  const incomingIsLiveProgress = !ds.pendingCardUserInitiated
+    && !pendingStreamingCardPatchSettlement.has(ds)
+    && !opts?.detachedCard
+    && isLiveStreamingProgressStatus(resolvedVisibleStatus);
+  const activeBackoff = streamingCardRateLimitBackoffs.get(ds);
+  if (activeBackoff) {
+    if (activeBackoff.cardId === cardId && incomingIsLiveProgress) {
+      const remainingMs = activeBackoff.untilMs - Date.now();
+      if (remainingMs > 0) {
+        if (!activeBackoff.timer && !ds.cardPatchInFlight) {
+          const timer = setTimeout(() => {
+            const current = streamingCardRateLimitBackoffs.get(ds);
+            if (current?.timer === timer) current.timer = undefined;
+            if (ds.session.status === 'closed' || ds.streamCardId !== cardId || ds.pendingCardId !== cardId || !ds.pendingCardJson) {
+              clearStreamingCardRateLimitBackoff(ds);
+              return;
+            }
+            if (!ds.cardPatchInFlight) flushCardPatch(ds);
+          }, remainingMs);
+          timer.unref?.();
+          activeBackoff.timer = timer;
+        }
+        return true;
+      }
+    } else {
+      // Settled / user-initiated / different-card update supersedes a stale
+      // working backoff immediately without waiting out the old progress timer.
+      clearStreamingCardRateLimitBackoff(ds);
+    }
+  }
   if (ds.cardPatchInFlight) return true;
   flushCardPatch(ds);
   return true;
@@ -12279,17 +12339,28 @@ function flushCardPatch(ds: DaemonSession): void {
   }
   let patchSucceeded = false;
   let writeStarted = false;
+  let rateLimitErr: unknown;
+  const isLiveProgressPatch = !userInitiated && !onSettled && isLiveStreamingProgressStatus(patchVisibleStatus);
   const detailsToken = codexAppDetailsButton(ds)?.token;
   const patchDetailsToken = detailsToken && json.includes(detailsToken) ? detailsToken : undefined;
   inFlightDetailsButton.set(ds, { cardId, ...(patchDetailsToken ? { token: patchDetailsToken } : {}) });
-  updateMessage(appId, cardId, json, { beforeWrite: () => {
-    if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
-    writeStarted = true;
-  } })
+  updateMessage(appId, cardId, json, {
+    beforeWrite: () => {
+      if (!writeFence?.()) throw new Error('Streaming-card PATCH no longer owns its original card');
+      writeStarted = true;
+    },
+    ...(isLiveProgressPatch ? { maxRateLimitRetries: 0 } : {}),
+  })
     .then(() => {
       patchSucceeded = true;
+      clearStreamingCardRateLimitBackoff(ds);
     })
     .catch(err => {
+      if (isLiveProgressPatch && isLarkRateLimitOrCooldownError(err)) {
+        rateLimitErr = err;
+        logger.debug(`[${tag(ds)}] Streaming-card progress PATCH rate-limited; deferring to per-session backoff`);
+        return;
+      }
       if (err instanceof MessageWithdrawnError
         || err instanceof MessageUpdateExpiredError
         || isStreamingCardTargetBlockedError(err)) {
@@ -12311,6 +12382,7 @@ function flushCardPatch(ds: DaemonSession): void {
         if (writeFence?.() && ds.streamCardId === cardId && !isStreamingCardParkedOrPending(ds)) {
           logger.warn(`[${tag(ds)}] Stream card ${reason}, clearing reference`);
           clearDedupReconcileRetryTimer(ds, cardId);
+          clearStreamingCardRateLimitBackoff(ds);
           invalidateTurnStreamingCardPostSlot(ds);
           ds.streamCardId = undefined;
           if (visibleStreamingCardStatus.get(ds)?.cardId === cardId) visibleStreamingCardStatus.delete(ds);
@@ -12386,7 +12458,71 @@ function flushCardPatch(ds: DaemonSession): void {
         pendingStreamingCardPatchSettlement.get(ds)?.(confirmedDelivery);
         pendingStreamingCardPatchSettlement.delete(ds);
       }
+      if (rateLimitErr) {
+        const nextPendingVisible = pendingStreamingCardPatchVisibleStatus.get(ds);
+        const nextPendingIsLive = !!ds.pendingCardJson
+          && ds.pendingCardId === cardId
+          && ds.pendingCardUserInitiated !== true
+          && !pendingStreamingCardPatchSettlement.has(ds)
+          && isLiveStreamingProgressStatus(nextPendingVisible?.status);
+        if (ds.pendingCardJson && !nextPendingIsLive) {
+          // A settled (idle/interrupted/limited), user-initiated, or new-card
+          // PATCH arrived while the rate-limited working PATCH was on the wire.
+          clearStreamingCardRateLimitBackoff(ds);
+          flushCardPatch(ds);
+          return;
+        }
+        if (ds.session.status === 'closed' || ds.streamCardId !== cardId
+          || isStreamingCardParkedOrPending(ds) || writeFence?.() !== true) {
+          clearStreamingCardRateLimitBackoff(ds);
+          if (ds.pendingCardJson) flushCardPatch(ds);
+          return;
+        }
+        if (!ds.pendingCardJson) {
+          ds.pendingCardJson = json;
+          ds.pendingCardId = cardId;
+          ds.pendingCardUserInitiated = false;
+          if (writeFence) pendingStreamingCardPatchFence.set(ds, writeFence);
+          if (patchVisibleStatus !== undefined) {
+            pendingStreamingCardPatchVisibleStatus.set(ds, { cardId, status: patchVisibleStatus });
+          }
+        }
+        const prev = streamingCardRateLimitBackoffs.get(ds);
+        const streak = (prev && prev.cardId === cardId ? prev.streak : 0) + 1;
+        if (prev?.timer) clearTimeout(prev.timer);
+        const delayMs = computeLarkProgressRateLimitBackoffMs(rateLimitErr, streak);
+        const entry: StreamingCardRateLimitBackoff = {
+          cardId,
+          streak,
+          untilMs: Date.now() + delayMs,
+        };
+        const timer = setTimeout(() => {
+          const current = streamingCardRateLimitBackoffs.get(ds);
+          if (current?.timer === timer) current.timer = undefined;
+          if (ds.session.status === 'closed' || ds.streamCardId !== cardId || ds.pendingCardId !== cardId || !ds.pendingCardJson) {
+            clearStreamingCardRateLimitBackoff(ds);
+            return;
+          }
+          if (!ds.cardPatchInFlight) flushCardPatch(ds);
+        }, delayMs);
+        timer.unref?.();
+        entry.timer = timer;
+        streamingCardRateLimitBackoffs.set(ds, entry);
+        trackedStreamingCardBackoffSessions.add(ds);
+        return;
+      }
       if (ds.pendingCardJson) {
+        const backoff = streamingCardRateLimitBackoffs.get(ds);
+        const pendingVisible = pendingStreamingCardPatchVisibleStatus.get(ds);
+        const pendingIsLive = ds.pendingCardUserInitiated !== true
+          && !pendingStreamingCardPatchSettlement.has(ds)
+          && isLiveStreamingProgressStatus(pendingVisible?.status);
+        if (backoff && backoff.cardId === ds.pendingCardId && backoff.untilMs > Date.now() && pendingIsLive) {
+          return;
+        }
+        if (backoff && (!pendingIsLive || backoff.cardId !== ds.pendingCardId)) {
+          clearStreamingCardRateLimitBackoff(ds);
+        }
         flushCardPatch(ds);
       }
     });
@@ -20550,6 +20686,7 @@ async function closeSessionBody(
         // even when a cold TTADK capability probe completes asynchronously —
         // so closeSessionBody keeps its zero-await synchronous preamble through
         // identity/reaction cleanup and no stale screen patch can land after close.
+        clearStreamingCardRateLimitBackoff(ds);
         ds.pendingCardJson = undefined;
         ds.pendingCardId = undefined;
         pendingStreamingCardPatchFence.delete(ds);
@@ -36635,7 +36772,7 @@ function setupWorkerHandlers(
           } else {
             ds.replyCardRunningTurnId = msg.turnId;
             void updateTurnReplyCard(ds, msg.turnId, { kind: 'start' },
-              (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }),
+              (body, type, uuid, beforeWrite, sendOpts) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite, ...sendOpts }),
               { dispatchAttempt: msg.dispatchAttempt, owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card start: ${error.message}`));
           }
         }
@@ -39370,7 +39507,7 @@ function setupWorkerHandlers(
           if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
             updateReplyCardNativeThinking(ds, msg, ownsLifecycleMutation);
             queueTurnReplyTools(ds, msg,
-              (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }), ownsLifecycleMutation);
+              (body, type, uuid, beforeWrite, sendOpts) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite, ...sendOpts }), ownsLifecycleMutation);
           }
           break;
         }
@@ -40024,7 +40161,7 @@ function setupWorkerHandlers(
           void updateTurnReplyCard(ds, screenTurnId,
             { kind: 'phase', phase: ds.lastScreenStatus === 'stalled' ? 'waiting' : 'working',
               existingOnly: isCodexAppCliId(noticeCli) && ds.lastScreenStatus === 'stalled' },
-            (body, type, uuid, beforeWrite) => scopedReply(body, type, screenTurnId, { uuid, beforeWrite }),
+            (body, type, uuid, beforeWrite, sendOpts) => scopedReply(body, type, screenTurnId, { uuid, beforeWrite, ...sendOpts }),
             { owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card status: ${error.message}`));
         }
 
@@ -49573,8 +49710,8 @@ function deliverFinalOutput(
         if (!isStillOwned()) { onComplete?.(false); return; }
       }
       if (!managedReceiver && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
-        await flushTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
-          logger.warn(`[${t}] reply-card final tool flush: ${error.message}`);
+        await settlePendingTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
+          logger.warn(`[${t}] reply-card final tool settle: ${error.message}`);
         });
       }
       const durableReplyTarget = frozenReplyTarget

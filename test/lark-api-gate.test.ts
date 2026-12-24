@@ -22,7 +22,10 @@ vi.mock('../src/utils/logger.js', () => ({
 import {
   LarkCircuitOpenError,
   __testOnly_resetLarkGate,
+  computeLarkProgressRateLimitBackoffMs,
   executeWithLarkGate,
+  isLarkRateLimitError,
+  isLarkRateLimitOrCooldownError,
   isRetryableLarkError,
   resolveLarkGateConfig,
 } from '../src/im/lark/api-gate.js';
@@ -262,6 +265,46 @@ describe('executeWithLarkGate — retry', () => {
     }
   });
 
+  it('skips gate-internal sleep on 429/99991400/230020 when maxRateLimitRetries=0 while still retrying 5xx and 230049', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const rlErr of [
+        axiosError(429, { headers: { 'retry-after': '20' } }),
+        axiosError(400, { code: 99991400 }),
+        axiosError(400, { code: 230020 }),
+      ]) {
+        __testOnly_resetLarkGate();
+        const fn = vi.fn().mockRejectedValue(rlErr);
+        const started = Date.now();
+        await expect(
+          executeWithLarkGate('app-rl-zero', 'op', fn, { maxRateLimitRetries: 0 }),
+        ).rejects.toBe(rlErr);
+        expect(Date.now() - started).toBe(0);
+        expect(fn).toHaveBeenCalledTimes(1);
+      }
+
+      // Non-rate-limit transient errors (5xx / 230049) keep normal retries.
+      __testOnly_resetLarkGate();
+      const fn500 = vi.fn()
+        .mockRejectedValueOnce(axiosError(500))
+        .mockResolvedValueOnce('recovered-500');
+      const p500 = executeWithLarkGate('app-rl-zero', 'op', fn500, { maxRateLimitRetries: 0 });
+      await vi.advanceTimersByTimeAsync(600);
+      await expect(p500).resolves.toBe('recovered-500');
+      expect(fn500).toHaveBeenCalledTimes(2);
+
+      const fn230049 = vi.fn()
+        .mockRejectedValueOnce(axiosError(400, { code: 230049 }))
+        .mockResolvedValueOnce('recovered-230049');
+      const p230049 = executeWithLarkGate('app-rl-zero', 'op', fn230049, { maxRateLimitRetries: 0 });
+      await vi.advanceTimersByTimeAsync(600);
+      await expect(p230049).resolves.toBe('recovered-230049');
+      expect(fn230049).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('retries a 4xx carrying a transient Lark business code', async () => {
     vi.useFakeTimers();
     try {
@@ -462,6 +505,43 @@ describe('isRetryableLarkError', () => {
     expect(isRetryableLarkError(new Error('plain failure'))).toBe(false);
     expect(isRetryableLarkError('a string error')).toBe(false);
     expect(isRetryableLarkError(null)).toBe(false);
+  });
+
+  it('classifies rate-limit and cooldown errors distinctly from non-rate-limit transient errors', () => {
+    expect(isLarkRateLimitError(axiosError(429))).toBe(true);
+    expect(isLarkRateLimitError(axiosError(400, { code: 99991400 }))).toBe(true);
+    expect(isLarkRateLimitError(axiosError(400, { code: 230020 }))).toBe(true);
+    expect(isLarkRateLimitError(new Error('Failed to update message: limited (code: 99991400)'))).toBe(true);
+
+    expect(isLarkRateLimitError(axiosError(500))).toBe(false);
+    expect(isLarkRateLimitError(axiosError(400, { code: 230049 }))).toBe(false);
+    expect(isLarkRateLimitError(axiosError(400, { code: 230099 }))).toBe(false);
+    expect(isLarkRateLimitError(new Error('PATCH unavailable'))).toBe(false);
+
+    const openErr = new LarkCircuitOpenError('app-cb', 10_000);
+    expect(isLarkRateLimitError(openErr)).toBe(false);
+    expect(isLarkRateLimitOrCooldownError(openErr)).toBe(true);
+    expect(isLarkRateLimitOrCooldownError(axiosError(429))).toBe(true);
+    expect(isLarkRateLimitOrCooldownError(axiosError(503))).toBe(false);
+  });
+
+  it('computes progress rate-limit backoff respecting server reset headers, exponential cap, and circuit probe cooldown', () => {
+    const cfg = resolveLarkGateConfig({} as NodeJS.ProcessEnv);
+    expect(computeLarkProgressRateLimitBackoffMs(axiosError(429, { headers: { 'retry-after': '20' } }), 1, 5_000, cfg)).toBe(20_000);
+    expect(computeLarkProgressRateLimitBackoffMs(axiosError(429, { headers: { 'x-ogw-ratelimit-reset': '15' } }), 1, 5_000, cfg)).toBe(15_000);
+    // Huge server header is capped at the gate ceiling (4 * retryMaxMs).
+    expect(computeLarkProgressRateLimitBackoffMs(axiosError(429, { headers: { 'retry-after': '120' } }), 1, 5_000, cfg)).toBe(cfg.retryMaxMs * 4);
+    // Headerless exponential sequence doubles per streak step and saturates cleanly at its cap.
+    const seq = [1, 2, 3, 4, 5, 6, 7].map(s => computeLarkProgressRateLimitBackoffMs(axiosError(429), s, 5_000, cfg));
+    expect(seq[0]).toBeGreaterThanOrEqual(cfg.retryBaseMs);
+    expect(seq[1]).toBe(seq[0]! * 2);
+    expect(seq[2]).toBe(seq[1]! * 2);
+    expect(seq[5]).toBeGreaterThan(seq[4]!);
+    expect(seq[6]).toBe(seq[5]);
+    expect(seq[6]).toBeLessThanOrEqual(cfg.retryMaxMs * 4);
+    // Circuit open aligns with the remaining probe interval rather than spinning early.
+    const openErr = new LarkCircuitOpenError('app-cb', 20_000);
+    expect(computeLarkProgressRateLimitBackoffMs(openErr, 5, 36_000, cfg)).toBe(14_000);
   });
 });
 

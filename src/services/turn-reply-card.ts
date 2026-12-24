@@ -141,9 +141,9 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
    * unresolved. Unlike pendingPatch content, this historical uncertainty survives
    * re-rendering and is cleared only by positive final-delivery evidence. */
   finalPatchMayHaveCommitted?: true;
-  /** A failed terminal PATCH can hold this turn's newest checklist even though its
-   * pre-externalFinal receipt text is stale. Keep that body only as the checklist
-   * source for the corrective re-render; never replay it verbatim. Cleared after
+  /** A failed or superseded PATCH can hold this turn's newest checklist even
+   * when the rest of its body is stale. Keep that body only as the checklist
+   * source for a corrective re-render; never replay it verbatim. Cleared after
    * a successful publication. */
   taskProgressSourceCard?: string;
   /** The published card must be re-PATCHed once even when the rendered body is
@@ -413,6 +413,64 @@ export class TurnReplyCardStore {
       this.write(key, record);
       return record;
     });
+  }
+
+  /** Persist buffered tool/activity progress directly into the durable record
+   *  without touching Lark. Used right before an authoritative final/terminal
+   *  update so pending or rate-limit-backed-off progress stays in the card's
+   *  process panel without issuing a stale working PATCH into the rate limit. */
+  async absorbPendingTools(
+    key: TurnReplyCardKey,
+    input: { tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean },
+    beforeEffect?: () => void | Promise<void>,
+  ): Promise<boolean> {
+    if (!this.read(key)) return false;
+    return withFileLock(this.path(key), async () => {
+      const record = this.read(key);
+      if (!record || record.withdrawn) return false;
+      await beforeEffect?.();
+      const terminal = replyCardIsTerminal(record) && !record.disconnected;
+      const allowBackgroundTools = input.allowWhileTerminal === true
+        && record.phase === 'completed'
+        && !record.displayRetired;
+      if (terminal && !allowBackgroundTools) return false;
+      // A duplicate final may be the only publisher left after the timer is
+      // cancelled. Preserve every terminal background revision for repaint,
+      // not just revisions that happened to replace a pending PATCH.
+      if (terminal) record.publishPending = true;
+      record.activity ??= [
+        ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: `progress:${i}`, text })),
+        ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
+      ];
+      record.tools = input.tools;
+      if (!terminal && !record.finalDelivered) record.stage = 'tool_running';
+      const incoming = collapseThinkingActivity(
+        input.activity ?? input.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
+        false,
+      );
+      const ids = new Set(record.activity.map(item => `${item.kind}:${item.id}`));
+      for (const item of incoming) {
+        if (!ids.has(`${item.kind}:${item.id}`)) record.activity.push(item);
+      }
+      if (record.pendingPatch) {
+        // Absorption supersedes every older PATCH, including final=true. The
+        // authoritative finalCard/finalText are already durable; re-rendering
+        // will reassert finalDelivered after the replacement PATCH lands.
+        // Preserve the old body only as checklist/force-republish evidence.
+        if (record.pendingPatch.final === true) {
+          // The deleted final PATCH may already have been accepted by Lark.
+          // Carry the uncertainty like the render-invalidation path so a later
+          // clean 230099 cannot fall back to a second plain-text answer (#6136).
+          record.finalPatchMayHaveCommitted = true;
+        }
+        if (record.pendingPatch.content === record.lastCard) record.forceRepublish = true;
+        else record.taskProgressSourceCard = record.pendingPatch.content;
+        delete record.pendingPatch;
+      }
+      record.updatedAtMs = Date.now();
+      this.write(key, record);
+      return true;
+    }, { maxWaitMs: 60_000 });
   }
 
   /** Record that this turn's final was delivered as a separate message in the
@@ -723,7 +781,12 @@ export class TurnReplyCardStore {
         && record.finalText !== event.text) {
         throw new Error('This turn already delivered a different final answer');
       }
-      if ((event.kind === 'final' && record.finalDelivered && !finalPhaseReconciliation)
+      // A duplicate final is still the active publisher for a revision absorbed
+      // from terminal background progress. Repaint only an existing card; never
+      // turn this repair into a fresh create.
+      const repaintDeliveredFinal = event.kind === 'final' && record.finalDelivered === true
+        && !!record.messageId && record.publishPending === true;
+      if ((event.kind === 'final' && record.finalDelivered && !finalPhaseReconciliation && !repaintDeliveredFinal)
         || (terminal && !allowBackgroundTools && ['tools', 'phase', 'start', 'stage'].includes(event.kind))) {
         return { messageId: record.messageId, delivered: !!record.messageId, card: record.lastCard, record };
       }
@@ -1106,17 +1169,18 @@ export class TurnReplyCardStore {
           this.write(key, record);
           await publish(card, body => io.patch(messageId, body));
           record.lastCard = card;
+          // Only a genuinely new authoritative final with an explicit publisher
+          // may replace the owner. Terminal/progress/recovery PATCHes retain the
+          // existing owner; an unknown owner must never fall back to the caller.
+          const rebindFinalOwner = event.kind === 'final'
+            && record.finalDelivered !== true && patchOwner !== undefined;
           if (contentChanged) {
-            // A genuinely different card was successfully PATCHed by this
-            // event's sender: ownership follows the new visible content.
-            record.senderPluginId = patchOwner;
+            if (rebindFinalOwner) record.senderPluginId = patchOwner;
             delivery.action = 'patched';
-            delivery.senderPluginId = patchOwner;
-            delete delivery.legacyReplayWithoutOwner;
-          } else {
-            // Force/republish of the same content: keep the durable owner.
-            delivery.senderPluginId = record.senderPluginId;
           }
+          delivery.senderPluginId = record.senderPluginId;
+          if (!record.senderPluginId && !rebindFinalOwner) delivery.legacyReplayWithoutOwner = true;
+          else delete delivery.legacyReplayWithoutOwner;
         }
         delete record.pendingPatch;
         delete record.taskProgressSourceCard;
