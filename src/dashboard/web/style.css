@@ -3973,6 +3973,42 @@ td code,
   line-height: 1.5;
 }
 
+/* Global talk grants editor: each entry mixes a long open_id with quota and a
+   locale-formatted expiry. Lay the text out as a shrinkable block and keep the
+   revoke action pinned beside it so wrapped lines never collide with the
+   button on narrow viewports. */
+[data-global-grants-editor] .bd-blocked-list {
+  list-style: none;
+  margin: 8px 0 12px;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+[data-global-grants-editor] .bd-blocked-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+[data-global-grants-editor] .bd-blocked-list li > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+[data-global-grants-editor] .bd-blocked-list li > button { flex: 0 0 auto; }
+
+/* Grant controls (scope / quota / validity / submit) wrap as whole units. */
+.g-member-access-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+}
+
 #g-drawer form,
 #g-drawer fieldset {
   display: grid;

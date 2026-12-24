@@ -186,6 +186,31 @@ describe('global-talk-grant service', () => {
     }, f.deps);
     expect(badDuration).toMatchObject({ ok: false, status: 400, error: 'invalid_duration' });
   });
+
+  it('rejects quota outside [1, MAX_GRANT_QUOTA] and non-integers before writing', async () => {
+    const f = makeGrantFixture();
+    for (const quota of [0, -1, 1001, 1.5, Number.NaN, '10']) {
+      const res = await applyGlobalTalkGrantRequest({
+        operation: 'grant',
+        receiverLarkAppId: 'cli_a',
+        subjectOpenIds: ['ou_alice'],
+        quota: quota as unknown as number,
+      }, f.deps);
+      expect(res.ok, String(quota)).toBe(false);
+      if (!res.ok) expect(res.error, String(quota)).toBe('invalid_quota');
+    }
+    // Every invalid attempt must have short-circuited before the store.
+    expect(f.store.size).toBe(0);
+
+    const boundary = await applyGlobalTalkGrantRequest({
+      operation: 'grant',
+      receiverLarkAppId: 'cli_a',
+      subjectOpenIds: ['ou_alice'],
+      quota: 1000,
+    }, f.deps);
+    expect(boundary.ok).toBe(true);
+    expect(f.store.has('ou_alice')).toBe(true);
+  });
 });
 
 describe('MemberAccessSection global talk grant workflow', () => {
