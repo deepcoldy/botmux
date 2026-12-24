@@ -69,13 +69,20 @@ export async function prepareOncallGroupInvite(source: OncallGroupSource, before
   });
 }
 
+export interface OncallCardRefreshOutcome {
+  /** Message ids whose card patch was actually applied during this refresh. */
+  patchedMessageIds: string[];
+  /** Message ids whose card is expired/withdrawn and therefore could not be patched. */
+  unchangeableMessageIds: string[];
+}
+
 export async function refreshOncallSessionCard(source: OncallGroupSource, options: {
   /** The reconcile loop prepares invitations itself, under its own backoff. */
   prepareInvite?: boolean;
   /** Called for each card that is past Lark's edit window. */
   onExpired?: (messageId: string) => void;
   beforeWrite?: () => void;
-} = {}): Promise<void> {
+} = {}): Promise<OncallCardRefreshOutcome> {
   const started = performance.now();
   const groups = new OncallGroupStore(config.session.dataDir);
   if (options.prepareInvite !== false) {
@@ -86,6 +93,7 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
   const client = await import('./client.js');
   const cards = new TurnReplyCardStore(config.session.dataDir);
   const failures: unknown[] = [];
+  const outcome: OncallCardRefreshOutcome = { patchedMessageIds: [], unchangeableMessageIds: [] };
   const carriers = groups.sessionSources(source);
   for (const carrier of carriers) {
     const key = carrier.sessionId ? { larkAppId: carrier.appId, sessionId: carrier.sessionId,
@@ -96,6 +104,7 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
     const patch = (id: string, card: string) => options.beforeWrite
       ? client.updateMessage(carrier.appId, id, card, { beforeWrite: options.beforeWrite }) : client.updateMessage(carrier.appId, id, card);
     const record = key ? cards.read(key) : undefined;
+    let patched = false;
     try {
       if (key && record?.messageId === carrier.messageId) {
         const { buildTurnReplyCard, replyCardPresentation } = await import('./turn-reply-card.js');
@@ -111,6 +120,7 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
           isWithdrawn: () => false,
           render: state => compose(buildTurnReplyCard(state, { ...replyCardPresentation(getBot(carrier.appId).config, carrier.chatId), canStop: false })),
         });
+        patched = true;
       } else if (carrier.cardJson) {
         // Legacy cards have no unified store record. Trust only the actual
         // delivery target captured with the source; rootId/sessionAnchorId is a
@@ -126,20 +136,30 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
           const card = stripReplyFooterSessionNameForRecord(legacyRecord, footerHomeAnchor, compose(raw));
           await patch(carrier.messageId, card);
         });
+        patched = true;
       }
+      if (patched) outcome.patchedMessageIds.push(carrier.messageId);
     } catch (error) {
       const unchangeable = oncallCardUnchangeable(error);
       if (!unchangeable) failures.push(error);
-      else if (unchangeable === 'expired') options.onExpired?.(carrier.messageId);
+      else {
+        outcome.unchangeableMessageIds.push(carrier.messageId);
+        if (unchangeable === 'expired') options.onExpired?.(carrier.messageId);
+      }
     }
   }
-  if (failures.length) throw new AggregateError(failures, '部分结果卡的人工入口更新失败，将重试');
+  if (failures.length) {
+    const aggregate = new AggregateError(failures, '部分结果卡的人工入口更新失败，将重试');
+    (aggregate as AggregateError & { refreshOutcome?: OncallCardRefreshOutcome }).refreshOutcome = outcome;
+    throw aggregate;
+  }
   if (beforeRefresh && (beforeRefresh.status === 'succeeded' || beforeRefresh.cardRefreshPending)) {
     groups.markCardsRefreshed(source, beforeRefresh, carriers.map(item => item.messageId));
     if (beforeRefresh.attemptId && beforeRefresh.cardRefreshPending && groups.getRequest(source)?.cardRefreshPending === false) {
       logger.info(`[oncall-group] Card refresh settled attempt=${beforeRefresh.attemptId} elapsedMs=${Math.round(performance.now() - started)}`);
     }
   }
+  return outcome;
 }
 
 function isOncallFormMessage(message: any): boolean {

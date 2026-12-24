@@ -217,4 +217,52 @@ describe('Oncall join callback ACK ordering', () => {
       mocks.bot.config.oncallGroup.enabled = previousEnabled;
     }
   });
+
+  it.each([
+    { label: 'a normal patch failure', error: new Error('patch unavailable') },
+    { label: 'an expired card', error: Object.assign(new Error('card expired'), { name: 'MessageUpdateExpiredError' }) },
+  ])('still DMs the restricted-merge status after ACK when the slow refresh hits $label', async ({ error }) => {
+    const previousEnabled = mocks.bot.config.oncallGroup.enabled;
+    mocks.bot.config.oncallGroup.enabled = true;
+    try {
+      groups.recordSource(source);
+      groups.claim(source, 'ou_owner', { messageIds: [], cutoffMs: Date.now() - 60_000, forwardMode: 'individual' });
+      groups.finish(source, {
+        status: 'succeeded', openChatId: 'oc_created', inviteLink,
+        forwardMode: 'individual', handoffError: 'restricted_merge',
+      }, groups.getRequest(source)!.attemptId);
+
+      // Hold the patch past the ACK budget, then fail it — the card never shows
+      // the status line, so the generic fallback must still reach the operator.
+      let failPatch!: (err: unknown) => void;
+      mocks.patch.mockImplementationOnce(() => new Promise((_resolve, reject) => { failPatch = reject; }));
+
+      const event = {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+        action: { value: { action: 'oncall_group_forward' } },
+      };
+      const call = dispatcher(event, 'app', {
+        handleCardAction: async (data: any, appId: string) => {
+          const result = await handleOncallGroupAction(data, appId);
+          handlerSettled = true;
+          return result;
+        },
+      });
+      await until(() => mocks.patch.mock.calls.length > 0);
+      await vi.advanceTimersByTimeAsync(resolveCardActionAckTimeoutMs(undefined));
+      await expect(call).resolves.toMatchObject({ toast: { type: 'info' } });
+
+      failPatch(error);
+      await until(() => handlerSettled);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(visibleCard).not.toContain('对话含受限消息，无法合并转交');
+      await until(() => mocks.dm.mock.calls.length > 0);
+      expect(mocks.dm).toHaveBeenCalledWith('app', 'ou_owner', '对话含受限消息，无法合并转交', 'text');
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally {
+      mocks.bot.config.oncallGroup.enabled = previousEnabled;
+    }
+  });
 });
