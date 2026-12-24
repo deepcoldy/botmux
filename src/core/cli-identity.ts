@@ -1949,6 +1949,10 @@ function isolatedHelp(tool: IdentityTool, realBinaryPath: string): string[] {
     ]),
     ...(tool === 'bytedcli' || tool === 'lark-cli' ? [
       '  __botmux_help_first=',
+      // Meego keeps its own login/store routing and help passthrough; routing
+      // `meego ... --help` through the scratch HOME would bypass the shared
+      // person store and change the established exec path.
+      ...(tool === 'bytedcli' ? ['  if [ "$__botmux_sc_w1" = meego ]; then return 1; fi'] : []),
       '  while [ "$#" -gt 0 ]; do',
       '    case "$1" in',
       '      -h|--help) [ "$#" -eq 1 ]; return ;;',
