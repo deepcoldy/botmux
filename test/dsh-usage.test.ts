@@ -254,6 +254,25 @@ describe('DSH usage reader identity and location', () => {
     expect(scan.usage).toBeNull();
   });
 
+  it('marks enumeration truncated when the sessions root cannot be read', () => {
+    // A regular file where the sessions directory should be makes readdirSync fail.
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-readdir-')); paths.push(home);
+    const fileRoot = join(home, 'sessions');
+    writeFileSync(fileRoot, 'not a directory');
+    const scan = collectDshUsageAtRoot(fileRoot, id, undefined, { maxProjectDirs: 64, maxReadFiles: 64, maxTotalBytes: 256 * 1024 * 1024 });
+    expect(scan.truncated).toBe(true);
+    expect(scan.usage).toBeNull();
+  });
+
+  it('fails closed when a same-id copy exceeds the decompression output cap', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-decap-')); paths.push(home);
+    writeSessionAt(home, '--aaa--', 'session-decap', sessionLog(row(1, 1, 11, 1), { id: 'session-decap', cwd: '/aaa' }));
+    // Highly compressible >96MiB payload: tiny compressed artifact, decompress throws ERR_BUFFER_TOO_LARGE.
+    const bombDir = join(home, 'sessions', '--bbb--', 'session-decap'); mkdirSync(bombDir, { recursive: true });
+    writeFileSync(join(bombDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.alloc(MAX_DECOMPRESSED + 1)));
+    expect(readDshUsage('session-decap', undefined, { DSH_HOME: home })).toBeNull();
+  });
+
   it('reads a log under a space-containing cwd using the escaped project key', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-usage-space-')); paths.push(home);
     const cwd = '/tmp/a b';

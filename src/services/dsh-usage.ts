@@ -279,7 +279,13 @@ function scanCandidate(
     let data: Buffer;
     try {
       data = zlib.zstdDecompressSync(buf, { maxOutputLength: MAX_DECOMPRESSED });
-    } catch {
+    } catch (err) {
+      // Hitting the output cap is a resource-bound refusal of a real file, not
+      // corruption: it may be a second copy we cannot validate -> fail closed.
+      if ((err as any)?.code === 'ERR_BUFFER_TOO_LARGE'
+        || /buffer larger than|maxOutputLength|too large/i.test(String((err as any)?.message ?? ''))) {
+        return { kind: 'bound', bytes: st.size };
+      }
       return { kind: 'ignored', bytes: st.size }; // torn / unsupported frame
     }
     if (!decompressedSizeAllowed(data.length)) return { kind: 'bound', bytes: st.size };
@@ -316,7 +322,8 @@ function enumerateProjectCandidates(
   try {
     entries = readdirSync(root, { withFileTypes: true });
   } catch {
-    return { paths: out, truncated: false };
+    // Cannot enumerate project dirs -> uniqueness cannot be proven.
+    return { paths: out, truncated: true };
   }
   const dirs = entries.filter((entry) => entry.isDirectory());
   const truncated = dirs.length > maxProjectDirs;
