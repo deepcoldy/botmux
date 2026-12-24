@@ -216,6 +216,36 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
     }
   });
 
+  it('secures the canonical backup before readdir enumeration fails (combined 0644 canonical + stale tmp)', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, JSON.stringify([{ larkAppId: 'original-first', secret: 'original-secret' }]));
+    chmodSync(bak, 0o644);
+    const stale = `${bak}.tmp-deadbeef`;
+    writeFileSync(stale, '[{"larkAppSecret":"LEAK"}]', { mode: 0o644 });
+    chmodSync(stale, 0o644);
+
+    const realReaddir = fsPromises.readdir.bind(fsPromises);
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir').mockImplementation(async (path: any, ...args: any[]) => {
+      if (typeof path === 'string' && path === dir) {
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      }
+      return realReaddir(path, ...args) as any;
+    });
+    try {
+      const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(res.migrated).toEqual([]); // enumeration failure aborts the migration
+      // The known canonical copy was tightened BEFORE the failing enumeration.
+      expect(statSync(bak).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(bak, 'utf-8'))[0].larkAppId).toBe('original-first');
+      // The undiscoverable stale fragment is not deleted and stays as-is.
+      expect(existsSync(stale)).toBe(true);
+      expect(statSync(stale).mode & 0o777).toBe(0o644);
+    } finally {
+      readdirSpy.mockRestore();
+    }
+  });
+
   it('preserves a valid first-version backup when reading it fails with EACCES (never overwrites)', async () => {
     write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
     const bak = `${botsPath}.bak-pty-v1`;

@@ -106,16 +106,20 @@ async function sweepStaleTempBackups(bak: string): Promise<void> {
  * copy is the correct rollback generation.
  */
 async function ensurePtyBackup(path: string, bak: string): Promise<void> {
+  // Secure the KNOWN canonical backup before any directory enumeration: a
+  // readdir failure must not abort before a group/world-readable canonical copy
+  // is tightened. Classify it too, so a read error preserves it.
+  const canonicalExists = await backupExists(bak);
+  let canonicalValid = false;
+  if (canonicalExists) {
+    await fsp.chmod(bak, 0o600); // strict: propagate failure to the caller
+    canonicalValid = (await classifyExistingBackup(bak)) === 'valid';
+  }
+
+  // Enumeration may fail (EACCES) and abort; by now the canonical copy is 0600.
   await sweepStaleTempBackups(bak);
 
-  if (await backupExists(bak)) {
-    // Secure any existing copy FIRST, valid or corrupt, so a later read/replace
-    // failure can never leave a group/world-readable secret-bearing backup.
-    await fsp.chmod(bak, 0o600); // strict: propagate failure to the caller
-    const state = await classifyExistingBackup(bak);
-    if (state === 'valid') return;
-    // corrupt/unusable → fall through to an atomic 0600 replacement
-  }
+  if (canonicalExists && canonicalValid) return; // first-version backup preserved
 
   const tmp = `${bak}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   try {
