@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   formatWorkbenchRelativeTime,
+  localizePreviewSecurityNotice,
   workbenchExternalTerminalHref,
   workbenchPreviewHref,
   workbenchSessionTitle,
@@ -1078,7 +1079,7 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
         : feedbackState.kind === 'interactive'
           ? tr('workbench.web.feedback.interactive')
           : tr('workbench.web.feedback.locked');
-  const securityNotice = interaction.securityNotice || tr('workbench.web.securityNotice');
+  const securityNotice = localizePreviewSecurityNotice(interaction.securityNotice, tr);
 
   return (
     <section className="wb-pane wb-web-pane" aria-label={tr('workbench.web.paneAria')} onPointerDown={noteActivity} onKeyDown={noteActivity}>

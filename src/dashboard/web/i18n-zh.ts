@@ -8520,6 +8520,7 @@ export const zh = {
   'workbench.web.status.interactive': '可交互',
   'workbench.web.status.preview': '预览',
   'workbench.web.securityNotice': '交互遮罩用于防误触，不是应用级安全边界。',
+  'workbench.web.securityNotice.production': '交互蒙层仅用于防止误触，不是应用级强只读安全边界。',
   'workbench.web.feedback.locked': '预览模式已锁定。',
   'workbench.web.feedback.idleLocked': '长时间无操作，已重新锁定。',
   'workbench.web.feedback.relocked': '已重新锁定。',

@@ -8509,6 +8509,7 @@ export const en: Record<keyof typeof zh, string> = {
   'workbench.web.status.interactive': 'Interactive',
   'workbench.web.status.preview': 'Preview',
   'workbench.web.securityNotice': 'The interaction shield prevents accidental clicks; it is not an application security boundary.',
+  'workbench.web.securityNotice.production': 'The interaction overlay only prevents accidental input; it is not a strong application-level read-only security boundary.',
   'workbench.web.feedback.locked': 'Preview mode is locked.',
   'workbench.web.feedback.idleLocked': 'Locked again due to inactivity.',
   'workbench.web.feedback.relocked': 'Locked again.',

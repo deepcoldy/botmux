@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { zh } from '../src/dashboard/web/i18n-zh.js';
 import { en } from '../src/dashboard/web/i18n-en.js';
 import { ui } from '../src/dashboard/web/ui.js';
+import { createWorkbenchApi } from '../src/dashboard/web/agent-workbench-api.js';
+import { PREVIEW_OVERLAY_SECURITY_NOTICE } from '../src/dashboard/preview-interaction.js';
 import { DutySessionsPage } from '../src/dashboard/web/duty-sessions-page.js';
 import { PrivateGuidancePanel } from '../src/dashboard/web/private-guidance-panel.js';
 import { AgentWorkbenchView } from '../src/dashboard/web/agent-workbench-view.js';
@@ -354,6 +356,67 @@ describe('PR #6106 Workbench, Duty Sessions & Web Chat Bridge i18n', () => {
     expect(enPanes).toContain('Session ID');
     expect(enPanes).toContain('interaction shield prevents accidental clicks');
     expect(CJK_RE.test(enPanes)).toBe(false);
+  });
+
+  it('localizes the real server securityNotice on GET and unlock success through the real API parser', async () => {
+    // The production server always sends this non-empty Chinese constant; the
+    // real parser rejects empty notices, so the earlier empty-notice mock never
+    // covered the success path.
+    const productionNotice = PREVIEW_OVERLAY_SECURITY_NOTICE;
+    expect(zh['workbench.web.securityNotice.production']).toBe(productionNotice);
+    const session = sampleSession({ preview: { path: '/preview/sess-i18n-1/', registeredAt: new Date().toISOString() } });
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      const target = String(url);
+      const method = String(init?.method ?? 'GET').toUpperCase();
+      if (target.includes('/preview-interaction/unlock') && method === 'POST') {
+        return new Response(JSON.stringify({
+          ok: true, mode: 'interactive', label: 'INTERACTIVE',
+          securityNotice: productionNotice, idleExpiresAt: Date.now() + 600_000,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        ok: true, mode: 'preview', label: 'PREVIEW', securityNotice: productionNotice,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    setTestLocale('en');
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(WebPane, {
+        session,
+        api: createWorkbenchApi(fetchImpl as unknown as typeof fetch),
+        authenticated: true,
+        capabilities: FULL_CAPS,
+        now: 1_700_000_060_000,
+      }));
+    });
+    await flush();
+
+    const loadedText = textOf(renderer!.root);
+    expect(loadedText).toContain('strong application-level read-only security boundary');
+    expect(loadedText).not.toContain(productionNotice);
+    expect(fetchImpl).toHaveBeenCalled();
+
+    const unlockButton = renderer!.root.findAllByType('button')
+      .find(button => textOf(button).includes('Enable interaction'));
+    expect(unlockButton).toBeTruthy();
+    await act(async () => { await (unlockButton!.props as { onClick: () => void }).onClick(); });
+    await flush();
+
+    const unlockedText = textOf(renderer!.root);
+    expect(unlockedText).toContain('Lock now');
+    expect(unlockedText).toContain('strong application-level read-only security boundary');
+    expect(unlockedText).not.toContain(productionNotice);
+
+    setTestLocale('zh');
+    await act(async () => { renderer!.update(React.createElement(WebPane, {
+      session,
+      api: createWorkbenchApi(fetchImpl as unknown as typeof fetch),
+      authenticated: true,
+      capabilities: FULL_CAPS,
+      now: 1_700_000_060_000,
+    })); });
+    await flush();
+    expect(textOf(renderer!.root)).toContain(productionNotice);
   });
 
   it('renders Web Chat Bridge panels, AssistantComposer, FeishuReactionBar and UserBridgeComposer in zh and en', async () => {

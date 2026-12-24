@@ -328,6 +328,23 @@ export function attentionSummary(session: WorkbenchSessionRow, tr: typeof t = t)
   return null;
 }
 
+/**
+ * 服务端 `src/dashboard/preview-interaction.ts` 的
+ * `PREVIEW_OVERLAY_SECURITY_NOTICE` 唯一生产文案（原文逐字复制到 zh 词典的
+ * `workbench.web.securityNotice.production`）。该服务端模块带 node 依赖，
+ * 不能进浏览器 bundle，所以这里按原文做语义映射；测试会比对两边常量防漂移。
+ * 服务端若返回未知文案，原样展示，不翻译也不吞掉。
+ */
+export const PRODUCTION_PREVIEW_SECURITY_NOTICE_ZH = '交互蒙层仅用于防止误触，不是应用级强只读安全边界。';
+
+export function localizePreviewSecurityNotice(notice: string, tr: typeof t = t): string {
+  if (!notice.trim()) return tr('workbench.web.securityNotice');
+  if (notice === PRODUCTION_PREVIEW_SECURITY_NOTICE_ZH) {
+    return tr('workbench.web.securityNotice.production');
+  }
+  return notice;
+}
+
 /** 会话类型徽标用的三分类。`null` = 数据不足（旧 daemon 既没给 scope 也没给
  *  chatType），此时不渲染徽标，而不是猜一个可能是错的标签。 */
 export type WorkbenchSessionKind = 'thread' | 'group' | 'p2p';
