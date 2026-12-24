@@ -11,11 +11,15 @@ export type InternalInboxStatus = 'pending' | 'processing' | 'deferred' | 'retry
  * event kind (not only RESULT facts). */
 export interface InternalEventIdentity { parentTaskId: string; taskId: string; planRevision: number; attempt: number; sourceAppId: string; chatId: string | null; rootId: string | null }
 export interface InternalInboxClaim { envelope: InternalTaskEnvelope; fingerprint: string; token: string; attempts: number; eventKey: string; conflictOriginalKey?: string; conflictOriginalParentId?:string; reconcileOnly?: boolean; reconcileAttempts?: number; /** Durable ready epoch captured at claim time, for settlement epoch fencing. */ epoch?: number; /** Immutable original identity for conflict rows. */ originalIdentity?: InternalEventIdentity }
+
+/** Cross-process write-lock wait budget, aligned with the other SQLite stores. */
+export const INTERNAL_TASK_INBOX_BUSY_TIMEOUT_MS = 30_000;
+
 /** Receiver-local durable intake. Terminal fingerprints survive compaction. Claims,
  * retry clocks and quarantine survive restart; receiving never runs the consumer. */
 export class InternalTaskInboxStore {
   private readonly path: string;
-  constructor(dataDir: string, private readonly receiverAppId: string) {
+  constructor(dataDir: string, private readonly receiverAppId: string, private readonly clock: () => number = Date.now) {
     if (!receiverAppId) throw new Error('missing internal task receiver');
     const directory = join(dataDir, 'internal-task-inbox-v1');
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -25,7 +29,7 @@ export class InternalTaskInboxStore {
     const db = openDatabaseSyncOrThrow(this.path);
     try {
       chmodSync(this.path, 0o600);
-      db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
+      db.exec(`PRAGMA busy_timeout=${INTERNAL_TASK_INBOX_BUSY_TIMEOUT_MS}; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS internal_inbox (
           event_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT, received_at INTEGER NOT NULL,
           parent_id TEXT, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
@@ -102,9 +106,15 @@ export class InternalTaskInboxStore {
   }
   /** A lease prevents another consumer/old callback from stealing active work. */
   claimDue(now:number,limit=32,maxAttempts=8,leaseMs=30_000):InternalInboxClaim[] {
+    const callerClockOffset = now - this.clock();
     return this.use(db=>{
-      db.exec('BEGIN IMMEDIATE');
+      // Rollback-journal readers can delay an IMMEDIATE writer's COMMIT and
+      // consume its lease before return. EXCLUSIVE drains them before claimNow.
+      db.exec('BEGIN EXCLUSIVE');
       try {
+        // Start the lease only after the claim lock is acquired. Preserve an
+        // explicit caller/virtual-clock offset without spending it on lock waits.
+        const claimNow = this.clock() + callerClockOffset;
         const rows=db.prepare("SELECT i.event_key,i.fingerprint,i.payload,(SELECT o.parent_id FROM internal_inbox o WHERE o.event_key=i.conflict_original_key) AS original_parent,i.attempts,i.conflict_original_key,i.status,i.reconcile_only,i.reconcile_attempts,(SELECT epoch FROM internal_inbox_ready r WHERE r.parent_id=COALESCE(ie.parent_task_id,(SELECT o.parent_id FROM internal_inbox o WHERE o.event_key=i.conflict_original_key),i.parent_id)) AS ready_epoch,ie.parent_task_id AS oi_parent,ie.task_id AS oi_task,ie.plan_revision AS oi_rev,ie.attempt AS oi_attempt,ie.source_app_id AS oi_source,ie.chat_id AS oi_chat,ie.root_id AS oi_root FROM internal_inbox i LEFT JOIN internal_event_identity ie ON ie.event_key=i.conflict_original_key WHERE i.status IN ('pending','deferred','retryable','processing') AND i.next_at<=? ORDER BY i.next_at,i.received_at,i.rowid LIMIT ?").all(now,limit) as Array<{event_key:string;fingerprint:string;payload:string;original_parent:string|null;attempts:number;conflict_original_key:string|null;status:InternalInboxStatus;reconcile_only:number;reconcile_attempts:number;ready_epoch:number|null;oi_parent:string|null;oi_task:string|null;oi_rev:number|null;oi_attempt:number|null;oi_source:string|null;oi_chat:string|null;oi_root:string|null}>;
         const claims:InternalInboxClaim[]=[];
         for(const row of rows){
@@ -126,7 +136,7 @@ export class InternalTaskInboxStore {
           const schedulingParent=row.oi_parent ?? (row.conflict_original_key?row.original_parent:envelope.parentTaskId);
           if(!schedulingParent){db.prepare("UPDATE internal_inbox SET status='quarantined',claim_token=NULL,reason='missing_original_event_parent' WHERE event_key=?").run(row.event_key);continue;}
           db.prepare("UPDATE internal_inbox SET status='processing',attempts=attempts+?,reconcile_only=?,next_at=?,claim_token=?,parent_id=?,claim_epoch=? WHERE event_key=?")
-            .run(reconcileOnly?0:1,reconcileOnly?1:0,now+leaseMs,token,schedulingParent,claimEpoch,row.event_key);
+            .run(reconcileOnly?0:1,reconcileOnly?1:0,claimNow+leaseMs,token,schedulingParent,claimEpoch,row.event_key);
           const originalIdentity: InternalEventIdentity | undefined = row.oi_parent
             ? { parentTaskId: row.oi_parent, taskId: row.oi_task!, planRevision: row.oi_rev!, attempt: row.oi_attempt!, sourceAppId: row.oi_source!, chatId: row.oi_chat, rootId: row.oi_root }
             : undefined;
