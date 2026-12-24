@@ -1,4 +1,4 @@
-import { isMixedDirectKey, matchesSteerScope } from './codex-app-steerable.js';
+import { boundSteerKey, isMixedDirectKey, matchesSteerScope } from './codex-app-steerable.js';
 import { dutyHistoryTurnPrefix, isDutyPublishTurn } from './duty-turn.js';
 import type { CodexAppDispatchLedgerEntry, CodexAppTurnInput, WorkerToDaemon } from '../types.js';
 
@@ -27,9 +27,10 @@ function conversationInput(input: Input, root = false): boolean {
 }
 
 /** Validate the full queue snapshot, then take only its same-visibility FIFO prefix. */
-export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId: string, scope = root?.codexAppSubstituteKey): T[] | undefined {
+export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId: string, accepted?: readonly { input: Input }[]): T[] | undefined {
   if (!root || !conversationInput(root, true) || queue.at(-1)?.replyTurnId !== tailId) return;
   const privateRound = isHistoryInput(root.replyTurnId);
+  let scope = accepted ? boundSteerKey(accepted) : root.codexAppSubstituteKey;
   const boundary = queue.findIndex(input => {
     if (!matchesSteerScope(scope, input.codexAppSubstituteKey)
         || isHistoryInput(input.replyTurnId) !== privateRound || !conversationInput(input)) return true;

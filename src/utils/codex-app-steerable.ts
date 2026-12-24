@@ -109,17 +109,21 @@ export function isMixedDirectKey(key?: string): boolean {
 
 export function matchesSteerScope(root?: string, next?: string): boolean {
   if (root === next) return true;
-  if (!root || !next) return false;
+  // Unscoped inputs (including authenticated card answers) keep ordinary
+  // steering semantics until a substitute is involved.
+  if (!root || !next) return isMixedDirectKey(root ?? next);
   return (isMixedDirectKey(root) && next.startsWith(root))
     || (isMixedDirectKey(next) && root.startsWith(next));
 }
 
 // Only accepted inputs bind the turn. A later direct mention cannot remove
 // the first target, even if the turn itself began with a direct mention.
-export function boundSteerKey(accepted: readonly { input: CodexAppSteerPolicy }[]): string | undefined {
+export function boundSteerKey(accepted: readonly { input: { codexAppSubstituteKey?: string } }[]): string | undefined {
   const root = accepted[0]?.input.codexAppSubstituteKey;
   if (!isMixedDirectKey(root)) return root;
-  return accepted.find(item => !isMixedDirectKey(item.input.codexAppSubstituteKey))?.input.codexAppSubstituteKey ?? root;
+  // Once an ordinary unscoped input participates, no target can join this turn.
+  const binding = accepted.find(item => !isMixedDirectKey(item.input.codexAppSubstituteKey));
+  return binding ? binding.input.codexAppSubstituteKey : root;
 }
 
 /** A real inbound mention (group or personal @) leaves observation evidence;
