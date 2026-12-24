@@ -6,6 +6,7 @@ import { bytedcliMinimalEnv, BytedcliBrokerError, type BytedcliTrustedCli } from
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import type { BytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import { parseBytedcliUpstreamDiagnostics, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
+import { extractTextDiagnostics } from './bytedcli-diagnostic-text.js';
 export function discoverSkillMcpRuntime(packageRoot: string | undefined, node: string): BytedcliTrustedCli | undefined {
   if (!packageRoot) return undefined;
   try {
@@ -43,12 +44,12 @@ export function createSkillMcpRunner(runtime: BytedcliTrustedCli | undefined, ne
         try { Object.assign(metadata,parseBytedcliUpstreamDiagnostics({[key]:value})); } catch { /* Untrusted metadata is omitted. */ }
       };
       const readDiagnostics = (text: string) => {
-        const log = [...text.matchAll(/\b(?:log[_-]?id|x-tt-logid)["']?\s*[:=]\s*["']?([^\s,"'}]+)/gi)].at(-1)?.[1];
-        if(log)add('logId',log);
-        const status = text.match(/HTTP (?:Error Response|status)[:\s]+(\d{3})\b/i)?.[1];
-        if(status)add('httpStatus',Number(status));
-        const transport = text.match(/\b(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE)\b/)?.[1];
-        if(transport)add('transportCode',transport);
+        // Streaming + bounded tail inside the scanner: dense match fields must
+        // not materialize a full match array or scan an unbounded JSON-RPC text.
+        const extracted = extractTextDiagnostics(text);
+        if (extracted.logId) add('logId', extracted.logId);
+        if (extracted.httpStatus !== undefined) add('httpStatus', extracted.httpStatus);
+        if (extracted.transportCode) add('transportCode', extracted.transportCode);
       };
       const kill = () => { try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { /* reaped */ } child.stdin.destroy(); };
       const fail = (error: Error) => { failure ??= error; kill(); };

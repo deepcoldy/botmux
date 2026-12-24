@@ -29,6 +29,21 @@ it.each(['stderr', 'protocol', 'retrieval', 'retrieval-no-log'])('records MCP fa
   expect(JSON.stringify(response)+JSON.stringify(records)).not.toContain('private-secret');
  } finally {await executor.close();}
 });
+it('bounds and streams a match-dense JSON-RPC error message through the executor', async () => {
+ const root=mkdtempSync(join(tmpdir(),'skill-mcp-dense-'));roots.push(root);
+ const pkg=join(root,'proxy');mkdirSync(join(pkg,'dist'),{recursive:true});
+ writeFileSync(join(pkg,'package.json'),JSON.stringify({name:'@byted/mcp-proxy',version:'1.3.21',type:'module',bin:{'mcp-proxy':'dist/index.js'}}));
+ // ~2.6 MiB / 200k matches plus a distinct final id at the tail.
+ writeFileSync(join(pkg,'dist/index.js'), `import{createInterface}from'node:readline';createInterface({input:process.stdin}).on('line',()=>console.log(JSON.stringify({jsonrpc:'2.0',id:1,error:{code:-32000,message:'logId=DENSE '.repeat(200000)+' logId=DENSEFINAL'}})));`);
+ const runtime=discoverSkillMcpRuntime(pkg,copyTrustedNodeExecutable(root));
+ const lease:any={jwt:'dense-secret',kind:'machine',region:'cn',source:'machine',expiresAt:Date.now()+120000,accountFingerprint:'sha256:machine',stillCurrent:async()=>undefined};
+ const executor=new BytedcliExecutor({privateRoot:join(root,'private'),trustedCli:async()=>{throw new Error('native not used');},leases:{actor:async()=>lease,machine:async()=>lease},audit:{append:async()=>{}},hostApi:createSkillMcpRunner(runtime,{})});
+ try {
+  const operation=parseBytedcliOperation(['--json','skill-api','oncall.knowledge.search','--request','{"query":"q","directory":69}']);
+  const response=await executor.execute({requestId:'dense',operation,authority:{daemonBootId:'b',botAppId:'a',sessionId:'s',turnId:'t',workerGeneration:1,dispatchAttempt:1,policyFingerprint:'p',executionIdentity:'machine',recheck:async()=>undefined}} as any);
+  expect(response).toMatchObject({outcome:'rejected',errorCode:'upstream_failed',upstream:{stage:'proxy_initialize',logId:'DENSEFINAL'}});
+ } finally {await executor.close();}
+});
 it('fixed MCP fake runs under native isolation through actual executor with selected lease only',async()=>{
  const root=mkdtempSync(join(tmpdir(),'skill-mcp-'));roots.push(root);
  const pkg=join(root,'proxy'),entry=join(pkg,'dist/index.js');mkdirSync(join(pkg,'dist'),{recursive:true});
