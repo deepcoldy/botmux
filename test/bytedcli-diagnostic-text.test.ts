@@ -25,13 +25,19 @@ it('returns only shape-like tokens; downstream validation rejects punctuation', 
   expect(extractTextDiagnostics('no diagnostics here')).toEqual({});
 });
 
-it('bounds the scanned tail so a buried early id is not retained', () => {
-  const buried = 'logId=buried-id ' + 'x'.repeat(DIAGNOSTIC_TEXT_SCAN_LIMIT + 4096) + ' logId=tail-id';
-  expect(extractTextDiagnostics(buried).logId).toBe('tail-id');
-  // The final id is always inside the window even for a maximal field. A
-  // separator is required for the leading word boundary.
+it('bounds the scanned tail so diagnostics before the window are dropped', () => {
+  // HTTP/transport tokens sit BEFORE the oversized padding, outside the 64 KiB
+  // tail. With the window they must be absent; removing the slice would also
+  // surface httpStatus/transportCode and make this exact-object assertion red.
+  const raw = 'HTTP Error Response: 503 ECONNRESET '
+    + 'x'.repeat(DIAGNOSTIC_TEXT_SCAN_LIMIT + 4096)
+    + ' logId=tail-id';
+  expect(extractTextDiagnostics(raw)).toEqual({ logId: 'tail-id' });
+
+  // Positive control: the final id is always inside the window even for a
+  // maximal field. A separator is required for the leading word boundary.
   const denseTail = 'y'.repeat(DIAGNOSTIC_TEXT_SCAN_LIMIT * 2) + ' logId=final-id';
-  expect(extractTextDiagnostics(denseTail).logId).toBe('final-id');
+  expect(extractTextDiagnostics(denseTail)).toEqual({ logId: 'final-id' });
 });
 
 // Resource guard for the P2 matchAll materialization amplification. A dense
