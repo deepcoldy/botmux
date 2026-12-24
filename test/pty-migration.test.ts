@@ -246,6 +246,37 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
     }
   });
 
+  it('still sweeps stale tmp when canonical chmod fails (two-phase error aggregation)', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, JSON.stringify([{ larkAppId: 'original-first', secret: 'original-secret' }]));
+    chmodSync(bak, 0o644);
+    const stale = `${bak}.tmp-deadbeef`;
+    writeFileSync(stale, '[{"larkAppSecret":"LEAK"}]', { mode: 0o644 });
+    chmodSync(stale, 0o644);
+
+    const realChmod = fsPromises.chmod.bind(fsPromises);
+    const chmodSpy = vi.spyOn(fsPromises, 'chmod').mockImplementation(async (path: any, mode: any) => {
+      if (path === bak) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      return realChmod(path, mode);
+    });
+    try {
+      const first = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(first.migrated).toEqual([]); // canonical hardening failure aborts
+      expect(JSON.parse(readFileSync(botsPath, 'utf-8'))[0].backendType).toBe('pty');
+      // The independent sweep phase still ran and removed the broad stale fragment.
+      expect(existsSync(stale)).toBe(false);
+    } finally {
+      chmodSpy.mockRestore();
+    }
+
+    // Recovery: chmod works again → canonical tightened, valid backup kept, migration proceeds.
+    const retry = await migrateLegacyPtyConfigOnDisk(botsPath);
+    expect(retry.migrated).toEqual(['cli_a']);
+    expect(statSync(bak).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(bak, 'utf-8'))[0].larkAppId).toBe('original-first');
+  });
+
   it('preserves a valid first-version backup when reading it fails with EACCES (never overwrites)', async () => {
     write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
     const bak = `${botsPath}.bak-pty-v1`;

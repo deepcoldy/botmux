@@ -90,34 +90,50 @@ async function sweepStaleTempBackups(bak: string): Promise<void> {
 /**
  * Publish the one-time rollback backup at `bak` with mode 0o600.
  *
- * Security properties:
- *  - A valid existing backup is kept first-wins and tightened to 0o600; a chmod
- *    failure is NOT swallowed (the caller aborts the migration instead of
- *    silently leaving a group/world-readable secret copy).
- *  - A corrupt canonical backup is replaced atomically (rename over it unlinks
- *    the truncated secret-bearing inode) rather than retained as a quarantine
- *    copy that could stay broad-permissioned.
- *  - The new backup is written to a same-directory temp file created with
- *    mode 0o600 from the first byte (never copyFile-then-chmod, whose crash
- *    window leaves a broad temp), validated as a JSON array, then renamed.
- *  - Stale temp fragments from earlier crashed runs are swept first.
+ * Two independent hardening phases run EVEN IF the other fails, so one fault
+ * can't skip the cleanup of the other artifact:
+ *   Phase A — known canonical backup: strict chmod 0600, then classify. A read
+ *             error preserves the file (never overwrite a valid first backup).
+ *   Phase B — sweep stale `${bak}.tmp-*` fragments (readdir/unlink).
+ * Errors are aggregated: the canonical error stays primary; a sweep failure is
+ * logged as secondary. Only when both phases succeed do we either keep a valid
+ * canonical backup (first-wins) or publish a fresh 0600 temp + atomic rename.
  *
- * The pre-migration `path` is still untouched at this point, so the published
- * copy is the correct rollback generation.
+ * The new temp is created with mode 0o600 from the first byte (`wx`), so a
+ * crash before its explicit chmod still leaves a 0600 file. The pre-migration
+ * `path` is untouched here, so the published copy is the correct rollback gen.
  */
 async function ensurePtyBackup(path: string, bak: string): Promise<void> {
-  // Secure the KNOWN canonical backup before any directory enumeration: a
-  // readdir failure must not abort before a group/world-readable canonical copy
-  // is tightened. Classify it too, so a read error preserves it.
-  const canonicalExists = await backupExists(bak);
+  // Phase A: secure + classify the KNOWN canonical backup first.
+  let canonicalExists = false;
   let canonicalValid = false;
-  if (canonicalExists) {
-    await fsp.chmod(bak, 0o600); // strict: propagate failure to the caller
-    canonicalValid = (await classifyExistingBackup(bak)) === 'valid';
+  let primaryError: unknown;
+  try {
+    canonicalExists = await backupExists(bak);
+    if (canonicalExists) {
+      await fsp.chmod(bak, 0o600); // strict
+      canonicalValid = (await classifyExistingBackup(bak)) === 'valid';
+    }
+  } catch (err) {
+    primaryError = err;
   }
 
-  // Enumeration may fail (EACCES) and abort; by now the canonical copy is 0600.
-  await sweepStaleTempBackups(bak);
+  // Phase B: always attempt stale-temp cleanup, even if Phase A failed.
+  let sweepError: unknown;
+  try {
+    await sweepStaleTempBackups(bak);
+  } catch (err) {
+    sweepError = err;
+    if (primaryError === undefined) primaryError = err;
+  }
+
+  // Fail closed: any hardening error aborts before replacement / config write.
+  if (primaryError !== undefined) {
+    if (sweepError !== undefined && sweepError !== primaryError) {
+      logger.warn(`[pty-migration] stale temp sweep also failed after backup error: ${sweepError instanceof Error ? sweepError.message : String(sweepError)}`);
+    }
+    throw primaryError;
+  }
 
   if (canonicalExists && canonicalValid) return; // first-version backup preserved
 
