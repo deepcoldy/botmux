@@ -12,7 +12,7 @@
  * Idempotent: entries whose `backendType` is not the retired `"pty"` spelling
  * are skipped, so every subsequent boot is a no-op.
  */
-import { promises as fsp, existsSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { dirname, basename, join } from 'node:path';
 import { FileLockTimeoutError, withFileLock, type FileLockOptions } from '../utils/file-lock.js';
 import { writeRawConfigAtomic } from './config-store.js';
@@ -30,6 +30,39 @@ async function isJsonArrayFile(file: string): Promise<boolean> {
   }
 }
 
+/** Strict existence check: ENOENT → false; any other stat error (EACCES/…) is
+ *  rethrown rather than folded into "absent" (which would skip hardening and
+ *  then replace a backup we could not even stat). */
+async function backupExists(file: string): Promise<boolean> {
+  try {
+    await fsp.stat(file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+/** Classify an EXISTING canonical backup. A successful read that is not a JSON
+ *  array is `corrupt` (safe to replace). A read/IO failure (EACCES/EIO/…) is
+ *  rethrown: it must never be folded into "corrupt", or an unreadable-but-valid
+ *  first-version backup would be atomically overwritten and its rollback content
+ *  lost. ENOENT (vanished under the lock) is treated as corrupt/missing. */
+async function classifyExistingBackup(file: string): Promise<'valid' | 'corrupt'> {
+  let text: string;
+  try {
+    text = await fsp.readFile(file, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return 'corrupt';
+    throw err;
+  }
+  try {
+    return Array.isArray(JSON.parse(text)) ? 'valid' : 'corrupt';
+  } catch {
+    return 'corrupt';
+  }
+}
+
 /** Remove `${bak}.tmp-*` fragments left by a process killed mid-backup. These
  *  are incomplete copies of a secret-bearing bots.json; we hold the bots.json
  *  lock, so no other migrator can own one of these temp names concurrently.
@@ -38,12 +71,10 @@ async function isJsonArrayFile(file: string): Promise<boolean> {
 async function sweepStaleTempBackups(bak: string): Promise<void> {
   const dir = dirname(bak);
   const prefix = `${basename(bak)}.tmp-`;
-  let entries: string[];
-  try {
-    entries = await fsp.readdir(dir);
-  } catch {
-    return; // directory unreadable — the later write will surface the real error
-  }
+  // Enumeration failure propagates (fail-closed): a directory that is
+  // list-denied but writable could otherwise let us migrate while a broad stale
+  // credential fragment stays behind.
+  const entries = await fsp.readdir(dir);
   for (const name of entries) {
     if (!name.startsWith(prefix)) continue;
     const full = join(dir, name);
@@ -77,20 +108,21 @@ async function sweepStaleTempBackups(bak: string): Promise<void> {
 async function ensurePtyBackup(path: string, bak: string): Promise<void> {
   await sweepStaleTempBackups(bak);
 
-  if (existsSync(bak)) {
-    if (await isJsonArrayFile(bak)) {
-      await fsp.chmod(bak, 0o600); // strict: propagate failure to the caller
-      return;
-    }
-    // Corrupt/unusable backup: fall through to an atomic 0600 replacement.
+  if (await backupExists(bak)) {
+    // Secure any existing copy FIRST, valid or corrupt, so a later read/replace
+    // failure can never leave a group/world-readable secret-bearing backup.
+    await fsp.chmod(bak, 0o600); // strict: propagate failure to the caller
+    const state = await classifyExistingBackup(bak);
+    if (state === 'valid') return;
+    // corrupt/unusable → fall through to an atomic 0600 replacement
   }
 
   const tmp = `${bak}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     const bytes = await fsp.readFile(path);
     // mode 0o600 is applied at creation; 0600 has no group/other bits, so umask
-    // cannot broaden it. The explicit chmod makes the intent unambiguous.
-    await fsp.writeFile(tmp, bytes, { mode: 0o600 });
+    // cannot broaden it. flag 'wx' fails on a pre-existing/symlink path.
+    await fsp.writeFile(tmp, bytes, { mode: 0o600, flag: 'wx' });
     await fsp.chmod(tmp, 0o600);
     if (!await isJsonArrayFile(tmp)) throw new Error('pty backup failed JSON-array validation');
     await fsp.rename(tmp, bak); // same directory → atomic replace of any corrupt bak

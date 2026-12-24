@@ -167,6 +167,118 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
     expect(statSync(`${botsPath}.bak-pty-v1`).mode & 0o777).toBe(0o600);
   });
 
+  it('creates the temp backup at 0600 before the first chmod entry (pins the copyFile→chmod regression)', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    chmodSync(botsPath, 0o644); // broad source: copyFile-then-chmod would expose a broad temp
+    const realChmod = fsPromises.chmod.bind(fsPromises);
+    const chmodSpy = vi.spyOn(fsPromises, 'chmod').mockImplementation(async (path: any, mode: any) => {
+      if (typeof path === 'string' && path.includes('.tmp-')) {
+        // At the first chmod entry the temp must already be 0600 from creation.
+        expect(statSync(path).mode & 0o777).toBe(0o600);
+      }
+      return realChmod(path, mode);
+    });
+    try {
+      const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(res.migrated).toEqual(['cli_a']);
+    } finally {
+      chmodSpy.mockRestore();
+    }
+  });
+
+  it('fails closed when readdir enumeration is denied, leaves the stale temp, and recovers on retry', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    const stale = `${bak}.tmp-deadbeef`;
+    writeFileSync(stale, '[{"larkAppSecret":"LEAK"}]', { mode: 0o644 });
+    chmodSync(stale, 0o644);
+
+    const realReaddir = fsPromises.readdir.bind(fsPromises);
+    let deny = true;
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir').mockImplementation(async (path: any, ...args: any[]) => {
+      if (deny && typeof path === 'string' && path === dir) {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return realReaddir(path, ...args) as any;
+    });
+    try {
+      const first = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(first.migrated).toEqual([]); // fail closed: no config rewrite
+      expect(JSON.parse(readFileSync(botsPath, 'utf-8'))[0].backendType).toBe('pty');
+      expect(existsSync(stale)).toBe(true); // not deleted while enumeration failed
+      deny = false;
+      const retry = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(retry.migrated).toEqual(['cli_a']);
+      expect(existsSync(stale)).toBe(false); // recovered run sweeps the fragment
+      expect(statSync(bak).mode & 0o777).toBe(0o600);
+    } finally {
+      readdirSpy.mockRestore();
+    }
+  });
+
+  it('preserves a valid first-version backup when reading it fails with EACCES (never overwrites)', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, JSON.stringify([{ larkAppId: 'original-first', secret: 'original-secret' }]));
+    const realReadFile = fsPromises.readFile.bind(fsPromises);
+    const readSpy = vi.spyOn(fsPromises, 'readFile').mockImplementation(async (path: any, ...args: any[]) => {
+      if (path === bak) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return realReadFile(path, ...args) as any;
+    });
+    try {
+      const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(res.migrated).toEqual([]); // read error aborts before replacement
+      const kept = JSON.parse(readFileSync(bak, 'utf-8'));
+      expect(kept[0].larkAppId).toBe('original-first');
+      expect(kept[0].secret).toBe('original-secret');
+      // Source config untouched too.
+      expect(JSON.parse(readFileSync(botsPath, 'utf-8'))[0].backendType).toBe('pty');
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it('tightens a corrupt 0644 backup before replacement, so ENOSPC on temp write leaves it 0600', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, '[{"larkAppId":"truncated"');
+    chmodSync(bak, 0o644);
+    const realWriteFile = fsPromises.writeFile.bind(fsPromises);
+    const writeSpy = vi.spyOn(fsPromises, 'writeFile').mockImplementation(async (path: any, ...args: any[]) => {
+      if (typeof path === 'string' && path.includes('.tmp-')) {
+        throw Object.assign(new Error('ENOSPC: no space left'), { code: 'ENOSPC' });
+      }
+      return realWriteFile(path, ...args) as any;
+    });
+    try {
+      const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(res.migrated).toEqual([]);
+      expect(JSON.parse(readFileSync(botsPath, 'utf-8'))[0].backendType).toBe('pty');
+      // The pre-replacement strict chmod already locked the old corrupt copy.
+      expect(statSync(bak).mode & 0o777).toBe(0o600);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
+  it('fails closed when stat of the backup is denied (does not treat it as absent)', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, JSON.stringify([{ larkAppId: 'original-first' }]));
+    const realStat = fsPromises.stat.bind(fsPromises);
+    const statSpy = vi.spyOn(fsPromises, 'stat').mockImplementation(async (path: any, ...args: any[]) => {
+      if (path === bak) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return realStat(path, ...args) as any;
+    });
+    try {
+      const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+      expect(res.migrated).toEqual([]);
+      expect(readFileSync(bak, 'utf-8')).toContain('original-first');
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
+
   it('never throws on malformed or non-array json', async () => {
     writeFileSync(botsPath, '{bad json');
     expect(await migrateLegacyPtyConfigOnDisk(botsPath)).toEqual({ migrated: [] });
