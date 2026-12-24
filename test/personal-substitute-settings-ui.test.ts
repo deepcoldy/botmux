@@ -110,6 +110,7 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'all',
       chats: [],
+      ownerCommandChats: [],
       excludedChats: [],
       allowExternal: false,
       targets: [],

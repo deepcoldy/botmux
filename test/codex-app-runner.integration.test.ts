@@ -854,6 +854,7 @@ it('isolates Codex App substitutes and preserves signed final routing', async ()
   const { requests, final } = await exerciseRunner({ version: '0.180.0', isolated: true });
   expect(requests.find(r => r.method === 'thread/start')?.params).toMatchObject({
     isolatedDynamicTools: true, ephemeral: true, dynamicTools: [], environments: [],
+    sandbox: 'read-only', approvalPolicy: 'never',
     baseInstructions: expect.any(String), developerInstructions: expect.any(String),
   });
   const turn = requests.find(r => r.method === 'turn/start')!.params;

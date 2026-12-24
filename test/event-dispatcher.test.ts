@@ -9730,6 +9730,29 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
+  it('personalSubstitute: accepts a scoped owner command without a mention and preserves real evidence', async () => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', groupRequirePrefix: false, readOnlyTools: true,
+      requireMention: true, ownerCommandChats: ['oc_hall'], ownerPresencePauseMinutes: 5,
+      explicitPrefixBypassesPresencePause: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_command',
+      content: JSON.stringify({ text: '！介绍下自己' }), mentions: [],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', substituteTrigger: expect.objectContaining({
+        promptText: '介绍下自己', ownerPolicy: expect.objectContaining({ ownerCommand: true }),
+        personalEvidence: expect.objectContaining({ targetMentioned: false }),
+      }),
+    }));
+  });
+
   it('personalSubstitute: isolates a Codex App owner reply from the existing group runner', async () => {
     setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
     personalRuntimeFixture.global = {

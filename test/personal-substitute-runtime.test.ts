@@ -225,3 +225,22 @@ describe('personal substitute trigger gate', () => {
     expect(gate({ text: 'plain chat' })).not.toHaveProperty('customPrompt');
   });
 });
+
+it('limits owner commands to the configured human and chat even during presence pause', () => {
+  const current = mode({
+    transport: 'platform', ownerCommandChats: ['oc_group'], ownerPresencePauseMinutes: 5,
+    explicitPrefixBypassesPresencePause: false, groupRequirePrefix: false, requireMention: true,
+  });
+  const input = {
+    mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
+    targetMentioned: false, text: '！介绍自己', ownerSpokeAt: NOW,
+  };
+  expect(gate(input)).toMatchObject({ ok: true, promptText: '介绍自己' });
+  expect(gate({ ...input, text: '! hello' })).toMatchObject({ ok: true, promptText: 'hello' });
+  for (const override of [
+    { sender: { openId: 'ou_other', senderType: 'user' } },
+    { sender: { openId: 'ou_owner', senderType: 'app' } },
+    { manualPaused: true }, { knownOwnerEcho: true }, { chatId: 'oc_other' },
+    { text: '！！' }, { text: '!' }, { text: 'ordinary' }, { mode: mode({ transport: 'platform' }) },
+  ]) expect(gate({ ...input, ...override }).ok).toBe(false);
+});

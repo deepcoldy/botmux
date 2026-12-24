@@ -127,6 +127,7 @@ import {
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
   matchPersonalSubstitutePrefix,
+  matchesOwnerCommand,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
@@ -3012,11 +3013,12 @@ export function resolveSubstituteTrigger(
     },
     disclosure: cfg.disclosure ?? 'prefix',
   });
-  const candidate = mention ?? ((chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
+  const rawText = extractMessageTextForRouting(message) ?? '';
+  const ownerCommand = chatType === 'group' && !mention
+    && matchesOwnerCommand(cfg, message.chat_id, sender?.sender_type, sender?.sender_id?.open_id, rawText);
+  const candidate = mention ?? ((ownerCommand || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
     ? synthetic() : undefined);
   if (!candidate) return undefined;
-
-  const rawText = extractMessageTextForRouting(message) ?? '';
   const text = stripLeadingMentions(rawText.trim(), message?.mentions ?? []).trim();
   const senderIdentity = {
     openId: sender?.sender_id?.open_id,
@@ -3059,6 +3061,7 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
+      ...(ownerCommand ? { ownerCommand: true as const } : {}),
       transport: cfg.personalSubstitute.transport ?? 'plugin',
       personalOwner: {
         ...(target.openId ? { openId: target.openId } : {}),
@@ -10150,7 +10153,8 @@ export function createLarkEventDispatcherRuntime(
       // @this-Bot requests retain their ordinary route.
       if (substituteCfg?.personalSubstitute && !substituteTrigger && !explicitlyMentionedThisBot
           && sender?.sender_type === 'user'
-          && chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) {
+          && chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate
+            || matchesOwnerCommand(substituteCfg, chatId, sender.sender_type, senderOpenId, extractMessageTextForRouting(message) ?? ''))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
       }

@@ -103,6 +103,21 @@ function assertOwnerSendEnabled(
     if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
       throw new SubstituteOwnerSendError('transport_changed');
     }
+    // Platform sends are group-only. A grant can outlive a chat policy edit.
+    if (input.ownerPolicy.transport === 'platform') {
+      if (personal.enableGroup === false || personal.excludedChats?.includes(input.chatId)
+          || (personal.chatScope === 'allowlist' && !personal.chats?.includes(input.chatId))) {
+        throw new SubstituteOwnerSendError('not_enabled');
+      }
+      if (input.ownerPolicy.ownerCommand) {
+        const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+        if (personal.readOnlyTools === false || !personal.ownerCommandChats?.includes(input.chatId)
+            || targets.length !== 1 || !targets[0].openId || targets[0].appId
+            || targets[0].openId !== input.ownerPolicy.personalOwner?.openId) {
+          throw new SubstituteOwnerSendError('not_enabled');
+        }
+      }
+    }
   } else {
     if (input.bot.substituteMode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
     if (personal?.enabled === true && personal.targetBotAppId

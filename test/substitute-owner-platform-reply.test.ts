@@ -182,3 +182,22 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     }
   });
 });
+
+it.each([{ ownerCommandChats: [] }, { excludedChats: ['oc_group'] }, { enableGroup: false }])(
+  'suppresses a platform owner command revoked during grant %j', async change => {
+    const deps = platformDeps();
+    const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };
+    const global = { ...GLOBAL, personalSubstitute: personal };
+    let live = global;
+    deps.requestGrant.mockImplementation(async () => {
+      live = { ...global, personalSubstitute: { ...personal, ...change } };
+      return grant();
+    });
+    await expect(sendSubstituteOwnerFinal({
+      ...BASE, global, platform: deps, readLiveGlobal: () => live,
+      ownerPolicy: { ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    expect(deps.post).not.toHaveBeenCalled();
+  },
+);

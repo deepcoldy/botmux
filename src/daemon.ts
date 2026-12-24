@@ -5455,6 +5455,7 @@ async function prepareSubstituteModeAdmission(
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
+      ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
       transport: mode.personalSubstitute.transport ?? 'plugin' as const,
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),

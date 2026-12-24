@@ -236,6 +236,20 @@ function denied(
   return { ok: false, reason, explicitPrefix, dutyActive };
 }
 
+/** Only the sole platform owner can address their own read-only substitute
+ * with a leading bang. Recheck the app-scoped sender and chat at admission. */
+export function matchesOwnerCommand(
+  mode: EffectiveSubstituteMode | undefined, chatId: string, senderType: string | undefined,
+  openId: string | undefined, text: string,
+): boolean {
+  const config = mode?.personalSubstitute;
+  return !!mode && config?.transport === 'platform' && config.readOnlyTools !== false
+    && config.ownerCommandChats?.includes(chatId) === true
+    && senderType === 'user' && !!openId && mode.targets.length === 1
+    && mode.targets[0].openId === openId && !mode.targets[0].appId
+    && /^[!！](?![!！])/u.test(text.trimStart());
+}
+
 /** Single runtime rule table shared by initial admission and the post-async
  * revalidation. Manual pause and the blocklist precede every relaxation. */
 export function evaluatePersonalSubstituteGate(
@@ -268,10 +282,14 @@ export function evaluatePersonalSubstituteGate(
   const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
-  const prefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
+  const ownerCommand = input.chatType === 'group' && !input.targetMentioned
+    && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
+  const prefix = ownerCommand
+    ? { prefix: input.text.trimStart()[0], text: input.text.trimStart().slice(1).trim() }
+    : matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
-  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned) {
+  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned && !ownerCommand) {
     return denied('mention_required', explicitPrefix, dutyActive);
   }
   const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);
@@ -292,7 +310,7 @@ export function evaluatePersonalSubstituteGate(
     && input.now - input.ownerSpokeAt < pauseMinutes * 60_000;
   const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
     && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned);
-  if (presencePaused && !explicitPresenceBypass) {
+  if (presencePaused && !ownerCommand && !explicitPresenceBypass) {
     return denied('owner_presence_pause', explicitPrefix, dutyActive);
   }
 

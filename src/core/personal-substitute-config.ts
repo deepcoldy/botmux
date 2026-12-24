@@ -36,6 +36,7 @@ export interface PersonalSubstituteGlobalConfig {
   enableDm?: boolean;
   chatScope?: 'all' | 'allowlist' | 'blocklist';
   chats?: string[];
+  ownerCommandChats?: string[];
   excludedChats?: string[];
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
@@ -63,7 +64,7 @@ export interface PersonalSubstituteGlobalConfig {
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
-  'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
+  'ownerCommandChats', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
@@ -163,7 +164,7 @@ export function normalizePersonalSubstituteConfig(
     ? input.chatScope : undefined, value => { out.chatScope = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
-  for (const key of ['chats', 'excludedChats', 'keywords'] as const) {
+  for (const key of ['chats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {
     read(key, normalizeStringList(input[key], key === 'keywords' ? { caseInsensitiveDedupe: true } : {}),
       value => { out[key] = value; });
   }

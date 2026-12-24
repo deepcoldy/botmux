@@ -66,6 +66,7 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
 - `dmRequirePrefix`: require a prefix in DMs; default `false`.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
+- `ownerCommandChats` defaults to empty. For read-only platform replies with a single owner identified by app-scoped open ID, the owner can use `! introduce yourself` or `！介绍下自己` in listed groups without a self-mention or waiting for the presence timer. Manual pause, group scope and other senders’ existing rules still apply.
 - `trustedSenderOpenIds`: these senders may omit the prefix, but still need a mention when `requireMention=true`. This never bypasses authorization, read-only policy, deny-lists or external-chat boundaries.
 - `ignoredSenderOpenIds`: always ignore these senders.
 - `ignoreMentionsBetweenTargets`: suppress trigger loops between configured targets.

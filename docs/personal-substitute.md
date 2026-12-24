@@ -66,6 +66,7 @@
 - `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
 - `dmRequirePrefix`：私聊是否必须有前缀，默认 `false`。
 - `keywords`：可选的大小写不敏感关键词子串过滤，语义与既有替身关键词一致。
+- `ownerCommandChats` 默认空。仅限平台只读代答，配置单个本人目标及其应用内 open ID。列入的群内，本人可发 `！介绍下自己` 或 `! 介绍下自己`，无需 @自己，也不受本人活跃暂停限制。手动暂停和群范围仍有效。其他成员的触发条件保持不变。
 - `trustedSenderOpenIds`：可信发送者可免前缀；若 `requireMention=true`，仍必须 @本人。它不绕过权限、只读、黑名单或外群边界。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。
