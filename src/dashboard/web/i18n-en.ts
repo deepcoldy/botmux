@@ -7584,6 +7584,7 @@ export const en: Record<keyof typeof zh, string> = {
   'grantAdmin.revokeGlobal': 'Revoke global',
   'grantAdmin.revokeGlobalOk': '✓ Global talk grant revoked',
   'grantAdmin.revokeGlobalFailed': 'Failed to revoke global grant',
+  'grantAdmin.wouldOpenBot': 'This is the last restriction anchor; revoking it would open the bot to everyone for talk and operate. Add an admin or another grant list first',
   'grantAdmin.wholeGrant': 'Whole-chat grant',
   'grantAdmin.wholeRevoke': 'Revoke whole-chat grant',
   'grantAdmin.wholeHelp': 'A whole-chat grant gives every current member talk access in this chat. There is no state echo; the result message is authoritative.',

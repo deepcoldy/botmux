@@ -280,7 +280,8 @@ export async function applyGlobalTalkGrantRequest(
     } else {
       const res = await resolved.removeGlobalGrant(input.receiverLarkAppId, openId);
       if (!res.ok) {
-        const status = res.reason === 'bot_not_registered' ? 404 : 500;
+        const status = res.reason === 'bot_not_registered' ? 404
+          : res.reason === 'would_open_bot' ? 409 : 500;
         return failure(status, res.reason, `Failed to revoke global talk access for ${openId}`, {
           ...(subjects.length > 0 ? { partial: subjects } : {}),
         });

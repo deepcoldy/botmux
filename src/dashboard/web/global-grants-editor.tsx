@@ -125,6 +125,8 @@ export function GlobalGrantsEditor(props: {
       if (res.ok && res.body?.ok) {
         setItems(cur => (cur ?? []).filter(item => item.openId !== openId));
         toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
+      } else if (res.body?.error === 'would_open_bot') {
+        toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
       } else {
         toast(`${tr('grantAdmin.revokeGlobalFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
       }

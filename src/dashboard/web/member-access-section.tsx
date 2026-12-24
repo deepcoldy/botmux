@@ -254,6 +254,8 @@ export function MemberAccessSection(props: {
           return next;
         });
         toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
+      } else if (body.error === 'would_open_bot') {
+        toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
       } else {
         toast(`${tr('grantAdmin.revokeGlobalFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
       }

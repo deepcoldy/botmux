@@ -7594,6 +7594,7 @@ export const zh = {
   'grantAdmin.revokeGlobal': '撤销全局',
   'grantAdmin.revokeGlobalOk': '✓ 已撤销全局对话授权',
   'grantAdmin.revokeGlobalFailed': '撤销全局授权失败',
+  'grantAdmin.wouldOpenBot': '这是最后一个权限限制名单，撤销后该 Bot 会变为所有人可对话、可操作；请先添加管理员或其他授权名单再撤销',
   'grantAdmin.wholeGrant': '整群授权',
   'grantAdmin.wholeRevoke': '取消整群授权',
   'grantAdmin.wholeHelp': '整群授权让当前全员拥有该群对话权；无状态回显，以操作结果提示为准。',

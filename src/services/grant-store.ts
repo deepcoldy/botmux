@@ -6,6 +6,7 @@
  */
 import { getBot, getOwnerOpenId } from '../bot-registry.js';
 import { republishResolvedAllowedUsersDescriptor } from '../bot-registry.js';
+import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
 import { rmwBotEntry } from './config-store.js';
 import { mutateBotEntryAndGrantState, mutateGrantState } from './grant-state-store.js';
 import { objectGrantTx, parseGrantKey, type GrantTx } from './grant-state.js';
@@ -117,20 +118,38 @@ export async function removeChatGrant(
 
 /**
  * scope-aware talk-only 移除：删 globalGrants 中的 openId + 其 global quota 记录。
- * talk-only，不碰 allowedUsers，无 would_open_bot 守卫（清空它不放大 operate）。
+ * talk-only，不碰 allowedUsers。
+ *
+ * P1 权限放大守卫：当 globalGrants 是 bot 唯一的限制态锚点（allowedUsers /
+ * allowedChatGroups / ownerOpenId / p2pOpen 均空）时，删空会让 botHasConfiguredAllowlist()
+ * 变 false，evaluateTalk 与 canOperate 都回退到「空名单=open」，等于全员可对话/操作。
+ * 故在同一把 RMW/事务锁内按撤销后的候选配置判定，会翻成 open 就不写并返回
+ * would_open_bot（与 revokeGrant 的 allowedUsers 守卫同义）；批量/并发由锁内判定覆盖。
  */
 export async function removeGlobalGrant(
   larkAppId: string, openId: string,
 ): Promise<{ ok: true; removed: boolean } | Fail> {
   try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const qk = globalQuotaKey(openId);
-  const r = await mutateGrantState<{ removed: boolean }>(larkAppId, (tx) => {
+  const r = await mutateBotEntryAndGrantState<{ removed: boolean } | { guard: 'would_open_bot' }>(larkAppId, (entry, tx) => {
+    // bots.json 后端最新名单在 entry；SQLite 后端授权字段已迁出 entry，用内存已提交名单。
+    const currentGlobal: string[] = Array.isArray(entry.globalGrants)
+      ? entry.globalGrants
+      : (getBot(larkAppId).config.globalGrants ?? []);
+    if (currentGlobal.includes(openId)) {
+      const remainingGlobal = currentGlobal.filter(id => id !== openId);
+      const candidate = { ...getBot(larkAppId).config, globalGrants: remainingGlobal };
+      if (!botHasConfiguredAllowlist({ config: candidate })) {
+        return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
+      }
+    }
     const removed = tx.globalRemove(openId);
     const qChanged = tx.quotaSet(qk, null);
     const expiryChanged = tx.expirySet(qk, null);
-    return { write: removed || qChanged || expiryChanged, result: { removed } };
+    return { entryChanged: false, grantsChanged: removed || qChanged || expiryChanged, result: { removed } };
   });
   if (!r.ok) return r;
+  if ('guard' in r.result) return { ok: false, reason: r.result.guard };
   logger.info(`[grant:${larkAppId}] -global ${openId} (quota exhausted/heal)`);
   return { ok: true, removed: r.result.removed };
 }
