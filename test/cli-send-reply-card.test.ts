@@ -683,6 +683,43 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 200_000);
 
+  it('does not post a second answer when the daemon already sent the final apart and recorded its message id', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-daemon-apart-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code',
+        replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      // The daemon's apart delivery closed the receipt and persisted the answer id.
+      await store.noteExternalFinal(key, 'oc_test', true, 'om_daemon_answer');
+
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const httpCalls = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      expect(httpCalls).toEqual([]);
+      expect(`${result.stdout}\n${result.stderr}`).toContain('om_daemon_answer');
+      expect(store.read(key)?.externalFinalMessageId).toBe('om_daemon_answer');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 120_000);
+
   it('sends a Claude answer card with only the steps of its own turn', async () => {
     const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));
     const dataDir = join(root, 'data');

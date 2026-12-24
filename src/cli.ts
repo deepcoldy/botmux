@@ -19061,10 +19061,20 @@ async function cmdSend(
       const turnRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
       const standaloneCard = responseKind === undefined ? replyCardJson
         : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
-      const answerApart = effectiveResponseKind === 'final' && !!replyKey && replyCardAnswerGoesApart(
+      // The daemon may already have delivered this answer as its own message
+      // (its wait threshold fired on the bridge final_output and the receipt
+      // close recorded that message id). Reuse it instead of posting a second
+      // answer when a background command in the same turn runs `send final`.
+      const priorApartMessageId = effectiveResponseKind === 'final' && turnRecord?.externalFinalMessageId
+        ? turnRecord.externalFinalMessageId
+        : undefined;
+      const answerApart = !priorApartMessageId && effectiveResponseKind === 'final' && !!replyKey && replyCardAnswerGoesApart(
         replyStore.answerOverdue(replyKey, getBot(appId).config.replyCardFinalAsNewMessageAfterMs), turnRecord, standaloneCard);
       const replyRecord = answerApart ? undefined : turnRecord;
-      if (replyRecord && replyKey) {
+      if (priorApartMessageId) {
+        messageId = priorApartMessageId;
+        turnPrimaryReplayed = true;
+      } else if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
         // 本轮卡片（上一次 send 建的）只有在可证明仍落在本会话自己的话题时，才登记为
         // 本会话落点，之后 PATCH 保留会话名。它可能经 --reply-to/--into 被建到同群别的
