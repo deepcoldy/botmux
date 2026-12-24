@@ -4718,11 +4718,15 @@ function formatThreadUpdatedAt(ms: number | undefined, locale?: Locale): string 
   });
 }
 
-export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], rootMessageId?: string, locale?: Locale): string {
+export function buildCodexAppThreadSelectCard(
+  threads: CodexAppThreadSummary[], rootMessageId?: string, locale?: Locale,
+  named?: { pickerId: string; project: string },
+): string {
   const options = threads.map((thread) => {
     const title = compactPlainText(thread.name || thread.preview || thread.threadId, 44);
-    const project = compactPlainText(thread.cwd.split('/').pop() || thread.cwd, 18);
-    const updated = formatThreadUpdatedAt(thread.updatedAtMs, locale);
+    const project = compactPlainText(named?.project || thread.cwd.split('/').pop() || thread.cwd, 18);
+    const time = formatThreadUpdatedAt(thread.updatedAtMs, locale);
+    const updated = named ? `${time} · ${thread.threadId.slice(-8)}` : time;
     return {
       text: { tag: 'plain_text' as const, content: `${title} · ${project} · ${updated}` },
       value: JSON.stringify({ threadId: thread.threadId }),
@@ -4740,7 +4744,7 @@ export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], 
             tag: 'select_static',
             placeholder: { tag: 'plain_text', content: t('card.codex_app_thread.placeholder_select', undefined, locale) },
             options,
-            value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '' },
+            value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '', picker_id: named?.pickerId },
           },
         ],
       },
