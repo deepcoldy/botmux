@@ -254,6 +254,44 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(alive(pid)).toBe(false);
   });
 
+  it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {
+    // The in-child tmux fence teardown and the Bun runner call
+    // reapRegisteredTestProcesses(root), which previously returned the
+    // inspection_unknown record without the socket-probe reconciliation used
+    // by killPrivateTmuxServerSettled. Under load that pid-0 record failed
+    // fully-passing integration files (#6134 worker-pi-sandbox/atomcode).
+    const dir = root('/tmp/bmx-reaper-root-sweep-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const pid = startServer(socket);
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    // A pending intent with a dead announcing client so the startup wait loop
+    // exits immediately; only the unknown discovery is under test.
+    writeFileSync(serverLog, `pending\t${socket}\t999999\n`);
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+    try {
+      // Server still alive: a responding probe must keep the failure (no
+      // false green, no signalling an unproven pid). The short budget keeps
+      // the fail-closed wait bounded for this unit test.
+      const live = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 1_500 });
+      expect(live.tmuxFailed.map(ref => ref.identity)).toContain('inspection_unknown');
+
+      // Kill the real server outside the reaper, then sweep again: discovery
+      // no longer finds a server (ok=true) and the socket is gone, so the root
+      // result must be clean instead of keeping the fence.
+      spawnSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
+      const dead = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 1_500 });
+      expect(dead.tmuxFailed).toEqual([]);
+    } finally {
+      process.env.PATH = previousPath;
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 20_000);
+
   it('waits out slow loaded probes when corroborating death (wide reconcile window)', () => {
     // CI run 46784109087 bun-test (1/2): the Bun shard runs one process per
     // file, four at a time on a 4-core runner; tmux probe spawns were slow

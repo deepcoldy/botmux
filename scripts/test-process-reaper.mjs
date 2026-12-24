@@ -13,7 +13,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const TMUX_SERVER_LOG_BASENAME = 'tmux-servers.tsv';
 export const SANDBOX_SCRIPT_LOG_BASENAME = 'sandbox-scripts.log';
@@ -122,7 +122,7 @@ export function socketProbeState(tmux, socket, env, timeoutMs = 2_000) {
  * failure is kept (fail-closed): callers retain the root and fail loudly.
  * (申晗 12-01 CI 红五分片；Kimi R7 指出 timeout 不得当死亡证明。)
  */
-export function reconcileSocketInspection(result, tmux, socket, env) {
+export function reconcileSocketInspection(result, tmux, socket, env, deadlineMs = RECONCILE_NOT_RUNNING_DEADLINE_MS) {
   const hasUnknown = result.tmuxFailed.some(
     f => f.identity === 'inspection_unknown' && f.socket === socket,
   );
@@ -134,7 +134,7 @@ export function reconcileSocketInspection(result, tmux, socket, env) {
   // socket returns kill-server status 1).
   if (!hasUnknown) return result;
   let notRunningStreak = 0;
-  const deadline = Date.now() + RECONCILE_NOT_RUNNING_DEADLINE_MS;
+  const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
     const state = socketProbeState(tmux, socket, env, RECONCILE_PROBE_TIMEOUT_MS);
     if (state === 'not-running') {
@@ -366,6 +366,28 @@ function resolveRegistryRoot(options, env) {
 }
 
 /**
+ * Resolve the REAL tmux binary for socket-protocol death corroboration. The
+ * test fence puts a refusing shim first on PATH; that shim cannot answer for
+ * the private sockets, so skip it by its marker (same contract as
+ * `realTmuxBinary` in test/helpers/tmux-fence.ts). Returns null when no real
+ * binary is available, in which case callers keep the fail-closed result.
+ */
+export function resolveTmuxBinary(env = process.env) {
+  for (const dir of String(env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, 'tmux');
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      let content = '';
+      try { content = readFileSync(candidate, 'utf8'); } catch { /* real binary, not a shim */ }
+      if (content.includes('refusing host tmux socket')) continue;
+      return candidate;
+    } catch { /* keep scanning PATH */ }
+  }
+  return null;
+}
+
+/**
  * One kill pass for a single socket: the `tmux kill-server` attempt plus
  * registry/discovery fallback and the death postcondition. Returns the public
  * result shape and how many current servers discovery found on the socket.
@@ -542,7 +564,18 @@ const INTENT_STARTUP_CAP_MS = 15_000;
 const RECONCILE_NOT_RUNNING_DEADLINE_MS = 30_000;
 const RECONCILE_PROBE_TIMEOUT_MS = 8_000;
 
-export function reapRegisteredTestProcesses(root) {
+/**
+ * Sweep a registry/fence root: reap discovered tmux servers and sandbox
+ * processes, then corroborate unproven socket inspection states.
+ * @param {string} root registry/fence root to sweep
+ * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number }} [options]
+ *   Optional real tmux binary used for socket-probe death corroboration. The
+ *   Bun runner resolves it from its own PATH; the in-child fence helper passes
+ *   the binary behind its refusing shim explicitly. `reconcileDeadlineMs` is
+ *   the shared corroboration budget across sockets (default 30s); tests use a
+ *   short bound for the fail-closed live-server case.
+ */
+export function reapRegisteredTestProcesses(root, options = {}) {
   const registered = registeredServers(root);
   const intents = registeredServerIntents(root);
   // A client may have detached its server without binding the socket yet. A
@@ -596,6 +629,35 @@ export function reapRegisteredTestProcesses(root) {
     sleep(25);
     const alive = new Set(sandboxPids(scripts));
     remaining = matched.filter(pid => alive.has(pid));
+  }
+  // A transient /proc/ps inspection failure labels a socket inspection_unknown
+  // even when its server is already dead; under load that pid-0 record turned
+  // fully-passing integration files into cleanup failures (issue #6134
+  // worker-pi-sandbox / worker-atomcode; #5785 family). The settled kill
+  // wrapper already corroborates death with two explicit not-running probes, but
+  // this root sweep (used by the in-child tmux fence teardown and the Bun
+  // runner) previously did not. Reuse that proof here, with one shared deadline
+  // across sockets so a genuinely unprovable host cannot spend the whole file
+  // wall; responding/unknown probes keep the failure (fail-closed).
+  const unknownSockets = [...new Set(
+    tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
+  )];
+  if (unknownSockets.length > 0) {
+    const env = options.env ?? process.env;
+    const tmux = options.tmux ?? resolveTmuxBinary(env);
+    if (tmux) {
+      let reconciled = { tmuxFailed };
+      const reconcileBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
+        ? options.reconcileDeadlineMs
+        : RECONCILE_NOT_RUNNING_DEADLINE_MS;
+      const sharedDeadline = Date.now() + reconcileBudgetMs;
+      for (const socket of unknownSockets) {
+        const remainingMs = sharedDeadline - Date.now();
+        if (remainingMs <= 0) break;
+        reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs);
+      }
+      tmuxFailed = reconciled.tmuxFailed;
+    }
   }
   return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining };
 }
