@@ -965,16 +965,28 @@ describe('worker final-output topic transport', () => {
       return vi.spyOn(TurnSendLedger.prototype, 'readFinalForAttempt').mockReturnValue({ messageId: 'om_model', deliveredAtMs: 1 } as any);
     };
 
-    it.each(['disconnect', 'sweep'])('completes the card when the model sent the answer itself and the terminal never arrived (%s)', async how => {
-      await showCard(true);
-      const ledger = await modelSent(true);
-      try {
-        if (how === 'sweep') await restartSweep(); else await settleTurnReplyCards(ds);
-        expect(store().read(key())).toMatchObject({ phase: 'completed' });
-        expect(patched().at(-1)).toContain('已完成');
-        expect(mocks.reply).not.toHaveBeenCalled();
-      } finally { ledger.mockRestore(); }
-    });
+    // The model may keep working after its answer. Only the turn's own end settles the
+    // card, whether the answer sits on it (option off) or went out apart.
+    it.each([true, false].flatMap(option => (['disconnect', 'sweep'] as const).flatMap(how =>
+      (['completed', 'failed'] as const).map(end => ({ option, how, end })))))(
+      'keeps the card running across a restart after the model answered, then follows the turn (option $option, $how, $end)',
+      async ({ option, how, end }) => {
+        await showCard(option);
+        if (!option) await update({ kind: 'final', text: 'answer', source: 'explicit',
+          card: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'answer' }] } }) });
+        const ledger = option ? await modelSent(true)
+          : vi.spyOn(TurnSendLedger.prototype, 'readFinalForAttempt').mockReturnValue({ messageId: 'om_card', deliveredAtMs: 1 } as any);
+        try {
+          if (how === 'sweep') await restartSweep(); else await settleTurnReplyCards(ds);
+          expect(store().read(key())?.phase).toBe('working');
+          expect(store().read(key())!.lastCard).toContain('处理中');
+          await update({ kind: 'terminal', phase: end, ...(end === 'failed' ? { notice: 'follow-up broke' } : {}) });
+          expect(store().read(key())?.phase).toBe(end);
+          expect(patched().at(-1)).toContain(end === 'failed' ? '执行失败' : '已完成');
+          if (option && end === 'failed') expect(patched().at(-1)).toContain('follow-up broke');
+          expect(mocks.reply).not.toHaveBeenCalled();
+        } finally { ledger.mockRestore(); }
+      });
 
     it.each(['stopping', 'option off'])('does not complete it on that evidence alone when %s', async why => {
       await showCard(why === 'stopping');

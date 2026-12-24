@@ -578,10 +578,7 @@ export class TurnReplyCardStore {
         let reconciledDeliveredFinal = false;
         const reconcilablePhase = record.failureFinal !== true
           && (record.phase === 'ambiguous' || record.phase === 'queued'
-            || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase))
-            // The model sent the answer apart itself and the turn's end was never seen:
-            // no answer will land on this card, so it would read as working for good.
-            || (record.phase === 'working' && record.answerApart === true && event.finalDelivery === 'external'));
+            || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
         // On the card itself, or as the separate message whose id is on record.
         const answerDelivered = (record.finalDelivered === true && !!record.finalCard) || !!record.externalFinalMessageId;
         if (event.finalDelivery || (answerDelivered && reconcilablePhase)) {
