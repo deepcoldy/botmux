@@ -72,15 +72,30 @@ function ensureHoldSeqHighWater(larkAppId: string, map: Map<string, Entry>): num
   return high;
 }
 
-/** 给一条新暂存消息盖全局顺序号；对象不可写时静默降级（claim 退回 target 内顺序）。 */
-function stampHoldSeq(larkAppId: string, map: Map<string, Entry>, messageData: any): void {
+/** 取下一个全局序号（不写对象）。 */
+function nextHoldSeq(larkAppId: string, map: Map<string, Entry>): number {
   const next = ensureHoldSeqHighWater(larkAppId, map) + 1;
   holdSeqHighWater.set(larkAppId, next);
-  try {
-    if (messageData && typeof messageData === 'object') messageData[HOLD_ORDER_KEY] = next;
-  } catch {
-    /* 冻结对象无法盖戳：仅损失跨 target 排序保证，不影响单 target FIFO */
+  return next;
+}
+
+/** 返回盖了序号的浅拷贝，绝不突变调用方传入的原始事件（它可能还在入站链路/测试夹具里）。
+ *  对象不可扩展时退回原对象，仅损失跨 target 排序保证，不影响单 target FIFO。 */
+function withHoldSeq(messageData: any, seq: number): any {
+  if (messageData && typeof messageData === 'object') {
+    try {
+      return { ...messageData, [HOLD_ORDER_KEY]: seq };
+    } catch {
+      return messageData;
+    }
   }
+  return messageData;
+}
+
+/** 编辑替换时把旧序号带到新快照的拷贝上，保留原到达位。 */
+function withCarriedSeq(messageData: any, seq: number | undefined): any {
+  if (seq === undefined) return messageData;
+  return withHoldSeq(messageData, seq);
 }
 
 type Entry = {
@@ -540,6 +555,11 @@ function writePendingMulti(
   const ts = Date.now();
   const map = tableFor(larkAppId);
   pruneStale(ts);
+  // trigger 从首次入 pending 起就盖全局序号（存浅拷贝，不突变入站事件）：换卡时它会随转移
+  // 进入 held，若此刻才补号，多个 target 的旧 trigger 无法还原真实跨 target 先后。
+  const stampedMessageData = messageData !== undefined
+    ? withHoldSeq(messageData, nextHoldSeq(larkAppId, map))
+    : undefined;
   // 被新卡覆盖的旧条目可能已落盘（旧 nonce / denied）；新条目尚未送达不落盘，
   // 所以要回写一次把旧的抹掉，否则重启后旧卡复活。连文件都删不掉（persist 返回 false）时
   // 这里不回滚：能复活的只是同一批目标的旧授权卡 / 冷却，处置它仍需管理员，不会放大授权。
@@ -558,7 +578,7 @@ function writePendingMulti(
     );
     logHeldDrop(larkAppId, k, previousMessages.slice(MAX_HELD_GRANT_MESSAGES), 'replaced by a new card, hold list full');
     const retained = previousMessages.slice(0, MAX_HELD_GRANT_MESSAGES);
-    if (messageData !== undefined) retained.push(messageData);
+    if (stampedMessageData !== undefined) retained.push(stampedMessageData);
     // 同一个 message_id 只保留第一次到达的位置；尤其是旧卡暂存消息又成为新卡 trigger 时，
     // 不能把这条较旧消息挪到较新的消息后面。
     const seen = new Set<string>();
@@ -569,10 +589,10 @@ function writePendingMulti(
       seen.add(id);
       return true;
     });
-    if (messageData === undefined) {
+    if (stampedMessageData === undefined) {
       // owner /grant 没有可重放 trigger，沿用原结构：全部旧消息都在 held 中。
       map.set(k, {
-        state: 'pending', nonce, ts, quota, durationMs, messageData, requestGeneration,
+        state: 'pending', nonce, ts, quota, durationMs, messageData: undefined, requestGeneration,
         ...(superseded ? { superseded } : {}),
         ...(ordered.length ? { heldMessages: ordered.slice(0, MAX_HELD_GRANT_MESSAGES) } : {}),
       });
@@ -722,15 +742,18 @@ export function claimPendingGrant(
   // 批准是权威终态：即使 pending 已从 map 删除，也要让仍在远程解析的旧发起方失效。
   invalidateGrantRequestPreparations(larkAppId, chatId, targets);
   const first = claimed[0]!;
+  const triggerRaw = first.messageData;
   const mergedHeld = claimed.flatMap(e => e.heldMessages ?? []);
-  // 全部带全局序号时按到达序号归并（多目标卡跨发送方顺序）；混有旧版本无序号快照时
-  // 退回原 target 顺序，避免给旧消息强加错误次序。
-  let orderedHeld = mergedHeld;
-  if (mergedHeld.length > 1 && mergedHeld.every(m => holdSeqOf(m) !== undefined)) {
-    orderedHeld = [...mergedHeld].sort((a, b) => holdSeqOf(a)! - holdSeqOf(b)!);
+  // trigger 与所有 target 的 held 放在一起按全局序号归并：换卡后旧 trigger 已转入 held，
+  // 多目标交错到达时也能还原全局顺序。全部带序号（本版本产生的数据）才排序；混有旧版本
+  // 无序号快照时退回原顺序，避免给旧消息强加错误次序。
+  const combined = [triggerRaw, ...mergedHeld].filter(m => m !== undefined && m !== null);
+  let ordered = combined;
+  if (combined.length > 1 && combined.every(m => holdSeqOf(m) !== undefined)) {
+    ordered = [...combined].sort((a, b) => holdSeqOf(a)! - holdSeqOf(b)!);
   }
   // 剥离内部顺序号，重放事件保持原始形状（不把暂存簿记字段喂回入站管线）。
-  const heldMessages = orderedHeld.map((m) => {
+  const clean = ordered.map((m) => {
     if (m && typeof m === 'object' && HOLD_ORDER_KEY in m) {
       const clone = { ...m };
       delete clone[HOLD_ORDER_KEY];
@@ -738,11 +761,23 @@ export function claimPendingGrant(
     }
     return m;
   });
+  // 保持 claim 契约：原本有 trigger 时，重放序列的第一条仍作为 messageData 返回
+  // （card-handler 按 [messageData, ...held] 重放），其余进 held；全局排序后第一条可能
+  // 来自其它 target 的更早消息，正好保证拼接结果即全局顺序。
+  let messageData: any;
+  let heldMessages: any[];
+  if (triggerRaw !== undefined) {
+    messageData = clean[0];
+    heldMessages = clean.slice(1);
+  } else {
+    messageData = undefined;
+    heldMessages = clean;
+  }
   return {
     ok: true,
     quota: first.quota,
     durationMs: first.durationMs,
-    messageData: first.messageData,
+    messageData,
     ...(heldMessages.length ? { heldMessages } : {}),
     restore: () => {
       let restored = false;
@@ -792,7 +827,8 @@ export function holdPendingMessage(
     // 触发消息本身被编辑：原地替换 trigger，顺序号语义上仍是最早的触发位。
     if (e.messageData?.message?.message_id === messageId) {
       if (sameHeldSnapshot(e.messageData, messageData)) return 'duplicate';
-      e.messageData = messageData;
+      // trigger 自带全局序号：编辑只换正文（存带原序号的拷贝，不突变入站事件）。
+      e.messageData = withCarriedSeq(messageData, holdSeqOf(e.messageData));
       if (isPersisted(e)) persist(larkAppId, false);
       return 'updated';
     }
@@ -801,19 +837,14 @@ export function holdPendingMessage(
       const existing = held[idx]!;
       if (sameHeldSnapshot(existing, messageData)) return 'duplicate';
       // 保留原顺序号：编辑不改到达位置，跨 target 归并次序不变。
-      const seq = holdSeqOf(existing);
-      held[idx] = messageData;
+      held[idx] = withCarriedSeq(messageData, holdSeqOf(existing));
       e.heldMessages = held;
-      if (seq !== undefined) {
-        try { messageData[HOLD_ORDER_KEY] = seq; } catch { /* 忽略冻结 */ }
-      }
       if (isPersisted(e)) persist(larkAppId, false);
       return 'updated';
     }
   }
   if (held.length >= MAX_HELD_GRANT_MESSAGES) return 'full';
-  stampHoldSeq(larkAppId, map, messageData);
-  e.heldMessages = [...held, messageData];
+  e.heldMessages = [...held, withHoldSeq(messageData, nextHoldSeq(larkAppId, map))];
   if (isPersisted(e)) persist(larkAppId, false);
   return 'held';
 }

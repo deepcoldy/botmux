@@ -212,7 +212,8 @@ describe('grant-pending — survives daemon restart', () => {
     _simulateRestartForTest();
     expect(checkNonce('a1', 'oc_1', 'ou_g', nonce)).toBe(true);
     expect(getPendingGrantLimits('a1', 'oc_1', 'ou_g')).toEqual({ quota: 3, durationMs: HOUR });
-    expect(getPendingMessage('a1', 'oc_1', 'ou_g')).toEqual(msg);
+    // 业务事件载荷原样落盘；内部全局顺序号是额外簿记键，不影响重放内容。
+    expect(getPendingMessage('a1', 'oc_1', 'ou_g')).toMatchObject(msg);
     expect(throttleReason('a1', 'oc_1', 'ou_g')).toBe('pending');
   });
 
@@ -551,5 +552,42 @@ describe('grant-pending — multi-target card global arrival order', () => {
       expect(claim.heldMessages!.map(m => m.message.message_id)).toEqual(['b1', 'a1']);
       expect(claim.heldMessages![0].message.content).toBe('b1-edited');
     }
+  });
+
+  it('trigger stamped from first entry keeps global interleaving after a multi-target card replacement + restart + restore', () => {
+    // 两张已交付的单目标卡，各自的 trigger 与后续 hold 交错到达。
+    const nA = openPending('a1', 'oc_m', 'ou_a', 3, ev('A0'), HOUR);
+    const nB = openPending('a1', 'oc_m', 'ou_b', 3, ev('B0'), HOUR);
+    markPendingDelivered('a1', 'oc_m', ['ou_a'], nA);
+    markPendingDelivered('a1', 'oc_m', ['ou_b'], nB);
+    holdPendingMessage('a1', 'oc_m', 'ou_a', ev('A1'));
+    holdPendingMessage('a1', 'oc_m', 'ou_b', ev('B1'));
+    _simulateRestartForTest();
+
+    // 用一张 [A,B] owner 多目标卡替换（无新 trigger），旧 trigger 随转移进入 held。
+    const nMulti = openPendingMulti('a1', 'oc_m', ['ou_a', 'ou_b'], 3, undefined, HOUR);
+    markPendingDelivered('a1', 'oc_m', ['ou_a', 'ou_b'], nMulti);
+    // 替换后继续交错 hold：B2 先、A2 后。
+    holdPendingMessage('a1', 'oc_m', 'ou_b', ev('B2'));
+    holdPendingMessage('a1', 'oc_m', 'ou_a', ev('A2'));
+
+    const expected = ['A0', 'B0', 'A1', 'B1', 'B2', 'A2'];
+    const replayIds = (claim: { ok: boolean; messageData?: any; heldMessages?: any[] }) => {
+      if (!claim.ok) return [];
+      return [claim.messageData, ...(claim.heldMessages ?? [])].filter(Boolean).map(m => m.message.message_id);
+    };
+
+    const first = claimPendingGrant('a1', 'oc_m', ['ou_a', 'ou_b'], nMulti);
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(replayIds(first)).toEqual(expected);
+      expect(JSON.stringify(first)).not.toContain('__botmuxHoldSeq');
+      // 授权落库失败回滚：restore 后重启，序号与顺序仍在。
+      first.restore();
+    }
+    _simulateRestartForTest();
+    const second = claimPendingGrant('a1', 'oc_m', ['ou_a', 'ou_b'], nMulti);
+    expect(second.ok).toBe(true);
+    if (second.ok) expect(replayIds(second)).toEqual(expected);
   });
 });
