@@ -18,6 +18,14 @@ export interface UsageGroup extends UsageTotals {
 export interface UsageSession extends UsageGroup {
   bot: string;
   title: string;
+  /** Clustered person ID with the highest token consumption in this session (empty when unattributed). */
+  primaryCallerId?: string;
+  /** Resolved display name for primaryCallerId, if available. */
+  primaryCallerName?: string;
+  /** Count of distinct attributed dialogue users in this session. */
+  callerCount?: number;
+  /** Latest ledger settlement timestamp for this session in the queried window. */
+  lastActiveAt?: string;
 }
 
 export interface UsageBreakdown extends UsageGroup {
@@ -29,6 +37,22 @@ export interface UsageAgentProviderBreakdown extends UsageBreakdown {
   bot: string;
   cliId: string;
   provider: string;
+}
+
+export interface UsageCallerBreakdown extends UsageBreakdown {
+  /** Resolved human-readable display name from local identity cache, or empty when unknown. */
+  name: string;
+  /** Sorted distinct raw open_ids clustered into this person (cross-bot unionId merge). */
+  openIds: string[];
+  /** Distinct sessions this person triggered in the queried window. */
+  sessionCount: number;
+  /** Distinct bots this person interacted with in the queried window. */
+  botCount: number;
+}
+
+export interface UsageCallerOption {
+  id: string;
+  name: string;
 }
 
 /** Rates describe ledger settlement times, not model generation speed. */
@@ -60,6 +84,7 @@ export interface UsageQuery {
   cliId?: string;
   provider?: string;
   model?: string;
+  caller?: string;
 }
 
 export interface UsageReport {
@@ -73,9 +98,16 @@ export interface UsageReport {
   providers: UsageBreakdown[];
   botProviders: UsageAgentProviderBreakdown[];
   models: UsageBreakdown[];
+  callers?: UsageCallerBreakdown[];
   sessions: UsageSession[];
   sessionCount: number;
-  options: { bots: string[]; clis: string[]; providers: string[]; models: string[] };
+  options: {
+    bots: string[];
+    clis: string[];
+    providers: string[];
+    models: string[];
+    callers?: UsageCallerOption[];
+  };
   coverage: {
     ledgerMissing: boolean;
     filesRead: number;

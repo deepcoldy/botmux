@@ -8009,7 +8009,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -8025,7 +8025,7 @@ async function postSessionCliIpc(
     // capability: the request/response HMACs use it strictly as local key material.
     if (!opts?.relayHeaders) throw new Error('Missing protected turn-reply envelope');
     Object.assign(headers, opts.relayHeaders);
-  } else if (!hostSecret || route === 'chat-manager' || route === 'project-workstream') {
+  } else if (!hostSecret || route === 'chat-manager' || route === 'project-workstream' || route === 'steward') {
     const resolvedClaim = opts && 'originClaim' in opts
       ? opts.originClaim ?? null
       : (() => {
@@ -8036,7 +8036,7 @@ async function postSessionCliIpc(
             process.env.BOTMUX_ORIGIN_CHANNEL_ID,
           );
           if (claim) return claim;
-          if ((route === 'chat-manager' || route === 'project-workstream')
+          if ((route === 'chat-manager' || route === 'project-workstream' || route === 'steward')
             && !process.env.BOTMUX_SEND_RELAY && !process.env.BOTMUX_ORIGIN_CHANNEL_ID) {
             try {
               const marker = findAuthenticatedAncestorSessionContext(resolveDataDir());
@@ -8808,6 +8808,25 @@ async function cmdBoard(argv: string[]): Promise<void> {
   }
   const { ok: _ok, ...result } = body;
   console.log(json ? JSON.stringify(result, null, 2) : formatBoardResult(action, result));
+}
+
+async function cmdSteward(argv: string[]): Promise<void> {
+  const { runStewardCommand } = await import('./cli/steward-command.js');
+  process.exitCode = await runStewardCommand(argv, {
+    resolveSession: async () => {
+      const sessionId = findAncestorSessionId();
+      if (!sessionId) throw new Error('missing_session_context');
+      const session = loadSessions().get(sessionId);
+      if (!session?.larkAppId) throw new Error('session_not_found');
+      const daemon = findDaemon(session.larkAppId);
+      const ipcPort = resolveDaemonIpcPort(daemon?.ipcPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (!ipcPort) throw new Error('daemon_offline');
+      return { sessionId: session.sessionId, ipcPort };
+    },
+    post: (ipcPort, sessionId, body, signal) => postSessionCliIpc(ipcPort, sessionId, 'steward', body, signal),
+    readFile: path => readFileSync(path, 'utf8'),
+    readStdin,
+  });
 }
 
 async function cmdSuperAgent(argv: string[]): Promise<void> {
@@ -10337,6 +10356,8 @@ ${ASK_HELP_BODY}
                                        普通群项目控制面与置顶进度卡（详见 \`botmux project --help\`）
   board guide|list|show|add|set|history|attach|pending [...]
                                        决策看板（仅管家 bot 的会话；详见 \`botmux board --help\`）
+  steward send-as-owner|sessions|session-messages [...]
+                                       管家 owner 代发与本机/跨机会话只读（详见 \`botmux steward --help\`）
 
 新建飞书群:
   create-group --bot <name> [--bot ...] [--name "群名"] [--chat-mode group|topic]
@@ -28324,6 +28345,7 @@ switch (command) {
   case 'manager':  await cmdChatManager(process.argv.slice(3)); break;
   case 'project':  await cmdProject(process.argv.slice(3)); break;
   case 'board':    await cmdBoard(process.argv.slice(3)); break;
+  case 'steward':  await cmdSteward(process.argv.slice(3)); break;
   case 'superagent': await cmdSuperAgent(process.argv.slice(3)); break;
   case 'owner-board': {
     const { runOwnerBoardCommand } = await import('./cli/owner-board-command.js');

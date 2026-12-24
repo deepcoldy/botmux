@@ -74,6 +74,7 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, 
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
+import { StewardHostService, StewardRequestError } from './steward/service.js';
 import {
   SUPERAGENT_EXTERNAL_INBOUND_ROUTE,
   SUPERAGENT_IPC_MAX_BYTES,
@@ -482,7 +483,7 @@ import {
 } from '../services/readonly-task-continuation.js';
 import { findOnlineDaemon, listOnlineDaemons } from '../utils/daemon-discovery.js';
 import { ensureBotChatGrantMatrix } from '../cli/exact-chat-grant-client.js';
-import { loadDaemonIpcSecret } from './daemon-ipc-auth.js';
+import { fetchDaemonIpc, loadDaemonIpcSecret } from './daemon-ipc-auth.js';
 import { HOST_POST_MAX_BODY_BYTES, HOST_POST_PATH, hostPostContent, hostPostRequest } from './host-post-request.js';
 import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
 import { isProcessAlive, isSessionStopped } from './session-liveness.js';
@@ -924,6 +925,8 @@ import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operati
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
+import { readPlatformBinding, readPlatformBindingByUrl } from '../platform/binding.js';
+import { readPlatformOwnerSessionMessages, readPlatformOwnerSessions } from '../platform/steward-owner-read-client.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
@@ -1920,7 +1923,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3376,6 +3379,10 @@ export function setCardClickTurnPoster(
 let decisionBoardService: DecisionBoardService | null = null;
 /** daemon 启动时注入（只有 daemon 进程会写看板；core-only / 测试缺省为 null → 503）。 */
 export function setDecisionBoardService(service: DecisionBoardService | null): void { decisionBoardService = service; }
+
+/** Test isolation seam. Undefined restores the production lazy factory. */
+let stewardHostService: StewardHostService | null | undefined;
+export function setStewardHostService(service: StewardHostService | null | undefined): void { stewardHostService = service; }
 
 let superAgentService: SuperAgentService | null = null;
 /** daemon 启动时注入 Super-Agent 服务。 */
@@ -10288,8 +10295,8 @@ decisionBoardRoute('GET', '/api/decision-board', async (service, req, res) => {
   jsonRes(res, 200, { ok: true, view, ...await service.listView(view, author, query) });
 });
 
-decisionBoardRoute('GET', '/api/decision-board/guide', (service, _req, res) => {
-  jsonRes(res, 200, { ok: true, ...service.guide() });
+decisionBoardRoute('GET', '/api/decision-board/guide', async (service, _req, res) => {
+  jsonRes(res, 200, { ok: true, ...await service.freshGuide() });
 });
 
 decisionBoardRoute('GET', '/api/decision-board/items/:seq', async (service, req, res, params) => {
@@ -11788,6 +11795,224 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
     return sessionHistoryProtection.hasActiveChatFence(chatId);
   },
 };
+
+const STEWARD_HISTORY_RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
+
+async function readStewardDaemonJson(response: Response): Promise<unknown> {
+  if (!response.body) return {};
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const bytes = Buffer.from(value);
+      total += bytes.length;
+      if (total > STEWARD_HISTORY_RESPONSE_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error('history_response_too_large');
+      }
+      chunks.push(bytes);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new Error('history_invalid_response'); }
+}
+
+/** Offline stores provide the durable baseline; online owning daemons replace it
+ * with live status. The final Steward projection whitelists these fields. */
+async function listStewardLocalSessions(): Promise<unknown[]> {
+  const dataDir = config.session.dataDir;
+  const daemons = listOnlineDaemons(dataDir);
+  const botNames = new Map(daemons.map(daemon => [daemon.larkAppId, daemon.botName] as const));
+  const snapshot = sessionStore.loadAllSessionsSnapshot({ dataDir, fallbackAppId: cachedLarkAppId || undefined });
+  const rows = new Map<string, Record<string, unknown>>();
+  for (const session of snapshot.values()) {
+    const botAppId = session.larkAppId ?? '';
+    rows.set(session.sessionId, {
+      sessionId: session.sessionId,
+      botAppId,
+      botName: botNames.get(botAppId) ?? botAppId,
+      chatId: session.chatId,
+      ...(session.chatDisplayName ? { chatName: session.chatDisplayName } : {}),
+      ...(session.larkThreadId ? { threadId: session.larkThreadId } : {}),
+      ...(session.rootMessageId ? { rootMessageId: session.rootMessageId } : {}),
+      status: session.status,
+      ...(session.lastMessageAt ? { lastActivityAt: session.lastMessageAt } : {}),
+      ...(session.closedAt ? { closedAt: session.closedAt } : {}),
+      ...(session.title ? { title: session.title } : {}),
+      ...(session.scope ? { scope: session.scope } : {}),
+      ...(session.cliId ? { cliId: session.cliId } : {}),
+    });
+  }
+  if (cachedLarkAppId) {
+    for (const row of composeDashboardSessionRows(bulkDashboardRowOptions)) rows.set(row.sessionId, row as unknown as Record<string, unknown>);
+  }
+  await Promise.all(daemons.filter(daemon => daemon.larkAppId !== cachedLarkAppId).map(async daemon => {
+    try {
+      const response = await fetchDaemonIpc(daemon.ipcPort, '/api/sessions', { signal: AbortSignal.timeout(5_000) });
+      if (!response.ok) return;
+      const body = await readStewardDaemonJson(response) as { sessions?: unknown };
+      if (!Array.isArray(body.sessions)) return;
+      for (const row of body.sessions) {
+        if (row && typeof row === 'object' && typeof (row as { sessionId?: unknown }).sessionId === 'string') {
+          rows.set((row as { sessionId: string }).sessionId, {
+            ...row as Record<string, unknown>,
+            botAppId: (row as { larkAppId?: unknown }).larkAppId ?? daemon.larkAppId,
+            botName: (row as { botName?: unknown }).botName ?? daemon.botName ?? daemon.larkAppId,
+          });
+        }
+      }
+    } catch { /* the durable baseline remains visible when a peer is offline */ }
+  }));
+  return [...rows.values()];
+}
+
+async function readStewardOwnHistory(sessionId: string, limit: number): Promise<{ status: number; body: unknown }> {
+  let status = 500;
+  let raw = '';
+  const capture = {
+    writeHead(code: number) { status = code; return capture; },
+    end(chunk?: unknown) { if (chunk !== undefined) raw += Buffer.from(chunk as string).toString('utf8'); return capture; },
+  };
+  const req = { url: `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=${limit}&preload=1` } as IncomingMessage;
+  await handleSessionHistoryGet(req, capture as unknown as ServerResponse, sessionId, sessionHistoryRouteDeps);
+  try { return { status, body: JSON.parse(raw) }; }
+  catch { return { status: 502, body: { ok: false, error: 'history_invalid_response' } }; }
+}
+
+async function readStewardLocalMessages(
+  sessionId: string,
+  limit: number,
+): Promise<{ status: number; body: unknown; botAppId?: string }> {
+  const own = findSessionRecord(sessionId);
+  let copies: Session[] = [];
+  try { copies = sessionStore.readSessionRowCopiesAcrossStores(sessionId, config.session.dataDir).matches; }
+  catch { return { status: 503, body: { ok: false, error: 'history_unavailable' } }; }
+  const stored = own ?? copies[0];
+  const owners = new Set([...copies.map(copy => copy.larkAppId), own?.larkAppId].filter(Boolean));
+  // A cross-store duplicate is not a routing choice. Refuse to turn an
+  // ambiguous caller-supplied id into a read of an arbitrary bot's history.
+  if (owners.size > 1) return { status: 404, body: { ok: false, error: 'session_not_found' } };
+  const botAppId = stored?.larkAppId ?? (own ? cachedLarkAppId : undefined);
+  if (!botAppId || !stored) return { status: 404, body: { ok: false, error: 'session_not_found' } };
+  if (botAppId === cachedLarkAppId) return { ...await readStewardOwnHistory(sessionId, limit), botAppId };
+  const daemon = findOnlineDaemon(botAppId, config.session.dataDir);
+  if (!daemon) return { status: 503, body: { ok: false, error: 'daemon_offline' }, botAppId };
+  try {
+    const response = await fetchDaemonIpc(daemon.ipcPort,
+      `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=${limit}&preload=1`,
+      { signal: AbortSignal.timeout(30_000) });
+    return { status: response.status, body: await readStewardDaemonJson(response), botAppId };
+  } catch (error) {
+    const code = error instanceof Error && (error.message === 'history_response_too_large' || error.message === 'history_invalid_response')
+      ? error.message : 'daemon_offline';
+    return { status: 502, body: { ok: false, error: code }, botAppId };
+  }
+}
+
+function readStewardPlatformBinding(): ReturnType<typeof readPlatformBinding> {
+  try {
+    const bot = cachedLarkAppId ? getBot(cachedLarkAppId).config : undefined;
+    const platformUrl = bot?.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
+    return platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
+  } catch { return null; }
+}
+
+function productionStewardHostService(): StewardHostService {
+  return new StewardHostService({
+    bot: () => {
+      try { return cachedLarkAppId ? getBot(cachedLarkAppId).config : undefined; }
+      catch { return undefined; }
+    },
+    owner: () => {
+      if (!cachedLarkAppId) return undefined;
+      try {
+        const bot = getBot(cachedLarkAppId).config;
+        const openId = getOwnerOpenId(cachedLarkAppId);
+        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers)?.owner;
+        return openId || unionId ? { ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}) } : undefined;
+      } catch { return undefined; }
+    },
+    localMachineId: () => readStewardPlatformBinding()?.machineId,
+    listLocalSessions: listStewardLocalSessions,
+    readLocalSessionMessages: readStewardLocalMessages,
+    platformCredentialsUrl: () => platformCredentialsUrl({ binding: readStewardPlatformBinding() }),
+    platform: {
+      sessions: filter => readPlatformOwnerSessions(filter, { binding: readStewardPlatformBinding() }),
+      messages: input => readPlatformOwnerSessionMessages(input, { binding: readStewardPlatformBinding() }),
+    },
+  });
+}
+
+function currentStewardTurnProof(
+  ds: DaemonSession,
+  sessionId: string,
+  body: Record<string, unknown> | undefined,
+): { ok: true } | { ok: false; error: string } {
+  return authorizeSessionScopedIpc({
+    trustedHost: false,
+    sessionExists: true,
+    receiverSession: !!ds.session.vcMeetingReceiver,
+    allowReceiver: false,
+    sessionId,
+    liveOrigin: ds.managedTurnOrigin,
+    claimedCapability: typeof body?.originCapability === 'string' ? body.originCapability : undefined,
+    claimedTurnId: typeof body?.originTurnId === 'string' ? body.originTurnId : undefined,
+    claimedDispatchAttempt: typeof body?.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined,
+  });
+}
+
+/** Steward owner-send and cross-bot reads share the board-style session route,
+ * plus an unconditional live-turn capability proof even for host-HMAC callers. */
+ipcRoute('POST', '/api/sessions/:sessionId/steward', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, 256 * 1024).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  if (ds.larkAppId !== cachedLarkAppId) return jsonRes(res, 403, { ok: false, error: 'session_bot_mismatch' });
+  if (ds.session.assistantOwnerOpenId) return jsonRes(res, 403, { ok: false, error: 'steward_unavailable_in_assistant_mode' });
+  const proof = currentStewardTurnProof(ds, params.sessionId, body);
+  if (!proof.ok) return jsonRes(res, 403, { ok: false, error: proof.error });
+  if (stewardHostService === null) return jsonRes(res, 503, { ok: false, error: 'steward_unavailable' });
+  stewardHostService ??= productionStewardHostService();
+  const sessionOwnerSnapshot = JSON.stringify([ds.session.ownerOpenId ?? '', ds.session.ownerUnionId ?? '']);
+  const sessionOwner = ds.session.ownerOpenId || ds.session.ownerUnionId
+    ? {
+        ...(ds.session.ownerOpenId ? { openId: ds.session.ownerOpenId } : {}),
+        ...(ds.session.ownerUnionId ? { unionId: ds.session.ownerUnionId } : {}),
+      }
+    : null;
+  const assertCurrent = (): void => {
+    const current = findActiveBySessionId(params.sessionId);
+    if (current !== ds || current.larkAppId !== cachedLarkAppId) {
+      throw Object.assign(new Error('session_not_current'), { code: 'session_not_current' });
+    }
+    if (JSON.stringify([current.session.ownerOpenId ?? '', current.session.ownerUnionId ?? '']) !== sessionOwnerSnapshot) {
+      throw Object.assign(new Error('session_owner_changed'), { code: 'session_owner_changed' });
+    }
+    const currentProof = currentStewardTurnProof(current, params.sessionId, body);
+    if (!currentProof.ok) throw Object.assign(new Error(currentProof.error), { code: currentProof.error });
+  };
+  try {
+    const result = await stewardHostService.handle(body ?? {}, {
+      sessionId: ds.session.sessionId, chatId: ds.chatId, sessionOwner, assertCurrent,
+    });
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    if (error instanceof StewardRequestError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code, ...error.details });
+    }
+    const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+      && /^[a-z][a-z0-9_:-]{0,127}$/.test((error as { code: string }).code)
+      ? (error as { code: string }).code : 'steward_failed';
+    return jsonRes(res, code === 'session_not_current' || code === 'origin_unproven' ? 409 : 500, { ok: false, error: code });
+  }
+});
 
 ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {
   const body = await readJsonBody<Record<string, unknown>>(req, 16 * 1024).catch(() => undefined);

@@ -1,0 +1,233 @@
+import { randomUUID } from 'node:crypto';
+
+export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner 代发与跨 Bot 只读工具
+
+用法:
+  botmux steward send-as-owner (--chat-id <oc_...> | --reply-to <om_...>)
+      [--chat-id <oc_...>] [--thread] [--mention <open_id:name> ...]
+      (--text <正文> | --content-file <path|-> | stdin)
+      [--client-request-id <幂等键>] [--json]
+  botmux steward sessions [--all-machines | --machine <id>]
+      [--bot <appId>] [--status <status[,status...]> ...] [--query <关键词>] [--json]
+  botmux steward session-messages --session-id <目标会话>
+      [--machine <id>] [--limit <1-100>] [--json]
+
+仅在已启用且配置了管家群的当前管家会话中可用。send-as-owner 经中心化平台的
+im:message.send_as_user 短效授权发送；不提供插件依赖，也绝不回显 token。
+引用回复用 --reply-to；--thread 表示话题内回复，不能单独用于群顶层发消息。
+重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文或目标。
+sessions 默认读本机所有 Bot；--all-machines 读同 owner 机器聚合，旧平台不支持时
+明确降级为本机结果。--machine <id> 只查询指定远端机器，不用本机结果冒充。
+session-messages 复用各所属 daemon 的标准只读 history，返回白名单、脱敏、有界页面。
+`;
+
+interface ParsedCommand {
+  action: 'send-as-owner' | 'sessions' | 'session-messages';
+  json: boolean;
+  values: Map<string, string[]>;
+  flags: Set<string>;
+}
+
+export interface StewardCommandDeps {
+  resolveSession(): Promise<{ sessionId: string; ipcPort: number }>;
+  post(ipcPort: number, sessionId: string, body: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
+  readFile(path: string): string;
+  readStdin(): Promise<string>;
+  newClientRequestId?(): string;
+  write?(text: string): void;
+  writeError?(text: string): void;
+  timeoutMs?: number;
+}
+
+const VALUE_FLAGS = new Set([
+  '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
+  '--machine', '--bot', '--status', '--query', '--session-id', '--limit',
+]);
+const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json']);
+const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
+  'send-as-owner': {
+    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id']),
+    bool: new Set(['--thread', '--json']),
+  },
+  sessions: {
+    value: new Set(['--machine', '--bot', '--status', '--query']), bool: new Set(['--all-machines', '--json']),
+  },
+  'session-messages': {
+    value: new Set(['--machine', '--session-id', '--limit']), bool: new Set(['--json']),
+  },
+};
+
+function parse(argv: string[]): { ok: true; value: ParsedCommand } | { ok: true; help: true } | { ok: false; error: string } {
+  const action = argv[0];
+  if (!action || action === 'help' || action === '--help' || action === '-h') return { ok: true, help: true };
+  if (action !== 'send-as-owner' && action !== 'sessions' && action !== 'session-messages') {
+    return { ok: false, error: `未知子命令：${action}` };
+  }
+  const values = new Map<string, string[]>();
+  const flags = new Set<string>();
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (arg === '--help' || arg === '-h') return { ok: true, help: true };
+    if (!arg.startsWith('--')) return { ok: false, error: `${action} 不接受位置参数：${arg}` };
+    const equal = arg.indexOf('=');
+    const name = equal > 0 ? arg.slice(0, equal) : arg;
+    if (BOOL_FLAGS.has(name)) {
+      if (equal > 0) return { ok: false, error: `${name} 不接受值` };
+      if (!ACTION_FLAGS[action].bool.has(name)) return { ok: false, error: `${action} 不接受 ${name}` };
+      if (flags.has(name)) return { ok: false, error: `${name} 不能重复` };
+      flags.add(name);
+      continue;
+    }
+    if (!VALUE_FLAGS.has(name)) return { ok: false, error: `未知参数：${name}` };
+    if (!ACTION_FLAGS[action].value.has(name)) return { ok: false, error: `${action} 不接受 ${name}` };
+    const value = equal > 0 ? arg.slice(equal + 1) : argv[++index];
+    if (value === undefined) return { ok: false, error: `${name} 需要一个值` };
+    const list = values.get(name) ?? [];
+    if (list.length && name !== '--mention' && name !== '--status') return { ok: false, error: `${name} 不能重复` };
+    list.push(value);
+    values.set(name, list);
+  }
+  return { ok: true, value: { action, json: flags.has('--json'), values, flags } };
+}
+
+function one(parsed: ParsedCommand, name: string): string | undefined {
+  return parsed.values.get(name)?.[0];
+}
+
+function mentions(parsed: ParsedCommand): Array<{ openId: string; name: string }> {
+  return (parsed.values.get('--mention') ?? []).map(spec => {
+    const colon = spec.indexOf(':');
+    if (colon <= 0 || colon === spec.length - 1) throw new Error('--mention 需要 <open_id:name>');
+    return { openId: spec.slice(0, colon), name: spec.slice(colon + 1) };
+  });
+}
+
+async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Promise<Record<string, unknown>> {
+  if (parsed.action === 'send-as-owner') {
+    const textArg = one(parsed, '--text');
+    const file = one(parsed, '--content-file');
+    if (textArg !== undefined && file !== undefined) throw new Error('--text 与 --content-file 不能同时使用');
+    let text: string;
+    if (file !== undefined) text = file === '-' ? await deps.readStdin() : deps.readFile(file);
+    else if (textArg !== undefined) text = textArg;
+    else text = await deps.readStdin();
+    if (!text.trim()) throw new Error('正文为空；请用 --text、--content-file 或 stdin 提供正文');
+    return {
+      action: parsed.action,
+      text,
+      ...(one(parsed, '--chat-id') !== undefined ? { chatId: one(parsed, '--chat-id') } : {}),
+      ...(one(parsed, '--reply-to') !== undefined ? { replyToMessageId: one(parsed, '--reply-to') } : {}),
+      replyInThread: parsed.flags.has('--thread'),
+      mentions: mentions(parsed),
+      clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
+    };
+  }
+  if (parsed.action === 'sessions') {
+    if (parsed.flags.has('--all-machines') && one(parsed, '--machine') !== undefined) {
+      throw new Error('--all-machines 与 --machine 不能同时使用');
+    }
+    const statuses = (parsed.values.get('--status') ?? []).flatMap(value => value.split(',').map(item => item.trim()).filter(Boolean));
+    return {
+      action: parsed.action,
+      allMachines: parsed.flags.has('--all-machines'),
+      ...(one(parsed, '--machine') !== undefined ? { machineId: one(parsed, '--machine') } : {}),
+      ...(one(parsed, '--bot') !== undefined ? { botAppId: one(parsed, '--bot') } : {}),
+      ...(one(parsed, '--query') !== undefined ? { query: one(parsed, '--query') } : {}),
+      ...(statuses.length ? { statuses } : {}),
+    };
+  }
+  if (!one(parsed, '--session-id')) throw new Error('session-messages 需要 --session-id <目标会话>');
+  return {
+    action: parsed.action,
+    targetSessionId: one(parsed, '--session-id'),
+    ...(one(parsed, '--machine') !== undefined ? { machineId: one(parsed, '--machine') } : {}),
+    ...(one(parsed, '--limit') !== undefined ? { limit: one(parsed, '--limit') } : {}),
+  };
+}
+
+function displayTime(value: unknown): string {
+  return typeof value === 'number' && Number.isFinite(value) ? new Date(value).toISOString() : '-';
+}
+
+function printHuman(body: Record<string, unknown>, write: (text: string) => void): void {
+  if (body.messageId) {
+    write(`✓ 已以 owner 身份发送：${String(body.messageId)}${body.replayed === true ? '（幂等重放）' : ''}\n`);
+    return;
+  }
+  if (Array.isArray(body.sessions)) {
+    for (const raw of body.sessions) {
+      const row = raw as Record<string, unknown>;
+      write([
+        String(row.sessionId ?? ''), String(row.botName ?? row.botAppId ?? ''), String(row.status ?? ''),
+        String(row.chatName ?? row.chatId ?? ''), String(row.title ?? ''),
+        ...(row.machineId ? [`machine=${String(row.machineId)}`] : []),
+      ].join('\t') + '\n');
+    }
+    write(`共 ${String(body.total ?? body.sessions.length)} 个会话${body.partial === true ? '（部分结果）' : ''}\n`);
+    return;
+  }
+  if (Array.isArray(body.messages)) {
+    for (const raw of body.messages) {
+      const row = raw as Record<string, unknown>;
+      write(`[${displayTime(row.createTime)}] ${String(row.senderName ?? row.senderId ?? row.senderType ?? 'unknown')} ${String(row.messageId ?? '')}\n${String(row.content ?? '')}\n\n`);
+    }
+    write(`共 ${String(body.total ?? body.messages.length)} 条消息${body.hasMore === true || body.truncated === true ? '；还有更早或被字节上限截断的内容' : ''}\n`);
+  }
+}
+
+export async function runStewardCommand(argv: string[], deps: StewardCommandDeps): Promise<number> {
+  const write = deps.write ?? (text => process.stdout.write(text));
+  const writeError = deps.writeError ?? (text => process.stderr.write(text));
+  const parsed = parse(argv);
+  if (!parsed.ok) {
+    writeError(`botmux steward: ${parsed.error}\n\n${STEWARD_CLI_USAGE}`);
+    return 2;
+  }
+  if ('help' in parsed) {
+    write(STEWARD_CLI_USAGE);
+    return 0;
+  }
+  const emit = (body: Record<string, unknown>, error = false): void => {
+    if (parsed.value.json) write(`${JSON.stringify(body, null, 2)}\n`);
+    else if (error) {
+      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}\n`);
+    } else printHuman(body, write);
+  };
+  let body: Record<string, unknown>;
+  try {
+    body = await requestBody(parsed.value, deps);
+  } catch {
+    writeError('botmux steward: 参数或正文读取失败；请检查参数、文件路径与正文内容。\n');
+    return 2;
+  }
+  const requestId = parsed.value.action === 'send-as-owner' && typeof body.clientRequestId === 'string'
+    && body.clientRequestId.length <= 256 && !/[\r\n\0]/.test(body.clientRequestId)
+    ? body.clientRequestId : undefined;
+  try {
+    const session = await deps.resolveSession();
+    const response = await deps.post(session.ipcPort, session.sessionId, body, AbortSignal.timeout(deps.timeoutMs ?? 90_000));
+    const result = await response.json().catch(() => ({})) as Record<string, unknown>;
+    if (!response.ok || result.ok !== true) {
+      emit({
+        ok: false,
+        error: typeof result.error === 'string' ? result.error : `http_${response.status}`,
+        status: response.status,
+        ...(typeof result.authorizeUrl === 'string' ? { authorizeUrl: result.authorizeUrl } : {}),
+        ...(result.outcomeUnknown === true ? { outcomeUnknown: true } : {}),
+        ...(result.providerAttempted === true ? { providerAttempted: true } : {}),
+        ...(requestId ? { clientRequestId: requestId } : {}),
+      }, true);
+      return 1;
+    }
+    if (!parsed.value.json && typeof result.degraded === 'string') {
+      writeError(`⚠ 平台聚合不可用（${result.degraded}），以下仅为本机结果。\n`);
+    }
+    emit(result);
+    return 0;
+  } catch (error) {
+    const code = error instanceof Error && /^[a-z][a-z0-9_:-]{0,127}$/.test(error.message)
+      ? error.message : 'steward_ipc_unavailable';
+    emit({ ok: false, error: code, ...(requestId ? { clientRequestId: requestId } : {}) }, true);
+    return 1;
+  }
+}
