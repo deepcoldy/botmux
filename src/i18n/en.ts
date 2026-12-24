@@ -553,6 +553,9 @@ export const messages: Record<string, string> = {
   'cmd.revoke.multi_ok': '✅ {name} — revoked (scope: {scope})',
   'cmd.revoke.multi_would_open': '⚠️ {name} — skipped: last global allowed user / owner, revoking would open the bot to everyone',
   'cmd.revoke.multi_failed': '⚠️ {name} — revoke failed: {reason}',
+  'cmd.revoke.source_failed': "⚠️ {name}: failed to revoke the source-DM grant ({reason}); they may still talk in this session group. Revoked scope: {scope}. Retry or handle it in the source DM.",
+  'cmd.revoke.multi_source_failed': "⚠️ {name} — source-DM grant revocation failed ({reason}); they may still talk. Revoked scope: {scope}",
+  'cmd.revoke.reason_would_open': 'last global allowed user / owner; revoking would open the bot to everyone',
 
   // /invite (pull an out-of-chat bot into this chat, owner only)
   'cmd.invite.owner_only': '⚠️ Only a bot admin can use /invite.',

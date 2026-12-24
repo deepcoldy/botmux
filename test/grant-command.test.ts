@@ -30,6 +30,22 @@ vi.mock('../src/services/observed-bots-store.js', async (importOriginal) => {
   return { ...actual, listObservedBots: (...a: any[]) => listObservedMock(...a) };
 });
 
+// 可按 chatId 注入来源 DM 撤销失败（故障注入），其余调用走真实实现。
+const revokeFailChat = vi.hoisted(() => ({ chatId: '' }));
+vi.mock('../src/services/grant-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/grant-store.js')>();
+  return {
+    ...actual,
+    revokeGrant: vi.fn(async (...args: Parameters<typeof actual.revokeGrant>) => {
+      const [, chatId] = args;
+      if (revokeFailChat.chatId && chatId === revokeFailChat.chatId) {
+        return { ok: false as const, reason: 'would_open_bot' as const };
+      }
+      return actual.revokeGrant(...args);
+    }),
+  };
+});
+
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,6 +70,7 @@ beforeEach(() => {
   findChatUserMemberMock.mockReset().mockResolvedValue(null);
   listChatUserMembersMock.mockReset().mockResolvedValue([]);
   listObservedMock.mockReset().mockReturnValue([]);
+  revokeFailChat.chatId = '';
   resetTriggered();
   _resetGrantExecutionForTest();
 });
@@ -1434,6 +1451,82 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     const receipt = String(content);
     expect(receipt).toContain(t('cmd.revoke.scope_none', undefined, 'zh'));
     expect(receipt).not.toContain(t('cmd.revoke.scope_source_chat', undefined, 'zh').trim());
+  });
+
+  it('session group: /revoke owner under globalGrant origin also clears the residual source-DM chatGrant', async () => {
+    // global 授权出生的群，但来源私聊里另有一条 chatGrant（global 优先级更高时被盖住）。
+    await addGlobalGrant('b2', 'ou_a');
+    await addChatGrant('b2', 'oc_dm_g', 'ou_a', 5, Date.now() + 60_000);
+    initSessionGroups('b2');
+    registerSessionGroup('oc_session_g', {
+      ownerOpenId: 'ou_a', lastSessionId: '', originReason: 'globalGrant',
+      originQuotaKey: 'global:ou_a', originChatId: 'oc_dm_g',
+    });
+    const msg = {
+      message_id: 'om_rv_g', chat_id: 'oc_session_g',
+      content: JSON.stringify({ text: '@_user_1 /revoke @_user_2' }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Claude' },
+        { key: '@_user_2', id: { open_id: 'ou_a' }, name: '张三' },
+      ],
+    };
+
+    await tryHandleGrantCommand('b2', msg, 'ou_owner');
+    expect(getBot('b2').config.globalGrants ?? []).not.toContain('ou_a');
+    // global 撤销后残留的来源 DM chatGrant 必须一并撤销，否则会立即接管放行。
+    expect(getBot('b2').config.chatGrants?.oc_dm_g ?? []).toEqual([]);
+    expect(getBot('b2').config.quotaState?.['chat:oc_dm_g:ou_a']).toBeUndefined();
+    expect(evaluateTalk('b2', 'oc_session_g', 'ou_a', undefined, undefined, 'group').allowed).toBe(false);
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    const receipt = String(content);
+    expect(receipt).toContain(t('cmd.revoke.scope_global_talk', undefined, 'zh').trim());
+    expect(receipt).toContain(t('cmd.revoke.scope_source_chat', undefined, 'zh').trim());
+  });
+
+  it('session group: source-DM revoke failure is reported as partial failure (single target)', async () => {
+    await addChatGrant('b2', 'oc_dm_fail', 'ou_a', 5, Date.now() + 60_000);
+    initSessionGroups('b2');
+    registerSessionGroup('oc_session_fail', {
+      ownerOpenId: 'ou_a', lastSessionId: '', originReason: 'chatGrant',
+      originQuotaKey: 'chat:oc_dm_fail:ou_a', originChatId: 'oc_dm_fail',
+    });
+    revokeFailChat.chatId = 'oc_dm_fail';
+    const msg = {
+      message_id: 'om_rv_fail', chat_id: 'oc_session_fail',
+      content: JSON.stringify({ text: '@_user_1 /revoke @_user_2' }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Claude' },
+        { key: '@_user_2', id: { open_id: 'ou_a' }, name: '张三' },
+      ],
+    };
+
+    await tryHandleGrantCommand('b2', msg, 'ou_owner');
+    // 来源撤销失败时授权必须仍在，回执不能报「已撤销」。
+    expect(getBot('b2').config.chatGrants?.oc_dm_fail).toEqual(['ou_a']);
+    expect(evaluateTalk('b2', 'oc_session_fail', 'ou_a', undefined, undefined, 'group').allowed).toBe(true);
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    const receipt = String(content);
+    expect(receipt).toContain('来源私聊授权撤销失败');
+    expect(receipt).toContain(t('cmd.revoke.reason_would_open', undefined, 'zh'));
+    expect(receipt).not.toContain(t('cmd.revoke.done', { name: '张三', scope: t('cmd.revoke.scope_none', undefined, 'zh') }, 'zh'));
+  });
+
+  it('session group: source-DM revoke failure is reported per target in multi-target receipt', async () => {
+    await addChatGrant('b2', 'oc_dm_failm', 'ou_a', 5, Date.now() + 60_000);
+    initSessionGroups('b2');
+    registerSessionGroup('oc_session_failm', {
+      ownerOpenId: 'ou_a', lastSessionId: '', originReason: 'chatGrant',
+      originQuotaKey: 'chat:oc_dm_failm:ou_a', originChatId: 'oc_dm_failm',
+    });
+    revokeFailChat.chatId = 'oc_dm_failm';
+
+    await tryHandleGrantCommand('b2', revokeMultiMsg('oc_session_failm'), 'ou_owner');
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    const receipt = String(content);
+    expect(receipt).toContain('张三 —— 来源私聊授权撤销失败');
+    expect(receipt).toContain('可能仍可发言');
+    // 非群主目标 ou_b 不做来源撤销，仍走正常单行。
+    expect(receipt).toContain('李四 —— 已撤销');
   });
 
   it('does not replay an old targeted revoke after a subsequent grant', async () => {
