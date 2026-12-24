@@ -1690,7 +1690,10 @@ function resolveUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
 }
 
 function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
-  if (q.cliId === 'dsh' || q.cliId === 'dsh-tui') {
+  if (q.cliId === 'dsh') {
+    // Only the headless `dsh` runner persists its native `session-*` id via the
+    // thread marker. The `dsh-tui` PTY variant does not record its native id
+    // yet, so it has no exact session key and is intentionally not claimed here.
     const usage = readDshUsage(q.cliSessionId, q.cwd, resolveUsageEnv(q.larkAppId));
     if (!usage) return null;
     const agg = newTokenUsageAggregate();
@@ -1699,7 +1702,9 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
     agg.cacheReadTokens = usage.cacheReadTokens;
     agg.cacheCreateTokens = usage.cacheCreateTokens;
     agg.turns = usage.turns;
-    agg.turnInputTokens = usage.latest.inputTokens + usage.latest.cacheReadTokens + usage.latest.cacheCreateTokens;
+    // Same "this turn" convention as Claude/Kimi: new prompt-side tokens
+    // (input + cache creation), excluding cache reads that only re-read context.
+    agg.turnInputTokens = usage.latest.inputTokens + usage.latest.cacheCreateTokens;
     agg.turnOutputTokens = usage.latest.outputTokens;
     // The transcript does not reliably attribute all steps to execution models.
     agg.modelAttributionIncomplete = true;

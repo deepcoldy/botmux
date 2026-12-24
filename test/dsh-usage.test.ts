@@ -18,13 +18,67 @@ function store() {
   return { home, path: join(dir, 'session.v4.jsonl.zstd') };
 }
 
+let seq = 1;
+const event = (type: string, data: object, explicitSeq?: number) =>
+  JSON.stringify({ type, seq: explicitSeq ?? seq++, data }) + '\n';
+const usage = (inputTokens: number, outputTokens: number, cacheReadTokens = 0, cacheWriteTokens = 0) =>
+  ({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+const messageEvent = (turn: number, step: number, u: ReturnType<typeof usage>, extra: object = {}, explicitSeq?: number) =>
+  event('assistant/message', { turn, step, usage: u, ...extra }, explicitSeq);
+const attemptEvent = (turn: number, step: number, u: ReturnType<typeof usage>, explicitSeq?: number) =>
+  event('assistant/attempt', { turn, step, stream: [{ type: 'chunk', time: 0, chunk: { type: 'usage', usage: u } }] }, explicitSeq);
+
 describe('DSH usage', () => {
-  it('sums actual model calls, keeps cache writes separate, and deduplicates a repeated step', () => {
-    expect(foldDshUsage(row(1, 1, 7, 2, 13) + row(1, 1, 8, 3, 14) + 'bogus\n' + row(2, 1, 20, 4, 90, 5)))
-      .toEqual({ inputTokens: 28, outputTokens: 7, cacheReadTokens: 104, cacheCreateTokens: 5, turns: 2,
-        latest: { inputTokens: 20, outputTokens: 4, cacheReadTokens: 90, cacheCreateTokens: 5 } });
-    expect(foldDshUsage(row(0, 1, -1, 2))).toBeNull();
+  it('sums distinct model calls including failed attempts, keeps cache buckets separate', () => {
+    const json =
+      attemptEvent(1, 1, usage(7, 2)) +
+      messageEvent(1, 1, usage(7, 2)) +
+      event('bogus', {}) +
+      messageEvent(2, 1, usage(20, 4, 90, 5));
+    expect(foldDshUsage(json)).toMatchObject({
+      inputTokens: 34, outputTokens: 8, cacheReadTokens: 90, cacheCreateTokens: 5,
+      turns: 3, nativeTurns: 2,
+      latest: { inputTokens: 20, outputTokens: 4, cacheReadTokens: 90, cacheCreateTokens: 5 },
+    });
+    // An attempt-only log still yields token evidence (a retried call was billed).
+    expect(foldDshUsage(attemptEvent(1, 1, usage(7, 2)))).toMatchObject({ inputTokens: 7, turns: 1 });
+    expect(foldDshUsage('not json\n')).toBeNull();
   });
+
+  it('counts two steps in one native turn as two model calls and sums the latest turn', () => {
+    const json = messageEvent(1, 1, usage(10, 1, 12, 4)) + messageEvent(1, 2, usage(10, 1, 12, 4));
+    const folded = foldDshUsage(json)!;
+    expect(folded.turns).toBe(2);
+    expect(folded.nativeTurns).toBe(1);
+    expect(folded.latest).toMatchObject({ inputTokens: 20, cacheReadTokens: 24, cacheCreateTokens: 8, outputTokens: 2 });
+  });
+
+  it('dedups the same durable seq re-read but not distinct attempts', () => {
+    const a = messageEvent(1, 1, usage(5, 1), {}, 100);
+    const duplicate = messageEvent(1, 1, usage(5, 1), {}, 100);
+    const retry = messageEvent(1, 1, usage(5, 1), {}, 101);
+    expect(foldDshUsage(a + duplicate)).toMatchObject({ inputTokens: 5, turns: 1 });
+    expect(foldDshUsage(a + duplicate + retry)).toMatchObject({ inputTokens: 10, turns: 2 });
+  });
+
+  it('does not carry the previous turn into a latest turn that ended without a call', () => {
+    const json =
+      event('turn/start', { turn: 1 }, 1) +
+      messageEvent(1, 1, usage(7, 2), {}, 2) +
+      event('turn/end', { turn: 1, reason: { kind: 'stop' } }, 3) +
+      event('turn/start', { turn: 2 }, 4) +
+      event('turn/end', { turn: 2, reason: { kind: 'error', failure: { code: 'boom' } } }, 5);
+    const folded = foldDshUsage(json)!;
+    expect(folded.nativeTurns).toBe(2);
+    expect(folded.turns).toBe(1);
+    expect(folded.latest).toEqual({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 });
+
+    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
+    writeFileSync(path, zlib.zstdCompressSync(Buffer.from(json)));
+    const query = { cliId: 'dsh' as const, sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' };
+    expect(getSessionUsageSnapshot(query).turnTokens).toBeNull();
+  });
+
   it('reads concatenated frames into the real footer usage snapshot and refreshes after a write', () => {
     const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
     const first = zlib.zstdCompressSync(Buffer.from(row(1, 1, 9, 2, 11)));
@@ -32,7 +86,8 @@ describe('DSH usage', () => {
     const query = { cliId: 'dsh' as const, sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' };
     expect(getSessionUsageSnapshot(query).tokens).toMatchObject({ in: 20, out: 2, cacheReadTokens: 11 });
     writeFileSync(path, Buffer.concat([first, zlib.zstdCompressSync(Buffer.from(row(2, 1, 10, 3, 12, 4)))]));
-    expect(getSessionUsageSnapshot(query)).toMatchObject({ context: null, tokens: { in: 46, out: 5, cacheReadTokens: 23, cacheCreateTokens: 4 }, turnTokens: { in: 26, out: 3 } });
+    // Shared "this turn" convention: input + cache creation, excluding cache reads.
+    expect(getSessionUsageSnapshot(query)).toMatchObject({ context: null, tokens: { in: 46, out: 5, cacheReadTokens: 23, cacheCreateTokens: 4 }, turnTokens: { in: 14, out: 3 } });
     const card = buildReplyCardFooter({ locale: 'en', usage: getSessionUsageSnapshot(query),
       presentation: { footerPreferences: { replyFooterUsage: true, replyFooterTokens: true, replyFooterTemplate: '{tokens} · {cacheHit}' } } });
     expect(card?.content).toContain('Cache hit');
@@ -40,14 +95,15 @@ describe('DSH usage', () => {
     expect(readDshUsage('session-other', query.cwd, { DSH_HOME: home })).toBeNull();
     expect(readDshUsage('../session-test', query.cwd, { DSH_HOME: home })).toBeNull();
   });
+
   it('renders the latest call input against its matching window, not the cumulative usage', () => {
     const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
-    const event = (type: string, data: object) => JSON.stringify({ type, data }) + '\n';
-    const sample = (step: number, model = 'flash') => event('assistant/message', {
+    const eventLine = (type: string, data: object) => JSON.stringify({ type, data }) + '\n';
+    const sample = (step: number, model = 'flash') => eventLine('assistant/message', {
       turn: 1, step, message: { source: { model } },
       usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 4000, cacheWriteTokens: 500 },
     });
-    const initial = event('request/context', { model: 'flash', contextWindow: 10000 }) + sample(1) + sample(2);
+    const initial = eventLine('request/context', { model: 'flash', contextWindow: 10000 }) + sample(1) + sample(2);
     writeFileSync(path, zlib.zstdCompressSync(Buffer.from(initial)));
     const usage = getSessionUsageSnapshot({ cliId: 'dsh', sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' });
     expect(usage).toMatchObject({ context: { usedTokens: 5500, windowTokens: 10000, percentUsed: 55 }, tokens: { in: 11000 } });
@@ -57,9 +113,32 @@ describe('DSH usage', () => {
     expect(footer?.content?.toLowerCase()).toContain('high');
     expect(footer?.content).toContain('55%');
     expect(foldDshUsage(initial + sample(3, 'other'))?.context).toEqual({ usedTokens: 5500 });
-    expect(foldDshUsage(initial + event('model/selection', { model: 'other' }))?.context).toBeUndefined();
-    expect(foldDshUsage(initial + event('compaction/prune', {}))?.context).toBeUndefined();
+    expect(foldDshUsage(initial + eventLine('model/selection', { model: 'other' }))?.context).toBeUndefined();
+    expect(foldDshUsage(initial + eventLine('compaction/prune', {}))?.context).toBeUndefined();
   });
+
+  it('keeps reading the same native session after /cd moved the cwd to another directory', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-cd-')); paths.push(home);
+    const oldCwd = '/srv/old-project';
+    const dir = join(home, 'sessions', dshProjectKey(oldCwd), id); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(row(1, 1, 7, 2))));
+    // New cwd key has no log; exact-id index must still find the immutable creation-cwd log.
+    expect(readDshUsage(id, '/srv/new-project', { DSH_HOME: home })).toMatchObject({ inputTokens: 7, outputTokens: 2 });
+  });
+
+  it('does not let an empty lexical-cwd shadow file block the canonical realpath candidate', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-symlink-')); paths.push(home);
+    const realCwd = join(home, 'real-project'); mkdirSync(realCwd, { recursive: true });
+    const linkCwd = join(home, 'link-project'); symlinkSync(realCwd, linkCwd);
+    // Valid log under the canonical (realpath) project key.
+    const canonDir = join(home, 'sessions', dshProjectKey(realCwd), id); mkdirSync(canonDir, { recursive: true });
+    writeFileSync(join(canonDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(row(1, 1, 3, 2))));
+    // Empty shadow under the lexical symlink-path project key.
+    const lexDir = join(home, 'sessions', dshProjectKey(linkCwd), id); mkdirSync(lexDir, { recursive: true });
+    writeFileSync(join(lexDir, 'session.v4.jsonl.zstd'), Buffer.alloc(0));
+    expect(readDshUsage(id, linkCwd, { DSH_HOME: home })).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+  });
+
   it('ignores a broken frame and does not follow a symlink to another session', () => {
     const { home, path } = store();
     writeFileSync(path, 'not compressed');
