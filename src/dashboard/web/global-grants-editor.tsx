@@ -38,6 +38,8 @@ export function GlobalGrantsEditor(props: {
 }) {
   const { larkAppId, tr } = props;
   const [items, setItems] = useState<GlobalTalkGrantItem[] | null>(null);
+  // null = 无错误；'stale-daemon' = 旧 daemon 无此接口（按空名单兼容）；其它 = 可重试故障。
+  const [loadError, setLoadError] = useState<null | 'daemon' | 'failed'>(null);
   const [draft, setDraft] = useState('');
   const [quotaOption, setQuotaOption] = useState<string>('unlimited');
   const [durationOption, setDurationOption] = useState<string>('permanent');
@@ -45,27 +47,44 @@ export function GlobalGrantsEditor(props: {
   const [active, setActive] = useState(false);
   const seqRef = useRef(0);
 
-  async function refresh(seq: number): Promise<void> {
+  async function refresh(seq: number): Promise<boolean> {
     try {
       const res = await sendJson('GET', `/api/bots/${encodeURIComponent(larkAppId)}/grants/global`);
-      if (seq !== seqRef.current) return;
+      if (seq !== seqRef.current) return false;
       if (res.ok && Array.isArray(res.body?.items)) {
         setItems(res.body.items as GlobalTalkGrantItem[]);
-      } else {
-        setItems([]);
-        toast(`${tr('globalGrants.loadFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
+        setLoadError(null);
+        return true;
       }
+      // 404 = 旧 daemon 没有该路由：兼容为空名单，不报错；其它状态保留未知态并给重试。
+      if (res.status === 404) {
+        setItems([]);
+        setLoadError('daemon');
+        return true;
+      }
+      setLoadError('failed');
+      toast(`${tr('globalGrants.loadFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
+      return false;
     } catch (err) {
-      if (seq !== seqRef.current) return;
-      setItems([]);
+      if (seq !== seqRef.current) return false;
+      setLoadError('failed');
       toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+      return false;
     }
+  }
+
+  function retryLoad(): void {
+    const seq = ++seqRef.current;
+    setItems(null);
+    setLoadError(null);
+    void refresh(seq);
   }
 
   useEffect(() => {
     if (!active) return;
     const seq = ++seqRef.current;
     setItems(null);
+    setLoadError(null);
     void refresh(seq);
     return () => { seqRef.current++; };
   }, [active, larkAppId]);
@@ -92,13 +111,26 @@ export function GlobalGrantsEditor(props: {
           durationMs: durationOption,
         },
       );
+      const partial: string[] = !res.ok && Array.isArray(res.body?.partial)
+        ? res.body.partial.map((s: { subjectOpenId?: unknown }) => String(s.subjectOpenId ?? ''))
+        : [];
       if (res.ok && res.body?.ok) {
         setDraft('');
         const seq = ++seqRef.current;
         await refresh(seq);
         toast(tr('grantAdmin.grantGlobalOk', { count: parts.length }), { kind: 'success' });
+      } else if (partial.length > 0) {
+        // 部分主体已持久化：清空输入并刷新权威名单，明确告知部分成功（避免管理员误以为全失败而重复授权）。
+        setDraft('');
+        const seq = ++seqRef.current;
+        await refresh(seq);
+        toast(tr('globalGrants.partialSuccess', { count: partial.length }), { kind: 'warning' });
       } else if (res.body?.error === 'receiver_cannot_be_subject') {
         toast(tr('grantAdmin.selfNotGrantable'), { kind: 'warning' });
+      } else if (res.body?.error === 'anchor_required') {
+        toast(tr('grantAdmin.anchorRequired'), { kind: 'warning' });
+      } else if (res.body?.error === 'would_open_bot') {
+        toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
       } else {
         toast(`${tr('grantAdmin.grantFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
       }
@@ -142,11 +174,31 @@ export function GlobalGrantsEditor(props: {
       <details data-global-grants-toggle onToggle={ev => setActive(ev.currentTarget.open)}>
         <summary><h3 className="bd-section-title">{tr('globalGrants.sectionTitle')}</h3></summary>
         <p><small>{tr('globalGrants.sectionHelp')}</small></p>
-        {active && items === null ? (
+        {active && items === null && loadError === 'failed' ? (
+          <div className="hint-warn" data-global-grants-load-error>
+            <p>{tr('globalGrants.loadFailed')}</p>
+            <button type="button" data-action="global-grants-retry" onClick={retryLoad}>
+              {tr('globalGrants.retry')}
+            </button>
+          </div>
+        ) : active && items === null ? (
           <p className="empty">{tr('globalGrants.loading')}</p>
         ) : active && items !== null ? (
           <>
-            {items.length === 0 ? <p className="empty">{tr('globalGrants.empty')}</p> : (
+            {loadError === 'failed' ? (
+              <p className="hint-warn" data-global-grants-stale-warning>
+                {tr('globalGrants.loadFailed')}
+                {' '}
+                <button type="button" className="btn-link" data-action="global-grants-retry" onClick={retryLoad}>
+                  {tr('globalGrants.retry')}
+                </button>
+              </p>
+            ) : null}
+            {items.length === 0 ? (
+              <p className="empty">
+                {loadError === 'daemon' ? tr('grantAdmin.globalDaemonTooOld') : tr('globalGrants.empty')}
+              </p>
+            ) : (
               <ul className="bd-blocked-list" data-global-grants-list>
                 {items.map(item => (
                   <li key={item.openId} data-global-grant-entry={item.openId}>

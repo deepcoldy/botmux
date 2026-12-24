@@ -132,14 +132,16 @@ export async function removeGlobalGrant(
   try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const qk = globalQuotaKey(openId);
   const r = await mutateBotEntryAndGrantState<{ removed: boolean } | { guard: 'would_open_bot' }>(larkAppId, (entry, tx) => {
-    // bots.json 后端最新名单在 entry；SQLite 后端授权字段已迁出 entry，用内存已提交名单。
-    const currentGlobal: string[] = Array.isArray(entry.globalGrants)
-      ? entry.globalGrants
-      : (getBot(larkAppId).config.globalGrants ?? []);
+    // 所有锚点必须来自同一份锁内/事务内快照：配置锚点读本次 RMW 的最新 entry，
+    // global 名单读事务内 tx（SQLite 下授权字段已迁出 bots.json entry）。绝不能把
+    // 最新 entry 的一个字段搭配可能滞后的 getBot().config 内存值，否则跨写者交错会误放。
+    const currentGlobal = tx.globalList();
     if (currentGlobal.includes(openId)) {
       const remainingGlobal = currentGlobal.filter(id => id !== openId);
-      const candidate = { ...getBot(larkAppId).config, globalGrants: remainingGlobal };
-      if (!botHasConfiguredAllowlist({ config: candidate })) {
+      // entry 是本次 RMW 读到的完整最新配置行；展开后只覆盖 globalGrants，
+      // 使候选配置与提交后内存回放的闸判定同一份锁内快照。
+      const snapshotConfig = { ...entry, globalGrants: remainingGlobal };
+      if (!botHasConfiguredAllowlist({ config: snapshotConfig })) {
         return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
       }
     }

@@ -6,7 +6,7 @@
  * only `globalGrants` (+ its `global:<openId>` quota and expiry records):
  * it never touches `allowedUsers`, `allowedChatGroups`, or operate permissions.
  */
-import { getBot, getBotOpenId } from '../bot-registry.js';
+import { getBot, getBotOpenId, getOwnerOpenId } from '../bot-registry.js';
 import { isGrantDurationOption, MAX_GRANT_QUOTA } from './grant-policy.js';
 import {
   addGlobalGrant,
@@ -81,6 +81,12 @@ type RevokeMutationResult =
 export interface GlobalTalkGrantDeps {
   now(): number;
   getReceiverBotOpenId(larkAppId: string): string | undefined;
+  /**
+   * 是否存在「非 globalGrant」的持久限制态锚点（resolved owner / allowedUsers /
+   * allowedChatGroups / p2pOpen）。新写入的定时 globalGrant 不能成为唯一锚点，
+   * 否则它到期/额度耗尽被自动回收后 bot 会回退到空名单 open。
+   */
+  hasDurableAnchor(larkAppId: string): boolean;
   addGlobalGrant(
     larkAppId: string,
     openId: string,
@@ -97,6 +103,18 @@ export const MAX_GLOBAL_TALK_GRANT_SUBJECTS = 50;
 const defaultDeps: GlobalTalkGrantDeps = {
   now: () => Date.now(),
   getReceiverBotOpenId: getBotOpenId,
+  hasDurableAnchor: (larkAppId) => {
+    try {
+      const config = getBot(larkAppId).config;
+      return (config.allowedUsers?.length ?? 0) > 0
+        || (config.allowedChatGroups?.length ?? 0) > 0
+        || !!config.ownerOpenId
+        || config.p2pOpen === true
+        || !!getOwnerOpenId(larkAppId);
+    } catch {
+      return false;
+    }
+  },
   addGlobalGrant,
   removeGlobalGrant,
   listActiveGlobalGrants: (larkAppId, now) => {
@@ -220,6 +238,16 @@ export async function applyGlobalTalkGrantRequest(
         'receiver_cannot_be_subject',
         'A bot cannot grant global talk access to itself',
         { invalidSubjectOpenIds: [selfOpenId] },
+      );
+    }
+    // 新写入的 globalGrant 不能成为唯一锚点：它带有效期/额度，到期或耗尽被自动回收后
+    // 若没有其他持久锚点，bot 会回退空名单 open。要求先有 resolved owner 或其他
+    // 持久限制态（与 exact-chat grant 的 owner 前置同思路）。
+    if (!resolved.hasDurableAnchor(input.receiverLarkAppId)) {
+      return failure(
+        409,
+        'anchor_required',
+        'Add an owner/admin or another persistent access list before creating a global grant; otherwise it could reopen the bot when the grant expires',
       );
     }
   }

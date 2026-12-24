@@ -30,6 +30,7 @@ function makeGrantFixture() {
   const deps: GlobalTalkGrantDeps = {
     now: () => now,
     getReceiverBotOpenId: () => 'ou_self_bot',
+    hasDurableAnchor: () => true,
     addGlobalGrant: async (_appId, openId, quota, expiresAt) => {
       const created = !store.has(openId);
       store.set(openId, {
@@ -344,6 +345,87 @@ describe('MemberAccessSection global talk grant workflow', () => {
     expect(renderer.root.findByProps({ 'data-member-row': 'ou_u2' }).findAllByProps({ 'data-action': 'row-revoke-global' }))
       .toHaveLength(0);
   });
+
+  it('P2-4 member drawer shows a retryable global-load error instead of hiding grants as empty', async () => {
+    let globalGets = 0;
+    globalThis.fetch = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target.endsWith('/members-display')) return jsonResponse(200, { members: MEMBERS });
+      if (target.endsWith('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+      if (target.endsWith('/grants/chat')) return jsonResponse(200, { ok: true, subjects: [] });
+      if (target.endsWith('/grants/global')) {
+        globalGets += 1;
+        if (globalGets === 1) return jsonResponse(500, { ok: false, error: 'storage_down' });
+        return jsonResponse(200, { ok: true, items: [{ openId: 'ou_u1' }] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(MemberAccessSection, { chat: CHAT, members: IN_CHAT, tr }));
+    });
+    await settle();
+
+    expect(renderer.root.findAllByProps({ 'data-global-load-error': true })).toHaveLength(1);
+    // 故障时不把已有/未知全局授权伪装成空：重试入口存在。
+    expect(renderer.root.findAllByProps({ 'data-action': 'global-retry' })).toHaveLength(1);
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'global-retry' }).props.onClick();
+    });
+    await settle();
+    expect(renderer.root.findAllByProps({ 'data-global-load-error': true })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' }).findAllByProps({ 'data-action': 'row-revoke-global' }))
+      .toHaveLength(1);
+  });
+
+  it('P2-3 member drawer applies partial successes and keeps failed subjects selected', async () => {
+    const globalItems: GlobalTalkGrantItem[] = [];
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (target.endsWith('/members-display')) return jsonResponse(200, { members: MEMBERS });
+      if (target.endsWith('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+      if (target.endsWith('/grants/chat')) return jsonResponse(200, { ok: true, subjects: [] });
+      if (target.endsWith('/grants/global') && method === 'GET') return jsonResponse(200, { ok: true, items: globalItems });
+      if (target.endsWith('/grants/global') && method === 'POST' && body.operation === 'grant') {
+        globalItems.push({ openId: 'ou_u1' });
+        return jsonResponse(500, { ok: false, error: 'partial', partial: [{ subjectOpenId: 'ou_u1' }] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(MemberAccessSection, { chat: CHAT, members: IN_CHAT, tr }));
+    });
+    await settle();
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'scope-select' }).props.onChange({ currentTarget: { value: 'global' } });
+    });
+    for (const id of ['ou_u1', 'ou_u2']) {
+      await act(async () => {
+        renderer.root.findAllByProps({ 'data-action': 'member-select' })
+          .find((c: any) => c.props.value === id)!
+          .props.onChange({ currentTarget: { checked: true } });
+      });
+    }
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'grant-selected' }).props.onClick();
+    });
+    await settle();
+
+    expect(toast).toHaveBeenCalledWith('globalGrants.partialSuccess', expect.objectContaining({ kind: 'warning' }));
+    // 成功的 ou_u1 出现全局撤销按钮；失败的 ou_u2 仍保持勾选。
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' }).findAllByProps({ 'data-action': 'row-revoke-global' }))
+      .toHaveLength(1);
+    const bobCheckbox = renderer.root.findAllByProps({ 'data-action': 'member-select' })
+      .find((c: any) => c.props.value === 'ou_u2');
+    expect(bobCheckbox.props.checked).toBe(true);
+  });
 });
 
 describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {
@@ -434,5 +516,73 @@ describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {
 
     expect(renderer.root.findAllByProps({ 'data-global-grant-entry': 'ou_new_user' })).toHaveLength(0);
     expect(toast).toHaveBeenCalledWith('grantAdmin.revokeGlobalOk', expect.objectContaining({ kind: 'success' }));
+  });
+
+  it('P2-4 shows a retryable error state when GET fails instead of pretending the list is empty', async () => {
+    let getCalls = 0;
+    globalThis.fetch = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target.endsWith('/grants/global') ) {
+        getCalls += 1;
+        if (getCalls === 1) return jsonResponse(500, { ok: false, error: 'storage_down' });
+        return jsonResponse(200, { ok: true, items: [{ openId: 'ou_recovered' }] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(React.createElement(GlobalGrantsEditor, { larkAppId: 'cli_a', tr })); });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-global-grants-toggle': true })
+        .props.onToggle({ currentTarget: { open: true } });
+    });
+    await settle();
+
+    // 首次 500：展示错误+重试，而不是「暂无授权」空名单。
+    expect(renderer.root.findAllByProps({ 'data-global-grants-load-error': true })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ className: 'empty' })).toHaveLength(0);
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'global-grants-retry' }).props.onClick();
+    });
+    await settle();
+    expect(renderer.root.findAllByProps({ 'data-global-grant-entry': 'ou_recovered' })).toHaveLength(1);
+  });
+
+  it('P2-3 surfaces partial success and refreshes authoritative entries', async () => {
+    let items: GlobalTalkGrantItem[] = [];
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (target.endsWith('/grants/global') && method === 'GET') {
+        return jsonResponse(200, { ok: true, items });
+      }
+      if (target.endsWith('/grants/global') && method === 'POST' && body.operation === 'grant') {
+        // 第一主体已落库，第二主体失败：服务返回 partial。
+        items = [{ openId: 'ou_ok' }];
+        return jsonResponse(500, { ok: false, error: 'partial', partial: [{ subjectOpenId: 'ou_ok' }] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(React.createElement(GlobalGrantsEditor, { larkAppId: 'cli_a', tr })); });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-global-grants-toggle': true })
+        .props.onToggle({ currentTarget: { open: true } });
+    });
+    await settle();
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'global-grant-input' })
+        .props.onChange({ currentTarget: { value: 'ou_ok, ou_bad' } });
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'grant-global-submit' }).props.onClick();
+    });
+    await settle();
+
+    expect(toast).toHaveBeenCalledWith('globalGrants.partialSuccess', expect.objectContaining({ kind: 'warning' }));
+    expect(renderer.root.findAllByProps({ 'data-global-grant-entry': 'ou_ok' })).toHaveLength(1);
   });
 });

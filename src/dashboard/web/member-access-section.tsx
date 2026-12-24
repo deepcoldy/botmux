@@ -34,6 +34,8 @@ export function MemberAccessSection(props: {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [granted, setGranted] = useState<Set<string>>(() => new Set());
   const [globalGranted, setGlobalGranted] = useState<Set<string>>(() => new Set());
+  // null=正常；'daemon'=404 旧 daemon（按空兼容）；'failed'=临时故障（保留上次名单 + 重试）。
+  const [globalLoadError, setGlobalLoadError] = useState<null | 'daemon' | 'failed'>(null);
   const [blocked, setBlocked] = useState<BlockedState>({ raw: [], resolved: [] });
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -56,6 +58,7 @@ export function MemberAccessSection(props: {
       setDisplays(null);
       setGranted(new Set());
       setGlobalGranted(new Set());
+      setGlobalLoadError(null);
       setBlocked({ raw: [], resolved: [] });
       setSelected(new Set());
       return;
@@ -65,6 +68,7 @@ export function MemberAccessSection(props: {
     setLoadError(false);
     setGranted(new Set());
     setGlobalGranted(new Set());
+    setGlobalLoadError(null);
     setBlocked({ raw: [], resolved: [] });
     setSelected(new Set());
     setSearch('');
@@ -85,7 +89,16 @@ export function MemberAccessSection(props: {
         ]);
         if (seq !== seqRef.current) return;
         setGranted(active);
-        setGlobalGranted(activeGlobal);
+        if (activeGlobal.ok) {
+          setGlobalGranted(activeGlobal.ids);
+          setGlobalLoadError(null);
+        } else if (activeGlobal.status === 404) {
+          setGlobalGranted(new Set());
+          setGlobalLoadError('daemon');
+        } else {
+          // 读取故障：保留上一次 globalGranted（首次为清空的 Set），提示可重试，不伪装成空名单。
+          setGlobalLoadError('failed');
+        }
       } catch {
         if (seq !== seqRef.current) return;
         setLoadError(true);
@@ -93,6 +106,19 @@ export function MemberAccessSection(props: {
     }
     return () => { seqRef.current++; };
   }, [appId, chat.chatId, loadAttempt]);
+
+  async function retryGlobalGrants(): Promise<void> {
+    if (!appId) return;
+    const result = await loadGlobalGranted(appId);
+    if (result.ok) {
+      setGlobalGranted(result.ids);
+      setGlobalLoadError(null);
+    } else if (result.status === 404) {
+      setGlobalLoadError('daemon');
+    } else {
+      setGlobalLoadError('failed');
+    }
+  }
 
   const blockedSet = useMemo(() => new Set(blocked.resolved), [blocked]);
 
@@ -156,12 +182,32 @@ export function MemberAccessSection(props: {
           toast(tr('grantAdmin.grantGlobalOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
           return;
         }
+        // 批量部分成功：partial 里是已持久化的主体。应用标记、取消其勾选并刷新权威名单，
+        // 失败主体保持选中，避免管理员误以为整批失败而重复授权。
+        const partialIds: string[] = Array.isArray(body.partial)
+          ? body.partial.map((s: any) => String(s.subjectOpenId ?? ''))
+          : [];
+        if (partialIds.length > 0) {
+          setGlobalGranted(cur => new Set([...cur, ...partialIds]));
+          unselect(partialIds);
+          void retryGlobalGrants();
+          toast(tr('globalGrants.partialSuccess', { count: partialIds.length }), { kind: 'warning' });
+          return;
+        }
         const invalid: string[] = Array.isArray(body.invalidSubjectOpenIds)
           ? body.invalidSubjectOpenIds.map((id: unknown) => String(id))
           : [];
         if (body.error === 'receiver_cannot_be_subject') {
           unselect(invalid);
           toast(tr('grantAdmin.selfNotGrantable'), { kind: 'warning' });
+          return;
+        }
+        if (body.error === 'anchor_required') {
+          toast(tr('grantAdmin.anchorRequired'), { kind: 'warning' });
+          return;
+        }
+        if (body.error === 'would_open_bot') {
+          toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
           return;
         }
         if (r.status === 404) {
@@ -395,6 +441,18 @@ export function MemberAccessSection(props: {
         />
         <p><small>{tr('grantAdmin.selected', { count: selected.size })}</small></p>
 
+        {globalLoadError === 'failed' ? (
+          <p className="hint-warn" data-global-load-error>
+            {tr('globalGrants.loadFailed')}
+            {' '}
+            <button type="button" className="btn-link" data-action="global-retry" onClick={() => void retryGlobalGrants()}>
+              {tr('globalGrants.retry')}
+            </button>
+          </p>
+        ) : globalLoadError === 'daemon' ? (
+          <p className="hint-warn" data-global-load-daemon>{tr('grantAdmin.globalDaemonTooOld')}</p>
+        ) : null}
+
         {(['users', 'bots'] as const).map(group => {
           const rows = filtered[group];
           return (
@@ -600,18 +658,26 @@ async function readbackGranted(
   return active;
 }
 
-async function loadGlobalGranted(appId: string): Promise<Set<string>> {
+type GlobalLoadResult =
+  | { ok: true; ids: Set<string> }
+  | { ok: false; status: number };
+
+async function loadGlobalGranted(appId: string): Promise<GlobalLoadResult> {
   try {
     const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, { method: 'GET' });
-    if (!r.ok) return new Set();
+    if (r.status === 404) return { ok: false, status: 404 };
+    if (!r.ok) return { ok: false, status: r.status };
     const body = await r.json().catch(() => ({}));
-    if (!body?.ok || !Array.isArray(body.items)) return new Set();
-    return new Set(
-      body.items
-        .map((item: any) => (typeof item?.openId === 'string' ? item.openId : ''))
-        .filter(Boolean),
-    );
+    if (!body?.ok || !Array.isArray(body.items)) return { ok: false, status: r.status };
+    return {
+      ok: true,
+      ids: new Set(
+        body.items
+          .map((item: any) => (typeof item?.openId === 'string' ? item.openId : ''))
+          .filter(Boolean),
+      ),
+    };
   } catch {
-    return new Set();
+    return { ok: false, status: 0 };
   }
 }
