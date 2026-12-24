@@ -27,7 +27,7 @@ import {
   type AppSlashCommandSpec,
   type RemoteAppSlashCommand,
 } from '../src/im/lark/app-slash-commands.js';
-import { COMMANDS, commandCliIdMatches } from '../src/core/command-schema.js';
+import { COMMANDS, NATIVE_MENU_PRE_ROUTING_COMMANDS, commandCliIdMatches } from '../src/core/command-schema.js';
 import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
 import { createCliAdapterSync, ALL_CLI_IDS } from '../src/adapters/cli/registry.js';
 
@@ -40,23 +40,49 @@ function spec(command: string, zh: string): AppSlashCommandSpec {
 }
 
 describe('native Lark slash-command catalog', () => {
-  it('derives the candidate list from command-schema (names + aliases), not a hand-written set', () => {
+  it('derives the candidate list from command-schema (names + aliases + curated pre-routing), not a hand-written set', () => {
     const names = buildAppSlashCommandCatalog().map(command => command.command);
-    // Every visible global schema command and alias is a candidate…
-    const expected = COMMANDS
-      .filter(spec => !spec.cliId && !spec.claimWithoutSessionOnly && spec.help.length > 0)
-      .flatMap(spec => [spec.name, ...(spec.aliases ?? [])])
-      .map(name => name.slice(1));
+    // Every visible global schema command, alias, and curated pre-routing command is a candidate…
+    const expected = [
+      ...COMMANDS
+        .filter(spec => !spec.cliId && !spec.claimWithoutSessionOnly && spec.help.length > 0)
+        .flatMap(spec => [spec.name, ...(spec.aliases ?? [])]),
+      ...NATIVE_MENU_PRE_ROUTING_COMMANDS.map(spec => spec.name),
+    ].map(name => name.slice(1));
     expect(names).toEqual(expected);
     // claimWithoutSessionOnly 元命令（/resume：无会话回收、有会话透传 CLI）与
     // GLOBAL_COMMANDS/DAEMON_COMMANDS 同口径排除，不进应用级面板。
     expect(names).not.toContain('resume');
-    // …which is exactly DAEMON_COMMANDS minus help-hidden entries (/cli).
+    // …which is exactly DAEMON_COMMANDS minus help-hidden entries (/cli), plus curated pre-routing commands.
     const hidden = new Set(COMMANDS.filter(spec => spec.help.length === 0).flatMap(spec => [spec.name, ...(spec.aliases ?? [])]));
-    expect(new Set(names)).toEqual(new Set([...DAEMON_COMMANDS].filter(name => !hidden.has(name)).map(name => name.slice(1))));
+    const preRouting = NATIVE_MENU_PRE_ROUTING_COMMANDS.map(spec => spec.name.slice(1));
+    expect(new Set(names)).toEqual(new Set([
+      ...[...DAEMON_COMMANDS].filter(name => !hidden.has(name)).map(name => name.slice(1)),
+      ...preRouting,
+    ]));
     expect(names).not.toContain('cli');
     expect(new Set(names).size).toBe(names.length);
     expect(names.length).toBeLessThanOrEqual(APP_SLASH_COMMAND_LIMIT);
+  });
+
+  it('exposes high-frequency pre-routing commands (/grant, /revoke, /summary, /reply-mode, /mention-mode) with bilingual descriptions', () => {
+    const zhCatalog = buildAppSlashCommandCatalog({ locale: 'zh' });
+    const enCatalog = buildAppSlashCommandCatalog({ locale: 'en' });
+    for (const cmd of ['grant', 'revoke', 'summary', 'reply-mode', 'mention-mode'] as const) {
+      const zhEntry = zhCatalog.find(c => c.command === cmd);
+      const enEntry = enCatalog.find(c => c.command === cmd);
+      expect(zhEntry, cmd).toBeDefined();
+      expect(zhEntry?.source, cmd).toBe('botmux');
+      expect(zhEntry?.description.default_value, cmd).toBe(zhEntry?.description.i18n?.zh_cn);
+      expect(zhEntry?.description.i18n?.zh_cn?.length, cmd).toBeGreaterThan(0);
+      expect(zhEntry?.description.i18n?.en_us?.length, cmd).toBeGreaterThan(0);
+      expect(enEntry?.description.default_value, cmd).toBe(zhEntry?.description.i18n?.en_us);
+    }
+    // Plugin commands cannot shadow built-in pre-routing commands.
+    const withPlugin = buildAppSlashCommandCatalog({
+      pluginCommands: [{ name: '/grant', description: 'plugin shadow', pluginId: 'other' }],
+    });
+    expect(withPlugin.find(c => c.command === 'grant')?.description.default_value).not.toBe('plugin shadow');
   });
 
   it('never offers CLI passthrough commands as candidates until #839 declares per CLI x backend support', () => {
