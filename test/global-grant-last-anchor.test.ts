@@ -18,6 +18,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 import * as registry from '../src/bot-registry.js';
 import * as grantStateStore from '../src/services/grant-state-store.js';
 import * as grantStore from '../src/services/grant-store.js';
+import { grantStateDbPath } from '../src/services/grant-state-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { applyGlobalTalkGrantRequest } from '../src/services/global-talk-grant.js';
 import { evaluateTalk, canOperate } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
@@ -226,6 +228,36 @@ describe.each(['bots-json', 'sqlite'] as const)('last globalGrants anchor fail-c
     expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
     expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
     expect(evaluateTalk('cli_probe', 'oc_x', 'ou_a').allowed).toBe(true);
+  });
+
+  it('rejects when a disk-only global member is not yet replayed into live memory', async () => {
+    // Kimi P2 (review 6496440015): the live candidate must derive globalGrants from
+    // live memory, not the transaction snapshot (which can contain a concurrent
+    // writer's disk-only ou_b). Otherwise deleting ou_a replays to an empty live set.
+    setupConfig({ allowedUsers: [], globalGrants: ['ou_a'] });
+    await resetAndLoad(kind);
+
+    if (kind === 'bots-json') {
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: 'cli_probe', larkAppSecret: 's', cliId: 'claude-code',
+        allowedUsers: [], globalGrants: ['ou_a', 'ou_b'],
+      }], null, 2), 'utf-8');
+    } else {
+      const db = openDatabaseSyncOrThrow(grantStateDbPath(dataDir));
+      try {
+        db.prepare('INSERT OR IGNORE INTO grant_global_members (app_id, open_id, created_at) VALUES (?, ?, ?)')
+          .run('cli_probe', 'ou_b', Date.now());
+      } finally {
+        db.close();
+      }
+    }
+    // Live memory still only knows ou_a (the disk-only ou_b was never replayed).
+    expect(getBot('cli_probe').config.globalGrants).toEqual(['ou_a']);
+
+    const res = await grantStore.removeGlobalGrant('cli_probe', 'ou_a');
+    expect(res).toMatchObject({ ok: false, reason: 'would_open_bot' });
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
   });
 
   it('expires a timed global grant normally when a resolved admin anchor remains', async () => {

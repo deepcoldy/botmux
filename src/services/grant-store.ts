@@ -72,10 +72,12 @@ function removeGlobalGrantTx(
       p2pOpen: entry.p2pOpen,
       globalGrants: remainingGlobal,
     };
-    // 本进程 live 快照：另一写者可能已把锚点落盘但尚未回放进内存。若只过磁盘判定，
-    // 本操作 replay 后 live 进程会短暂（甚至持续到 reload）处于空名单 open。两侧任一
-    // 会 open 都 fail-closed 拒绝；待对方内存同步后重试即可放行。
-    const liveCandidate = { ...getBot(larkAppId).config, globalGrants: remainingGlobal };
+    // 本进程 live 快照：另一写者可能已把锚点（含新的 globalGrants 成员）落盘但尚未
+    // 回放进内存。live 的 global 名单必须独立从 live config 删除目标，不能复用事务
+    // remainingGlobal——否则 disk-only 的新成员会被误当成 live 锚点（Kimi P2 6496440015）。
+    const liveConfig = getBot(larkAppId).config;
+    const liveGlobal = Array.isArray(liveConfig.globalGrants) ? liveConfig.globalGrants : [];
+    const liveCandidate = { ...liveConfig, globalGrants: liveGlobal.filter(id => id !== openId) };
     if (!botHasConfiguredAllowlist({ config: diskCandidate })
       || !botHasConfiguredAllowlist({ config: liveCandidate })) {
       return { removed: false, changed: false, wouldOpenBot: true };
