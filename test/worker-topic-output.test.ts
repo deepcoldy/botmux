@@ -829,7 +829,7 @@ describe('worker final-output topic transport', () => {
     expect(lookup?.status === 'ready' && lookup.result.source.messageId).toBe('om_turn_old');
     expect(lookup?.status === 'ready' && lookup.result.output).toEqual({ status: 'empty' });
   });
-  describe('replyCardFinalAsNewMessage on the automatic answer', () => {
+  describe('replyCardFinalAsNewMessageAfterMs on the automatic answer', () => {
     const target = { mode: 'thread' as const, rootMessageId: 'om_source' };
     const turn = 'om_turn_old';
     const store = () => new TurnReplyCardStore(config.session.dataDir);
@@ -837,7 +837,7 @@ describe('worker final-output topic transport', () => {
     const update = (event: Parameters<typeof updateTurnReplyCard>[2]) => updateTurnReplyCard(ds, turn, event,
       (body, type, uuid) => sessionReply('oc_source', body, type, APP, turn, { uuid, sourceSessionId: ds.session.sessionId, replyTarget: target }));
     const showCard = async (option: boolean) => {
-      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessage: option });
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: option ? 0 : undefined });
       mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_card' } });
       await update({ kind: 'start' });
       expect(store().read(key())?.messageId).toBe('om_card');
@@ -872,7 +872,7 @@ describe('worker final-output topic transport', () => {
       if (card === 'shown') await showCard(true);
       else {
         // The card POST may have landed, but its message id never came back.
-        registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessage: true });
+        registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0 });
         mocks.reply.mockRejectedValue(new Error('socket hang up'));
         await update({ kind: 'start' }).catch(() => {});
         expect(store().read(key())).toMatchObject({ pendingCreate: expect.anything() });
@@ -987,7 +987,7 @@ describe('worker final-output topic transport', () => {
     });
 
     it('does not send again when the model sent the answer and the card id never came back', async () => {
-      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessage: true });
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0 });
       mocks.reply.mockRejectedValue(new Error('socket hang up'));
       await update({ kind: 'start' }).catch(() => {});
       expect(store().read(key())?.messageId).toBeUndefined();
@@ -1011,7 +1011,7 @@ describe('worker final-output topic transport', () => {
     });
 
     it('answers on a card that was not sent yet, and a replay adds nothing', async () => {
-      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessage: true });
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0 });
       const answer = (await final(target)).messageId;
       expect(store().read(key())).toMatchObject({ messageId: answer, finalDelivered: true, finalText: 'answer' });
       expect(mocks.reply).toHaveBeenCalledOnce();
@@ -1072,6 +1072,77 @@ describe('worker final-output topic transport', () => {
       expect(await final(target)).toMatchObject({ owned: true, messageId: 'om_card' });
       expect(mocks.reply).not.toHaveBeenCalled();
       expect(store().read(key())).not.toHaveProperty('externalFinalMessageId');
+    });
+
+    describe('with a wait', () => {
+      const waitMs = 300_000;
+      const askedAgo = (ms: number, k: object = key()) => {
+        const path = join(store().directory, `${store().id(k as ReturnType<typeof key>)}.json`);
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), createdAtMs: Date.now() - ms }));
+      };
+      const configure = () => registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: waitMs });
+
+      it.each([
+        { waited: waitMs - 60_000, apart: false },
+        { waited: waitMs + 1, apart: true },
+      ])('decides by how long the question has waited ($waited ms)', async ({ waited, apart }) => {
+        await showCard(false);
+        configure();
+        askedAgo(waited);
+        expect((await final(target)).messageId).toBe(apart ? 'om_sent' : 'om_card');
+        expect(mocks.reply).toHaveBeenCalledTimes(apart ? 1 : 0);
+        await update({ kind: 'terminal', phase: 'completed' });
+        const record = store().read(key())!;
+        if (apart) expect(record).toMatchObject({ phase: 'completed', externalFinal: true, answerApart: true });
+        else expect(record).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: 'answer' });
+      });
+
+      it('keeps the answer on the card when the wait passes only between two delivery attempts', async () => {
+        await showCard(false);
+        configure();
+        askedAgo(waitMs - 60_000);
+        mocks.patch.mockRejectedValueOnce(new Error('socket hang up')).mockImplementationOnce(async () => {
+          askedAgo(waitMs + 1);
+          throw new Error('socket hang up');
+        });
+        expect((await final(target)).messageId).toBe('om_card');
+        expect(mocks.reply).not.toHaveBeenCalled();
+      });
+
+      it('sends the answer once as a new message when the card is past its edit window', async () => {
+        await showCard(false);
+        configure();
+        mocks.patch.mockResolvedValue({ code: 230031, msg: 'message is expired for update' });
+        expect((await final(target)).messageId).toBe('om_sent');
+        expect(mocks.reply).toHaveBeenCalledOnce();
+        expect(JSON.stringify(mocks.reply.mock.calls[0][0])).toContain('answer');
+        expect(store().read(key())).toMatchObject({ externalFinal: true, externalFinalMessageId: 'om_sent' });
+        await update({ kind: 'terminal', phase: 'completed' }).catch(() => {});
+        expect(await final(target)).toEqual({ owned: true, messageId: 'om_sent' });
+        expect(mocks.reply).toHaveBeenCalledOnce();
+      }, 30_000);
+
+      it('falls back to one plain-text message when the card content is refused', async () => {
+        await showCard(false);
+        configure();
+        mocks.patch.mockResolvedValueOnce({ code: 230099, msg: 'Failed to create card content' });
+        expect((await final(target)).messageId).toBe('om_sent');
+        expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['text']);
+        expect(store().read(key())).toMatchObject({ externalFinal: true });
+        expect(store().read(key())?.finalCard).toBeUndefined();
+      });
+
+      it('counts from the question, not from a later dispatch retry with its own record', async () => {
+        await showCard(false);
+        configure();
+        askedAgo(waitMs + 1);
+        const retry = { ...key(), dispatchAttempt: 2 };
+        await store().prepare(retry, { mode: 'unified', chatId: ds.chatId, rootId: 'oc_source' });
+        expect(store().answerOverdue(retry, waitMs)).toBe(true);
+        expect(store().answerOverdue({ ...key(), turnId: 'om_turn_next' }, waitMs)).toBe(false);
+        askedAgo(0);
+        expect(store().answerOverdue(retry, waitMs)).toBe(false);
+      });
     });
 
     it('keeps a failure notice on the card', async () => {

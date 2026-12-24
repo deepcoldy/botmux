@@ -2771,12 +2771,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
   settledReplyCardRecallDelayMs?: number;
   /**
-   * Unified reply cards: send the answer as its own message instead of editing it
-   * into the card already on screen, because Feishu does not notify for card edits.
-   * The card then stays behind as a short receipt with the collapsed activity.
-   * Default off.
+   * Unified reply cards: once a turn has run this long since its question, send the
+   * answer as its own message instead of editing it into the card already on screen,
+   * because Feishu does not notify for card edits. The card then stays behind as a
+   * short receipt with the collapsed activity. 0 always does; unset (default) never.
    */
-  replyCardFinalAsNewMessage?: boolean;
+  replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -6054,7 +6054,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
-      replyCardFinalAsNewMessage: entry.replyCardFinalAsNewMessage === true ? true : undefined,
+      replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,

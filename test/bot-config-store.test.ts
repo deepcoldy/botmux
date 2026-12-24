@@ -2289,17 +2289,20 @@ describe('bot-config store', () => {
     expect(registry.loadBotConfigs()[0].codexAppProgress).toBeUndefined();
   });
 
-  it('replyCardFinalAsNewMessage is off unless set, and off removes the key', async () => {
-    const { registry, store } = await loaded({ replyCardFinalAsNewMessage: 'yes' });
-    const spec = store.findConfigField('replyCardFinalAsNewMessage')!;
-    expect(registry.getBot('app_default').config.replyCardFinalAsNewMessage).toBeUndefined();
-    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
-    expect(readConfig().replyCardFinalAsNewMessage).toBe(true);
-    expect(registry.getBot('app_default').config.replyCardFinalAsNewMessage).toBe(true);
-    expect(registry.loadBotConfigs()[0].replyCardFinalAsNewMessage).toBe(true);
-    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
-    expect(readConfig().replyCardFinalAsNewMessage).toBeUndefined();
-    expect(registry.getBot('app_default').config.replyCardFinalAsNewMessage).toBeUndefined();
+  it('replyCardFinalAsNewMessageAfterMs is off unless set, keeps 0 as always, and unset removes the key', async () => {
+    const { registry, store } = await loaded({ replyCardFinalAsNewMessageAfterMs: true });
+    const spec = store.findConfigField('replyCardFinalAsNewMessageAfterMs')!;
+    const live = () => registry.getBot('app_default').config.replyCardFinalAsNewMessageAfterMs;
+    expect(live()).toBeUndefined();
+    for (const value of [0, 300_000]) {
+      expect((await store.applyConfigField('app_default', spec, value)).ok).toBe(true);
+      expect(readConfig().replyCardFinalAsNewMessageAfterMs).toBe(value);
+      expect(live()).toBe(value);
+      expect(registry.loadBotConfigs()[0].replyCardFinalAsNewMessageAfterMs).toBe(value);
+    }
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('replyCardFinalAsNewMessageAfterMs');
+    expect(live()).toBeUndefined();
   });
 
   it('defaultOn boolean (replyCardShowTools): inverted persistence — only explicit false is written', async () => {

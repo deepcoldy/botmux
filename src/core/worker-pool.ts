@@ -49694,28 +49694,32 @@ function deliverFinalOutput(
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
             ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
-      const { replyCardFinalAsNewMessage } = getBot(ds.larkAppId).config;
+      const { replyCardFinalAsNewMessageAfterMs } = getBot(ds.larkAppId).config;
+      const answerMayGoApart = replyCardFinalAsNewMessageAfterMs !== undefined
+        && !managedReceiver && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
+        && replyCardModeFor(ds, msg.turnId) !== 'legacy';
       let answerApart = false;
       let answeredMessageId: string | undefined;
-      if (replyCardFinalAsNewMessage && !managedReceiver && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
-        && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+      if (answerMayGoApart) {
         try {
-          const record = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
-          answerApart = replyCardAnswerGoesApart({ replyCardFinalAsNewMessage }, record);
+          const store = new TurnReplyCardStore(config.session.dataDir);
+          const key = replyCardKey(ds, msg.turnId, msg.dispatchAttempt);
+          const record = store.read(key);
+          const overdue = store.answerOverdue(key, replyCardFinalAsNewMessageAfterMs);
+          answerApart = replyCardAnswerGoesApart(overdue, record);
           // The answer is already out as its own message (often the model's own send):
           // neither send it again nor edit it into the card.
           // Receipts stay on that message; without its id, the card stands in, and a card
           // whose own id is unknown leaves the send ledger.
-          const priorMessageId = record?.externalFinal
-            ? record.externalFinalMessageId ?? record.messageId
-              ?? new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
-                larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
-              })?.messageId
-            : undefined;
-          if (answerApart && priorMessageId) {
+          const priorMessageId = record?.externalFinalMessageId ?? (answerApart && record?.externalFinal
+            ? record.messageId ?? new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+              larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            })?.messageId
+            : undefined);
+          if (priorMessageId) {
             answerApart = false;
             answeredMessageId = priorMessageId;
-          } else answerApart = replyCardAnswerGoesApart({ replyCardFinalAsNewMessage }, record, cardJson);
+          } else answerApart = replyCardAnswerGoesApart(overdue, record, cardJson);
         } catch (error) {
           // The answer may be out already; if not, the card update below reports this itself.
           logger.warn(`[${t}] reply-card record: ${error instanceof Error ? error.message : String(error)}`);
@@ -49825,6 +49829,16 @@ function deliverFinalOutput(
                 ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
                 owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
                 ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
+              .catch(async error => {
+                // A card past Feishu's edit window refuses every later PATCH: send the answer apart.
+                if (!answerMayGoApart || !(error instanceof MessageUpdateExpiredError)) throw error;
+                const released = await new TurnReplyCardStore(config.session.dataDir)
+                  .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: false });
+                if (!released.updated) throw error;
+                finalPublication = undefined;
+                answerApart = true;
+                return undefined;
+              })
             : undefined;
           // Unified cards persist their own image downgrade. Managed VC replies
           // retain their audited payload; only legacy replies use this fallback.
@@ -49848,7 +49862,7 @@ function deliverFinalOutput(
           }
           assertProtectedFinalOpen();
           assertFinalStillNeeded();
-          const fromUnifiedCard = willTryUnifiedReply && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+          const fromUnifiedCard = willTryUnifiedReply && !answerApart && replyCardModeFor(ds, msg.turnId) !== 'legacy';
           let unifiedRecord: ReturnType<TurnReplyCardStore['read']> | undefined;
           if (fromUnifiedCard) {
             try {

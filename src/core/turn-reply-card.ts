@@ -912,9 +912,14 @@ export async function repaintAnsweredReplyCard(
 export async function closeReplyCardForSeparateAnswer(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number }, answerMessageId: string, owns: () => boolean,
 ): Promise<void> {
-  const marked = await new TurnReplyCardStore(config.session.dataDir)
-    .noteExternalFinal(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, true, answerMessageId);
-  if (marked) await repaintAnsweredReplyCard(ds, msg, owns);
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  const key = replyCardKey(ds, msg.turnId, msg.dispatchAttempt);
+  if (!await store.noteExternalFinal(key, ds.chatId, true, answerMessageId)) return;
+  const record = store.read(key);
+  if (!record?.messageId || !replyCardIsTerminal(record)) return;
+  await updateTurnReplyCard(ds, msg.turnId, { kind: 'recover', finalDelivery: 'external' },
+    async () => { throw new Error('Only an existing reply card may become a receipt'); },
+    { dispatchAttempt: msg.dispatchAttempt, owns, settledEarlier: true });
 }
 
 /** UI retirement never asserts native task failure or changes task settlement. */

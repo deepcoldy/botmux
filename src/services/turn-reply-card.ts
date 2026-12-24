@@ -73,7 +73,7 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** This turn's final went out as a separate message in the same chat (for
    * example to notify others), so a completed turn needs no summary card. */
   externalFinal?: boolean;
-  /** That separate message is this bot's policy (`replyCardFinalAsNewMessage`), so
+  /** That separate message is this bot's policy (`replyCardFinalAsNewMessageAfterMs`), so
    * the card is only a receipt: earlier progress stays in the collapsed activity. */
   answerApart?: boolean;
   /** The automatic answer sent apart. A replayed final keeps its receipts on this
@@ -239,15 +239,16 @@ export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'star
   return record.startedAtMs ?? record.createdAtMs;
 }
 
-/** Editing a card notifies nobody. With `replyCardFinalAsNewMessage` an answer
- * therefore skips a card that is already on screen; a card not sent yet is itself
- * a new message, and one that already holds the answer keeps it. Feishu refuses an
- * answer `card` above its size limit, so that one takes the card's attachment route,
- * and the attachment is a new message too. */
+/** Editing a card notifies nobody. Once a turn has run for
+ * `replyCardFinalAsNewMessageAfterMs` its answer therefore skips a card that is
+ * already on screen; a card not sent yet is itself a new message, and one that
+ * already holds the answer keeps it. Feishu refuses an answer `card` above its size
+ * limit, so that one takes the card's attachment route, and the attachment is a new
+ * message too. */
 export function replyCardAnswerGoesApart(
-  config: { replyCardFinalAsNewMessage?: boolean }, record: TurnReplyCardRecord | undefined, card?: string,
+  overdue: boolean, record: TurnReplyCardRecord | undefined, card?: string,
 ): boolean {
-  return config.replyCardFinalAsNewMessage === true && !!record && !record.withdrawn
+  return overdue && !!record && !record.withdrawn
     && (!!record.messageId || !!record.pendingCreate) && !record.finalCard
     && (card === undefined || turnReplyCardRequestBytes(card, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES);
 }
@@ -336,6 +337,17 @@ export class TurnReplyCardStore {
       throw new Error('Invalid reply-card record');
     }
     return withoutRuntimeAskOwners(record);
+  }
+
+  /** Whether this turn's question has waited `afterMs` (0: always, unset: never).
+   * The wait starts when the question was admitted, which is persisted: a restart
+   * does not reset it. A dispatch retry gets its own, later record, so the record
+   * made at admission decides. */
+  answerOverdue(key: TurnReplyCardKey, afterMs: number | undefined): boolean {
+    if (afterMs === undefined) return false;
+    const askedAtMs = [this.read(key), this.read({ ...key, dispatchAttempt: undefined })]
+      .flatMap(record => record ? [record.createdAtMs] : []);
+    return askedAtMs.length > 0 && Date.now() - Math.min(...askedAtMs) >= afterMs;
   }
 
   private write(key: TurnReplyCardKey, record: TurnReplyCardRecord): void {
@@ -453,7 +465,7 @@ export class TurnReplyCardStore {
   async noteRejectedFinalDeliveredExternally(
     key: TurnReplyCardKey,
     chatId: string,
-    options: { delivered?: boolean } = {},
+    options: { delivered?: boolean; /** Whose answer was refused. */ source?: 'explicit' | 'bridge' } = {},
   ): Promise<{ updated: boolean; hadMessageId: boolean; terminal: boolean }> {
     if (!this.read(key)) return { updated: false, hadMessageId: false, terminal: false };
     return withFileLock(this.path(key), async () => {
@@ -461,7 +473,7 @@ export class TurnReplyCardStore {
       if (!record || record.chatId !== chatId || record.finalDelivered || record.withdrawn) {
         return { updated: false, hadMessageId: !!record?.messageId, terminal: !!record && replyCardIsTerminal(record) };
       }
-      if (record.finalSource && record.finalSource !== 'bridge') {
+      if (record.finalSource && record.finalSource !== (options.source ?? 'bridge')) {
         return { updated: false, hadMessageId: !!record.messageId, terminal: replyCardIsTerminal(record) };
       }
       delete record.finalCard;

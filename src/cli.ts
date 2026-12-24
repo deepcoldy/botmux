@@ -7981,13 +7981,13 @@ async function noteTurnFinalOutsideReplyCard(
   chatId: string, reachesTurn: boolean,
 ): Promise<boolean> {
   if (!reachesTurn) return false;
+  const store = new TurnReplyCardStore(resolveDataDir());
   let answerApart = false;
   try {
     const { getBot } = await import('./bot-registry.js');
-    answerApart = getBot(key.larkAppId).config.replyCardFinalAsNewMessage === true;
+    answerApart = store.answerOverdue(key, getBot(key.larkAppId).config.replyCardFinalAsNewMessageAfterMs);
   } catch { /* an early replay runs before bots are loaded; the plain mark is enough */ }
   try {
-    const store = new TurnReplyCardStore(resolveDataDir());
     if (!await store.noteExternalFinal(key, chatId, answerApart)) return false;
     const record = store.read(key);
     return !!record?.messageId && !!record.publishPending && replyCardIsTerminal(record);
@@ -19059,8 +19059,9 @@ async function cmdSend(
       const turnRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
       const standaloneCard = responseKind === undefined ? replyCardJson
         : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
-      const replyRecord = effectiveResponseKind === 'final' && replyCardAnswerGoesApart(getBot(appId).config, turnRecord, standaloneCard)
-        ? undefined : turnRecord;
+      const answerApart = effectiveResponseKind === 'final' && !!replyKey && replyCardAnswerGoesApart(
+        replyStore.answerOverdue(replyKey, getBot(appId).config.replyCardFinalAsNewMessageAfterMs), turnRecord, standaloneCard);
+      const replyRecord = answerApart ? undefined : turnRecord;
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
         // 本轮卡片（上一次 send 建的）只有在可证明仍落在本会话自己的话题时，才登记为
@@ -19082,8 +19083,9 @@ async function cmdSend(
         let unifiedContentPublished = false;
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
+        let refusedByCard = false;
         const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
-          delivered = await replyStore.update(replyKey, effectiveResponseKind === 'final'
+          const updateCard = () => replyStore.update(replyKey, effectiveResponseKind === 'final'
             ? { kind: 'final', text, card: replyCardJson, source: 'explicit',
                 ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
                 // Durable owner evidence for crash-recovery attribution (R26 P2-2).
@@ -19156,6 +19158,21 @@ async function cmdSend(
               return dispatchAfterOriginGate(JSON.stringify({ file_key: fileKey }), 'file', uuid);
             },
           });
+          try {
+            delivered = await updateCard();
+          } catch (error) {
+            // Feishu refuses this PATCH for good. With the option on, the answer
+            // leaves the card and goes out alone instead of failing the send.
+            const { isLarkCardContentRejectionForTextFallback } = await import('./im/lark/card-text-fallback.js');
+            if (effectiveResponseKind !== 'final' || !replyRecord.messageId
+              || getBot(appId).config.replyCardFinalAsNewMessageAfterMs === undefined
+              || !(error instanceof MessageUpdateExpiredError || isLarkCardContentRejectionForTextFallback(error))
+              || !(await replyStore.noteRejectedFinalDeliveredExternally(replyKey, targetChatId, { delivered: false, source: 'explicit' })).updated) throw error;
+            refusedByCard = true;
+            replyCardDeliveredTarget = createdReplyTarget;
+            return dispatchPrimaryUnlocked(standaloneCard, 'interactive', undefined,
+              completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid);
+          }
           // An existing card is PATCHed where it already lives. Never invent
           // that destination from the host turn: daemon-created and historical
           // records may predate deliveredTarget. Unknown means fail closed and
@@ -19167,12 +19184,12 @@ async function cmdSend(
             undeliveredProgressHint = '进度已记录到本轮：执行过程由原生思考区展示，进度会随最终答复卡一并归档。中间进度继续按默认方式发送即可；完成后再用 botmux send --response-kind final 发送完整答复。';
           }
           return delivered.messageId ?? '';
-        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', true), legacyTurnRequestIdentity);
+        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', !refusedByCard), legacyTurnRequestIdentity);
         if (replyDelivery.replayed) {
           turnPrimaryReplayed = true;
           turnPrimaryReplayedSentAtMs ??= replyDelivery.sentAtMs;
         }
-        unifiedReplyUsed = true;
+        unifiedReplyUsed = !refusedByCard;
         if (!replyDelivery.messageId) {
           if (!codexAppReply) console.error(undeliveredProgressHint);
           console.log(JSON.stringify({ success: true, accepted: true, delivered: false, sessionId: sid, turnId: currentTurnId }));

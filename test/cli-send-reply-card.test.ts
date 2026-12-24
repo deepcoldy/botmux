@@ -558,20 +558,23 @@ describe('real CLI send into a running reply card', () => {
   }, 60_000);
 
   it.each([
-    { option: true, shown: true, apart: true },
-    { option: false, shown: true, apart: false },
+    { after: 0, shown: true, apart: true },
+    { after: undefined, shown: true, apart: false },
+    // Asked 10 minutes ago.
+    { after: 300_000, shown: true, apart: true },
+    { after: 3_600_000, shown: true, apart: false },
     // Nothing on screen yet: the answer card itself is the new message.
-    { option: true, shown: false, apart: false },
+    { after: 0, shown: false, apart: false },
     // Too big for one card: the attachment route of the card itself.
-    { option: true, shown: true, apart: false, answer: '长'.repeat(20_000) },
-  ])('sends the final apart only when asked to and a card is already on screen ($option/$shown)', async ({ option, shown, apart, answer = 'The answer' }) => {
+    { after: 0, shown: true, apart: false, answer: '长'.repeat(20_000) },
+  ])('sends the final apart only when the question has waited long enough and a card is already on screen ($after/$shown)', async ({ after, shown, apart, answer = 'The answer' }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-final-apart-'));
     const dataDir = join(root, 'data');
     try {
       mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
       writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
-        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessage: option,
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: after,
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
@@ -583,6 +586,8 @@ describe('real CLI send into a running reply card', () => {
         beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
         render: record => buildTurnReplyCard(record, presentation),
       });
+      const recordPath = join(store.directory, `${store.id(key)}.json`);
+      writeFileSync(recordPath, JSON.stringify({ ...store.read(key), createdAtMs: Date.now() - 600_000 }));
       const send = (kind: string, text: string) => runCaptureCli(['send', '--no-mention', '--response-kind', kind, text], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -612,6 +617,58 @@ describe('real CLI send into a running reply card', () => {
         expect(record).toMatchObject({ finalDelivered: true, finalText: answer });
         expect(record.externalFinal).toBeUndefined();
       }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 150_000);
+
+  it.each([
+    { after: 3_600_000, refused: 230031 },
+    { after: 3_600_000, refused: 230099 },
+    // Not a verdict on this card: the send still fails, and may be retried.
+    { after: 3_600_000, refused: 230002 },
+    { after: undefined, refused: 230031 },
+  ])('sends the final apart when Feishu refuses its card update for good ($after/$refused)', async ({ after, refused }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-refused-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: after,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      const send = () => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_TEST_REFUSE_PATCH_CODE: String(refused) },
+        timeout: 60_000,
+      });
+      const messages = (result: Awaited<ReturnType<typeof send>>) => String(result.stdout).split('\n')
+        .filter(line => line.startsWith('CAPTURE_REPLY=')).map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)).method);
+      const result = await send();
+      if (after === undefined || refused === 230002) {
+        expect(result.status).toBe(1);
+        expect(messages(result)).not.toContain('POST');
+        return;
+      }
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(messages(result)).toEqual(['PATCH', 'POST']);
+      const record = store.read(key)!;
+      expect(record).toMatchObject({ messageId: 'om_shown', externalFinal: true });
+      expect(record.finalCard).toBeUndefined();
+      // The same send again reuses the message that went out.
+      const again = await send();
+      expect(again.status, String(again.stderr)).toBe(0);
+      expect(messages(again)).toEqual([]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 150_000);
 

@@ -116,7 +116,9 @@ let providerFileUploadSequence = 0;
   } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
-    data = { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
+    const refusedPatch = method === 'PATCH' && Number(process.env.BOTMUX_TEST_REFUSE_PATCH_CODE);
+    data = refusedPatch ? { code: refusedPatch, msg: 'patch refused by test' }
+      : { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
       ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
   } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
