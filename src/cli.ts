@@ -14937,8 +14937,13 @@ async function cmdSend(
   } : undefined;
   /** The caller chose the destination itself, even if it names this very topic. Markers
    * record the choice as `detoured_send`, which keeps this send from settling queued
-   * follow-ups; whether it answered here is `reachesTurnConversation`. */
-  const routeOverridden = !!sendTopLevel || !!overrideChatId || !!sendInto || (originSessionId ?? sid) !== sid;
+   * follow-ups; whether it answered here is `reachesTurnConversation`.
+   * `--reply-origin` is an explicit route choice too: it expands below into
+   * --chat-id/--into, but this const is frozen before that expansion, so the flag
+   * must count here directly or the marker is mislabelled current_session_send and
+   * the followed-thread dedup fires a duplicate fallback (PR #6113 P2). */
+  const routeOverridden = !!sendTopLevel || !!overrideChatId || !!sendInto || !!replyOrigin
+    || (originSessionId ?? sid) !== sid;
   const recordCatchupFinalMarker = (
     key: TurnSendLedgerKey,
     final: NonNullable<TurnSendLedgerRecord['final']>,

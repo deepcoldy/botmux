@@ -8,6 +8,7 @@ import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { parseSendInvocation } from '../src/cli/send-invocation.js';
 import { validateRelayRequest } from '../src/adapters/backend/sandbox.js';
 import { buildBotWorkerEnv } from '../src/core/env-policy.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const replyCaptureFixture = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
@@ -69,11 +70,26 @@ function runCapturedSend(
       .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
     const receiptLine = stdoutLines.find(line => line.startsWith('{'));
     const receipt = receiptLine ? JSON.parse(receiptLine) as Record<string, unknown> : undefined;
+    let ledgerMarker: { deliveryKind?: string; targetChatId?: string; targetRootMessageId?: string } | undefined;
+    try {
+      const record = new TurnSendLedger(dataDir).read({
+        larkAppId: 'cli_test',
+        sessionId: 'sid_capture',
+        turnId,
+      });
+      const marker = record?.final?.marker as
+        | { deliveryKind?: string; targetChatId?: string; targetRootMessageId?: string }
+        | undefined;
+      if (marker) ledgerMarker = marker;
+    } catch {
+      ledgerMarker = undefined;
+    }
     return {
       status: result.status,
       stderr: String(result.stderr),
       requests,
       receipt,
+      ledgerMarker,
     };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -184,6 +200,44 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       targetRootMessageId: 'om_external_topic',
     });
   }, 40_000);
+
+  it('classifies --reply-origin marker as detoured_send so the followed-thread dedup recognizes the answer', () => {
+    // Regression (Kimi P2 on a2a5237): routeOverridden was frozen before
+    // --reply-origin expanded into --chat-id/--into, so the ledger marker was
+    // written current_session_send and worker-pool's followed-thread final
+    // guard did not recognize the explicit reply -> a duplicate fallback send.
+    const sameChat = runCapturedSend(
+      ['--reply-origin', '--response-kind', 'final', '回来源话题'],
+      sessionWithOrigin(sameChatOrigin),
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+    );
+    expect(sameChat.status, sameChat.stderr).toBe(0);
+    expect(sameChat.ledgerMarker?.deliveryKind).toBe('detoured_send');
+    expect(sameChat.ledgerMarker?.targetChatId).toBe('oc_test');
+    expect(sameChat.ledgerMarker?.targetRootMessageId).toBe('om_followed_report');
+
+    const crossChat = runCapturedSend(
+      ['--reply-origin', '--response-kind', 'final', '跨群回来源'],
+      sessionWithOrigin(crossChatOrigin),
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+    );
+    expect(crossChat.status, crossChat.stderr).toBe(0);
+    expect(crossChat.ledgerMarker?.deliveryKind).toBe('detoured_send');
+    expect(crossChat.ledgerMarker?.targetChatId).toBe('oc_external_group');
+    expect(crossChat.ledgerMarker?.targetRootMessageId).toBe('om_external_topic');
+
+    // --to-session deliberately lands in the owning session conversation, so
+    // it stays current_session_send and must not be claimed as a followed reply.
+    const toSession = runCapturedSend(
+      ['--to-session', '--response-kind', 'final', '--no-mention', '发回原会话'],
+      sessionWithOrigin(sameChatOrigin),
+    );
+    expect(toSession.status, toSession.stderr).toBe(0);
+    expect(toSession.ledgerMarker?.deliveryKind).toBe('current_session_send');
+    expect(toSession.ledgerMarker?.targetRootMessageId).toBe('om_root');
+  }, 60_000);
 
   it('allows --reply-origin --response-kind final even when final feedback policy is enabled on the bot', () => {
     const res = runCapturedSend(
