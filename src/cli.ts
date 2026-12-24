@@ -5005,7 +5005,21 @@ function warnIfLegacyBotmuxAlive(): void {
 async function cmdLogs(): Promise<void> {
   warnIfLegacyBotmuxAlive();
   const args = process.argv.slice(3);
-  const lines = argValue(args, '--lines') || '50';
+  const linesFlags = args.filter(arg => arg === '--lines' || arg.startsWith('--lines='));
+  let lines = '50';
+  if (linesFlags.length > 1) {
+    console.error('❌ 请只提供一个 --lines <正整数> 参数。');
+    process.exit(1);
+  }
+  if (linesFlags.length === 1) {
+    const rawLines = argValue(args, '--lines');
+    const missing = flagPresentButValueMissing(args, '--lines');
+    if (missing || !rawLines || !/^[1-9]\d*$/.test(rawLines) || !Number.isSafeInteger(Number(rawLines))) {
+      console.error(`❌ --lines 需要一个正整数（例如 --lines 100），当前值无效: ${rawLines || '(缺失)'}`);
+      process.exit(1);
+    }
+    lines = rawLines;
+  }
   const follow = !args.includes('--no-follow'); // default: stream like pm2 logs
 
   const wantDashboard = args.includes('--dashboard');
@@ -5296,11 +5310,10 @@ async function cmdStatus(): Promise<void> {
   if (restartHint) console.log(restartHint);
   await printTmuxStatusAdvice();
   if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
-  warnIfLegacyBotmuxAlive();
   // The pm2 read-only projection print is gone: the fleet-state table above IS
   // the authoritative status now (supervisor-owned), so there is no second
-  // registry to reconcile against. Legacy pm2 still gets surfaced by
-  // warnIfLegacyBotmuxAlive above, which is what a pre-migration host needs.
+  // registry to reconcile against. Legacy pm2 still gets surfaced once by the
+  // warnIfLegacyBotmuxAlive() call near the top of cmdStatus (in non-JSON mode).
 }
 
 /** tmux below the recommended version, or upgraded but the botmux server

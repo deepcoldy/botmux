@@ -420,6 +420,40 @@ describe('botmux status --json', () => {
     expect(parsed.ok).toBe(false);
     expect(parsed.reason).toBe('unreadable_fleet_state');
   }, 30_000);
+
+  it('prints the legacy pm2 migration warning only once in non-JSON status and surfaces legacyPm2Alive in --json', async () => {
+    const { configDir, env } = createHermeticHome();
+    mkdirSync(join(configDir, 'pm2'), { recursive: true });
+    writeFileSync(join(configDir, 'pm2', 'pm2.pid'), String(process.pid));
+    writeFileSync(join(configDir, 'fleet-state.json'), JSON.stringify({
+      supervisorPid: process.pid,
+      supervisorStartedAt: '2026-12-20T00:00:00.000Z',
+      procs: [
+        {
+          name: 'botmux-main',
+          appId: APP_ID,
+          pid: process.pid,
+          status: 'online',
+          restarts: 0,
+          lastExitCode: null,
+          startedAt: '2026-12-20T00:00:01.000Z',
+        },
+      ],
+    }));
+
+    const textRes = await runCli(env, ['status']);
+    expect(textRes.status, textRes.stderr).toBe(0);
+    const warningMatches = textRes.stderr.match(/检测到旧版 pm2 守护进程仍在运行/g) ?? [];
+    expect(warningMatches).toHaveLength(1);
+    expect(textRes.stdout).not.toContain('检测到旧版 pm2 守护进程仍在运行');
+
+    const jsonRes = await runCli(env, ['status', '--json']);
+    expect(jsonRes.status, jsonRes.stderr).toBe(0);
+    expect(jsonRes.stderr).not.toContain('检测到旧版 pm2 守护进程仍在运行');
+    const parsed = JSON.parse(jsonRes.stdout);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.legacyPm2Alive).toBe(true);
+  }, 30_000);
 });
 
 describe('botmux logs --dashboard / --supervisor / --maintenance', () => {
@@ -463,5 +497,38 @@ describe('botmux logs --dashboard / --supervisor / --maintenance', () => {
     const res = await runCli(env, ['logs', '--maintenance', '--no-follow']);
     expect(res.status).toBe(0);
     expect(res.stderr).toContain('maintenance-restart.log');
+  }, 30_000);
+
+  it('rejects missing, non-integer, non-positive, or duplicate --lines values instead of passing them to tail', async () => {
+    const { logDir, env } = createHermeticHome();
+    writeFileSync(join(logDir, 'maintenance-restart.log'), 'line-1\nline-2\nline-3\n');
+
+    const invalidCases: string[][] = [
+      ['logs', '--maintenance', '--lines', '--no-follow'],
+      ['logs', '--maintenance', '--no-follow', '--lines'],
+      ['logs', '--maintenance', '--no-follow', '--lines='],
+      ['logs', '--maintenance', '--no-follow', '--lines', '0'],
+      ['logs', '--maintenance', '--no-follow', '--lines=0'],
+      ['logs', '--maintenance', '--no-follow', '--lines', '-5'],
+      ['logs', '--maintenance', '--no-follow', '--lines=abc'],
+      ['logs', '--maintenance', '--no-follow', '--lines', '1.5'],
+      ['logs', '--maintenance', '--no-follow', '--lines', '5', '--lines=10'],
+    ];
+
+    for (const argv of invalidCases) {
+      const res = await runCli(env, argv);
+      expect(res.status, `argv=${argv.join(' ')} stdout=${res.stdout}`).toBe(1);
+      expect(res.stderr, `argv=${argv.join(' ')}`).toContain('--lines');
+      expect(res.stdout, `argv=${argv.join(' ')}`).toBe('');
+    }
+  }, 60_000);
+
+  it('accepts valid positive integer --lines N and tails the requested line count', async () => {
+    const { logDir, env } = createHermeticHome();
+    writeFileSync(join(logDir, 'maintenance-restart.log'), 'line-1\nline-2\nline-3\n');
+
+    const res = await runCli(env, ['logs', '--maintenance', '--no-follow', '--lines', '1']);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe('line-3');
   }, 30_000);
 });
