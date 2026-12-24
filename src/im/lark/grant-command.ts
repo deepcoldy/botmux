@@ -529,8 +529,35 @@ export async function tryHandleGrantCommand(
         }
         continue;
       }
-      const scope = `${r.removed.chat ? t('cmd.revoke.scope_chat', undefined, loc) : ''}${r.removed.globalTalk ? t('cmd.revoke.scope_global_talk', undefined, loc) : ''}${r.removed.global ? t('cmd.revoke.scope_global', undefined, loc) : ''}`.trim()
+      // 会话群里群主的实际授权来自来源 DM 的 chatGrant 或 globalGrant；
+      // evaluateSessionGroupTalk 会实时复查来源 DM chatGrant（global 撤销后的兜底），
+      // 故两种 provenance 都要一并撤销来源 DM 那一条（只动群主本人）。
+      const sg = getSessionGroup(chatId);
+      let sourceChatRemoved = false;
+      let sourceErrorReason: string | undefined;
+      if ((sg?.originReason === 'chatGrant' || sg?.originReason === 'globalGrant')
+        && sg.originChatId && sg.originChatId !== chatId
+        && sg.ownerOpenId === tgt.openId) {
+        const src = await revokeGrant(larkAppId, sg.originChatId, tgt.openId);
+        if (src.ok) {
+          sourceChatRemoved = src.removed.chat;
+        } else {
+          sourceErrorReason = src.reason;
+          logger.warn(`[grant:${larkAppId}] source chat grant revoke failed chat=${sg.originChatId} ${tgt.openId} reason=${src.reason}`);
+        }
+      }
+      const scope = `${r.removed.chat ? t('cmd.revoke.scope_chat', undefined, loc) : ''}${sourceChatRemoved ? t('cmd.revoke.scope_source_chat', undefined, loc) : ''}${r.removed.globalTalk ? t('cmd.revoke.scope_global_talk', undefined, loc) : ''}${r.removed.global ? t('cmd.revoke.scope_global', undefined, loc) : ''}`.trim()
         || t('cmd.revoke.scope_none', undefined, loc);
+      if (sourceErrorReason) {
+        // 来源撤销失败时不能只报当前群结果：来源授权残留会让群主继续在会话群发言。
+        const reasonText = sourceErrorReason === 'would_open_bot'
+          ? t('cmd.revoke.reason_would_open', undefined, loc)
+          : sourceErrorReason;
+        lines.push(targets.length === 1
+          ? t('cmd.revoke.source_failed', { name: tgt.name, scope, reason: reasonText }, loc)
+          : t('cmd.revoke.multi_source_failed', { name: tgt.name, scope, reason: reasonText }, loc));
+        continue;
+      }
       lines.push(targets.length === 1
         ? t('cmd.revoke.done', { name: tgt.name, scope }, loc)
         : t('cmd.revoke.multi_ok', { name: tgt.name, scope }, loc));

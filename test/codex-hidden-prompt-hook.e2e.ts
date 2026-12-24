@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import * as pty from '../src/utils/pty.js';
+import { hookEnvelopeFits } from '../src/core/hook-envelope-budget.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
 const HIDDEN = '<botmux_steward chat_id="oc_real_probe">hidden-only-steward-marker</botmux_steward>';
@@ -230,6 +231,41 @@ process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'User
         terminal.kill();
         await until(() => exited, () => 'PTY did not exit', 3_000);
       }
+      await new Promise<void>(resolve => provider.server.close(() => resolve()));
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('delivers the largest envelope the budget allows without cutting it', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-hook-limit-'));
+    const codexHome = join(directory, '.codex');
+    const workspace = join(directory, 'workspace');
+    mkdirSync(codexHome); mkdirSync(workspace);
+    const provider = await localProvider();
+    writeConfig(codexHome, workspace, provider.port);
+    // Grow until one more character is refused, so the case follows the budget.
+    let envelope = HIDDEN;
+    while (hookEnvelopeFits(`${envelope}字`, 'codex')) envelope += '字';
+    const hookScript = join(directory, 'user-prompt-hook.mjs');
+    writeFileSync(hookScript, `process.stdin.resume();
+process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: ${JSON.stringify(envelope)} } })));
+`);
+    writeFileSync(join(codexHome, 'hooks.json'), JSON.stringify({
+      hooks: { UserPromptSubmit: [{ matcher: '*', hooks: [{ type: 'command', command: `"${process.execPath}" "${hookScript}"`, timeout: 10 }] }] },
+    }));
+    const child = spawn(codexBin!, [
+      'exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', RAW,
+    ], { cwd: workspace, env: isolatedEnv(directory, codexHome), stdio: ['pipe', 'pipe', 'pipe'] });
+    let output = '';
+    child.stdout.on('data', chunk => { output += String(chunk); });
+    child.stderr.on('data', chunk => { output += String(chunk); });
+    child.stdin.end();
+    try {
+      await until(() => mainTurnBodies(provider.bodies).length > 0, () => output);
+      const delivered = messageText(mainTurnBodies(provider.bodies)[0].input);
+      expect(delivered.includes(envelope), `${Buffer.byteLength(envelope)} bytes were cut`).toBe(true);
+    } finally {
+      await stop(child);
       await new Promise<void>(resolve => provider.server.close(() => resolve()));
       rmSync(directory, { recursive: true, force: true });
     }
