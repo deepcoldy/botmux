@@ -1345,6 +1345,27 @@ describe('one reply card per turn', () => {
     expect(store.read(key)?.overflowMessageId).toBeUndefined();
   });
 
+  it('keeps final-patch uncertainty through a failed re-render and clears it only on delivery', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    vi.mocked(io.patch).mockRejectedValueOnce(new Error('provider ACK lost'));
+    await expect(store.update(key, finalEvent(), io)).rejects.toThrow('provider ACK lost');
+    expect(store.read(key)?.pendingPatch?.final).toBe(true);
+
+    // The next state revision invalidates the old body, then fails before it can
+    // install another pendingPatch. The historical uncertainty must survive.
+    await expect(store.update(key, finalEvent(), {
+      ...io, render: () => { throw new Error('render interrupted'); },
+    })).rejects.toThrow('render interrupted');
+    let saved = store.read(key)!;
+    expect(saved.pendingPatch).toBeUndefined();
+    expect(saved.finalPatchMayHaveCommitted).toBe(true);
+
+    await store.update(key, finalEvent(), io);
+    saved = store.read(key)!;
+    expect(saved.finalDelivered).toBe(true);
+    expect(saved.finalPatchMayHaveCommitted).toBeUndefined();
+  });
+
   it('does not set a refresh flag when externalFinal is marked before the terminal settles', async () => {
     await store.update(key, { kind: 'start' }, io);
     await store.noteExternalFinal(key, input.chatId);

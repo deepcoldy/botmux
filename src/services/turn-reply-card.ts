@@ -79,6 +79,14 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** The automatic answer sent apart. A replayed final keeps its receipts on this
    * message, not on the card. */
   externalFinalMessageId?: string;
+  /** SHA-256 of the answer text sent apart. A short-lived CLI may reuse the message
+   * only when its final text has the same hash; old records without it fail closed. */
+  externalFinalTextHash?: string;
+  /** Original receipt time used to rebuild a pruned turn-send ledger entry. */
+  externalFinalSentAtMs?: number;
+  /** For a CLI-apart final, SHA-256 of its complete canonical request identity.
+   * Daemon-apart records intentionally omit this and use a narrow default replay. */
+  externalFinalRequestHash?: string;
   chatId: string;
   rootId: string;
   phase: ReplyCardPhase;
@@ -129,6 +137,10 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
   pendingPatch?: { content: string; final: boolean; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
+  /** A final PATCH was superseded by a newer render while its provider result was
+   * unresolved. Unlike pendingPatch content, this historical uncertainty survives
+   * re-rendering and is cleared only by positive final-delivery evidence. */
+  finalPatchMayHaveCommitted?: true;
   /** A failed terminal PATCH can hold this turn's newest checklist even though its
    * pre-externalFinal receipt text is stale. Keep that body only as the checklist
    * source for the corrective re-render; never replay it verbatim. Cleared after
@@ -237,6 +249,12 @@ export function replyCardIsTerminal(record: Pick<TurnReplyCardRecord, 'phase'>):
 /** Task-progress boundary of this card's own turn; admission time until it starts. */
 export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'startedAtMs' | 'createdAtMs'>): number {
   return record.startedAtMs ?? record.createdAtMs;
+}
+
+/** Stable content proof for a short-lived sender and the daemon without storing
+ * another copy of the answer text. */
+export function replyCardFinalTextHash(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
 /** Editing a card notifies nobody. Once a turn has run for
@@ -426,7 +444,7 @@ export class TurnReplyCardStore {
    * produces identical text (an unresolved Ask makes externalFinal a no-op for
    * the body). Dropping it would let recover skip the PATCH and clear the
    * evidence, so preserve the intent as forceRepublish. */
-  async noteExternalFinal(key: TurnReplyCardKey, chatId: string, answerApart = false, messageId?: string): Promise<boolean> {
+  async noteExternalFinal(key: TurnReplyCardKey, chatId: string, answerApart = false, messageId?: string, answerText?: string, requestIdentity?: string): Promise<boolean> {
     if (!this.read(key)) return false;
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
@@ -434,7 +452,12 @@ export class TurnReplyCardStore {
       if (record.externalFinal) return true;
       record.externalFinal = true;
       if (answerApart) record.answerApart = true;
-      if (messageId) record.externalFinalMessageId = messageId;
+      if (messageId) {
+        record.externalFinalMessageId = messageId;
+        record.externalFinalSentAtMs = Date.now();
+        if (answerText !== undefined) record.externalFinalTextHash = replyCardFinalTextHash(answerText);
+        if (requestIdentity !== undefined) record.externalFinalRequestHash = replyCardFinalTextHash(requestIdentity);
+      }
       if (record.messageId && replyCardIsTerminal(record)) {
         if (record.pendingPatch && record.pendingPatch.content === record.lastCard) {
           record.forceRepublish = true;
@@ -585,6 +608,7 @@ export class TurnReplyCardStore {
           if (event.finalDelivery === 'external') record.externalFinal = true;
           if ((event.finalDelivery === 'card' || record.finalDelivered === true) && record.finalCard) {
             record.finalDelivered = true;
+            delete record.finalPatchMayHaveCommitted;
           }
           if (reconcilablePhase && (record.finalDelivered || record.externalFinal)) {
             record.phase = 'completed';
@@ -914,6 +938,9 @@ export class TurnReplyCardStore {
       if (record.externalFinal && record.pendingPatch) {
         record.taskProgressSourceCard = record.pendingPatch.content;
       }
+      // Keep the historical uncertainty when a newer render invalidates the body.
+      // A crash after this write must still fail closed even though pendingPatch is gone.
+      if (record.pendingPatch?.final) record.finalPatchMayHaveCommitted = true;
       // A pending payload belongs to the previous revision; never replay it
       // after newer state is persisted but rendering/attachment delivery fails.
       delete record.pendingPatch;
@@ -1098,6 +1125,7 @@ export class TurnReplyCardStore {
         delete record.recoveryHideFinal;
         if (record.finalCard && !(event.kind === 'terminal' && event.disconnected)) {
           record.finalDelivered = true;
+          delete record.finalPatchMayHaveCommitted;
           if (record.displayRetired && record.phase === 'ambiguous') {
             record.phase = 'completed';
             delete record.disconnected;
@@ -1156,7 +1184,10 @@ export class TurnReplyCardStore {
       const messageId = record.messageId!;
       const finishLocked = () => {
         // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。
-        if (record.pendingPatch?.final) record.finalDelivered = true;
+        if (record.pendingPatch?.final) {
+          record.finalDelivered = true;
+          delete record.finalPatchMayHaveCommitted;
+        }
         delete record.pendingPatch;
         delete record.taskProgressSourceCard;
         delete record.publishPending;
@@ -1235,6 +1266,7 @@ export class TurnReplyCardStore {
       }
       if (pending.final) {
         record.finalDelivered = true;
+        delete record.finalPatchMayHaveCommitted;
         if (record.displayRetired && record.phase === 'ambiguous') {
           record.phase = 'completed';
           delete record.disconnected;

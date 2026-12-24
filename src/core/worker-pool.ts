@@ -49833,7 +49833,9 @@ function deliverFinalOutput(
                 ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
               .catch(async error => {
                 // A card past Feishu's edit window refuses every later PATCH: send the answer apart.
-                if (!answerOnReplyCard || replyCardFinalAsNewMessageAfterMs === undefined || !(error instanceof MessageUpdateExpiredError)) throw error;
+                if (!answerOnReplyCard || replyCardFinalAsNewMessageAfterMs === undefined
+                  || hasPriorUncertainCardAttempt(error) || imageFallback.hadUncertainCardAttempt
+                  || !(error instanceof MessageUpdateExpiredError)) throw error;
                 const released = await new TurnReplyCardStore(config.session.dataDir)
                   .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: false, apart: true });
                 if (!released.updated) throw error;
@@ -49996,7 +49998,11 @@ function deliverFinalOutput(
       }
       // A replay repeats this: the first attempt may have died before the card was settled.
       if ((answerApart || answeredMessageId) && messageId) {
-        await closeReplyCardForSeparateAnswer(ds, msg, messageId, isStillOwned).catch(error => {
+        // A known/handoff replay proves the old message id, not that this
+        // invocation's transcript text is its content. Keep the original proof
+        // (or leave it absent and fail closed) instead of binding a new hash.
+        const answerText = knownFinalReceipt || handoff?.suppressed ? undefined : safeAssistantText;
+        await closeReplyCardForSeparateAnswer(ds, msg, messageId, answerText, isStillOwned).catch(error => {
           logger.warn(`[${t}] reply-card receipt: ${error instanceof Error ? error.message : String(error)}`);
         });
       }

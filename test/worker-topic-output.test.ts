@@ -2,6 +2,7 @@ import { durableLarkOutboxMessage, deliverDurableLarkOutbox } from '../src/servi
 import { sendMessage, replyMessage } from '../src/im/lark/client.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -856,7 +857,8 @@ describe('worker final-output topic transport', () => {
       expect(JSON.stringify(mocks.reply.mock.calls[0][0])).toContain('answer');
       if (order === 'before') await update({ kind: 'terminal', phase: 'completed' });
       const record = store().read(key())!;
-      expect(record).toMatchObject({ messageId: 'om_card', phase: 'completed', externalFinal: true, answerApart: true });
+      expect(record).toMatchObject({ messageId: 'om_card', phase: 'completed', externalFinal: true, answerApart: true,
+        externalFinalMessageId: 'om_sent', externalFinalTextHash: createHash('sha256').update('answer', 'utf8').digest('hex') });
       expect(record.publishPending).toBeUndefined();
       expect(record.finalCard).toBeUndefined();
       // No "missing answer" body on the receipt, and the answer itself was never edited into it.
@@ -895,6 +897,21 @@ describe('worker final-output topic transport', () => {
       expect(await feedback.findDeliveryByPlatformMessage('lark', APP, 'om_answer')).toBeTruthy();
       expect(await feedback.findDeliveryByPlatformMessage('lark', APP, 'om_card')).toBeFalsy();
       expect(store().read(key())?.finalCard).toBeUndefined();
+    });
+
+    it('does not bind the current transcript hash to a known final sent earlier', async () => {
+      await showCard(true);
+      const result = await new Promise(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: 'different transcript B', lastUuid: 'output-B',
+      }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { messageId: 'om_previous_A' }));
+      expect(result).toEqual({ owned: true, messageId: 'om_previous_A' });
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(store().read(key())).toMatchObject({
+        externalFinal: true, answerApart: true, externalFinalMessageId: 'om_previous_A',
+      });
+      expect(store().read(key())?.externalFinalTextHash).toBeUndefined();
     });
 
     it.each([true, false])('sends nothing more when the model already sent the answer (option %s)', async option => {
@@ -1132,6 +1149,94 @@ describe('worker final-output topic transport', () => {
         await update({ kind: 'terminal', phase: 'completed' }).catch(() => {});
         expect(await final(target)).toEqual({ owned: true, messageId: 'om_sent' });
         expect(mocks.reply).toHaveBeenCalledOnce();
+      }, 30_000);
+
+      it('keeps the final pending when an expired-card reply follows an uncertain PATCH', async () => {
+        await showCard(false);
+        configure();
+        let owned = true;
+        let patches = 0;
+        mocks.patch.mockImplementation(async () => {
+          patches++;
+          if (patches === 1) throw Object.assign(new Error('socket hang up after commit'), {
+            isAxiosError: true, name: 'AxiosError',
+          });
+          // Stop after the provider retry has classified the failure; the record
+          // itself must still prove that no apart release happened.
+          if (patches === 2) owned = false;
+          return { code: 230031, msg: 'message is expired for update' };
+        });
+        expect(await final(target, () => owned)).toEqual({ owned: false, messageId: undefined });
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(store().read(key())).toMatchObject({
+          finalText: 'answer', finalSource: 'bridge',
+          pendingPatch: { final: true }, publishPending: true,
+        });
+        expect(store().read(key())?.externalFinal).toBeUndefined();
+        expect(store().read(key())?.answerApart).toBeUndefined();
+
+        // A later invocation has no WeakSet/error history from the first one.
+        // Its persisted final PATCH must independently prevent the apart release.
+        owned = true;
+        patches = 0;
+        mocks.patch.mockImplementation(async () => {
+          patches++;
+          if (patches === 1) owned = false;
+          return { code: 230031, msg: 'message is expired for update' };
+        });
+        expect(await final(target, () => owned)).toEqual({ owned: false, messageId: undefined });
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(store().read(key())).toMatchObject({ finalText: 'answer', pendingPatch: { final: true } });
+        expect(store().read(key())?.answerApart).toBeUndefined();
+      }, 30_000);
+
+      it('rechecks durable final uncertainty when its pre-lock snapshot is stale', async () => {
+        await showCard(false);
+        configure();
+        const originalUpdate = TurnReplyCardStore.prototype.update;
+        let holdA = true;
+        let notifyA!: () => void;
+        let releaseA!: () => void;
+        const aAtGate = new Promise<void>(resolve => { notifyA = resolve; });
+        const aRelease = new Promise<void>(resolve => { releaseA = resolve; });
+        let owned = true;
+        TurnReplyCardStore.prototype.update = async function (k, event, transport) {
+          if (holdA && typeof event === 'object' && event.kind === 'final') {
+            holdA = false;
+            notifyA();
+            await aRelease;
+          }
+          return originalUpdate.call(this, k, event, transport);
+        };
+        try {
+          const pendingA = final(target, () => owned);
+          await aAtGate;
+          const card = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'answer' }] } });
+          await originalUpdate.call(store(), key(), {
+            kind: 'final', text: 'answer', card, source: 'bridge',
+          }, {
+            beforeEffect: () => {}, isWithdrawn: () => false,
+            send: async () => { throw new Error('unexpected create'); }, render: record => record.finalCard!,
+            patch: async () => { throw Object.assign(new Error('B committed but ACK was lost'), {
+              isAxiosError: true, name: 'AxiosError',
+            }); },
+          }).catch(() => {});
+          expect(store().read(key())?.pendingPatch?.final).toBe(true);
+          // A took its initial snapshot before B wrote pendingPatch. Expire A's
+          // current PATCH, then revoke ownership to stop unrelated outer retries.
+          mocks.patch.mockImplementation(async () => {
+            owned = false;
+            return { code: 230031, msg: 'message is expired for update' };
+          });
+          releaseA();
+          expect(await pendingA).toEqual({ owned: false, messageId: undefined });
+          expect(mocks.reply).not.toHaveBeenCalled();
+          expect(store().read(key())).toMatchObject({ finalText: 'answer', finalPatchMayHaveCommitted: true });
+          expect(store().read(key())?.answerApart).toBeUndefined();
+        } finally {
+          releaseA();
+          TurnReplyCardStore.prototype.update = originalUpdate;
+        }
       }, 30_000);
 
       it('leaves only the attachment when an oversize answer meets a card past its edit window', async () => {

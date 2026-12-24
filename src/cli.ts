@@ -128,7 +128,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, sendReachesTurnConversation, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
+import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, replyTargetKey, sendReachesTurnConversation, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -297,7 +297,7 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { replyCardAnswerGoesApart, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardAnswerGoesApart, replyCardFinalTextHash, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
@@ -7979,6 +7979,7 @@ async function cmdMaintenance(args: string[]): Promise<void> {
 async function noteTurnFinalOutsideReplyCard(
   key: { larkAppId: string; sessionId: string; turnId: string; dispatchAttempt?: number },
   chatId: string, reachesTurn: boolean,
+  evidence?: { messageId: string; text: string; requestIdentity: string },
 ): Promise<boolean> {
   if (!reachesTurn) return false;
   const store = new TurnReplyCardStore(resolveDataDir());
@@ -7988,7 +7989,8 @@ async function noteTurnFinalOutsideReplyCard(
     answerApart = store.answerOverdue(key, getBot(key.larkAppId).config.replyCardFinalAsNewMessageAfterMs);
   } catch { /* an early replay runs before bots are loaded; the plain mark is enough */ }
   try {
-    if (!await store.noteExternalFinal(key, chatId, answerApart)) return false;
+    const proof = answerApart ? evidence : undefined;
+    if (!await store.noteExternalFinal(key, chatId, answerApart, proof?.messageId, proof?.text, proof?.requestIdentity)) return false;
     const record = store.read(key);
     return !!record?.messageId && !!record.publishPending && replyCardIsTerminal(record);
   } catch (error) {
@@ -16855,7 +16857,8 @@ async function cmdSend(
     let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
       cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
-        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
+        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId),
+        { messageId: existingTurnPrimary.messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
     await removeScheduleSelfAfterFinal();
     ensureLedgerFinalTransition({
@@ -19065,9 +19068,43 @@ async function cmdSend(
       // (its wait threshold fired on the bridge final_output and the receipt
       // close recorded that message id). Reuse it instead of posting a second
       // answer when a background command in the same turn runs `send final`.
-      const priorApartMessageId = effectiveResponseKind === 'final' && turnRecord?.externalFinalMessageId
+      // The id alone proves delivery, not which text this request carries: reuse
+      // additionally requires the daemon's text hash and no unproven payload.
+      const recordedApartMessageId = effectiveResponseKind === 'final' && turnRecord?.externalFinalMessageId
         ? turnRecord.externalFinalMessageId
         : undefined;
+      const hasDeliveredApartFinal = effectiveResponseKind === 'final'
+        && turnRecord?.externalFinal === true && turnRecord.answerApart === true;
+      let priorApartMessageId: string | undefined;
+      if (hasDeliveredApartFinal && turnRecord) {
+        const hasUnprovenPayload = customCardRequested || imageKeys.length > 0 || files.length > 0
+          || videoAttachments.length > 0 || !!completionProposalRecord;
+        const sameText = turnRecord.externalFinalTextHash === replyCardFinalTextHash(text);
+        const sentAtMs = turnRecord.externalFinalSentAtMs;
+        const expectedTarget = turnRecord.deliveredTarget ?? (s.scope === 'thread'
+          ? { mode: 'thread' as const, rootMessageId: turnRecord.rootId }
+          : undefined);
+        // A daemon final has no original CLI request identity. Only a plain,
+        // default-addressed retry to the same visible target is provably reusable.
+        const defaultDaemonReplay = !turnRecord.externalFinalRequestHash
+          && noMention && mentionArgs.length === 0 && !mentionBack
+          && !customCardRequested && !asChoice && !asVoice && !isSlashSend
+          && !replyLayout && imageMode === 'fit_horizontal' && !completionProposalRecord
+          && !attention.requested && !urgent.requested && effectiveFollowThreadMode === undefined
+          && !pluginCardActionId && !routeOverridden && !scheduledOriginRun
+          && !!expectedTarget && replyTargetKey(expectedTarget) === replyTargetKey(sendTarget);
+        const exactCliRequest = !!turnRecord.externalFinalRequestHash
+          && turnRecord.externalFinalRequestHash === replyCardFinalTextHash(turnRequestIdentity);
+        if (!recordedApartMessageId || sentAtMs === undefined || turnRecord.chatId !== targetChatId
+          || hasUnprovenPayload || !sameText || (!exactCliRequest && !defaultDaemonReplay)) {
+          throw new Error('本轮 final 已另发，但无法证明本次请求是同一答复；如需补充消息，请使用 --response-kind auxiliary');
+        }
+        const restored = await turnSendLedger.restoreFinalReceipt(replayTurnKey!, turnRequestIdentity, {
+          messageId: recordedApartMessageId, sentAtMs, deliveredAtMs: sentAtMs,
+        });
+        priorApartMessageId = restored.messageId;
+        turnPrimaryReplayedSentAtMs ??= restored.sentAtMs;
+      }
       const answerApart = !priorApartMessageId && effectiveResponseKind === 'final' && !!replyKey && replyCardAnswerGoesApart(
         replyStore.answerOverdue(replyKey, getBot(appId).config.replyCardFinalAsNewMessageAfterMs), turnRecord, standaloneCard);
       const replyRecord = answerApart ? undefined : turnRecord;
@@ -19175,9 +19212,11 @@ async function cmdSend(
           } catch (error) {
             // Feishu refuses this PATCH for good. With the option on, the answer
             // leaves the card and goes out alone instead of failing the send.
-            const { isLarkCardContentRejectionForTextFallback } = await import('./im/lark/card-text-fallback.js');
+            const { hasPriorUncertainCardAttempt, isLarkCardContentRejectionForTextFallback } = await import('./im/lark/card-text-fallback.js');
             if (effectiveResponseKind !== 'final' || !replyRecord.messageId
               || getBot(appId).config.replyCardFinalAsNewMessageAfterMs === undefined
+              || hasPriorUncertainCardAttempt(error)
+              || replyStore.read(replyKey)?.finalPatchMayHaveCommitted === true
               || !(error instanceof MessageUpdateExpiredError || isLarkCardContentRejectionForTextFallback(error))) throw error;
             const released = await replyStore.noteRejectedFinalDeliveredExternally(replyKey, targetChatId,
               { delivered: false, source: 'explicit', apart: true });
@@ -19323,7 +19362,8 @@ async function cmdSend(
       let cardNeedsCorrection = false;
       if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
         cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
-          targetChatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
+          targetChatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId),
+          { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
       }
       await removeScheduleSelfAfterFinal();
       ensureLedgerFinalTransition({
@@ -19350,7 +19390,8 @@ async function cmdSend(
     let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && messageId && currentTurnId && !unifiedReplyUsed) {
       cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(turnCardKey,
-        targetChatId, reachesTurnConversation(sendTarget));
+        targetChatId, reachesTurnConversation(sendTarget),
+        { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
 
     if (oncallGroupCard && messageId) {
