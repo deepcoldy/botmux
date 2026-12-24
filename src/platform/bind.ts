@@ -18,7 +18,13 @@ import {
   withCurrentPrimaryPlatformBinding,
   type PlatformBinding,
 } from './binding.js';
-import { postJson, type PostJsonOptions, type PostJsonResult } from './platform-http.js';
+import { postJson, getJson, type PostJsonOptions, type PostJsonResult } from './platform-http.js';
+import {
+  companionFromPlatformPair,
+  parsePlatformOriginPair,
+  platformOriginPairMatches,
+  platformOriginPairFromTunnelClaims,
+} from './origin-pair.js';
 import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.js';
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
 import { readGlobalConfig, mergeGlobalConfig, updateGlobalConfig, type GlobalConfig } from '../global-config.js';
@@ -508,6 +514,96 @@ async function finishSuccessfulBinding(
   await repairRedirectsAfterBinding(deps);
 }
 
+interface BindOriginPlan {
+  platformUrl: string;
+  companionOrigins?: string[];
+  /** A previously authenticated binding whose machine identity can be reused. */
+  aliasBinding?: PlatformBinding;
+  /** A known companion was probed but failed health/exact-pair verification. */
+  companionProbeRejected?: boolean;
+}
+
+async function resolveBindOriginPlan(
+  requestedOrigin: string,
+  bindings: readonly PlatformBinding[],
+  deps: BindCommandDependencies,
+): Promise<BindOriginPlan> {
+  // Existing unit tests inject only POST and local HTTP integration servers are
+  // intentionally single-origin. Production HTTPS binds use the real GET.
+  const get = deps.getJson ?? (deps.postJson ? undefined : getJson);
+  if (!get || new URL(requestedOrigin).protocol !== 'https:') return { platformUrl: requestedOrigin };
+  let directFailure = false;
+  try {
+    const response = await get(`${requestedOrigin}/api/config`, { timeoutMs: 3_000, freshConnection: true });
+    if (response.status >= 200 && response.status < 300) {
+      const pair = parsePlatformOriginPair(response.json);
+      const companion = companionFromPlatformPair(requestedOrigin, pair);
+      const aliasBinding = pair && companion
+        ? bindings.find(binding => binding.platformUrl !== requestedOrigin
+          && binding.companionOrigins?.includes(requestedOrigin) === true
+          && platformOriginPairMatches(pair, [binding.platformUrl, requestedOrigin]))
+        : undefined;
+      return {
+        platformUrl: requestedOrigin,
+        ...(companion ? { companionOrigins: [companion] } : {}),
+        ...(aliasBinding ? { aliasBinding } : {}),
+      };
+    }
+  } catch {
+    directFailure = true;
+  }
+  const existing = bindings.find(binding => binding.platformUrl === requestedOrigin);
+  if (!directFailure || !existing?.companionOrigins?.length) return { platformUrl: requestedOrigin };
+  let rejected = false;
+  for (const candidate of existing.companionOrigins) {
+    const expected: readonly [string, string] = [requestedOrigin, candidate];
+    try {
+      const health = await get(`${candidate}/healthz`, { timeoutMs: 2_000, freshConnection: true });
+      if (health.status < 200 || health.status >= 300) { rejected = true; continue; }
+      const config = await get(`${candidate}/api/config`, { timeoutMs: 2_000, freshConnection: true });
+      if (config.status < 200 || config.status >= 300) { rejected = true; continue; }
+      const pair = parsePlatformOriginPair(config.json);
+      if (!platformOriginPairMatches(pair, expected)) { rejected = true; continue; }
+      console.log(`  原平台入口不可达，已切换到通过健康检查与双域配置核验的同平台入口: ${candidate}`);
+      return { platformUrl: candidate, companionOrigins: [requestedOrigin], aliasBinding: existing };
+    } catch {
+      rejected = true;
+    }
+  }
+  return { platformUrl: requestedOrigin, companionProbeRejected: rejected };
+}
+
+function assertBindResponseMachineIdentity(plan: BindOriginPlan, responseMachineId: unknown): void {
+  if (plan.aliasBinding && typeof responseMachineId === 'string'
+    && responseMachineId !== plan.aliasBinding.machineId) {
+    throw new BindFailure('同平台双域入口返回了不同的机器身份，已拒绝自动复用旧绑定；请核对平台机器归属后重试。');
+  }
+}
+
+function companionOriginsFromBindResponse(
+  plan: BindOriginPlan,
+  payload: { viewerBaseUrl?: unknown; tunnelBaseUrl?: unknown },
+): string[] | undefined {
+  // Older/single-origin servers omit tunnelBaseUrl. viewerBaseUrl alone is not
+  // treated as a pair, matching the registered ACK contract.
+  if (payload.tunnelBaseUrl === undefined) {
+    if (plan.companionOrigins?.length) {
+      throw new BindFailure('平台绑定响应缺少同次双域确认字段，本次未写入绑定；请确认平台各入口版本一致后重试。');
+    }
+    return undefined;
+  }
+  const pair = platformOriginPairFromTunnelClaims(payload);
+  const companion = companionFromPlatformPair(plan.platformUrl, pair);
+  if (!companion) {
+    throw new BindFailure('平台绑定响应的双域元数据无效或不包含实际机器入口，本次未写入绑定。');
+  }
+  if (plan.companionOrigins
+    && (plan.companionOrigins.length !== 1 || plan.companionOrigins[0] !== companion)) {
+    throw new BindFailure('平台双域元数据在绑定过程中发生变化，本次未写入绑定；请重新执行 bind 以重新核验。');
+  }
+  return [companion];
+}
+
 async function bindWithCredential(
   credential: string,
   platformOverride: string | undefined,
@@ -526,27 +622,42 @@ async function bindWithCredential(
     code = credential;
   }
   const snapshot = readPlatformBindingSnapshot();
+  const plan = await resolveBindOriginPlan(platformUrl, snapshot.bindings, deps);
+  platformUrl = plan.platformUrl;
   const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
-  const machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
-  const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
+  const machineId = existing?.machineId ?? plan.aliasBinding?.machineId
+    ?? resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
+  const name = nameOverride || existing?.name || plan.aliasBinding?.name || (deps.hostname ?? hostname)();
   const response = await postWithIpFamilyFallback(
     deps.postJson ?? postJson,
     `${platformUrl}/api/bind`,
     { code, machineId },
   ).catch((error: unknown) => {
-    throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}`);
+    const companionHint = plan.companionProbeRejected
+      ? '；已知伴生入口也未通过健康检查或双域配置核验，请检查两侧网络后重试'
+      : '';
+    throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}${companionHint}`);
   });
-  const body = response.json as { machineId?: string; machineToken?: string; error?: string };
+  const body = response.json as {
+    machineId?: string;
+    machineToken?: string;
+    error?: string;
+    viewerBaseUrl?: unknown;
+    tunnelBaseUrl?: unknown;
+  };
   if (response.status < 200 || response.status >= 300 || !body.machineToken) {
     const reason = body.error || `HTTP ${response.status}`;
     const hint = reason.includes('invalid') || reason.includes('expired') ? '；绑定凭证无效或已过期，请回平台重新生成' : '';
     throw new BindFailure(`绑定失败: ${reason}${hint}`);
   }
+  assertBindResponseMachineIdentity(plan, body.machineId);
+  const companionOrigins = companionOriginsFromBindResponse(plan, body);
   await finishSuccessfulBinding({
     platformUrl,
-    machineId: existing?.machineId || body.machineId || machineId,
+    machineId: existing?.machineId || plan.aliasBinding?.machineId || body.machineId || machineId,
     machineToken: body.machineToken,
     name,
+    ...(companionOrigins ? { companionOrigins } : {}),
   }, makePrimary, deps, snapshot.revision, machineId, existing);
 }
 
@@ -564,6 +675,8 @@ async function bindWithUrlLogin(
   fresh = false,
 ): Promise<void> {
   const snapshot = readPlatformBindingSnapshot();
+  const plan = await resolveBindOriginPlan(platformUrl, snapshot.bindings, deps);
+  platformUrl = plan.platformUrl;
   const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
   let bindingRevision = snapshot.revision;
   let machineId: string;
@@ -574,12 +687,13 @@ async function bindWithUrlLogin(
     machineId = rotation.machineId;
     bindingRevision = rotation.revision;
   } else {
-    machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
+    machineId = existing?.machineId ?? plan.aliasBinding?.machineId
+      ?? resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
   }
   let rotatedIdentity = fresh;
   let automaticRotationUsed = false;
   const retiredRequestMachineIds = new Set(readRetiredPlatformMachineIds(platformUrl));
-  const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
+  const name = nameOverride || existing?.name || plan.aliasBinding?.name || (deps.hostname ?? hostname)();
   const post = deps.postJson ?? postJson;
   const controller = new AbortController();
   let interrupted = false;
@@ -695,6 +809,8 @@ async function bindWithUrlLogin(
           machineId?: string;
           machineToken?: string;
           error?: string;
+          viewerBaseUrl?: unknown;
+          tunnelBaseUrl?: unknown;
         };
         if (isMachineRetiredResponse(polled)) {
           rotateRetiredMachineId();
@@ -715,6 +831,8 @@ async function bindWithUrlLogin(
         if (body.status === 'pending') continue;
         if (body.status !== 'approved') throw new BindFailure('平台返回了未知的 URL 登录状态，未写入绑定。');
         if (!body.machineToken) throw new BindFailure('平台已批准登录，但响应缺少 machineToken，未写入绑定。');
+        assertBindResponseMachineIdentity(plan, body.machineId);
+        const companionOrigins = companionOriginsFromBindResponse(plan, body);
         if (body.machineId !== undefined && (typeof body.machineId !== 'string' || !body.machineId.trim())) {
           throw new BindFailure('平台已批准登录，但响应包含无效的 machineId，未写入绑定。');
         }
@@ -730,10 +848,11 @@ async function bindWithUrlLogin(
           // Rotation must not be undone by the stale pre-request snapshot. A
           // server-assigned ID remains authoritative; requestMachineId records
           // the actual pending generation for conditional cleanup.
-          machineId: rotatedIdentity ? approvedMachineId : existing?.machineId || body.machineId || machineId,
+          machineId: rotatedIdentity ? approvedMachineId : existing?.machineId || plan.aliasBinding?.machineId || body.machineId || machineId,
           machineToken: body.machineToken,
           name,
-        }, makePrimary, deps, bindingRevision, machineId);
+          ...(companionOrigins ? { companionOrigins } : {}),
+        }, makePrimary, deps, bindingRevision, machineId, existing);
         return;
       }
     }

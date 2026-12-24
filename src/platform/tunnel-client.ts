@@ -5,7 +5,12 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { hostname, networkInterfaces } from 'node:os';
 import { WebSocket, type RawData } from 'ws';
-import { setPlatformTeams, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
+import { setPlatformTeams, setPlatformCompanionOrigins, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
+import { companionFromPlatformPair, platformOriginPairFromTunnelClaims } from './origin-pair.js';
+import {
+  createPlatformOriginFailover,
+  PlatformOriginFailover,
+} from './origin-failover.js';
 import { registerPlatformTunnelBridge } from './tunnel-peers.js';
 import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
 import { clearHostedLarkIdentityKey, registerHostedLarkIdentityKey } from './hosted-lark-identity.js';
@@ -116,6 +121,10 @@ export interface TunnelClientOptions {
   onConnectionStateChange?: (snapshot: HostedTunnelStateSnapshot) => void;
   /** Only the primary tunnel applies process-wide platform client defaults. */
   applyClientDefaults?: boolean;
+  /** Transport construction seam for deterministic protocol tests. */
+  createWebSocket?: (url: string, options: { perMessageDeflate: false }) => WebSocket;
+  /** Optional injected selector; production derives it from the durable binding. */
+  originFailover?: PlatformOriginFailover;
   log: (msg: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -195,6 +204,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   let controlDials: Set<WebSocket> | null = null;
   let heartbeat: NodeJS.Timeout | null = null;
   let pingTimer: NodeJS.Timeout | null = null;
+  let controlStableTimer: NodeJS.Timeout | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
   let backoff = BACKOFF_MIN_MS;
   // 本机平台团队（成员关系下沉到部署本地）
@@ -205,7 +215,11 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // a live binding.
   const activeDataBridges = new Set<PlatformDataBridgeHandle>();
 
-  const base = wsBase(opts.binding.platformUrl);
+  const selectorLog = (event: Record<string, unknown>): void => opts.log('双域入口故障转移事件', event);
+  let originFailover = opts.originFailover ?? createPlatformOriginFailover(opts.binding, { log: selectorLog });
+  const createSocket = opts.createWebSocket
+    ?? ((url: string, options: { perMessageDeflate: false }) => new WebSocket(url, options));
+
   const tokenQ = encodeURIComponent(opts.binding.machineToken);
 
   const tunnelId = randomUUID();
@@ -305,15 +319,21 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // 数据流早已这么做（openDataStream），这里给控制连接补上。
   function connect(): void {
     if (stopped) return;
+    const dialOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
+    const base = wsBase(dialOrigin);
     const url = `${base}/tunnel/control?token=${tokenQ}`;
 
     let settled = false; // 本轮已有胜者或已判负
     let pending = CONTROL_DIAL_PARALLEL;
     const dials = new Set<WebSocket>();
+    const dialTimers = new Map<WebSocket, NodeJS.Timeout>();
     controlDials = dials;
 
     const dropLosers = (winner: WebSocket | null): void => {
       for (const c of dials) {
+        const timer = dialTimers.get(c);
+        if (timer) clearTimeout(timer);
+        dialTimers.delete(c);
         if (c === winner) continue;
         try { c.removeAllListeners(); } catch { /* ignore */ }
         // 关键：补一个吞异常的 error handler。对仍在 CONNECTING 的 ws 调 terminate() 会「异步」emit('error')
@@ -323,6 +343,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         try { c.terminate(); } catch { /* ignore */ }
       }
       dials.clear();
+      dialTimers.clear();
     };
 
     const onDialFail = (): void => {
@@ -336,7 +357,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     for (let k = 0; k < CONTROL_DIAL_PARALLEL; k++) {
       // 关掉 permessage-deflate：隧道是裸字节桥，承载的 HTTP 自己会 gzip，WS 层再压一遍既没收益、
       // 又会在经过中心化网关(TLB)时因压缩扩展协商被改写而触发 "RSV1 must be clear" 断流。
-      const sock = new WebSocket(url, { perMessageDeflate: false });
+      const sock = createSocket(url, { perMessageDeflate: false });
       dials.add(sock);
       let done = false;
       const timer = setTimeout(() => {
@@ -344,13 +365,21 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         done = true;
         dials.delete(sock);
         try { sock.terminate(); } catch { /* ignore */ }
+        if (!stopped) void originFailover?.noteTransportFailure(dialOrigin, 'WS_HANDSHAKE_TIMEOUT');
         onDialFail();
       }, CONTROL_DIAL_TIMEOUT_MS);
+      dialTimers.set(sock, timer);
 
       sock.on('open', () => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (dialOrigin !== (originFailover?.activeOrigin() ?? opts.binding.platformUrl)) {
+          // A verified switch completed while this stale dial was in flight.
+          try { sock.terminate(); } catch { /* ignore */ }
+          onDialFail();
+          return;
+        }
         if (settled) { try { sock.terminate(); } catch { /* ignore */ } return; } // 已有胜者 → 弃掉
         settled = true;
         dials.delete(sock);
@@ -359,13 +388,14 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         try { sock.removeAllListeners('open'); } catch { /* ignore */ }
         try { sock.removeAllListeners('error'); } catch { /* ignore */ }
         try { sock.removeAllListeners('unexpected-response'); } catch { /* ignore */ }
-        adoptControl(sock);
+        adoptControl(sock, dialOrigin);
       });
 
       sock.on('unexpected-response', (_req, res) => {
         opts.log('隧道握手被拒', { status: res.statusCode });
         if (res.statusCode === 401) opts.log('机器 token 失效，请重新 botmux bind');
         if (done) return;
+        originFailover?.noteSuccess(dialOrigin);
         done = true;
         clearTimeout(timer);
         dials.delete(sock);
@@ -373,21 +403,23 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         onDialFail();
       });
 
-      sock.on('error', () => {
+      sock.on('error', (error) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         dials.delete(sock);
         try { sock.terminate(); } catch { /* ignore */ }
+        if (!stopped) void originFailover?.noteTransportError(error, dialOrigin);
         // 建连期错误不逐条刷屏（撞黑洞是常态）；一整轮全败才由 scheduleReconnect 侧体现。
         onDialFail();
       });
 
-      sock.on('close', () => {
+      sock.on('close', (code) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         dials.delete(sock);
+        if (code === 1006 && !stopped) void originFailover?.noteTransportFailure(dialOrigin, 'WS_CLOSE_1006');
         // 建连期 close 可能不伴随 error；仍应把这条拨号计为失败，否则整轮会卡到超时。
         onDialFail();
       });
@@ -397,8 +429,16 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // 采纳某条已握手成功的控制连接：重置重连退避、挂正式收发 handler、发 register、起心跳。
   let dataEncoding: TunnelDataEncoding = 'binary';
 
-  function adoptControl(sock: WebSocket): void {
+  function adoptControl(sock: WebSocket, controlOrigin: string): void {
     ws = sock;
+    if (originFailover) {
+      // A successful open alone is not a recovery: repeated short-lived resets
+      // must accumulate. Only a stable control connection clears the failures.
+      controlStableTimer = setTimeout(() => {
+        controlStableTimer = null;
+        originFailover?.noteSuccess(controlOrigin);
+      }, CONTROL_PING_MS);
+    }
     // A fresh control generation must not inherit an older data-plane outage:
     // otherwise `registered` could never complete recovery until another data
     // stream happened to arrive. Sustained failures re-arm on the new generation.
@@ -429,7 +469,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; hostedTurnProofKey?: string; dataEncoding?: string; clientDefaults?: unknown };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; hostedTurnProofKey?: string; dataEncoding?: string; clientDefaults?: unknown; viewerBaseUrl?: unknown; tunnelBaseUrl?: unknown };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -446,6 +486,35 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           platformUrl: opts.binding.platformUrl,
         }, msg.hostedLarkIdentityKey, msg.hostedTurnProofKey);
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
+        if (msg.tunnelBaseUrl !== undefined) {
+          const activeOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
+          const pair = platformOriginPairFromTunnelClaims(msg);
+          const companion = pair?.origins.includes(activeOrigin)
+            ? companionFromPlatformPair(opts.binding.platformUrl, pair)
+            : null;
+          if (!companion) {
+            opts.log('隧道伴生域校验失败，保持现有绑定入口');
+          } else {
+            try {
+              const persisted = setPlatformCompanionOrigins([companion], opts.binding.platformUrl, {
+                machineId: opts.binding.machineId,
+                machineToken: opts.binding.machineToken,
+              });
+              if (persisted[0] === companion) {
+                if (originFailover) originFailover.setCompanionOrigins([companion]);
+                else originFailover = new PlatformOriginFailover(
+                  opts.binding.platformUrl,
+                  [companion],
+                  { log: selectorLog },
+                );
+              } else {
+                opts.log('隧道伴生域未落盘，运行期不启用新入口');
+              }
+            } catch {
+              opts.log('隧道伴生域落盘失败，运行期保持现有入口');
+            }
+          }
+        }
         // Absent means an older/no-defaults server; an explicit empty value
         // clears platform-owned state. Never merge this into user config.json.
         // Stamp the active binding identity so a stale cache from a previous
@@ -476,9 +545,12 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       }
     });
 
-    sock.on('close', () => {
+    sock.on('close', (code) => {
       clearWebhookUserKey(sock);
       clearHostedLarkIdentityKey(sock);
+      if (code === 1006 && !stopped) {
+        void originFailover?.noteTransportFailure(controlOrigin, 'WS_CONTROL_CLOSE_1006');
+      }
       cleanupSock();
       scheduleReconnect();
     });
@@ -496,6 +568,10 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
+    }
+    if (controlStableTimer) {
+      clearTimeout(controlStableTimer);
+      controlStableTimer = null;
     }
   }
 
@@ -601,11 +677,14 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   function openDataStream(streamId: string): void {
     const encoding = dataEncoding;
     const encQuery = encoding === 'base64' ? '&enc=base64' : '';
+    const streamOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
+    const base = wsBase(streamOrigin);
     const url = `${base}/tunnel/data?token=${tokenQ}&stream=${encodeURIComponent(streamId)}${encQuery}`;
     const startedAt = Date.now();
     let won = false;               // 本 stream 是否已有连接胜出并桥接
     let wave = 0;
     const inflight = new Set<WebSocket>(); // 当前在拨/在等的连接（胜出后除胜者外全 terminate）
+    const dataDialTimers = new Map<WebSocket, NodeJS.Timeout>();
     const reasons = new Map<string, number>();
     const recordReason = (reason: string): void => {
       reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
@@ -625,10 +704,13 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     const bridge = (winner: WebSocket): void => {
       won = true;
       for (const ws of inflight) {
+        const timer = dataDialTimers.get(ws);
+        if (timer) clearTimeout(timer);
         if (ws === winner) continue;
         try { ws.terminate(); } catch { /* ignore */ }
       }
       inflight.clear();
+      dataDialTimers.clear();
       // 数据流必须关 permessage-deflate（连接创建时已设），否则大文件帧经网关压缩协商错位 → RSV1 断流。
       let bridgeHandle: PlatformDataBridgeHandle;
       bridgeHandle = bridgeDataChannel(winner, opts.getDashboardPort(), {
@@ -638,7 +720,10 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         onClosed: () => activeDataBridges.delete(bridgeHandle),
         // 平台 WS open 只证明平台这段通；本地 Dashboard TCP 真正 connect 才算数据面恢复，
         // 避免本地端口拒连时提前解除断流、清掉补扫断点。
-        onLocalConnect: () => noteDataSuccess(),
+        onLocalConnect: () => {
+          noteDataSuccess();
+          originFailover?.noteSuccess(streamOrigin);
+        },
         onLocalConnectError: (error) => {
           const code = error && typeof error === 'object'
             ? (error as { code?: unknown }).code
@@ -671,23 +756,27 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         }
       };
       for (let k = 0; k < DATA_DIAL_PARALLEL; k++) {
-        const data = new WebSocket(url, { perMessageDeflate: false });
+        const data = createSocket(url, { perMessageDeflate: false });
         inflight.add(data);
         let done = false;
+        let adopted = false;
         const timer = setTimeout(() => {
           if (done) return;
           done = true;
           recordReason('timeout');
           inflight.delete(data);
           try { data.terminate(); } catch { /* ignore */ }
+          if (!stopped) void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_TIMEOUT');
           onFail();
         }, DATA_DIAL_TIMEOUT_MS);
+        dataDialTimers.set(data, timer);
         data.on('open', () => {
           if (done) return;
           done = true;
           clearTimeout(timer);
           inflight.delete(data);
           if (won || stopped) { try { data.terminate(); } catch { /* ignore */ } return; } // 已有胜者或隧道已停止 → 弃掉
+          adopted = true;
           bridge(data);
         });
         data.on('unexpected-response', (_req, res) => {
@@ -698,6 +787,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           recordReason(typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
             ? `http_${status}`
             : 'http_unknown');
+          originFailover?.noteSuccess(streamOrigin);
           inflight.delete(data);
           try { data.terminate(); } catch { /* ignore */ }
           onFail();
@@ -708,15 +798,25 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           clearTimeout(timer);
           recordError(error);
           inflight.delete(data);
+          if (!stopped) void originFailover?.noteTransportError(error, streamOrigin);
           onFail();
         });
         data.on('close', (code) => {
-          if (done) return;
+          if (done) {
+            if (adopted && code === 1006 && !stopped) {
+              void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
+            }
+            return;
+          }
+          // Losing dials are terminated after a winner exists; their close is
+          // local cleanup, not evidence that the platform origin is unhealthy.
+          if (won || stopped) return;
           done = true;
           clearTimeout(timer);
           recordReason(typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 65_535
             ? `close_${code}`
             : 'close_unknown');
+          if (code === 1006 && !stopped) void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
           inflight.delete(data);
           onFail();
         });

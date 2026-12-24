@@ -14,6 +14,7 @@ import {
 } from './secure-host-file.js';
 import { clearPlatformClientDefaults, clearPlatformClientDefaultsForRebind } from './client-defaults.js';
 import { platformMachineBaseUrlForBinding } from './machine-url.js';
+import { normalizeCompanionOrigins } from './origin-pair.js';
 
 export interface PlatformBinding {
   /** 平台对外地址 */
@@ -28,6 +29,11 @@ export interface PlatformBinding {
   name?: string;
   /** 本机所属的平台团队（成员关系下沉到部署本地，平台零存储靠各机上报重组） */
   teams?: PlatformTeam[];
+  /**
+   * 经 bind 配置或隧道 registered 验证的同平台伴生 origin。当前双域协议至多一项；
+   * 缺省/空数组表示单域。运行期故障转移不修改绑定身份，只选择内存中的活动入口。
+   */
+  companionOrigins?: string[];
   /** @deprecated 遗留字段：仅为兼容旧 platform.json 而保留解析，运行期已不再读取。 */
   ipFamily?: 4 | 6;
 }
@@ -159,6 +165,11 @@ function normalizeBinding(raw: unknown, mode: 'read' | 'write' = 'write'): Platf
     if (typeof value.name === 'string') binding.name = value.name;
     const teams = normalizeTeams(value.teams);
     if (teams) binding.teams = teams;
+    if (value.companionOrigins !== undefined) {
+      // Companion metadata is optional authority, not a reason to discard the
+      // whole machine credential. Invalid metadata simply disables failover.
+      binding.companionOrigins = normalizeCompanionOrigins(value.companionOrigins, binding.platformUrl);
+    }
     return binding;
   } catch {
     return null;
@@ -268,6 +279,7 @@ function serializedState(state: PlatformBindingState): string {
     ...(mirrored.requestMachineId !== undefined ? { requestMachineId: mirrored.requestMachineId } : {}),
     ...(mirrored.name !== undefined ? { name: mirrored.name } : {}),
     ...(mirrored.teams !== undefined ? { teams: mirrored.teams } : {}),
+    ...(mirrored.companionOrigins !== undefined ? { companionOrigins: mirrored.companionOrigins } : {}),
   }, null, 2)}\n`;
 }
 
@@ -423,6 +435,8 @@ export function upsertPlatformBinding(
       ...(requestMachineId !== undefined ? { requestMachineId } : {}),
       ...(normalized.name === undefined && existing?.name !== undefined ? { name: existing.name } : {}),
       ...(normalized.teams === undefined && existing?.teams !== undefined ? { teams: existing.teams } : {}),
+      ...(normalized.companionOrigins === undefined && existing?.companionOrigins !== undefined
+        ? { companionOrigins: existing.companionOrigins } : {}),
     };
     const bindings = [...state.bindings];
     if (index >= 0) bindings[index] = next;
@@ -722,6 +736,40 @@ export function setPlatformTeams(
     const data = serializeCommit({ revision: state.revision, primary, bindings });
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return normalizedTeams;
+  });
+}
+
+/**
+ * Persist a server-authenticated companion without changing the binding origin
+ * or identity. Stale tunnels cannot update a replacement machine/token, and an
+ * unchanged registered ACK does not advance the durable revision.
+ */
+export function setPlatformCompanionOrigins(
+  companionOrigins: readonly string[],
+  platformUrl: string,
+  expected: { machineId?: string; machineToken?: string } = {},
+): string[] {
+  const normalized = normalizePersistedPlatformUrl(platformUrl);
+  return withLockedBindingState((state, parent) => {
+    const index = state.bindings.findIndex(binding => binding.platformUrl === normalized);
+    if (index < 0) return [];
+    const current = state.bindings[index]!;
+    if ((expected.machineId !== undefined && current.machineId !== expected.machineId)
+      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)) return [];
+    const nextCompanions = normalizeCompanionOrigins(companionOrigins, current.platformUrl);
+    const previousCompanions = current.companionOrigins ?? [];
+    if (previousCompanions.length === nextCompanions.length
+      && previousCompanions.every((origin, position) => origin === nextCompanions[position])) {
+      return nextCompanions;
+    }
+    const bindings = [...state.bindings];
+    bindings[index] = { ...current, companionOrigins: nextCompanions };
+    const primary = primaryOf(state)?.platformUrl ?? null;
+    const nextRevision = state.revision + 1;
+    const data = serializeCommit({ revision: nextRevision, primary, bindings });
+    writeRevision(nextRevision);
+    parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+    return nextCompanions;
   });
 }
 
