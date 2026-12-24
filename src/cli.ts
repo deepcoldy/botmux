@@ -33,13 +33,14 @@ import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-g
  *   botmux stop [--with-plugin] — stop daemon (optionally stop auto plugin services)
  *   botmux restart [--with-plugin] [--companion-secret-file <path> --companion-bot <appId>]
  *                         — restart daemon, then ensure auto plugin services
- *   botmux logs [--lines] [--bot <i>] [--no-follow] — view/stream per-bot daemon logs
+ *   botmux logs [--lines N] [--bot <i>] [--dashboard] [--supervisor] [--maintenance] [--no-follow]
+ *                         — view/stream daemon, dashboard, supervisor, or maintenance logs
  *   botmux model-proxy serve --config <path> — authenticated local model protocol
- *   botmux status         — show daemon status
+ *   botmux status [--json] — show daemon and dashboard status
  *   botmux upgrade|update — upgrade to latest version (本地 checkout 则 git pull --ff-only + rebuild + restart)
  *   botmux device enroll|status|logout — manage the host desktop device credential
- *   botmux list           — interactive session picker (TUI), attach to managed tmux/ZMX sessions
- *   botmux list --plain   — plain table output (for piping / scripts)
+ *   botmux list [--closed|--all] [--plain|--json]
+ *                         — interactive session picker (TUI) or plain/JSON list (including closed sessions)
  *   botmux preview <port> — register this session's loopback Web preview
  *   botmux tabs add <url> [--name <name>] — add/reuse a URL tab in the current Lark chat
  *   botmux top-notice set <message_id> — set one message as the current Lark chat top notice
@@ -89,7 +90,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
-import { validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
+import { expandHome, validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { resumeFailureMessage } from './cli/resume-error.js';
 import {
@@ -5003,47 +5004,73 @@ function warnIfLegacyBotmuxAlive(): void {
 // 也就没有「外部 God 抢占」这个状态需要拒绝；「fleet 停了也能看历史」不变。
 async function cmdLogs(): Promise<void> {
   warnIfLegacyBotmuxAlive();
-  const lines = process.argv.includes('--lines')
-    ? process.argv[process.argv.indexOf('--lines') + 1] || '50'
-    : '50';
-  const follow = !process.argv.includes('--no-follow'); // default: stream like pm2 logs
+  const args = process.argv.slice(3);
+  const lines = argValue(args, '--lines') || '50';
+  const follow = !args.includes('--no-follow'); // default: stream like pm2 logs
 
-  const bots = loadBotsJson();
+  const wantDashboard = args.includes('--dashboard');
+  const wantSupervisor = args.includes('--supervisor');
+  const wantMaintenance = args.includes('--maintenance');
+  const hasExplicitTarget = wantDashboard || wantSupervisor || wantMaintenance;
+
   // Support --bot <0-based-index|name|appId> to filter one bot's logs; otherwise
   // tail every bot's files. The supervisor writes daemon-<index>-out/err.log
   // (see fleet-supervisor spawnBot), replacing pm2's out_file/error_file.
-  const args = process.argv.slice(3);
   const selectors = args.filter(arg => arg === '--bot' || arg.startsWith('--bot='));
   if (selectors.length > 1 || flagPresentButValueMissing(args, '--bot')) {
     console.error('❌ 请提供一个 --bot <序号、名称或 appId> 选择。');
     process.exit(1);
   }
   const botArg = argValue(args, '--bot');
+  if (hasExplicitTarget && botArg !== undefined) {
+    console.error('❌ --bot 仅适用于 daemon 日志，不能与 --dashboard / --supervisor / --maintenance 同时使用。');
+    process.exit(1);
+  }
 
   const { fleetLogDir } = await import('./core/fleet-runtime.js');
   const logDir = fleetLogDir();
 
-  let indices: number[];
-  if (botArg !== undefined) {
-    const numericIdx = /^\d+$/.test(botArg) ? Number(botArg) : undefined;
-    const selectedIdx = numericIdx === undefined
-      ? parseBotSelection(botArg, bots)
-      : (numericIdx >= 0 && numericIdx < bots.length ? numericIdx : undefined);
-    if (selectedIdx === undefined) {
-      console.error(`❌ 未识别的 --bot 选择: ${botArg}`);
-      process.exit(1);
+  const files: string[] = [];
+  const missingHints: string[] = [];
+
+  if (hasExplicitTarget) {
+    if (wantDashboard) {
+      files.push(join(logDir, 'dashboard-out.log'), join(logDir, 'dashboard-err.log'));
+      missingHints.push('dashboard-{out,err}.log');
     }
-    indices = [selectedIdx];
+    if (wantSupervisor) {
+      files.push(join(logDir, 'supervisor-out.log'), join(logDir, 'supervisor-err.log'));
+      missingHints.push('supervisor-{out,err}.log');
+    }
+    if (wantMaintenance) {
+      files.push(join(logDir, 'maintenance-restart.log'));
+      missingHints.push('maintenance-restart.log');
+    }
   } else {
-    indices = bots.length > 0 ? bots.map((_, i) => i) : [0];
+    const bots = loadBotsJson();
+    let indices: number[];
+    if (botArg !== undefined) {
+      const numericIdx = /^\d+$/.test(botArg) ? Number(botArg) : undefined;
+      const selectedIdx = numericIdx === undefined
+        ? parseBotSelection(botArg, bots)
+        : (numericIdx >= 0 && numericIdx < bots.length ? numericIdx : undefined);
+      if (selectedIdx === undefined) {
+        console.error(`❌ 未识别的 --bot 选择: ${botArg}`);
+        process.exit(1);
+      }
+      indices = [selectedIdx];
+    } else {
+      indices = bots.length > 0 ? bots.map((_, i) => i) : [0];
+    }
+
+    for (const i of indices) {
+      for (const kind of ['out', 'err'] as const) {
+        files.push(join(logDir, `daemon-${i}-${kind}.log`));
+      }
+    }
+    missingHints.push('daemon-*-{out,err}.log');
   }
 
-  const files: string[] = [];
-  for (const i of indices) {
-    for (const kind of ['out', 'err'] as const) {
-      files.push(join(logDir, `daemon-${i}-${kind}.log`));
-    }
-  }
   const existing = files.filter(file => existsSync(file));
   if (existing.length === 0) {
     if (detectSandboxContext().inSandbox) {
@@ -5052,7 +5079,8 @@ async function cmdLogs(): Promise<void> {
       console.error(sandboxLogsMissingMessage(logDir));
       process.exit(1);
     }
-    console.error(`ℹ️  暂无日志文件（${logDir}/daemon-*-{out,err}.log）。daemon 可能尚未启动或还没有输出。`);
+    const hintStr = missingHints.map(h => `${logDir}/${h}`).join(', ');
+    console.error(`ℹ️  暂无日志文件（${hintStr}）。相关进程可能尚未启动或还没有输出。`);
     process.exit(0);
   }
 
@@ -5117,15 +5145,22 @@ async function runPersistentFleetCommand(run: () => Promise<void>): Promise<void
 }
 
 async function cmdStatus(): Promise<void> {
+  const jsonMode = process.argv.includes('--json');
   const sandbox = detectSandboxContext();
   if (sandbox.hostProcessesHidden) {
     // The PID namespace hides every host pid: the table below would show a
     // healthy fleet as "supervisor 未在运行" / dead?.
-    console.error(hostOnlyCommandMessage('status'));
+    const message = hostOnlyCommandMessage('status');
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: false, reason: 'sandbox_host_processes_hidden', message }));
+    } else {
+      console.error(message);
+    }
     process.exit(1);
   }
-  warnIfLegacyBotmuxAlive();
+  if (!jsonMode) warnIfLegacyBotmuxAlive();
   const {
+    DASHBOARD_PROCESS_NAME,
     formatSupervisorStatusHeader,
     isFleetStatusStoppedEmpty,
     readFleetStatusSnapshot,
@@ -5139,24 +5174,20 @@ async function cmdStatus(): Promise<void> {
     retryTimeoutMs: RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
   });
   if (kind === 'unreadable') {
-    console.error('❌ 无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。');
+    const message = '无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。';
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: false, reason: 'unreadable_fleet_state', message }));
+    } else {
+      console.error(`❌ ${message}`);
+    }
     process.exit(1);
   }
-  if (isFleetStatusStoppedEmpty(status)) {
+  if (!jsonMode && isFleetStatusStoppedEmpty(status)) {
     console.log('daemon 未在运行。（用 `botmux start` 启动）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
     return;
   }
-  console.log(formatSupervisorStatusHeader(status));
-  if (status.runtimeFiles?.status === 'missing') {
-    console.error('❌ 运行入口文件缺失，受管进程可能无法启动：' + status.runtimeFiles.paths.join(', '));
-  }
-  if (status.rows.length === 0) {
-    console.log('  （无已配置机器人）');
-    if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
-    return;
-  }
-  const online = listOnlineDaemons();
+  const online = status.rows.length > 0 ? listOnlineDaemons() : [];
   const descriptorByApp = new Map(online.map(d => [d.larkAppId, d]));
   // WeCom member rows (gateways) take their version from the gateway's own
   // runtime record, and a note below when one is down. Read only when the
@@ -5167,10 +5198,83 @@ async function cmdStatus(): Promise<void> {
     const { productionWecomMemberVersionDeps, wecomMemberVersions } = await import('./cli/wecom/status-version.js');
     wecomVersions = wecomMemberVersions(status.rows, productionWecomMemberVersionDeps());
   }
-  const nameW = Math.max(4, ...status.rows.map(r => r.name.length));
   // The Feishu daemons' versions; the restart hint below counts only these.
   const verCells = status.rows.map(r => descriptorByApp.get(r.appId)?.botmuxVersion ?? '-');
   const shownVerCells = status.rows.map((r, i) => wecomVersions?.get(r.name) ?? verCells[i]!);
+
+  if (jsonMode) {
+    const dashRow = status.rows.find(r => r.name === DASHBOARD_PROCESS_NAME);
+    const portFile = join(CONFIG_DIR, '.dashboard-port');
+    const rawPort = existsSync(portFile) ? readFileSync(portFile, 'utf-8').trim() : '';
+    const parsedPort = /^\d+$/.test(rawPort) ? Number(rawPort) : null;
+    const members = status.rows.map((r, i) => {
+      const descriptor = r.appId ? descriptorByApp.get(r.appId) : undefined;
+      const shownStatus = r.status === 'online' && !r.alive ? 'dead?' : r.status;
+      const version = shownVerCells[i] === '-' ? null : shownVerCells[i]!;
+      const larkWs = r.appId ? formatLarkConnectionStatus(r, descriptor) : null;
+      const memberKind = r.name === DASHBOARD_PROCESS_NAME
+        ? 'dashboard'
+        : r.name === 'topic-index'
+          ? 'topic-indexer'
+          : isWecomFleetMemberName(r.name)
+            ? 'wecom'
+            : 'daemon';
+      return {
+        name: r.name,
+        kind: memberKind,
+        appId: r.appId || null,
+        pid: r.pid > 0 ? r.pid : null,
+        status: shownStatus,
+        alive: r.alive,
+        restarts: r.restarts,
+        lastExitCode: r.lastExitCode,
+        startedAt: r.startedAt,
+        version,
+        ipcPort: descriptor?.ipcPort ?? null,
+        larkWs,
+      };
+    });
+    const legacyPm2Alive = legacyBotmuxGodAlive();
+    console.log(JSON.stringify({
+      ok: true,
+      running: status.supervisorAlive || status.rows.some(r => r.alive),
+      cliVersion: resolveCurrentVersion(),
+      supervisor: {
+        pid: status.supervisorPid > 0 ? status.supervisorPid : null,
+        alive: status.supervisorAlive,
+        verification: status.supervisorVerification,
+        startedAt: status.supervisorStartedAt || null,
+      },
+      dashboard: {
+        name: DASHBOARD_PROCESS_NAME,
+        running: !!(dashRow && dashRow.status === 'online' && dashRow.alive),
+        status: dashRow ? (dashRow.status === 'online' && !dashRow.alive ? 'dead?' : dashRow.status) : 'stopped',
+        pid: dashRow && dashRow.pid > 0 ? dashRow.pid : null,
+        alive: dashRow?.alive ?? false,
+        restarts: dashRow?.restarts ?? 0,
+        lastExitCode: dashRow?.lastExitCode ?? null,
+        startedAt: dashRow?.startedAt ?? null,
+        port: parsedPort,
+      },
+      daemons: members.filter(m => m.kind === 'daemon' || m.kind === 'wecom'),
+      members,
+      ...(status.runtimeFiles ? { runtimeFiles: status.runtimeFiles } : {}),
+      ...(legacyPm2Alive ? { legacyPm2Alive: true } : {}),
+      ...(sandbox.inSandbox ? { sandbox: true } : {}),
+    }));
+    return;
+  }
+
+  console.log(formatSupervisorStatusHeader(status));
+  if (status.runtimeFiles?.status === 'missing') {
+    console.error('❌ 运行入口文件缺失，受管进程可能无法启动：' + status.runtimeFiles.paths.join(', '));
+  }
+  if (status.rows.length === 0) {
+    console.log('  （无已配置机器人）');
+    if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
+    return;
+  }
+  const nameW = Math.max(4, ...status.rows.map(r => r.name.length));
   const verW = Math.max(7, ...shownVerCells.map(v => v.length));
   const header = `  ${'NAME'.padEnd(nameW)}  ${'PID'.padStart(7)}  ${'STATUS'.padEnd(9)}  ${'↺'.padStart(4)}  ${'EXIT'.padEnd(4)}  ${'VERSION'.padEnd(verW)}  LARK WS`;
   console.log(header);
@@ -6474,6 +6578,26 @@ function loadBotConfigsForDisplay(): Array<{ larkAppId: string; cliId?: string }
 }
 
 
+type SessionListMode = 'active' | 'closed' | 'all';
+
+function isSessionWorkingDirMissing(s: Pick<SessionData, 'workingDir'>): boolean {
+  if (!s.workingDir || !s.workingDir.trim()) return false;
+  return !existsSync(expandHome(s.workingDir));
+}
+
+function formatSessionDirDisplay(s: Pick<SessionData, 'workingDir'>, shorten = false): string {
+  const raw = s.workingDir || '-';
+  const shown = shorten ? shortenPath(raw) : raw;
+  return isSessionWorkingDirMissing(s) ? `[missing-dir] ${shown}` : shown;
+}
+
+function isDormantActiveSession(s: SessionData): boolean {
+  return s.status === 'active'
+    && !isAdoptedSession(s)
+    && isColdResumeDormant(s)
+    && !(s.pid && isProcessAlive(s.pid));
+}
+
 /** Format a single session row for display (used by both plain table and TUI). */
 function formatSessionRow(
   s: SessionData,
@@ -6490,11 +6614,11 @@ function formatSessionRow(
   }
   const titleText = `${s.headless ? '[headless] ' : ''}${s.title || '(untitled)'}`;
   const title = padEndDisplay(truncate(titleText.replace(/[\r\n]+/g, ' '), cols.title), cols.title);
-  const dir = padEndDisplay(truncate(s.workingDir || '-', cols.dir), cols.dir);
-  const displayPid = sessionDisplayPid(s);
+  const dir = padEndDisplay(truncate(formatSessionDirDisplay(s, false), cols.dir), cols.dir);
+  const displayPid = s.status === 'closed' ? undefined : sessionDisplayPid(s);
   const pid = displayPid ? String(displayPid).padEnd(cols.pid) : '-'.padEnd(cols.pid);
   const uptime = formatDuration(Date.now() - new Date(s.createdAt).getTime()).padEnd(cols.uptime);
-  const alive = isSessionAliveForList(s);
+  const alive = s.status === 'closed' ? false : isSessionAliveForList(s);
   const status = padEndDisplay(sessionStatusLabel(s), cols.status);
   const target = padEndDisplay(truncate(sessionTargetLabel(s, probeSnapshot), cols.target), cols.target);
   parts.push(title, dir, pid, uptime, status, target);
@@ -6502,16 +6626,20 @@ function formatSessionRow(
 }
 
 /** Print plain session table (non-interactive). */
-function printSessionTable(active: SessionData[], probeSnapshot: BackingProbeSnapshot): void {
+function printSessionTable(
+  sessions: SessionData[],
+  probeSnapshot: BackingProbeSnapshot,
+  mode: SessionListMode = 'active',
+): void {
   const botConfigs = loadBotConfigsForDisplay();
-  const multiBot = botConfigs.length > 1 || new Set(active.map(s => s.larkAppId).filter(Boolean)).size > 1;
+  const multiBot = botConfigs.length > 1 || new Set(sessions.map(s => s.larkAppId).filter(Boolean)).size > 1;
   const botLabels = new Map<string, string>();
   for (let i = 0; i < botConfigs.length; i++) {
     const b = botConfigs[i];
     botLabels.set(b.larkAppId, `bot${i + 1} (${b.cliId ?? 'claude-code'})`);
   }
 
-  const cols = { id: 10, ...(multiBot ? { bot: 22 } : {}), title: 28, dir: 28, pid: 8, uptime: 8, status: 8, target: 26 };
+  const cols = { id: 10, ...(multiBot ? { bot: 22 } : {}), title: 28, dir: 28, pid: 8, uptime: 8, status: 8, target: 30 };
 
   const headerParts = ['id'.padEnd(cols.id)];
   if (multiBot) headerParts.push('bot'.padEnd(cols.bot!));
@@ -6530,13 +6658,24 @@ function printSessionTable(active: SessionData[], probeSnapshot: BackingProbeSna
   console.log(header);
   console.log(separator);
 
-  for (const s of active) {
+  for (const s of sessions) {
     const { text } = formatSessionRow(s, multiBot, botLabels, cols, probeSnapshot);
     console.log(text);
   }
 
   console.log(separator);
-  console.log(`共 ${active.length} 个活跃会话`);
+  const dormantCount = sessions.filter(isDormantActiveSession).length;
+  if (mode === 'closed') {
+    console.log(`共 ${sessions.length} 个已关闭会话（可用 botmux resume <id> 恢复）`);
+  } else if (mode === 'all') {
+    const activeCount = sessions.filter(s => s.status === 'active').length;
+    const closedCount = sessions.filter(s => s.status === 'closed').length;
+    const dormantNote = dormantCount > 0 ? `，含 ${dormantCount} 个休眠` : '';
+    console.log(`共 ${sessions.length} 个会话（${activeCount} 个活跃${dormantNote}，${closedCount} 个已关闭）`);
+  } else {
+    const dormantNote = dormantCount > 0 ? `（含 ${dormantCount} 个休眠，下条消息自动唤醒）` : '';
+    console.log(`共 ${sessions.length} 个活跃会话${dormantNote}`);
+  }
 }
 
 function applyTmuxWindowSizeLargest(sessionName: string, socketName?: string): void {
@@ -6588,6 +6727,7 @@ function isSessionAliveForList(s: SessionData): boolean {
 }
 
 function sessionStatusLabel(s: SessionData): string {
+  if (s.status === 'closed') return 'closed';
   if (isAdoptedSession(s)) {
     const pid = adoptedCliPid(s);
     if (pid) return isProcessAlive(pid) ? 'adopt' : 'stopped';
@@ -6627,7 +6767,7 @@ function persistentTargetDisplay(target: PersistentBackendTarget): string {
 function buildBackingProbeSnapshot(sessions: readonly SessionData[]): BackingProbeSnapshot {
   const targets: PersistentBackendTarget[] = [];
   for (const session of sessions) {
-    if (isAdoptedSession(session)) continue;
+    if (session.status === 'closed' || isAdoptedSession(session)) continue;
     const target = sessionPersistentTarget(session);
     if (target) targets.push(target);
   }
@@ -6649,10 +6789,21 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
   label: string;
   attachBackend?: ManagedAttachBackend;
 } {
+  if (s.status === 'closed') {
+    return {
+      backendType: s.backendType,
+      probe: 'missing',
+      label: s.backendType ? `${s.backendType} (closed)` : 'closed',
+    };
+  }
   if (isSuspendableBackendType(s.backendType)) {
     const target = sessionPersistentTarget(s)!;
     const probe = backingProbe(snapshot, target);
-    const suffix = probe === 'exists' ? '' : ` (${probe})`;
+    const suffix = probe === 'exists'
+      ? ''
+      : isDormantActiveSession(s)
+        ? ' (dormant)'
+        : ` (${probe})`;
     return {
       backendType: s.backendType,
       target,
@@ -6703,6 +6854,7 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
 }
 
 function sessionTargetLabel(s: SessionData, snapshot?: BackingProbeSnapshot): string {
+  if (s.status === 'closed') return s.backendType ? `${s.backendType} (closed)` : 'closed';
   if (s.headless || isHeadlessChatId(s.chatId)) return 'headless';
   if (isAdoptedSession(s)) return adoptTargetLabel(s);
   return sessionBackingInfo(s, snapshot).label;
@@ -6771,7 +6923,11 @@ function shortenPath(p: string): string {
 }
 
 /** Interactive TUI session picker — returns a promise that resolves when done. */
-function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingProbeSnapshot): Promise<void> {
+function interactiveSessionPicker(
+  active: SessionData[],
+  probeSnapshot: BackingProbeSnapshot,
+  mode: SessionListMode = 'active',
+): Promise<void> {
   const botConfigs = loadBotConfigsForDisplay();
   const multiBot = botConfigs.length > 1 || new Set(active.map(s => s.larkAppId).filter(Boolean)).size > 1;
   const botLabels = new Map<string, string>();
@@ -6791,24 +6947,30 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
     backingProbe: 'exists' | 'missing' | 'unknown';
     attachBackend?: ManagedAttachBackend;
     isAdopt: boolean;
+    isClosed: boolean;
+    isDormant: boolean;
     targetLabel: string;
     canAttach: boolean;
     canWake: boolean;
   }> {
     return active.map(s => {
-      const isAdopt = isAdoptedSession(s);
-      const backing = isAdopt
-        ? { probe: 'missing' as const, label: adoptTargetLabel(s) }
-        : sessionBackingInfo(s, probeSnapshot);
+      const isClosed = s.status === 'closed';
+      const isDormant = isDormantActiveSession(s);
+      const isAdopt = !isClosed && isAdoptedSession(s);
+      const backing = isClosed
+        ? { probe: 'missing' as const, label: sessionTargetLabel(s, probeSnapshot) }
+        : isAdopt
+          ? { probe: 'missing' as const, label: adoptTargetLabel(s) }
+          : sessionBackingInfo(s, probeSnapshot);
       const targetLabel = backing.label;
-      const displayPid = sessionDisplayPid(s);
-      const alive = isSessionAliveForList(s);
+      const displayPid = isClosed ? undefined : sessionDisplayPid(s);
+      const alive = isClosed ? false : isSessionAliveForList(s);
       const botLabel = s.larkAppId ? (botLabels.get(s.larkAppId) ?? s.larkAppId.substring(0, 16)) : '-';
       const cells: Record<SessionPickerColumnKey, string> = {
         id: s.sessionId.substring(0, 8),
         bot: botLabel,
         title: s.title || '(untitled)',
-        dir: shortenPath(s.workingDir || '-'),
+        dir: formatSessionDirDisplay(s, true),
         pid: displayPid ? String(displayPid) : '-',
         uptime: formatDuration(Date.now() - new Date(s.createdAt).getTime()),
         status: sessionStatusLabel(s),
@@ -6831,12 +6993,15 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
         backingProbe: backing.probe,
         attachBackend: 'attachBackend' in backing ? backing.attachBackend : undefined,
         isAdopt,
+        isClosed,
+        isDormant,
         targetLabel,
-        canAttach: !isAdopt
+        canAttach: !isClosed
+          && !isAdopt
           && backing.probe === 'exists'
           && !!('attachBackend' in backing && backing.attachBackend)
           && !!('target' in backing && backing.target),
-        canWake: canWakeDormantBackendForAttach({
+        canWake: !isClosed && canWakeDormantBackendForAttach({
           isAdopt,
           probe: backing.probe,
           realManagedSession: isRealManagedSession(s),
@@ -6948,7 +7113,13 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
       process.stdout.write(`${blankRowPrefix()}${separator}\n`);
       process.stdout.write(`${blankRowPrefix()}\x1b[2m${header}\x1b[0m\n`);
       process.stdout.write(`${blankRowPrefix()}${separator}\n`);
-      const emptyLabel = hasUnmigratedStores() ? '会话库待迁移' : '没有活跃会话';
+      const emptyLabel = hasUnmigratedStores()
+        ? '会话库待迁移'
+        : mode === 'closed'
+          ? '没有已关闭会话'
+          : mode === 'all'
+            ? '没有会话'
+            : '没有活跃会话';
       process.stdout.write(`\n${blankRowPrefix()}\x1b[2m${fitLine(emptyLabel, Math.max(0, layout.termWidth - layout.prefixWidth))}\x1b[0m\n`);
       process.stdout.write(`${blankRowPrefix()}${separator}\n`);
       process.stdout.write(`\n${footerPrefix()}\x1b[2m${fitLine('q 退出', footerContentWidth())}\x1b[0m\n`);
@@ -6995,7 +7166,9 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
     const selected = rows[cursor];
     const width = footerContentWidth();
     let footerLine: string;
-    if (selected.isAdopt) {
+    if (selected.isClosed) {
+      footerLine = styledFooter('dim', `已关闭会话（运行 botmux resume ${selected.session.sessionId.substring(0, 8)} 恢复）`, width);
+    } else if (selected.isAdopt) {
       const suffix = '  Enter 已禁用；请直接使用原 tmux/zellij/herdr 客户端。';
       const labelWidth = Math.max(0, width - displayWidth(suffix));
       footerLine = `${styledFooter('warn', selected.targetLabel, labelWidth)}\x1b[2m${fitLine(suffix, width)}\x1b[0m`;
@@ -7003,6 +7176,8 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
       footerLine = styledFooter('success', `${selected.attachBackend}: ${selected.backendTarget?.sessionName}`, width);
     } else if (selected.canWake) {
       footerLine = styledFooter('warn', `${selected.targetLabel}（Enter 恢复并连接）`, width);
+    } else if (selected.isDormant) {
+      footerLine = styledFooter('warn', `${selected.targetLabel}（休眠/挂起中，下条飞书消息自动唤醒）`, width);
     } else {
       footerLine = styledFooter('dim', `${selected.targetLabel}（不可连接）`, width);
     }
@@ -7149,6 +7324,11 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
 
       // d or x — delete session
       if (key === 'd' || key === 'x') {
+        if (rows[cursor]?.isClosed) {
+          flash = { style: 'dim', text: '该会话已关闭，无需删除' };
+          render();
+          return;
+        }
         confirmDelete = true;
         render();
         return;
@@ -7157,6 +7337,11 @@ function interactiveSessionPicker(active: SessionData[], probeSnapshot: BackingP
       // Enter — attach to a managed persistent backend.
       if (key === '\r' || key === '\n') {
         const selected = rows[cursor];
+        if (selected.isClosed) {
+          flash = { style: 'dim', text: `该会话已关闭，请运行 botmux resume ${selected.session.sessionId.substring(0, 8)} 恢复` };
+          render();
+          return;
+        }
         if (selected.isAdopt) {
           flash = { style: 'warn', text: `这是 adopt 会话；botmux 不 attach 用户 pane。目标: ${selected.targetLabel}` };
           render();
@@ -7329,13 +7514,29 @@ async function cmdManagedHcAttach(args: string[]): Promise<void> {
 }
 
 async function cmdList(): Promise<void> {
+  const showAll = process.argv.includes('--all');
+  const showClosedOnly = !showAll && process.argv.includes('--closed');
+  const listMode: SessionListMode = showAll ? 'all' : showClosedOnly ? 'closed' : 'active';
+
   const sessions = loadSessions();
   // 个人助理模式：从某个 owner 的会话里跑 list，只列同一 owner 的会话。
   const selfSid = findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID;
   const selfOwner = selfSid ? (sessions.get(selfSid) as any)?.assistantOwnerOpenId as string | undefined : undefined;
-  const active = [...sessions.values()].filter(s => s.status === 'active'
-    && (!selfOwner || (s as any).assistantOwnerOpenId === selfOwner));
+  const ownerScoped = [...sessions.values()].filter(s => !selfOwner || (s as any).assistantOwnerOpenId === selfOwner);
+  const active = ownerScoped.filter(s => s.status === 'active');
+  const closed = ownerScoped.filter(s => s.status === 'closed');
+  const sortNewestFirst = (list: SessionData[]): SessionData[] =>
+    [...list].sort((a, b) => new Date(b.closedAt ?? b.createdAt).getTime() - new Date(a.closedAt ?? a.createdAt).getTime());
+
   if (process.argv.includes('--json')) {
+    const selected = listMode === 'closed'
+      ? sortNewestFirst(closed)
+      : listMode === 'all'
+        ? [
+          ...[...active].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+          ...sortNewestFirst(closed),
+        ]
+        : active;
     // An in-session reader only gets the migration status of its own bot.
     const callerAppId = (selfSid && sessions.get(selfSid)?.larkAppId) || process.env.BOTMUX_LARK_APP_ID;
     const partial = hasUnmigratedStores() && (selfSid || isSessionScopedCliProcess() || isolatedCliProcess()
@@ -7343,102 +7544,126 @@ async function cmdList(): Promise<void> {
       : true);
     console.log(JSON.stringify({
       ...(partial ? { partial: true, reason: 'unmigrated_store' } : {}),
-      sessions: active.map(session => ({
-        ...session,
-        ...(session.dispatchLaunchSpec ? {
-          requestedLaunch: session.dispatchLaunchSpec.requested,
-          ...(session.dispatchLaunchSpec.effectiveRuntime ? {
-            effectiveRuntime: session.dispatchLaunchSpec.effectiveRuntime,
+      sessions: selected.map(session => {
+        const missingDir = isSessionWorkingDirMissing(session);
+        const dormant = isDormantActiveSession(session);
+        return {
+          ...session,
+          displayStatus: sessionStatusLabel(session),
+          ...(dormant ? { dormant: true } : {}),
+          ...(missingDir ? { missingDir: true } : {}),
+          ...(session.dispatchLaunchSpec ? {
+            requestedLaunch: session.dispatchLaunchSpec.requested,
+            ...(session.dispatchLaunchSpec.effectiveRuntime ? {
+              effectiveRuntime: session.dispatchLaunchSpec.effectiveRuntime,
+            } : {}),
           } : {}),
-        } : {}),
-      })),
+        };
+      }),
     }));
-    if (partial && active.length === 0) process.exitCode = 1;
+    if (partial && selected.length === 0) process.exitCode = 1;
     return;
   }
+
   // One immutable control-plane snapshot per invocation. In particular, ZMX's
   // full-list probe walks every per-session daemon, so running it once per row
   // would make a large session list quadratic and amplify socket timeouts.
-  const probeSnapshot = buildBackingProbeSnapshot(active);
+  const probeSnapshot: BackingProbeSnapshot = listMode === 'closed'
+    ? new Map()
+    : buildBackingProbeSnapshot(active);
 
-  // Auto-prune only never-activated daemon-command scratches (e.g. an
-  // unconfirmed /adopt that only posted a picker card, /help, an abandoned
-  // /relay picker). Such a scratch never forked
-  // a worker, so it has no cliId / lastCliInput / adoptedFrom — the same "was it
-  // ever a real CLI session" markers isRelayableRealSession uses. Closing it is
-  // fine, but the "进程已死且无 tmux session" notice wrongly implies a CLI ran
-  // and crashed, which is exactly the confusing output users hit after /adopt.
-  const prunedScratch: SessionData[] = [];
   const live: SessionData[] = [];
-  const listNowMs = Date.now();
-  for (const s of active) {
-    if (isAdoptedSession(s)) {
-      // A sandbox can deny signal-zero probes of the external CLI with EPERM.
-      // Listing must not turn that lack of visibility into a permanent close
-      // of its live bridge. Retain even a stale/missing pid for explicit detach.
-      live.push(s);
-      continue;
-    }
-
-    const hasPid = !!(s.pid && isProcessAlive(s.pid));
-    const hasBackingSession = hasRecoverableBackingSession(s, probeSnapshot);
-    const disposition = sessionListDisposition(s, { hasPid, hasBackingSession }, listNowMs);
-    // Non-adopt sessions are only ever kept or pruned-as-scratch now: a real
-    // managed session with a missing backing is dormant-recoverable, never
-    // auto-closed by this read command (see sessionListDisposition).
-    if (disposition === 'prune_scratch') prunedScratch.push(s);
-    else live.push(s);
-  }
-  const closeNow = async (arr: SessionData[], kind: 'scratch' | 'real'): Promise<number> => {
-    let closed = 0;
-    for (const s of arr) {
-      if (await pruneSessionAuthoritatively(s)) {
-        closed++;
-      } else {
-        // The owning daemon observed a newly unsettled FIFO after this CLI's
-        // liveness snapshot, or still has the row in memory. Keep it visible
-        // instead of abandoning it: mutating only the store here would let the
-        // next message resurrect exactly the session auto-prune claimed to close.
+  if (listMode !== 'closed') {
+    // Auto-prune only never-activated daemon-command scratches (e.g. an
+    // unconfirmed /adopt that only posted a picker card, /help, an abandoned
+    // /relay picker). Such a scratch never forked
+    // a worker, so it has no cliId / lastCliInput / adoptedFrom — the same "was it
+    // ever a real CLI session" markers isRelayableRealSession uses. Closing it is
+    // fine, but the "进程已死且无 tmux session" notice wrongly implies a CLI ran
+    // and crashed, which is exactly the confusing output users hit after /adopt.
+    const prunedScratch: SessionData[] = [];
+    const listNowMs = Date.now();
+    for (const s of active) {
+      if (isAdoptedSession(s)) {
+        // A sandbox can deny signal-zero probes of the external CLI with EPERM.
+        // Listing must not turn that lack of visibility into a permanent close
+        // of its live bridge. Retain even a stale/missing pid for explicit detach.
         live.push(s);
-        console.warn(
-          `⚠️ 未自动清理 ${kind === 'scratch' ? '占位' : '会话'} ${s.sessionId.substring(0, 8)}：owner 仍持有该会话或存在未结算派发`,
-        );
+        continue;
       }
+
+      const hasPid = !!(s.pid && isProcessAlive(s.pid));
+      const hasBackingSession = hasRecoverableBackingSession(s, probeSnapshot);
+      const disposition = sessionListDisposition(s, { hasPid, hasBackingSession }, listNowMs);
+      // Non-adopt sessions are only ever kept or pruned-as-scratch now: a real
+      // managed session with a missing backing is dormant-recoverable, never
+      // auto-closed by this read command (see sessionListDisposition).
+      if (disposition === 'prune_scratch') prunedScratch.push(s);
+      else live.push(s);
     }
-    return closed;
-  };
-  const primaryMode = localCliCoordinationMode() === 'primary';
-  if (primaryMode) {
-    // Keep `list` read-only in primary mode. These rows come from the Pod-local
-    // store, so even an apparently harmless scratch cleanup could close only
-    // the local row while PostgreSQL keeps the canonical Session active.
-    live.push(...prunedScratch);
-    const skipped = prunedScratch.length;
-    if (skipped > 0) {
-      console.warn(`⚠️ primary coordination 下已跳过 ${skipped} 个本地会话的自动清理；本次仅展示，不修改状态。`);
+    const closeNow = async (arr: SessionData[], kind: 'scratch' | 'real'): Promise<number> => {
+      let closedCount = 0;
+      for (const s of arr) {
+        if (await pruneSessionAuthoritatively(s)) {
+          closedCount++;
+        } else {
+          // The owning daemon observed a newly unsettled FIFO after this CLI's
+          // liveness snapshot, or still has the row in memory. Keep it visible
+          // instead of abandoning it: mutating only the store here would let the
+          // next message resurrect exactly the session auto-prune claimed to close.
+          live.push(s);
+          console.warn(
+            `⚠️ 未自动清理 ${kind === 'scratch' ? '占位' : '会话'} ${s.sessionId.substring(0, 8)}：owner 仍持有该会话或存在未结算派发`,
+          );
+        }
+      }
+      return closedCount;
+    };
+    const primaryMode = localCliCoordinationMode() === 'primary';
+    if (primaryMode) {
+      // Keep `list` read-only in primary mode. These rows come from the Pod-local
+      // store, so even an apparently harmless scratch cleanup could close only
+      // the local row while PostgreSQL keeps the canonical Session active.
+      live.push(...prunedScratch);
+      const skipped = prunedScratch.length;
+      if (skipped > 0) {
+        console.warn(`⚠️ primary coordination 下已跳过 ${skipped} 个本地会话的自动清理；本次仅展示，不修改状态。`);
+      }
+    } else {
+      // Scratches: close silently — they were placeholders, not dead sessions.
+      await closeNow(prunedScratch, 'scratch');
     }
-  } else {
-    // Scratches: close silently — they were placeholders, not dead sessions.
-    await closeNow(prunedScratch, 'scratch');
+
+    // Sort active by creation time, newest first
+    live.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
-  // Sort by creation time, newest first
-  live.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const displayed = listMode === 'closed'
+    ? sortNewestFirst(closed)
+    : listMode === 'all'
+      ? [...live, ...sortNewestFirst(closed)]
+      : live;
 
-  if (live.length === 0) {
+  if (displayed.length === 0) {
     if (hasUnmigratedStores()) process.exit(1);
-    console.log('没有活跃会话。');
+    console.log(
+      listMode === 'closed'
+        ? '没有已关闭会话。'
+        : listMode === 'all'
+          ? '没有会话。'
+          : '没有活跃会话。',
+    );
     return;
   }
 
   // Non-TTY (piped output) or explicit --plain flag: plain table
   if (!process.stdout.isTTY || process.argv.includes('--plain')) {
-    printSessionTable(live, probeSnapshot);
+    printSessionTable(displayed, probeSnapshot, listMode);
     return;
   }
 
   // Interactive TUI
-  await interactiveSessionPicker(live, probeSnapshot);
+  await interactiveSessionPicker(displayed, probeSnapshot, listMode);
 }
 
 async function cmdDelete(): Promise<void> {
@@ -9815,19 +10040,41 @@ async function cmdResume(): Promise<void> {
   const target = process.argv[3];
   if (!target) {
     console.error('用法: botmux resume <session-id|prefix>');
-    console.error('  通过 botmux list 查看活跃会话；resume 仅适用于 status=closed 的会话');
+    console.error('  通过 botmux list --closed 查看已关闭会话；resume 仅适用于 status=closed 的会话（活跃/挂起会话会在下条飞书消息自动唤醒）');
     process.exit(1);
   }
 
   const sessions = loadSessions();
   const closed = [...sessions.values()].filter(s => s.status === 'closed');
-  if (closed.length === 0) {
-    console.error('没有已关闭的会话可恢复。');
-    process.exit(1);
-  }
+  const active = [...sessions.values()].filter(s => s.status === 'active');
   const matches = closed.filter(s => s.sessionId.startsWith(target));
   if (matches.length === 0) {
-    console.error(`❌ 未找到匹配 "${target}" 的已关闭会话`);
+    const activeMatches = active.filter(s => s.sessionId.startsWith(target));
+    if (activeMatches.length > 0) {
+      if (activeMatches.length === 1) {
+        const s = activeMatches[0];
+        const statusLabel = sessionStatusLabel(s);
+        const dormant = isDormantActiveSession(s) || isColdResumeDormant(s);
+        if (dormant) {
+          console.error(`ℹ️  会话 ${s.sessionId.substring(0, 12)} (${s.title || '(untitled)'}) 当前处于休眠/挂起状态（status=active, ${statusLabel}），无需运行 botmux resume。`);
+          console.error('   该会话仍为活跃路由，下一条飞书消息会自动冷启动唤醒并续接上下文；或用 `botmux list` 进入交互式列表按 Enter 立即唤醒。');
+        } else {
+          console.error(`ℹ️  会话 ${s.sessionId.substring(0, 12)} (${s.title || '(untitled)'}) 当前仍处于活跃状态（status=active, ${statusLabel}），无需运行 botmux resume。`);
+          console.error('   可直接在原飞书话题发消息继续对话（挂起/休眠会话也会在下条飞书消息时自动唤醒）；用 `botmux list --closed` 查看已关闭会话。');
+        }
+      } else {
+        console.error(`ℹ️  "${target}" 匹配了 ${activeMatches.length} 个活跃/挂起中的会话（无需 botmux resume，下一条飞书消息会自动唤醒）：`);
+        for (const s of activeMatches) {
+          console.error(`   ${s.sessionId.substring(0, 12)}  [${sessionStatusLabel(s)}]  ${s.title || '(untitled)'}`);
+        }
+      }
+      process.exit(1);
+    }
+    if (closed.length === 0) {
+      console.error('没有已关闭的会话可恢复。');
+    } else {
+      console.error(`❌ 未找到匹配 "${target}" 的已关闭会话（可用 botmux list --closed 查看已关闭会话）`);
+    }
     process.exit(1);
   }
   if (matches.length > 1) {
@@ -10128,7 +10375,9 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   restart     重启 daemon（同样接受 --companion-secret-file / --companion-bot；--with-plugin 显式先停再启动 auto service）
   deployment identity|verify --json
               查询构建身份或执行本机配置的部署前验证；必选测试失败时拒绝启动、重启或切换全局命令
-  logs        查看/跟随 daemon 日志（--lines N, --bot <0-based-index|name|appId>, --no-follow 只打印不跟随）
+  logs        查看/跟随日志（默认 daemon 日志；--lines N, --bot <0-based-index|name|appId>,
+              --dashboard 查看 dashboard-*.log, --supervisor 查看 supervisor-*.log,
+              --maintenance 查看 maintenance-restart.log, --no-follow 只打印不跟随）
   sandbox-network-policy check <JSON文件> | set <appId> <JSON文件> | clear <appId>
               配置 Linux 本地 PTY oncall 公网/内网目标 IP 策略，下个新会话生效
   wecom start|stop|restart|logs|identify
@@ -10139,7 +10388,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               启动有鉴权的本机模型协议入口（Chat Completions 子集）
   env-policy get|set <JSON>|unset [--bot <name|appId>]
               查看或配置本 bot 的进程环境继承（仅显示模式/变量名）
-  status      查看 daemon 状态
+  status      查看 daemon 与 dashboard 状态（--json 输出结构化 JSON）
   upgrade     升级到最新版本（别名：update）
               支持可选 target：canary / beta / rc 等频道，或具体版本号（默认 latest）
   dashboard current
@@ -10179,7 +10428,10 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               查看文档评论分块投递账本；人工核实 provider 响应未知的分块后，
               用 resolve --outcome delivered|not-delivered --yes 恢复后续重试
   list        列出活跃会话（交互式选择并连接 tmux）
+              --closed 只列已关闭会话（用于查找 botmux resume 的会话 ID）
+              --all    同时列出活跃与已关闭会话
               --plain  纯文本表格输出（管道/脚本场景）
+              --json   结构化 JSON 输出（含 displayStatus / dormant / missingDir）
   observe [--session <id>] [--lark-app <appId>] [--include-raw] [--include-task] [--active|--since <时长>]
               通过 daemon 实时 IPC 输出 canonical worker/session JSON；失败保持 unknown，不回退缓存
               --include-task 附任务状态；--active / --since 只列没关闭且在跑或窗口内有消息的会话

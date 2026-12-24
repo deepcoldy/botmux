@@ -7607,19 +7607,56 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('没有活跃的会话');
     });
 
-    it('should auto-create the directory and switch when path does not exist', async () => {
+    it('should refuse bare /cd when path does not exist and hint --create / -p without creating dir or killing worker', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+
+      const ds = makeDaemonSession();
+      const originalWorkingDir = ds.workingDir;
+      const deps = makeDeps(ds);
+
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/path'), deps, LARK_APP_ID);
+
+      expect(mkdirSync).not.toHaveBeenCalled();
+      expect(killWorker).not.toHaveBeenCalled();
+      expect(suspendWorker).not.toHaveBeenCalled();
+      expect(ds.workingDir).toBe(originalWorkingDir);
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain('目录不存在');
+      expect(replyContent).toContain('/cd --create');
+      expect(replyContent).toContain('/cd -p');
+    });
+
+    it.each([
+      '/cd --create /brand-new/path',
+      '/cd -p /brand-new/path',
+      '/cd /brand-new/path --create',
+      '/cd /brand-new/path -p',
+    ])('should create the directory and switch when explicit create flag is passed (%s)', async (cmd) => {
       vi.mocked(existsSync).mockReturnValue(false);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
-      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/path'), deps, LARK_APP_ID);
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage(cmd), deps, LARK_APP_ID);
 
       expect(mkdirSync).toHaveBeenCalledWith('/brand-new/path', { recursive: true });
       expect(killWorker).toHaveBeenCalledWith(ds);
       expect(ds.workingDir).toBe('/brand-new/path');
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已自动创建并切换');
+    });
+
+    it.each(['/cd --create', '/cd -p'])('should show usage when %s is given without a path', async (cmd) => {
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage(cmd), deps, LARK_APP_ID);
+
+      expect(mkdirSync).not.toHaveBeenCalled();
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain('用法');
+      expect(replyContent).toContain('/cd <path>');
     });
 
     it('should reject before path creation while Codex App dispatch ownership is non-empty', async () => {
@@ -7631,7 +7668,7 @@ describe('handleCommand', () => {
       const originalWorkingDir = ds.workingDir;
       const deps = makeDeps(ds);
 
-      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/owned'), deps, LARK_APP_ID);
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd --create /brand-new/owned'), deps, LARK_APP_ID);
 
       expect(mkdirSync).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
@@ -7647,7 +7684,7 @@ describe('handleCommand', () => {
       const originalWorkingDir = ds.workingDir;
       const deps = makeDeps(ds);
 
-      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/riff-role'), deps, LARK_APP_ID);
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd --create /brand-new/riff-role'), deps, LARK_APP_ID);
 
       expect(mkdirSync).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
@@ -7669,7 +7706,7 @@ describe('handleCommand', () => {
       const originalWorkingDir = ds.workingDir;
       const deps = makeDeps(ds);
 
-      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/mojo-role'), deps, LARK_APP_ID);
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd --create /brand-new/mojo-role'), deps, LARK_APP_ID);
 
       expect(mkdirSync).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
@@ -7680,14 +7717,14 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('/close');
     });
 
-    it('should reject /cd when auto-create fails', async () => {
+    it('should reject /cd --create when auto-create fails', async () => {
       vi.mocked(existsSync).mockReturnValue(false);
       vi.mocked(mkdirSync).mockImplementationOnce(() => { throw new Error('EACCES: permission denied'); });
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
-      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/denied'), deps, LARK_APP_ID);
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd --create /brand-new/denied'), deps, LARK_APP_ID);
 
       expect(killWorker).not.toHaveBeenCalled();
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
@@ -7736,11 +7773,31 @@ describe('handleCommand', () => {
         const ds = makeDaemonSession({ chatType: 'group' });
         const deps = makeDeps(ds);
 
-        await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /data00/secret-cd-denied'), deps, LARK_APP_ID);
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd --create /data00/secret-cd-denied'), deps, LARK_APP_ID);
 
         const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
         expect(replyContent).toContain('无法创建目录');
         expect(replyContent).not.toContain('/data00/secret-cd-denied');
+      } finally {
+        restoreResolver();
+      }
+    });
+
+    it('redacts the resolved path in bare /cd missing-dir hints while preserving --create / -p examples (#4961)', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      const restoreResolver = setHideLocalAddressesResolver(() => true);
+      try {
+        const ds = makeDaemonSession({ chatType: 'group' });
+        const deps = makeDeps(ds);
+
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /data00/Secret Team/typo-dir'), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain('目录不存在');
+        expect(replyContent).toContain('/cd --create <path>');
+        expect(replyContent).toContain('/cd -p <path>');
+        expect(replyContent).not.toContain('Secret Team');
+        expect(replyContent).not.toContain('typo-dir');
       } finally {
         restoreResolver();
       }
@@ -7798,7 +7855,7 @@ describe('handleCommand', () => {
         const deps = makeDeps(ds);
         const secret = '/data00/Secret Team/new-proj';
 
-        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd ${secret}`), deps, LARK_APP_ID);
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd --create ${secret}`), deps, LARK_APP_ID);
 
         const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
         expect(replyContent).toContain('已自动创建并切换');
@@ -7818,7 +7875,7 @@ describe('handleCommand', () => {
         const deps = makeDeps(ds);
         const secret = '/data00/Secret Team/denied-dir';
 
-        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd ${secret}`), deps, LARK_APP_ID);
+        await handleCommand('/cd', ROOT_ID, makeLarkMessage(`/cd --create ${secret}`), deps, LARK_APP_ID);
 
         const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
         expect(replyContent).toContain('无法创建目录');
