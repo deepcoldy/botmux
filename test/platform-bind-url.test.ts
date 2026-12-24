@@ -466,6 +466,76 @@ describe('botmux bind <platform-url>', () => {
     });
   });
 
+  it('replaces a stale request alias with the rotated generation instead of preserving the retired one', async () => {
+    // A real prior URL bind persists requestMachineId equal to its request ID.
+    // The seed() helper omits it, so seed the realistic shape explicitly.
+    upsertPlatformBinding({
+      platformUrl: A,
+      machineId: MACHINE_A,
+      machineToken: 'old-token',
+      name: `machine-${MACHINE_A}`,
+      teams: [],
+      requestMachineId: MACHINE_A,
+    });
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-rotated' }))
+      .mockResolvedValueOnce(approved('rotated-token', MACHINE_B));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({
+      machineId: MACHINE_B,
+      requestMachineId: MACHINE_B,
+      machineToken: 'rotated-token',
+    });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('fails closed when a rotated approval echoes the retired committed machine ID', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-new' }))
+      .mockResolvedValueOnce(approved('late-echo-token', MACHINE_A));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    // The rotated pending generation must survive the rejected approval for resume.
+    expect(pendingMachineId()).toBe(MACHINE_B);
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n');
+    expect(errors).toContain('仍返回已停用的旧机器 ID');
+    expect(errors).toContain('--fresh');
+  });
+
+  it('recovers when a previous rotation advanced the revision tombstone but died before replacing pending', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    // Simulate the write-ahead half-step: tombstone is at revision 2 while the
+    // pending leaf still carries the retired request ID (or is absent).
+    writeSecureHostFileSync(PLATFORM_BINDING_REVISION_PATH, '2\n');
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [new URL(A).origin]: MACHINE_A } }, null, 2) + '\n',
+      PLATFORM_BINDING_MAX_BYTES,
+    );
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-recovered' }))
+      .mockResolvedValueOnce(approved('recovered-token', MACHINE_B));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_B, MACHINE_B,
+    ]);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'recovered-token' });
+    expect(pendingMachineId()).toBeNull();
+  });
+
   it('rejects a pre-rotation approval without letting it commit or clear the new pending generation', async () => {
     seed(A, MACHINE_A, 'old-token');
     let releaseOld: ((value: ReturnType<typeof approved>) => void) | undefined;
