@@ -119,6 +119,7 @@ import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome } from '../services/im-delivery-recovery.js';
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
+import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -368,6 +369,7 @@ import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } fro
 import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import {
+  ExistingAppServerAdoptRequiredError,
   isAntigravityExistingAppServerConfig,
   isCodexExistingAppServerConfig,
   normalizeExistingAppServerEndpoint,
@@ -465,10 +467,10 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, flushTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
-import { ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
@@ -3048,8 +3050,13 @@ async function reconcileImDeliveryTerminals(journal: ReturnType<typeof outputDel
       try {
         let error: unknown;
         let committed: 'completed' | 'failed' | undefined;
+        const activeSession = active?.session.sessionId === item.sessionId ? active : findActiveBySessionId(item.sessionId);
+        const terminalNativeTurnId = activeSession?.larkAppId === journal.appId
+          ? lookupTurnNativeTurnId(activeSession, item.turnId, item.dispatchAttempt)
+          : undefined;
         await enqueueTurnTerminal({ dataDir: config.session.dataDir, botAppId: journal.appId, sessionId: item.sessionId,
           terminal: { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, status: initial,
+            ...(terminalNativeTurnId ? { nativeTurnId: terminalNativeTurnId } : {}),
             completedAtMs: item.completedAtMs, durationMs: item.durationMs },
           resolveStatusAtWrite: () => {
             error = undefined;
@@ -31276,7 +31283,8 @@ function forkWorkerPrepared(
     && (!entrySelection || (entrySelection.cliId === 'codex' && !entrySelection.wrapperCli))
     && ds.session.existingAppServerEndpoint === undefined
   ) {
-    throw new Error(
+    throw new ExistingAppServerAdoptRequiredError(
+      'codex',
       'this BotMux bot attaches only to an existing Codex App conversation; '
       + 'use /adopt to select the thread before sending task input',
     );
@@ -31287,7 +31295,8 @@ function forkWorkerPrepared(
     && (!entrySelection || (entrySelection.cliId === 'antigravity' && !entrySelection.wrapperCli))
     && ds.session.sharedServer === undefined
   ) {
-    throw new Error(
+    throw new ExistingAppServerAdoptRequiredError(
+      'antigravity',
       'this BotMux bot attaches only to an existing Antigravity shared-server conversation; '
       + 'use /adopt to select a conversation before sending task input',
     );
@@ -31305,7 +31314,8 @@ function forkWorkerPrepared(
       );
     }
     if (!ds.session.cliSessionId) {
-      throw new Error(
+      throw new ExistingAppServerAdoptRequiredError(
+        'codex',
         'existing Codex App Server session has no selected thread id; '
         + 'use /adopt to select a Codex App conversation first',
       );
@@ -31339,7 +31349,8 @@ function forkWorkerPrepared(
       );
     }
     if (!ds.session.cliSessionId) {
-      throw new Error(
+      throw new ExistingAppServerAdoptRequiredError(
+        'antigravity',
         'Antigravity shared-server session has no selected conversation id; '
         + 'use /adopt to select an Antigravity conversation first',
       );
@@ -35054,11 +35065,14 @@ function setupWorkerHandlers(
                   // ordered duplicate terminal remains idempotent. The
                   // turn.finished notice waits until this write and the ledger
                   // write below both succeed.
+                  const settledNativeTurnId = msg.nativeTurnId
+                    ?? lookupTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt);
                   await cb.onTurnTerminal?.(ds, {
                     type: 'turn_terminal',
                     sessionId: ds.session.sessionId,
                     turnId: msg.turnId,
                     dispatchAttempt: msg.dispatchAttempt,
+                    ...(settledNativeTurnId ? { nativeTurnId: settledNativeTurnId } : {}),
                     ...codexAppSettlementOutcome(msg),
                     // The worker measured this turn; carry its numbers onto the
                     // synthesized terminal. This row is written FIRST and the
@@ -36214,6 +36228,20 @@ function setupWorkerHandlers(
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
           logger.warn(`[${t}] native input receipt handler failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        break;
+      }
+      case 'turn_native_anchor': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored turn_native_anchor from stale worker generation`);
+          break;
+        }
+        if (msg.turnId && msg.nativeTurnId) {
+          rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
         }
         break;
       }
@@ -42657,6 +42685,9 @@ function setupWorkerHandlers(
           );
           break;
         }
+        if (msg.nativeTurnId && msg.turnId) {
+          rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+        }
         if (msg.errorCode !== 'antigravity_eligibility_failed' && ownsLifecycleMutation()) {
           ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
         }
@@ -45393,6 +45424,9 @@ function setupWorkerHandlers(
       case 'final_output': {
         if (ds.worker === worker && ownsLifecycleMutation() && msg.sessionId === ds.session.sessionId) {
           ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
+          if (msg.nativeTurnId && msg.turnId) {
+            rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+          }
         }
         if (msg.turnId) callbacks?.onCodexCapacitySettle?.(ds, 'final_output', msg.turnId);
         if (!msg.handoff) {
@@ -46545,6 +46579,9 @@ function setupWorkerHandlers(
       }
       if (deliveryAdmission.kind === 'historical') {
         if (msg.type === 'turn_terminal') {
+          if (msg.sessionId === ds.session.sessionId && msg.nativeTurnId && msg.turnId) {
+            rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+          }
           await cb.onTurnTerminal?.(ds, msg, { workerGeneration: metadata!.producer.generation,
             ...(deferredHistorical ? { deliveryStatus: 'pending' as const } : {}) });
           if (deferredHistorical) await reconcileImDeliveryTerminals(journal!, msg.sessionId, msg.turnId, ds);
@@ -48131,41 +48168,6 @@ function settleDeferredBackgroundReactions(
  *
  * Best-effort: the answer is already delivered, so a persistence failure is
  * logged, never thrown. */
-function turnNativeTurnIdKey(turnId: string, dispatchAttempt?: number): string {
-  return dispatchAttempt !== undefined ? `${turnId}\0${dispatchAttempt}` : turnId;
-}
-
-function rememberTurnNativeTurnId(
-  ds: DaemonSession,
-  turnId: string,
-  dispatchAttempt: number | undefined,
-  nativeTurnId: string,
-): void {
-  const trimmed = nativeTurnId.trim();
-  if (!trimmed) return;
-  const map = ds.turnNativeTurnIds ??= new Map<string, string>();
-  const key = turnNativeTurnIdKey(turnId, dispatchAttempt);
-  map.delete(key);
-  map.set(key, trimmed);
-  while (map.size > 128) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
-function lookupTurnNativeTurnId(
-  ds: DaemonSession,
-  turnId: string,
-  dispatchAttempt?: number,
-): string | undefined {
-  const map = ds.turnNativeTurnIds;
-  if (!map) return undefined;
-  if (dispatchAttempt === undefined) return map.get(turnId);
-  return map.get(turnNativeTurnIdKey(turnId, dispatchAttempt))
-    ?? (dispatchAttempt <= 1 ? map.get(turnId) : undefined);
-}
-
 async function persistFinalOutputDelivery(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -49694,6 +49696,39 @@ function deliverFinalOutput(
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
             ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
+      const { replyCardFinalAsNewMessageAfterMs } = getBot(ds.larkAppId).config;
+      const answerOnReplyCard = !managedReceiver && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
+        && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+      let answerApart = false;
+      let answeredMessageId: string | undefined;
+      // Without the option this only recognises an answer sent apart before it was removed.
+      if (answerOnReplyCard && (replyCardFinalAsNewMessageAfterMs !== undefined || !durableDelivery)) {
+        try {
+          const store = new TurnReplyCardStore(config.session.dataDir);
+          const key = replyCardKey(ds, msg.turnId, msg.dispatchAttempt);
+          const record = store.read(key);
+          const overdue = store.answerOverdue(key, replyCardFinalAsNewMessageAfterMs);
+          answerApart = replyCardAnswerGoesApart(overdue, record);
+          // The answer is already out as its own message (often the model's own send):
+          // neither send it again nor edit it into the card.
+          // Receipts stay on that message; without its id, the card stands in, and a card
+          // whose own id is unknown leaves the send ledger.
+          const priorMessageId = record?.externalFinalMessageId ?? (answerApart && record?.externalFinal
+            ? record.messageId ?? new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+              larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+            })?.messageId
+            : undefined);
+          if (priorMessageId) {
+            answerApart = false;
+            answeredMessageId = priorMessageId;
+          } else answerApart = replyCardAnswerGoesApart(overdue, record, cardJson);
+        } catch (error) {
+          // The answer may be out already: do not risk a second message. If it is not,
+          // the card update below delivers it or reports this itself.
+          answerApart = false;
+          logger.warn(`[${t}] reply-card record: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       const sendFinal = (content: string) => scopedReply(
         content,
         providerOutput.msgType,
@@ -49751,7 +49786,7 @@ function deliverFinalOutput(
           const recoveredTransport = outputControl.readTransport?.(`text:${fallbackMentionlessUuid}`)
             ?? outputControl.readTransport?.(`text:${fallbackTextUuid}`);
           if (recoveredTransport?.msgType === 'text') {
-            const fromUnifiedCard = !handoff && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+            const fromUnifiedCard = !answerApart && !handoff && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy';
             activePlainTextFallback = {
               text: recoveredTransport.content,
               uuid: recoveredTransport.providerUuid,
@@ -49770,7 +49805,7 @@ function deliverFinalOutput(
         && knownUnifiedReceiptRecord?.messageId === knownFinalReceipt.messageId
         && knownUnifiedReceiptRecord.finalDelivered === true
         && replyCardIsTerminal(knownUnifiedReceiptRecord);
-      const willTryUnifiedReply = !activePlainTextFallback
+      const willTryUnifiedReply = !activePlainTextFallback && !answerApart && !answeredMessageId
         && !(recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff || substituteOwnerDelivery)
         && !managedReceiver && (!msg.kind || msg.kind === 'bridge')
         && (!knownFinalReceipt || canReuseKnownUnifiedRecord);
@@ -49798,10 +49833,25 @@ function deliverFinalOutput(
                 ...(frozenReplyTarget ? { deliveredTarget: frozenReplyTarget } : {}),
                 owns: () => { assertFinalStillNeeded(); return isStillOwned(); },
                 ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
+              .catch(async error => {
+                // A card past Feishu's edit window refuses every later PATCH: send the answer apart.
+                if (!answerOnReplyCard || replyCardFinalAsNewMessageAfterMs === undefined
+                  || hasPriorUncertainCardAttempt(error) || imageFallback.hadUncertainCardAttempt
+                  || !(error instanceof MessageUpdateExpiredError)) throw error;
+                const released = await new TurnReplyCardStore(config.session.dataDir)
+                  .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: false, apart: true });
+                if (!released.updated) throw error;
+                finalPublication = undefined;
+                answerApart = true;
+                // Too big for a card: the attachment already carries the whole answer.
+                answeredMessageId = released.attachmentMessageId;
+                if (answeredMessageId) sendReplyFile = true;
+                return undefined;
+              })
             : undefined;
           // Unified cards persist their own image downgrade. Managed VC replies
           // retain their audited payload; only legacy replies use this fallback.
-          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
+          messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? answeredMessageId ?? await (managedReceiver
             ? sendFinal(providerOutput.content)
             : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
         } catch (cardErr) {
@@ -49821,7 +49871,7 @@ function deliverFinalOutput(
           }
           assertProtectedFinalOpen();
           assertFinalStillNeeded();
-          const fromUnifiedCard = willTryUnifiedReply && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+          const fromUnifiedCard = willTryUnifiedReply && !answerApart && replyCardModeFor(ds, msg.turnId) !== 'legacy';
           let unifiedRecord: ReturnType<TurnReplyCardStore['read']> | undefined;
           if (fromUnifiedCard) {
             try {
@@ -49947,6 +49997,16 @@ function deliverFinalOutput(
             logger.warn(`[${t}] Could not reconcile unified reply card after plain-text fallback: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
           }
         }
+      }
+      // A replay repeats this: the first attempt may have died before the card was settled.
+      if ((answerApart || answeredMessageId) && messageId) {
+        // A known/handoff replay proves the old message id, not that this
+        // invocation's transcript text is its content. Keep the original proof
+        // (or leave it absent and fail closed) instead of binding a new hash.
+        const answerText = knownFinalReceipt || handoff?.suppressed ? undefined : safeAssistantText;
+        await closeReplyCardForSeparateAnswer(ds, msg, messageId, answerText, isStillOwned).catch(error => {
+          logger.warn(`[${t}] reply-card receipt: ${error instanceof Error ? error.message : String(error)}`);
+        });
       }
       // Only the main card can carry effortMenu. Background recovery builds a
       // separate auxiliary card, and file / plain-text replies have no interactive

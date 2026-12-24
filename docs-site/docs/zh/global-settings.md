@@ -25,7 +25,7 @@
 | `/g` 建的群自动加前缀 | 通用设置 → 群聊创建 | `groupNamePrefix` | 不加 |
 | Codex 桌面的自动会话标题加前缀 | [仅配置文件](#codex-app-title-prefix) | `codexAppTitlePrefix` | 不加 |
 | 所有会话默认开闲置自动压缩、少发通知 | [仅配置文件](#idle-auto-compact) | `idleAutoCompact` | 关，每条通知都发 |
-| 让白名单协作 Bot 只读使用 Owner 授权读资料 | [仅配置文件](#owner-read-delegation) | `ownerReadDelegation` | 关 |
+| 让白名单协作 Bot 按 Owner 任务授权读取或编辑指定文档 | [仅配置文件](#owner-read-delegation) | `ownerReadDelegation` | 关 |
 | 选仓卡里不显示 worktree | 通用设置 → 仓库选择 | `repoPickerMode` | 仓库 + worktree |
 | 新建的 worktree 放到大数据盘 | 通用设置 → Worktree | `worktreeRoot` | 建在主仓库旁边 |
 | 会话临时构建/工具文件放到大数据盘 | 通用设置 → 会话临时目录 | `sessionTmpRoot` | `~/.cache/botmux/session-tmp` |
@@ -282,9 +282,9 @@ Claude Code 的回合遇到模型服务临时出错（5xx、连接中途断开�
 
 网页终端本身的说明见 [Web 终端](/web-terminal)。
 
-## 协作 Bot 只读使用 Owner 授权 {#owner-read-delegation}
+## 协作 Bot 按 Owner 授权读取或编辑文档 {#owner-read-delegation}
 
-**默认关闭，只能写在 `config.json`。** 启用后，由 Router Owner 发起、且执行 Worker Bot 在允许名单内的 Super-Agent 回合，可以复用这台机器上已有 Bot 的 Owner 用户授权，以 `lark-cli --as user` 做只读查询。通过 Owner 代读时，写入和任何非只读命令一律拒绝；Worker 拿不到用户 token，由本机 daemon 代理请求并只返回响应。这一能力不会自动申请新 scope；Owner 已有授权不可用时直接返回错误。
+**默认关闭，只能写在 `config.json`。** 启用后，由 Router Owner 发起、且执行 Worker Bot 在允许名单内的 Super-Agent 回合，可以复用这台机器上已有 Bot 的 Owner 用户授权。默认只允许以 `lark-cli --as user` 做只读查询；只有当 Owner 在当前任务里明确交代修改某一份已有飞书文档时，Router 才把该文档的编辑范围签进委派，允许对该文档执行 `docs +update` 的局部编辑。其他写入、跨文档操作和非只读命令一律拒绝。Worker 拿不到用户 token，由本机 daemon 代理请求并只返回响应。这一能力不会自动申请新 scope；Owner 已有授权不可用时直接返回错误。
 
 ```json
 {
@@ -302,9 +302,10 @@ Claude Code 的回合遇到模型服务临时出错（5xx、连接中途断开�
 | `managedProfileAppId` | 复用哪个现有 Bot 的 Owner 用户授权；必须是本机已有配置的 `cli_...`，且它的 Owner 与本次请求人一致 | 未配置不生效 |
 | `allowedWorkerAppIds` | 允许使用代读的 Worker Bot App ID 列表（`cli_...`）；不在名单内的 Bot 不会签发也不会使用委派 | 空，不生效 |
 
-- **授权范围**：只接受 Router Owner 本人发起的回合，并要求请求人是 Router 的 Owner、Worker 本机的 Owner 与请求人是同一个人（按 union_id 校验）。Router 签发的委派只绑定当前工单、回合、Worker 应用、会话群与话题，最长 24 小时有效；Worker 每次使用前还会复核策略、会话、请求人和委派是否仍然有效。Super-Agent Worker 回合（包括同 app 本地 Worker）必须携带按真实请求人签发的委派，不能用会话或工单 Owner 代替实际请求人；普通真人 Owner 直回合也可按同一策略使用。其他发言人、非 Owner、只有 Bot 调用、配置不完整或 Worker 不在名单时都拒绝。
+- **授权范围**：只接受 Router Owner 本人发起的回合，并要求请求人是 Router 的 Owner、Worker 本机的 Owner 与请求人是同一个人（按 union_id 校验）。Router 签发的委派只绑定当前工单、回合、Worker 应用、会话群与话题，最长 24 小时有效；Worker 每次使用前还会复核策略、会话、请求人和委派是否仍然有效。Router 会把 Owner 当前任务里明确交代的文档编辑范围转成签名授权，不需要 Owner 再次口头确认或亲自传额外参数。Super-Agent Worker 回合（包括同 app 本地 Worker）必须携带按真实请求人签发的委派，不能用会话或工单 Owner 代替实际请求人；普通真人 Owner 直回合也可按同一策略使用。其他发言人、非 Owner、只有 Bot 调用、配置不完整或 Worker 不在名单时都拒绝。
 - **只读限制**：通过 Owner 代读时，只放行 `lark-cli --as user` 的只读命令（按命令自带的 Risk 分类；原始 `api` 仅 GET/HEAD 视为只读）以及明确列出的只读搜索/查询 POST 接口。写操作、高风险写操作和其他命令一律拒绝，不会把 Owner token 写入 Worker 环境或产物；原有非代读身份路径不受影响。native-lark Worker（`triggerUserAuth.capabilities` 显式不含 `lark-user`）不支持 Owner 代读；策略对该 Worker 启用时明确返回 `owner_read_native_unsupported`，不会静默改用本机登录。成功代读、代理执行结果及进入 Owner-read 判定后的拒绝会记录不含 token 的审计日志；普通非代读身份回退沿用原有日志。
-- **失败行为**：配置缺项、签名或绑定不匹配、委派过期、请求人不是 Owner、会话关闭或 Owner 授权不可用时，代读不生效，代理读取请求返回明确错误；写请求返回只读拒绝。关闭开关或把 Worker 移出名单后，后续请求立即不再使用 Owner 身份。此路径不会替用户扩权或申请新权限，遇到授权不可用时应报告卡点。
+- **文档编辑限制**：只有 Owner 在当前回合明确交代修改某份已有文档时，委派才携带该文档 ID 与 `docs +update` 操作；委派仍绑定当前工单、回合、Worker 应用、会话群与话题。Router 传入的目标需要是文档 token 或 `/docx/` 链接；`/wiki/` 链接需先解析成底层 docx token（wiki 节点 token 不是文档 token），例如 `lark-cli wiki +node-get --node-token <url> -q '.data.node.obj_token'`。Worker 只能对这份文档执行允许的局部编辑命令（`str_replace`、`block_insert_after`、`block_copy_insert_after`、`block_replace`、`block_move_after`、`block_delete`、`append`），整篇 `overwrite`、删除文档、改权限、其他文档和其他写入都拒绝。只读任务不携带编辑授权，行为保持只读。native-lark Worker（`triggerUserAuth.capabilities` 显式不含 `lark-user`）不支持 Owner 文档编辑委派；策略对这类 Worker 启用时，daemon 在比对授权文档之前就返回 `owner_document_edit_native_unsupported`，runner 明确拒绝该命令（退出码 77），**不会静默回退改用本机 lark-cli 登录重试**——否则一次只授权文档 A 的编辑可能以未与 Owner 等值校验的本机身份写到文档 B，绕过单文档限制与 Owner 身份边界。grant-aware 的原生代理支持留待后续。
+- **失败行为**：配置缺项、签名或绑定不匹配、委派过期、请求人不是 Owner、会话关闭、文档范围不匹配或 Owner 授权不可用时，代读和编辑都不生效，代理请求返回明确错误；未授权的写请求返回拒绝。关闭开关或把 Worker 移出名单后，后续请求立即不再使用 Owner 身份。编辑在请求可能到达上游之前取消时，不再发出写入；一旦已经向上游发起，超时、断连或响应处理失败会返回 `owner_document_edit_upstream_ambiguous` 与 `retry=verify_revision_first`，daemon 不自动重放，调用方不得盲重试，必须先读取文档并核对 revision 与实际内容。此路径不会替用户扩权或申请新权限，遇到授权不可用时应报告卡点。
 
 ## 内置 Skill 怎么交给 CLI
 

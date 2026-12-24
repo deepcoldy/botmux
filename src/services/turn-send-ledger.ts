@@ -67,6 +67,9 @@ export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
     fingerprint: string;
     messageId: string;
     deliveredAtMs: number;
+    /** When a durable card receipt rebuilt this pruned row. Retention starts at
+     * this revalidation time, not at the original delivery time. */
+    restoredAtMs?: number;
     /** Exact pre-dispatch send timestamp used for structured reply event_key
      *  deduplication and for restoring bridge-marker windows after replay. */
     sentAtMs?: number;
@@ -395,6 +398,8 @@ export class TurnSendLedger {
     }
     if (record.final && (!record.final.fingerprint || !record.final.messageId
       || !Number.isFinite(record.final.deliveredAtMs)
+      || (record.final.restoredAtMs !== undefined
+        && (!Number.isSafeInteger(record.final.restoredAtMs) || record.final.restoredAtMs <= 0))
       || (record.final.sentAtMs !== undefined
         && (!Number.isSafeInteger(record.final.sentAtMs) || record.final.sentAtMs <= 0)))) {
       throw new Error('Invalid turn-send final record');
@@ -652,7 +657,7 @@ export class TurnSendLedger {
           if (!record) return;
           if (record.scheduleResultRejected && !record.final && !record.publication) return;
           if (existsSync(this.retainedFinalPath(record))) { retained++; return; }
-          if (record.final && record.final.deliveredAtMs <= cutoffMs) {
+          if (record.final && (record.final.restoredAtMs ?? record.final.deliveredAtMs) <= cutoffMs) {
             // Only a scheduled turn's still-uncertain protected arm needs the
             // ordinary final to preserve delivered precedence. Human turns never
             // consult scheduled settlement, and a completed protected primary is
@@ -864,6 +869,45 @@ export class TurnSendLedger {
         ...(final.sentAtMs !== undefined && final.sentAtMsDerived !== true ? { sentAtMs: final.sentAtMs } : {}),
         ...(legacyMatch ? { matchedLegacy: true as const } : {}),
       };
+    }, { maxWaitMs: 60_000 });
+  }
+
+  /** Rebuild a pruned final receipt from separately verified durable delivery
+   * evidence. This performs no provider I/O. A conflicting ledger state fails
+   * closed; a crash after this write is recoverable by the ordinary replay path. */
+  async restoreFinalReceipt(
+    key: TurnSendLedgerKey,
+    renderedContent: string,
+    receipt: { messageId: string; sentAtMs: number; deliveredAtMs?: number },
+  ): Promise<TurnSendLedgerResult> {
+    if (!receipt.messageId.trim()) throw new Error('Cannot restore a final receipt without its message id');
+    this.ensureSessionDirectory(key);
+    return withFileLock(this.recordPath(key), async () => {
+      const record = this.read(key) ?? { ...key, version: 1 as const };
+      const fingerprint = this.fingerprint(renderedContent);
+      if (record.final) {
+        if (record.final.fingerprint !== fingerprint) {
+          throw new Error('本轮 final 已投递，但本次请求与已投递记录不同；如需补充消息，请使用 --response-kind auxiliary');
+        }
+        return {
+          messageId: record.final.messageId,
+          replayed: true,
+          ...(record.final.sentAtMs !== undefined ? { sentAtMs: record.final.sentAtMs } : {}),
+        };
+      }
+      if (record.publication && record.publication.fingerprint !== fingerprint) {
+        throw new Error('本轮 final 投递结果未知，不能恢复另一份请求；请先核对 turn-send-ledger');
+      }
+      if (record.nonIdempotentSequence) {
+        throw new Error('本轮存在未完成的分块投递，不能从卡片回执覆盖；请先核对 turn-send-ledger');
+      }
+      const sentAtMs = normalizeSentAtMs(receipt.sentAtMs);
+      if (sentAtMs === undefined) throw new Error('Cannot restore a final receipt without its original receipt time');
+      const deliveredAtMs = normalizeSentAtMs(receipt.deliveredAtMs) ?? sentAtMs;
+      record.final = { fingerprint, messageId: receipt.messageId, deliveredAtMs, sentAtMs, restoredAtMs: Date.now() };
+      delete record.publication;
+      this.write(key, record);
+      return { messageId: receipt.messageId, replayed: false, sentAtMs };
     }, { maxWaitMs: 60_000 });
   }
 

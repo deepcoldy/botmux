@@ -164,7 +164,7 @@ describe('tunnel-client 不强制协议族', () => {
     expect(setPlatformTeams).toHaveBeenCalledWith(
       [{ teamId: 'team-1', teamName: 'Team One' }],
       'https://platform.test',
-      { machineId: 'm-1', machineToken: 'tok' },
+      { machineId: 'm-1', machineToken: 'tok', bindingGeneration: 0 },
     );
     handle.stop();
   });

@@ -615,7 +615,7 @@ export class SessionController {
     // Native conversation IDs and frozen-CLI observations describe the runtime,
     // not execution acceptance. Never reconstruct/mint execution authority from
     // their display-only turnIds.
-    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
+    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && message.type !== 'turn_native_anchor' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
       // Scenario 3B late-recovery final_output carries a synthetic `late-recovery-*`
       // turnId anchored to `replyTurnId`. Attach `execution_output` to the
       // originating execution instead of minting an unclosed synthetic contract.
