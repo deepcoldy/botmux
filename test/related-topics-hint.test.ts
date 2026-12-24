@@ -34,7 +34,10 @@ vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn(), forkWorker: vi.fn(), killStalePids: vi.fn(), sweepDeadPidMarkers: vi.fn(),
   getActiveSessionsRegistry: (...args: unknown[]) => activeRegistryMock(...args), getCurrentCliVersion: vi.fn(() => '1.0.0'),
 }));
-vi.mock('../src/adapters/hook-installer.js', () => ({ hasInstalledPromptHookCached: vi.fn(() => true) }));
+vi.mock('../src/adapters/hook-installer.js', () => ({
+  hasInstalledPromptHookCached: vi.fn(() => true),
+  hasInstalledSessionRulesHookCached: vi.fn(() => false),
+}));
 vi.mock('../src/core/protected-http-egress.js', () => ({ collectProtectedHttpEgressPolicies: vi.fn(() => []) }));
 
 import { normalizeSessionTagConfig } from '../src/services/session-tag-config-validation.js';

@@ -26,7 +26,7 @@ import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
-import { bindPromptContextToWrittenText, fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
+import { bindPromptContextToWrittenText, fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback, sessionRulesEnvelopeForTurn } from './services/prompt-context-store.js';
 import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
@@ -660,6 +660,7 @@ import { WebTerminalInputController, WebTerminalInputWireState } from './core/we
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
 import { codexNativeComposerState, refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
+import { sessionDeclaredInRollout } from './services/codex-session-rules.js';
 import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
 import { refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked } from './services/traex-terminal-session.js';
 import { splitTraexAdoptEvents } from './services/traex-transcript.js';
@@ -28649,10 +28650,12 @@ function maybeBindUnprovenCodexSession(): boolean {
     return true;
   }
   const pid = currentCodexObservedPid();
-  if (!pid || !codexHistorySidIsOwned(pending.sessionId, findCodexRolloutSetByPid(pid))) return false;
+  const held = !!pid && codexHistorySidIsOwned(pending.sessionId, findCodexRolloutSetByPid(pid));
   const path = resolveFileBridgePath('codex', { sessionId: pending.sessionId });
-  if (!path) return false;
-  log(`Codex rollout ownership proven late: pid ${pid} holds session ${pending.sessionId}`);
+  // Where the fd table is unreadable, our own declarations in the rollout say
+  // the same: the hook that puts them there can finish after writeInput's wait.
+  if (!path || !(held || sessionDeclaredInRollout(path) === sessionId)) return false;
+  log(`Codex rollout ownership proven late: ${held ? `pid ${pid} holds` : 'our hook context is in'} session ${pending.sessionId}`);
   persistCliSessionId(pending.sessionId);
   // Now the exact owned history match writeInput would have reported.
   if (codexHistoryMatchProvesConsumption()) {
@@ -47583,6 +47586,11 @@ async function flushPending(): Promise<void> {
           recoveryFailureReason = transaction.recoveryFailureReason;
         } else {
           submissionBackend = writeBackend;
+          const marksCodexInput = lastInitConfig?.cliId === 'codex'
+            && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none';
+          const sessionRulesEnvelope = marksCodexInput && item.turnId
+            ? sessionRulesEnvelopeForTurn(sessionId, item.turnId, item.content, item.sessionRulesEnvelope) : undefined;
+          if (sessionRulesEnvelope) item.sessionRulesEnvelope = sessionRulesEnvelope;
           const nativeGuard: SubmitGuard | undefined = lastInitConfig?.cliId === 'traex'
             ? traexQuestionSubmitGuard(item)
             : lastInitConfig?.cliId === 'doubao' ? {
@@ -47732,9 +47740,8 @@ async function flushPending(): Promise<void> {
                 } } : {}),
                 onInputPrepared: content => { submittedText = preparedText = content; },
                 ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
-                ...(lastInitConfig?.cliId === 'codex'
-                  && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
-                  ? { correlateTranscript: true as const } : {}),
+                ...(sessionRulesEnvelope ? { hookedSessionId: sessionId }
+                  : marksCodexInput ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),

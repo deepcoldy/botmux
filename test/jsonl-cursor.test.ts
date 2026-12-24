@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -336,6 +336,19 @@ describe('scanJsonlBackward', () => {
     });
     expect(stopped).toBe(true);
     expect(seen).toEqual(['c', 'b']);
+  });
+
+  it('joins a line longer than many chunks only once', () => {
+    const image = 'x'.repeat(256 * 1024);
+    writeFileSync(path, `{"first":1}\n${image}\n{"last":1}\n`, 'utf8');
+    const concat = vi.spyOn(Buffer, 'concat');
+    try {
+      const { seen } = scan({ endOffset: statSync(path).size, chunkBytes: 1024 });
+      expect(seen).toEqual([['{"last":1}', 12 + image.length + 1], [image, 12], ['{"first":1}', 0]]);
+      expect(concat.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      concat.mockRestore();
+    }
   });
 
   it('lets fs errors propagate so callers keep their own catch semantics', () => {
