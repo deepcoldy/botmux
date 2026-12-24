@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -226,5 +227,40 @@ describe.skipIf(process.platform !== 'linux')('worker PID transcript following a
 
     expect(located).toBe('moved');
     expect(f.switches).toEqual([expectedPath]);
+  });
+
+  it('trusts a direct JSONL fd over activity ordering for the same sid', () => {
+    const f = fixture({ adoptMode: true });
+    const fdPath = join(f.dataDir, 'projects', 'open-worktree', `${f.cliSessionId}.jsonl`);
+    mkdirSync(dirname(fdPath), { recursive: true });
+    writeFileSync(fdPath, '{"type":"user","message":{"role":"user","content":"open fd"}}\n');
+    // The pinned bucket is more active by mtime, but the pid actually has the
+    // sibling bucket's JSONL open: the direct fd is path-level evidence and
+    // must not be demoted to a guessed bucket by the activity guard.
+    utimesSync(f.targetPath, new Date(7_000), new Date(7_000));
+    utimesSync(fdPath, new Date(6_000), new Date(6_000));
+
+    Object.assign(f.scope, {
+      bridgePathConfirmedAtMs: 1_000,
+      resolveJsonlFromPidState: () => null,
+      findOpenClaudeSessionIds,
+      findOpenClaudeTranscriptPaths,
+      sessionIdFromJsonlPath,
+      bridgeMarkStalePidStateForAcceptedSid: () => {},
+    });
+    f.scope.newestPath = loadWorkerFunction('newestPath', f.scope);
+    const relocate = loadWorkerFunction<(since: number) => string>('relocateUnreadClaudeTranscript', f.scope);
+
+    const fd = openSync(fdPath, 'r');
+    let located: string;
+    try {
+      expect(findOpenClaudeTranscriptPaths(process.pid, f.dataDir)).toContain(realpathSync(fdPath));
+      located = relocate(100_000);
+    } finally {
+      closeSync(fd);
+    }
+
+    expect(located).toBe('moved');
+    expect(f.switches).toEqual([realpathSync(fdPath)]);
   });
 });
