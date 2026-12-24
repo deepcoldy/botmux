@@ -19,6 +19,7 @@ function runCapturedSend(
   turnId = 'om_turn_cross',
   botConfig: Record<string, unknown> = {},
   extraEnv: NodeJS.ProcessEnv = {},
+  prefix: string[] = ['send'],
 ) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-cross-route-gate-'));
   const dataDir = join(root, 'data');
@@ -49,7 +50,7 @@ function runCapturedSend(
         ...session,
       },
     });
-    const result = spawnSyncTsScript(replyCaptureFixture, ['send', ...args], {
+    const result = spawnSyncTsScript(replyCaptureFixture, [...prefix, ...args], {
       cwd: join(__dirname, '..'),
       encoding: 'utf8',
       timeout: 30_000,
@@ -237,6 +238,75 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(toSession.status, toSession.stderr).toBe(0);
     expect(toSession.ledgerMarker?.deliveryKind).toBe('current_session_send');
     expect(toSession.ledgerMarker?.targetRootMessageId).toBe('om_root');
+  }, 60_000);
+
+  it('blocks thread-scope --quote as a route decision because quote is dropped and the send stays on the session topic', () => {
+    // P2 (Kimi review 6494179312): in thread scope resolveQuoteTarget returns
+    // null and the send targets om_root, so --quote must not satisfy the gate.
+    const res = runCapturedSend(
+      ['--quote', 'om_some_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      sessionWithOrigin(sameChatOrigin),
+    );
+    expect(res.status, res.stderr).toBe(2);
+    expect(res.requests).toEqual([]);
+    expect(res.stderr).toContain('--reply-origin');
+  }, 40_000);
+
+  it('late guard rejects a chat-scope --quote that target resolution drops back to the session topic', () => {
+    // Chat scope lets the early gate accept --quote, but a frozen thread target
+    // can supersede the quote so the effective route is still the session root.
+    // The late anchor-landed check must catch that instead of sending to om_root.
+    const res = runCapturedSend(
+      ['--quote', 'om_some_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      { ...sessionWithOrigin(crossChatOrigin), scope: 'chat' },
+    );
+    expect(res.status, res.stderr).toBe(2);
+    expect(res.requests).toEqual([]);
+    expect(res.stderr).toContain('--reply-origin');
+  }, 40_000);
+
+  it('accepts chat-scope explicit --quote as a real cross-chat route and reports the quoted chat in the receipt', () => {
+    const origin = crossChatOrigin;
+    const chatSession = {
+      ownerOpenId: 'ou_owner',
+      scope: 'chat',
+      turnReplyContexts: {
+        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: 'om_turn_cross', quoteTargetId: 'om_turn_cross', crossChatOrigin: origin, requesterOpenId: 'ou_requester', requesterIsBot: false },
+      },
+    };
+    const chatRes = runCapturedSend(
+      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      chatSession,
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+      { BOTMUX_TEST_QUOTE_CHAT: 'oc_foreign' },
+    );
+    expect(chatRes.status, chatRes.stderr).toBe(0);
+    expect(chatRes.requests).toHaveLength(1);
+    expect(chatRes.requests[0].path).toContain('/messages/om_foreign_message/reply');
+    // The receipt must name the quote target's real chat, not the nominal session chat.
+    expect(chatRes.receipt?.targetChatId).toBe('oc_foreign');
+    expect(chatRes.receipt?.targetRootMessageId).toBe('om_foreign_message');
+    // The ledger marker must also credit the quoted cross-thread destination so
+    // the followed-thread dedup recognizes the answer (no duplicate fallback).
+    expect(chatRes.ledgerMarker?.deliveryKind).toBe('detoured_send');
+    expect(chatRes.ledgerMarker?.targetChatId).toBe('oc_foreign');
+    expect(chatRes.ledgerMarker?.targetRootMessageId).toBe('om_foreign_message');
+  }, 60_000);
+
+  it('does not block card upsert preview fixed to the current session on a cross-thread turn', () => {
+    const res = runCapturedSend(
+      ['upsert', '--key', 'preview_key_1', '--title', '预览', '--body', '卡片正文'],
+      sessionWithOrigin(sameChatOrigin),
+      'om_turn_cross',
+      {},
+      {},
+      ['card'],
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests.length).toBeGreaterThan(0);
+    // The upsert card stays on the owning session topic, never the followed topic.
+    expect(res.requests.some(r => r.path.includes('/messages/om_root/reply'))).toBe(true);
   }, 60_000);
 
   it('allows --reply-origin --response-kind final even when final feedback policy is enabled on the bot', () => {

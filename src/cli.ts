@@ -12933,6 +12933,7 @@ import {
   shouldDropAfterTheFactTopicQuote,
   validateMentionDecision,
   validateCrossThreadRouteDecision,
+  validateCrossThreadAnchorLanded,
   classifyMentionIdentifiers,
   outsidersForMembership,
   mentionBackAmbiguity,
@@ -14634,6 +14635,9 @@ async function cmdSend(
   let sendInto = argValue(rest, '--into');
   const replyOrigin = rest.includes('--reply-origin');
   const toSession = rest.includes('--to-session');
+  // Resolved real chat of an effective --quote anchor on a cross-thread turn;
+  // binds the ledger marker + receipt to the quoted message's actual landing.
+  let quoteRouteChatId: string | undefined;
   const followThreadAt = rest.includes('--follow-thread-at');
   const noFollowThread = rest.includes('--no-follow-thread');
   if (followThreadAt && noFollowThread) {
@@ -18031,11 +18035,12 @@ async function cmdSend(
     unifiedReply = unifiedReplyUsed,
   ): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
     // 举手的消息报的是本轮的阻碍；之后另发的 auxiliary 才是解除阻碍的结果。
+    const quoteCrossThread = !!routeGateCrossChatOrigin && !!effectiveQuoteTargetId;
     const taskDelivery = routeOverridden ? undefined
       : attention.requested ? 'blocked' as const
         : effectiveResponseKind === 'auxiliary' ? 'result' as const : undefined;
     return {
-      deliveryKind: routeOverridden ? 'detoured_send' : 'current_session_send',
+      deliveryKind: routeOverridden || quoteCrossThread ? 'detoured_send' : 'current_session_send',
       ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
@@ -18044,9 +18049,13 @@ async function cmdSend(
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
       terminalCarrier,
-      targetChatId: publicOrigin?.chatId ?? targetChatId,
-      targetRootMessageId: publicOrigin?.topicId ?? deferredTopicRootMessageIdForOutput
-        ?? (sendTarget.mode === 'plain' ? undefined : sendTarget.rootMessageId),
+      targetChatId: quoteCrossThread
+        ? (quoteRouteChatId ?? targetChatId)
+        : (publicOrigin?.chatId ?? targetChatId),
+      targetRootMessageId: quoteCrossThread
+        ? (effectiveQuoteTargetId ?? undefined)
+        : publicOrigin?.topicId ?? deferredTopicRootMessageIdForOutput
+          ?? (sendTarget.mode === 'plain' ? undefined : sendTarget.rootMessageId),
       targetSessionId: sid,
       crossChatFollowThread,
       followThreadEpoch: (originSession ?? s).followThreadEpoch,
@@ -18707,6 +18716,43 @@ async function cmdSend(
       replyTargetSenderOpenId,
     });
     if (suppressImplicitReplyTarget) effectiveQuoteTargetId = undefined;
+    // Late precision net for anchor flags the early gate accepted provisionally.
+    // If --quote/--reply-to was resolved away (thread scope drops quote; a
+    // frozen per-turn target can supersede it) and the send still defaults to
+    // the owning session conversation, reject instead of silently misdelivering
+    // on a cross-thread turn (PR #6113 P2 follow-up).
+    const anchorUsed = explicitQuote !== undefined || explicitReplyTo !== undefined;
+    const destinationMovedOffSession = !!effectiveQuoteTargetId
+      || !!overrideChatId
+      || !!sendInto
+      || sendTopLevel
+      || (sendTarget.mode === 'plain'
+        ? sendTarget.chatId !== s.chatId
+        : sendTarget.rootMessageId !== s.rootMessageId);
+    const anchorLanded = validateCrossThreadAnchorLanded({
+      enabled: config.send.requireCrossThreadRouteDecision,
+      exempt: routeGateExempt,
+      crossChatOrigin: routeGateCrossChatOrigin,
+      sessionScope: s.scope,
+      sessionRootMessageId: s.rootMessageId,
+      explicitSessionChoice: toSession || sendTopLevel,
+      usedAnchor: anchorUsed,
+      destinationMovedOffSession,
+    });
+    if (!anchorLanded.ok) {
+      console.error(`botmux send: ${anchorLanded.error}`);
+      process.exit(2);
+    }
+    // Bind the effective quote anchor's real chat once, before the marker is
+    // recorded; best-effort (unknown → undefined, callers omit rather than lie).
+    if (routeGateCrossChatOrigin && effectiveQuoteTargetId && !quoteRouteChatId) {
+      try {
+        const { lookupMessageChatId } = await import('./im/lark/client.js');
+        quoteRouteChatId = await lookupMessageChatId(s.larkAppId!, effectiveQuoteTargetId) ?? undefined;
+      } catch {
+        quoteRouteChatId = undefined;
+      }
+    }
     // --no-mention 显式不 @ 任何人 → 连 footer 的"发送给/cc"寻址 <at> 也清空，
     // 否则 footer 仍会 @ 人，与 --no-mention 语义和"未@任何人"输出自相矛盾
     // （Codex review P2）。--top-level 同样无特定收件人。
@@ -19781,18 +19827,27 @@ async function cmdSend(
         console.error(`⚠️ 消息已发送，但举手(needs-you)置位失败（不影响消息）：${attentionError}`);
       }
     }
+    // When the primary send was quote-anchored, the real landing chat/root is
+    // the quoted message's, not the nominal session target. quoteRouteChatId is
+    // bound before the marker; if it could not be resolved, omit targetChatId
+    // rather than report the wrong session chat (PR #6113 P2 follow-up).
+    const receiptTargetChatId = effectiveQuoteTargetId
+      ? (routeGateCrossChatOrigin ? quoteRouteChatId : targetChatId)
+      : targetChatId;
     console.log(JSON.stringify({
       success: true,
       messageId,
       sessionId: sid,
-      targetChatId,
-      ...(publicOrigin?.topicId
-        ? { targetRootMessageId: publicOrigin.topicId }
-        : deferredTopicRootMessageIdForOutput
-          ? { targetRootMessageId: deferredTopicRootMessageIdForOutput }
-          : sendTarget.mode !== 'plain'
-            ? { targetRootMessageId: sendTarget.rootMessageId }
-            : {}),
+      ...(receiptTargetChatId ? { targetChatId: receiptTargetChatId } : {}),
+      ...(effectiveQuoteTargetId
+        ? { targetRootMessageId: effectiveQuoteTargetId }
+        : publicOrigin?.topicId
+          ? { targetRootMessageId: publicOrigin.topicId }
+          : deferredTopicRootMessageIdForOutput
+            ? { targetRootMessageId: deferredTopicRootMessageIdForOutput }
+            : sendTarget.mode !== 'plain'
+              ? { targetRootMessageId: sendTarget.rootMessageId }
+              : {}),
       quotedMessageId: primaryQuotedId,
       mentioned: mentions.map(m => ({ open_id: m.open_id, name: m.name })),
       ...(droppedNotice ? { droppedMentions: { ids: topicMentions.dropped, reason: droppedNotice } } : {}),
@@ -19849,7 +19904,11 @@ async function cmdCard(rest: string[]): Promise<void> {
     }
     try {
       const preview = parsePreviewCardArgs(args);
-      const flags = ['--no-mention', ...preview.images.map(path => '--images=' + path)];
+      // Card upsert always refreshes the owning session's own preview card, so
+      // declare the fixed session destination explicitly: on a cross-thread
+      // turn the route hard-gate otherwise rejects this internal preview send,
+      // and `card upsert` cannot expose --to-session to the caller.
+      const flags = ['--no-mention', '--to-session', ...preview.images.map(path => '--images=' + path)];
       if (preview.sessionId) flags.push('--session-id=' + preview.sessionId);
       await sendWithFeedbackLease(flags, undefined, preview);
     } catch (error) {

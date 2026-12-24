@@ -5,6 +5,7 @@ import {
   shouldDropAfterTheFactTopicQuote,
   validateMentionDecision,
   validateCrossThreadRouteDecision,
+  validateCrossThreadAnchorLanded,
   classifyMentionIdentifiers,
   outsidersForMembership,
   mentionBackAmbiguity,
@@ -694,19 +695,49 @@ describe('validateCrossThreadRouteDecision', () => {
     });
   });
 
-  it('allows explicit --to-session, --into, --chat-id, --top-level, --quote, or --reply-to', () => {
+  it('allows explicit --to-session, --into, --chat-id, --top-level, or --reply-to', () => {
     for (const override of [
       { toSession: true },
       { sendInto: 'om_followed_topic' },
       { overrideChatId: 'oc_group_b' },
       { sendTopLevel: true },
-      { explicitQuote: 'om_msg' },
       { explicitReplyTo: 'om_msg' },
     ]) {
       expect(validateCrossThreadRouteDecision({
         ...base, crossChatOrigin, ...override,
       })).toEqual({ ok: true });
     }
+  });
+
+  it('counts --quote as a decision only in chat scope (thread scope drops the quote)', () => {
+    // Thread-scope sessions never apply resolveQuoteTarget: the quote is dropped
+    // and the send stays on the session topic, so it must not bypass the gate.
+    expect(validateCrossThreadRouteDecision({
+      ...base, crossChatOrigin, explicitQuote: 'om_msg',
+    })).toMatchObject({ ok: false });
+    expect(validateCrossThreadRouteDecision({
+      ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg',
+    })).toEqual({ ok: true });
+  });
+
+  it('late anchor check rejects a quote/reply-to resolved away to the session default', () => {
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      sessionScope: 'thread', sessionRootMessageId: 'om_root',
+      explicitSessionChoice: false, usedAnchor: true, destinationMovedOffSession: false,
+    })).toMatchObject({ ok: false });
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      sessionScope: 'chat', explicitSessionChoice: false, usedAnchor: true, destinationMovedOffSession: true,
+    })).toEqual({ ok: true });
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      explicitSessionChoice: true, usedAnchor: true, destinationMovedOffSession: false,
+    })).toEqual({ ok: true });
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      explicitSessionChoice: false, usedAnchor: false, destinationMovedOffSession: false,
+    })).toEqual({ ok: true });
   });
 
   it('rejects --reply-origin on normal turns and exempt sends, and rejects conflicting flags even when gate is off', () => {

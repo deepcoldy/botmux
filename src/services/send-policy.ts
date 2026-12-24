@@ -677,35 +677,78 @@ export function validateCrossThreadRouteDecision(
     return { ok: true };
   }
 
+  // `--quote` only anchors the reply endpoint in chat-scope sends:
+  // resolveQuoteTarget() returns null unless isChatScope, and thread-scope
+  // targets drop the quote entirely. Counting it in thread scope let a dropped
+  // `--quote` bypass the gate while the message still defaulted to the session
+  // topic (PR #6113 P2). A chat-scope quote that a later target resolution
+  // still drops is caught by validateCrossThreadAnchorLanded.
   const routeDecided = args.toSession
     || args.sendTopLevel
     || !!args.overrideChatId
     || !!args.sendInto
-    || args.explicitQuote !== undefined
+    || (args.explicitQuote !== undefined && args.sessionScope === 'chat')
     || args.explicitReplyTo !== undefined;
   if (routeDecided) return { ok: true };
 
-  const { sourceChatId, followedChatId, followedRootMessageId } = args.crossChatOrigin;
-  if (followedChatId === sourceChatId) {
-    const sessionPos = args.sessionScope === 'chat'
-      ? `群 ${sourceChatId}`
-      : `原话题 ${args.sessionRootMessageId ?? sourceChatId}`;
-    return {
-      ok: false,
-      error:
-        `本轮是同群跨话题回源消息（来自话题 ${followedRootMessageId}，当前会话位于${sessionPos}），为防止发错话题，请显式指定发送目标（消息未发送）：\n`
-        + `- 回复本轮提问所在话题（推荐）：加 --reply-origin（等价于 --into ${followedRootMessageId}）\n`
-        + '- 明确发回原会话话题：加 --to-session\n'
-        + '（可设 BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false 关闭此硬门）',
-    };
-  }
+  return { ok: false, error: crossThreadRouteGuidance(args.crossChatOrigin, args.sessionScope, args.sessionRootMessageId) };
+}
 
+/** Actionable rejection text for a cross-thread turn that lacks an effective
+ * destination choice. Shared by the early flag gate and the late anchor-landed
+ * check so both surfaces give the same next step. */
+export function crossThreadRouteGuidance(
+  origin: CrossThreadRouteOrigin,
+  sessionScope: 'chat' | 'thread' | undefined,
+  sessionRootMessageId?: string,
+): string {
+  const { sourceChatId, followedChatId, followedRootMessageId } = origin;
+  if (followedChatId === sourceChatId) {
+    const sessionPos = sessionScope === 'chat'
+      ? `群 ${sourceChatId}`
+      : `原话题 ${sessionRootMessageId ?? sourceChatId}`;
+    return `本轮是同群跨话题回源消息（来自话题 ${followedRootMessageId}，当前会话位于${sessionPos}），为防止发错话题，请显式指定发送目标（消息未发送）：\n`
+      + `- 回复本轮提问所在话题（推荐）：加 --reply-origin（等价于 --into ${followedRootMessageId}）\n`
+      + '- 明确发回原会话话题：加 --to-session\n'
+      + '（可设 BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false 关闭此硬门）';
+  }
+  return `本轮是跨群话题回源消息（来自群 ${followedChatId} 的话题 ${followedRootMessageId}，当前会话位于主会话群 ${sourceChatId}），为防止串群或发错话题，请显式指定发送目标（消息未发送）：\n`
+    + `- 回复本轮来源群话题：加 --reply-origin（等价于 --chat-id ${followedChatId} --into ${followedRootMessageId}）\n`
+    + `- 明确发回主会话群（${sourceChatId}）：加 --to-session\n`
+    + '（可设 BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false 关闭此硬门）';
+}
+
+export interface CrossThreadAnchorLandedArgs {
+  enabled: boolean;
+  exempt: boolean;
+  crossChatOrigin?: CrossThreadRouteOrigin;
+  sessionScope?: 'chat' | 'thread';
+  sessionRootMessageId?: string;
+  /** Caller passed --to-session / --top-level (explicit session placement). */
+  explicitSessionChoice: boolean;
+  /** Caller passed --quote / --reply-to. */
+  usedAnchor: boolean;
+  /** The resolved primary route actually moved off the owning session default. */
+  destinationMovedOffSession: boolean;
+}
+
+/**
+ * Late precision check for anchor flags the early gate accepted provisionally.
+ * Scope/target resolution can drop an anchor (a chat-scope quote can be
+ * superseded by a frozen per-turn thread target). If the resolved send still
+ * defaults to the owning session conversation and the caller did not explicitly
+ * choose the session, the anchor did not route — reject rather than silently
+ * misdeliver.
+ */
+export function validateCrossThreadAnchorLanded(
+  args: CrossThreadAnchorLandedArgs,
+): CrossThreadRouteDecisionResult {
+  if (!args.enabled || args.exempt || !args.crossChatOrigin) return { ok: true };
+  if (!args.usedAnchor || args.explicitSessionChoice || args.destinationMovedOffSession) {
+    return { ok: true };
+  }
   return {
     ok: false,
-    error:
-      `本轮是跨群话题回源消息（来自群 ${followedChatId} 的话题 ${followedRootMessageId}，当前会话位于主会话群 ${sourceChatId}），为防止串群或发错话题，请显式指定发送目标（消息未发送）：\n`
-      + `- 回复本轮来源群话题：加 --reply-origin（等价于 --chat-id ${followedChatId} --into ${followedRootMessageId}）\n`
-      + `- 明确发回主会话群（${sourceChatId}）：加 --to-session\n`
-      + '（可设 BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false 关闭此硬门）',
+    error: crossThreadRouteGuidance(args.crossChatOrigin, args.sessionScope, args.sessionRootMessageId),
   };
 }
