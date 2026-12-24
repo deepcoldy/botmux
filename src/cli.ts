@@ -103,6 +103,9 @@ import {
   resolveSharedServerActiveSessionId,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
+  verifyOpenCode2ToolOrigin,
+  type AncestorSessionContext,
+  type AncestorSessionMarkerContext,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -8515,7 +8518,7 @@ async function cmdChat(argv: string[]): Promise<void> {
     const turnId = process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1'
       && isTrustedVcMeetingHostRelayParent(true, session.pid, process.ppid)
       ? process.env.BOTMUX_TURN_ID
-      : resolveSessionContext(resolveDataDir(), sid)?.turnId;
+      : resolveCliSessionContext(resolveDataDir(), sid)?.turnId;
     if (!turnId) throw new Error('chat_turn_unavailable');
     const {
       SESSION_CHAT_TOOLS_ROUTE, SESSION_CHAT_CREATE_OUTCOME_UNKNOWN, isSessionChatId, isUnconfirmedSessionChatCreateError,
@@ -10393,6 +10396,39 @@ botmux skills 注入方式（仅影响 codex/opencode 等只支持全局 skills 
 
 // ─── Schedule subcommands ────────────────────────────────────────────────────
 
+/** `null` means an OpenCode 2 identity failed origin verification; `undefined`
+ * means this process is not an OpenCode 2 shared-service/native context. */
+function checkOpenCode2CliOrigin(dataDir: string): AncestorSessionMarkerContext | null | undefined {
+  try {
+    return verifyOpenCode2ToolOrigin(dataDir);
+  } catch (err) {
+    if (err instanceof SessionMarkerAuthenticationError) return null;
+    throw err;
+  }
+}
+
+/**
+ * CLI-layer wrapper around the pure resolver: on Linux an OpenCode 2 native
+ * identity must prove it came from the registered shared service (or a
+ * normal-pane ancestor marker) before it can override env/capability context.
+ * Verification failures degrade to "no context" for inference-only callers;
+ * `cmdSend` checks the same origin strictly before any side effect.
+ */
+function resolveCliSessionContext(
+  dataDir: string,
+  envSessionId: string | undefined,
+): AncestorSessionContext | null {
+  const verified = checkOpenCode2CliOrigin(dataDir);
+  if (verified === null) return null;
+  if (verified) {
+    const {
+      markerPid: _markerPid, capability: _capability, procStart: _procStart, ...context
+    } = verified as AncestorSessionMarkerContext & { capability?: string; procStart?: string };
+    return context;
+  }
+  return resolveSessionContext(dataDir, envSessionId);
+}
+
 /**
  * Resolve which botmux session this subcommand belongs to. Prefers the
  * process-tree CLI-pid marker (carries the fresh turnId); falls back to the
@@ -10406,7 +10442,18 @@ function findAncestorSessionContext(): {
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
 } | null {
-  const resolved = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  const dataDir = resolveDataDir();
+  const verified = checkOpenCode2CliOrigin(dataDir);
+  if (verified === null) return null;
+  if (verified) {
+    return {
+      sessionId: verified.sessionId,
+      ...(verified.turnId ? { turnId: verified.turnId } : {}),
+      ...(verified.dispatchAttempt !== undefined ? { dispatchAttempt: verified.dispatchAttempt } : {}),
+      ...(verified.linkRefMode ? { linkRefMode: verified.linkRefMode } : {}),
+    };
+  }
+  const resolved = resolveSessionContext(dataDir, process.env.BOTMUX_SESSION_ID);
   if (!resolved) return null;
   const envAttempt = Number(process.env.BOTMUX_DISPATCH_ATTEMPT);
   const dispatchAttempt = resolved.dispatchAttempt
@@ -12098,7 +12145,7 @@ async function resolveSessionAppId(
 }
 
 async function silentListenerSources(session: SessionData): Promise<SessionData[]> {
-  const context = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  const context = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
   const origin = context?.sessionId && context.sessionId !== session.sessionId
     ? await requireSessionById(context.sessionId) : session;
   return [origin, session].filter(source => isSilentMessageListenerSession(source));
@@ -13475,7 +13522,7 @@ function judgeManagedOriginTransport(): ManagedOriginTransportVerdict {
         sessionConflict: { ancestorSessionId: ancestor.sessionId, envSessionId },
       };
     }
-    const ctx = ancestor?.sessionId ? ancestor : resolveSessionContext(dataDir, envSessionId);
+    const ctx = ancestor?.sessionId ? ancestor : resolveCliSessionContext(dataDir, envSessionId);
     if (!ctx?.sessionId) {
       // No managed origin at all (bare operator). Still honor an explicit env
       // signal if present (daemon-spawned turn whose marker was pruned), but a
@@ -13988,6 +14035,14 @@ async function cmdSend(
     await sendDryRun(rest, sendPlan);
     return;
   }
+  let verifiedOpenCode2Origin: AncestorSessionMarkerContext | undefined;
+  try {
+    verifiedOpenCode2Origin = verifyOpenCode2ToolOrigin(resolveDataDir());
+  } catch (error) {
+    if (!(error instanceof SessionMarkerAuthenticationError)) throw error;
+    console.error(`botmux send refused: ${error.message}`);
+    process.exit(2);
+  }
   const ancestorCtx = findAncestorSessionContext();
   const internalSource = ancestorCtx && [...loadSessions().values()].find(row => row.sessionId === ancestorCtx.sessionId);
   if (internalSource?.larkAppId) assertInternalWorkerImAllowed(resolveDataDir(), internalSource.larkAppId, internalSource);
@@ -14019,7 +14074,7 @@ async function cmdSend(
   // matching host-written read-only proof sidecar. The capability file itself
   // may survive worker SIGKILL and is never direct-send authority.
   let sendDataDir = resolveDataDir();
-  let liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
+  let liveMarkerCtx = verifiedOpenCode2Origin ?? findLiveAncestorSessionContext(sendDataDir);
   const relayDir = process.env.BOTMUX_SEND_RELAY;
   const sessionIdArg = argValue(rest, '--session-id');
   const inheritedSessionId = process.env.BOTMUX_SESSION_ID?.trim();
@@ -14256,6 +14311,9 @@ async function cmdSend(
     ? undefined
     : process.env.BOTMUX_SESSION_ID;
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
+    if (verifiedOpenCode2Origin) {
+      try { return verifyOpenCode2ToolOrigin(sendDataDir) ?? null; } catch { return null; }
+    }
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
     if (!sharedServerFallbackEligible) return ancestor;
@@ -20585,7 +20643,7 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     assertTurnTransportOrExit('dispatch');
   }
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
-  const sid = flags.get('--session-id') ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
+  const sid = flags.get('--session-id') ?? resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
     dispatchTreeFail(jsonErrors, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
   }
@@ -20706,7 +20764,7 @@ async function continueDispatchReportBinding(dispatchRoot: string, apply: boolea
     console.error('--continue-binding 需要派单根消息 id（om_...）。');
     process.exit(1);
   }
-  const sid = sessionIdArg ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
+  const sid = sessionIdArg ?? resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
     console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
     process.exit(1);
@@ -21106,7 +21164,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const dispatchContext = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  const dispatchContext = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
   if (isDutyTurn(dispatchContext?.turnId)) {
     console.error('botmux dispatch: 后台私聊轮次不能向飞书派发任务。');
     process.exit(2);
@@ -22181,7 +22239,7 @@ async function cmdReport(rest: string[]): Promise<void> {
     } });
     if (!values['shared-run'] || !values['shared-row'] || !values['report-id'] || (values['content-file'] && words.length)) throw new Error('invalid_shared_report');
     sharedStatus.parse(values.status);
-    const context = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+    const context = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
     const sid = context?.sessionId;
     if (!sid || isDutyTurn(context?.turnId)) throw new Error('shared_report_requires_live_session');
     const appId = process.env.BOTMUX_LARK_APP_ID ?? (await requireSessionById(sid)).larkAppId;
@@ -22314,7 +22372,7 @@ async function cmdReport(rest: string[]): Promise<void> {
     } else {
       summary = positionals(rest, ['--top-level', '--legacy-dispatch']).join(' ');
     }
-    const ctx = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+    const ctx = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
     const workflowSid = sessionIdArg ?? ctx?.sessionId;
     if (!workflowSid) {
       console.error('无法推断 session-id：请在接到交接的那个 Botmux 会话里运行。');
@@ -22352,7 +22410,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   // The process-tree marker carries the executing turn. Do not revive the
   // spawn-time BOTMUX_TURN_ID here: it is stale in a long-lived or detached
   // CLI and could make an old topic target look current.
-  const reportContext = resolveSessionContext(
+  const reportContext = resolveCliSessionContext(
     resolveDataDir(),
     process.env.BOTMUX_SESSION_ID,
   );
@@ -23845,7 +23903,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
 
   const larkAppId = process.env.BOTMUX_LARK_APP_ID!;
   const askSessionId = process.env.BOTMUX_SESSION_ID!;
-  const liveAskOrigin = resolveSessionContext(resolveDataDir(), askSessionId);
+  const liveAskOrigin = resolveCliSessionContext(resolveDataDir(), askSessionId);
   const askRelayDir = process.env.BOTMUX_SEND_RELAY;
   const askOriginCapability = readManagedOriginCapability(
     resolveDataDir(),
@@ -24116,7 +24174,7 @@ export async function runHook(
    *  缺省用真实实现（在线 daemon 并发查询 + budget 封顶）。测试注入 stub。 */
   resolveCliSessionRouteFn?: (cliSessionId: string) => Promise<import('./adapters/adopt-route.js').AdoptRoute | null>,
   resolveTurnOriginFn: (sessionId: string) => { turnId?: string; dispatchAttempt?: number } | null | undefined =
-    sessionId => resolveSessionContext(resolveDataDir(), sessionId),
+    sessionId => resolveCliSessionContext(resolveDataDir(), sessionId),
   /** 权限确认专用：观察 CLI 是否绕过卡片自行了结了这次确认，并把结局回报 daemon。缺省 = 只等卡片。 */
   cliOutcome?: HookCliOutcomeOptions,
   /** 可选：读取指定 bot 的 autoApprovePermissionRequests 实时开关（测试注入 seam；缺省按 env 实时读磁盘 bots.json）。 */
@@ -24663,7 +24721,7 @@ async function cmdClaudeStopFailure(): Promise<void> {
     if (!delivered && relayDir) {
       try {
         writeClaudeStopFailureOutboxReport(relayDir, report, {
-          turnId: resolveSessionContext(resolveDataDir(), sessionId)?.turnId ?? process.env.BOTMUX_TURN_ID,
+          turnId: resolveCliSessionContext(resolveDataDir(), sessionId)?.turnId ?? process.env.BOTMUX_TURN_ID,
         });
       } catch { /* outbox 不可写 → 放弃，退回既有行为 */ }
     }
@@ -27470,7 +27528,7 @@ if (command === 'send' && inNativeGatewaySession()) {
     env: process.env,
     readStdin: async () => cachedStdin ?? readStdin(),
     readFile: path => readContentFile(path, 'utf-8'),
-    sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
+    sessionContext: sessionId => resolveCliSessionContext(resolveDataDir(), sessionId) ?? undefined,
     post: async (path, body) => {
       const daemon = findDaemon(process.env.BOTMUX_LARK_APP_ID);
       if (!daemon) throw new Error('core not found');
@@ -28322,7 +28380,7 @@ switch (command) {
       if (!filename) throw new Error('Usage: botmux feedback bind --file binding.json');
       const binding = JSON.parse(readFileSync(filename, 'utf8'));
       const { sid, larkAppId } = await resolveSessionAppId(undefined);
-      const currentTurn = resolveSessionContext(resolveDataDir(), sid)?.turnId;
+      const currentTurn = resolveCliSessionContext(resolveDataDir(), sid)?.turnId;
       if (!currentTurn) throw new Error('feedback_binding_turn_unavailable');
       const port = resolveDaemonIpcPort(findDaemon(larkAppId)?.ipcPort, process.env.BOTMUX_DAEMON_IPC_PORT);
       if (!port) throw new Error('feedback_binding_daemon_unavailable');

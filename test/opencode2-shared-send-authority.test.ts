@@ -1,6 +1,8 @@
 /** Real CLI provider-capture regressions for OpenCode 2 shared-service send
  * authority: fresh native identity outranks stale service-start env, and a
  * final may not degrade to a turn-less ordinary send without a live marker. */
+import { spawnSync } from 'node:child_process';
+import { openCodeServiceFixture } from './helpers/opencode2-service.js';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,12 +49,18 @@ function makeWorld(cliId: 'opencode' | 'opencode2' = 'opencode2') {
       larkAppId: 'cli_current', chatId: 'oc_current', rootMessageId: 'om_root_current',
       scope: 'thread', chatType: 'group', workingDir: root,
       turnReplyContexts: {
-        om_current_live_turn: { target: { mode: 'thread', rootMessageId: 'om_current_live_topic' } },
+        om_current_live_turn: { target: { mode: 'thread', rootMessageId: 'om_current_live_topic' },
+          replyTargetSenderOpenId: 'ou_current', replyTargetSenderIsBot: false },
+      },
+      replyTargets: {
+        om_current_live_turn: { senderOpenId: 'ou_current', updatedAt: new Date().toISOString(),
+          participants: [{ openId: 'ou_current', isBot: false }] },
       },
     },
   });
 
-  const first = spawnTsEval('setInterval(() => {}, 60000)', { stdio: 'ignore' });
+  const service = process.platform === 'linux' && cliId === 'opencode2' ? openCodeServiceFixture(root, dataDir) : undefined;
+  const first = service?.thinClient('sid_current') ?? spawnTsEval('setInterval(() => {}, 60000)', { stdio: 'ignore' });
   const second = spawnTsEval('setInterval(() => {}, 60000)', { stdio: 'ignore' });
   children.push(first, second);
   const firstStart = readProcessStartIdentity(first.pid!);
@@ -71,22 +79,16 @@ function makeWorld(cliId: 'opencode' | 'opencode2' = 'opencode2') {
   const run = (
     extraEnv: Record<string, string> = {},
     responseKind: 'final' | 'progress' = 'final',
+    shared = true,
+    mentionBack = false,
   ) => {
-    const result = spawnSyncTsScript(SEND_CAPTURE, [
-      'send', '--no-mention', '--response-kind', responseKind, 'current-session-answer',
-    ], {
-      cwd: join(__dirname, '..'),
-      encoding: 'utf8',
-      timeout: 30_000,
-      env: {
-        PATH: process.env.PATH!,
-        HOME: root,
-        SESSION_DATA_DIR: dataDir,
-        BOTS_CONFIG: botsConfig,
-        OPENCODE_SESSION_ID: NATIVE_CURRENT,
-        ...extraEnv,
-      },
-    });
+    const args = ['send', mentionBack ? '--mention-back' : '--no-mention', '--response-kind', responseKind, 'current-session-answer'];
+    const env = { PATH: process.env.PATH!, HOME: root, SESSION_DATA_DIR: dataDir,
+      BOTS_CONFIG: botsConfig, OPENCODE_SESSION_ID: NATIVE_CURRENT, ...extraEnv };
+    const tool = shared && service?.tool(SEND_CAPTURE, args, env);
+    const opts = { encoding: 'utf8' as const, timeout: 30_000 };
+    const result = tool ? spawnSync(tool.command, tool.args, { ...opts, ...tool.options })
+      : spawnSyncTsScript(SEND_CAPTURE, args, { ...opts, cwd: join(__dirname, '..'), env });
     const requests = String(result.stdout).split('\n')
       .filter(line => line.startsWith('CAPTURE_REPLY='))
       .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)) as { path: string });
@@ -144,7 +146,7 @@ describe('OpenCode 2 shared-service send authority', () => {
     world.writeMarker(process.pid, {
       sessionId: 'sid_current', turnId: 'om_current_live_turn', procStart,
     });
-    const sent = world.run({ ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74' });
+    const sent = world.run({ ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74' }, 'final', false);
     expect(sent.result.status, String(sent.result.stderr)).toBe(0);
     expect(sent.requests.map(request => request.path)).toEqual([
       '/open-apis/im/v1/messages/om_current_live_topic/reply',
@@ -193,7 +195,7 @@ describe('OpenCode 2 shared-service send authority', () => {
       BOTMUX_SESSION_ID: 'sid_ambient',
       BOTMUX_LARK_APP_ID: 'cli_ambient',
       BOTMUX_TURN_ID: 'om_ambient_live_turn',
-    });
+    }, 'final', false);
     expect(sent.result.status, String(sent.result.stderr)).toBe(2);
     expect(sent.requests).toEqual([]);
     expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
@@ -203,9 +205,27 @@ describe('OpenCode 2 shared-service send authority', () => {
       BOTMUX_SESSION_ID: 'sid_ambient',
       BOTMUX_LARK_APP_ID: 'cli_ambient',
       BOTMUX_TURN_ID: 'om_ambient_live_turn',
-    }, 'progress');
+    }, 'progress', false);
     expect(progress.result.status, String(progress.result.stderr)).toBe(2);
     expect(progress.requests).toEqual([]);
+  }, 60_000);
+
+  it.skipIf(process.platform !== 'linux')('requires the registered service and stops at its ancestry boundary', () => {
+    const world = makeWorld();
+    world.writeMarker(world.first.pid!, world.liveTurnMarker(world.firstStart));
+    const forged = world.run({}, 'final', false);
+    expect(forged.requests).toEqual([]);
+    expect(forged.result.status).toBe(2);
+    const wrongRegistration = world.run({ REGISTER_PID: '1' });
+    expect(wrongRegistration.result.status).toBe(2);
+    expect(wrongRegistration.requests).toEqual([]);
+    world.writeMarker(process.pid, {
+      sessionId: 'sid_ambient', turnId: 'om_ambient_live_turn', procStart: readProcessStartIdentity(process.pid),
+    });
+    const sent = world.run({ BOTMUX_SESSION_ID: 'sid_ambient' }, 'final', true, true);
+    expect(sent.result.status, String(sent.result.stderr)).toBe(0);
+    expect(JSON.stringify(sent.requests)).toContain('ou_current');
+    expect(sent.requests.map(r => r.path)).toEqual(['/open-apis/im/v1/messages/om_current_live_topic/reply']);
   }, 60_000);
 
   it('rejects final without a unique live turn and performs no provider write or final ledger write', () => {
