@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,7 +14,7 @@ const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 
 function fixture() {
-  const home = mkdtempSync(join(tmpdir(), 'persistent-runtime-')); directories.push(home);
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'persistent-runtime-'))); directories.push(home);
   const sourceRoot = join(home, 'development');
   for (const dir of ['src', 'dist', 'scripts', 'dependencies/answer']) mkdirSync(join(sourceRoot, dir), { recursive: true });
   writeFileSync(join(sourceRoot, 'package.json'), JSON.stringify({ name: 'botmux', type: 'module' }));
@@ -49,6 +49,18 @@ describe('persistent runtime deployment', () => {
     const staged = stagePersistentRuntime(f);
     writeFileSync(join(f.sourceRoot, 'dependencies/answer/index.js'), 'export default 99;');
     expect(readFileSync(join(staged.root, 'node_modules/answer/index.js'), 'utf8')).toBe('export default 42;');
+  });
+
+  it('tolerates a symlink inside node_modules that points back at the dependency root', () => {
+    const f = fixture();
+    // Mirrors a real checkout that contains node_modules/node_modules -> node_modules.
+    symlinkSync(join(f.sourceRoot, 'dependencies'), join(f.sourceRoot, 'dependencies', 'node_modules'), 'dir');
+    const staged = stagePersistentRuntime(f);
+    const alias = join(staged.root, 'node_modules', 'node_modules');
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(realpathSync(alias)).toBe(realpathSync(join(staged.root, 'node_modules')));
+    // The alias must stay inside the release and still reach a copied package.
+    expect(readFileSync(join(alias, 'answer', 'index.js'), 'utf8')).toBe('export default 42;');
   });
 
   it.each(['relative', 'absolute'])('preserves %s dependency bin links so package executables resolve their sibling modules', kind => {

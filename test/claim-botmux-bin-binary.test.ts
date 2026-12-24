@@ -68,7 +68,7 @@ function runClaim(args: string[], home: string) {
 }
 
 function scratchHome(): string {
-  const home = mkdtempSync(join(tmpdir(), 'claim-binary-test-'));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'claim-binary-test-')));
   scratchHomes.push(home);
   mkdirSync(join(home, '.botmux', 'bin'), { recursive: true });
   return home;

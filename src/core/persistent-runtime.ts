@@ -99,7 +99,11 @@ function copyDependencies(source: string, target: string): void {
       const inside = relative(boundary, actual);
       unlinkSync(to);
       if (inside !== '..' && !inside.startsWith('..' + sep) && !isAbsolute(inside)) {
-        symlinkSync(relative(dirname(to), join(target, inside)), to, statSync(actual).isDirectory() ? 'dir' : 'file');
+        // A link resolving to the dependency root itself (e.g. node_modules ->
+        // node_modules) makes relative(...) empty; symlinkSync rejects an empty
+        // target with ENOENT, and '.' is the correct link to its containing dir.
+        const linkTarget = relative(dirname(to), join(target, inside)) || '.';
+        symlinkSync(linkTarget, to, statSync(actual).isDirectory() ? 'dir' : 'file');
       } else {
         const location = locations.find(item => {
           const rel = relative(item.actual, actual);
@@ -107,7 +111,7 @@ function copyDependencies(source: string, target: string): void {
         });
         const mapped = location ? join(location.target, relative(location.actual, actual)) : undefined;
         if (mapped && mapped !== to) {
-          symlinkSync(relative(dirname(to), mapped), to, statSync(actual).isDirectory() ? 'dir' : 'file');
+          symlinkSync(relative(dirname(to), mapped) || '.', to, statSync(actual).isDirectory() ? 'dir' : 'file');
         } else {
           copy(actual, to);
           links(actual, to);

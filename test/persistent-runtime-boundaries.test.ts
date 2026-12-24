@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { computeRuntimeBuildId } from '../src/utils/runtime-build-id.js';
@@ -26,7 +26,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function fixture() {
-  const home = mkdtempSync(join(tmpdir(), 'runtime-review-')); roots.push(home);
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'runtime-review-'))); roots.push(home);
   const sourceRoot = join(home, 'development');
   for (const path of ['src', 'dist', 'scripts', 'dependencies/answer', 'dependencies/.bin']) mkdirSync(join(sourceRoot, path), { recursive: true });
   writeFileSync(join(sourceRoot, 'package.json'), JSON.stringify({ type: 'module' }));
