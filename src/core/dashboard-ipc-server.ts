@@ -7701,47 +7701,101 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
               : 'Owner document edit delegation refused this request.';
           return jsonRes(res, 403, { ok: false, error: message });
         }
-        if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-        const token = await resolveOwnerToken();
-        if (!token) {
-          auditOwnerRead('authorization_unavailable', identity);
-          return jsonRes(res, 403, {
-            ok: false,
-            error: 'Owner read authorization is unavailable for the existing managed profile. Do not request new scopes; report this blocker.',
+        const ownerDocumentEditController = new AbortController();
+        const onOwnerDocumentEditClose = () => {
+          if (!res.writableEnded) {
+            ownerDocumentEditController.abort(new Error('owner_document_edit_client_closed'));
+            auditOwnerRead('client_closed', identity);
+          }
+        };
+        const ownerDocumentEditCancelled = () => {
+          auditOwnerRead('cancelled', identity);
+          return jsonRes(res, 409, { ok: false, error: 'owner_document_edit_cancelled' });
+        };
+        const ownerDocumentEditAmbiguous = () => {
+          auditOwnerRead('upstream_ambiguous', identity);
+          const ambiguous = {
+            code: -1,
+            error: 'owner_document_edit_upstream_ambiguous',
+            msg: 'Owner document edit outcome is unknown; the edit may already be committed. Do not retry. Read the document and reconcile its revision and intended content before any further edit.',
+            data: { outcome: 'unknown', retry: 'verify_revision_first' },
+          };
+          return jsonRes(res, 200, {
+            ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+            ownerDocumentEditResponse: {
+              status: 409, headers: { 'content-type': 'application/json' },
+              body: Buffer.from(JSON.stringify(ambiguous)).toString('base64'),
+            },
           });
-        }
-        // Token resolution may await across live Owner/profile edits; re-run
-        // the complete authority check before any upstream write.
-        if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-        let ownerReadResponse;
+        };
+        let upstreamDispatched = false;
+        // IncomingMessage.destroyed can also follow normal body consumption;
+        // only an aborted request or destroyed response proves disconnect.
+        if (req.aborted || res.destroyed) onOwnerDocumentEditClose();
+        else res.once('close', onOwnerDocumentEditClose);
         try {
-          ownerReadResponse = await executeOwnerReadLarkToolRequest({
-            brand: normalizeBrand(managedConfig.brand), openApiBaseUrl: managedConfig.openApiBaseUrl,
-            token, request: ownerReadRequest,
-          });
-        } catch {
-          auditOwnerRead('upstream_failed', identity);
-          return jsonRes(res, 502, { ok: false, error: 'owner_read_upstream_failed' });
-        }
-        const stillValid = await ownerReadTargetStillValid();
-        if (!stillValid) {
-          // The upstream write may already be committed (e.g. the turn closed or
-          // the delegation changed while the request was in flight). Returning a
-          // retryable 409 here would invite duplicate non-idempotent edits and
-          // leave the completed Owner write without an audit record.
-          if (!(ownerReadResponse.status >= 200 && ownerReadResponse.status < 300)) return ownerReadChanged();
-          let upstreamCommitted = true;
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          const token = await resolveOwnerToken();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          if (!token) {
+            auditOwnerRead('authorization_unavailable', identity);
+            return jsonRes(res, 403, {
+              ok: false,
+              error: 'Owner read authorization is unavailable for the existing managed profile. Do not request new scopes; report this blocker.',
+            });
+          }
+          // Token resolution may await across live Owner/profile edits or a
+          // disconnect. Re-run the complete authority check before any write,
+          // and never dispatch after the caller has gone away.
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          let ownerReadResponse;
           try {
-            const envelope = JSON.parse(Buffer.from(ownerReadResponse.body ?? '', 'base64').toString('utf8')) as { code?: unknown };
-            if (envelope && typeof envelope === 'object' && 'code' in envelope) upstreamCommitted = envelope.code === 0;
-          } catch { /* non-JSON 2xx response: treat as committed */ }
-          auditOwnerRead(upstreamCommitted ? 'committed:postflight_revoked' : 'revoked:postflight_not_committed', identity);
-        } else {
-          auditOwnerRead('granted', identity);
+            ownerReadResponse = await executeOwnerReadLarkToolRequest({
+              brand: normalizeBrand(managedConfig.brand), openApiBaseUrl: managedConfig.openApiBaseUrl,
+              token, request: ownerReadRequest, signal: ownerDocumentEditController.signal,
+              onUpstreamDispatch: () => { upstreamDispatched = true; },
+            });
+          } catch {
+            if (upstreamDispatched) {
+              // Once fetch has started, a timeout, disconnect or response error
+              // cannot prove that a non-idempotent edit was not committed. Return
+              // a synthetic upstream response so runner/local proxy preserve the
+              // machine-readable outcome instead of collapsing it into a 502.
+              return ownerDocumentEditAmbiguous();
+            }
+            if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+            auditOwnerRead('upstream_failed', identity);
+            return jsonRes(res, 502, { ok: false, error: 'owner_read_upstream_failed' });
+          }
+          // A buffered success is not a delivered outcome if the caller went
+          // away after dispatch. This also covers a close during postflight.
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditAmbiguous();
+          const stillValid = await ownerReadTargetStillValid();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditAmbiguous();
+          if (!stillValid) {
+            // The upstream write may already be committed (e.g. the turn closed or
+            // the delegation changed while the request was in flight). Returning a
+            // retryable 409 here would invite duplicate non-idempotent edits and
+            // leave the completed Owner write without an audit record.
+            if (!(ownerReadResponse.status >= 200 && ownerReadResponse.status < 300)) return ownerReadChanged();
+            let upstreamCommitted = true;
+            try {
+              const envelope = JSON.parse(Buffer.from(ownerReadResponse.body ?? '', 'base64').toString('utf8')) as { code?: unknown };
+              if (envelope && typeof envelope === 'object' && 'code' in envelope) upstreamCommitted = envelope.code === 0;
+            } catch { /* non-JSON 2xx response: treat as committed */ }
+            auditOwnerRead(upstreamCommitted ? 'committed:postflight_revoked' : 'revoked:postflight_not_committed', identity);
+          } else {
+            auditOwnerRead('granted', identity);
+          }
+          return jsonRes(res, 200, {
+            ok: true, mode: 'user', ownerDocumentEditDelegated: true, ownerDocumentEditResponse: ownerReadResponse,
+          });
+        } finally {
+          res.removeListener('close', onOwnerDocumentEditClose);
         }
-        return jsonRes(res, 200, {
-          ok: true, mode: 'user', ownerDocumentEditDelegated: true, ownerDocumentEditResponse: ownerReadResponse,
-        });
       }
       if (body.ownerReadRequest !== undefined) {
         let ownerReadRequest: LarkToolProxyRequest;
