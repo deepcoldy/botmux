@@ -720,23 +720,23 @@ describe('validateCrossThreadRouteDecision', () => {
     })).toEqual({ ok: true });
   });
 
-  it('late anchor check rejects a quote/reply-to resolved away to the session default', () => {
+  it('late anchor check rejects a --quote that was resolved away (not effective)', () => {
     expect(validateCrossThreadAnchorLanded({
       enabled: true, exempt: false, crossChatOrigin,
-      sessionScope: 'thread', sessionRootMessageId: 'om_root',
-      explicitSessionChoice: false, usedAnchor: true, destinationMovedOffSession: false,
+      sessionScope: 'chat', sessionRootMessageId: 'oc_test',
+      explicitSessionChoice: false, quoteUsed: true, quoteEffective: false,
     })).toMatchObject({ ok: false });
     expect(validateCrossThreadAnchorLanded({
       enabled: true, exempt: false, crossChatOrigin,
-      sessionScope: 'chat', explicitSessionChoice: false, usedAnchor: true, destinationMovedOffSession: true,
+      sessionScope: 'chat', explicitSessionChoice: false, quoteUsed: true, quoteEffective: true,
     })).toEqual({ ok: true });
     expect(validateCrossThreadAnchorLanded({
       enabled: true, exempt: false, crossChatOrigin,
-      explicitSessionChoice: true, usedAnchor: true, destinationMovedOffSession: false,
+      explicitSessionChoice: true, quoteUsed: true, quoteEffective: false,
     })).toEqual({ ok: true });
     expect(validateCrossThreadAnchorLanded({
       enabled: true, exempt: false, crossChatOrigin,
-      explicitSessionChoice: false, usedAnchor: false, destinationMovedOffSession: false,
+      explicitSessionChoice: false, quoteUsed: false, quoteEffective: false,
     })).toEqual({ ok: true });
   });
 

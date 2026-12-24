@@ -726,25 +726,28 @@ export interface CrossThreadAnchorLandedArgs {
   sessionRootMessageId?: string;
   /** Caller passed --to-session / --top-level (explicit session placement). */
   explicitSessionChoice: boolean;
-  /** Caller passed --quote / --reply-to. */
-  usedAnchor: boolean;
-  /** The resolved primary route actually moved off the owning session default. */
-  destinationMovedOffSession: boolean;
+  /** Caller passed --quote. */
+  quoteUsed: boolean;
+  /** The resolved quote anchor is the value actually passed to the reply call. */
+  quoteEffective: boolean;
 }
 
 /**
- * Late precision check for anchor flags the early gate accepted provisionally.
- * Scope/target resolution can drop an anchor (a chat-scope quote can be
- * superseded by a frozen per-turn thread target). If the resolved send still
- * defaults to the owning session conversation and the caller did not explicitly
- * choose the session, the anchor did not route — reject rather than silently
- * misdeliver.
+ * Late precision check for `--quote` the early gate accepted provisionally.
+ * Scope/target resolution can drop a quote (thread scope never quotes; a
+ * frozen per-turn thread target can supersede it). The exact signal is whether
+ * a quote anchor survived to dispatch (`quoteEffective`), NOT a comparison
+ * against `session.rootMessageId`, which in chat scope equals the chat id and
+ * makes a frozen thread root look like a different destination.
+ *
+ * `--reply-to` is intentionally not judged here: its routing goes through turn
+ * selection and needs separate probe coverage.
  */
 export function validateCrossThreadAnchorLanded(
   args: CrossThreadAnchorLandedArgs,
 ): CrossThreadRouteDecisionResult {
   if (!args.enabled || args.exempt || !args.crossChatOrigin) return { ok: true };
-  if (!args.usedAnchor || args.explicitSessionChoice || args.destinationMovedOffSession) {
+  if (args.explicitSessionChoice || !args.quoteUsed || args.quoteEffective) {
     return { ok: true };
   }
   return {

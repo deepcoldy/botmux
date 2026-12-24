@@ -18050,7 +18050,7 @@ async function cmdSend(
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
       terminalCarrier,
       targetChatId: quoteCrossThread
-        ? (quoteRouteChatId ?? targetChatId)
+        ? quoteRouteChatId
         : (publicOrigin?.chatId ?? targetChatId),
       targetRootMessageId: quoteCrossThread
         ? (effectiveQuoteTargetId ?? undefined)
@@ -18716,19 +18716,13 @@ async function cmdSend(
       replyTargetSenderOpenId,
     });
     if (suppressImplicitReplyTarget) effectiveQuoteTargetId = undefined;
-    // Late precision net for anchor flags the early gate accepted provisionally.
-    // If --quote/--reply-to was resolved away (thread scope drops quote; a
-    // frozen per-turn target can supersede it) and the send still defaults to
-    // the owning session conversation, reject instead of silently misdelivering
-    // on a cross-thread turn (PR #6113 P2 follow-up).
-    const anchorUsed = explicitQuote !== undefined || explicitReplyTo !== undefined;
-    const destinationMovedOffSession = !!effectiveQuoteTargetId
-      || !!overrideChatId
-      || !!sendInto
-      || sendTopLevel
-      || (sendTarget.mode === 'plain'
-        ? sendTarget.chatId !== s.chatId
-        : sendTarget.rootMessageId !== s.rootMessageId);
+    // Late precision net for --quote the early gate accepted provisionally.
+    // Whether the quote survived resolution is the exact signal: thread scope
+    // drops it and a frozen per-turn target can supersede it. Do NOT compare the
+    // resolved root to s.rootMessageId — in chat scope rootMessageId is the chat
+    // id, so a frozen thread root would look like a different destination.
+    const quoteUsed = explicitQuote !== undefined;
+    const quoteEffective = effectiveQuoteTargetId !== undefined;
     const anchorLanded = validateCrossThreadAnchorLanded({
       enabled: config.send.requireCrossThreadRouteDecision,
       exempt: routeGateExempt,
@@ -18736,19 +18730,21 @@ async function cmdSend(
       sessionScope: s.scope,
       sessionRootMessageId: s.rootMessageId,
       explicitSessionChoice: toSession || sendTopLevel,
-      usedAnchor: anchorUsed,
-      destinationMovedOffSession,
+      quoteUsed,
+      quoteEffective,
     });
     if (!anchorLanded.ok) {
       console.error(`botmux send: ${anchorLanded.error}`);
       process.exit(2);
     }
-    // Bind the effective quote anchor's real chat once, before the marker is
-    // recorded; best-effort (unknown → undefined, callers omit rather than lie).
-    if (routeGateCrossChatOrigin && effectiveQuoteTargetId && !quoteRouteChatId) {
+    // Bind the effective quote anchor's real chat once for EVERY quote send
+    // (not only cross-thread turns): the reply lands in the quoted message's
+    // chat. Best-effort; unknown stays undefined so callers omit rather than
+    // record the nominal session chat.
+    if (effectiveQuoteTargetId && !quoteRouteChatId) {
       try {
-        const { lookupMessageChatId } = await import('./im/lark/client.js');
-        quoteRouteChatId = await lookupMessageChatId(s.larkAppId!, effectiveQuoteTargetId) ?? undefined;
+        const { getMessageChatId } = await import('./im/lark/client.js');
+        quoteRouteChatId = (await getMessageChatId(s.larkAppId!, effectiveQuoteTargetId)) ?? undefined;
       } catch {
         quoteRouteChatId = undefined;
       }
@@ -19831,9 +19827,10 @@ async function cmdSend(
     // the quoted message's, not the nominal session target. quoteRouteChatId is
     // bound before the marker; if it could not be resolved, omit targetChatId
     // rather than report the wrong session chat (PR #6113 P2 follow-up).
-    const receiptTargetChatId = effectiveQuoteTargetId
-      ? (routeGateCrossChatOrigin ? quoteRouteChatId : targetChatId)
-      : targetChatId;
+    // For an effective quote the real landing chat is the quoted message's,
+    // resolved for every turn (not only cross-thread). Unknown stays undefined
+    // so the field is omitted rather than filled with the nominal session chat.
+    const receiptTargetChatId = effectiveQuoteTargetId ? quoteRouteChatId : targetChatId;
     console.log(JSON.stringify({
       success: true,
       messageId,

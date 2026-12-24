@@ -252,13 +252,13 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.stderr).toContain('--reply-origin');
   }, 40_000);
 
-  it('late guard rejects a chat-scope --quote that target resolution drops back to the session topic', () => {
-    // Chat scope lets the early gate accept --quote, but a frozen thread target
-    // can supersede the quote so the effective route is still the session root.
-    // The late anchor-landed check must catch that instead of sending to om_root.
+  it('late guard rejects a chat-scope --quote that frozen target resolution drops back to om_root (rootMessageId=chatId shape)', () => {
+    // Real chat-scope row can have rootMessageId === chatId (oc_test) while the
+    // turn's frozen target is om_root. Comparing frozen root to s.rootMessageId
+    // would wrongly read that as "moved". The exact signal is quote effectiveness.
     const res = runCapturedSend(
-      ['--quote', 'om_some_message', '--response-kind', 'final', '--no-mention', 'quote route'],
-      { ...sessionWithOrigin(crossChatOrigin), scope: 'chat' },
+      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'quote route'],
+      { ...sessionWithOrigin(crossChatOrigin), scope: 'chat', chatId: 'oc_test', rootMessageId: 'oc_test' },
     );
     expect(res.status, res.stderr).toBe(2);
     expect(res.requests).toEqual([]);
@@ -292,6 +292,57 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(chatRes.ledgerMarker?.deliveryKind).toBe('detoured_send');
     expect(chatRes.ledgerMarker?.targetChatId).toBe('oc_foreign');
     expect(chatRes.ledgerMarker?.targetRootMessageId).toBe('om_foreign_message');
+  }, 60_000);
+
+  it('reports the real quoted chat in the receipt on a NORMAL (non-cross-thread) chat-scope turn', () => {
+    // P2 (review 6494508379): quote chat resolution must not be gated on
+    // crossChatOrigin. A normal turn quoting a foreign message still replies to
+    // that message's chat; the receipt must not keep the nominal session chat.
+    const normalChatSession = {
+      ownerOpenId: 'ou_owner',
+      scope: 'chat',
+      turnReplyContexts: {
+        om_normal_turn: { target: { mode: 'plain' }, sourceMessageId: 'om_normal_turn', quoteTargetId: 'om_normal_turn' },
+      },
+    };
+    const res = runCapturedSend(
+      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'normal quote'],
+      normalChatSession,
+      'om_normal_turn',
+      { replyFooterEnabled: false },
+      { BOTMUX_TEST_QUOTE_CHAT: 'oc_foreign' },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests[0].path).toContain('/messages/om_foreign_message/reply');
+    expect(res.receipt?.targetChatId).toBe('oc_foreign');
+    expect(res.receipt?.targetRootMessageId).toBe('om_foreign_message');
+  }, 60_000);
+
+  it('omits targetChatId in receipt and marker when the quote chat cannot be resolved (no nominal fallback)', () => {
+    // P2: unknown quote chat must stay unknown; neither the receipt nor the
+    // ledger marker may record the nominal session chat as the landing.
+    const origin = crossChatOrigin;
+    const chatSession = {
+      ownerOpenId: 'ou_owner',
+      scope: 'chat',
+      turnReplyContexts: {
+        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: 'om_turn_cross', quoteTargetId: 'om_turn_cross', crossChatOrigin: origin },
+      },
+    };
+    const res = runCapturedSend(
+      ['--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'unknown chat quote'],
+      chatSession,
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+      {}, // no BOTMUX_TEST_QUOTE_CHAT → lookup returns no chat_id
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests[0].path).toContain('/messages/om_foreign_message/reply');
+    expect(res.receipt?.targetChatId).toBeUndefined();
+    expect(res.ledgerMarker?.targetChatId).toBeUndefined();
+    // Root is still the quote anchor; classification stays a detour.
+    expect(res.ledgerMarker?.deliveryKind).toBe('detoured_send');
+    expect(res.ledgerMarker?.targetRootMessageId).toBe('om_foreign_message');
   }, 60_000);
 
   it('does not block card upsert preview fixed to the current session on a cross-thread turn', () => {
