@@ -26,7 +26,7 @@ import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
-import { fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
+import { bindPromptContextToWrittenText, fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
 import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
@@ -20396,6 +20396,9 @@ function discardScheduledBacklogForStop(): void {
 function noteCliInputWritten(
   item: PendingCliInput,
   antigravityAnchor?: AntigravityTranscriptWriteBoundary,
+  /** What the adapter actually types when it changed the text (Codex appends a
+   *  correlation marker). The submit hook reports this text, not item.content. */
+  writtenText?: string,
 ): void {
   // This input now owns the CLI: a held scheduled write is no longer its writer.
   heldScheduledWrite = undefined;
@@ -20423,7 +20426,8 @@ function noteCliInputWritten(
         writtenAtMs: lastWrittenCliInputAtMs,
       });
     }
-    writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
+    if (writtenText !== undefined) bindPromptContextToWrittenText(sessionId, item.turnId, writtenText);
+    writtenInputs.noteWritten(item.turnId, writtenText ?? item.content, item.dispatchAttempt);
   }
   if (restoredUnsentInputs.delete(item) && restoredUnsentInputs.size === 0) {
     const unsentPath = unsentInputJournalPath();
@@ -46630,6 +46634,7 @@ async function flushPending(): Promise<void> {
         : undefined;
       const msg = traexPaste?.content ?? cursorWrite.content;
       let submittedText = item.codexAppInput?.text ?? msg;
+      let preparedText: string | undefined;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
       let steerHandedBack = false;
@@ -46962,7 +46967,7 @@ async function flushPending(): Promise<void> {
             }
           }
         }
-        if (!reuseCodexRpcPreparation) noteCliInputWritten(item, antigravityWriteAnchor);
+        if (!reuseCodexRpcPreparation) noteCliInputWritten(item, antigravityWriteAnchor, preparedText);
         writeCliPidMarker();
         publishSandboxRelayCapability();
         if (!reuseCodexRpcPreparation && !isTypeAhead) {
@@ -47582,7 +47587,7 @@ async function flushPending(): Promise<void> {
                   }
                   return true;
                 } } : {}),
-                onInputPrepared: content => { submittedText = content; },
+                onInputPrepared: content => { submittedText = preparedText = content; },
                 ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
                 ...(lastInitConfig?.cliId === 'codex'
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'

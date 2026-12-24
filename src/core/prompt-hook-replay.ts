@@ -9,6 +9,7 @@ import { credentialSourceForcesBotHome } from '../services/cli-credential-source
 import { inlinePromptContext, removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { assistantUserHome, isValidAssistantOpenId } from './assistant-mode.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
+import { hookEnvelopeFits } from './hook-envelope-budget.js';
 import type { DaemonSession } from './types.js';
 
 const LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
@@ -105,7 +106,9 @@ export function prepareHookEnvelopeForReplay(input: {
 }): { content: string; hookEnvelope?: string } {
   const { ds, content, turnId, hookEnvelope, willUseLiveWorker } = input;
   if (!hookEnvelope) return { content };
+  // 信封可能是会话切换 CLI 之前按另一家上限生成的，按现在这个 worker 的 CLI 再判一次。
   if (willUseLiveWorker && canReplayViaLivePromptHook(ds)
+    && hookEnvelopeFits(hookEnvelope, ds.initConfig?.cliId)
     && writePromptContext(ds.session.sessionId, turnId, content, hookEnvelope, { rejectDuplicate: true }) === 'written') {
     return { content, hookEnvelope };
   }

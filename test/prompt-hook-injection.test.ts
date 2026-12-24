@@ -534,6 +534,33 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     expect(claimByPrompt(SESSION_ID, 'turn-codex-hook', result.content)).toContain('<botmux_reminder>');
   });
 
+  it('中文信封超过 Codex 的字节上限时回退 inline；同一信封对 Claude Code 仍走 hook', () => {
+    // 60 个中文名：约 6k 字符（两家的字符上限都没到），但 UTF-8 超过 10,000 字节。
+    const mentions = Array.from({ length: 60 }, (_, i) => ({
+      name: `${'协作成员'.repeat(9)}${i}`, openId: `ou_${String(i).padStart(32, '0')}`,
+    }));
+    const build = (cliId: 'claude-code' | 'codex') => {
+      enableSteward(cliId);
+      (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+      const turnId = `turn-bytes-${cliId}`;
+      const result = buildFollowUpCliInput('中文长信封', SESSION_ID, followUpOpts({
+        cliId, cliPathOverride: cliId === 'codex' ? '/opt/codex' : undefined, chatId: 'oc_steward', turnId, mentions,
+      }));
+      return { result, claimed: claimByPrompt(SESSION_ID, turnId, result.content) };
+    };
+
+    const claude = build('claude-code');
+    expect(claude.result.content).toBe('中文长信封');
+    expect(claude.claimed!.length).toBeLessThanOrEqual(8000);
+    expect(Buffer.byteLength(claude.claimed!)).toBeGreaterThan(10_000);
+
+    const codex = build('codex');
+    expect(codex.result.hookEnvelope).toBeUndefined();
+    expect(codex.claimed).toBeUndefined();
+    expect(codex.result.content).toContain('<botmux_reminder>');
+    expect((codex.result.content.match(/<mention /g) ?? []).length).toBe(60);
+  });
+
   it.each([
     ['旧版本', { version: 'codex-cli 0.177.3', disableCliBypass: false, bypass: true }],
     ['保留人工 trust review', { version: 'codex-cli 0.177.4', disableCliBypass: true, bypass: true }],
@@ -1336,6 +1363,31 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toBeUndefined();
   });
 
+  it('opening 中文信封超过 Codex 的字节上限时回退 inline；同一信封对 Claude Code 仍走 hook', () => {
+    (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+    const mentions = Array.from({ length: 60 }, (_, i) => ({
+      name: `${'协作成员'.repeat(9)}${i}`, openId: `ou_${String(i).padStart(32, '0')}`,
+    }));
+    const build = (cliId: 'claude-code' | 'codex') => {
+      const turnId = `turn-opening-bytes-${cliId}`;
+      const result = buildNewTopicCliInput(
+        '中文长开场', SESSION_ID, cliId, cliId === 'codex' ? '/opt/codex' : undefined,
+        undefined, mentions, undefined, undefined, { name: 'Bot', openId: 'ou_bot' }, undefined, undefined,
+        openingOpts({ turnId, whiteboardId: undefined }),
+      );
+      return { result, claimed: claimByPrompt(SESSION_ID, turnId, result.content) };
+    };
+
+    const claude = build('claude-code');
+    expect(claude.claimed!.length).toBeLessThanOrEqual(8000);
+    expect(Buffer.byteLength(claude.claimed!)).toBeGreaterThan(10_000);
+
+    const codex = build('codex');
+    expect(codex.result.hookEnvelope).toBeUndefined();
+    expect(codex.claimed).toBeUndefined();
+    expect((codex.result.content.match(/<mention /g) ?? []).length).toBe(60);
+  });
+
   it('已登记在 activeSessions 的全新 opening（worker: null、无历史/generation）：走 hook 模式并叠加冻结会话字段', () => {
     const owner = 'ou_abcdef0123456789abcdef0123456789';
     const assistantSettings = `/tmp/bots/app_test/users/${owner}/claude/settings.json`;
@@ -1589,6 +1641,27 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(dormantReplay.content).toContain('重发任务');
     expect(dormantReplay.hookEnvelope).toBeUndefined();
     expect(claimByPrompt(SESSION_ID, 'retry-fork-2', dormantReplay.content)).toBeUndefined();
+  });
+
+  it('prepareHookEnvelopeForReplay：旧信封超出现在这个 CLI 的上限时回退内联', () => {
+    (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+    const small = '<sender name="User" />';
+    const big = `<botmux_reminder>${'提醒'.repeat(1800)}</botmux_reminder>`; // 约 3.6k 字符、10.8k 字节
+    // 每次用不同正文：同会话同正文的在途 sidecar 会因去重回退，盖住这里要看的上限判断。
+    const replay = (cliId: string, content: string, hookEnvelope: string) => prepareHookEnvelopeForReplay({
+      ds: {
+        session: { sessionId: SESSION_ID, status: 'active' }, larkAppId: LARK_APP_ID,
+        worker: { killed: false, connected: true },
+        initConfig: { sessionId: SESSION_ID, cliId, cliPathOverride: '/opt/codex', backendType: 'tmux', sandbox: 'off' },
+      } as any,
+      content, turnId: `retry-${content}`, hookEnvelope, willUseLiveWorker: true,
+    });
+    expect(replay('claude-code', '重发一', big)).toEqual({ content: '重发一', hookEnvelope: big });
+    expect(replay('codex', '重发二', small)).toEqual({ content: '重发二', hookEnvelope: small });
+    const codex = replay('codex', '重发三', big);
+    expect(codex.hookEnvelope).toBeUndefined();
+    expect(codex.content).toContain(big);
+    expect(codex.content).toContain('重发三');
   });
 
   it('skill catalog 追加到 prompt 尾部后：全量指纹 miss，prefix 兜底仍能 claim', () => {

@@ -190,6 +190,7 @@ export function rekeyPromptContext(
   previousPtyText: string,
   nextPtyText: string,
   dataDir?: string,
+  extra: { typed?: true } = {},
 ): boolean {
   try {
     if (previousPtyText === nextPtyText) return false;
@@ -212,6 +213,7 @@ export function rekeyPromptContext(
     const next = join(dir, `${nextFingerprint}${suffix}`);
     atomicWriteFileSync(next, JSON.stringify({
       ...parsed,
+      ...extra,
       prefix: prefixOf(nextPtyText),
       fingerprint: nextFingerprint,
     }) + '\n', { mode: 0o600, followTargetSymlink: false });
@@ -220,6 +222,17 @@ export function rekeyPromptContext(
   } catch {
     return false;
   }
+}
+
+/** Key this turn's sidecar by the text about to be typed, whatever it is keyed by
+ *  now: an earlier write of the same turn may have bound it to a different one.
+ *  No-op without a sidecar; on failure the old key stays. `typed` tells the claim
+ *  that this turn's own submit matches exactly, so text already claimed once and
+ *  sharing only the opening is a recalled older message, not this turn. */
+export function bindPromptContextToWrittenText(
+  sessionId: string, turnId: string, writtenText: string, dataDir?: string,
+): boolean {
+  return rekeyPromptContext(sessionId, turnId, '', writtenText, dataDir, { typed: true });
 }
 
 /** Read the unique envelope without consuming it; ambiguity is a failure. */
@@ -373,6 +386,7 @@ export function claimPromptContextAmongTurnsCandidates(
               && candidateTurnSet.has(parsed.turnId)
               && typeof parsed?.prefix === 'string'
               && parsed.prefix === candidate.prefix
+              && !(parsed.typed && rawAlreadySpent)
               ? { full, turnId: parsed.turnId as string, envelope: parsed.envelope as string }
               : undefined;
           } catch { return undefined; }
