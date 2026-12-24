@@ -15902,7 +15902,10 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     __resetEventClaimsForTest();
     mockUpdateMessage.mockClear();
     mockUpdateInteractiveCardByToken.mockReset().mockResolvedValue(undefined);
+    mockSendUserMessage.mockClear();
+    mockReplyMessage.mockClear();
     vi.mocked(logger.error).mockClear();
+    vi.mocked(logger.warn).mockClear();
     setupBotState();
     handlers = makeHandlers();
     startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
@@ -16160,6 +16163,8 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       release();
       await vi.runAllTimersAsync();
       expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledOnce();
+      expect(mockSendUserMessage).not.toHaveBeenCalled();
+      expect(mockReplyMessage).not.toHaveBeenCalled();
       expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('toast-only result'));
     } finally {
       release();
@@ -16295,7 +16300,7 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     expect(result).toEqual({ card: { type: 'raw', data: {} } });
   });
 
-  it('still returns a valid empty ACK when a card handler rejects', async () => {
+  it('returns a localized error toast ACK when a card handler rejects', async () => {
     handlers.handleCardAction.mockRejectedValue(new Error('handler boom'));
 
     const result = await capturedHandlers['card.action.trigger']({
@@ -16304,9 +16309,70 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       context: { open_message_id: 'om_error_card' },
     });
 
-    expect(result).toEqual({});
+    expect(result).toEqual({
+      toast: { type: 'error', content: t('toast.action_failed', undefined, 'zh') },
+    });
+    expect(t('toast.action_failed', undefined, 'en')).toBe('Action failed — please try again later');
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('handler boom'));
     expect(mockUpdateMessage).not.toHaveBeenCalled();
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('catches synchronous card handler throws and releases the in-flight lock', async () => {
+    handlers.handleCardAction.mockImplementationOnce(() => {
+      throw new Error('sync boom');
+    });
+    handlers.handleCardAction.mockResolvedValueOnce({ toast: { type: 'success', content: 'recovered' } });
+
+    const event = {
+      action: { value: { action: 'repo_switch', root_id: 'root-sync-error' } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_sync_error_card' },
+    };
+
+    const first = await capturedHandlers['card.action.trigger'](event);
+    expect(first).toEqual({
+      toast: { type: 'error', content: '操作处理失败，请稍后重试' },
+    });
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('sync boom'));
+
+    // Next click must not be stuck behind a leaked cardActionInFlight entry.
+    const second = await capturedHandlers['card.action.trigger']({ ...event });
+    expect(second).toEqual({ toast: { type: 'success', content: 'recovered' } });
+  });
+
+  it('delivers an operator DM fallback when a slow card handler rejects after ACK', async () => {
+    let rejectWork!: (err: Error) => void;
+    handlers.handleCardAction.mockReturnValue(new Promise((_resolve, reject) => {
+      rejectWork = reject;
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'repo_switch', root_id: 'root-slow-error' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_slow_error_card' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      rejectWork(new Error('late boom'));
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('late boom'));
+    expect(mockUpdateMessage).not.toHaveBeenCalled();
+    expect(mockSendUserMessage).toHaveBeenCalledWith(
+      MY_APP_ID,
+      USER_OPEN_ID,
+      '操作处理失败，请稍后重试',
+      'text',
+    );
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it('hot-applies the bot-level card action ACK cutoff without reconnecting', async () => {
@@ -16422,11 +16488,9 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   });
 
   // Regression: browser-restart slow-fail visibility.
-  // the browser-restart handler can run up to ~12s (quit-wait), well past the
+  // The browser-restart handler can run up to ~12s (quit-wait), well past the
   // 2.5s ACK window. A slow handler that resolves to a CARD body must be patched
-  // into the message in the background (owner sees the failure). Contrast with
-  // the very next test: a slow TOAST-only result is dropped, which is exactly
-  // why the handler now returns a failure CARD instead of a toast.
+  // into the message in the background without emitting a duplicate toast DM.
   it('patches a slow browser-restart FAILURE card in after ACK (visible failure)', async () => {
     let release!: () => void;
     const failureCard = { elements: [{ tag: 'note', elements: [{ tag: 'lark_md', content: '⚠️ **Arc**：已退出但重开失败' }] }] };
@@ -16445,29 +16509,153 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     await vi.runAllTimersAsync();
     vi.useRealTimers();
 
-    // The failure card is wrapped as a raw patch and applied to the message.
+    // The failure card is wrapped as a raw patch and applied to the message; no duplicate DM/reply.
     expect(mockUpdateMessage).toHaveBeenCalledWith(MY_APP_ID, 'om_browser_fail', JSON.stringify(failureCard));
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it('drops a slow TOAST-only result after ACK (proves why failures must be cards)', async () => {
+  it.each(['error', 'warning'] as const)('delivers a DM fallback when a slow handler resolves to a %s toast after ACK', async toastType => {
     let release!: () => void;
-    handlers.handleCardAction.mockReturnValue(new Promise(resolve => { release = () => resolve({ toast: { type: 'error', content: 'too late' } }); }) as any);
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast: { type: toastType, content: 'too late' } });
+    }) as any);
 
     vi.useFakeTimers();
-    const call = capturedHandlers['card.action.trigger']({
-      action: { value: { action: 'overload_restart_browser', bundleId: 'com.google.Chrome' } },
-      operator: { open_id: USER_OPEN_ID },
-      context: { open_message_id: 'om_toast_dropped' },
-    });
-    await vi.advanceTimersByTimeAsync(2500);
-    await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'overload_restart_browser', bundleId: `bundle.${toastType}` } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: `om_toast_${toastType}` },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
 
-    release();
-    await vi.runAllTimersAsync();
-    vi.useRealTimers();
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
 
-    // Toast-only slow result is NOT patched (dropped) — logged instead.
-    expect(mockUpdateMessage).not.toHaveBeenCalledWith(MY_APP_ID, 'om_toast_dropped', expect.anything());
+    expect(mockUpdateMessage).not.toHaveBeenCalledWith(MY_APP_ID, `om_toast_${toastType}`, expect.anything());
+    expect(mockSendUserMessage).toHaveBeenCalledWith(MY_APP_ID, USER_OPEN_ID, 'too late', 'text');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`slow handler resolved to a ${toastType} toast after ACK`));
+  });
+
+  it('falls back to replying on the card message when slow error toast has no operator open_id', async () => {
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast: { type: 'error', content: 'missing operator fallback' } });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'slow_no_operator' } },
+        context: { open_message_id: 'om_toast_no_operator' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledWith(MY_APP_ID, 'om_toast_no_operator', 'missing operator fallback', 'text');
+  });
+
+  it('swallows DM delivery errors during slow toast fallback without leaking a group reply', async () => {
+    mockSendUserMessage.mockRejectedValueOnce(new Error('dm unavailable'));
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast: { type: 'warning', content: 'private warning' } });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'slow_dm_fail' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_toast_dm_fail' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockSendUserMessage).toHaveBeenCalledWith(MY_APP_ID, USER_OPEN_ID, 'private warning', 'text');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('slow toast DM fallback failed: dm unavailable'));
+  });
+
+  it('does not double-notify when a slow warning toast provides its own afterAck callback', async () => {
+    const afterAck = vi.fn(async () => {});
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({
+        toast: { type: 'warning', content: 'handled by afterAck' },
+        afterAck,
+      });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'stop_turn' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_toast_after_ack' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(afterAck).toHaveBeenCalledWith(true);
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'success toast', toast: { type: 'success', content: 'all good' } },
+    { label: 'info toast', toast: { type: 'info', content: 'fyi' } },
+    { label: 'blank error toast', toast: { type: 'error', content: '   ' } },
+  ])('stays silent without fallback DM/reply for a slow $label after ACK', async ({ label, toast }) => {
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: `slow_silent_${label}` } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: `om_silent_${label}` },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockUpdateMessage).not.toHaveBeenCalled();
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('slow handler resolved to a toast-only result'));
   });
 

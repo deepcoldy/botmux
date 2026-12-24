@@ -3162,6 +3162,7 @@ export const messages: Record<string, string> = {
   'toast.action_received_no_repeat': '操作已收到，请勿重复点击',
   'toast.action_in_progress': '操作正在处理中，请稍候',
   'toast.action_received_bg': '操作已收到，后台处理中',
+  'toast.action_failed': '操作处理失败，请稍后重试',
   'toast.card_update_busy_retry': '卡片正在更新，请稍后再点一次',
 
   // Quote hint (injected into the CLI prompt)
