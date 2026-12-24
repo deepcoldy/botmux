@@ -1553,7 +1553,7 @@ let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
 import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
-import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
+import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, canBotEditDoc, canUserEditDoc, canUserEditDocAsActor, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
 import { closeSessionsInGoneChat, closeSessionsInGoneChatsOnStartup } from './core/dismiss-command.js';
 import { ListenerCircuitBreaker } from './services/listener-circuit-breaker.js';
@@ -1562,7 +1562,7 @@ import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdent
 import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
-import { decideDocCommentEdit } from './core/doc-comment-edit-authority.js';
+import { decideDocCommentEdit, normalizeDocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
 import { shutdownBackendDisposition } from './core/persistent-backend.js';
@@ -40272,13 +40272,67 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
       const authorName = sender?.name || ctx.authorOpenId?.slice(0, 8) || '?';
       const dsBotCfg = getBot(ds.larkAppId).config;
+      const larkBot = getBot(larkAppId);
+      const larkBotCfg = larkBot.config;
+      const editPolicy = normalizeDocCommentEditPolicy(larkBotCfg.docCommentEditPolicy);
+      const editIdentity: 'bot' | 'user' = capabilityOn(larkBotCfg.triggerUserAuth, 'lark-user') ? 'user' : 'bot';
+      const isBlocked = !!ctx.authorOpenId && larkBot.resolvedBlockedUsers.includes(ctx.authorOpenId);
+      const docFile = { fileToken: sub.fileToken, fileType: sub.fileType };
+      // 策略层「评论人是否文档编辑者」的判定：doc-editors 是新放开的授权档，
+      // 拿不到权威结论时按不具备处理（fail-closed）。
+      let authorCanEditDoc: boolean | undefined;
+      if (editPolicy === 'doc-editors' && ctx.mentionsSelf === true && ctx.authorOpenId && !isBlocked) {
+        authorCanEditDoc = editIdentity === 'user'
+          ? await canUserEditDocAsActor(larkAppId, docFile, ctx.authorOpenId)
+          : await canUserEditDoc(larkAppId, docFile, ctx.authorOpenId);
+        ensureCurrentRoutingGeneration(generation, 'comment:edit-auth');
+        sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+      }
+      const policyInput = {
+        policy: editPolicy,
+        ownerOpenId: getOwnerOpenId(larkAppId),
+        allowedUserOpenIds: getDashboardAdminOpenIds(larkAppId),
+        authorOpenId: ctx.authorOpenId,
+        mentionsSelf: ctx.mentionsSelf,
+        authorCanEditDoc,
+        isBlocked,
+      };
+      let editDecision = decideDocCommentEdit(policyInput);
+      if (editDecision.canEdit) {
+        if (editIdentity === 'user') {
+          // 显式开启的按触发人身份模式：严格预检，无法证实有权即拒（fail-closed）。
+          const cliActorCanEditDoc = authorCanEditDoc !== undefined
+            ? authorCanEditDoc
+            : await canUserEditDocAsActor(larkAppId, docFile, ctx.authorOpenId);
+          ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
+          sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+          editDecision = decideDocCommentEdit({ ...policyInput, cliActorCanEditDoc });
+        } else if (larkBotCfg.larkToolBinding !== false) {
+          // 默认 bot 身份：预检只提供更早、更可读的失败原因，真正写入仍由飞书按
+          // 应用权限强制。只有飞书权威回答「无权」(false) 才收紧；scope 缺失 /
+          // 网络 / 不确定 (null) 不新增拒绝，避免给只开了评论 scope 的存量 bot
+          // 误杀升级前能成功的 owner 编辑。
+          const botEditAuth = await canBotEditDoc(larkAppId, docFile);
+          // 无论鉴权结论是 true/false/null，await 之后都必须无条件重检路由代际
+          // 与订阅重绑：鉴权往返期间文档可能被重绑到新会话，漏掉这一步会让旧
+          // 会话残留本轮 lastCliInput / lastUserPrompt。
+          ensureCurrentRoutingGeneration(generation, 'comment:cli-edit-auth');
+          sub = currentDocSubscriptionForDelivery(larkAppId, sub);
+          if (botEditAuth === false) {
+            editDecision = decideDocCommentEdit({ ...policyInput, cliActorCanEditDoc: false });
+          }
+        }
+      }
       const promptInput = {
         fileToken: sub.fileToken,
         fileType: sub.fileType,
         commentId,
         replyId: userReplyId ?? undefined,
         isWhole: ctx.isWhole === true,
-        canEdit: decideDocCommentEdit({ ownerOpenId: getOwnerOpenId(larkAppId), authorOpenId: ctx.authorOpenId, mentionsSelf: ctx.mentionsSelf }).canEdit,
+        canEdit: editDecision.canEdit,
+        editPolicy,
+        editIdentity,
+        editDenyReason: editDecision.canEdit ? undefined : editDecision.reason,
         question: text,
         author: authorName,
         selectedText: ctx.selectedText,

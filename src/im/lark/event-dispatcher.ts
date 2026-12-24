@@ -8039,6 +8039,14 @@ async function passesDocCommentAuditGate(
   const ownerOpenId = getOwnerOpenId(larkAppId);
   if (ownerOpenId && requesterOpenId && requesterOpenId === ownerOpenId) return true;
 
+  let notifyOwner = true;
+  try {
+    notifyOwner = getBot(larkAppId).config.docCommentNotifyOwner !== false;
+  } catch {
+    // Unregistered bot (e.g. isolated unit test) keeps default fail-closed audit gate.
+  }
+  if (!notifyOwner) return true;
+
   if (!ownerOpenId) {
     logger.warn(`[doc-comment] non-owner @mention but no ownerOpenId configured — rejecting (audit gate) file=${fileToken.slice(0, 12)} requester=${requesterOpenId?.slice(0, 12) || '?'}`);
     rollbackAutoSub();
