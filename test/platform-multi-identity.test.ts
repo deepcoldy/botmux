@@ -175,6 +175,42 @@ describe('multi-platform request identity', () => {
     }).authScopePlatformUrl).toBe(B);
   });
 
+  it('does not move an existing scope when a new alias joins and never shares unrelated machine scopes', () => {
+    const existing = [{ platformUrl: B, machineId: 'shared-machine', machineToken: 'token-b', bindingGeneration: 1 }];
+    const expanded = [
+      { platformUrl: A, machineId: 'shared-machine', machineToken: 'token-a', bindingGeneration: 2 },
+      ...existing,
+    ];
+    const peer = {
+      machineId: 'shared-machine',
+      platformUrl: B,
+      platformUrls: [B, A],
+      bindingGeneration: 1,
+      platformGenerations: { [B]: 1, [A]: 2 },
+    };
+    expect(resolvePlatformRequestBinding({ peer, bindings: existing, primary: existing[0]!, pendingRemovals: [] })
+      .authScopePlatformUrl).toBe(B);
+    expect(resolvePlatformRequestBinding({ peer, bindings: expanded, primary: expanded[0]!, pendingRemovals: [] })
+      .authScopePlatformUrl).toBe(B);
+
+    const unrelated = [
+      { platformUrl: A, machineId: 'shared-machine', machineToken: 'token-a' },
+      { platformUrl: B, machineId: 'shared-machine', machineToken: 'token-b' },
+    ];
+    expect(resolvePlatformRequestBinding({
+      peer: { machineId: 'shared-machine', platformUrl: B },
+      bindings: unrelated,
+      primary: unrelated[0]!,
+      pendingRemovals: [],
+    }).authScopePlatformUrl).toBe(B);
+    expect(resolvePlatformRequestBinding({
+      peer: { machineId: 'shared-machine', platformUrl: B, platformUrls: [B, A] },
+      bindings: unrelated,
+      primary: unrelated[0]!,
+      pendingRemovals: [],
+    }).authScopePlatformUrl).toBe(B);
+  });
+
   it('derives distinct actor sessions when two platforms share a machineId', () => {
     const common = {
       legacyCookie: 'active-token',

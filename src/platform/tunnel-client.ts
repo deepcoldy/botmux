@@ -736,6 +736,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     const url = `${base}/tunnel/data?token=${tokenQ}&stream=${encodeURIComponent(streamId)}${encQuery}`;
     const startedAt = Date.now();
     let won = false;               // 本 stream 是否已有连接胜出并桥接
+    let localBridgeClosed = false; // 本地 dashboard 主动收尾，不算 origin 故障
     let wave = 0;
     const inflight = new Set<WebSocket>(); // 当前在拨/在等的连接（胜出后除胜者外全 terminate）
     const dataDialTimers = new Map<WebSocket, NodeJS.Timeout>();
@@ -775,7 +776,11 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         platformUrl: streamOrigin,
         platformUrls: representedPlatformUrls,
         platformGenerations: representedBindingGenerations,
-        onClosed: () => activeDataBridges.delete(bridgeHandle),
+        onClosed: (localTeardown) => {
+          if (localTeardown) localBridgeClosed = true;
+          activeDataBridges.delete(bridgeHandle);
+        },
+        onLocalCloseStart: () => { localBridgeClosed = true; },
         // 平台 WS open 只证明平台这段通；本地 Dashboard TCP 真正 connect 才算数据面恢复，
         // 避免本地端口拒连时提前解除断流、清掉补扫断点。
         onLocalConnect: () => {
@@ -861,7 +866,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         });
         data.on('close', (code) => {
           if (done) {
-            if (adopted && code === 1006 && !stopped) {
+            if (adopted && code === 1006 && !stopped && !localBridgeClosed) {
               void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
             }
             return;
@@ -964,7 +969,9 @@ export function bridgeDataChannel(
     /** Per-origin durable incarnation used for viewer/request authorization. */
     platformGenerations?: Readonly<Record<string, number>>;
     /** Called once when the bridge reaches its hard teardown (natural or forced). */
-    onClosed?: () => void;
+    onClosed?: (localTeardown: boolean) => void;
+    /** Called synchronously when local dashboard initiates graceful FIN, before WS close. */
+    onLocalCloseStart?: () => void;
     /** Called once when the local Dashboard TCP connection is established. */
     onLocalConnect?: () => void;
     /** Called at most once when the local TCP fails before 'connect'. */
@@ -1042,12 +1049,12 @@ export function bridgeDataChannel(
    * （实测过一个「ending 时跳过 terminate」的额外分支：Bun 下 64MB × 4 次、以及平台永不
    *   回 close 的场景，加与不加逐字同结果 ⟹ 是没有牙的复杂度，删掉。）
    */
-  const kill = (): void => {
+  const kill = (localTeardown = false): void => {
     if (killed) return;
     killed = true;
     try { winner.terminate(); } catch { /* ignore */ }
     try { tcp.destroy(); } catch { /* ignore */ }
-    try { options?.onClosed?.(); } catch { /* observer must not break teardown */ }
+    try { options?.onClosed?.(localTeardown || ending); } catch { /* observer must not break teardown */ }
   };
   /**
    * 本地 dashboard 写完并 FIN 时的收尾：**先等排空、再 `close()`**，绝不 `terminate()`。
@@ -1068,6 +1075,7 @@ export function bridgeDataChannel(
   const finish = (): void => {
     if (killed || ending) return;
     ending = true;
+    try { options?.onLocalCloseStart?.(); } catch { /* local teardown must not break FIN */ }
     const closeWhenDrained = (): void => {
       if (killed) return;
       if (winner.readyState !== winner.OPEN) { kill(); return; }
@@ -1167,10 +1175,10 @@ export function bridgeDataChannel(
   // ⚠️ 不要在 tcp 'close' 上直接 kill：'end'（对端 FIN）之后紧跟就是 'close'，
   // 那会立刻 terminate 掉正在刷出的 WebSocket，把 finish() 的排空又变回截断。
   // 本地 socket 关掉后由 finish()/winner 的 close 事件负责收尾。
-  tcp.on('close', () => { if (!ending) kill(); });
+  tcp.on('close', () => { if (!ending) kill(true); });
   tcp.on('error', (error) => {
     notifyPreConnectFailure(error);
-    kill();
+    kill(true);
   });
   // 本地 dashboard 读完即关：半关会让隧道另一头一直等，所以收尾。走 finish() 而非 kill()，
   // 否则 Bun 内部队列里未发出的尾部会被丢掉（见 finish() 上的实测数据）。
@@ -1179,7 +1187,7 @@ export function bridgeDataChannel(
   return {
     close(): void {
       try { forgetBridge(); } catch { /* ignore */ }
-      kill();
+      kill(true);
     },
   };
 }

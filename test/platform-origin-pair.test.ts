@@ -1,20 +1,25 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync, rmSync } from 'node:fs';
-import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
+import { readSecureHostFileSync, writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 import {
   clearPlatformBinding,
   PLATFORM_BINDING_PATH,
   PLATFORM_BINDING_GENERATION_PATH,
   PLATFORM_BINDING_REVISION_PATH,
+  PLATFORM_PENDING_MACHINE_ID_PATH,
+  ensurePendingPlatformMachineId,
   readPlatformBindingByUrl,
   readPlatformBindingRevision,
   removePlatformBinding,
+  resolvePendingPlatformMachineId,
   setPlatformCompanionOrigins,
   setPlatformTeams,
   unbindPlatformAtomic,
   upsertPlatformBinding,
   writePlatformBinding,
+  onPlatformBindingAuthScopeChange,
+  platformBindingAuthScopeOrigin,
 } from '../src/platform/binding.js';
 import { cmdBind, type BindCommandDependencies } from '../src/platform/bind.js';
 import {
@@ -112,6 +117,29 @@ describe('platform origin pair parsing and durable companions', () => {
     expect(readPlatformBindingRevision()).toBe(revision);
     expect(setPlatformCompanionOrigins([WEB], TUNNEL, { machineToken: 'stale-token' })).toEqual([]);
     expect(readPlatformBindingByUrl(TUNNEL)?.machineToken).toBe('next-token');
+  });
+
+  it('emits an explicit old-scope revocation when existing bindings merge into aliases', () => {
+    upsertPlatformBinding({ platformUrl: WEB, machineId: MACHINE, machineToken: 'token-a' });
+    upsertPlatformBinding({ platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-b' });
+    const changes: Array<{ previous: string; next: string }> = [];
+    const off = onPlatformBindingAuthScopeChange(({ previous, next }) => {
+      changes.push({
+        previous: platformBindingAuthScopeOrigin(previous),
+        next: platformBindingAuthScopeOrigin(next),
+      });
+    });
+    try {
+      setPlatformCompanionOrigins([WEB], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'token-b',
+      });
+    } finally {
+      off();
+    }
+    // Existing independent rows gain alias metadata without a new bind. The new
+    // scope may migrate, but the old scope is explicitly retired, never shared.
+    expect(changes).toEqual([{ previous: TUNNEL, next: WEB }]);
   });
 
   it('keeps the legacy revision tombstone numeric across companion metadata writes', () => {
@@ -255,6 +283,12 @@ describe('platform origin pair parsing and durable companions', () => {
     });
   });
 });
+
+function pendingEntries(): Record<string, string> {
+  const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH);
+  if (raw === null) return {};
+  return (JSON.parse(raw) as { entries: Record<string, string> }).entries;
+}
 
 describe('botmux bind companion discovery and fallback', () => {
   it('persists the pair declared during an initial bind', async () => {
@@ -445,6 +479,85 @@ describe('botmux bind companion discovery and fallback', () => {
     });
   });
 
+  it('rejects a direct credential bind when an ACK advances the response companion in flight', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+      companionOrigins: [WEB],
+    });
+    const postJson = vi.fn(async () => {
+      setPlatformCompanionOrigins([THIRD], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'old-machine-token',
+      });
+      return {
+        status: 200,
+        json: {
+          machineId: MACHINE,
+          machineToken: 'new-machine-token',
+          viewerBaseUrl: WEB,
+          tunnelBaseUrl: TUNNEL,
+        },
+      };
+    });
+    const getJson = vi.fn(async () => ({
+      status: 200,
+      json: { publicBaseUrl: WEB, tunnelBaseUrl: TUNNEL },
+    }));
+    await cmdBind(['one-time-code', '--platform', TUNNEL], bindDeps({ postJson, getJson }));
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      machineToken: 'old-machine-token',
+      companionOrigins: [THIRD],
+    });
+  });
+
+  it('rejects an approved URL-login bind when an ACK advances the response companion in flight', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+      companionOrigins: [WEB],
+    });
+    const postJson = vi.fn(async (url: string) => {
+      if (url.endsWith('/api/bind-sessions')) {
+        return {
+          status: 200,
+          json: {
+            sessionId: 'dual-session', pollToken: 'poll-token', userCode: 'DUAL-1234',
+            verifyUrl: `${WEB}/verify?session=dual-session`, expiresInSec: 60, intervalSec: 1,
+          },
+        };
+      }
+      setPlatformCompanionOrigins([THIRD], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'old-machine-token',
+      });
+      return {
+        status: 200,
+        json: {
+          status: 'approved', machineId: MACHINE, machineToken: 'new-machine-token',
+          viewerBaseUrl: WEB, tunnelBaseUrl: TUNNEL,
+        },
+      };
+    });
+    await cmdBind([TUNNEL, '--no-open'], bindDeps({
+      postJson,
+      getJson: vi.fn(async () => ({
+        status: 200,
+        json: { publicBaseUrl: WEB, tunnelBaseUrl: TUNNEL },
+      })),
+      newMachineId: () => MACHINE,
+      sleep: async () => {},
+    }));
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      machineToken: 'old-machine-token',
+      companionOrigins: [THIRD],
+    });
+  });
+
   it('rejects an identity ABA even when the final rows differ only by companion metadata', async () => {
     const original = {
       platformUrl: TUNNEL,
@@ -546,5 +659,96 @@ describe('botmux bind companion discovery and fallback', () => {
       companionOrigins: [TUNNEL],
     });
     expect(readPlatformBindingByUrl(TUNNEL)?.machineToken).toBe('old-machine-token');
+  });
+
+  it('clears only the captured target pending ID after a fallback credential alias bind', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+      companionOrigins: [WEB],
+    });
+    ensurePendingPlatformMachineId(TUNNEL, () => 'source-request-R');
+    ensurePendingPlatformMachineId(WEB, () => 'pending-P');
+    const postJson = vi.fn(async () => ({
+      status: 200,
+      json: {
+        machineId: MACHINE,
+        machineToken: 'new-machine-token',
+        viewerBaseUrl: WEB,
+        tunnelBaseUrl: TUNNEL,
+      },
+    }));
+    const getJson = vi.fn(async (url: string) => {
+      if (url.startsWith(TUNNEL)) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      if (url === `${WEB}/healthz`) return { status: 200, json: { ok: true } };
+      return { status: 200, json: { publicBaseUrl: WEB, tunnelBaseUrl: TUNNEL } };
+    });
+    await cmdBind(['one-time-code', '--platform', TUNNEL], bindDeps({ postJson, getJson }));
+    expect(process.exitCode).toBe(0);
+    expect(readPlatformBindingByUrl(WEB)).toMatchObject({
+      machineId: MACHINE,
+      requestMachineId: 'pending-P',
+    });
+    expect(pendingEntries()).toEqual({ [TUNNEL]: 'source-request-R' });
+
+    ensurePendingPlatformMachineId(WEB, () => 'pending-P');
+    removePlatformBinding(WEB, {
+      machineId: MACHINE,
+      machineToken: 'new-machine-token',
+      requestMachineId: 'pending-P',
+    });
+    expect(pendingEntries()).toEqual({ [TUNNEL]: 'source-request-R' });
+    expect(resolvePendingPlatformMachineId(WEB, () => 'fresh-after-alias')).toBe('fresh-after-alias');
+  });
+
+  it('clears only the captured target pending ID after a fallback URL-login alias bind', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+      companionOrigins: [WEB],
+    });
+    ensurePendingPlatformMachineId(TUNNEL, () => 'source-request-R');
+    ensurePendingPlatformMachineId(WEB, () => 'pending-P');
+    const postJson = vi.fn(async (url: string) => {
+      if (url.endsWith('/api/bind-sessions')) {
+        return {
+          status: 200,
+          json: {
+            sessionId: 'dual-session', pollToken: 'poll-token', userCode: 'DUAL-1234',
+            verifyUrl: `${WEB}/verify?session=dual-session`, expiresInSec: 60, intervalSec: 1,
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          status: 'approved', machineId: MACHINE, machineToken: 'new-machine-token',
+          viewerBaseUrl: WEB, tunnelBaseUrl: TUNNEL,
+        },
+      };
+    });
+    const getJson = vi.fn(async (url: string) => {
+      if (url.startsWith(TUNNEL)) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      if (url === `${WEB}/healthz`) return { status: 200, json: { ok: true } };
+      return { status: 200, json: { publicBaseUrl: WEB, tunnelBaseUrl: TUNNEL } };
+    });
+    await cmdBind([TUNNEL, '--no-open'], bindDeps({ postJson, getJson, sleep: async () => {} }));
+    expect(process.exitCode).toBe(0);
+    expect(readPlatformBindingByUrl(WEB)).toMatchObject({
+      machineId: MACHINE,
+      requestMachineId: 'pending-P',
+    });
+    expect(pendingEntries()).toEqual({ [TUNNEL]: 'source-request-R' });
+
+    ensurePendingPlatformMachineId(WEB, () => 'pending-P');
+    removePlatformBinding(WEB, {
+      machineId: MACHINE,
+      machineToken: 'new-machine-token',
+      requestMachineId: 'pending-P',
+    });
+    expect(pendingEntries()).toEqual({ [TUNNEL]: 'source-request-R' });
+    expect(resolvePendingPlatformMachineId(WEB, () => 'fresh-after-alias')).toBe('fresh-after-alias');
   });
 });

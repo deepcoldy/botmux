@@ -1,8 +1,9 @@
 import './helpers/require-fenced-data-dir.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash, sign } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { clearPlatformBinding, readPlatformBindings, removePlatformBinding, upsertPlatformBinding } from '../src/platform/binding.js';
 import {
   handleLocalHostedEnrollmentRoute,
   handlePlatformHostedEnrollmentRoute,
@@ -81,7 +82,9 @@ interface FakeResponse {
 }
 
 const cleanups: Array<() => void> = [];
+beforeEach(() => clearPlatformBinding());
 afterEach(() => {
+  clearPlatformBinding();
   while (cleanups.length) cleanups.pop()!();
 });
 
@@ -89,11 +92,21 @@ function installPeer(identity: HostedTestIdentity, platformUrl = PLATFORM_URL, p
   const connection = {};
   registerHostedLarkIdentityKey(connection, { machineId: MACHINE_ID, platformUrl }, identity.publicKey);
   cleanups.push(() => clearHostedLarkIdentityKey(connection));
+  const origins = platformUrls ?? [platformUrl];
+  for (const origin of origins) upsertPlatformBinding({
+    platformUrl: origin,
+    machineId: MACHINE_ID,
+    machineToken: `token-${origin}`,
+  });
+  const platformGenerations = Object.fromEntries(
+    readPlatformBindings().map(binding => [binding.platformUrl, binding.bindingGeneration ?? 0]),
+  );
   const port = 30_000 + Math.floor(Math.random() * 20_000);
   cleanups.push(registerPlatformTunnelBridge(port, {
     machineId: MACHINE_ID,
     platformUrl: platformUrls?.[0] ?? platformUrl,
     platformUrls,
+    platformGenerations,
   }));
   return port;
 }
@@ -167,6 +180,27 @@ describe('hosted enrollment route authentication', () => {
     const thirdToken = issueAssertion(identity, thirdBody, third);
     expect((await call(handler, thirdBody, { token: thirdToken, peerPort })).response.status).toBe(403);
     expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a deleted or rebound alias even while its owner tunnel and keys survive', async () => {
+    const identity = hostedTestIdentity();
+    const peerPort = installPeer(identity, ALIAS_URL, [PLATFORM_URL, ALIAS_URL]);
+    const value = request({ platformUrl: ALIAS_URL });
+    const body = Buffer.from(JSON.stringify(value));
+    const token = issueAssertion(identity, body, value);
+    const apply = vi.fn();
+    const handler = (req: IncomingMessage, res: ServerResponse, url: URL) =>
+      handlePlatformHostedEnrollmentRoute(req, res, url, { apply, now: () => HOSTED_TEST_NOW });
+
+    removePlatformBinding(ALIAS_URL);
+    expect((await call(handler, body, { token, peerPort })).response.status).toBe(403);
+    upsertPlatformBinding({
+      platformUrl: ALIAS_URL,
+      machineId: MACHINE_ID,
+      machineToken: `token-${ALIAS_URL}`,
+    });
+    expect((await call(handler, body, { token, peerPort })).response.status).toBe(403);
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it('rejects body tampering, another platform, wrong audience, and a foreign key', async () => {

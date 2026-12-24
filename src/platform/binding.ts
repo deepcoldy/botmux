@@ -53,6 +53,32 @@ export interface PlatformBindingSnapshot {
   bindings: PlatformBinding[];
 }
 
+export interface PlatformBindingAuthScopeChange {
+  previous: PlatformBinding;
+  next: PlatformBinding;
+}
+
+const authScopeListeners = new Set<(change: PlatformBindingAuthScopeChange) => void>();
+
+/** Scope carried by the companion itself, or by the binding origin when single-origin. */
+export function platformBindingAuthScopeOrigin(binding: PlatformBinding): string {
+  return binding.companionOrigins?.[0] ?? binding.platformUrl;
+}
+
+export function onPlatformBindingAuthScopeChange(
+  listener: (change: PlatformBindingAuthScopeChange) => void,
+): () => void {
+  authScopeListeners.add(listener);
+  return () => authScopeListeners.delete(listener);
+}
+
+function notifyAuthScopeChange(previous: PlatformBinding, next: PlatformBinding): void {
+  if (platformBindingAuthScopeOrigin(previous) === platformBindingAuthScopeOrigin(next)) return;
+  for (const listener of authScopeListeners) {
+    try { listener({ previous, next }); } catch { /* committed binding state must not roll back */ }
+  }
+}
+
 interface PlatformBindingState {
   /** Monotonic identity/pending generation; primary/team metadata writes do not advance it. */
   revision: number;
@@ -486,6 +512,7 @@ export function writePlatformBinding(binding: PlatformBinding): void {
   writeBindingGeneration(normalized.bindingGeneration);
   writeRevision(nextRevision);
   writeSecureHostFileSync(PLATFORM_BINDING_PATH, data, PLATFORM_BINDING_MAX_BYTES);
+  if (previous) notifyAuthScopeChange(previous, normalized);
 }
 
 /** 按规范化 platformUrl 新增或覆盖一个平台；默认不改变已有主平台。 */
@@ -523,6 +550,13 @@ export function upsertPlatformBinding(
     const previousPrimary = primaryOf(state);
     const index = state.bindings.findIndex(item => item.platformUrl === normalized.platformUrl);
     const existing = index >= 0 ? state.bindings[index] : undefined;
+    const legacyPending = existing
+      ? existing.requestMachineId === undefined
+        ? capturePendingMachineIdForCleanup(normalized.platformUrl)
+        : {}
+      : opts.expectedSnapshot !== undefined
+        ? capturePendingMachineIdForCleanup(normalized.platformUrl)
+        : {};
     if (opts.expectedBinding !== undefined) {
       const matches = opts.expectedBinding === null
         ? existing === undefined
@@ -532,9 +566,6 @@ export function upsertPlatformBinding(
         throw new Error('平台绑定身份已在凭证绑定期间变化；本次未覆盖其他操作，请重新执行 bind');
       }
     }
-    const legacyPending = existing && existing.requestMachineId === undefined
-      ? capturePendingMachineIdForCleanup(normalized.platformUrl)
-      : {};
     // Keep the older request alias while its pending cleanup may still be
     // outstanding. A same-credential rebind can use the server-assigned ID as
     // its request ID without proving that the original request pending is gone.
@@ -542,7 +573,7 @@ export function upsertPlatformBinding(
     // from the new request. If the leaf is unreadable, leave the alias unknown
     // so a later remove must re-capture rather than settling against the wrong ID.
     const requestMachineId = existing?.machineId !== normalized.machineId
-      ? opts.pendingMachineId ?? normalized.requestMachineId
+      ? legacyPending.requestMachineId ?? (legacyPending.error !== undefined ? undefined : opts.pendingMachineId ?? normalized.requestMachineId)
       : existing?.requestMachineId
         ?? legacyPending.requestMachineId
         ?? (legacyPending.error !== undefined ? undefined : opts.pendingMachineId ?? normalized.requestMachineId);
@@ -575,6 +606,7 @@ export function upsertPlatformBinding(
     writeBindingGeneration(bindingGeneration);
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+    if (existing) notifyAuthScopeChange(existing, next);
     return { primary, bindings };
   });
   // Conditional cleanup covers both the outstanding alias preserved across a
@@ -597,14 +629,12 @@ export function setPrimaryPlatformBinding(platformUrl: string): PlatformBinding 
     const previousPrimary = primaryOf(state);
     if (previousPrimary?.platformUrl !== nextPrimary.platformUrl) {
       clearPlatformClientDefaultsForRebind();
-      const nextRevision = state.revision + 1;
       const data = serializeCommit({
-        revision: nextRevision,
+        revision: state.revision,
         metadataRevision: state.metadataRevision,
         primary: nextPrimary.platformUrl,
         bindings: state.bindings,
       });
-      writeRevision(nextRevision);
       parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     }
     return nextPrimary;
@@ -948,6 +978,7 @@ export function setPlatformCompanionOrigins(
     writeRevision(nextRevision);
     writeMetadataRevision(nextMetadataRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+    notifyAuthScopeChange(current, bindings[index]!);
     return nextCompanions;
   });
 }

@@ -47,6 +47,7 @@ import {
   registerHostedLarkIdentityKey,
 } from '../src/platform/hosted-lark-identity.js';
 import { registerPlatformTunnelBridge } from '../src/platform/tunnel-peers.js';
+import { clearPlatformBinding, readPlatformBindings, upsertPlatformBinding } from '../src/platform/binding.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import {
@@ -354,6 +355,7 @@ function businessSnapshot(handlers: TestHandlers): unknown {
 }
 
 beforeEach(() => {
+  clearPlatformBinding();
   const root = mkdtempSync(join(tmpdir(), 'hosted-deliver-'));
   roots.push(root);
   credentialPath = join(root, 'credential.json');
@@ -377,6 +379,7 @@ afterEach(async () => {
   setIpcAuthSecret(null);
   for (const cleanup of bridgeCleanups.splice(0)) cleanup();
   for (const connection of keyConnections.splice(0)) clearHostedLarkIdentityKey(connection);
+  clearPlatformBinding();
   __testOnly_resetBotRegistry();
   __resetEventClaimsForTest();
   config.session.dataDir = previousDataDir;
@@ -788,11 +791,21 @@ function installTunnelIdentity(
   const control = {};
   keyConnections.push(control);
   registerHostedLarkIdentityKey(control, { machineId: MACHINE_ID, platformUrl }, identity.publicKey, turnProofKey);
+  const origins = platformUrls ?? [platformUrl];
+  for (const origin of origins) upsertPlatformBinding({
+    platformUrl: origin,
+    machineId: MACHINE_ID,
+    machineToken: `token-${origin}`,
+  });
+  const platformGenerations = Object.fromEntries(
+    readPlatformBindings().map(binding => [binding.platformUrl, binding.bindingGeneration ?? 0]),
+  );
   const port = 40_000 + Math.floor(Math.random() * 10_000);
   bridgeCleanups.push(registerPlatformTunnelBridge(port, {
     machineId: MACHINE_ID,
     platformUrl: platformUrls?.[0] ?? platformUrl,
     platformUrls,
+    platformGenerations,
   }));
   return port;
 }

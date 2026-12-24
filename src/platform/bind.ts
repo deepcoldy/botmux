@@ -863,7 +863,7 @@ async function bindWithUrlLogin(
           machineToken: body.machineToken,
           name,
           ...(companionOrigins ? { companionOrigins } : {}),
-        }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
+        }, makePrimary, deps, { ...snapshot, revision: bindingRevision }, machineId, existing, plan.aliasBinding);
         return;
       }
     }

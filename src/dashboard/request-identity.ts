@@ -24,7 +24,7 @@ import type { IncomingMessage } from 'node:http';
 import type { DashboardAuthIdentity } from './h5-auth.js';
 import type { TerminalDashboardActor } from './terminal-control.js';
 import { decideDashboardAuth, decideWorkbenchH5Auth, type AuthDecision } from './auth.js';
-import type { PlatformBinding } from '../platform/binding.js';
+import { readPlatformBindings, readPendingPlatformRemovals, type PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
@@ -285,22 +285,46 @@ export function resolvePlatformRequestBinding(
       || pending.bindingGeneration === peerGeneration),
   );
   if (revoked) return { binding: peerBinding, trusted: false };
-  const authScope = bindings
-    .filter(binding => binding.machineId === peer.machineId
-      && (!peer.platformUrls || peer.platformUrls.includes(binding.platformUrl))
-      && (binding.bindingGeneration ?? 0) === (peer.platformGenerations?.[binding.platformUrl] ?? 0)
+  const scopeCandidates = peer.platformUrls && peer.platformGenerations
+    ? bindings.filter(binding => binding.machineId === peer.machineId
+      && peer.platformUrls!.includes(binding.platformUrl)
+      && Object.hasOwn(peer.platformGenerations!, binding.platformUrl)
+      && (binding.bindingGeneration ?? 0) === peer.platformGenerations![binding.platformUrl]
       && !(input.pendingRemovals ?? []).some(pending =>
         pending.machineId === binding.machineId
         && pending.platformUrl === binding.platformUrl
         && (pending.bindingGeneration === undefined
-          || pending.bindingGeneration === (peer.platformGenerations?.[binding.platformUrl] ?? 0))))
-    .map(binding => binding.platformUrl)
-    .sort()[0];
+          || pending.bindingGeneration === peer.platformGenerations![binding.platformUrl])))
+    : [peerBinding];
+  const authScope = scopeCandidates
+    .sort((left, right) => (left.bindingGeneration ?? 0) - (right.bindingGeneration ?? 0)
+      || left.platformUrl.localeCompare(right.platformUrl))[0]?.platformUrl;
   return {
     binding: peerBinding,
     trusted: true,
     ...(authScope ? { authScopePlatformUrl: authScope } : {}),
   };
+}
+
+/** Revalidate a hosted delivery/enrollment target against CURRENT durable authority. */
+export function resolveHostedAliasRequestAuthority(
+  peer: NonNullable<PlatformRequestBindingInput['peer']>,
+  targetPlatformUrl: string,
+): PlatformRequestBindingResolution {
+  try {
+    return resolvePlatformRequestBinding({
+      peer: {
+        ...peer,
+        platformUrl: targetPlatformUrl,
+        bindingGeneration: peer.platformGenerations?.[targetPlatformUrl] ?? 0,
+      },
+      bindings: readPlatformBindings(),
+      pendingRemovals: readPendingPlatformRemovals(),
+      primary: null,
+    });
+  } catch {
+    return { binding: null, trusted: false };
+  }
 }
 
 /**

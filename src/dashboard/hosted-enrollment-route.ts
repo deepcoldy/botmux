@@ -13,6 +13,7 @@ import { verifyHostedEnrollmentAssertion } from '../im/lark/hosted/hosted-enroll
 import { HOSTED_LARK_IDENTITY_HEADER } from '../im/lark/hosted/hosted-delivery.js';
 import { hostedLarkIdentityKeysFor } from '../platform/hosted-lark-identity.js';
 import { platformTunnelIdentityForPeer } from '../platform/tunnel-peers.js';
+import { resolveHostedAliasRequestAuthority } from './request-identity.js';
 
 const BODY_LIMIT = 64 * 1024;
 
@@ -95,6 +96,10 @@ export async function handlePlatformHostedEnrollmentRoute(
     const peerPlatformUrls = peer.platformUrls ?? [peer.platformUrl];
     if (!peerPlatformUrls.includes(request.platformUrl)) {
       throw new HostedEnrollmentError('platform_not_bound', '托管请求平台与已认证隧道不一致', 403);
+    }
+    const authority = resolveHostedAliasRequestAuthority(peer, request.platformUrl);
+    if (!authority.trusted || authority.binding?.platformUrl !== request.platformUrl) {
+      throw new HostedEnrollmentError('platform_not_bound', '托管目标平台绑定已失效或更换代际', 403);
     }
     const assertion = req.headers[HOSTED_LARK_IDENTITY_HEADER];
     if (typeof assertion !== 'string') {

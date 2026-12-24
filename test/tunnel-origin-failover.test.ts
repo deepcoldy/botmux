@@ -320,6 +320,89 @@ describe('platform tunnel companion failover', () => {
     }
   });
 
+  it('ignores local bridge teardown for failover but still counts a remote 1006', async () => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address !== 'object') throw new Error('missing loopback port');
+    const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe,
+      log: () => {},
+    });
+    const { handle } = startTunnel(selector, vi.fn(), undefined, undefined, address.port);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'local-close' }));
+      const local = FakeSocket.instances.at(-1)!;
+      local.readyState = 1;
+      local.emit('open');
+      const [socket] = await once(server, 'connection');
+      await vi.waitFor(() => expect(platformTunnelIdentityForPeer(socket)).not.toBeNull());
+      socket.destroy();
+      await vi.waitFor(() => expect(platformTunnelIdentityForPeer(socket)).toBeNull());
+      local.emit('close', 1006);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(selector.activeOrigin()).toBe(TUNNEL);
+      expect(probe).not.toHaveBeenCalled();
+
+      control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'remote-close' }));
+      const remote = FakeSocket.instances.at(-1)!;
+      remote.readyState = 1;
+      remote.emit('open');
+      remote.emit('close', 1006);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(selector.activeOrigin()).toBe(WEB);
+      expect(probe).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.stop();
+      server.close();
+    }
+  });
+
+  it('marks graceful local FIN before any WebSocket close can trigger failover', async () => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address !== 'object') throw new Error('missing loopback port');
+    const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe,
+      log: () => {},
+    });
+    const { handle } = startTunnel(selector, vi.fn(), undefined, undefined, address.port);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'graceful-fin' }));
+      const data = FakeSocket.instances.at(-1)!;
+      data.readyState = 1;
+      data.emit('open');
+      const [socket] = await once(server, 'connection');
+      await vi.waitFor(() => expect(platformTunnelIdentityForPeer(socket)).not.toBeNull());
+      socket.end();
+      await vi.waitFor(() => expect(data.readyState).toBe(3));
+      // FakeSocket.close does not emit close itself, so this models the WS close
+      // arriving before bridgeDataChannel's own close listener runs.
+      data.emit('close', 1006);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(selector.activeOrigin()).toBe(TUNNEL);
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+      server.close();
+    }
+  });
+
   it('does not probe after the tunnel has stopped', async () => {
     const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
     const selector = new PlatformOriginFailover(TUNNEL, [WEB], {

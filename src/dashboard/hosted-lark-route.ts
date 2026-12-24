@@ -14,6 +14,7 @@ import {
 import { hostedLarkIdentityKeysFor, hostedTurnProofKeysFor } from '../platform/hosted-lark-identity.js';
 import { inspectHostedTurnProof, verifyHostedTurnProof } from '../im/lark/hosted/turn-proof.js';
 import { platformTunnelIdentityForPeer } from '../platform/tunnel-peers.js';
+import { resolveHostedAliasRequestAuthority } from './request-identity.js';
 
 const HOSTED_LARK_BODY_LIMIT = 17 << 20;
 const HOSTED_RETRY_AFTER_MS = 500;
@@ -125,6 +126,11 @@ export async function handleHostedLarkRoute(
     return true;
   }
   if (transport.hostedBotId && transport.hostedBotId !== envelope.hostedBotId) {
+    writeJson(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
+    return true;
+  }
+  const authority = resolveHostedAliasRequestAuthority(peer, transport.platformUrl);
+  if (!authority.trusted || authority.binding?.platformUrl !== transport.platformUrl) {
     writeJson(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
     return true;
   }
