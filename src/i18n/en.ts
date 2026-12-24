@@ -545,6 +545,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.would_open': '⚠️ Revoke failed: that user is the last global allowed user / owner; revoking would open the bot to everyone. Blocked.',
   'cmd.revoke.failed': '⚠️ Revoke failed: {reason}',
   'cmd.revoke.scope_chat': 'this-chat ',
+  'cmd.revoke.scope_source_chat': 'source DM ',
   'cmd.revoke.scope_global': 'global',
   'cmd.revoke.scope_global_talk': 'global-talk ',
   'cmd.revoke.scope_none': 'none',

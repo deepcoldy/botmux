@@ -531,12 +531,18 @@ export async function tryHandleGrantCommand(
       }
       // 会话群里的群主实际生效的是来源私聊的 chatGrant，需一并撤销（只动群主本人那一条）。
       const sg = getSessionGroup(chatId);
+      let sourceChatRemoved = false;
       if (sg?.originReason === 'chatGrant' && sg.originChatId && sg.originChatId !== chatId
         && sg.ownerOpenId === tgt.openId) {
         const src = await revokeGrant(larkAppId, sg.originChatId, tgt.openId);
-        if (src.ok && src.removed.chat) r.removed.chat = true;
+        if (src.ok) {
+          sourceChatRemoved = src.removed.chat;
+        } else {
+          // 同一身份在当前群的撤销刚刚成功，这里失败理论上不可达；留日志避免静默。
+          logger.warn(`[grant:${larkAppId}] source chat grant revoke failed chat=${sg.originChatId} ${tgt.openId} reason=${src.reason}`);
+        }
       }
-      const scope = `${r.removed.chat ? t('cmd.revoke.scope_chat', undefined, loc) : ''}${r.removed.globalTalk ? t('cmd.revoke.scope_global_talk', undefined, loc) : ''}${r.removed.global ? t('cmd.revoke.scope_global', undefined, loc) : ''}`.trim()
+      const scope = `${r.removed.chat ? t('cmd.revoke.scope_chat', undefined, loc) : ''}${sourceChatRemoved ? t('cmd.revoke.scope_source_chat', undefined, loc) : ''}${r.removed.globalTalk ? t('cmd.revoke.scope_global_talk', undefined, loc) : ''}${r.removed.global ? t('cmd.revoke.scope_global', undefined, loc) : ''}`.trim()
         || t('cmd.revoke.scope_none', undefined, loc);
       lines.push(targets.length === 1
         ? t('cmd.revoke.done', { name: tgt.name, scope }, loc)

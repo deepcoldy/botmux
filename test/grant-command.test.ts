@@ -1388,6 +1388,8 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
   it('session group: /revoke owner also revokes the inherited source-DM grant, leaving others', async () => {
     await addChatGrant('b2', 'oc_dm_rv', 'ou_a', 5, Date.now() + 60_000);
     await addChatGrant('b2', 'oc_dm_rv', 'ou_other', 5, Date.now() + 60_000);
+    // 群主在会话群里另有一条本群授权时，两处都应撤销，回执分别标注。
+    await addChatGrant('b2', 'oc_session_rv', 'ou_a');
     initSessionGroups('b2');
     registerSessionGroup('oc_session_rv', {
       ownerOpenId: 'ou_a', lastSessionId: '', originReason: 'chatGrant',
@@ -1396,7 +1398,42 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
 
     await tryHandleGrantCommand('b2', revokeMultiMsg('oc_session_rv'), 'ou_owner');
     expect(getBot('b2').config.chatGrants?.oc_dm_rv).toEqual(['ou_other']);
+    expect(getBot('b2').config.chatGrants?.oc_session_rv ?? []).toEqual([]);
     expect(getBot('b2').config.quotaState?.['chat:oc_dm_rv:ou_a']).toBeUndefined();
+    // 撤销后会话群来源口径立即拒绝该群主，回执与实际权限一致。
+    expect(evaluateTalk('b2', 'oc_session_rv', 'ou_a', undefined, undefined, 'group').allowed).toBe(false);
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    const receipt = String(content);
+    expect(receipt).toContain(t('cmd.revoke.scope_source_chat', undefined, 'zh').trim());
+    expect(receipt).toContain(t('cmd.revoke.scope_chat', undefined, 'zh').trim());
+  });
+
+  it('session group: /revoke a non-owner target never touches that user or the owner source-DM grant', async () => {
+    // 来源私聊里群主 ou_a 与被撤销目标 ou_b 各有一条独立 chatGrant。
+    await addChatGrant('b2', 'oc_dm_guard', 'ou_a', 5, Date.now() + 60_000);
+    await addChatGrant('b2', 'oc_dm_guard', 'ou_b', 5, Date.now() + 60_000);
+    initSessionGroups('b2');
+    registerSessionGroup('oc_session_guard', {
+      ownerOpenId: 'ou_a', lastSessionId: '', originReason: 'chatGrant',
+      originQuotaKey: 'chat:oc_dm_guard:ou_a', originChatId: 'oc_dm_guard',
+    });
+    const msg = {
+      message_id: 'om_rv_guard', chat_id: 'oc_session_guard',
+      content: JSON.stringify({ text: '@_user_1 /revoke @_user_2' }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Claude' },
+        { key: '@_user_2', id: { open_id: 'ou_b' }, name: '李四' },
+      ],
+    };
+
+    await tryHandleGrantCommand('b2', msg, 'ou_owner');
+    // 只允许动「群主本人继承的那一条」：群主与目标本人在来源私聊的授权都必须保留。
+    expect(getBot('b2').config.chatGrants?.oc_dm_guard).toEqual(['ou_a', 'ou_b']);
+    expect(getBot('b2').config.quotaState?.['chat:oc_dm_guard:ou_b']).toBeDefined();
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    const receipt = String(content);
+    expect(receipt).toContain(t('cmd.revoke.scope_none', undefined, 'zh'));
+    expect(receipt).not.toContain(t('cmd.revoke.scope_source_chat', undefined, 'zh').trim());
   });
 
   it('does not replay an old targeted revoke after a subsequent grant', async () => {

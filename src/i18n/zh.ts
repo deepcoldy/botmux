@@ -547,6 +547,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.would_open': '⚠️ 撤销失败：该用户是最后一个全局授权用户 / owner，撤销会让机器人对所有人开放，已阻止。',
   'cmd.revoke.failed': '⚠️ 撤销失败：{reason}',
   'cmd.revoke.scope_chat': '本群 ',
+  'cmd.revoke.scope_source_chat': '来源私聊 ',
   'cmd.revoke.scope_global': '全局',
   'cmd.revoke.scope_global_talk': '全局对话 ',
   'cmd.revoke.scope_none': '无',
