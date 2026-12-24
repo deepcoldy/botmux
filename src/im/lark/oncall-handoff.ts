@@ -101,10 +101,16 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
     const context: OncallCardContext = { appId: carrier.appId, sessionId: carrier.sessionId,
       questionId: carrier.questionId, phase: 'final', nativeLink: carrier.nativeLink, messageId: carrier.messageId, privateIntake: carrier.privateIntake };
     const compose = (raw: string) => attachOncallGroupButton(raw, getBot(carrier.appId).config.oncallGroup, carrier.chatId, 'group', context);
-    const patch = (id: string, card: string) => options.beforeWrite
-      ? client.updateMessage(carrier.appId, id, card, { beforeWrite: options.beforeWrite }) : client.updateMessage(carrier.appId, id, card);
+    // Record the id at the exact PATCH-success boundary: once the update API
+    // resolves the card is visibly showing the new state, even if a later record
+    // write or markCardsRefreshed bookkeeping fails. That later failure must not
+    // make the caller send a duplicate post-ACK DM for content already on the card.
+    const patch = async (id: string, card: string) => {
+      if (options.beforeWrite) await client.updateMessage(carrier.appId, id, card, { beforeWrite: options.beforeWrite });
+      else await client.updateMessage(carrier.appId, id, card);
+      if (!outcome.patchedMessageIds.includes(id)) outcome.patchedMessageIds.push(id);
+    };
     const record = key ? cards.read(key) : undefined;
-    let patched = false;
     try {
       if (key && record?.messageId === carrier.messageId) {
         const { buildTurnReplyCard, replyCardPresentation } = await import('./turn-reply-card.js');
@@ -120,7 +126,9 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
           isWithdrawn: () => false,
           render: state => compose(buildTurnReplyCard(state, { ...replyCardPresentation(getBot(carrier.appId).config, carrier.chatId), canStop: false })),
         });
-        patched = true;
+        // The store may skip the PATCH when the rendered body is unchanged (the
+        // card already shows the desired state); treat a settled update as visible.
+        if (!outcome.patchedMessageIds.includes(carrier.messageId)) outcome.patchedMessageIds.push(carrier.messageId);
       } else if (carrier.cardJson) {
         // Legacy cards have no unified store record. Trust only the actual
         // delivery target captured with the source; rootId/sessionAnchorId is a
@@ -136,9 +144,7 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
           const card = stripReplyFooterSessionNameForRecord(legacyRecord, footerHomeAnchor, compose(raw));
           await patch(carrier.messageId, card);
         });
-        patched = true;
       }
-      if (patched) outcome.patchedMessageIds.push(carrier.messageId);
     } catch (error) {
       const unchangeable = oncallCardUnchangeable(error);
       if (!unchangeable) failures.push(error);
@@ -154,7 +160,14 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
     throw aggregate;
   }
   if (beforeRefresh && (beforeRefresh.status === 'succeeded' || beforeRefresh.cardRefreshPending)) {
-    groups.markCardsRefreshed(source, beforeRefresh, carriers.map(item => item.messageId));
+    try {
+      groups.markCardsRefreshed(source, beforeRefresh, carriers.map(item => item.messageId));
+    } catch (error) {
+      // The card PATCHes already landed; propagate the outcome so the caller does
+      // not duplicate-notify, while still surfacing the bookkeeping failure.
+      (error as Error & { refreshOutcome?: OncallCardRefreshOutcome }).refreshOutcome = outcome;
+      throw error;
+    }
     if (beforeRefresh.attemptId && beforeRefresh.cardRefreshPending && groups.getRequest(source)?.cardRefreshPending === false) {
       logger.info(`[oncall-group] Card refresh settled attempt=${beforeRefresh.attemptId} elapsedMs=${Math.round(performance.now() - started)}`);
     }

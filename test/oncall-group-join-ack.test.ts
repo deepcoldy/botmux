@@ -11,8 +11,14 @@ const mocks = {
 };
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => mocks.bot }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { warn: (...a: any[]) => mocks.warn(...a), info: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
-vi.mock('../src/im/lark/md-card.js', () => ({ omitReplyCardImages: (card: string) => card }));
-vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: (...a: any[]) => mocks.sender(...a) }));
+vi.mock('../src/im/lark/md-card.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/im/lark/md-card.js')>();
+  return { ...actual, omitReplyCardImages: (card: string) => card };
+});
+vi.mock('../src/im/lark/identity-cache.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/im/lark/identity-cache.js')>();
+  return { ...actual, resolveSender: (...a: any[]) => mocks.sender(...a) };
+});
 vi.mock('../src/im/lark/client.js', () => ({
   getChatInviteLink: (...a: any[]) => mocks.invite(...a),
   updateMessage: (...a: any[]) => mocks.patch(...a),
@@ -21,6 +27,7 @@ vi.mock('../src/im/lark/client.js', () => ({
 }));
 import { handleOncallGroupAction, retryPendingOncallHandoffs } from '../src/im/lark/oncall-group.js';
 import { OncallGroupStore, type OncallGroupSource } from '../src/services/oncall-group-store.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 
 const inviteLink = 'https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=synthetic';
 const originalCard = JSON.stringify({ schema: '2.0', body: { elements: [] } });
@@ -262,6 +269,117 @@ describe('Oncall join callback ACK ordering', () => {
       expect(mocks.dm).toHaveBeenCalledWith('app', 'ou_owner', '对话含受限消息，无法合并转交', 'text');
       expect(mocks.reply).not.toHaveBeenCalled();
     } finally {
+      mocks.bot.config.oncallGroup.enabled = previousEnabled;
+    }
+  });
+
+  it('does not DM when the legacy PATCH succeeded but markCardsRefreshed then fails', async () => {
+    const previousEnabled = mocks.bot.config.oncallGroup.enabled;
+    mocks.bot.config.oncallGroup.enabled = true;
+    const markSpy = vi.spyOn(OncallGroupStore.prototype, 'markCardsRefreshed').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+    try {
+      groups.recordSource(source);
+      groups.claim(source, 'ou_owner', { messageIds: [], cutoffMs: Date.now() - 60_000, forwardMode: 'individual' });
+      groups.finish(source, {
+        status: 'succeeded', openChatId: 'oc_created', inviteLink,
+        forwardMode: 'individual', handoffError: 'restricted_merge',
+      }, groups.getRequest(source)!.attemptId);
+
+      let releasePatch!: () => void;
+      mocks.patch.mockImplementationOnce(async (_app: string, _message: string, card: string) => {
+        await new Promise<void>(resolve => { releasePatch = resolve; });
+        order.push('PATCH');
+        visibleCard = card;
+      });
+
+      const event = {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+        action: { value: { action: 'oncall_group_forward' } },
+      };
+      const call = dispatcher(event, 'app', {
+        handleCardAction: async (data: any, appId: string) => {
+          const result = await handleOncallGroupAction(data, appId);
+          handlerSettled = true;
+          return result;
+        },
+      });
+      await until(() => mocks.patch.mock.calls.length > 0);
+      await vi.advanceTimersByTimeAsync(resolveCardActionAckTimeoutMs(undefined));
+      await expect(call).resolves.toMatchObject({ toast: { type: 'info' } });
+
+      releasePatch();
+      await until(() => handlerSettled);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(visibleCard).toContain('对话含受限消息，无法合并转交');
+      expect(markSpy).toHaveBeenCalled();
+      // The card already shows the line; the post-patch bookkeeping failure must
+      // not surface as a duplicate DM.
+      expect(mocks.dm).not.toHaveBeenCalled();
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally {
+      markSpy.mockRestore();
+      mocks.bot.config.oncallGroup.enabled = previousEnabled;
+    }
+  });
+
+  it('does not DM when the unified reply-card PATCH succeeded but its final record write fails', async () => {
+    const previousEnabled = mocks.bot.config.oncallGroup.enabled;
+    mocks.bot.config.oncallGroup.enabled = true;
+    const replyStore = new TurnReplyCardStore(dir);
+    const key = { larkAppId: 'app', sessionId: 'session', turnId: 'om_question', dispatchAttempt: undefined };
+    const record = replyStore.prepareSync(key as any, { mode: 'unified', chatId: source.chatId, rootId: source.rootId, nativeCot: false } as any);
+    record.messageId = source.messageId;
+    (replyStore as any).write(key, record);
+
+    const proto = TurnReplyCardStore.prototype as any;
+    const originalWrite = proto.write;
+    const writeSpy = vi.spyOn(TurnReplyCardStore.prototype as any, 'write').mockImplementation(function (this: any, k: any, r: any) {
+      // The pendingPatch write happens before PATCH; only the post-PATCH final
+      // record write is allowed to fail (the card is already visibly updated).
+      if (mocks.patch.mock.calls.length > 0) throw new Error('final record write failed');
+      return originalWrite.call(this, k, r);
+    });
+
+    try {
+      groups.recordSource(source);
+      groups.claim(source, 'ou_owner', { messageIds: [], cutoffMs: Date.now() - 60_000, forwardMode: 'individual' });
+      groups.finish(source, {
+        status: 'succeeded', openChatId: 'oc_created', inviteLink,
+        forwardMode: 'individual', handoffError: 'restricted_merge',
+      }, groups.getRequest(source)!.attemptId);
+
+      let releasePatch!: () => void;
+      mocks.patch.mockImplementationOnce(() => new Promise<void>(resolve => { releasePatch = resolve; }));
+
+      const event = {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+        action: { value: { action: 'oncall_group_forward' } },
+      };
+      const call = dispatcher(event, 'app', {
+        handleCardAction: async (data: any, appId: string) => {
+          const result = await handleOncallGroupAction(data, appId);
+          handlerSettled = true;
+          return result;
+        },
+      });
+      await until(() => mocks.patch.mock.calls.length > 0);
+      await vi.advanceTimersByTimeAsync(resolveCardActionAckTimeoutMs(undefined));
+      await expect(call).resolves.toMatchObject({ toast: { type: 'info' } });
+
+      releasePatch();
+      await until(() => handlerSettled);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(mocks.patch).toHaveBeenCalled();
+      expect(mocks.dm).not.toHaveBeenCalled();
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally {
+      writeSpy.mockRestore();
       mocks.bot.config.oncallGroup.enabled = previousEnabled;
     }
   });
