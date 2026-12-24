@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -26,6 +26,106 @@ describe('OpenCode 2 shared service startup', () => {
       await expect(startOpenCode2SharedService(request)).resolves.toBeUndefined();
       writeFileSync(cliPath, '#!/bin/sh\nexit 5\n');
       await expect(startOpenCode2SharedService(request)).rejects.toThrow('failed (5)');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('restarts only an incompatible registered service, not an unrelated startup failure', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'oc2-restart-'));
+    const cliPath = join(home, 'opencode2');
+    const events = join(home, 'events');
+    const request = { cliPath, env: { HOME: home, EVENTS: events } };
+    try {
+      writeFileSync(cliPath, `#!/bin/sh
+printf '%s\\n' "$*" >> "$EVENTS"
+if [ "$2" = start ]; then
+  printf '%s\\n' 'Error: Background service uses an incompatible health protocol.' >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+      await expect(startOpenCode2SharedService(request)).resolves.toBeUndefined();
+      expect(readFileSync(events, 'utf8')).toBe('service start\nservice start\nservice restart\n');
+
+      writeFileSync(events, '');
+      writeFileSync(cliPath, `#!/bin/sh
+printf '%s\\n' "$*" >> "$EVENTS"
+if [ "$2" = start ]; then
+  printf '%s\\n' 'configuration rejected' >&2
+  exit 4
+fi
+exit 0
+`);
+      await expect(startOpenCode2SharedService(request)).rejects.toThrow('start failed (4)');
+      expect(readFileSync(events, 'utf8')).toBe('service start\n');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('rechecks under a cross-worker lock so concurrent recovery restarts only once', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'oc2-concurrent-restart-'));
+    const cliPath = join(home, 'opencode2');
+    const events = join(home, 'events');
+    const healthy = join(home, 'healthy');
+    const starts = join(home, 'starts');
+    mkdirSync(starts);
+    const request = { cliPath, env: { HOME: home, EVENTS: events, HEALTHY: healthy, STARTS: starts } };
+    try {
+      writeFileSync(cliPath, `#!/bin/sh
+printf '%s\\n' "$*" >> "$EVENTS"
+if [ "$2" = start ]; then
+  if [ -f "$HEALTHY" ]; then exit 0; fi
+  : > "$STARTS/$$"
+  attempt=0
+  while [ "$attempt" -lt 500 ]; do
+    count=0
+    for seen in "$STARTS"/*; do [ -f "$seen" ] && count=$((count + 1)); done
+    [ "$count" -ge 2 ] && break
+    attempt=$((attempt + 1))
+    sleep 0.01
+  done
+  [ "$count" -ge 2 ] || exit 90
+  printf '%s\\n' 'Error: Background service uses an incompatible health protocol.' >&2
+  exit 1
+fi
+if [ "$2" = restart ]; then
+  sleep 0.2
+  : > "$HEALTHY"
+fi
+exit 0
+`, { mode: 0o755 });
+      await Promise.all([
+        startOpenCode2SharedService(request),
+        startOpenCode2SharedService(request),
+      ]);
+      const lines = readFileSync(events, 'utf8').trim().split('\n');
+      expect(lines.filter(line => line === 'service restart')).toHaveLength(1);
+      expect(lines.filter(line => line === 'service start')).toHaveLength(4);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('recognizes the incompatible-service error after a large stderr prefix', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'oc2-large-stderr-'));
+    const cliPath = join(home, 'opencode2');
+    const events = join(home, 'events');
+    const request = { cliPath, env: { HOME: home, EVENTS: events } };
+    try {
+      writeFileSync(cliPath, `#!/bin/sh
+printf '%s\\n' "$*" >> "$EVENTS"
+if [ "$2" = start ]; then
+  printf '%70000s\\n' x >&2
+  printf '%s\\n' 'Error: Background service uses an incompatible health protocol.' >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+      await expect(startOpenCode2SharedService(request)).resolves.toBeUndefined();
+      const lines = readFileSync(events, 'utf8').trim().split('\n');
+      expect(lines.filter(line => line === 'service restart')).toHaveLength(1);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
