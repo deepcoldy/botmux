@@ -22,17 +22,17 @@ import {
   openPendingMultiIfCurrent,
   type GrantRequestPreparation,
 } from './grant-pending.js';
-import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup } from '../../services/grant-store.js';
+import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup, chatQuotaKey, globalQuotaKey } from '../../services/grant-store.js';
 import { replyMessage, getUserProfile, findChatUserMember } from './client.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
 import { listObservedBots } from '../../services/observed-bots-store.js';
-import { localeForBot, t } from '../../i18n/index.js';
+import { localeForBot, t, type Locale } from '../../i18n/index.js';
 import { logger } from '../../utils/logger.js';
 import {
   parseTargetsAfterCommand, isCommandTargetOnly, stripAllMentions,
   hasSelfTargetAfterCommand,
 } from './mention-targets.js';
-import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
+import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA, MAX_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { hasTriggeredMessage, markMessageTriggered } from '../../services/triggered-message-store.js';
 
 export { stripAllMentions };
@@ -124,20 +124,145 @@ export function parseGrantTarget(message: any, botOpenId: string | undefined): {
   return parseGrantTargets(message, botOpenId)[0];
 }
 
+export type ParseGrantQuotaResult =
+  | { ok: true; quota?: number }
+  | { ok: false; reason?: 'out_of_range' };
+
 /**
  * 解析 `/grant @x [N]` 里可选的消息额度 N。`text` 已 stripLeadingMentions（去开头 @bot），
  * 这里把剩余所有 `@<name>` mention 也剥掉，剩下应只是 `/grant` 或 `/grant <token>`。
- * N 必须是唯一尾部正整数 token；0 / 负数 / 小数 / 多余尾巴 → { ok:false }（调用方回 usage）。
+ * N 必须是唯一尾部 1–MAX_GRANT_QUOTA 整数 token；0 / 负数 / 小数 / 多余尾巴 → `{ ok: false }`，
+ * 超过 MAX_GRANT_QUOTA → `{ ok: false, reason: 'out_of_range' }`（避免后续静默夹取）。
  */
-export function parseGrantQuota(text: string, mentions: any[]): { ok: true; quota?: number } | { ok: false } {
+export function parseGrantQuota(text: string, mentions: any[]): ParseGrantQuotaResult {
   const mm = /^\/grant(?:\s+(\S+))?$/i.exec(stripAllMentions(text, mentions));
   if (!mm) return { ok: false };                 // 多余尾巴 / 解析不出
   const tok = mm[1];
   if (tok === undefined) return { ok: true, quota: undefined };  // 无数字
   if (!/^\d+$/.test(tok)) return { ok: false };  // 负号 / 小数 / 非数字
-  const n = parseInt(tok, 10);
+  const n = Number(tok);
   if (n <= 0) return { ok: false };              // \d+ 已保证整数，仅需挡 0
+  if (!Number.isSafeInteger(n) || n > MAX_GRANT_QUOTA) {
+    return { ok: false, reason: 'out_of_range' };
+  }
   return { ok: true, quota: n };
+}
+
+function formatGrantRemainingTime(remainingMs: number, loc: Locale): string {
+  if (remainingMs < 60_000) {
+    return t('cmd.grant.list_expires_lt1m', undefined, loc);
+  }
+  const totalMinutes = Math.floor(remainingMs / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(loc === 'en' ? `${days}d` : `${days} 天`);
+  if (hours > 0) parts.push(loc === 'en' ? `${hours}h` : `${hours} 小时`);
+  if (mins > 0 && days === 0) parts.push(loc === 'en' ? `${mins}m` : `${mins} 分钟`);
+  return t('cmd.grant.list_expires_in', { duration: parts.join(' ') }, loc);
+}
+
+async function resolveGrantListDisplayName(
+  larkAppId: string,
+  chatId: string | undefined,
+  openId: string,
+  observedByOpenId: ReadonlyMap<string, string>,
+): Promise<string> {
+  const profile = await getUserProfile(larkAppId, openId).catch(() => null);
+  const profileName = normalizeGrantTargetName(profile?.name, openId);
+  if (profileName) return `${profileName} (${openId})`;
+  if (chatId) {
+    const member = await findChatUserMember(larkAppId, chatId, openId).catch(() => null);
+    const memberName = normalizeGrantTargetName(member?.name, openId);
+    if (memberName) return `${memberName} (${openId})`;
+  }
+  const observed = observedByOpenId.get(openId);
+  if (observed) return `${observed} (${openId})`;
+  return openId;
+}
+
+/** 汇总本 bot 在当前群及全局的生效中对话授权（过滤已过期条目），供 `@bot /grant list` 回复。 */
+export async function formatGrantListSummary(
+  larkAppId: string,
+  chatId: string | undefined,
+  loc: Locale,
+  now: number = Date.now(),
+): Promise<string> {
+  const botConfig = getBot(larkAppId).config;
+  const wholeChatEnabled = Boolean(chatId && botConfig.allowedChatGroups?.includes(chatId));
+  const quotaState = botConfig.quotaState ?? {};
+  const expiryState = botConfig.grantExpiryState ?? {};
+
+  type ActiveGrantRow = { openId: string; quota?: { limit: number; used: number }; expiresAt?: number };
+  const collectActive = (ids: readonly string[], keyOf: (openId: string) => string): ActiveGrantRow[] => {
+    const seen = new Set<string>();
+    const rows: ActiveGrantRow[] = [];
+    for (const openId of ids) {
+      if (!openId || seen.has(openId)) continue;
+      seen.add(openId);
+      const key = keyOf(openId);
+      const expiresAt = expiryState[key]?.expiresAt;
+      if (typeof expiresAt === 'number' && expiresAt <= now) continue;
+      rows.push({ openId, quota: quotaState[key], expiresAt });
+    }
+    return rows;
+  };
+
+  const activeChat = chatId
+    ? collectActive(botConfig.chatGrants?.[chatId] ?? [], openId => chatQuotaKey(chatId, openId))
+    : [];
+  const activeGlobal = collectActive(botConfig.globalGrants ?? [], openId => globalQuotaKey(openId));
+
+  const observedByOpenId = new Map<string, string>();
+  if (chatId) {
+    try {
+      for (const bot of listObservedBots(config.session.dataDir, larkAppId, chatId)) {
+        const name = normalizeGrantTargetName(bot.name, bot.openId);
+        if (name) observedByOpenId.set(bot.openId, name);
+      }
+    } catch { /* best-effort observed name lookup */ }
+  }
+
+  const allOpenIds = [...new Set([...activeChat.map(r => r.openId), ...activeGlobal.map(r => r.openId)])];
+  const resolvedNames = new Map<string, string>(
+    await Promise.all(allOpenIds.map(async openId => [
+      openId,
+      await resolveGrantListDisplayName(larkAppId, chatId, openId, observedByOpenId),
+    ] as const)),
+  );
+
+  const renderRow = (row: ActiveGrantRow): string => {
+    const target = resolvedNames.get(row.openId) ?? row.openId;
+    const quota = row.quota
+      ? t('cmd.grant.list_quota_remaining', { remaining: Math.max(0, row.quota.limit - row.quota.used), limit: row.quota.limit }, loc)
+      : t('cmd.grant.list_quota_unlimited', undefined, loc);
+    const expiry = typeof row.expiresAt === 'number'
+      ? formatGrantRemainingTime(row.expiresAt - now, loc)
+      : t('cmd.grant.list_expiry_permanent', undefined, loc);
+    return t('cmd.grant.list_item', { target, quota, expiry }, loc);
+  };
+
+  const lines: string[] = [
+    t('cmd.grant.list_header', undefined, loc),
+    t(wholeChatEnabled ? 'cmd.grant.list_whole_chat_on' : 'cmd.grant.list_whole_chat_off', undefined, loc),
+  ];
+
+  if (activeChat.length === 0) {
+    lines.push(t('cmd.grant.list_chat_empty', undefined, loc));
+  } else {
+    lines.push(t('cmd.grant.list_chat_header', { count: activeChat.length }, loc));
+    for (const row of activeChat) lines.push(renderRow(row));
+  }
+
+  if (activeGlobal.length === 0) {
+    lines.push(t('cmd.grant.list_global_empty', undefined, loc));
+  } else {
+    lines.push(t('cmd.grant.list_global_header', { count: activeGlobal.length }, loc));
+    for (const row of activeGlobal) lines.push(renderRow(row));
+  }
+
+  return lines.join('\n');
 }
 
 /**
@@ -238,14 +363,8 @@ export async function tryHandleGrantCommand(
     return true;
   }
 
-  // 无 @目标（裸 `/grant`、`/grant all`、裸 `/revoke`）→ 整群 talk 授权：把当前 chat 加入/移出
-  // allowedChatGroups（chatId 级 talk-open，仅 canTalk，不授 canOperate）。
+  // 无 @目标（裸 `/grant`、`/grant all`、`/grant list`、裸 `/revoke`）
   if (targets.length === 0) {
-    if (!chatId) {
-      await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
-        .catch(err => logger.debug(`grant usage reply failed: ${err}`));
-      return true;
-    }
     // fail closed：命令后其实**有**目标 mention，只是都是 app_id-only（群外/协作 bot，
     // 被 parseGrantTargets .filter 掉）→ owner 本意是授权某个 bot，绝不能退化成「对全群
     // 开放 talk」的整群授权（operator daemon 视角的提权）。回 usage，明确不按 app_id 授权。
@@ -263,12 +382,24 @@ export async function tryHandleGrantCommand(
         .catch(err => logger.debug(`grant self-target guard reply failed: ${err}`));
       return true;
     }
-    // 无 @目标时只接受"整群"意图：精确 `/grant`（空尾巴）或 `/grant all`。带其它 token
-    // （尤其 `/grant 5` —— owner 漏 @ 人却写了额度数字）绝不当成整群授权打开 talk，回 usage，
-    // 避免把"给某人 5 条额度"误执行成"对全群开放对话"。
     const rest = stripAllMentions(text, message?.mentions ?? []).replace(/^\/(grant|revoke)\b/i, '').trim();
+    // `@bot /grant list`：查询本 bot 在当前群及全局的生效中对话授权（只读，不占 triggered 墓碑）。
+    if (isGrant && rest.toLowerCase() === 'list') {
+      const summary = await formatGrantListSummary(larkAppId, chatId, loc);
+      await replyMessage(larkAppId, messageId, summary)
+        .catch(err => logger.debug(`grant list reply failed: ${err}`));
+      return true;
+    }
+    if (!chatId) {
+      await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
+        .catch(err => logger.debug(`grant usage reply failed: ${err}`));
+      return true;
+    }
+    // 无 @目标时只接受"整群"意图：精确 `/grant`（空尾巴）或 `/grant all`。带其它 token
+    // （如漏用原生 @ 直接打纯文本名字 `/grant 张三`，或漏 @ 只写数字 `/grant 5`）绝不当成整群
+    // 授权打开 talk，返回明确的「请使用 @」用法指引，避免混淆成额度格式错误。
     if (rest !== '' && rest.toLowerCase() !== 'all') {
-      await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.bad_quota' : 'cmd.revoke.usage', undefined, loc))
+      await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.missing_mention' : 'cmd.revoke.usage', undefined, loc))
         .catch(err => logger.debug(`grant no-target guard reply failed: ${err}`));
       return true;
     }
@@ -328,8 +459,9 @@ export async function tryHandleGrantCommand(
   // 无数字优先取 per-bot 覆盖值，未配置时使用卡片内置 3 条。
   const pq = parseGrantQuota(text, message?.mentions ?? []);
   if (!pq.ok) {
-    await replyMessage(larkAppId, messageId, t('cmd.grant.bad_quota', undefined, loc))
-      .catch(err => logger.debug(`grant bad_quota reply failed: ${err}`));
+    const key = pq.reason === 'out_of_range' ? 'cmd.grant.quota_out_of_range' : 'cmd.grant.bad_quota';
+    await replyMessage(larkAppId, messageId, t(key, { max: MAX_GRANT_QUOTA }, loc))
+      .catch(err => logger.debug(`grant quota error reply failed: ${err}`));
     return true;
   }
   const botConfig = getBot(larkAppId).config;

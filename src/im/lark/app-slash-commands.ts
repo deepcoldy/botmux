@@ -15,7 +15,12 @@
  * {@link classifyAppSlashCommandUnavailable} 把错误归为「不可用」，面板降级而不是报错。
  */
 import { formatLarkError, getBotClient } from '../../bot-registry.js';
-import { COMMANDS, commandCliIdMatches, type CommandSpec } from '../../core/command-schema.js';
+import {
+  COMMANDS,
+  NATIVE_MENU_PRE_ROUTING_COMMANDS,
+  commandCliIdMatches,
+  type CommandSpec,
+} from '../../core/command-schema.js';
 import { messages as enMessages } from '../../i18n/en.js';
 import { messages as zhMessages } from '../../i18n/zh.js';
 import type { Locale } from '../../i18n/types.js';
@@ -235,6 +240,22 @@ export function buildAppSlashCommandCatalog(
       });
       if (byName.size >= APP_SLASH_COMMAND_LIMIT) return [...byName.values()];
     }
+  }
+  for (const spec of NATIVE_MENU_PRE_ROUTING_COMMANDS) {
+    const command = spec.name.replace(/^\/+/, '').toLowerCase();
+    if (!LARK_COMMAND_NAME.test(command) || byName.has(command)) continue;
+    const zh = summarizeHelpLine(HELP_DICTIONARIES.zh[spec.helpKey]);
+    const en = summarizeHelpLine(HELP_DICTIONARIES.en[spec.helpKey]);
+    if (!zh || !en) continue;
+    byName.set(command, {
+      command,
+      source: 'botmux',
+      description: {
+        default_value: locale === 'en' ? en : zh,
+        i18n: { zh_cn: zh, en_us: en },
+      },
+    });
+    if (byName.size >= APP_SLASH_COMMAND_LIMIT) return [...byName.values()];
   }
   for (const entry of options.pluginCommands ?? []) {
     const command = entry.name.replace(/^\/+/, '').toLowerCase();

@@ -31,11 +31,11 @@ vi.mock('../src/services/observed-bots-store.js', async (importOriginal) => {
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly, _resetGrantExecutionForTest } from '../src/im/lark/grant-command.js';
+import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly, formatGrantListSummary, _resetGrantExecutionForTest } from '../src/im/lark/grant-command.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { maybeSendGrantRequestCard } from '../src/im/lark/event-dispatcher.js';
 import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
-import { addChatGrant, addAllowedChatGroup } from '../src/services/grant-store.js';
+import { addChatGrant, addGlobalGrant, addAllowedChatGroup } from '../src/services/grant-store.js';
 import * as pending from '../src/im/lark/grant-pending.js';
 import { hasTriggeredMessage, _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 
@@ -132,6 +132,12 @@ describe('parseGrantQuota', () => {
     expect(parseGrantQuota('/grant @张三 2.5', m)).toEqual({ ok: false });
     expect(parseGrantQuota('/grant @张三 abc', m)).toEqual({ ok: false });
     expect(parseGrantQuota('/grant @张三 5 oops', m)).toEqual({ ok: false });
+  });
+  it('allows MAX_GRANT_QUOTA (1000) and rejects explicit quotas above 1000 as out_of_range', () => {
+    expect(parseGrantQuota('/grant @张三 1000', m)).toEqual({ ok: true, quota: 1000 });
+    expect(parseGrantQuota('/grant @张三 1001', m)).toEqual({ ok: false, reason: 'out_of_range' });
+    expect(parseGrantQuota('/grant @张三 5000', m)).toEqual({ ok: false, reason: 'out_of_range' });
+    expect(parseGrantQuota('/grant @张三 999999999999999999999', m)).toEqual({ ok: false, reason: 'out_of_range' });
   });
 });
 
@@ -527,6 +533,25 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     expect(hasTriggeredMessage('b1', 'om_x')).toBe(false);
     await tryHandleGrantCommand('b1', grantMessage(), 'ou_owner');
     expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+  });
+
+  it('rejects explicit quota > 1000 with an explicit 1–1000 out-of-range error instead of clamping', async () => {
+    const overflow = { ...grantMessage(), message_id: 'om_overflow', content: JSON.stringify({ text: '@_user_1 /grant @_user_2 5000' }) };
+    const handled = await tryHandleGrantCommand('b1', overflow, 'ou_owner');
+    expect(handled).toBe(true);
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+    expect(pending.throttleReason('b1', 'oc_1', 'ou_z')).toBeNull();
+    expect(hasTriggeredMessage('b1', 'om_overflow')).toBe(false);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content)).toContain('1–1000');
+
+    // Boundary 1000 is allowed and pops a card with quota 1000.
+    const boundary = { ...grantMessage(), message_id: 'om_boundary', content: JSON.stringify({ text: '@_user_1 /grant @_user_2 1000' }) };
+    await tryHandleGrantCommand('b1', boundary, 'ou_owner');
+    const cardCall = replyMock.mock.calls.filter(call => call[3] === 'interactive').at(-1);
+    expect(cardCall).toBeTruthy();
+    expect(pending.getPendingGrantLimits('b1', 'oc_1', 'ou_z')?.quota).toBe(1000);
   });
 
   it('non-admin: replies owner_only, no card', async () => {
@@ -1069,18 +1094,113 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
   });
 
-  it('owner: "/grant 5" (forgot to @ someone) does NOT open the whole chat', async () => {
+  it('owner: "/grant 5" (forgot to @ someone) does NOT open the whole chat and guides to @-mention', async () => {
     const handled = await tryHandleGrantCommand('b2', bareMsg('/grant 5'), 'ou_owner');
     expect(handled).toBe(true);
     expect(getBot('b2').config.allowedChatGroups).toBeUndefined();  // 关键：绝不把"漏@的额度命令"误执行成整群开放
-    const [, , , msgType] = replyMock.mock.calls.at(-1)!;
-    expect(msgType ?? 'text').not.toBe('interactive');             // 文本回执（bad_quota），非授权卡
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content)).toContain('@');
+    expect(String(content)).not.toContain('额度格式不对');
+  });
+
+  it('owner: "/grant 张三" (plain text without native @mention) replies with @-mention guidance instead of bad_quota', async () => {
+    const handled = await tryHandleGrantCommand('b2', bareMsg('/grant 张三'), 'ou_owner');
+    expect(handled).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toBeUndefined();
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content)).toContain('原生 @');
+    expect(String(content)).not.toContain('额度格式不对');
   });
 
   it('owner: "/grant random" (junk, no target) does NOT open the whole chat', async () => {
     const handled = await tryHandleGrantCommand('b2', bareMsg('/grant random'), 'ou_owner');
     expect(handled).toBe(true);
     expect(getBot('b2').config.allowedChatGroups).toBeUndefined();
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(String(content)).not.toContain('额度格式不对');
+  });
+
+  it('owner: "/grant list" reports empty state cleanly without opening whole chat', async () => {
+    const handled = await tryHandleGrantCommand('b2', bareMsg('/grant list'), 'ou_owner');
+    expect(handled).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toBeUndefined();
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content)).toContain('当前对话授权清单');
+    expect(String(content)).toContain('整群对话授权：未开启');
+    expect(String(content)).toContain('本群个人授权：无');
+    expect(String(content)).toContain('全局对话授权：无');
+  });
+
+  it('owner: "/grant list" summarizes whole-chat, active chat grants, global grants, quota & expiry, and filters expired entries', async () => {
+    const now = Date.now();
+    await addAllowedChatGroup('b2', 'oc_room');
+    await addChatGrant('b2', 'oc_room', 'ou_active_chat', 5, now + 90 * 60_000 + 30_000);
+    await addChatGrant('b2', 'oc_room', 'ou_expired_chat', 3, now - 60_000);
+    await addChatGrant('b2', 'oc_room', 'ou_perm_chat');
+    await addGlobalGrant('b2', 'ou_active_global', 10, now + 26 * 60 * 60_000 + 10_000);
+    await addGlobalGrant('b2', 'ou_expired_global', 10, now - 1_000);
+    // Simulate 2 messages already consumed for ou_active_chat and 3 for ou_active_global.
+    const cfg = getBot('b2').config;
+    cfg.quotaState!['chat:oc_room:ou_active_chat'] = { limit: 5, used: 2 };
+    cfg.quotaState!['global:ou_active_global'] = { limit: 10, used: 3 };
+    getUserProfileMock.mockImplementation(async (_appId: string, openId: string) => (
+      openId === 'ou_active_chat' ? { name: '张三' } : null
+    ));
+
+    const handled = await tryHandleGrantCommand('b2', { ...bareMsg('/grant LIST'), message_id: 'om_list_1' }, 'ou_owner');
+    expect(handled).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType ?? 'text').not.toBe('interactive');
+    const text = String(content);
+    expect(text).toContain('整群对话授权：已开启');
+    expect(text).toContain('本群个人授权（2）');
+    expect(text).toContain('张三 (ou_active_chat)');
+    expect(text).toContain('剩余 3/5 条');
+    expect(text).toContain('1 小时 30 分钟后过期');
+    expect(text).toContain('ou_perm_chat');
+    expect(text).toContain('不限额度');
+    expect(text).toContain('永久');
+    expect(text).toContain('全局对话授权（1）');
+    expect(text).toContain('ou_active_global');
+    expect(text).toContain('剩余 7/10 条');
+    expect(text).toContain('1 天 2 小时后过期');
+    // Expired entries must be filtered out, and no <at> pings should be emitted.
+    expect(text).not.toContain('ou_expired_chat');
+    expect(text).not.toContain('ou_expired_global');
+    expect(text).not.toContain('<at');
+
+    // English locale formatting check.
+    const enSummary = await formatGrantListSummary('b2', 'oc_room', 'en', now);
+    expect(enSummary).toContain('Active Talk Grants');
+    expect(enSummary).toContain('Whole-chat talk grant: enabled');
+    expect(enSummary).toContain('3/5 left');
+    expect(enSummary).toContain('expires in 1h 30m');
+    expect(enSummary).toContain('unlimited quota');
+    expect(enSummary).toContain('permanent');
+    expect(enSummary).toContain('7/10 left');
+    expect(enSummary).toContain('expires in 1d 2h');
+    expect(enSummary).not.toContain('ou_expired_chat');
+    expect(enSummary).not.toContain('ou_expired_global');
+  });
+
+  it('non-owner: "/grant list" is rejected with owner_only and does not leak grants', async () => {
+    await addChatGrant('b2', 'oc_room', 'ou_secret_user');
+    const handled = await tryHandleGrantCommand('b2', bareMsg('/grant list'), 'ou_intruder');
+    expect(handled).toBe(true);
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(String(content)).toContain('管理员');
+    expect(String(content)).not.toContain('ou_secret_user');
+  });
+
+  it('owner: "/grant list extra" does not open whole chat and replies with @-mention guidance', async () => {
+    const handled = await tryHandleGrantCommand('b2', bareMsg('/grant list extra'), 'ou_owner');
+    expect(handled).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toBeUndefined();
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(String(content)).toContain('原生 @');
   });
 
   it('owner: bare /revoke removes the whole-chat grant', async () => {
