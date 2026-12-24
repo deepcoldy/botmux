@@ -1361,6 +1361,347 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
   });
 });
 
+describe('im.message.receive_v1 — #6123 seed flush / root registration birth window', () => {
+  let handlers: ReturnType<typeof makeHandlers>;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    mockGetChatMode.mockResolvedValue('topic');
+    config.daemon.forwardFollowupWaitMs = 25;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Drain real setImmediate rounds plus fake-timer microtasks so async
+   *  dispatch chains (multiple promise hops) settle without advancing the
+   *  birth-recheck safety timer. */
+  async function drainAsync(rounds = 12): Promise<void> {
+    for (let i = 0; i < rounds; i += 1) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  }
+
+  function startTopicAutoStartRuntime() {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'topic',
+      autoStartOnNewTopic: true,
+    });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    return runtime;
+  }
+
+  it('admits the same-root mention-free reply after waiting for the blocked seed registration', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-seed';
+    const chatId = 'chat-birth-window';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        // Registration is not observable until the test releases the birth.
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发的原始需求上下文' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '同话题里再补充一个关键细节' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_window',
+      messageId: 'msg-birth-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // Grace timer fires: the buffer deletes the seed entry and starts the
+    // flush, but root registration stays blocked inside handleNewTopic.
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    // The mention-free reply lands inside the registration window.
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+
+    // Registration completes: the gate's bounded recheck converges and the
+    // reply enters the already-owned topic session at the real root anchor.
+    releaseRegistration();
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(reply, expect.objectContaining({
+      scope: 'thread',
+      anchor: seedId,
+      messageId: 'msg-birth-reply',
+    }));
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    // The settled birth marker must not leak.
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('still blocks a mention-free reply in a brand-new topic with no in-flight seed', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    handlers.isSessionOwner.mockReturnValue(false);
+
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '没人开过这个话题，我直接说一句' }),
+      rootId: 'om-brand-new-root',
+      parentId: 'om-brand-new-root',
+      threadId: 'omt-brand-new',
+      messageId: 'msg-brand-new-reply',
+      chatId: 'chat-birth-negative',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reply gated when the in-flight seed flush fails before registration', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-fail-inflight-seed';
+    const chatId = 'chat-birth-fail-inflight';
+    handlers.isSessionOwner.mockReturnValue(false);
+    let rejectRegistration!: (error: Error) => void;
+    const registrationBlocked = new Promise<void>((_resolve, reject) => {
+      rejectRegistration = reject;
+    });
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) await registrationBlocked;
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内的补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_fail_inflight',
+      messageId: 'msg-birth-fail-inflight-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // Seed birth fails: ownership never appears. The waiting reply must not be
+    // relaxed into a new-topic spawn (no session and no live seed anymore).
+    rejectRegistration(new Error('registration boom'));
+    await drainAsync(20);
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    // The failed birth marker is released, not leaked.
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('does not admit the waiting reply if the sender is revoked during the birth window', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-revoke-seed';
+    const chatId = 'chat-birth-revoke';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_revoke',
+      messageId: 'msg-birth-revoke-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    // Revoke the sender while the reply is waiting on the seed birth.
+    setupBotState({
+      allowedUsers: ['ou_someone_else'],
+      regularGroupMentionMode: 'topic',
+      autoStartOnNewTopic: true,
+    });
+    releaseRegistration();
+    await drainAsync(20);
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('releases the in-flight birth state after flush failure and keeps later replies gated', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-fail-seed';
+    const chatId = 'chat-birth-fail';
+    handlers.isSessionOwner.mockReturnValue(false);
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) throw new Error('registration boom');
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const laterReply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '失败后我再补一句' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_fail',
+      messageId: 'msg-birth-fail-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync(20);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    // The failed flush must have removed its in-flight marker; a later
+    // same-root mention-free reply has no birth to wait on and stays gated.
+    await capturedHandlers['im.message.receive_v1'](laterReply);
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('bounds the birth wait at 5s: a reply is dropped even if registration lands at 6s', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-timeout-late-seed';
+    const chatId = 'chat-birth-timeout-late';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        // Registration only completes after the 5s birth-recheck bound.
+        setTimeout(() => {
+          ownedRoots.add(seedId);
+          releaseRegistration();
+        }, 6_000);
+        await registrationBlocked;
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_timeout_late',
+      messageId: 'msg-birth-timeout-late-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    // Past the 5s bound but before the 6s registration: the reply has settled
+    // with the pre-existing drop semantics rather than blocking the chat lane.
+    await vi.advanceTimersByTimeAsync(5_050);
+    await drainAsync(10);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The late registration must not retroactively admit the already-dropped
+    // reply, and the settled birth marker still releases.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await drainAsync(20);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+});
+
 type TestMention = {
   key: string;
   name: string;
