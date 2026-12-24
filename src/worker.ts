@@ -270,7 +270,7 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingFingerprintAcrossProjects, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { hasExplicitClaudeFolderTrustDenial, updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { inspectClaudeFolderTrustDialog } from './core/claude-trust-dialog.js';
@@ -631,6 +631,7 @@ import { InflightInputTracker } from './core/inflight-input-tracker.js';
 import { MissingBackendRecovery, type MissingBackendRecoveryResult, type MissingBackendSnapshot } from './core/missing-backend-recovery.js';
 import { InputTurnDeduper } from './core/input-turn-dedupe.js';
 import { isOrdinaryImTurnId } from './core/ordinary-im-turn.js';
+import { compareClaudeTranscriptActivity, sameClaudeTranscriptFile } from './services/claude-transcript-activity.js';
 import {
   shouldRunQuietRotation,
   evaluatePidResolverPullback,
@@ -933,7 +934,7 @@ import { reapStaleCodexThreadWriter, shouldReapStaleCodexWriterBeforeSpawn } fro
 import { pidNotProvablyGone } from './utils/process-alive.js';
 import { decideTurnIdleReport } from './utils/turn-idle-report.js';
 import { restoredTurnLabel } from './services/restored-turn-label.js';
-import { claudeJsonlPathForSession, resolveClaudeJsonlPath, resolveJsonlFromPid, resolveJsonlFromPidState, findOpenClaudeSessionIds, readClaudeLiveSessionId, sanitizeClaudeInput, syncClaudeResumeTargetToCwd, resolveShadowedStatusLine, DEFAULT_CLAUDE_DATA_DIR } from './adapters/cli/claude-code.js';
+import { claudeJsonlPathForSession, resolveClaudeJsonlPath, resolveJsonlFromPid, resolveJsonlFromPidState, findOpenClaudeSessionIds, findOpenClaudeTranscriptPaths, readClaudeLiveSessionId, sanitizeClaudeInput, syncClaudeResumeTargetToCwd, resolveShadowedStatusLine, DEFAULT_CLAUDE_DATA_DIR } from './adapters/cli/claude-code.js';
 import { resolveShadowedAntigravityStatusLine } from './adapters/cli/antigravity.js';
 import { sessionReadyHookCommand, turnIdleHookCommand } from './adapters/hook-command.js';
 import { cliProcessAliveFromBackend } from './adapters/cli/backend-liveness.js';
@@ -22224,11 +22225,18 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
       knownSessionIds: bridgeKnownSessionIds,
       cliProvenSessionIds: bridgeCliProvenSessionIds,
       readForeignSessionIds: bridgeForeignSessionIds,
+      currentPath: bridgeJsonlPath,
       findSubstring: (acceptCandidate) =>
         findJsonlContainingFingerprint(bridgeJsonlDir!, candidate.contentFingerprint!, {
           ...scanOptions,
           acceptCandidate,
         }),
+      findSameSidAcrossProjects: (acceptCandidate) =>
+        findJsonlsContainingFingerprintAcrossProjects(bridgeJsonlDir!, candidate.contentFingerprint!, {
+          ...scanOptions,
+          acceptCandidate,
+        }),
+      readActivity: statSafe,
       findExact: (acceptCandidate) =>
         candidate.contentNormalized
           ? findJsonlsContainingExactContent(bridgeJsonlDir!, candidate.contentNormalized, {
@@ -22280,8 +22288,32 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
     bridgeFingerprintLastAbstain.delete(candidate.turnId);
   }
   if (decision.action === 'switch') {
+    // The normal primary drain runs after this fallback. If the pinned file
+    // already carries this turn's anchor, a duplicate in another bucket must
+    // not win before that drain gets a chance to attribute it.
+    if (bridgeJsonlPath) {
+      const acceptCurrent = (path: string) => path === bridgeJsonlPath;
+      const currentHoldsAnchor = decision.reason === 'unknown-sid-exact'
+        ? !!candidate.contentNormalized && findJsonlsContainingExactContent(
+            bridgeJsonlDir!, candidate.contentNormalized, {
+              includeQueueOperations: true,
+              minEventTimestampMs,
+              acceptCandidate: acceptCurrent,
+            }).length > 0
+        : !!findJsonlContainingFingerprint(bridgeJsonlDir!, candidate.contentFingerprint!, {
+            includeQueueOperations: true,
+            minEventTimestampMs,
+            acceptCandidate: acceptCurrent,
+          });
+      if (currentHoldsAnchor) {
+        log(`Bridge fingerprint fallback kept the pinned transcript: it already contains the pending turn's anchor`);
+        return false;
+      }
+    }
     const reason = decision.reason === 'known-sid-substring'
       ? 'known-sid fingerprint match'
+      : decision.reason === 'same-sid-cross-project'
+      ? 'same-sid cross-project fingerprint recovery'
       : 'unknown-sid exact-content recovery (in-pane /clear with stale pid file)';
     // Boundary alignment with the fingerprint scanner:
     //
@@ -22306,7 +22338,7 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
     return true;
   }
   if (decision.action === 'abstain') {
-    log(`Bridge fingerprint switch ABSTAINED (${decision.reason}): ${decision.candidates.length} unknown jsonls have an exact-content match for the pending Lark turn (${decision.candidates.join(', ')}). User should re-/adopt or send a longer disambiguating message.`);
+    log(`Bridge fingerprint switch ABSTAINED (${decision.reason}): ${decision.candidates.length} transcript candidates matched the pending turn (${decision.candidates.join(', ')}). User should re-/adopt or provide stronger recovery evidence.`);
     return false;
   }
   return false;
@@ -22397,14 +22429,14 @@ function findOpenJsonlsForPid(pid: number, dir: string): string[] {
   return out;
 }
 
-/** Pick the most recently modified path among `paths`. Returns null if
- *  none of them stat. */
+/** Pick the most active path among `paths`: newest mtime, then largest size
+ *  for coarse-mtime ties. Returns null if none of them stat. */
 function newestPath(paths: string[]): string | null {
-  let best: { path: string; mtimeMs: number } | null = null;
+  let best: { path: string; mtimeMs: number; size: number } | null = null;
   for (const p of paths) {
     const st = statSafe(p);
     if (!st) continue;
-    if (!best || st.mtimeMs > best.mtimeMs) best = { path: p, mtimeMs: st.mtimeMs };
+    if (!best || compareClaudeTranscriptActivity(st, best) > 0) best = { path: p, ...st };
   }
   return best?.path ?? null;
 }
@@ -22617,7 +22649,9 @@ function maybeFollowQuietRotation(): void {
 function maybeFollowSessionRotationViaPid(): PidFollowResult {
   if (lastInitConfig?.executionCapacityObservation?.observationTranscript) return 'same';
   if (!bridgeCliPid || !bridgeCliCwd) return 'unavailable';
-  const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+  const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir, {
+    preferPidCwdOnTie: lastInitConfig?.adoptMode === true,
+  });
   if (!resolved) return 'unavailable';
   if (bridgeObservedCliSessionId !== resolved.cliSessionId) {
     bridgeObservedCliSessionId = resolved.cliSessionId;
@@ -22626,7 +22660,7 @@ function maybeFollowSessionRotationViaPid(): PidFollowResult {
   // that genuinely belongs to our adopted Claude pid, so remember it for
   // the sibling-pane hijack guard.
   bridgeRememberSessionIdForPath(resolved.path, 'cli');
-  if (resolved.path === bridgeJsonlPath) {
+  if (bridgeJsonlPath && sameClaudeTranscriptFile(resolved.path, bridgeJsonlPath)) {
     bridgePathConfirmedAtMs = Date.now();
     recordPidStateCliSessionId(resolved);
     return 'same';
@@ -22642,6 +22676,8 @@ function maybeFollowSessionRotationViaPid(): PidFollowResult {
     resolvedCliSessionId: resolved.cliSessionId,
     resolvedPath: resolved.path,
     currentBridgeJsonlPath: bridgeJsonlPath,
+    currentBridgeActivity: bridgeJsonlPath ? statSafe(bridgeJsonlPath) : null,
+    resolvedActivity: statSafe(resolved.path),
     stalePidStateSessionId: bridgeStalePidStateSessionId,
   });
   if (pullback.clearStale) bridgeStalePidStateSessionId = undefined;
@@ -22989,9 +23025,24 @@ function relocateUnreadClaudeTranscript(blindSinceMs: number): 'moved' | 'mid-re
   }
   if (bridgeCliPid === undefined) return 'none';
   const confirmedAtMs = Math.min(bridgePathConfirmedAtMs, blindSinceMs - PENDING_MARK_SKEW_MS);
-  const resolved = resolveJsonlFromPidState(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+  const resolved = resolveJsonlFromPidState(bridgeCliPid, bridgeCliCwd, bridgeDataDir, {
+    preferPidCwdOnTie: lastInitConfig?.adoptMode === true,
+  });
+  const resolvedMatchesCurrent = !!(resolved && resolved !== 'mid-rewrite' && bridgeJsonlPath
+    && sameClaudeTranscriptFile(resolved.path, bridgeJsonlPath));
+  const pullback = resolved && resolved !== 'mid-rewrite' && !resolvedMatchesCurrent
+    ? evaluatePidResolverPullback({
+        resolvedCliSessionId: resolved.cliSessionId,
+        resolvedPath: resolved.path,
+        currentBridgeJsonlPath: bridgeJsonlPath,
+        currentBridgeActivity: bridgeJsonlPath ? statSafe(bridgeJsonlPath) : null,
+        resolvedActivity: statSafe(resolved.path),
+        stalePidStateSessionId: bridgeStalePidStateSessionId,
+      })
+    : undefined;
+  if (pullback?.clearStale) bridgeStalePidStateSessionId = undefined;
   if (resolved && resolved !== 'mid-rewrite'
-    && resolved.path !== bridgeJsonlPath && resolved.cliSessionId !== bridgeStalePidStateSessionId) {
+    && !resolvedMatchesCurrent && !pullback?.suppress) {
     bridgeObservedCliSessionId = resolved.cliSessionId;
     bridgeRememberSessionIdForPath(resolved.path, 'cli');
     switchBridgeToPidStatePath(resolved.path, 'unread turn → pid state', confirmedAtMs);
@@ -23001,9 +23052,29 @@ function relocateUnreadClaudeTranscript(blindSinceMs: number): 'moved' | 'mid-re
   // an in-pane /clear; the session files Claude holds open can — accepted only
   // if written since the unread run started.
   const cwd = bridgeCliCwd;
-  const written = findOpenClaudeSessionIds(bridgeCliPid, bridgeDataDir)
-    .map(sid => claudeJsonlPathForSession(sid, cwd, bridgeDataDir))
-    .filter(path => path !== bridgeJsonlPath && (statSafe(path)?.mtimeMs ?? 0) >= confirmedAtMs);
+  const directPaths = findOpenClaudeTranscriptPaths(bridgeCliPid, bridgeDataDir);
+  const directPathSet = new Set(directPaths);
+  const directSids = new Set(directPaths.map(sessionIdFromJsonlPath));
+  const sidPaths = findOpenClaudeSessionIds(bridgeCliPid, bridgeDataDir)
+    .filter(sid => !directSids.has(sid))
+    .map(sid => resolved && resolved !== 'mid-rewrite' && resolved.cliSessionId === sid
+      // Tasks fds prove only a sid. Keep this tick's pid/activity decision for
+      // that conversation; without one, expected cwd remains a recovery hint.
+      ? (pullback?.suppress ? bridgeJsonlPath! : resolved.path)
+      : claudeJsonlPathForSession(sid, cwd, bridgeDataDir));
+  const currentSid = sessionIdFromJsonlPath(bridgeJsonlPath ?? '');
+  const currentActivity = bridgeJsonlPath ? statSafe(bridgeJsonlPath) : null;
+  const written = [...new Set([...directPaths, ...sidPaths])].filter(path => {
+    if (bridgeJsonlPath && sameClaudeTranscriptFile(path, bridgeJsonlPath)) return false;
+    const activity = statSafe(path);
+    if (!activity || activity.mtimeMs < confirmedAtMs) return false;
+    // A guessed same-sid bucket may replace the current path only when it is
+    // strictly more active. A direct JSONL fd is stronger: it is the actual
+    // path this pid opened, so preserve it rather than remapping by cwd.
+    if (!directPathSet.has(path) && sessionIdFromJsonlPath(path) === currentSid
+      && currentActivity && compareClaudeTranscriptActivity(activity, currentActivity) <= 0) return false;
+    return true;
+  });
   const newest = newestPath(written);
   if (!newest) return resolved === 'mid-rewrite' ? 'mid-rewrite' : 'none';
   bridgeRememberSessionIdForPath(newest, 'cli');
@@ -24129,6 +24200,21 @@ function bridgeIngest(): void {
         rescued.add(candidate);
         continue;
       }
+      // The fallback can refuse a switch because the pinned transcript already
+      // carries this turn's anchor; that refusal expects the primary drain to
+      // attribute it. Expiry settles the head before the normal tail drain, so
+      // run the authoritative primary pipeline once here (the same
+      // drain-before-expiry guarantee as the fingerprint-less branch) instead
+      // of dropping a mark the pinned file already answers.
+      if (!primaryDrainedBeforeExpiry && bridgeJsonlPath) {
+        try {
+          drainPrimaryAuthoritative();
+          primaryDrainedBeforeExpiry = true;
+        } catch (err) {
+          log(`Bridge pre-expiry authoritative drain failed for turnId=${candidate.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
       const settled = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, candidate);
       if (settled.length === 0) break;
       settleExpiredTurns(settled);
@@ -24369,12 +24455,16 @@ function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?
   // stale jsonl), the pid file points at the actual current sessionId
   // and we swap to it before baseline so we don't waste a baseline on
   // a frozen file.
+  let pidStateResolved = false;
   if (bridgeCliPid && bridgeCliCwd) {
-    const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+    const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir, {
+      preferPidCwdOnTie: lastInitConfig?.adoptMode === true,
+    });
     if (resolved) {
+      pidStateResolved = true;
       bridgeObservedCliSessionId = resolved.cliSessionId;
       bridgeRememberSessionIdForPath(resolved.path, 'cli');
-      if (resolved.path !== bridgeJsonlPath) {
+      if (!sameClaudeTranscriptFile(resolved.path, bridgeJsonlPath)) {
         log(`Bridge transcript adjusted at start (pid resolver): ${bridgeJsonlPath} → ${resolved.path}`);
         bridgeJsonlPath = resolved.path;
         bridgeJsonlDir = dirname(resolved.path);
@@ -24395,16 +24485,24 @@ function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?
   // continuously for the active session, so this catches the rotation
   // even between writes). `findOpenClaudeSessionIds` unions both.
   if (bridgeCliPid !== undefined && bridgeJsonlDir && bridgeCliCwd) {
+    const directPaths = findOpenClaudeTranscriptPaths(bridgeCliPid, bridgeDataDir);
+    const directSids = new Set(directPaths.map(sessionIdFromJsonlPath));
+    for (const path of directPaths) bridgeRememberSessionIdForPath(path, 'cli');
+    const candidates: string[] = directPaths.filter(existsSyncSafe);
     const sids = findOpenClaudeSessionIds(bridgeCliPid, bridgeDataDir);
-    const candidates: string[] = [];
     for (const sid of sids) {
-      const path = claudeJsonlPathForSession(sid, bridgeCliCwd, bridgeDataDir);
+      if (directSids.has(sid)) continue;
+      const path = pidStateResolved && sessionIdFromJsonlPath(bridgeJsonlPath!) === sid
+        // A tasks-only signal names a session id, not its project bucket. Do
+        // not remap the pid resolver's same-sid activity choice by cwd.
+        ? bridgeJsonlPath!
+        : claudeJsonlPathForSession(sid, bridgeCliCwd, bridgeDataDir);
       bridgeRememberSessionIdForPath(path, 'cli');
       if (existsSyncSafe(path)) candidates.push(path);
     }
     if (candidates.length > 0) {
-      const newest = newestPath(candidates);
-      if (newest && newest !== bridgeJsonlPath) {
+      const newest = newestPath([...new Set(candidates)]);
+      if (newest && !sameClaudeTranscriptFile(newest, bridgeJsonlPath)) {
         log(`Bridge transcript adjusted at start (pid fd probe — Claude rotated since worker spawn): ${bridgeJsonlPath} → ${newest}`);
         bridgeJsonlPath = newest;
         bridgeJsonlDir = dirname(newest);
