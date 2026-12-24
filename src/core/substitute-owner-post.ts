@@ -45,6 +45,18 @@ function paragraphs(text: string): Node[][] {
   return rows;
 }
 
+// Mirror the link projections in the two Lark inbound parsers. Formatting
+// markers such as bold are removed by the same parser used for sending.
+export function signaturePostForms(template: string): Set<string> {
+  const rows = paragraphs(template);
+  const forms = new Set([template]);
+  for (const gap of ['', ' ']) {
+    forms.add(rows.map(row => row.map(node => node.tag === 'a' && node.text !== node.href
+      ? node.text + gap + '(' + node.href + ')' : node.text).join('')).join('\n'));
+  }
+  return forms;
+}
+
 export function substituteOwnerMessage(text: string, signature?: string) {
   const fallback = { msg_type: 'text', content: JSON.stringify({ text }) };
   // Bound formatting overhead before the provider request. Never replay a

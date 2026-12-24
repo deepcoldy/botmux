@@ -2914,7 +2914,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteCustomPrompt': 'Custom prompt (optional)',
   'settings.personalSubstituteCustomPromptHelp': 'Additional instructions for owner-reply turns, up to 4000 characters. Leave empty to add none.',
   'settings.personalSubstituteSignature': 'AI Twin trailing signature (optional)',
-  'settings.personalSubstituteSignatureHelp': 'An explicit AI-reply signature is filled by default to recognize bridged owner messages and avoid treating signed output as human presence. Clear and save it to send without a signature.',
+  'settings.personalSubstituteSignatureHelp': 'Use {{model}}, {{effort}} and {{duration}} for the reply model, reasoning effort and execution time. Missing values show —. Keep a fixed AI label for echo detection. Clear to omit.',
   'settings.personalSubstituteReadOnlyTools': 'Enforce read-only tool mode',
   'settings.personalSubstituteReadOnlyToolsHelp': 'On by default. Allows only audited read-only tools and hard-denies file writes and Bash/shell. Actual enforcement depends on the target Bot’s CLI.',
   'settings.personalSubstituteExternalReadOnlyHelp': 'External or unknown chats additionally lose cross-session DMs, internal-document reads, and contact reads, retaining current context plus read-only web and file tools.',

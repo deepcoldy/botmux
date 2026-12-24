@@ -284,6 +284,7 @@ import {
 } from './initial-native-rename.js';
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
+import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
@@ -49671,6 +49672,10 @@ function deliverFinalOutput(
         throw new SubstituteOwnerSendError('turn_policy_unavailable');
       }
       const substituteOwnerTurn = substituteOwnerDecision === 'required';
+      const ownerPolicy = substituteOwnerTurn ? personalReplyPolicy(
+        ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
+        renderSnapshot, msg.durationMs ?? native?.durationMs ?? recoveredDuration,
+      ) : undefined;
       const substituteOwnerTarget = ds.scope === 'thread'
         && ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerQuote === true
         ? { mode: 'quote' as const, rootMessageId: msg.replyTurnId ?? msg.turnId }
@@ -49685,7 +49690,7 @@ function deliverFinalOutput(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           target: substituteOwnerTarget,
-          ownerPolicy: ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
+          ownerPolicy,
           text: prepareLocalAddressContent(safeAssistantText, 'text',
             localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
           clientRequestId: deliveryReplyOptions.uuid,
@@ -49716,7 +49721,7 @@ function deliverFinalOutput(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           target: substituteOwnerTarget,
-          ownerPolicy: ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
+          ownerPolicy,
           text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
             localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
           ...(ownerReplyFile ? { attachments: [{

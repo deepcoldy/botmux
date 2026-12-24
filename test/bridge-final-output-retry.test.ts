@@ -425,6 +425,31 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
   });
 
+  it.each([true, false])('freezes the personal signature across retries (explicit reply model %s)', async explicit => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.2-sol';
+    ds.activeReasoningEffort = 'medium';
+    const policy = { personal: true, ownerSendSignature: 'AI · {{model}} · {{effort}} · {{duration}}' };
+    ds.session.replyTargets = {
+      'turn-1': { updatedAt: new Date().toISOString(), substituteOwnerDelivery: true, substituteOwnerPolicy: policy },
+    };
+    substituteOwnerMocks.send.mockRejectedValueOnce(new Error('transient')).mockResolvedValue({ messageId: 'om_owner' });
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const runtime = explicit ? { replyModel: 'gpt-6.3-astra', replyReasoningEffort: 'high' } : {};
+    deliver(ds, { ...finalOutputMsg(), ...runtime, durationMs: 12000 }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    ds.activeModel = 'next-model';
+    ds.activeReasoningEffort = 'low';
+    await vi.advanceTimersByTimeAsync(5000);
+    const expected = explicit ? 'AI · GPT-6.3 Astra · high · 12s' : 'AI · GPT-6.2 Sol · medium · 12s';
+    expect(substituteOwnerMocks.send.mock.calls.map(([input]) => input.ownerPolicy.ownerSendSignature))
+      .toEqual([expected, expected]);
+    expect(policy.ownerSendSignature).toContain('{{model}}');
+  });
+
   it('applies the local-address outbound policy to substitute owner text', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;

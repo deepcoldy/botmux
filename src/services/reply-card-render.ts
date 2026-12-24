@@ -161,7 +161,7 @@ export function withoutReplyFooterSessionName<T extends ReplyCardPresentation>(p
 }
 
 /** 精简页脚的时长写法：'<1s'，或按 h/m/s 顺序拼接的整数单位。 */
-function compactReplyDuration(ms: number): string {
+export function compactReplyDuration(ms: number): string {
   if (ms > 0 && ms < 1000) return '<1s';
   const total = Math.round(ms / 1000);
   const hours = Math.floor(total / 3600);

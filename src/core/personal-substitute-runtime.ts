@@ -2,6 +2,7 @@ import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarge
 import { readGlobalConfig } from '../global-config.js';
 import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
+import { matchesPersonalSignature } from './personal-substitute-signature.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_OWNER_COMMAND_PREFIXES,
@@ -137,8 +138,7 @@ export function isSignedPersonalSubstituteMessage(
   const signature = normalizeOwnerSendSignature(
     mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
-  return !!signature
-    && (text.trimEnd() === signature || text.trimEnd().endsWith(`\n${signature}`));
+  return matchesPersonalSignature(text, signature);
 }
 
 export interface PersonalSubstitutePrefixMatch {

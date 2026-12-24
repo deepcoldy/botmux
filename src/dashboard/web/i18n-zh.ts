@@ -2918,7 +2918,7 @@ export const zh = {
   'settings.personalSubstituteCustomPrompt': '自定义提示词（可选）',
   'settings.personalSubstituteCustomPromptHelp': '为本人代答回合追加的指令，最多 4000 字；留空表示不追加。',
   'settings.personalSubstituteSignature': 'AI 分身末尾签名（可选）',
-  'settings.personalSubstituteSignatureHelp': '默认填入明确的 AI 回复签名，用于识别桥接回流的本人消息并避免误判为真人在场；清空后保存表示不附加签名。',
+  'settings.personalSubstituteSignatureHelp': '可用 {{model}}（模型）、{{effort}}（思考强度）、{{duration}}（执行耗时）。缺失值显示为 —。建议保留固定的 AI 标识以识别回流消息，清空后不附加签名。',
   'settings.personalSubstituteReadOnlyTools': '强制只读工具模式',
   'settings.personalSubstituteReadOnlyToolsHelp': '默认开启。只允许审核过的只读工具，硬禁文件写入与 Bash/shell；实际支持情况取决于目标 Bot 的 CLI。',
   'settings.personalSubstituteExternalReadOnlyHelp': '外部群或 external 状态未知时会进一步裁掉跨会话私聊、内部文档与通讯录读取，仅保留当前上下文、联网只读和文件只读。',
