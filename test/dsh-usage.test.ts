@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { candidateErrorKind, collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, isAbsentPathError, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
+import { candidateErrorKind, collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, isAbsentPathError, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage, resolvePhysicalRelation } from '../src/services/dsh-usage.js';
 import { buildReplyCardFooter } from '../src/im/lark/md-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 
@@ -315,6 +315,22 @@ describe('DSH usage reader identity and location', () => {
     }
     expect(isAbsentPathError(null)).toBe(false);
     expect(candidateErrorKind(null)).toBe('bound');
+  });
+
+  it('resolves physical identity as same/different without swallowing I/O denial', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-phys-')); paths.push(home);
+    const real = join(home, 'real.log'); writeFileSync(real, 'x');
+    expect(resolvePhysicalRelation(real, real)).toBe('same');
+    expect(resolvePhysicalRelation(real, join(home, 'missing.log'))).toBe('different');
+  });
+
+  it('includes non-directory / DT_UNKNOWN-ish root entries without dropping real project dirs', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-unknown-')); paths.push(home);
+    writeSessionAt(home, '--real--', 'session-unknown', sessionLog(row(1, 1, 11, 1), { id: 'session-unknown', cwd: '/real' }));
+    // A regular file at the root: with no d_type filter it is handed to realpath
+    // and classified absent (ENOTDIR), not allowed to break discovery.
+    writeFileSync(join(home, 'sessions', 'stray-file'), 'not a project dir');
+    expect(readDshUsage('session-unknown', undefined, { DSH_HOME: home })).toMatchObject({ inputTokens: 11 });
   });
 
   it('reads a log under a space-containing cwd using the escaped project key', () => {

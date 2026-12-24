@@ -215,8 +215,25 @@ function canonicalPathForHeader(root: string, header: SessionHeader, nativeId: s
   return join(projectDir, nativeId, LOG_NAME);
 }
 
-function samePhysicalFile(a: string, b: string): boolean {
-  try { return realpathSync(a) === realpathSync(b); } catch { return false; }
+/**
+ * Compare two paths physically. `same` admits a case/symlink alias;
+ * `different` means a genuinely absent/mismatched path; `denied` means a
+ * permission/unknown I/O failure that prevents proving identity (fail closed).
+ */
+export function resolvePhysicalRelation(a: string, b: string): 'same' | 'different' | 'denied' {
+  let ra: string;
+  let rb: string;
+  try {
+    ra = realpathSync(a);
+  } catch (err) {
+    return isAbsentPathError(err) ? 'different' : 'denied';
+  }
+  try {
+    rb = realpathSync(b);
+  } catch (err) {
+    return isAbsentPathError(err) ? 'different' : 'denied';
+  }
+  return ra === rb ? 'same' : 'different';
 }
 
 /** Errno codes that mean the candidate path is absent or unresolvable, not a hidden copy. */
@@ -321,8 +338,10 @@ function scanCandidate(
     const header = readSessionHeader(text);
     if (!header || header.version !== 4 || header.id !== nativeId) return { kind: 'ignored', bytes: st.size };
     const canonical = canonicalPathForHeader(root, header, nativeId);
-    if (expected !== canonical && !samePhysicalFile(expected, canonical)) {
-      return { kind: 'ignored', bytes: st.size }; // header cwd/id do not identify this path
+    if (expected !== canonical) {
+      const relation = resolvePhysicalRelation(expected, canonical);
+      if (relation === 'denied') return { kind: 'bound', bytes: st.size };
+      if (relation !== 'same') return { kind: 'ignored', bytes: st.size };
     }
 
     const usage = foldDshUsage(text);
@@ -355,10 +374,11 @@ function enumerateProjectCandidates(
     // Cannot enumerate project dirs -> uniqueness cannot be proven.
     return { paths: out, truncated: true };
   }
-  // Include directory symlinks too: Dirent.isDirectory() is false for a symlink,
-  // and an alias discovered only via enumeration must reach the realpath/bound
-  // classification instead of being silently skipped.
-  const projectEntries = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink());
+  // Do NOT filter by Dirent d_type: NFS/FUSE may report DT_UNKNOWN, and
+  // isDirectory()/isSymbolicLink() are both false there, which would silently
+  // drop a real project directory. Every entry is handed to scanCandidate's
+  // realpath/open classification; non-directories resolve as absent/ignored.
+  const projectEntries = entries;
   const truncated = projectEntries.length > maxProjectDirs;
   for (const entry of projectEntries.slice(0, maxProjectDirs)) {
     const p = join(root, entry.name, nativeId, LOG_NAME);
