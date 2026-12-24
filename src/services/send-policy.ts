@@ -600,6 +600,10 @@ export interface CrossThreadRouteDecisionArgs {
   sendInto?: string;
   explicitQuote?: string;
   explicitReplyTo?: string;
+  /** Whether this invocation's send path can honor --quote as the reply
+   *  anchor. Voice bubbles bypass the text/card quote path and ignore quote, so
+   *  the early gate must not treat quote as a routing decision there. */
+  quoteRouteSupported?: boolean;
   /** True for non-ordinary / fixed-destination sends (doc-comment, private reply,
    *  scheduled fan-out, remote-runner outbound, duty, managed VC, cross-session). */
   exempt?: boolean;
@@ -677,17 +681,21 @@ export function validateCrossThreadRouteDecision(
     return { ok: true };
   }
 
-  // `--quote` only anchors the reply endpoint in chat-scope sends:
-  // resolveQuoteTarget() returns null unless isChatScope, and thread-scope
-  // targets drop the quote entirely. Counting it in thread scope let a dropped
-  // `--quote` bypass the gate while the message still defaulted to the session
-  // topic (PR #6113 P2). A chat-scope quote that a later target resolution
+  // `--quote` only anchors the reply endpoint in chat-scope sends that go
+  // through the quote-honoring path: resolveQuoteTarget() returns null unless
+  // isChatScope, thread-scope targets drop the quote entirely, and the voice
+  // branch bypasses quote resolution. Counting a quote that cannot route let a
+  // dropped/ignored quote bypass the gate while the message still defaulted to
+  // the session topic (PR #6113 P2). A quote that a later target resolution
   // still drops is caught by validateCrossThreadAnchorLanded.
+  const quoteCounts = args.explicitQuote !== undefined
+    && args.sessionScope === 'chat'
+    && args.quoteRouteSupported !== false;
   const routeDecided = args.toSession
     || args.sendTopLevel
     || !!args.overrideChatId
     || !!args.sendInto
-    || (args.explicitQuote !== undefined && args.sessionScope === 'chat')
+    || quoteCounts
     || args.explicitReplyTo !== undefined;
   if (routeDecided) return { ok: true };
 

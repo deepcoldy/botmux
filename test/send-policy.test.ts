@@ -709,7 +709,7 @@ describe('validateCrossThreadRouteDecision', () => {
     }
   });
 
-  it('counts --quote as a decision only in chat scope (thread scope drops the quote)', () => {
+  it('counts --quote as a decision only in chat scope and when the send path honors quote', () => {
     // Thread-scope sessions never apply resolveQuoteTarget: the quote is dropped
     // and the send stays on the session topic, so it must not bypass the gate.
     expect(validateCrossThreadRouteDecision({
@@ -717,6 +717,14 @@ describe('validateCrossThreadRouteDecision', () => {
     })).toMatchObject({ ok: false });
     expect(validateCrossThreadRouteDecision({
       ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg',
+    })).toEqual({ ok: true });
+    // Voice bubbles bypass the quote path even in chat scope.
+    expect(validateCrossThreadRouteDecision({
+      ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg', quoteRouteSupported: false,
+    })).toMatchObject({ ok: false });
+    // Another explicit route still decides even when quote is unsupported.
+    expect(validateCrossThreadRouteDecision({
+      ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg', quoteRouteSupported: false, sendInto: 'om_x',
     })).toEqual({ ok: true });
   });
 

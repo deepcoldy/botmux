@@ -15215,6 +15215,9 @@ async function cmdSend(
     sendInto,
     explicitQuote,
     explicitReplyTo,
+    // Voice bubbles take their own early branch and never apply --quote; don't
+    // let quote satisfy the destination decision there (PR #6113 P2).
+    quoteRouteSupported: !asVoice,
     exempt: routeGateExempt,
   });
   if (!routeDecision.ok) {

@@ -265,6 +265,19 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.stderr).toContain('--reply-origin');
   }, 40_000);
 
+  it('rejects --voice --quote on a cross-thread turn before synthesis because the voice path ignores quote', () => {
+    // P2 (review 6494675847): the voice branch early-returns before the common
+    // quote/guard path and never applies --quote. The early gate must reject the
+    // quote-only decision before any audio synthesis or provider request.
+    const res = runCapturedSend(
+      ['--voice', '--quote', 'om_foreign_message', '--response-kind', 'final', '--no-mention', 'voice quote route'],
+      { ...sessionWithOrigin(crossChatOrigin), scope: 'chat', chatId: 'oc_test', rootMessageId: 'oc_test' },
+    );
+    expect(res.status, res.stderr).toBe(2);
+    expect(res.requests).toEqual([]);
+    expect(res.stderr).toContain('--reply-origin');
+  }, 40_000);
+
   it('accepts chat-scope explicit --quote as a real cross-chat route and reports the quoted chat in the receipt', () => {
     const origin = crossChatOrigin;
     const chatSession = {
