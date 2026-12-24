@@ -95,8 +95,15 @@ async function main(): Promise<void> {
         result = await request(JSON.stringify({ mode: 'user', ownerDocumentEditOnly: true,
           ownerDocumentEditDocumentId: ownerDocumentEditTarget }));
       } catch (error) {
-        if (error instanceof Error && error.message === 'owner_document_edit_unavailable') result = await request(payload);
-        else throw error;
+        // Native-lark workers cannot use the managed Owner token; that is an
+        // "edit delegation unavailable" condition like the default-off refusal,
+        // so preserve the pre-existing machine-login `--as user` path instead
+        // of failing the whole write before lark-cli is spawned.
+        if (error instanceof Error
+          && (error.message === 'owner_document_edit_unavailable'
+            || error.message === 'owner_document_edit_native_unsupported')) {
+          result = await request(payload);
+        } else throw error;
       }
     } else {
       result = await request(payload);
