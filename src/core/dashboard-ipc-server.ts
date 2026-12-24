@@ -368,6 +368,7 @@ import * as observedBotsStore from '../services/observed-bots-store.js';
 import { getDeploymentIdentity } from '../services/deployment-identity.js';
 import * as grantPrefsStore from '../services/grant-prefs-store.js';
 import { applyExactChatGrantRequest } from '../services/exact-chat-grant.js';
+import { applyGlobalTalkGrantRequest, listGlobalTalkGrants } from '../services/global-talk-grant.js';
 import { applyTopicLeaseRequest } from '../services/topic-lease-store.js';
 import { addAllowedChatGroup, removeAllowedChatGroup } from '../services/grant-store.js';
 import { normalizeGrantDurationOption, normalizeGrantQuotaOption } from '../services/grant-policy.js';
@@ -14493,6 +14494,57 @@ ipcRoute('POST', '/api/grants/chat', async (req, res) => {
   }
   return jsonRes(res, 200, result);
 });
+
+// ─── Global talk grants (all chats for this bot, talk-only) ────────────────
+
+ipcRoute('GET', '/api/grants/global', requireBoundBot(async (_req, res) => {
+  const result = listGlobalTalkGrants(cachedLarkAppId);
+  if (!result.ok) {
+    const { status, ...responseBody } = result;
+    return jsonRes(res, status, responseBody);
+  }
+  return jsonRes(res, 200, result);
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('POST', '/api/grants/global', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{
+    operation?: unknown;
+    receiverLarkAppId?: unknown;
+    subjectOpenIds?: unknown;
+    quota?: unknown;
+    durationMs?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  if (body.receiverLarkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'receiver_mismatch',
+      receiverLarkAppId: cachedLarkAppId,
+    });
+  }
+  const grantExtras: { quota?: number; durationMs?: number } = {};
+  if (Object.prototype.hasOwnProperty.call(body, 'quota')) {
+    const quota = normalizeGrantQuotaOption(body.quota);
+    if (quota === null) return jsonRes(res, 400, { ok: false, error: 'invalid_quota' });
+    if (quota !== undefined) grantExtras.quota = quota;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'durationMs')) {
+    const durationMs = normalizeGrantDurationOption(body.durationMs);
+    if (durationMs === null) return jsonRes(res, 400, { ok: false, error: 'invalid_duration' });
+    if (durationMs !== undefined) grantExtras.durationMs = durationMs;
+  }
+  const result = await applyGlobalTalkGrantRequest({
+    operation: body.operation,
+    receiverLarkAppId: cachedLarkAppId,
+    subjectOpenIds: body.subjectOpenIds,
+    ...grantExtras,
+  });
+  if (!result.ok) {
+    const { status, ...responseBody } = result;
+    return jsonRes(res, status, responseBody);
+  }
+  return jsonRes(res, 200, result);
+}, NOT_BOUND_BODY.okFalse));
 
 // ─── Single-topic mentionless leases ───────────────────────────────────────
 

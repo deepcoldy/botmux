@@ -33,9 +33,11 @@ export function MemberAccessSection(props: {
   const [loadError, setLoadError] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [granted, setGranted] = useState<Set<string>>(() => new Set());
+  const [globalGranted, setGlobalGranted] = useState<Set<string>>(() => new Set());
   const [blocked, setBlocked] = useState<BlockedState>({ raw: [], resolved: [] });
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [scopeOption, setScopeOption] = useState<'chat' | 'global'>('chat');
   const [quotaOption, setQuotaOption] = useState<string>('3');
   const [durationOption, setDurationOption] = useState<string>(String(GRANT_DURATION_OPTIONS[0]));
   const [busy, setBusy] = useState(false);
@@ -53,6 +55,7 @@ export function MemberAccessSection(props: {
     if (!appId) {
       setDisplays(null);
       setGranted(new Set());
+      setGlobalGranted(new Set());
       setBlocked({ raw: [], resolved: [] });
       setSelected(new Set());
       return;
@@ -61,6 +64,7 @@ export function MemberAccessSection(props: {
     setDisplays(null);
     setLoadError(false);
     setGranted(new Set());
+    setGlobalGranted(new Set());
     setBlocked({ raw: [], resolved: [] });
     setSelected(new Set());
     setSearch('');
@@ -75,9 +79,13 @@ export function MemberAccessSection(props: {
         if (seq !== seqRef.current) return;
         setDisplays(memberList);
         setBlocked(blockedState);
-        const active = await readbackGranted(currentAppId, chat.chatId, memberList);
+        const [active, activeGlobal] = await Promise.all([
+          readbackGranted(currentAppId, chat.chatId, memberList),
+          loadGlobalGranted(currentAppId),
+        ]);
         if (seq !== seqRef.current) return;
         setGranted(active);
+        setGlobalGranted(activeGlobal);
       } catch {
         if (seq !== seqRef.current) return;
         setLoadError(true);
@@ -128,6 +136,42 @@ export function MemberAccessSection(props: {
     }
     setBusy(true);
     try {
+      if (scopeOption === 'global') {
+        const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'grant',
+            receiverLarkAppId: appId,
+            subjectOpenIds: ids,
+            quota: quotaOption,
+            durationMs: durationOption,
+          }),
+        });
+        const body = await r.json().catch(() => ({}));
+        if (r.ok && body.ok) {
+          const subjectIds = (body.subjects ?? []).map((s: any) => String(s.subjectOpenId));
+          setGlobalGranted(cur => new Set([...cur, ...subjectIds]));
+          setSelected(new Set());
+          toast(tr('grantAdmin.grantGlobalOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
+          return;
+        }
+        const invalid: string[] = Array.isArray(body.invalidSubjectOpenIds)
+          ? body.invalidSubjectOpenIds.map((id: unknown) => String(id))
+          : [];
+        if (body.error === 'receiver_cannot_be_subject') {
+          unselect(invalid);
+          toast(tr('grantAdmin.selfNotGrantable'), { kind: 'warning' });
+          return;
+        }
+        if (r.status === 404) {
+          toast(tr('grantAdmin.globalDaemonTooOld'), { kind: 'warning' });
+          return;
+        }
+        toast(`${tr('grantAdmin.grantFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
+        return;
+      }
+
       const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/chat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -182,6 +226,37 @@ export function MemberAccessSection(props: {
         return;
       }
       toast(`${tr('grantAdmin.grantFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
+    } catch (err) {
+      toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeRowGlobal(openId: string): Promise<void> {
+    if (disabled || busy) return;
+    setBusy(true);
+    try {
+      const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'revoke',
+          receiverLarkAppId: appId,
+          subjectOpenIds: [openId],
+        }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (r.ok && body.ok) {
+        setGlobalGranted(cur => {
+          const next = new Set(cur);
+          next.delete(openId);
+          return next;
+        });
+        toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
+      } else {
+        toast(`${tr('grantAdmin.revokeGlobalFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
+      }
     } catch (err) {
       toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
     } finally {
@@ -329,11 +404,13 @@ export function MemberAccessSection(props: {
                   member={member}
                   checked={selected.has(member.openId)}
                   granted={granted.has(member.openId)}
+                  globalGranted={globalGranted.has(member.openId)}
                   blocked={blockedSet.has(member.openId)}
                   disabled={disabled || busy}
                   tr={tr}
                   onToggle={toggleMember}
                   onSetBlocked={setRowBlocked}
+                  onRevokeGlobal={revokeRowGlobal}
                 />
               ))}
             </div>
@@ -341,6 +418,18 @@ export function MemberAccessSection(props: {
         })}
 
         <div className="g-member-access-controls">
+          <label>
+            {tr('grantAdmin.scope')}{' '}
+            <select
+              data-action="scope-select"
+              value={scopeOption}
+              disabled={disabled || busy}
+              onChange={ev => setScopeOption(ev.currentTarget.value === 'global' ? 'global' : 'chat')}
+            >
+              <option value="chat">{tr('grantAdmin.scopeChat')}</option>
+              <option value="global">{tr('grantAdmin.scopeGlobal')}</option>
+            </select>
+          </label>
           <label>
             {tr('grantAdmin.quota')}{' '}
             <select
@@ -411,11 +500,13 @@ function MemberRow(props: {
   member: GroupMemberDisplay;
   checked: boolean;
   granted: boolean;
+  globalGranted: boolean;
   blocked: boolean;
   disabled: boolean;
   tr: Tr;
   onToggle(openId: string, checked: boolean): void;
   onSetBlocked(openId: string, block: boolean): void;
+  onRevokeGlobal(openId: string): void;
 }) {
   const { member, tr } = props;
   const isSelf = member.self === true;
@@ -436,9 +527,18 @@ function MemberRow(props: {
         <strong>{member.name || member.openId}</strong>
         {member.name ? <small>({member.openId})</small> : null}
         {isSelf ? <small> · {tr('grantAdmin.selfTag')}</small> : null}
+        {props.globalGranted ? <small className="hint-ok"> · {tr('grantAdmin.globalGrantedTag')}</small> : null}
         {props.granted ? <small className="hint-ok"> · {tr('grantAdmin.grantedTag')}</small> : null}
         {props.blocked ? <small className="hint-warn-inline"> · {tr('blocked.rowBlockedTag')}</small> : null}
       </span>
+      {props.globalGranted ? (
+        <button
+          type="button"
+          data-action="row-revoke-global"
+          disabled={props.disabled}
+          onClick={() => void props.onRevokeGlobal(member.openId)}
+        >{tr('grantAdmin.revokeGlobal')}</button>
+      ) : null}
       {props.blocked ? (
         <button
           type="button"
@@ -496,4 +596,20 @@ async function readbackGranted(
     }
   }
   return active;
+}
+
+async function loadGlobalGranted(appId: string): Promise<Set<string>> {
+  try {
+    const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, { method: 'GET' });
+    if (!r.ok) return new Set();
+    const body = await r.json().catch(() => ({}));
+    if (!body?.ok || !Array.isArray(body.items)) return new Set();
+    return new Set(
+      body.items
+        .map((item: any) => (typeof item?.openId === 'string' ? item.openId : ''))
+        .filter(Boolean),
+    );
+  } catch {
+    return new Set();
+  }
 }
