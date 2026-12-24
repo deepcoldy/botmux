@@ -9,6 +9,7 @@ import { deliverAuthLink } from '../src/core/auth-link-delivery.js';
 import {
   __providerAuthTrackedForTest, __resetProviderAuthForTest, deliverProviderLink, LINK_RESEND_MS, requestProviderAuth, type ProviderAuthDeps,
 } from '../src/core/provider-auth-request.js';
+import { t } from '../src/i18n/index.js';
 import type { MeegoLoginRequest } from '../src/services/meego-auth.js';
 import type { BytedcliLoginStart } from '../src/services/bytedcli-auth.js';
 
@@ -189,6 +190,15 @@ describe('requestProviderAuth — Meego', () => {
     expect(first.message).not.toContain(MEEGO_URL);
     const retry = await ask('meego');
     expect(retry).toMatchObject({ status: 'undeliverable', delivery: 'dm_failed' });
+    expect(deps.deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('content Feishu rejected: the agent is told it is the bot\'s problem, on the retry too', async () => {
+    delivery = 'content_rejected';
+    const message = t('provider_auth.content_rejected', { provider: 'Meego' }, 'zh');
+    for (let i = 0; i < 2; i++) {
+      expect(await ask('meego')).toMatchObject({ status: 'undeliverable', delivery: 'content_rejected', message });
+    }
     expect(deps.deliver).toHaveBeenCalledTimes(1);
   });
 

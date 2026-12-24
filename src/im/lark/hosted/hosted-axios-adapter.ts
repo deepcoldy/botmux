@@ -20,6 +20,7 @@ import {
   type HostedGenerationState,
 } from './hosted-credential.js';
 import { canonicalHostedLarkOpenApiPathname } from './hosted-path.js';
+import type { PlatformOriginFailover } from '../../../platform/origin-failover.js';
 
 export const HOSTED_SYNTHETIC_OAUTH_BASE = 'https://hosted.local-only.invalid';
 export const HOSTED_SYNTHETIC_ASSERTION = 'hosted-local-only-assertion';
@@ -56,6 +57,12 @@ export interface HostedAdapterDeps {
   generationProvider?: HostedGenerationProvider;
   onRecord?: (record: AdapterRequestRecord) => void;
   tokenTerminations?: TokenTermination[];
+  /** Optional same-platform selector; absent means the legacy fixed-origin path. */
+  originFailover?: PlatformOriginFailover;
+  /** Refresh durable companions only after a transport failure (not on success hot paths). */
+  originFailoverProvider?: () => PlatformOriginFailover | undefined;
+  /** Test seam for transport outcomes; production retains Axios's Node adapter. */
+  httpAdapter?: AxiosAdapter;
 }
 
 let adapterSequence = 0;
@@ -207,10 +214,11 @@ export function getHostedProxyError(reason: unknown): string | undefined {
  * No socket is opened until the token-origin and OpenAPI-path guards pass.
  */
 export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter {
-  const platformUrl = new URL(deps.platformUrl);
-  const defaultHttpAdapter = axios.getAdapter('http');
+  const platformUrl = new URL(deps.platformUrl).origin;
+  const defaultHttpAdapter = deps.httpAdapter ?? axios.getAdapter('http');
   let opaqueToken: string | undefined;
   let opaqueCredentialHash: string | undefined;
+  let originFailover = deps.originFailover;
 
   const credentialSnapshot = async (): Promise<{
     credential: HostedCredential;
@@ -275,6 +283,8 @@ export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter 
     }
 
     assertOpenApiPath(parsed);
+    await originFailover?.waitForSettled();
+    const requestOrigin = originFailover?.activeOrigin() ?? platformUrl;
 
     const { credential, generation, hostedBotId } = await credentialSnapshot();
     for (const key of Object.keys(headers)) {
@@ -300,7 +310,7 @@ export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter 
     }
 
     const edgePath = `/v1/machine/hosted-bots/${encodeURIComponent(deps.appId)}/lark-proxy${parsed.pathname}${parsed.search}`;
-    const edgeUrl = new URL(edgePath, platformUrl);
+    const edgeUrl = new URL(edgePath, requestOrigin);
     deps.onRecord?.({
       id,
       kind: 'edge',
@@ -327,11 +337,24 @@ export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter 
     delete config.auth;
     config.maxRedirects = 0;
     try {
-      return await defaultHttpAdapter(config);
+      const response = await defaultHttpAdapter(config);
+      originFailover?.noteSuccess(requestOrigin);
+      return response;
     } catch (reason) {
       const proxyError = getHostedProxyError(reason);
       if (proxyError && reason && typeof reason === 'object') {
         (reason as any).hostedProxyError = proxyError;
+      }
+      if ((reason as { response?: unknown } | null)?.response !== undefined) {
+        // Every HTTP result (including 401/403/4xx/5xx) proves transport health.
+        originFailover?.noteSuccess(requestOrigin);
+      } else {
+        // Do not replay the request: streamed/non-idempotent bodies may already
+        // have been consumed. The next SDK call uses a verified new origin.
+        // A registered ACK may have learned the pair after this client was built;
+        // refresh only on this cold/error path, never on successful API calls.
+        if (deps.originFailoverProvider) originFailover = deps.originFailoverProvider();
+        await originFailover?.noteTransportError(reason, requestOrigin);
       }
       throw reason;
     }

@@ -1201,6 +1201,7 @@ import {
 } from './core/legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery, scheduleLegacyTMatesRetirementRetry } from './core/legacy-tmates-delivery.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
+import { ExistingAppServerAdoptRequiredError } from './core/existing-app-server.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
   type XpiSessionStoreBusyRetryEvent,
@@ -32175,11 +32176,16 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
   if (err instanceof MissingWorkingDirError) throw err;
   const cliSelectionRejected = err instanceof Error && err.message.startsWith('CLI selection rejected:');
   const xpiQueueFull = err instanceof XpiSharedCwdQueueFullError;
+  const adoptRequiredError = err instanceof ExistingAppServerAdoptRequiredError ? err : undefined;
   const notice = err instanceof EntryAgentConfigError ? err.message : cliSelectionRejected
     ? `⚠️ ${err.message}\n\n可直接发给当前 agent：\n请帮我修复 botmux 的 CLI 选择配置：检查当前 bot 的 env、Riff 和 codexRpcInput 设置，移除与会话级 /cli <cliId> 选择冲突的配置；不要修改代码，完成后告诉我具体改了什么。`
     : xpiQueueFull
       ? tr('daemon.xpi_shared_cwd_queue_full', undefined, localeForBot(ctx.larkAppId))
-      : tr(noticeKey, undefined, localeForBot(ctx.larkAppId));
+      : adoptRequiredError
+        ? tr('daemon.existing_app_server_adopt_required', {
+          target: adoptRequiredError.target === 'antigravity' ? 'Antigravity' : 'Codex App',
+        }, localeForBot(ctx.larkAppId))
+        : tr(noticeKey, undefined, localeForBot(ctx.larkAppId));
   try {
     await sessionReply(
       replyAnchor,
@@ -46825,6 +46831,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     workerThreadRoot?: string;
     requesterOpenId?: string;
     requesterIsOwner?: boolean;
+    documentEdit?: { documentId: string; operations?: readonly string[] };
   }): Promise<SignedOwnerReadDelegation | undefined> {
     const policy = readGlobalConfig().ownerReadDelegation;
     if (!ownerReadDelegationEnabledForWorker(policy, input.workerAppId)) return;
@@ -46845,6 +46852,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
       requesterOpenId: input.requesterOpenId,
       routerOwnerOpenId,
+      ...(input.documentEdit ? { documentEdit: input.documentEdit } : {}),
       resolveUnionId: (appId, openId) => resolveUnionIdFromOpenId(appId, openId),
     });
   }

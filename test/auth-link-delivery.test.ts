@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
+import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { t } from '../src/i18n/index.js';
+import { logger } from '../src/utils/logger.js';
 
 const LINK = 'https://accounts.example/device/verify?user_code=ABCD';
 
@@ -141,6 +143,89 @@ describe('deliverAuthLink: person outside the bot availability (230013)', () => 
     expect(relayViaPlatform).not.toHaveBeenCalled();
     expect(notifyAdmins).not.toHaveBeenCalled();
     expect(h.inPlace).toEqual([t('auth_link.dm_failed', { command: '/login meego' }, 'zh')]);
+  });
+});
+
+describe('deliverAuthLink: Feishu rejects what the bot sent', () => {
+  // The real refusal of an authorization card whose input exceeded the length cap.
+  const rejectedCard = () => new LarkApiError(
+    `Failed to send user message: Failed to create card content, ErrCode: 11310; max_length exceed the default maximum 1000 ${LINK} (code: 230099)`, 230099);
+  const refusedEphemeral = () => new LarkApiError('Failed to send ephemeral card: not a group (code: 18053)', 18053);
+  const run = async (dm: () => Promise<unknown>, card?: () => Promise<unknown>, locale: 'zh' | 'en' = 'zh') => {
+    const h = harness(dm);
+    const outcome = await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale, privateCommand: '/login meego',
+      ...(card ? { sendEphemeral: card } : {}),
+    });
+    expect(h.inPlace).toHaveLength(1);
+    expect(h.inPlace[0]).not.toContain('https://');
+    return { outcome, notice: h.inPlace[0]! };
+  };
+  const fail = (error: () => unknown) => async () => { throw error(); };
+  const told = (code: number, locale: 'zh' | 'en' = 'zh') => t('auth_link.content_rejected', { code, command: '/login meego' }, locale);
+
+  it('names the code and the bot admin even when the later private card fails for another reason', async () => {
+    const result = await run(fail(rejectedCard), fail(refusedEphemeral));
+    expect(result).toEqual({ outcome: 'content_rejected', notice: told(230099) });
+    expect(result.notice).toContain('230099');
+    expect(result.notice).toContain('机器人管理员');
+  });
+
+  it('logs the codes that locate the bad field, never the link', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    await run(fail(rejectedCard));
+    expect(warn.mock.calls.map(call => call[0])).toEqual([
+      '[auth-link] Feishu rejected the authorization message: code=230099 ErrCode=11310']);
+    warn.mockRestore();
+  });
+
+  it('also when only the private card was rejected', async () => {
+    expect(await run(fail(() => new Error('socket hang up')), fail(rejectedCard), 'en'))
+      .toEqual({ outcome: 'content_rejected', notice: told(230099, 'en') });
+  });
+
+  it.each([230025, 230028])('covers a message refused for its content (%s), as an HTTP error too', async code => {
+    const http = () => Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code } } });
+    expect(await run(fail(http))).toEqual({ outcome: 'content_rejected', notice: told(code) });
+  });
+
+  it.each([230001, 99991400, 18053, undefined])('does not blame the card or the person for an unproven cause (%s)', async code => {
+    const { outcome, notice } = await run(fail(() => Object.assign(new Error('refused'), { code })));
+    expect(outcome).toBe('dm_failed');
+    expect(notice).toBe(t('auth_link.dm_failed', { command: '/login meego' }, 'zh'));
+  });
+
+  it('does not treat the 230099 + ErrCode 100290 invalid-user-resource subclass as content rejection', async () => {
+    // 230099 is overloaded: an invalid <at> / recipient resource carries 100290.
+    const invalidResource = () => new LarkApiError(
+      'Failed to send user message: invalid user resource, ErrCode: 100290 (code: 230099)', 230099);
+    const axiosShape = () => Object.assign(new Error('Request failed with status code 400'),
+      { response: { status: 400, data: { code: 230099, msg: 'ErrCode: 100290; invalid user resource' } } });
+    for (const error of [invalidResource, axiosShape]) {
+      const result = await run(fail(error));
+      expect(result.outcome).toBe('dm_failed');
+      expect(result.notice).toBe(t('auth_link.dm_failed', { command: '/login meego' }, 'zh'));
+    }
+  });
+
+  it('keeps the first confirmed content code when a later attempt rejects with another content code', async () => {
+    const tooLong = () => new LarkApiError('message content too long (code: 230025)', 230025);
+    const result = await run(fail(rejectedCard), fail(tooLong));
+    expect(result).toEqual({ outcome: 'content_rejected', notice: told(230099) });
+  });
+
+  it('a person outside the availability range is still reported as that', async () => {
+    const h = harness(fail(() => new LarkApiError('no availability (code: 230013)', 230013)));
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', sendEphemeral: fail(rejectedCard),
+      outOfRange: () => ({ botName: '语音bot', notifyAdmins: async () => true }),
+    })).toBe('out_of_range');
+  });
+
+  it.each(['zh', 'en'] as const)('no unexplained failure sends the person to apply for app permission (%s)', locale => {
+    for (const key of ['auth_link.dm_failed', 'auth_link.request_dm_failed_agent', 'provider_auth.undeliverable']) {
+      expect(t(key, { command: '/login', provider: 'Meego' }, locale)).not.toMatch(/申请|apply for/);
+    }
   });
 });
 

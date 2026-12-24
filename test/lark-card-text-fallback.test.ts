@@ -118,6 +118,10 @@ describe('card-text-fallback: error discrimination', () => {
     expect(cardAttemptFailureMayHaveCommitted({ response: { status: 400, data: { code: 230025 } } })).toBe(false);
     expect(cardAttemptFailureMayHaveCommitted({ response: { status: 400, data: { code: 230028 } } })).toBe(false);
     expect(cardAttemptFailureMayHaveCommitted(new LocalAddressOutboundError())).toBe(false);
+    const cleanExpired = Object.assign(new Error('past the edit window'), { name: 'MessageUpdateExpiredError' });
+    expect(cardAttemptFailureMayHaveCommitted(cleanExpired)).toBe(false);
+    markErrorWithPriorUncertainCardAttempt(cleanExpired);
+    expect(cardAttemptFailureMayHaveCommitted(cleanExpired)).toBe(true);
   });
 
   it('rejects HTTP 5xx, 429, 408, 401/403, and network errors even when carrying code 230099 or 230025 (zero-retry gate safe)', async () => {
