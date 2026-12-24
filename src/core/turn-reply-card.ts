@@ -840,6 +840,10 @@ export async function settlePendingTurnReplyTools(
   rl.generation += 1;
   rl.streak = 0;
   rl.backoffUntilMs = 0;
+  // The turn is settling; drop its per-turn backoff state so a long-lived
+  // session does not retain one entry per turn. Any in-flight flush keeps its
+  // own `rl` reference and is invalidated by the generation bump above.
+  toolRateLimits.get(ds)?.delete(key);
 
   const takePending = (): PendingTools | undefined => {
     const pending = pendingTools.get(ds);
