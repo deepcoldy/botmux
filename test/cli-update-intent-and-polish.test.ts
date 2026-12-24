@@ -104,6 +104,10 @@ describe('CLI update restart-intent handoff & source contracts', () => {
     }
   });
 
+  // 源码结构护栏(K4)：三条升级路径（self-replace/install-release、包管理器、本地 checkout）
+  // 分散在 cmdUpgrade/cmdUpgradeLocalDev 闭包里，端到端触发会真实下载/替换安装并重启 fleet，
+  // 无法在单测里行为覆盖；这里机器校验三条路径都握同一把更新锁并写入 update 重启意图，
+  // 守的不变量是「任一路径漏锁会并发写坏全局安装、漏写意图则重启报告丢失版本增量」。
   it('guards cli.ts source contracts: lock + restart intent in all 3 upgrade paths', () => {
     const cliSrc = readFileSync(CLI_PATH, 'utf-8');
 
