@@ -383,4 +383,72 @@ describe('Oncall join callback ACK ordering', () => {
       mocks.bot.config.oncallGroup.enabled = previousEnabled;
     }
   });
+
+  it('does not DM when mark succeeded but the post-mark status read fails', async () => {
+    const previousEnabled = mocks.bot.config.oncallGroup.enabled;
+    mocks.bot.config.oncallGroup.enabled = true;
+    const originalMark = OncallGroupStore.prototype.markCardsRefreshed;
+    const originalGet = OncallGroupStore.prototype.getRequest;
+    let markDone = false;
+    let readFailedOnce = false;
+    const markSpy = vi.spyOn(OncallGroupStore.prototype, 'markCardsRefreshed').mockImplementation(function (this: unknown, ...args: any[]) {
+      markDone = true;
+      return originalMark.apply(this, args);
+    });
+    const getSpy = vi.spyOn(OncallGroupStore.prototype, 'getRequest').mockImplementation(function (this: unknown, ...args: any[]) {
+      // Fail only the read inside refresh's log condition, right after mark lands.
+      if (markDone && !readFailedOnce) {
+        readFailedOnce = true;
+        throw new Error('status read failed');
+      }
+      return originalGet.apply(this, args);
+    });
+
+    try {
+      groups.recordSource(source);
+      groups.claim(source, 'ou_owner', { messageIds: [], cutoffMs: Date.now() - 60_000, forwardMode: 'individual' });
+      groups.finish(source, {
+        status: 'succeeded', openChatId: 'oc_created', inviteLink,
+        forwardMode: 'individual', handoffError: 'restricted_merge',
+      }, groups.getRequest(source)!.attemptId);
+
+      let releasePatch!: () => void;
+      mocks.patch.mockImplementationOnce(async (_app: string, _message: string, card: string) => {
+        await new Promise<void>(resolve => { releasePatch = resolve; });
+        order.push('PATCH');
+        visibleCard = card;
+      });
+
+      const event = {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+        action: { value: { action: 'oncall_group_forward' } },
+      };
+      const call = dispatcher(event, 'app', {
+        handleCardAction: async (data: any, appId: string) => {
+          const result = await handleOncallGroupAction(data, appId);
+          handlerSettled = true;
+          return result;
+        },
+      });
+      await until(() => mocks.patch.mock.calls.length > 0);
+      await vi.advanceTimersByTimeAsync(resolveCardActionAckTimeoutMs(undefined));
+      await expect(call).resolves.toMatchObject({ toast: { type: 'info' } });
+
+      releasePatch();
+      await until(() => handlerSettled);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(visibleCard).toContain('对话含受限消息，无法合并转交');
+      expect(markSpy).toHaveBeenCalled();
+      expect(readFailedOnce).toBe(true);
+      // The post-mark read failure must not strip the PATCH-success outcome.
+      expect(mocks.dm).not.toHaveBeenCalled();
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      markSpy.mockRestore();
+      mocks.bot.config.oncallGroup.enabled = previousEnabled;
+    }
+  });
 });

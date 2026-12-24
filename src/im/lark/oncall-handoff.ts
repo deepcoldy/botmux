@@ -160,16 +160,18 @@ export async function refreshOncallSessionCard(source: OncallGroupSource, option
     throw aggregate;
   }
   if (beforeRefresh && (beforeRefresh.status === 'succeeded' || beforeRefresh.cardRefreshPending)) {
+    // Every exit after the PATCH boundary must carry the outcome: the cards are
+    // already visibly updated, so a failure in mark/read/log bookkeeping must not
+    // make the caller send a duplicate post-ACK DM. Wrap the whole tail, not each
+    // statement, so a later read failure is covered too.
     try {
       groups.markCardsRefreshed(source, beforeRefresh, carriers.map(item => item.messageId));
+      if (beforeRefresh.attemptId && beforeRefresh.cardRefreshPending && groups.getRequest(source)?.cardRefreshPending === false) {
+        logger.info(`[oncall-group] Card refresh settled attempt=${beforeRefresh.attemptId} elapsedMs=${Math.round(performance.now() - started)}`);
+      }
     } catch (error) {
-      // The card PATCHes already landed; propagate the outcome so the caller does
-      // not duplicate-notify, while still surfacing the bookkeeping failure.
       (error as Error & { refreshOutcome?: OncallCardRefreshOutcome }).refreshOutcome = outcome;
       throw error;
-    }
-    if (beforeRefresh.attemptId && beforeRefresh.cardRefreshPending && groups.getRequest(source)?.cardRefreshPending === false) {
-      logger.info(`[oncall-group] Card refresh settled attempt=${beforeRefresh.attemptId} elapsedMs=${Math.round(performance.now() - started)}`);
     }
   }
   return outcome;
