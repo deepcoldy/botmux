@@ -91,7 +91,7 @@ export function CustomizationPreviewPanel(props: {
             >
               <div className="cz-channel-head">
                 <span className={`cz-channel-badge cz-channel-${item.channelKind}`}>{channelBadge(item.channelKind, tr)}</span>
-                <b>{customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.id, item.label, uiLocale)}</b>
+                <b>{customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.label, item.label, uiLocale)}</b>
               </div>
               <div className="cz-channel-meta">{tr('customization.preview.channelMeta', { chars: item.charCount, tokens: item.estTokens, fragments: item.fragmentKeys.length })}</div>
               <pre className={`cz-channel-text${isOpen ? '' : ' cz-channel-text-closed'}`}>{item.text}</pre>

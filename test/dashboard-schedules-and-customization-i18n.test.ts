@@ -13,6 +13,7 @@ import { previewNextScheduleRuns } from '../src/dashboard/web/schedules-helpers.
 import {
   CustomizationPage,
   formatCustomizationRelTime,
+  localizeStages,
 } from '../src/dashboard/web/customization-page.js';
 import {
   FEATURE_LABELS,
@@ -24,8 +25,19 @@ import {
   CUSTOMIZATION_BLOCK_LABEL_EN,
   CUSTOMIZATION_FRAGMENT_LABEL_EN,
   CUSTOMIZATION_GATE_NOTE_EN,
+  CUSTOMIZATION_CHANNEL_TITLE_EN,
+  CUSTOMIZATION_WECOM_STAGE_BLURB_EN,
+  CUSTOMIZATION_SKILL_DESCRIPTION_EN,
+  customizationMetaText,
 } from '../src/dashboard/web/customization-meta-en.js';
 import { PROMPT_FRAGMENTS, BLOCK_META, PROMPT_STAGES } from '../src/skills/prompt-fragments.js';
+import {
+  wecomCustomizationFragments,
+  wecomCustomizationBlocks,
+  wecomCustomizationStages,
+} from '../src/im/wecom/contract/prompt-fragments.js';
+import { BUILTIN_SKILLS } from '../src/skills/definitions.js';
+import { frontmatterDescription } from '../src/skills/injection-mode.js';
 import { FederationIdentityList } from '../src/dashboard/web/federation-page.js';
 import { WorkflowSidebarPage, type WorkflowSidebarFetch } from '../src/dashboard/web/workflow-sidebar-page.js';
 import { ui } from '../src/dashboard/web/ui.js';
@@ -402,26 +414,53 @@ describe('Customization, Federation, and Workflow Sidebar i18n', () => {
 });
 
 describe('Customization catalog metadata localization (real API shape)', () => {
-  it('covers every real stage/block/fragment id with English metadata', () => {
+  it('covers every real Feishu + WeCom stage/block/fragment id with English metadata', () => {
     // The GET /api/customization snapshot serves canonical zh metadata straight
-    // from the catalog; the render-layer EN map must cover every current id or
-    // an English UI silently falls back to Chinese.
+    // from either catalog; the render-layer EN map must cover every current id
+    // or an English UI silently falls back to Chinese.
+    const wecomBlocks = wecomCustomizationBlocks();
+    const allBlocks = { ...BLOCK_META, ...wecomBlocks };
+    const allFragments = [...PROMPT_FRAGMENTS, ...wecomCustomizationFragments()];
+
     for (const stage of PROMPT_STAGES) {
       expect(['new', 'followup', 'send']).toContain(stage.id);
     }
-    for (const [id, meta] of Object.entries(BLOCK_META)) {
+    for (const stage of wecomCustomizationStages()) {
+      expect(CUSTOMIZATION_WECOM_STAGE_BLURB_EN[stage.id], `missing EN wecom blurb ${stage.id}`).toBeTruthy();
+    }
+    for (const [id, meta] of Object.entries(allBlocks)) {
       expect(CUSTOMIZATION_BLOCK_LABEL_EN[id], `missing EN block label ${id}`).toBeTruthy();
       if (meta.hint) {
         expect(CUSTOMIZATION_BLOCK_HINT_EN[id], `missing EN block hint ${id}`).toBeTruthy();
       }
     }
-    for (const frag of PROMPT_FRAGMENTS) {
+    for (const frag of allFragments) {
       expect(CUSTOMIZATION_FRAGMENT_LABEL_EN[frag.key], `missing EN fragment label ${frag.key}`).toBeTruthy();
       if (frag.gateLabel) {
         expect(CUSTOMIZATION_GATE_NOTE_EN[frag.key], `missing EN gate note ${frag.key}`).toBeTruthy();
       }
       // English overrides must not themselves contain CJK.
       expect(CUSTOMIZATION_FRAGMENT_LABEL_EN[frag.key] ?? '').not.toMatch(/[一-鿿]/);
+      if (frag.gateLabel) expect(CUSTOMIZATION_GATE_NOTE_EN[frag.key] ?? '').not.toMatch(/[一-鿿]/);
+    }
+    for (const skill of BUILTIN_SKILLS) {
+      expect(CUSTOMIZATION_SKILL_DESCRIPTION_EN[skill.name], `missing EN skill description ${skill.name}`).toBeTruthy();
+    }
+    // Every canonical channel title emitted by the preview builder must map,
+    // including id-colliding hookMode/CLI variants.
+    for (const zhTitle of [
+      'botmux send · 成功后的终端提示',
+      '--append-system-prompt · 系统规则',
+      'CLI 系统提示参数 · 系统规则',
+      'MojoBackend.decorate · 每轮前置提示',
+      '企业微信网关 · <botmux_task> 可信说明',
+      'UserPromptSubmit Hook · additionalContext（终端不可见）',
+      'PTY · 用户原文与稳定上下文',
+      'PTY · 首轮完整内联输入',
+      'PTY · 本轮完整内联输入',
+    ]) {
+      expect(CUSTOMIZATION_CHANNEL_TITLE_EN[zhTitle], `missing EN channel title ${zhTitle}`).toBeTruthy();
+      expect(CUSTOMIZATION_CHANNEL_TITLE_EN[zhTitle]).not.toMatch(/[一-鿿]/);
     }
   });
 
@@ -494,6 +533,78 @@ describe('Customization catalog metadata localization (real API shape)', () => {
     // header and the preview panel.
     expect(text).toContain('additionalContext (invisible in terminal)');
     expect(text).not.toContain('终端不可见');
+
+    await act(async () => { renderer?.unmount(); });
+    ui.setLocale(originalLocale);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('resolves WeCom catalog, hookMode PTY variants, and skill descriptions to English', () => {
+    const trEn = createDashboardTranslator('en');
+    const zhStages = [{ id: 'new' as const, label: '会话开始', blurb: '企业微信会话的首轮：网关写进 <botmux_task>' }];
+    const feishu = localizeStages(zhStages as any, trEn, 'en', 'feishu');
+    const wecom = localizeStages(zhStages as any, trEn, 'en', 'wecom');
+    expect(feishu[0]!.blurb).toContain('Two paths');
+    expect(wecom[0]!.blurb).toContain('WeCom session');
+    expect(wecom[0]!.blurb).not.toContain('Two paths');
+    // zh UI leaves server metadata untouched.
+    expect(localizeStages(zhStages as any, trEn, 'zh', 'wecom')[0]!.blurb).toBe(zhStages[0]!.blurb);
+    // WeCom-specific stable metadata.
+    expect(customizationMetaText(CUSTOMIZATION_FRAGMENT_LABEL_EN, 'wecom.task.delivery_self_send', '回复方式：模型自己发送', 'en'))
+      .toBe('Reply delivery: model sends it itself');
+    expect(customizationMetaText(CUSTOMIZATION_BLOCK_LABEL_EN, 'wecom_delivery', '<botmux_task> 回复发送方式', 'en'))
+      .toBe('<botmux_task> reply delivery method');
+    expect(CUSTOMIZATION_WECOM_STAGE_BLURB_EN.followup).toContain('WeCom');
+    // id-colliding PTY titles resolve by canonical zh title (hookMode variant).
+    expect(customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, 'PTY · 用户原文与稳定上下文', 'PTY · 用户原文与稳定上下文', 'en'))
+      .toBe('PTY · user text and stable context');
+    expect(customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, 'PTY · 首轮完整内联输入', 'PTY · 首轮完整内联输入', 'en'))
+      .toBe('PTY · first-turn full inline input');
+    expect(customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, 'MojoBackend.decorate · 每轮前置提示', 'MojoBackend.decorate · 每轮前置提示', 'en'))
+      .toContain('per-turn preamble');
+    // zh UI keeps the canonical server string.
+    expect(customizationMetaText(CUSTOMIZATION_FRAGMENT_LABEL_EN, 'wecom.task.channel_group', '通道与受众：群聊', 'zh'))
+      .toBe('通道与受众：群聊');
+    // Real built-in skill descriptions have English overrides keyed by name.
+    const skill = BUILTIN_SKILLS[0]!;
+    const zhDesc = frontmatterDescription(skill.content);
+    expect(zhDesc).toMatch(/[一-鿿]/);
+    expect(customizationMetaText(CUSTOMIZATION_SKILL_DESCRIPTION_EN, skill.name, zhDesc, 'en')).not.toMatch(/[一-鿿]/);
+  });
+
+  it('renders the Built-in Skills tab with English descriptions for real skills', async () => {
+    setTestLocale('en');
+    const skill = BUILTIN_SKILLS.find(s => s.name === 'botmux-send')!;
+    const zhDescription = frontmatterDescription(skill.content);
+    const snapshot = {
+      enabled: true,
+      stages: PROMPT_STAGES.map(s => ({ id: s.id, label: s.label, blurb: s.blurb })),
+      blocks: Object.entries(BLOCK_META).map(([id, meta]) => ({ id, ...meta })),
+      fragments: [],
+      skills: [{ name: skill.name, description: zhDescription, factory: skill.content, override: null, disabled: false }],
+      history: [],
+    };
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const path = String(url);
+      if (path.includes('/api/bots') || path.includes('/api/provider-roster')) return new Response(JSON.stringify({ bots: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as any;
+
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => { renderer = TestRenderer.create(createElement(CustomizationPage)); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    // Open the Built-in Skills tab.
+    const skillsButton = renderer!.root.findAllByType('button')
+      .find(b => collectText(b.props.children).includes('Built-in Skills'));
+    expect(skillsButton).toBeTruthy();
+    await act(async () => { skillsButton!.props.onClick(); });
+    await act(async () => { await Promise.resolve(); });
+
+    const text = collectText(renderer!.toJSON());
+    expect(text).toContain('Send messages, attachments and cards to Feishu');
+    expect(text).not.toContain(zhDescription.slice(0, 12));
 
     await act(async () => { renderer?.unmount(); });
     ui.setLocale(originalLocale);

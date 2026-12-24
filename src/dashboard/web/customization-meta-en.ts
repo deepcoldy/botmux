@@ -34,6 +34,11 @@ export const CUSTOMIZATION_BLOCK_LABEL_EN: Record<string, string> = {
   followup: '<botmux_reminder> per-turn system reminder',
   xpi_replay: 'Replay note after an XPI suggestion is accepted',
   send_feedback: 'Terminal echo after a successful botmux send',
+  wecom_delivery: '<botmux_task> reply delivery method',
+  wecom_channel: '<botmux_task> channel and audience',
+  wecom_mention: '<botmux_task> bot-to-bot @mentions',
+  wecom_attachments: '<botmux_task> attachments',
+  wecom_forwarded: '<botmux_task> forwarded group-chat record',
 };
 
 export const CUSTOMIZATION_BLOCK_HINT_EN: Record<string, string> = {
@@ -51,6 +56,11 @@ export const CUSTOMIZATION_BLOCK_HINT_EN: Record<string, string> = {
   whiteboard_block: 'Injected on the first turn and every later turn for sessions bound to a whiteboard',
   whiteboard_hints: 'Injected with the first-turn routing hint when whiteboard is on; one each for Shell/system prompt × send/transcript',
   followup: 'One per new message, chosen by delivery channel and mode',
+  wecom_delivery: 'Written into the task block by the WeCom gateway each turn; rendered in Chinese by design',
+  wecom_channel: 'One per turn, chosen between direct and group chat; rendered in Chinese by design',
+  wecom_mention: 'Only in group chats when a mentionable same-machine bot exists locally or the task was relayed by one; rendered in Chinese by design',
+  wecom_attachments: 'Present only when the message has images or files, followed by the gateway-generated attachment list; rendered in Chinese by design',
+  wecom_forwarded: 'Present only when a channel post contains merged-forward chat records; rendered in Chinese by design',
 };
 
 export const CUSTOMIZATION_FRAGMENT_LABEL_EN: Record<string, string> = {
@@ -134,6 +144,16 @@ export const CUSTOMIZATION_FRAGMENT_LABEL_EN: Record<string, string> = {
   'ai.send.after_success_progress': 'Echo after a progress send (not marked final)',
   'ai.send.after_success_auxiliary': 'Echo after an auxiliary message is sent',
   'ai.send.after_success_unified': 'Unified reply card: progress-updated echo',
+  'wecom.task.delivery_auto': 'Reply delivery: automatic gateway reply',
+  'wecom.task.delivery_self_send': 'Reply delivery: model sends it itself',
+  'wecom.task.channel_private': 'Channel and audience: direct chat',
+  'wecom.task.channel_group': 'Channel and audience: group chat',
+  'wecom.task.mention_peers': 'Bot-to-bot @: mentionable same-machine bots',
+  'wecom.task.mention_relay': 'Bot-to-bot @: mentioned by a same-machine bot',
+  'wecom.task.attachments': 'Attachments: images and files',
+  'wecom.task.forwarded_chat': 'Channel and audience: forwarded group-chat record',
+  'ai.native_gateway.ask_hint': 'Ask hint (native-channel gateway session)',
+  'ai.followup.reminder_native_gateway': 'Per-turn system reminder (native gateway version)',
 };
 
 export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = {
@@ -189,17 +209,53 @@ export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = {
   'ai.followup.reminder_runner_auto': 'For sessions where the dsh official JSON-RPC runner captures and relays the final reply automatically: keep the unrelated-message silence sentinel and drop the mandatory botmux send',
   'xpi.replay.prompt': 'When the initiator confirms an XPI suggestion and the original task is re-executed',
   'ai.send.after_success_unified': 'Only when the turn uses the unified reply card and the send kind is progress',
+  'wecom.task.delivery_auto': 'Present every turn when the final-reply delivery is transcript: the gateway replies automatically',
+  'wecom.task.delivery_self_send': 'Present every turn when the final-reply delivery is send (default except Doubao): the model sends progress and final replies via botmux send',
+  'wecom.task.channel_private': 'Direct-chat message',
+  'wecom.task.channel_group': 'Group-chat message; replies go back to the group',
+  'wecom.task.mention_peers': 'When the group has mentionable same-machine bots locally; the gateway writes their names up front',
+  'wecom.task.mention_relay': 'When a same-machine bot @-mentions this bot in the group and relays the task; the gateway writes who @-mentioned it up front',
+  'wecom.task.attachments': 'When the message has images or files (direct send, or inline/mixed in a group, or quoted), followed by the attachment list',
+  'wecom.task.forwarded_chat': 'When a channel post contains merged-forward chat records; the body is wrapped in <forwarded_chat_record>',
+  'ai.native_gateway.ask_hint': 'Only for the dedicated core of a native IM channel gateway and when the CLI does not take over asking via a hook: system-prompt CLIs get it in the system prompt, other CLIs in the first-turn prompt',
+  'ai.followup.reminder_native_gateway': 'Only for the dedicated core of a native IM channel gateway: replaces the no-transport session reminder',
 };
 
-/** English titles for the stable preview-channel ids produced by
- *  `src/dashboard/customization-preview.ts` (the canonical titles are zh). */
+/** English titles for the preview channels produced by
+ *  `src/dashboard/customization-preview.ts`. Keyed by the canonical zh title
+ *  because one stable channel id can carry variant titles (`system-prompt`
+ *  differs by CLI, `opening-pty`/`followup-pty` differ by hookMode). */
 export const CUSTOMIZATION_CHANNEL_TITLE_EN: Record<string, string> = {
-  'send-feedback': 'botmux send · terminal echo after success',
-  'wecom-task': 'WeCom gateway · trusted <botmux_task> note',
-  'opening-hook': 'UserPromptSubmit Hook · additionalContext (invisible in terminal)',
-  'opening-pty': 'PTY · first-turn full inline input',
-  'followup-hook': 'UserPromptSubmit Hook · additionalContext (invisible in terminal)',
-  'followup-pty': 'PTY · this-turn full inline input',
+  'botmux send · 成功后的终端提示': 'botmux send · terminal echo after success',
+  '--append-system-prompt · 系统规则': '--append-system-prompt · system rules',
+  'CLI 系统提示参数 · 系统规则': 'CLI system-prompt flag · system rules',
+  'MojoBackend.decorate · 每轮前置提示': 'MojoBackend.decorate · per-turn preamble',
+  '企业微信网关 · <botmux_task> 可信说明': 'WeCom gateway · trusted <botmux_task> note',
+  'UserPromptSubmit Hook · additionalContext（终端不可见）': 'UserPromptSubmit Hook · additionalContext (invisible in terminal)',
+  'PTY · 用户原文与稳定上下文': 'PTY · user text and stable context',
+  'PTY · 首轮完整内联输入': 'PTY · first-turn full inline input',
+  'PTY · 本轮完整内联输入': 'PTY · this-turn full inline input',
+};
+
+/** WeCom-specific stage blurbs (the stage labels are identical to Feishu). */
+export const CUSTOMIZATION_WECOM_STAGE_BLURB_EN: Record<string, string> = {
+  new: 'First turn of a WeCom session: the note the gateway writes into <botmux_task>, plus the system prompt / first-turn fragments injected by the dedicated core.',
+  followup: 'Each later message in a WeCom session: the per-turn note attached by the gateway, plus core-injected Per-Turn reminders, whiteboard, and more.',
+};
+
+/** English display descriptions for the nine built-in skills. The canonical
+ *  descriptions live in each SKILL.md frontmatter (Chinese) and are served via
+ *  `frontmatterDescription`; the editable body is never translated here. */
+export const CUSTOMIZATION_SKILL_DESCRIPTION_EN: Record<string, string> = {
+  'botmux-chat-rename': 'Rename the current Feishu/Lark group during the conversation. Triggered when the user explicitly asks to rename the group, or when the AI judges the group goal/key phase has clearly changed and the name should sync. Only renames the group of the current session; the renaming bot must be in the group.',
+  'botmux-session-rename': 'Rename the current task/botmux session when the user explicitly asks, or when the task enters a new phase and the existing title is no longer accurate. Changes the botmux/Dashboard session title, not the Feishu group or topic name.',
+  'botmux-schedule': 'Create and manage scheduled reminders in the current Feishu/Lark topic (botmux schedule: add/list/pause/resume/remove). Handles “every day at X”, “every week on X”, “monthly on the Nth”, “in N minutes/hours”, “tomorrow at X”, “remind me”, “recurring”, “reminder”, “crontab”. At due time the daemon resumes per the task’s execution location; regular reports default to group top-level; --until-done follow-ups created in the current topic keep the topic. For remote agents in the cloud use superpowers:schedule; for a loop in the current session use loop.',
+  'botmux-history': 'When the current task lacks context, look back on the current Agent session’s Feishu and available Dashboard records. Topic scope is the current topic; ordinary group chat-scope sessions cover the whole group. Use --scope ambient for group context outside a thread. session-id is inferred inside the CLI.',
+  'botmux-quoted': 'When the prompt starts with `[用户引用了消息 用 botmux quoted om_xxx 查看]`, read the quoted message on demand. Use for any message id (e.g. from botmux history cards/images): fetch full text, download attachments, --raw for the original card JSON.',
+  'botmux-send': 'Send messages, attachments and cards to Feishu, including cross-group sends and @mentions; use --diff after editing a doc to show changes. Raise a hand with --attention when a hard blocker needs a human.',
+  'botmux-bots': 'List collaborator bots (the roster). Defaults to bots in the current Feishu group (capability tags, team role, reliable @-ability); --scope team lists same-team opted-in agents across machines for expertise discovery; create-group --team and bots invite --bot can add them. Use when naming a collaborator, handing off, or when the user asks to “pull a group/bots in”.',
+  'botmux-handoff': 'Hand the current task to another bot on the team for multi-bot relay. Triggered after you finish your part and another bot should take the next step, or the user says “give to X / let X take over / @bot continue / next step”. A single-goal handoff stays in the current topic by default (no new topic); use botmux-bots first to pick the target, then send the structured handoff.',
+  'botmux-orchestrate': 'Long-running multi-bot project orchestration. Only when the task needs multiple bots dividing work + a persistent goal group/multi-topic coordination and progress board + a main bot summarizing and accepting (e.g. parallel coder/reviewer groups). For a bounded DAG that runs once and yields one deliverable use botmux-workflow; handing one next step to one bot must use botmux-handoff in the current topic. Also triggered by explicit botmux orchestrate / goal supervise / dispatch.',
 };
 
 /** Return the English override for `id`, or `zh` when the UI is not English

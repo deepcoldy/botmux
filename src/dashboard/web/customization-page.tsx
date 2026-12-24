@@ -14,6 +14,8 @@ import {
   CUSTOMIZATION_FRAGMENT_LABEL_EN,
   CUSTOMIZATION_GATE_NOTE_EN,
   CUSTOMIZATION_CHANNEL_TITLE_EN,
+  CUSTOMIZATION_WECOM_STAGE_BLURB_EN,
+  CUSTOMIZATION_SKILL_DESCRIPTION_EN,
   customizationMetaText,
 } from './customization-meta-en.js';
 import {
@@ -91,13 +93,18 @@ const STAGE_I18N_KEYS: Record<StageId, { label: string; blurb: string }> = {
 
 /** The API serves canonical zh stage metadata; re-localize by stable id only
  *  for the English UI so the normal (non-fallback) path is translated while zh
- *  keeps the server values verbatim (and any test/custom metadata). Unknown ids
- *  pass through. */
-function localizeStages(stages: StageMeta[], tr: ReturnType<typeof useT>, uiLocale: string): StageMeta[] {
+ *  keeps the server values verbatim (and any test/custom metadata). WeCom stage
+ *  blurbs differ from Feishu and are translated per scope. Unknown ids pass
+ *  through. */
+export function localizeStages(stages: StageMeta[], tr: ReturnType<typeof useT>, uiLocale: string, scope: Scope): StageMeta[] {
   if (uiLocale !== 'en') return stages;
   return stages.map((s) => {
     const keys = STAGE_I18N_KEYS[s.id];
-    return keys ? { ...s, label: tr(keys.label), blurb: tr(keys.blurb) } : s;
+    if (!keys) return s;
+    const blurb = scope === 'wecom'
+      ? (CUSTOMIZATION_WECOM_STAGE_BLURB_EN[s.id] ?? tr(keys.blurb))
+      : tr(keys.blurb);
+    return { ...s, label: tr(keys.label), blurb };
   });
 }
 
@@ -471,6 +478,8 @@ function SkillRowView(props: {
 }) {
   const { skill, onDirtyChange } = props;
   const tr = useT();
+  const uiLocale = useDashboardLocale();
+  const skillDescription = customizationMetaText(CUSTOMIZATION_SKILL_DESCRIPTION_EN, skill.name, skill.description, uiLocale);
   const savedValue = skill.override ?? skill.factory;
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(savedValue);
@@ -506,7 +515,7 @@ function SkillRowView(props: {
       <div className="cz-skill-head" onClick={() => setOpen(o => !o)}>
         <span className={`cz-caret${open ? ' cz-caret-open' : ''}`}>▶</span>
         <code className="cz-skill-name">{skill.name}</code>
-        <span className="cz-skill-desc">{skill.description}</span>
+        <span className="cz-skill-desc">{skillDescription}</span>
         <span className="cz-skill-badges">
           {skill.disabled ? <span className="cz-chip cz-chip-off">{tr('customization.skill.disabled')}</span>
             : skill.override !== null ? <span className="cz-chip cz-chip-mod">{tr('customization.skill.modified')}</span>
@@ -833,7 +842,7 @@ function ScopedCustomization(props: {
     } catch (e: any) { onError(e?.message ?? tr('customization.error.operationFailed')); }
   };
 
-  const stages = data?.stages?.length ? localizeStages(data.stages, tr, uiLocale) : fallbackStages(tr);
+  const stages = data?.stages?.length ? localizeStages(data.stages, tr, uiLocale, scope) : fallbackStages(tr);
   const blockMeta = useMemo(() => new Map((data?.blocks ?? []).map(b => [b.id, b])), [data]);
   const stageLabel = useMemo(() => new Map(stages.map(s => [s.id, s.label])), [stages]);
 
@@ -997,7 +1006,7 @@ function ScopedCustomization(props: {
   const activeChannelGroups: Array<{ id: string; label: string; kind: 'system-prompt' | 'hook-additional-context' | 'pty-inline' | 'terminal-echo'; fragments: Fragment[] }> = currentPreview
     ? currentPreview.channels.map(item => ({
       id: item.id,
-      label: customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.id, item.label, uiLocale),
+      label: customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.label, item.label, uiLocale),
       kind: item.channelKind,
       fragments: item.fragmentKeys.map(key => fragmentByKey.get(key)).filter((fragment): fragment is Fragment => !!fragment),
     })).filter(group => group.fragments.length > 0)
