@@ -691,6 +691,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
             const owned = findCodexRolloutSetByPid(cliPid);
             if (owned?.has(sid.toLowerCase())) return true;
             if (!hookedSessionId) return !owned?.size;
+            // This session's declarations tell, however old: a retry finds them there.
             if (owned?.size) return declaredSession(sid) === hookedSessionId;
             // Unmarked text says nothing about whose line this is, but a CLI with a
             // conversation of its own cannot have started one before its launch.
@@ -713,7 +714,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
             if (!sid) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
             if (owned?.has(sid.toLowerCase())) return true;
-            // With other rollouts open, only an accepted declaration of this write gets here.
+            // With other rollouts open, acceptSid has already asked for the declarations.
             return (hookedSessionId ? declaredSession(sid) === hookedSessionId : correlated && !owned?.size)
               && bindCodexSessionFromCorrelatedInput(pty, cliPid, sid);
           }
