@@ -5585,7 +5585,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       cliId: entryCliId,
       model,
       backendType: normalizeBackendType(entry.backendType),
-      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5897,7 +5899,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
       backendType: normalizeBackendType(entry.backendType),
-      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),

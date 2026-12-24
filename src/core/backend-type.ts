@@ -16,6 +16,7 @@ export function resetLegacyBackendWarningForTests(): void {
 
 export function warnLegacyPtyBackendOnce(): void {
   if (legacyPtyWarningEmitted) return;
+  if (logger.isSilent() && !logger.isDebug()) return;
   legacyPtyWarningEmitted = true;
   logger.warn("[backend] backendType/BACKEND_TYPE=pty 已移除，本次已自动映射为 hc（herdr-core）；请更新配置，不要再使用 pty");
 }
