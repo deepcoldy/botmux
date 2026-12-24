@@ -11,6 +11,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
+import { personDirectoryRoot } from './person-directory.js';
 
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{4,128}$/;
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{4,128}$/;
@@ -55,11 +56,19 @@ function sanitizeDisplayName(raw: unknown): string {
 
 /** Create a read-only local caller resolver with mtime-validated disk caches so
  *  long-running Dashboard processes observe newly learned names automatically. */
-export function createLocalUsageCallerResolver(options: { dataDir?: string } = {}): UsageCallerResolver {
+export function createLocalUsageCallerResolver(options: {
+  /** Root for per-app `identities-<appId>.json` caches. Defaults to config data dir. */
+  dataDir?: string;
+  /** Person-directory root. Must match `recordPerson()`'s writer root; defaults
+   *  to the home-derived host-wide root, NOT `config.session.dataDir`, because
+   *  the writer ignores a redirected `SESSION_DATA_DIR`. */
+  personDir?: string;
+} = {}): UsageCallerResolver {
   const identityCache = new Map<string, CachedIdentityFile>();
   let personDirCache: CachedPersonDir | null = null;
 
   const dataDir = () => options.dataDir ?? config.session.dataDir;
+  const personDirectory = () => options.personDir ?? personDirectoryRoot();
 
   function loadIdentityFile(appId: string): Map<string, CachedIdentityEntry> {
     if (!APP_ID_RE.test(appId)) return new Map();
@@ -98,7 +107,7 @@ export function createLocalUsageCallerResolver(options: { dataDir?: string } = {
   }
 
   function loadPersonDirectory(): CachedPersonDir {
-    const dir = join(dataDir(), 'person-directory');
+    const dir = personDirectory();
     let dirMtimeMs = -1;
     try {
       if (existsSync(dir)) dirMtimeMs = statSync(dir).mtimeMs;

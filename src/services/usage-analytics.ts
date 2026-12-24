@@ -372,6 +372,12 @@ export async function queryUsageLedger(
   const botOptions = new Set<string>(), cliOptions = new Set<string>();
   const providerOptions = new Set<string>(), modelOptions = new Set<string>();
   const callerOptions = new Map<string, string>();
+  // Identity resolution hits the filesystem (stat per identity/person file) and
+  // a single caller can appear in hundreds of thousands of ledger records. Memoize
+  // per query on the normalized (bot, openId) pair so repeated records resolve
+  // once; negative results are cached too. Cross-query freshness stays with the
+  // resolver's mtime caches.
+  const resolvedCallerCache = new Map<string, ResolvedUsageCaller>();
   const seen = new Set<string>();
   let bytes = 0, lines = 0, first: number | null = null, last: number | null = null;
   const deadline = Date.now() + 15000;
@@ -403,7 +409,12 @@ export async function queryUsageLedger(
         seen.add(key);
         if (delta.bot) botOptions.add(delta.bot);
         if (delta.cliId) cliOptions.add(delta.cliId);
-        const resolvedCaller = resolveCaller(delta.bot, delta.callerOpenId);
+        const callerCacheKey = `${delta.bot}\0${delta.callerOpenId}`;
+        let resolvedCaller = resolvedCallerCache.get(callerCacheKey);
+        if (!resolvedCaller) {
+          resolvedCaller = resolveCaller(delta.bot, delta.callerOpenId);
+          resolvedCallerCache.set(callerCacheKey, resolvedCaller);
+        }
         if (resolvedCaller.id) {
           const prevName = callerOptions.get(resolvedCaller.id);
           if (prevName === undefined || (!prevName && resolvedCaller.name)) {

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleUsageAnalyticsApi } from '../src/dashboard/usage-analytics-api.js';
 import { queryUsageLedger, validateUsageQuery } from '../src/services/usage-analytics.js';
 import { createLocalUsageCallerResolver } from '../src/services/usage-caller-resolver.js';
+import { recordPerson } from '../src/services/person-directory.js';
 
 let root: string;
 let ledgerDir: string;
@@ -61,7 +62,7 @@ describe('usage caller resolver and cross-bot clustering', () => {
       { openId: 'ou_alice_b', name: 'Alice Latest', updatedAt: 200 },
     ]));
 
-    const resolve = createLocalUsageCallerResolver({ dataDir });
+    const resolve = createLocalUsageCallerResolver({ dataDir, personDir: join(dataDir, 'person-directory') });
     expect(resolve('cli_bot_a', 'ou_alice_a')).toEqual({ id: 'on_alice', name: 'Alice Latest', openId: 'ou_alice_a' });
     expect(resolve('cli_bot_b', 'ou_alice_b')).toEqual({ id: 'on_alice', name: 'Alice Latest', openId: 'ou_alice_b' });
     expect(resolve('cli_bot_a', 'ou_bob_a')).toEqual({ id: 'ou_bob_a', name: 'Bob', openId: 'ou_bob_a' });
@@ -97,7 +98,7 @@ describe('usage caller resolver and cross-bot clustering', () => {
       record({ recordId: 'u1', sessionId: 'sess-legacy', title: 'Legacy', larkAppId: 'cli_bot_a', inputTokens: 50, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
     ]);
 
-    const resolveCaller = createLocalUsageCallerResolver({ dataDir });
+    const resolveCaller = createLocalUsageCallerResolver({ dataDir, personDir: join(dataDir, 'person-directory') });
     const all = await queryUsageLedger(query, { ledgerDir, resolveCaller });
 
     // Model whitespace was normalized into a single cluster.
@@ -145,5 +146,56 @@ describe('usage caller resolver and cross-bot clustering', () => {
       timeZone: 'Asia/Shanghai',
       caller: 'on_alice',
     });
+  });
+
+  it('clusters through the real recordPerson() root when SESSION_DATA_DIR is redirected', async () => {
+    // recordPerson() writes the host-wide person-directory under home-derived
+    // ~/.botmux/data, independent of SESSION_DATA_DIR. The resolver must read that
+    // same root even when the identity caches live under the redirected data dir.
+    const customData = join(root, 'custom-session-data');
+    mkdirSync(customData, { recursive: true });
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = customData;
+    try {
+      recordPerson('cli_redir_a', 'ou_redir_a', 'on_redir_person');
+      recordPerson('cli_redir_b', 'ou_redir_b', 'on_redir_person');
+      writeFileSync(join(customData, 'identities-cli_redir_a.json'), JSON.stringify([
+        { openId: 'ou_redir_a', name: 'Redirect A', updatedAt: 100 },
+      ]));
+      writeFileSync(join(customData, 'identities-cli_redir_b.json'), JSON.stringify([
+        { openId: 'ou_redir_b', name: 'Redirect B', updatedAt: 200 },
+      ]));
+
+      const resolve = createLocalUsageCallerResolver();
+      expect(resolve('cli_redir_a', 'ou_redir_a').id).toBe('on_redir_person');
+      expect(resolve('cli_redir_b', 'ou_redir_b').id).toBe('on_redir_person');
+      expect(resolve('cli_redir_b', 'ou_redir_b').name).toBe('Redirect B');
+
+      writeLedger('2026-11-10', [
+        record({ recordId: 'ra1', larkAppId: 'cli_redir_a', callerOpenId: 'ou_redir_a', inputTokens: 10, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+        record({ recordId: 'rb1', larkAppId: 'cli_redir_b', callerOpenId: 'ou_redir_b', inputTokens: 20, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, ts: '2026-11-10T10:05:00Z' }),
+      ]);
+      const report = await queryUsageLedger(query, { ledgerDir, resolveCaller: resolve });
+      expect(report.callers?.map(c => c.id)).toEqual(['on_redir_person']);
+      expect(report.callers?.[0]?.totalTokens).toBe(30);
+    } finally {
+      process.env.SESSION_DATA_DIR = prevDataDir;
+    }
+  });
+
+  it('resolves each normalized (bot, openId) pair once per query despite repeated records', async () => {
+    const resolveCaller = vi.fn((bot: string, openId: string) => ({ id: openId, name: '', openId }));
+    writeLedger('2026-11-10', Array.from({ length: 2000 }, (_, i) => record({
+      recordId: `repeat-${i}`,
+      callerOpenId: 'ou_repeat_caller',
+      inputTokens: 1,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreateTokens: 0,
+    })));
+    const report = await queryUsageLedger(query, { ledgerDir, resolveCaller });
+    expect(report.summary.records).toBe(2000);
+    expect(resolveCaller).toHaveBeenCalledTimes(1);
+    expect(resolveCaller).toHaveBeenCalledWith('cli_bot_a', 'ou_repeat_caller');
   });
 });
