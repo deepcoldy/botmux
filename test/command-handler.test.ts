@@ -285,7 +285,7 @@ vi.mock('../src/services/schedule-store.js', () => ({
 }));
 
 vi.mock('../src/core/scheduler.js', () => ({
-  getRuntimeTasks: vi.fn(() => []),
+  getRuntimeTasksStrict: vi.fn(() => []),
   resolveTaskExecutionPosition: vi.fn(task => task.executionPosition),
   removeTask: vi.fn(),
   enableTask: vi.fn(),
@@ -5822,7 +5822,9 @@ describe('handleCommand', () => {
 
     it('lists only this bot’s shared connections in an unbound owner DM, linking to the exact scheduled topic', async () => {
       const deps = makeDeps();
-      const live = share('live');
+      const live = share('live', { larkThreadId: 'omt_old' });
+      vi.mocked(getMessageThreadId).mockImplementationOnce(async (_app, root) => root === 'om_live' ? 'omt_live' : null)
+        .mockImplementationOnce(async (_app, root) => root === 'om_live' ? 'omt_live' : null);
       deps.activeSessions.set('group', makeDaemonSession({ session: live }));
       deps.activeSessions.set('normal', makeDaemonSession({ session: makeSession({ sessionId: 'normal' }) }));
       deps.activeSessions.set('another', makeDaemonSession({ larkAppId: 'other', session: share('foreign') }));
@@ -5830,7 +5832,7 @@ describe('handleCommand', () => {
         live, share('disk-only'), share('closed', { status: 'closed' }), share('other', { larkAppId: 'other' }),
         share('normal'), makeSession({ sessionId: 'local', larkAppId: LARK_APP_ID }),
       ]);
-      vi.mocked(scheduler.getRuntimeTasks).mockReturnValueOnce([
+      vi.mocked(scheduler.getRuntimeTasksStrict).mockReturnValueOnce([
         { enabled: true, chatId: CHAT_ID, rootMessageId: 'om_live', executionPosition: 'topic' },
         { enabled: false, chatId: CHAT_ID, rootMessageId: 'om_disk-only', executionPosition: 'topic' },
         { enabled: true, chatId: CHAT_ID, rootMessageId: 'om_disk-only', executionPosition: 'new-topic' },
@@ -5857,7 +5859,8 @@ describe('handleCommand', () => {
       expect(new URL(active.extra.multi_url.url).searchParams.get('open_thread_id')).toBe('omt_live');
       expect(active.extra.value).toBeUndefined();
       expect(body).not.toContain('/test.sock');
-      expect(getMessageThreadId).not.toHaveBeenCalled();
+      expect(getMessageThreadId).toHaveBeenCalledWith(LARK_APP_ID, 'om_live');
+      expect(body).not.toContain('omt_old');
       expect(closeSession).not.toHaveBeenCalled();
       expect(sessionStore.updateSession).not.toHaveBeenCalled();
       expect(deps.activeSessions.size).toBe(3);
@@ -5892,7 +5895,7 @@ describe('handleCommand', () => {
           t('cmd.connections.primary_unsupported', undefined, 'zh'),
         ]);
         expect(sessionStore.listSessionsStrict).not.toHaveBeenCalled();
-        expect(scheduler.getRuntimeTasks).not.toHaveBeenCalled();
+        expect(scheduler.getRuntimeTasksStrict).not.toHaveBeenCalled();
       } finally {
         vi.unstubAllEnvs();
       }
@@ -5914,6 +5917,42 @@ describe('handleCommand', () => {
       expect(JSON.stringify(card)).not.toContain('/detach');
       expect(getMessageThreadId).not.toHaveBeenCalled();
       expect(closeSession).not.toHaveBeenCalled();
+    });
+
+    it.each(['rejected', 'empty', 'invalid'])('never uses the old topic after a relay if lookup is %s', async failure => {
+      const deps = makeDeps();
+      deps.activeSessions.set('moved', makeDaemonSession({
+        session: share('moved', { rootMessageId: 'om_new', larkThreadId: 'omt_old' }),
+      }));
+      if (failure === 'rejected') vi.mocked(getMessageThreadId).mockRejectedValueOnce(new Error('offline'));
+      else vi.mocked(getMessageThreadId).mockResolvedValueOnce(failure === 'empty' ? null : 'om_invalid');
+      await invoke(deps);
+      expect(getMessageThreadId).toHaveBeenCalledWith(LARK_APP_ID, 'om_new');
+      const body = vi.mocked(deps.sessionReply).mock.calls[0][1];
+      expect(body).not.toContain('omt_old');
+      const link = new URL(JSON.parse(body).elements[0].extra.multi_url.url);
+      expect(link.pathname).toBe('/client/chat/open');
+      expect(link.searchParams.get('openChatId')).toBe(CHAT_ID);
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+    });
+
+    it('warns on every page and keeps connection links when the schedule inventory is unreadable', async () => {
+      const deps = makeDeps();
+      vi.mocked(sessionStore.listSessionsStrict).mockReturnValueOnce(
+        Array.from({ length: 9 }, (_, i) => share('row' + i, { scope: 'chat', chatType: 'p2p' })),
+      );
+      vi.mocked(scheduler.getRuntimeTasksStrict).mockImplementationOnce(() => { throw new Error('private-path'); });
+      await invoke(deps);
+      const cards = vi.mocked(deps.sessionReply).mock.calls.map(([, body]) => body);
+      expect(cards).toHaveLength(2);
+      for (const card of cards) {
+        expect(card).toContain(t('cmd.connections.schedule_unknown', undefined, 'zh'));
+        expect(card).toContain(t('cmd.connections.unrestored', undefined, 'zh'));
+        expect(card).toContain('/client/chat/open');
+        expect(card).not.toContain('private-path');
+      }
+      expect(closeSession).not.toHaveBeenCalled();
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
     });
 
     it('distinguishes an empty list from a failed inventory read', async () => {

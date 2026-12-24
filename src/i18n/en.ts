@@ -1285,6 +1285,7 @@ export const messages: Record<string, string> = {
   'cmd.connections.group': 'Group chat',
   'cmd.connections.topic': 'Open topic',
   'cmd.connections.chat': 'Open chat',
+  'cmd.connections.schedule_unknown': 'Schedule status is unknown. A connection may still have active schedules.',
   'cmd.connections.scheduled': '⏰ Active schedule',
   'cmd.connections.primary_unsupported': 'This deployment uses primary mode and does not support /connections yet.',
   'cmd.connections.unrestored': 'Not restored, cannot disconnect yet',

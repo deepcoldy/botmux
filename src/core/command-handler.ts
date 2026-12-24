@@ -4951,6 +4951,7 @@ export async function handleCommand(
         try {
           cards = await buildConnectionCards(larkAppId, activeSessions, normalizeBrand(getBot(larkAppId).config.brand), loc);
         } catch {
+          logger.warn('[/connections] failed to load shared connections');
           await replyHere(t('cmd.connections.unavailable', undefined, loc));
           break;
         }

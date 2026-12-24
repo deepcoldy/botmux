@@ -1282,6 +1282,7 @@ export const messages: Record<string, string> = {
   'cmd.connections.group': '群聊',
   'cmd.connections.topic': '打开话题',
   'cmd.connections.chat': '打开聊天',
+  'cmd.connections.schedule_unknown': '定时任务状态未知。没有标记的连接也可能有启用中的任务。',
   'cmd.connections.scheduled': '⏰ 有启用中的定时任务',
   'cmd.connections.primary_unsupported': '当前部署使用 primary 模式，暂不支持 /connections。',
   'cmd.connections.unrestored': '未恢复，暂不可断开',
