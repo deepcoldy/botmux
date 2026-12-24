@@ -176,6 +176,7 @@ import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-host
 import { initialLinkRefSources } from './link-ref-turn.js';
 import { runtimePluginActive } from './runtime-plugin-setting.js';
 import type { LinkRefMode, LinkRefSourceType } from '../services/link-ref-types.js';
+import { keepSessionRules, sessionRulesIn } from '../services/codex-session-rules.js';
 import { removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { fitRelatedTopicsHintToBudget, relatedTopicsHintForSession } from '../services/related-topics-hint.js';
 import { hookEnvelopeFits } from './hook-envelope-budget.js';
@@ -2002,7 +2003,7 @@ const NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES: ReadonlySet<NewTopicBlockKey> = new Se
  *  The fixed declarations go along only when the CLI can get them back after a
  *  compaction (`rulesRestorable`), the whole envelope still fits, and something
  *  is left to submit. They lead the envelope, `<session_id>` last — the shape
- *  sessionRulesIn() reads back. */
+ *  sessionRulesIn() reads back; customized text that breaks it stays visible. */
 export function newTopicHookEnvelope(
   blocks: Array<{ key: NewTopicBlockKey; text: string }>,
   cliId: string | undefined,
@@ -2011,12 +2012,14 @@ export function newTopicHookEnvelope(
   const rules = blocks.filter(block => SESSION_RULE_KEYS.has(block.key));
   if (rules.length > 0 && rulesRestorable()
     && blocks.some(block => !NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES.has(block.key) && block.text.trim())) {
-    const envelope = buildHookEnvelope([
-      ...rules.filter(block => block.key !== 'sessionId'),
-      ...rules.filter(block => block.key === 'sessionId'),
-      ...blocks.filter(block => !SESSION_RULE_KEYS.has(block.key)),
-    ], NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, cliId);
-    if (hookEnvelopeFits(envelope, cliId)) return { keys: NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, envelope };
+    const ordered = [...rules.filter(block => block.key !== 'sessionId'), ...rules.filter(block => block.key === 'sessionId')];
+    const envelope = buildHookEnvelope(
+      [...ordered, ...blocks.filter(block => !SESSION_RULE_KEYS.has(block.key))], NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, cliId,
+    );
+    const readsBack = sessionRulesIn(envelope) === ordered.map(block => block.text).join('\n\n');
+    if (readsBack && hookEnvelopeFits(envelope, cliId)) {
+      return { keys: NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, envelope };
+    }
   }
   return { keys: NEW_TOPIC_ENVELOPE_KEYS, envelope: buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS, cliId) };
 }
@@ -2558,7 +2561,8 @@ export function buildNewTopicCliInput(
       .filter((b) => !envelopeKeys.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, cliId)) {
+    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, cliId)
+      && keepSessionRules(sessionId, sessionRulesIn(hookEnvelope), config.session.dataDir)) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
         : 'written';
@@ -2581,8 +2585,10 @@ export function buildNewTopicCliInput(
     }
     // 首字节 `!`/`/`、同指纹并发轮或超限 → 回退 inline，保留 `<user_message>` 外壳。
   }
-  // 完整 inline 已含全部上下文；同一轮先前构建留下的 sidecar 会叠加注入一份旧的。
+  // 完整 inline 已含全部上下文；同一轮先前构建留下的 sidecar 和先前隐藏首轮存下的
+  // 声明都会叠加注入一份旧的。
   if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
+  keepSessionRules(sessionId, undefined, config.session.dataDir);
   const content = buildNewTopicPrompt(
     userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
     availableBots, followUps, botIdentity, locale, sender, opts,

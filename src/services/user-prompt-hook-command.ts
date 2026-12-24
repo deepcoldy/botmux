@@ -33,16 +33,20 @@ export async function runUserPromptHook(): Promise<void> {
   if (!sessionId) process.exit(0);
 
   let prompt: string | undefined;
+  let rolloutPath: string | undefined;
+  let cwd: string | undefined;
   let nativeWakeTaskIds: string[] | undefined;
   try {
     const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0]
-      & { hook_event_name?: unknown; transcript_path?: unknown } | null;
+      & { hook_event_name?: unknown; transcript_path?: unknown; cwd?: unknown } | null;
+    if (typeof p?.transcript_path === 'string') rolloutPath = p.transcript_path;
+    if (typeof p?.cwd === 'string') cwd = p.cwd;
     // Codex SessionStart(compact): the compaction just dropped the fixed
-    // declarations an earlier hook delivered. Repeat the copy its rollout keeps.
+    // declarations an earlier hook delivered.
     if (p?.hook_event_name === 'SessionStart') {
-      const { readCodexSessionRules } = await import('./codex-session-rules.js');
-      const rules = typeof p.transcript_path === 'string'
-        ? readCodexSessionRules(p.transcript_path) : undefined;
+      const { keptSessionRules, sessionRulesAfterCompaction } = await import('./codex-session-rules.js');
+      const rules = rolloutPath
+        && await sessionRulesAfterCompaction(rolloutPath, sessionId, keptSessionRules(sessionId, resolveBotmuxDataDir()));
       if (rules) return writeAdditionalContext('SessionStart', rules);
       process.exit(0);
     }
@@ -60,6 +64,7 @@ export async function runUserPromptHook(): Promise<void> {
   // A recognized native wake is allowed only by a final 200 from the daemon's
   // native branch. Ordinary prompts never consult this flag and stay fail-open.
   let nativeWakeConfirmed = false;
+  let claimed: string | undefined;
 
   // 经 daemon IPC claim/pop。沙箱内不能直接 unlink read-only 的 sidecar，
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
@@ -138,10 +143,20 @@ export async function runUserPromptHook(): Promise<void> {
       },
     });
     if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;
-    if (envelope && !nativeWakeTaskIds) {
-      return writeAdditionalContext('UserPromptSubmit', envelope);
-    }
+    claimed = envelope;
   } catch { nativeWakeConfirmed = false; }
+  if (!nativeWakeTaskIds) {
+    let context = claimed;
+    try {
+      const { keptSessionRules, withSessionRules } = await import('./codex-session-rules.js');
+      context = await withSessionRules({
+        sessionId, rolloutPath, cwd, prompt, claimed, kept: keptSessionRules(sessionId, resolveBotmuxDataDir()),
+        // Codex names its thread to the commands it runs, never to its own hooks.
+        nested: !!process.env.CODEX_THREAD_ID,
+      });
+    } catch { /* fail open with what was claimed */ }
+    if (context) return writeAdditionalContext('UserPromptSubmit', context);
+  }
   if (nativeWakeTaskIds && !nativeWakeConfirmed) {
     process.stderr.write('Botmux could not check this background wake with its worker.\n');
     process.exit(2);

@@ -4,8 +4,9 @@ import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveSandboxMode, resolveSpawnNetworkShape } from '../adapters/cli/sandbox-mode.js';
-import { hasInstalledPromptHookCached } from '../adapters/hook-installer.js';
+import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { credentialSourceForcesBotHome } from '../services/cli-credential-source.js';
+import { sessionRulesIn } from '../services/codex-session-rules.js';
 import { inlinePromptContext, removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { assistantUserHome, isValidAssistantOpenId } from './assistant-mode.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
@@ -18,9 +19,11 @@ const LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
  * Whether an active live worker on `ds` can receive a replayed turn's
  * `hookEnvelope` via `UserPromptSubmit` hook IPC. Dormant / dead workers fail
  * closed so the caller inlines the envelope instead of writing a sidecar that
- * a reforked/non-hook generation might never claim.
+ * a reforked/non-hook generation might never claim. An envelope holding the fixed
+ * session declarations also needs the hook that restores them after a compaction,
+ * the same condition under which an opening hides them.
  */
-export function canReplayViaLivePromptHook(ds: DaemonSession): boolean {
+export function canReplayViaLivePromptHook(ds: DaemonSession, hookEnvelope: string): boolean {
   if (!ds.worker || ds.worker.killed || ds.worker.connected === false || !ds.initConfig) return false;
   if (ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig.adoptMode === true) return false;
   if (ds.reportedIdentityModel?.loopbackShared === false) return false;
@@ -82,7 +85,8 @@ export function canReplayViaLivePromptHook(ds: DaemonSession): boolean {
   } else {
     effectivePath = base;
   }
-  return hasInstalledPromptHookCached(effectivePath);
+  return sessionRulesIn(hookEnvelope)
+    ? hasInstalledSessionRulesHookCached(effectivePath) : hasInstalledPromptHookCached(effectivePath);
 }
 
 /**
@@ -107,13 +111,13 @@ export function prepareHookEnvelopeForReplay(input: {
   const { ds, content, turnId, hookEnvelope, willUseLiveWorker } = input;
   if (!hookEnvelope) return { content };
   // 信封可能是会话切换 CLI 之前按另一家上限生成的，按现在这个 worker 的 CLI 再判一次。
-  if (willUseLiveWorker && canReplayViaLivePromptHook(ds)
+  if (willUseLiveWorker && canReplayViaLivePromptHook(ds, hookEnvelope)
     && hookEnvelopeFits(hookEnvelope, ds.initConfig?.cliId)
     && writePromptContext(ds.session.sessionId, turnId, content, hookEnvelope, { rejectDuplicate: true }) === 'written') {
     return { content, hookEnvelope };
   }
   // Do not let an earlier build of this turn inject a stale envelope after the
-  // final payload has fallen back to inline. Other turns' duplicates stay put.
+  // final payload has fallen back to inline. Other turns' own context stays put.
   removePromptContextForTurn(ds.session.sessionId, turnId);
   return { content: inlinePromptContext(content, hookEnvelope) };
 }

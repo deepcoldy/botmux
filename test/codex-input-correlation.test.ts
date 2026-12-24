@@ -183,12 +183,14 @@ describe('owned Codex input when rollout fds are unavailable', () => {
 describe('a Codex opening whose declarations travel through the hook', () => {
   const SESSION = 'test-session';
   const rules = (session: string) => `<botmux_routing>规则</botmux_routing>\n\n<session_id>${session}</session_id>`;
-  function rollout(sid: string, declared?: string) {
+  /** `at`: when the declarations were recorded; a hook that runs for this input records them now. */
+  function rollout(sid: string, declared?: string, at: number | undefined = Date.now()) {
     const dir = join(home, 'sessions', '2026', '12', '24');
     mkdirSync(dir, { recursive: true });
     const path = join(dir, `rollout-2026-12-24T10-00-00-${sid}.jsonl`);
     writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: sid } }) + '\n');
     if (declared) appendFileSync(path, JSON.stringify({ type: 'response_item',
+      ...(at === undefined ? {} : { timestamp: new Date(at).toISOString() }),
       payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: rules(declared) }] } }) + '\n');
     return path;
   }
@@ -225,6 +227,64 @@ describe('a Codex opening whose declarations travel through the hook', () => {
     expect(await result?.recheck?.()).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
   });
 
+  it.each([
+    ['an earlier hour', Date.now() - 3_600_000],
+    ['no recorded time', undefined],
+  ])('a resumed conversation still holding another session\'s declarations (%s) counts as submitted', async (_label, at) => {
+    const target = pane(text => history(SID, text));
+    const path = rollout(SID, 'source-session', at);
+    if (at === undefined) writeFileSync(path, readFileSync(path, 'utf8').replace(/"timestamp":"[^"]*",/, ''));
+    const result = await submit(target);
+    // Its hook never ran: executed, but nothing says whose conversation this is.
+    expect(result).toEqual({ submitted: true, unprovenCliSessionId: SID });
+    expect(codexTerminalSessionIsBound(target, SID)).toBe(false);
+  });
+
+  /** Codex's thread ids are UUIDv7: the time first. */
+  const threadCreated = (at: number) => at.toString(16).padStart(12, '0').replace(/(.{8})(.{4})/, '$1-$2-7a11-8339-0208d8c5b4ee');
+  const launched = (...launches: Array<{ resume: boolean; resumeSessionId?: string }>) => {
+    const adapter = createCodexAdapter('/opt/codex');
+    for (const launch of launches) adapter.buildArgs({ sessionId: SESSION, ...launch } as Parameters<typeof adapter.buildArgs>[0]);
+    return (target: PtyHandle, hookedSessionId: string | undefined = SESSION) =>
+      adapter.writeInput(target, '继续', { correlateTranscript: true, hookedSessionId });
+  };
+
+  it.each([
+    ['created before the launch', -3_600_000, undefined],
+    ['declared by another session before this input', 5, 'another-session'],
+  ])('a CLI with a conversation of its own leaves one %s alone', async (_label, created, declared) => {
+    const type = launched({ resume: false });
+    const [other, own] = [threadCreated(Date.now() + created), threadCreated(Date.now() + 10)];
+    const later = pane(text => { history(own, text); rollout(own); });
+    expect(await type(pane(text => { history(other, text); rollout(other, declared, Date.now() - 1_000); })))
+      .toMatchObject({ submitted: false });
+    expect(await type(later)).toEqual({ submitted: true, unprovenCliSessionId: own });
+  });
+
+  it('reads no time out of a thread id that carries none', async () => {
+    const own = threadCreated(Date.now() - 3_600_000).replace('-7a11-', '-4a11-');
+    expect(await launched({ resume: false })(pane(text => { history(own, text); rollout(own); })))
+      .toEqual({ submitted: true, unprovenCliSessionId: own });
+  });
+
+  it('a resumed CLI takes the same line in that old conversation for its own', async () => {
+    const old = threadCreated(Date.now() - 3_600_000);
+    const type = launched({ resume: false }, { resume: true, resumeSessionId: old });
+    expect(await type(pane(text => { history(old, text); rollout(old, 'another-session', Date.now() - 1_000); })))
+      .toEqual({ submitted: true, unprovenCliSessionId: old });
+  });
+
+  it('binds a resumed conversation once this session\'s own declarations are in', async () => {
+    rollout(SID, 'source-session', Date.now() - 3_600_000);
+    const target = pane(text => {
+      history(SID, text);
+      const path = join(home, 'sessions', '2026', '12', '24', `rollout-2026-12-24T10-00-00-${SID}.jsonl`);
+      appendFileSync(path, JSON.stringify({ type: 'response_item', timestamp: new Date().toISOString(),
+        payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: rules(SESSION) }] } }) + '\n');
+    });
+    expect(await submit(target)).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+  });
+
   it('reports the submit without binding when its hook never left the declarations', async () => {
     const target = pane(text => { history(SID, text); rollout(SID); });
     expect(await submit(target)).toEqual({ submitted: true, unprovenCliSessionId: SID });
@@ -233,9 +293,8 @@ describe('a Codex opening whose declarations travel through the hook', () => {
 
   it('confirms the following turn, typed with the marker, in the conversation it declared', async () => {
     rollout(SID, SESSION);
-    const target = pane(text => history(SID, text));
-    expect(await createCodexAdapter().writeInput(target, INPUT, { correlateTranscript: true }))
-      .toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    const type = launched({ resume: false });
+    expect(await type(pane(text => history(SID, text)), '')).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
   });
 
   /** The worker's own later check, for a hook slower than writeInput's wait. */

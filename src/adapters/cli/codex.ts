@@ -183,6 +183,12 @@ function historyMatchResult(match: HistoryMatch, requireOwnership: boolean): { s
   };
 }
 
+/** When Codex created a thread: its ids are UUIDv7, which open with the time in ms. */
+function codexThreadCreatedAt(threadId: string): number | undefined {
+  const hex = threadId.replaceAll('-', '');
+  return /^[0-9a-f]{12}7/i.test(hex) ? Number.parseInt(hex.slice(0, 12), 16) : undefined;
+}
+
 function readCliSessionId(parsed: unknown): string | undefined {
   return parsed && typeof parsed === 'object' && typeof (parsed as any).session_id === 'string'
     ? (parsed as any).session_id
@@ -303,6 +309,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
   const rawBin = pathOverride ?? 'codex';
   let cachedBin: string | undefined;
   let invisiblePromptHookSupported: boolean | undefined;
+  /** When the CLI in this pane was launched into a conversation of its own;
+   *  undefined when it resumed one, or unknown (reattached). */
+  let freshSince: number | undefined;
   const supportsInvisiblePromptHook = (): boolean => {
     if (invisiblePromptHookSupported !== undefined) return invisiblePromptHookSupported;
     const cacheKey = `${rawBin}\0${dataHome()}\0${process.env.PATH ?? ''}`;
@@ -565,6 +574,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // somehow lack a source id (nothing to fork from). Move only -c overrides
       // before the subcommand so a launcher's earlier -c remains active; keep
       // other flags in their original subcommand scope.
+      freshSince = codexSessionId ? undefined : Date.now();
       if (!codexSessionId) return freshArgs;
       onResumeTarget?.(codexSessionId);
       const rootConfigArgs: string[] = [];
@@ -611,6 +621,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // Enter. Receipt checks below are read-only, including after an
       // ambiguous transport result.
       const historyPath = join(dataHome(), 'history.jsonl');
+      const writeStartedAt = Date.now();
       const baseByte = currentFileSize(historyPath);
 
       // Ownership filter for the shared global history.jsonl. An external App
@@ -648,9 +659,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           failureReason: 'Codex CLI generation changed before submission',
         };
       }
-      const declaredSession = (sid: string): string | undefined => {
+      const declaredSession = (sid: string, since?: number): string | undefined => {
         const rollout = findCodexRolloutBySessionId(sid, { codexHome: dataHome() });
-        return rollout && sessionDeclaredInRollout(rollout);
+        return rollout && sessionDeclaredInRollout(rollout, since);
       };
       const acceptSid: HistorySidFilter | undefined = expectedRemoteSid
         ? (sid) => !!sid && sid.toLowerCase() === expectedRemoteSid.toLowerCase()
@@ -659,9 +670,14 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
             if (!sid) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
             if (owned?.size) return owned.has(sid.toLowerCase());
-            // Unmarked text says nothing about whose line this is, but a sibling
-            // that opened with the same words declares itself in its rollout.
-            return !hookedSessionId || (declaredSession(sid) ?? hookedSessionId) === hookedSessionId;
+            if (!hookedSessionId) return true;
+            // Unmarked text says nothing about whose line this is, but a CLI with a
+            // conversation of its own cannot have started one before its launch.
+            if (freshSince !== undefined && (codexThreadCreatedAt(sid) ?? freshSince) < freshSince) return false;
+            // A sibling that sent the same words has its own declarations in its
+            // rollout. Older ones may be what a resumed conversation came with:
+            // rejecting on those would report an executed input as unsent.
+            return (declaredSession(sid, freshSince === undefined ? writeStartedAt : undefined) ?? hookedSessionId) === hookedSessionId;
           }
           : undefined;
       // Positive ownership only: the explicit thread, an owned rollout fd,

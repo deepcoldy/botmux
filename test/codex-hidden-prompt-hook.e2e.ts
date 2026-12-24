@@ -5,7 +5,7 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
@@ -13,13 +13,19 @@ import * as pty from '../src/utils/pty.js';
 import { botmuxShellCommand } from '../src/adapters/hook-command.js';
 import { installHook } from '../src/adapters/hook-installer.js';
 import { hookEnvelopeFits } from '../src/core/hook-envelope-budget.js';
-import { sessionDeclaredInRollout } from '../src/services/codex-session-rules.js';
+import { keepSessionRules, sessionDeclaredInRollout } from '../src/services/codex-session-rules.js';
 import { findCodexRolloutBySessionId } from '../src/services/codex-transcript.js';
 import { discoverRolloutSessions } from '../src/services/resumable-session-discovery.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
 const HIDDEN = '<botmux_steward chat_id="oc_real_probe">hidden-only-steward-marker</botmux_steward>';
 const RAW = 'Please return the local fixture answer.';
+
+function rolloutFiles(sessions: string): string[] {
+  try {
+    return (readdirSync(sessions, { recursive: true, encoding: 'utf8' })).filter(file => file.endsWith('.jsonl')).map(file => join(sessions, file));
+  } catch { return []; }
+}
 
 async function until(predicate: () => boolean, detail: () => string, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -29,7 +35,8 @@ async function until(predicate: () => boolean, detail: () => string, timeoutMs =
   }
 }
 
-async function localProvider(): Promise<{ server: Server; port: number; bodies: any[] }> {
+/** `command`: a shell command the model answers a request with, instead of text. */
+async function localProvider(command: (body: any) => string | undefined = () => undefined): Promise<{ server: Server; port: number; bodies: any[] }> {
   const bodies: any[] = [];
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -41,11 +48,19 @@ async function localProvider(): Promise<{ server: Server; port: number; bodies: 
       return;
     }
     if (req.url !== '/v1/responses') { res.writeHead(404).end(); return; }
-    bodies.push(JSON.parse(raw));
+    const body = JSON.parse(raw);
+    bodies.push(body);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const cmd = command(body);
     const message = { id: 'msg_local', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Local hidden-context answer.', annotations: [] }] };
     const response = { id: 'resp_local', object: 'response', created_at: 1, model: 'hidden-context-test', status: 'completed', output: [message], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
-    const events = [
+    const call = { id: 'fc_local', type: 'function_call', call_id: 'call_local', name: 'exec_command', status: 'completed', arguments: JSON.stringify({ cmd, yield_time_ms: 20_000 }) };
+    const events = cmd ? [
+      { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: call },
+      { type: 'response.output_item.done', output_index: 0, item: call },
+      { type: 'response.completed', response: { ...response, output: [call] } },
+    ] : [
       { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } },
       { type: 'response.output_item.added', output_index: 0, item: { ...message, status: 'in_progress', content: [] } },
       { type: 'response.content_part.added', item_id: message.id, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } },
@@ -277,47 +292,48 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
     }
   }, 60_000);
 
-  it('an opening shows only the user text, reaches the model whole, and its declarations survive /compact', async () => {
+  /** Codex as a botmux session runs it: the real installer and the real hook command, with
+   *  `claim` standing in for the daemon's route. */
+  const botmuxSession = async (
+    sessionId: string, claim: () => string | undefined | Promise<string | undefined>, command?: (body: any) => string | undefined,
+  ) => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-opening-'));
     const codexHome = join(directory, '.codex');
     const workspace = join(directory, 'workspace');
     const dataDir = join(directory, '.botmux', 'sessions');
     mkdirSync(codexHome); mkdirSync(workspace); mkdirSync(dataDir, { recursive: true });
     writeFileSync(join(directory, '.botmux', '.dashboard-secret'), 'real-codex-opening-secret-0123456789abcdef', { mode: 0o600 });
-    const provider = await localProvider();
+    const provider = await localProvider(command);
     writeConfig(codexHome, workspace, provider.port);
     installHook('codex', {
       configPath: join(codexHome, 'hooks.json'), format: 'codex-hooks',
       userPromptSubmitCommand: botmuxShellCommand(['user-prompt-hook']),
     }, botmuxShellCommand(['hook', 'codex']));
-
-    const sessionId = 'real-codex-opening';
     const rules = `<botmux_routing>\n${'固定规则。'.repeat(500)}\n</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
-    const envelope = `${rules}\n\n<sender name="Sender" />`;
-    // Stands in for the daemon: the opening's claim gets the envelope, later ones nothing.
-    let unclaimed: string | undefined = envelope;
-    const daemon = createServer((req, res) => {
+    expect(keepSessionRules(sessionId, rules, dataDir)).toBe(true);
+    const daemon = createServer(async (req, res) => {
       req.resume();
       if (!req.url?.endsWith('/prompt-ctx/claim')) { res.writeHead(404).end(); return; }
+      const envelope = await claim();
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ ok: true, envelope: unclaimed }));
-      unclaimed = undefined;
+      res.end(JSON.stringify({ ok: true, envelope }));
     });
     await new Promise<void>(resolve => daemon.listen(0, '127.0.0.1', resolve));
     const ipcPort = (daemon.address() as { port: number }).port;
 
     let terminal: pty.IPty | undefined;
-    let exited = false;
+    let exited = true;
     let screen = '';
-    const requestFor = (text: string) => provider.bodies.find(body => {
-      const items = body?.input ?? [];
-      return messageText(items.filter((item: any) => item?.role === 'user')).includes(text) && messageText(items).includes('<botmux_routing>');
-    });
-    const copies = (body: any, text: string) => messageText(body?.input ?? []).split(text).length - 1;
-    const userText = (body: any) => messageText((body?.input ?? []).filter((item: any) => item?.role === 'user'));
-    try {
+    const stop = async () => {
+      if (exited) return;
+      terminal!.kill();
+      await until(() => exited, () => 'PTY did not exit', 3_000);
+    };
+    const start = async (command: string[], target: string[] = []) => {
+      exited = false;
+      screen = '';
       terminal = pty.spawn(codexBin!, [
-        '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '--no-alt-screen', '-C', workspace,
+        ...command, '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '--no-alt-screen', '-C', workspace, ...target,
       ], {
         name: 'xterm-256color', cols: 140, rows: 40, cwd: workspace,
         env: {
@@ -328,44 +344,159 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
       terminal.onData(data => { screen += data; });
       terminal.onExit(() => { exited = true; });
       await until(() => screen.includes('›') && screen.includes(']7501;state=idle:app=codex'), () => screen);
+    };
+    const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const submit = async (text: string) => { terminal!.write(text); await pause(400); terminal!.write('\r'); };
+    const userText = (body: any) => messageText((body?.input ?? []).filter((item: any) => item?.role === 'user'));
+    // The title request repeats the text, but gets no hook context.
+    const requestFor = (text: string) => provider.bodies.find(body =>
+      userText(body).includes(text) && messageText(body.input).includes('<botmux_routing>'));
+    const copies = (body: any, text: string) => messageText(body?.input ?? []).split(text).length - 1;
+    const recorded = (kind: string) => rolloutFiles(join(codexHome, 'sessions'))
+      .reduce((count, file) => count + readFileSync(file, 'utf8').split(`"type":"${kind}"`).length - 1, 0);
+    const completes = async (act: () => Promise<void>) => {
+      const before = recorded('task_complete');
+      await act();
+      await until(() => recorded('task_complete') > before, () => screen);
+      // Keys sent before the TUI itself is done are lost.
+      await until(() => screen.match(/\]7501;state=\w+/g)?.at(-1) !== ']7501;state=working', () => screen);
+    };
+    return {
+      codexHome, rules, start, stop, pause, submit, userText, requestFor, copies, completes, bodies: provider.bodies,
+      key: (data: string) => terminal!.write(data),
+      get screen() { return screen; },
+      history: () => readFileSync(join(codexHome, 'history.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+      /** Send a message, and expect the model to be told the declarations exactly once with it. */
+      ask: async (text: string, type = () => submit(`\x1b[200~${text}\x1b[201~`)) => {
+        await completes(async () => {
+          await type();
+          await until(() => !!requestFor(text), () => `requests=${JSON.stringify(provider.bodies.map(userText))}; screen=${screen}`);
+        });
+        expect(copies(requestFor(text), rules)).toBe(1);
+        expect(userText(requestFor(text))).not.toContain('<botmux_');
+      },
+      compact: () => completes(async () => {
+        const before = recorded('compacted');
+        await submit('/compact');
+        await until(() => recorded('compacted') > before, () => screen);
+      }),
+      close: async () => {
+        await stop();
+        daemon.closeAllConnections();
+        await new Promise<void>(resolve => daemon.close(() => resolve()));
+        await new Promise<void>(resolve => provider.server.close(() => resolve()));
+        rmSync(directory, { recursive: true, force: true });
+      },
+    };
+  };
 
-      const type = async (text: string) => {
-        terminal!.write(text);
-        await new Promise(resolve => setTimeout(resolve, 400));
-        terminal!.write('\r');
-      };
-      await type(`\x1b[200~${RAW}\x1b[201~`);
-      await until(() => !!requestFor(RAW), () => screen);
-      expect(copies(requestFor(RAW), envelope)).toBe(1);
-      expect(userText(requestFor(RAW))).not.toContain('<botmux_');
-      const history = readFileSync(join(codexHome, 'history.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      expect(history.map(entry => entry.text)).toEqual([RAW]);
-      expect(screen).not.toContain('botmux_');
+  it('an opening shows only the user text, reaches the model whole, and its declarations survive /compact, in a native fork too', async () => {
+    const sessionId = 'real-codex-opening';
+    // The opening's claim gets the envelope, later ones nothing.
+    let unclaimed: string | undefined;
+    const codex = await botmuxSession(sessionId, () => { const claimed = unclaimed; unclaimed = undefined; return claimed; });
+    const envelope = unclaimed = `${codex.rules}\n\n<sender name="Sender" />`;
+    try {
+      await codex.start([]);
+      await codex.ask(RAW);
+      expect(codex.copies(codex.requestFor(RAW), envelope)).toBe(1);
+      expect(codex.history().map(entry => entry.text)).toEqual([RAW]);
+      expect(codex.screen).not.toContain('botmux_');
 
-      const rollout = findCodexRolloutBySessionId(history[0].session_id, { codexHome })!;
-      expect(sessionDeclaredInRollout(rollout)).toBe(sessionId);
-      await until(() => readFileSync(rollout, 'utf8').includes('"task_complete"'), () => screen);
-      expect(await discoverRolloutSessions(join(codexHome, 'sessions'), 10)).toEqual([]);
+      const source = codex.history()[0].session_id;
+      expect(sessionDeclaredInRollout(findCodexRolloutBySessionId(source, { codexHome: codex.codexHome })!)).toBe(sessionId);
+      expect(await discoverRolloutSessions(join(codex.codexHome, 'sessions'), 10)).toEqual([]);
 
-      await type('/compact');
-      await until(() => readFileSync(rollout, 'utf8').includes('"type":"compacted"'), () => screen);
-      await until(() => readFileSync(rollout, 'utf8').split('"task_complete"').length === 3, () => screen);
-      const next = 'Continue after the compaction.';
-      await type(`\x1b[200~${next}\x1b[201~`);
-      await until(() => !!requestFor(next), () => `requests=${JSON.stringify(provider.bodies.map(userText))}; screen=${screen}`);
-      expect(copies(requestFor(next), rules)).toBe(1);
-      expect(userText(requestFor(next))).not.toContain('<botmux_');
+      await codex.compact();
+      await codex.ask('Continue after the compaction.');
+
+      // The fork's rollout does not repeat what it has from its source.
+      await codex.stop();
+      await codex.start(['fork'], [source]);
+      await codex.ask('First message in the fork.');
+      const fork = codex.history().at(-1).session_id;
+      expect(fork).not.toBe(source);
+      expect(sessionDeclaredInRollout(findCodexRolloutBySessionId(fork, { codexHome: codex.codexHome })!)).toBeUndefined();
+      await codex.compact();
+      await codex.ask('Continue the fork after its compaction.');
     } finally {
-      if (terminal && !exited) {
-        terminal.kill();
-        await until(() => exited, () => 'PTY did not exit', 3_000);
-      }
-      daemon.closeAllConnections();
-      await new Promise<void>(resolve => daemon.close(() => resolve()));
-      await new Promise<void>(resolve => provider.server.close(() => resolve()));
-      rmSync(directory, { recursive: true, force: true });
+      await codex.close();
     }
-  }, 90_000);
+  }, 150_000);
+
+  it('the declarations come back with the next message once the conversation has lost them', async () => {
+    const sessionId = 'real-codex-lost';
+    let claimAnswered: (() => void) | undefined;
+    let opening: string | undefined;
+    const codex = await botmuxSession(sessionId, async () => {
+      const claimed = opening;
+      opening = undefined;
+      if (claimed) await new Promise<void>(resolve => { claimAnswered = resolve; });
+      return claimed;
+    });
+    opening = `${codex.rules}\n\n<sender name="Sender" />`;
+    /** Edit the last message and send it again, as Esc Esc Enter does. */
+    const edit = async (last: string, suffix: string) => {
+      await codex.ask(last + suffix, async () => {
+        const from = codex.screen.length;
+        const shown = (text: string) => until(() => codex.screen.includes(text, from), () => codex.screen);
+        codex.key('\x1b'); await codex.pause(400);
+        codex.key('\x1b'); await shown('Browsing transcript');
+        codex.key('\r'); await shown('Conversation reverted');
+        await codex.pause(500);
+        await codex.submit(suffix);
+      });
+      // Codex may refuse, and only put the text back in the composer.
+      expect(codex.copies(codex.requestFor(last + suffix), last), `${last} was not rewound`).toBe(1);
+    };
+    try {
+      await codex.start([]);
+      // Interrupted while its hook waits for the claim: Codex drops the hook's output.
+      await codex.submit(`\x1b[200~${RAW}\x1b[201~`);
+      await until(() => !!claimAnswered, () => codex.screen);
+      codex.key('\x1b');
+      await codex.pause(500);
+      claimAnswered!();
+      await codex.pause(1500);
+      expect(codex.requestFor(RAW)).toBeUndefined();
+      codex.key('\x15');
+      await codex.ask('Asked again.');
+
+      // Codex cannot rewind a conversation with a message it dropped that way.
+      await codex.submit('/new');
+      await codex.pause(1500);
+      await codex.ask('First.');
+      await edit('First.', ' Edited.');
+      await codex.ask('Second.');
+      await edit('Second.', ' Edited.');
+      await codex.ask('Third.');
+      await edit('Third.', ' Edited.');
+      await codex.compact();
+      await codex.ask('Fourth.');
+    } finally {
+      await codex.close();
+    }
+  }, 150_000);
+
+  it('a Codex the model runs in its shell is not told it is the botmux session', async () => {
+    const nested = 'Review the change.';
+    let command: string | undefined = `"${codexBin}" exec --dangerously-bypass-hook-trust --skip-git-repo-check '${nested}'`;
+    const codex = await botmuxSession('real-codex-nested', () => undefined, body => {
+      if (!codex.userText(body).includes(RAW) || !body.tools?.some((tool: any) => tool.name === 'exec_command')) return undefined;
+      const once = command;
+      command = undefined;
+      return once;
+    });
+    try {
+      await codex.start([]);
+      await codex.ask(RAW);
+      const request = codex.bodies.find(body => codex.userText(body).includes(nested));
+      expect(request).toBeDefined();
+      expect(codex.copies(request, codex.rules)).toBe(0);
+    } finally {
+      await codex.close();
+    }
+  }, 60_000);
 
   it('app-server accepts turn/start additionalContext with the root-level trust flag', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-rpc-context-'));

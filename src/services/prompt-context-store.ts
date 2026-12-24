@@ -263,37 +263,6 @@ export function sessionRulesEnvelopeForTurn(
   return typedBefore && writePromptContext(sessionId, turnId, text, typedBefore) === 'written' ? typedBefore : undefined;
 }
 
-/** The fixed declarations a sidecar (always this session's own) still holds. */
-function sessionRulesInSidecar(file: string): string | undefined {
-  try {
-    return sessionRulesIn(String(JSON.parse(readFileSync(file, 'utf8'))?.envelope ?? ''));
-  } catch { return undefined; } // damaged or concurrently consumed
-}
-
-/** A sidecar still holding the fixed declarations while a later turn is being
- *  claimed belongs to an opening whose hook never ran, and nothing repeats those
- *  declarations. Move them in front of the claimed envelope if the CLI can take
- *  both; otherwise leave them for the next turn. */
-export function withUndeliveredSessionRules(
-  sessionId: string,
-  claimed: ClaimedPromptContext,
-  fits: (envelope: string) => boolean,
-): string {
-  const { envelope } = claimed;
-  if (sessionRulesIn(envelope, sessionId)) return envelope;
-  try {
-    const dir = sessionDir(sessionId);
-    for (const file of readdirSync(dir)) {
-      if (!file.endsWith('.json')) continue;
-      const rules = sessionRulesInSidecar(join(dir, file));
-      if (!rules) continue;
-      const combined = `${rules}\n\n${envelope}`;
-      return fits(combined) ? popSidecar(join(dir, file), combined) ?? envelope : envelope;
-    }
-  } catch { /* the claimed envelope alone is still complete for its turn */ }
-  return envelope;
-}
-
 /**
  * Rekey after a post-build rewrite, with a lossless fallback for callers that
  * are about to send `nextPtyText`. On any read/write/ambiguity failure, consume
@@ -496,8 +465,7 @@ function pruneSidecars(dir: string, currentFile: string): void {
       const isCurrent = entry.full === currentFile;
       const expired = now - entry.mtime > SIDECAR_TTL_MS;
       const overLimit = kept >= SIDECAR_MAX_FILES;
-      // Declarations nobody received yet wait for the next turn, however late.
-      if (!isCurrent && (expired || overLimit) && !sessionRulesInSidecar(entry.full)) {
+      if (!isCurrent && (expired || overLimit)) {
         try { unlinkSync(entry.full); } catch { /* */ }
       } else {
         kept++;

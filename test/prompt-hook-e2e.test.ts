@@ -59,6 +59,7 @@ import {
   removePromptContextDir,
   writePromptContext,
 } from '../src/services/prompt-context-store.js';
+import { keepSessionRules } from '../src/services/codex-session-rules.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -85,6 +86,8 @@ async function runUserPromptHook(opts: {
   nativeWakePromptId?: string;
   /** The whole stdin payload, for hook events other than UserPromptSubmit. */
   payload?: Record<string, unknown>;
+  /** The Codex thread whose model ran the CLI this hook belongs to. */
+  codexThreadId?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -96,6 +99,8 @@ async function runUserPromptHook(opts: {
     BOTMUX_DAEMON_IPC_PORT: String(opts.ipcPort),
   };
   delete env.BOTMUX_RIFF_HOST_TOOLS;
+  if (opts.codexThreadId) env.CODEX_THREAD_ID = opts.codexThreadId;
+  else delete env.CODEX_THREAD_ID;
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
   if (opts.nativeWakePromptId) {
@@ -213,38 +218,78 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     rmSync(rootDir, { recursive: true, force: true });
   });
 
+  const codexRollout = (...records: object[]) => {
+    const path = join(rootDir, 'rollout-2026-12-24T10-00-00-e2e.jsonl');
+    writeFileSync(path, [{ type: 'session_meta', payload: { id: 'e2e' } }, ...records].map(record => JSON.stringify(record) + '\n').join(''));
+    return path;
+  };
+  const hookRecord = (text: string) => ({ type: 'response_item', payload: {
+    type: 'message', role: 'developer', content: [{ type: 'input_text', text }],
+  } });
+  const declarations = (sessionId: string) => `<botmux_routing>规则</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
+
   it.each(PROMPT_HOOK_ENTRIES)('repeats the fixed declarations after a Codex compaction without a daemon via $name', async ({ entry }) => {
-    const rules = '<botmux_routing>规则</botmux_routing>\n\n<session_id>e2e-compact</session_id>';
-    const transcript_path = join(rootDir, 'rollout.jsonl');
+    const sessionId = 'e2e-compact';
+    const rules = declarations(sessionId);
     const run = (payload: Record<string, unknown>) => runUserPromptHook({
-      homeDir, dataDir, sessionId: 'e2e-compact', ipcPort: 1, prompt: '', entry, payload,
+      homeDir, dataDir, sessionId, ipcPort: 1, prompt: '', entry, payload: { hook_event_name: 'SessionStart', source: 'compact', ...payload },
     });
-    writeFileSync(transcript_path, JSON.stringify({ type: 'response_item', payload: {
-      type: 'message', role: 'developer', content: [{ type: 'input_text', text: `${rules}\n\n<sender name="A" />` }],
-    } }) + '\n');
-    const compact = { hook_event_name: 'SessionStart', source: 'compact' };
-    const restored = await run({ ...compact, transcript_path });
-    expect(restored.status, restored.stderr).toBe(0);
-    expect(JSON.parse(restored.stdout)).toEqual({
-      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rules },
-    });
+    const compacted = { type: 'compacted', payload: { message: '', replacement_history: [] } };
+    const restored = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rules } };
+    // The session was closed since, and its kept copy with it.
+    const fromRollout = await run({ transcript_path: codexRollout(hookRecord(`${rules}\n\n<sender name="A" />`), compacted) });
+    expect(fromRollout.status, fromRollout.stderr).toBe(0);
+    expect(JSON.parse(fromRollout.stdout)).toEqual(restored);
     // A conversation whose opening went inline has nothing to repeat.
-    writeFileSync(transcript_path, '');
-    expect(await run({ ...compact, transcript_path })).toMatchObject({ status: 0, stdout: '' });
-    expect(await run(compact)).toMatchObject({ status: 0, stdout: '' });
+    expect(await run({ transcript_path: codexRollout(compacted) })).toMatchObject({ status: 0, stdout: '' });
+    expect(await run({})).toMatchObject({ status: 0, stdout: '' });
+    keepSessionRules(sessionId, rules, dataDir);
+    const older = hookRecord(rules.replace('规则', '旧规则'));
+    expect(JSON.parse((await run({ transcript_path: codexRollout(older, compacted) })).stdout)).toEqual(restored);
   });
 
-  it('gives the next Codex turn the declarations of an opening whose hook never ran', async () => {
-    const sessionId = 'e2e-missed-opening';
-    const rules = `<botmux_routing>规则</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
-    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
-      session: { sessionId, status: 'active', cliId: 'codex' }, managedTurnOrigin: { turnId: 'om_next', capability: CAPABILITY },
-    } as unknown as DaemonSession);
-    writePromptContext(sessionId, 'om_opening', '首轮', rules);
-    writePromptContext(sessionId, 'om_next', '继续', '<botmux_reminder>提醒</botmux_reminder>');
-    const hook = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: '继续' });
-    expect(JSON.parse(hook.stdout).hookSpecificOutput.additionalContext)
-      .toBe(`${rules}\n\n<botmux_reminder>提醒</botmux_reminder>`);
+  it('sends the declarations with a Codex turn only while the conversation lacks them', async () => {
+    const sessionId = 'e2e-lost-opening';
+    const rules = declarations(sessionId);
+    const reminder = '<botmux_reminder>提醒</botmux_reminder>';
+    let turn = 0;
+    const ask = async (transcript_path: string) => {
+      const turnId = `om_${++turn}`;
+      vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+        session: { sessionId, status: 'active', cliId: 'codex' }, managedTurnOrigin: { turnId, capability: CAPABILITY },
+      } as unknown as DaemonSession);
+      writePromptContext(sessionId, turnId, `继续 ${turn}`, reminder);
+      const hook = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: '',
+        payload: { hook_event_name: 'UserPromptSubmit', prompt: `继续 ${turn}`, transcript_path } });
+      return JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+    };
+    keepSessionRules(sessionId, rules, dataDir);
+    expect(await ask(codexRollout())).toBe(`${rules}\n\n${reminder}`);
+    expect(await ask(codexRollout(hookRecord(rules)))).toBe(reminder);
+  });
+
+  it('tells a message typed in the terminal the declarations, but not a Codex the model runs', async () => {
+    const sessionId = 'e2e-nested';
+    const rules = declarations(sessionId);
+    keepSessionRules(sessionId, rules, dataDir);
+    const run = (codexThreadId?: string) => runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: 1, prompt: '', codexThreadId,
+      payload: { hook_event_name: 'UserPromptSubmit', prompt: '检查改动', transcript_path: codexRollout() } });
+    expect(JSON.parse((await run()).stdout).hookSpecificOutput.additionalContext).toBe(rules);
+    expect(await run('01a2a8e2-af4e-74d0-8bed-878d7e302388')).toMatchObject({ status: 0, stdout: '' });
+  });
+
+  it('leaves a second copy of the hook, from the project Codex runs in, with nothing to add', async () => {
+    const sessionId = 'e2e-two-hooks';
+    keepSessionRules(sessionId, declarations(sessionId), dataDir);
+    const sessions = join(rootDir, 'bot-codex', 'sessions');
+    mkdirSync(sessions, { recursive: true });
+    const transcript_path = join(sessions, 'rollout-2026-12-24T10-00-00-e2e.jsonl');
+    writeFileSync(transcript_path, readFileSync(codexRollout()));
+    const run = () => runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: 1, prompt: '',
+      payload: { hook_event_name: 'UserPromptSubmit', prompt: '继续', transcript_path, cwd: homeDir } });
+    expect((await run()).stdout).toContain(declarations(sessionId).split('\n')[0]);
+    installHook('codex', { configPath: join(homeDir, '.codex', 'hooks.json'), format: 'codex-hooks', userPromptSubmitCommand: 'botmux user-prompt-hook' }, 'botmux hook codex');
+    expect(await run()).toMatchObject({ status: 0, stdout: '' });
   });
 
   it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {

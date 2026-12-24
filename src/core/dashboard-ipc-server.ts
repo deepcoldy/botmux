@@ -294,9 +294,7 @@ import * as substituteModeStore from '../services/substitute-mode-store.js';
 import {
   claimPromptContextAmongTurnsCandidates,
   type PromptKeyCandidate,
-  withUndeliveredSessionRules,
 } from '../services/prompt-context-store.js';
-import { hookEnvelopeFits } from './hook-envelope-budget.js';
 import { markTypeAheadPromptClaimed } from './type-ahead-prompt-queue.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { nativeSessionWebLink } from './native-session-web.js';
@@ -4992,9 +4990,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   if (ds?.typeAheadPromptTurnIds?.includes(claimed.turnId)) {
     markTypeAheadPromptClaimed(ds, claimed.turnId);
   }
-  const cliId = ds?.initConfig?.cliId ?? ds?.session.cliId;
-  jsonRes(res, 200, { ok: true, envelope: withUndeliveredSessionRules(params.sessionId, claimed,
-    envelope => hookEnvelopeFits(envelope, cliId)) });
+  jsonRes(res, 200, { ok: true, envelope: claimed.envelope });
 });
 
 /** Return only the live bot's normalized native-subagent policy. The session

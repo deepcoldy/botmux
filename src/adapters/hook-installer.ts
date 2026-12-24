@@ -365,7 +365,9 @@ export function hasInstalledPromptHookAtPath(configPath: string): boolean {
 function botmuxPromptHookEnabled(settings: ClaudeSettings | null, eventName: 'UserPromptSubmit' | 'SessionStart'): boolean {
   if (settings?.disableAllHooks === true) return false;
   const groups = settings?.hooks?.[eventName];
-  return Array.isArray(groups) && groups.some((group) => isBotmuxPromptHookGroup(group));
+  // The declarations come back only from a hook that runs on compaction.
+  return Array.isArray(groups) && groups.some((group) => isBotmuxPromptHookGroup(group)
+    && (eventName !== 'SessionStart' || group.matcher === 'compact'));
 }
 
 /**

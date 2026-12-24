@@ -820,6 +820,18 @@ describe('installHook — codex-hooks', () => {
     expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
   });
 
+  it.each(['startup', 'resume', '*', 'startup|resume', undefined])('botmux 的 SessionStart 挂在 matcher=%s 上时不算能补回规则', matcher => {
+    installHook('codex', { configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand }, '/usr/bin/node /first/cli.js hook codex');
+    const doc = JSON.parse(readFileSync(configPath, 'utf8'));
+    const { hooks } = doc.hooks.SessionStart[0];
+    // 用户自己的 compact 组不能替它作数。
+    doc.hooks.SessionStart = [{ ...(matcher === undefined ? {} : { matcher }), hooks },
+      { matcher: 'compact', hooks: [{ type: 'command', command: 'echo user' }] }];
+    writeFileSync(configPath, JSON.stringify(doc));
+    expect(hasInstalledPromptHookCached(configPath)).toBe(true);
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
+  });
+
   it('损坏的 hooks.json 不被覆盖，preflight fail-closed', () => {
     writeFileSync(configPath, '{not-json');
     installHook('codex', {

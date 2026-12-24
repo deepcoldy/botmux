@@ -267,17 +267,39 @@ whiteboard 块本就是操作指南（陈述句式），基本平移。spike 对
 
 Claude Code 的固定声明（routing / skill / identity / formatting / session_id）走 `--append-system-prompt`，首轮输入框只有用户原文。Codex 没有等价的、不影响用户自己配置的启动参数，这些声明原先只能随首轮文本进输入框。现在它们和首轮的每轮上下文一起走 `UserPromptSubmit` hook。
 
-**压缩后怎么补回。** Codex 压缩会话时保留用户消息、丢弃 hook 注入的 developer 消息，所以只在首轮注入一次不够。安装器给同一条命令再注册一个 `SessionStart`（matcher `compact`）：它只在手动或自动压缩时触发，早于压缩后的下一次模型请求；新开、`/new`、resume 都不触发。
+**对话里还有没有声明，以 rollout 为准。** Codex 把 hook 注入的内容原样写进 rollout（`response_item` / role `developer`）。隐藏首轮声明时，daemon 把声明另存一份在 `prompt-ctx/<sid>/session-rules`；之后每次 `UserPromptSubmit`，hook 进程自己从 `transcript_path` 倒着查：最近一次压缩之后（压缩自己保留的消息也算）有没有本会话的声明，没有就放在本轮上下文前面一起发，放不下就留给下一轮。不记「谁领走过」：下面这些情况领走了也没进对话，或者进了又被拿掉，记账都会记错。
 
-**规则存在哪里。** 不另存副本。Codex 把 hook 注入的内容原样写进 rollout（`response_item` / role `developer`），resume 后仍续写同一个文件，压缩 hook 从 stdin 的 `transcript_path` 倒着读出最近一份再输出。信封里声明排在最前、以 `<session_id>` 收尾，`src/services/codex-session-rules.ts` 按这个形状切出声明，不带上那一轮的发送者等上下文。
+| 情况 | 结果 |
+|---|---|
+| 首轮 hook 没跑成；领走声明后 CLI 退出；hook 还没跑完用户就按了 Esc | rollout 里没有，下一轮补上 |
+| 回退（Esc Esc）到首轮之前重发 | 新 rollout 从首轮之前接起，重发时补上 |
+| `/new` 开新对话 | 新 rollout 里没有，第一条消息带上 |
+| 重试时整体内联 | 声明在正文最前面，随用户消息进了 rollout，不重复 |
+| 重试被拒、没有发出去 | rollout 里没有，下一轮照样补 |
+
+重建的首轮如果让声明可见，另存的那份随之删除。daemon 没应答时，另存的那份仍然能补。
+
+没领到上下文的消息（直接在终端里输入的、整体内联的）也补，但先要确认它属于本会话：
+
+- 子代理的 rollout 不补。
+- 模型在 shell 里再启动的 Codex 继承了 `BOTMUX_SESSION_ID`，也会跑这个 hook。Codex 只给自己执行的命令设置 `CODEX_THREAD_ID`，不给自己的 hook 设置，所以 hook 里看到它就说明是嵌套启动的，不补（0.177.4 / 0.180.0 实测）。
+- bot 有自己的 `CODEX_HOME`、工作目录又是 `~` 时，Codex 会把 `~/.codex/hooks.json` 当项目配置再加载一遍，同一条消息跑两个 hook。这时只有领到上下文的那个补。
+
+**压缩后怎么补回。** Codex 压缩会话时保留用户消息、丢弃 hook 注入的 developer 消息，而自动压缩可能发生在一轮中间，等不到下一条用户消息。安装器给同一条命令再注册一个 `SessionStart`（matcher `compact`）：它只在手动或自动压缩时触发，早于压缩后的下一次模型请求；新开、`/new`、resume 都不触发。它输出另存的那份；会话关闭过、那份已删时，从 rollout 里读回最近一份。对话里从来没有过声明，或者声明是随用户消息键入、压缩后还在的，就什么都不输出。
+
+**已知的两处不足：** 上面说的双 hook 场景，压缩后两个 hook 都会输出，声明会有两份，下次压缩时清掉；压缩可能发生在一轮中间，宁可多一份也不让剩下的半轮没有声明。声明和本轮上下文加起来连续多轮都超过 10,000 字节时，声明会一直推迟到有一轮放得下。
+
+**一段对话可能分在几个 rollout 文件里。** `codex fork` 和回退都另起一个文件，只写之后的内容，在 `session_meta.history_base` 里写明从哪个文件的什么位置接起（0.177.4 / 0.180.0 实测）。其中的 `thread_id` 是文件名里最后一个 id，回退过的对话文件名是 `rollout-<时间>-<会话 id>_<新 id>.jsonl`，所以按文件名找，不按会话找最新的一个；源会话归档后文件在 `archived_sessions/` 下，两处都找。源会话是旧格式（`history_mode` 不是 `paginated`）时，Codex 在分叉启动时把源记录抄进新文件，时间写成分叉时刻。
+
+**怎么认出声明。** 信封里声明排在最前，`src/services/codex-session-rules.ts` 只认「routing / skill / identity / formatting（可缺、顺序固定）+ 收尾的 `<session_id>`」这个完整形状：每轮上下文里有用户可自定义的文案，正文里可能原样写着这些标签。
 
 **同一条记录还回答两个问题：**
 
 | 问题 | 原来靠什么 | 首轮不再有 XML 后 |
 |---|---|---|
-| 这个 rollout 是不是本会话的（fd 表不可读时） | 输入末尾追加的 `botmux_input_id` 标记 | rollout 里有本会话 `<session_id>` 的声明；带声明的首轮不再追加标记。声明属于别的会话时（两个会话用同一句话开场），那条历史不算本次提交 |
+| 这个 rollout 是不是本会话的（fd 表不可读时） | 输入末尾追加的 `botmux_input_id` 标记 | rollout 里有本会话 `<session_id>` 的声明；带声明的首轮不再追加标记。本次写入之后才出现的声明属于别的会话时（两个会话用同一句话开场），那条历史不算本次提交；更早的声明只说明这段对话以前属于谁（resume 别的会话），按「已提交、暂不绑定」处理；CLI 自己新开的对话不存在这种情况：别的会话的声明一律不算，创建时间（会话 id 是 UUIDv7，开头就是时间）早于本次启动的对话也不算 |
 | 可接管列表里哪些是 botmux 自己的会话 | 首条用户消息里的 XML | 紧随首条用户消息的几条 developer 记录里有没有声明（每个 hook 各写一条，用户自己的排在前面） |
 
-**什么时候仍然进输入框**（`newTopicHookEnvelope`）：没装 `SessionStart(compact)`（例如旧版本装的 hooks.json）、声明加本轮上下文超过 10,000 字节、没有正文可提交、以及 §3.4 原有的各种 inline 条件。`<botmux_credentials>` 始终留在输入框：hook 没跑成时信封会无声丢失，而它是凭证边界的唯一声明。
+**什么时候仍然进输入框**（`newTopicHookEnvelope`）：没装 `SessionStart(compact)`（例如旧版本装的 hooks.json，或 matcher 不是 `compact`）、声明加本轮上下文超过 10,000 字节、自定义文案让声明切不回原样、没有正文可提交、声明另存失败、以及 §3.4 原有的各种 inline 条件。重试一条带声明的信封时按同样条件重新判断。`<botmux_credentials>` 始终留在输入框：hook 没跑成时信封会无声丢失，而它是凭证边界的唯一声明。
 
-**首轮 hook 没跑成时**，声明还留在那一轮的 sidecar 里；下一轮领取上下文时由 daemon 一并带上（放不下就再等一轮），带上后即删除；没送达之前不受 sidecar 的 24 小时和数量清理影响。hook 领走声明后 CLI 随即退出、同一条输入要重新键入时，worker 用这条输入上保留的信封重写 sidecar，新进程照样拿得到。
+同一条首轮要重新键入（hook 领走 sidecar 后 CLI 随即退出）时，worker 用这条输入上保留的信封重写 sidecar，新进程照样拿得到那一轮自己的发送者等信息。
