@@ -5,8 +5,10 @@ type OfficialPluginCopy = Record<DashboardLocale, { displayName: string; descrip
 
 const CJK_RE = /[\u3400-\u9fff]/;
 
-const OFFICIAL_PLUGIN_COPY: Readonly<Record<string, OfficialPluginCopy>> = {
-  'agent-chrome': {
+// Map instead of a plain object: catalog ids/categories are remote data and a
+// prototype key such as "constructor" must resolve to nothing, not Object.
+const OFFICIAL_PLUGIN_COPY: ReadonlyMap<string, OfficialPluginCopy> = new Map([
+  ['agent-chrome', {
     zh: {
       displayName: 'Agent Chrome',
       description: '共享 Chrome 自动化插件，提供按会话隔离的 MCP 工具、noVNC 视图和托管后台服务。',
@@ -15,8 +17,8 @@ const OFFICIAL_PLUGIN_COPY: Readonly<Record<string, OfficialPluginCopy>> = {
       displayName: 'Agent Chrome',
       description: 'Shared Chrome automation with session-isolated MCP tools, noVNC views, and a managed Botmux service.',
     },
-  },
-  dingtalk: {
+  }],
+  ['dingtalk', {
     zh: {
       displayName: '钉钉',
       description: '钉钉 IM 通道插件，支持按连接独立网关、隔离原生内核与宿主机管理员连接管理。',
@@ -25,8 +27,8 @@ const OFFICIAL_PLUGIN_COPY: Readonly<Record<string, OfficialPluginCopy>> = {
       displayName: 'DingTalk',
       description: 'DingTalk IM channel with per-connection gateways, isolated native cores and host-admin connection management',
     },
-  },
-  github: {
+  }],
+  ['github', {
     zh: {
       displayName: 'GitHub',
       description: '通过 ETag 轮询与可选本机 Webhook 监听 GitHub Pull Request，自动创建防崩溃的 Botmux 代码评审群。',
@@ -35,8 +37,8 @@ const OFFICIAL_PLUGIN_COPY: Readonly<Record<string, OfficialPluginCopy>> = {
       displayName: 'GitHub',
       description: 'Monitor GitHub pull requests via ETag polling and optional loopback webhooks, and automatically create crash-safe Botmux review groups.',
     },
-  },
-  'open-lark': {
+  }],
+  ['open-lark', {
     zh: {
       displayName: 'Open Lark',
       description: '官方轻量级 IM 用户桥接与 MCP 客户端插件，将 Botmux 连接到自托管的 Open Lark /agent/v1 服务。',
@@ -45,26 +47,26 @@ const OFFICIAL_PLUGIN_COPY: Readonly<Record<string, OfficialPluginCopy>> = {
       displayName: 'Open Lark',
       description: 'Official lightweight IM User Bridge and MCP client plugin connecting Botmux to your self-hosted Open Lark /agent/v1 service.',
     },
-  },
-};
+  }],
+]);
 
-const KNOWN_CATEGORY_KEYS: Readonly<Record<string, string>> = {
-  automation: 'plugins.category.automation',
-  browser: 'plugins.category.browser',
-  'code-review': 'plugins.category.codeReview',
-  docs: 'plugins.category.docs',
-  feishu: 'plugins.category.feishu',
-  github: 'plugins.category.github',
-  'im-bridge': 'plugins.category.imBridge',
-  integration: 'plugins.category.integration',
-  lark: 'plugins.category.lark',
-  mcp: 'plugins.category.mcp',
-  messaging: 'plugins.category.messaging',
-  monitoring: 'plugins.category.monitoring',
-  operations: 'plugins.category.operations',
-  tools: 'plugins.category.tools',
-  vcs: 'plugins.category.vcs',
-};
+const KNOWN_CATEGORY_KEYS: ReadonlyMap<string, string> = new Map([
+  ['automation', 'plugins.category.automation'],
+  ['browser', 'plugins.category.browser'],
+  ['code-review', 'plugins.category.codeReview'],
+  ['docs', 'plugins.category.docs'],
+  ['feishu', 'plugins.category.feishu'],
+  ['github', 'plugins.category.github'],
+  ['im-bridge', 'plugins.category.imBridge'],
+  ['integration', 'plugins.category.integration'],
+  ['lark', 'plugins.category.lark'],
+  ['mcp', 'plugins.category.mcp'],
+  ['messaging', 'plugins.category.messaging'],
+  ['monitoring', 'plugins.category.monitoring'],
+  ['operations', 'plugins.category.operations'],
+  ['tools', 'plugins.category.tools'],
+  ['vcs', 'plugins.category.vcs'],
+]);
 
 function findCatalogLocaleEntry(
   i18n: PluginMarketEntry['i18n'],
@@ -82,7 +84,7 @@ function resolveOfficialFallback(
   entry: Pick<PluginMarketEntry, 'id' | 'package' | 'official'>,
 ): OfficialPluginCopy | undefined {
   if (entry.official !== true && !entry.package.startsWith('@botmux-ai/')) return undefined;
-  return OFFICIAL_PLUGIN_COPY[entry.id];
+  return OFFICIAL_PLUGIN_COPY.get(entry.id);
 }
 
 export function resolveMarketEntryText(
@@ -156,7 +158,7 @@ export function localizePluginCategory(
   category: string,
   translate: (key: string) => string,
 ): string {
-  const key = KNOWN_CATEGORY_KEYS[category];
+  const key = KNOWN_CATEGORY_KEYS.get(category);
   if (!key) return category;
   const translated = translate(key);
   return translated === key ? category : translated;

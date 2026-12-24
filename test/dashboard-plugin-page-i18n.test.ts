@@ -202,6 +202,21 @@ describe('official plugin and category localization helpers', () => {
     expect(localizePluginCategory('custom-tag', key => zh[key] ?? key)).toBe('custom-tag');
   });
 
+  it('does not resolve prototype keys from remote catalog ids or categories', () => {
+    for (const badId of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+      const entry: PluginMarketEntry = {
+        ...officialDingtalkEntry,
+        id: badId,
+        package: '@botmux-ai/plugin-proto',
+      };
+      expect(() => resolveMarketEntryText(entry, 'zh')).not.toThrow();
+      expect(resolveMarketEntryText(entry, 'zh').displayName).toBe(entry.displayName);
+    }
+    for (const badCategory of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+      expect(localizePluginCategory(badCategory, key => zh[key] ?? key)).toBe(badCategory);
+    }
+  });
+
   it('keeps 1:1 plugins.* dictionary parity between zh and en', () => {
     const zhPluginKeys = Object.keys(zh).filter(key => key.startsWith('plugins.')).sort();
     const enPluginKeys = Object.keys(en).filter(key => key.startsWith('plugins.')).sort();
@@ -290,6 +305,53 @@ describe('PluginManagementPage zh/en switching and pluginDashboardApi locale hoo
     expect(dialogText).toContain('Docs');
     expect(dialogText).toContain('Source code');
     expect(dialogText).toContain('Install plugin');
+  });
+
+  it('localizes the installed plugin card through its market entry in both locales', async () => {
+    const installedDingtalk = {
+      id: 'dingtalk',
+      packageName: '@botmux-ai/plugin-dingtalk',
+      version: '0.1.3',
+      displayName: 'DingTalk',
+      source: { type: 'npm', spec: '@botmux-ai/plugin-dingtalk@0.1.3' },
+      stateHash: 'c'.repeat(64),
+      enabledGlobal: true,
+      enabledByBot: {},
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url === '/api/plugins') {
+        return new Response(JSON.stringify({
+          plugins: [installedDingtalk],
+          globalPlugins: [],
+          bots: [],
+          gatewayAdapters: [],
+        }));
+      }
+      if (url === '/api/plugins/market') {
+        return new Response(JSON.stringify({ items: [officialDingtalkEntry], stale: false, available: true }));
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(PluginManagementPage));
+    });
+    await flush();
+
+    // The hash defaults to the market tab; switch to installed.
+    const installedTab = renderer!.root.find(node => node.type === 'button' && node.props['data-plugin-view'] === 'installed');
+    await act(async () => { installedTab.props.onClick(); });
+    await flush();
+
+    const zhCardText = textOf(renderer!.root);
+    expect(zhCardText).toContain('钉钉');
+    expect(zhCardText).toContain('钉钉 IM 通道插件，支持按连接独立网关');
+
+    await act(async () => { ui.setLocale('en'); });
+    const enCardText = textOf(renderer!.root);
+    expect(enCardText).toContain('DingTalk');
+    expect(enCardText).toContain('DingTalk IM channel with per-connection gateways, isolated native cores');
   });
 
   it('exposes live locale and onLocaleChange subscription on createPluginDashboardApi', () => {
