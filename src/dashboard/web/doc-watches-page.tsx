@@ -375,7 +375,12 @@ export function DocWatchesPage() {
     if (!mountedRef.current) return;
     setAdding(false);
     if (!r.ok) {
-      toast(tr('docWatches.addFailed', { error: watchModeErrorMessage(r.error || r.message || '', tr) }), { kind: 'error' });
+      // 已知能力闸码本地化；其余错误（unresolvable_doc / invalid_working_dir 等）
+      // 继续优先用后端给出的详细 message，避免退化成裸错误码。
+      const detail = r.error === 'owner_required' || r.error === 'legacy_polling_unsupported'
+        ? watchModeErrorMessage(r.error, tr)
+        : (r.message || r.error || '');
+      toast(tr('docWatches.addFailed', { error: detail }), { kind: 'error' });
       return;
     }
     toast(r.keptBinding ? tr('docWatches.addedKeptBinding') : tr('docWatches.added'));

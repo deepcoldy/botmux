@@ -324,7 +324,6 @@ export const en: Record<keyof typeof zh, string> = {
   'docWatches.modeMentionOnly': 'Reply only when @this bot',
   'docWatches.modeOwnerMention': 'Reply when @owner (substitute)',
   'docWatches.modeAll': 'All new comments (including without @bot)',
-  'docWatches.optionOwnerMissingHint': 'This watch has no valid owner; substitute mode would never fire',
   'docWatches.optionLegacyHint': 'Legacy per-file subscription cannot poll; re-register with /watch-comment',
   'docWatches.errorOwnerRequired': 'This bot has no valid owner, so the @owner substitute mode cannot be saved',
   'docWatches.errorLegacyPolling': 'Legacy subscriptions cannot use polling modes; re-register this watch before switching',

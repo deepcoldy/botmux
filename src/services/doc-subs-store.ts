@@ -51,13 +51,14 @@ export type DocWatchModeGateError = 'owner_required' | 'legacy_polling_unsupport
 export function docWatchModeGate(input: {
   mode: CommentTriggerMode;
   ownerOpenId?: string | null;
-  /** 目标行当前的 managedBy；POST 新建/迁移为 watch-comment 时不要传 legacy。 */
+  /** 目标行当前的 managedBy；旧记录物理缺字段时按契约等同 subscribe-lark-doc。
+   *  只有明确的 'watch-comment' 才在 poller 覆盖范围内。 */
   managedBy?: string | null;
 }): DocWatchModeGateError | null {
   if (input.mode === 'owner-mention' && !input.ownerOpenId) return 'owner_required';
-  if (isPollingDocTriggerMode(input.mode)
-    && input.managedBy
-    && input.managedBy !== 'watch-comment') {
+  // 注意不能写成 `managedBy && managedBy !== 'watch-comment'`：物理缺字段（undefined）
+  // 的最老记录按契约就是 legacy，放行会让 poller 永不选中却显示待建基线。
+  if (isPollingDocTriggerMode(input.mode) && input.managedBy !== 'watch-comment') {
     return 'legacy_polling_unsupported';
   }
   return null;

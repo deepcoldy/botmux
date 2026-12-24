@@ -478,6 +478,32 @@ describe('触发模式能力硬闸（owner / 旧式订阅）', () => {
     expect(r.status).toBe(200);
   });
 
+  it('物理缺 managedBy 的最老记录按 legacy 处理：PUT 轮询 → 400 且 mode/owner/游标/基线全不变', async () => {
+    const base = await server();
+    const row = sub({
+      commentTriggerMode: 'mention-only',
+      ownerOpenId: 'ou_owner_real',
+      pollCursorAt: 123, pollCursorReplyId: 'r1', pollBaselineReady: true,
+    });
+    delete (row as Partial<DocSubscription>).managedBy;
+    putDocSubscription(dir, APP, row);
+    for (const mode of ['owner-mention', 'all'] as const) {
+      const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ commentTriggerMode: mode }),
+      });
+      expect(r.status, mode).toBe(400);
+      expect((await r.json()).error).toBe('legacy_polling_unsupported');
+      const after = getDocSubscription(dir, APP, TOKEN)!;
+      expect(after.commentTriggerMode).toBe('mention-only');
+      expect(after.ownerOpenId).toBe('ou_owner_real');
+      expect(after.pollCursorAt).toBe(123);
+      expect(after.pollCursorReplyId).toBe('r1');
+      expect(after.pollBaselineReady).toBe(true);
+      expect(after.managedBy).toBeUndefined();
+    }
+  });
+
   it('POST 重登缺 owner 的旧真实绑定行：回落当前 owner 并迁移为 watch-comment', async () => {
     const base = await server();
     putDocSubscription(dir, APP, sub({

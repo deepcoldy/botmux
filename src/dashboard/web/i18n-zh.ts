@@ -324,7 +324,6 @@ export const zh = {
   'docWatches.modeMentionOnly': '@ 本机器人才回复',
   'docWatches.modeOwnerMention': '@ 负责人才回复（替身）',
   'docWatches.modeAll': '所有新评论（含未 @ 机器人）',
-  'docWatches.optionOwnerMissingHint': '该监听没有有效负责人，替身模式不会触发',
   'docWatches.optionLegacyHint': '旧式逐文件订阅不支持轮询，请重新登记为 /watch-comment',
   'docWatches.errorOwnerRequired': '该 Bot 没有有效负责人，无法保存「@ 负责人」替身模式',
   'docWatches.errorLegacyPolling': '旧式订阅不支持轮询模式，请重新登记该监听后再切换',

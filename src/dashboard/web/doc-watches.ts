@@ -74,24 +74,26 @@ export interface WatchModeOption {
 }
 
 /**
- * 卡片上的触发模式选项要按该行的真实链路能力禁用：
- * - owner-mention 依赖持久化的负责人 open_id，缺了替身判定恒 false；
- * - all/owner-mention 靠 daemon poller，而 poller 只选 watch-comment 行，
- *   旧式 subscribe-lark-doc 行切过去会静默漏评论（后端 PUT 同样拒绝）。
+ * 卡片上的触发模式选项按该行的真实链路能力禁用：
+ * - all/owner-mention 靠 daemon poller，而 poller 只选明确 watch-comment 行；
+ *   旧式 subscribe-lark-doc（含物理缺 managedBy 的最老记录，契约按 legacy 处理）
+ *   切过去会静默漏评论（后端 PUT 同样拒绝）。
+ * - owner-mention 不在前端按行内 ownerOpenId 禁用：旧行缺 owner 但本 app 已配
+ *   owner 时 PUT 会回填并成功，禁用会堵死这条恢复路径；真正 ownerless 由后端
+ *   400 owner_required 拒绝并本地化提示。
  */
 export function buildWatchModeOptions(
   tr: DocWatchTranslator,
-  row: Pick<DocWatchRow, 'managedBy' | 'ownerOpenId'>,
+  row: Pick<DocWatchRow, 'managedBy'> & { ownerOpenId?: string },
 ): WatchModeOption[] {
-  const legacy = !!row.managedBy && row.managedBy !== 'watch-comment';
-  const ownerMissing = !row.ownerOpenId;
+  const legacy = row.managedBy !== 'watch-comment';
   return [
     { value: 'mention-only', label: tr('docWatches.modeMentionOnly') },
     {
       value: 'owner-mention',
       label: tr('docWatches.modeOwnerMention'),
-      disabled: legacy || ownerMissing,
-      hint: legacy ? tr('docWatches.optionLegacyHint') : ownerMissing ? tr('docWatches.optionOwnerMissingHint') : undefined,
+      disabled: legacy,
+      hint: legacy ? tr('docWatches.optionLegacyHint') : undefined,
     },
     {
       value: 'all',

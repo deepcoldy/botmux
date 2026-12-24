@@ -340,17 +340,20 @@ describe('doc-watches helpers & UX', () => {
     expect(healthy.map(o => [o.value, Boolean(o.disabled)])).toEqual([
       ['mention-only', false], ['owner-mention', false], ['all', false],
     ]);
-    // 缺 owner：仅 owner-mention 禁用并给原因。
-    const ownerless = buildWatchModeOptions(zhTr, { managedBy: 'watch-comment' });
-    const ownerOpt = ownerless.find(o => o.value === 'owner-mention')!;
-    expect(ownerOpt.disabled).toBe(true);
-    expect(ownerOpt.hint).toContain('负责人');
-    expect(ownerless.find(o => o.value === 'all')!.disabled).toBe(false);
-    // 旧式订阅：轮询两模式都禁用。
+    // watch-comment 但行内缺 owner：不在前端禁用（PUT 可从本 app 配置回填），
+    // 真正 ownerless 由后端 400 兜底，避免堵死恢复路径。
+    const ownerMissing = buildWatchModeOptions(zhTr, { managedBy: 'watch-comment' });
+    expect(ownerMissing.find(o => o.value === 'owner-mention')!.disabled).toBeFalsy();
+    expect(ownerMissing.find(o => o.value === 'all')!.disabled).toBeFalsy();
+    // 显式旧式订阅：轮询两模式都禁用。
     const legacy = buildWatchModeOptions(zhTr, { managedBy: 'subscribe-lark-doc', ownerOpenId: 'ou_owner' });
     expect(legacy.find(o => o.value === 'owner-mention')!.disabled).toBe(true);
     expect(legacy.find(o => o.value === 'all')!.disabled).toBe(true);
     expect(legacy.find(o => o.value === 'mention-only')!.disabled).toBeFalsy();
+    // 物理缺 managedBy 的最老记录按契约等同 legacy，同样禁用轮询。
+    const missingField = buildWatchModeOptions(zhTr, { managedBy: undefined });
+    expect(missingField.find(o => o.value === 'owner-mention')!.disabled).toBe(true);
+    expect(missingField.find(o => o.value === 'all')!.disabled).toBe(true);
   });
 
   it('localizes backend mode-gate error codes', () => {
