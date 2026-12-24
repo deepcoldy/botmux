@@ -4683,6 +4683,8 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
 
   it.each([
     ['same sender and target', 'alice', 'owner', true],
+    ['same app-only target', 'alice', 'cli_one', true, 'cli_one'],
+    ['different app-only target', 'alice', 'cli_two', false, 'cli_one'],
     ['different sender', 'bob', 'owner', false],
     ['different target', 'alice', 'other', false],
     ['direct follow-up', 'alice', '', false],
@@ -4701,7 +4703,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
         explicitBotSteer: false, codexAppSubstituteSteer: true, substituteTrigger: !!owner, controlRewrite: false,
         messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
-      }, user, owner ? { target: { openId: owner } } : undefined);
+      }, user, owner ? { target: owner.startsWith('cli_') ? { appId: owner } : { openId: owner } } : undefined);
       const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
         policy.codexAppSubstituteKey ? { substituteKey: policy.codexAppSubstituteKey } : policy.codexAppSteerable);
       harness.child.stdin.write(`${CONTROL_PREFIX}${line}\r`);

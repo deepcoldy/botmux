@@ -253,6 +253,27 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
+  it.each([1280, 390])('keeps substitute steer opt-in and independent at %ipx', async width => {
+    const {page, errors} = await openPage(width, 800, 'lark', false, true);
+    try {
+      await page.locator('#bd-tab-sessions').click();
+      const steer = page.locator('[data-action="toggle-codex-app-substitute-steer"]');
+      const topics = page.locator('[data-action="toggle-substitute-topic-sessions"]');
+      await setTheme(page, 'light');
+      await steer.evaluate(el => el.scrollIntoView({block: 'center'}));
+      expect(await steer.isChecked()).toBe(false);
+      const output = process.env.BOTMUX_SUBSTITUTE_STEER_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, {recursive: true});
+        await page.screenshot({path: join(output, `substitute-steer-${width}.png`), animations: 'disabled'});
+      }
+      await page.locator('[data-action="toggle-codex-app-substitute-steer"] + .switch').click();
+      expect(await steer.isChecked()).toBe(true);
+      expect(await topics.isChecked()).toBe(false);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('allows legacy owner-reply opt-out and links to global migration', async () => {
     const {page, errors} = await openPage(1280, 900, 'lark', false, true);
     try {
