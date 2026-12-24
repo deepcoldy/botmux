@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -96,6 +96,34 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
     const res = await migrateLegacyPtyConfigOnDisk(botsPath);
     expect(res).toEqual({ migrated: [] });
     expect(existsSync(`${botsPath}.bak-pty-v1`)).toBe(false);
+  });
+
+  it('rebuilds a corrupt/truncated canonical backup instead of trusting it forever', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    // A half-written backup from an interrupted copy / ENOSPC.
+    writeFileSync(bak, '[{"larkAppId":"cli_a","backendType":"pty","PARTIAL');
+
+    const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+    expect(res.migrated).toEqual(['cli_a']);
+
+    // The canonical backup is now a usable, private rollback copy.
+    const restored = JSON.parse(readFileSync(bak, 'utf-8'));
+    expect(Array.isArray(restored)).toBe(true);
+    expect(restored[0].backendType).toBe('pty');
+    expect(statSync(bak).mode & 0o777).toBe(0o600);
+    // The corrupt artifact is quarantined rather than silently discarded.
+    const quarantined = readdirSync(dir).filter((n) => n.startsWith('bots.json.bak-pty-v1.corrupt-'));
+    expect(quarantined.length).toBeGreaterThan(0);
+    // No temp backup leftovers.
+    expect(readdirSync(dir).filter((n) => n.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('never publishes a non-0600 backup when the source config is group/world readable', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    chmodSync(botsPath, 0o644);
+    await migrateLegacyPtyConfigOnDisk(botsPath);
+    expect(statSync(`${botsPath}.bak-pty-v1`).mode & 0o777).toBe(0o600);
   });
 
   it('never throws on malformed or non-array json', async () => {

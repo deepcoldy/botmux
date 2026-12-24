@@ -19,6 +19,51 @@ import { isLegacyPtyBackend } from '../core/backend-type.js';
 import { resolveBotsConfigPath } from './sandbox-migration.js';
 import { logger } from '../utils/logger.js';
 
+/** True only when `file` is a readable JSON array — the shape a bots.json
+ *  backup must have to be a usable rollback copy. */
+async function isJsonArrayFile(file: string): Promise<boolean> {
+  try {
+    return Array.isArray(JSON.parse(await fsp.readFile(file, 'utf-8')));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Publish the one-time rollback backup at `bak` atomically with 0o600.
+ *
+ * A valid existing backup is kept (first-wins). A missing or corrupt canonical
+ * backup (an interrupted copy / ENOSPC may have left a truncated file under the
+ * final name on older runs) is replaced: bytes are copied to a same-directory
+ * temp file, chmod'ed to 0o600 and validated as a JSON array BEFORE the atomic
+ * rename, so a crash can never leave a half-written file at `bak` that later
+ * boots mistake for a valid backup. The pre-migration `path` is still untouched
+ * at this point, so the new copy is the correct rollback generation.
+ */
+async function ensurePtyBackup(path: string, bak: string): Promise<void> {
+  if (existsSync(bak) && await isJsonArrayFile(bak)) {
+    // A valid backup is kept first-wins, but an earlier interrupted chmod may
+    // have left it group/world-readable; re-harden it (best effort).
+    try { await fsp.chmod(bak, 0o600); } catch { /* read-only FS etc.; content is valid */ }
+    return;
+  }
+  if (existsSync(bak)) {
+    // Preserve the corrupt artifact for forensics; best-effort — the atomic
+    // rename below replaces it even if this quarantine rename fails.
+    const quarantined = `${bak}.corrupt-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    try { await fsp.rename(bak, quarantined); } catch { /* fall through to atomic replace */ }
+  }
+  const tmp = `${bak}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await fsp.copyFile(path, tmp);
+    await fsp.chmod(tmp, 0o600);
+    if (!await isJsonArrayFile(tmp)) throw new Error('pty backup failed JSON-array validation');
+    await fsp.rename(tmp, bak); // same directory → atomic
+  } finally {
+    await fsp.rm(tmp, { force: true }).catch(() => { /* tmp may already be renamed */ });
+  }
+}
+
 /**
  * Migrate every entry with legacy `backendType: "pty"` in `path` to `"hc"`.
  * Returns the appIds that were migrated (empty = file untouched). Never throws
@@ -45,10 +90,7 @@ export async function migrateLegacyPtyConfigOnDisk(
       }
       if (!migrated.length) return { migrated };
       const bak = `${path}.bak-pty-v1`;
-      if (!existsSync(bak)) {
-        await fsp.copyFile(path, bak);
-        await fsp.chmod(bak, 0o600);
-      }
+      await ensurePtyBackup(path, bak);
       await writeRawConfigAtomic(path, raw);
       logger.info(`[pty-migration] migrated legacy backendType=pty → hc for ${migrated.length} bot(s): ${migrated.join(', ')} (backup: ${bak})`);
       return { migrated };
