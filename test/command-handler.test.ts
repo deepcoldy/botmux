@@ -14656,14 +14656,18 @@ describe('handleCommand', () => {
       expect(replies[0]![1]).toBe(t('cmd.oncall.lock_timeout', undefined, 'zh'));
     });
 
-    it('does not map an unrelated error into the oncall receipt (outer log-only catch keeps its semantics)', async () => {
+    it('does not map an unrelated error into the oncall receipt (outer catch sends generic internal error)', async () => {
       vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('boom'));
       const deps = makeDeps(makeDaemonSession());
 
       await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
-      // The structural guard must not swallow ordinary errors into a receipt;
-      // handleCommand's outer catch logs them without a chat reply.
-      expect(vi.mocked(deps.sessionReply)).not.toHaveBeenCalled();
+      // The structural guard must not swallow ordinary errors into the oncall lock-timeout receipt;
+      // handleCommand's outer catch logs the error and replies with a sanitized generic internal error.
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(t('cmd.internal_error', { cmd: '/oncall' }, 'zh'));
+      expect(replies[0]![1]).not.toBe(t('cmd.oncall.lock_timeout', undefined, 'zh'));
+      expect(String(replies[0]![1])).not.toContain('boom');
     });
   });
 
@@ -17911,5 +17915,34 @@ describe('command guards — no-session / transfer-in-progress replies', () => {
       vi.mocked(isSessionTransferring).mockReturnValue(false);
     }
     expect(sessionTexts(deps)).toEqual([t('cmd.session.transfer_in_progress')]);
+  });
+});
+
+describe('handleCommand top-level error feedback', () => {
+  it('sends a sanitized cmd.internal_error reply when a command throws unexpectedly', async () => {
+    const ds = makeDaemonSession();
+    const deps = makeDeps(ds);
+    vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('secret_token=abc123\n    at /internal/secret/path.ts:42'));
+
+    await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
+
+    const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+    expect(replies).toEqual([t('cmd.internal_error', { cmd: '/oncall' })]);
+    for (const reply of replies) {
+      expect(reply).not.toContain('secret_token');
+      expect(reply).not.toContain('/internal/secret/path.ts');
+    }
+  });
+
+  it('swallows secondary sessionReply failure cleanly when reporting cmd.internal_error', async () => {
+    const ds = makeDaemonSession();
+    const deps = makeDeps(ds);
+    vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('unexpected crash'));
+    vi.mocked(deps.sessionReply).mockRejectedValueOnce(new Error('lark network down'));
+
+    await expect(
+      handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID),
+    ).resolves.toBeUndefined();
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, t('cmd.internal_error', { cmd: '/oncall' }), undefined, LARK_APP_ID, 'msg_001');
   });
 });
