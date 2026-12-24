@@ -333,6 +333,9 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     const direct = { ...facts, substituteTrigger: false, directGroupBotMention: true, codexAppMixedSubstituteSteer: true };
     const directPolicy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, direct);
     expect(directPolicy().codexAppSubstituteKey).toBeTruthy();
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, {
+      ...direct, humanSender: false, isForeignBot: true, isBotSenderType: true, allowForeignBotSteer: true,
+    })).toEqual({ codexAppSteerable: true });
     for (const override of [{ codexAppMixedSubstituteSteer: false }, { codexAppSubstituteSteer: false }, { directGroupBotMention: false }]) {
       expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...direct, ...override })).toEqual({ codexAppSteerable: true });
     }

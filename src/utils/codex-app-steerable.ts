@@ -109,9 +109,10 @@ export function isMixedDirectKey(key?: string): boolean {
 
 export function matchesSteerScope(root?: string, next?: string): boolean {
   if (root === next) return true;
-  // Unscoped inputs (including authenticated card answers) keep ordinary
-  // steering semantics until a substitute is involved.
-  if (!root || !next) return isMixedDirectKey(root ?? next);
+  // A mixed direct root may accept an authorized unscoped card answer. Once
+  // that answer collapses the bound scope, no scoped direct sender may re-enter.
+  if (!next) return isMixedDirectKey(root);
+  if (!root) return false;
   return (isMixedDirectKey(root) && next.startsWith(root))
     || (isMixedDirectKey(next) && root.startsWith(next));
 }

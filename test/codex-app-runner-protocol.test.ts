@@ -63,7 +63,7 @@ describe('Codex App runner input protocol', () => {
     const other = input('om_other', 'mixed:alice:["B"]');
     const prefix = [first, direct, other];
     const ordinary = { replyTurnId: 'om_ordinary', codexAppSteerable: true };
-    expect(matchesSteerScope(undefined, direct.codexAppSubstituteKey)).toBe(true);
+    expect(matchesSteerScope(undefined, direct.codexAppSubstituteKey)).toBe(false);
     expect(dutySteerBatch(direct, [ordinary, first], 'om_first')).toEqual([ordinary]);
     expect(dutySteerBatch(direct, [first], 'om_first', [{ input: direct }, { input: ordinary }])).toBeUndefined();
     expect(dutySteerBatch(direct, prefix, 'om_other')).toEqual([first, direct]);

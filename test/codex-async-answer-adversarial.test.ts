@@ -164,6 +164,23 @@ describe('correlated async answer adversarial production probes', () => {
     }, 'ou_owner'));
     expect(runnerScope().canSteer(turn, answer())).toBe(true);
   });
+  it('keeps another sender out after an unscoped answer joins a mixed direct turn', () => {
+    const scope = runnerScope();
+    const facts = {
+      humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false, explicitBotSteer: false,
+      codexAppSubstituteSteer: true, codexAppMixedSubstituteSteer: true, directGroupBotMention: true, substituteTrigger: false,
+      messageListener: false, controlRewrite: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false, vcMeetingReceiver: false,
+    };
+    const turn = root();
+    turn.accepted[0].input = codexAppAdmissionPolicy(facts, 'ou_alice');
+    const ordinary = {
+      input: { codexAppSteerable: true }, replyTurnId: 'codex-async-answer-probe', clientUserMessageId: 'codex-async-answer-probe',
+    };
+    turn.accepted.push(ordinary);
+    const bob = { ...codexAppAdmissionPolicy(facts, 'ou_bob'), content: 'bob', replyTurnId: 'om_bob' };
+    expect(scope.canSteer(turn, bob)).toBe(false);
+    expect(scope.canSteer(turn, answer())).toBe(true);
+  });
   it('rechecks a newer native Goal after ensureThread awaits without dispatching or losing the answer', async () => {
     vi.useFakeTimers(); const scope = runnerScope(); const input = answer();
     Object.assign(scope, {
