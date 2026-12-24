@@ -145,7 +145,10 @@ describe('persistent runtime deployment', () => {
     expect(result.status).toBe(1);
     expect(readFileSync(join(staged.root, 'dist/.runtime-build-id'), 'utf8').trim()).toBe(f.buildId);
   });
-  it.each([[], ['--watch']])('refuses a direct dashboard build %j before deleting published assets', args => {
+  it.each([
+    { label: 'default build', argv: [] as string[] },
+    { label: '--watch', argv: ['--watch'] },
+  ])('refuses a direct dashboard build ($label) before deleting published assets', ({ argv }) => {
     const f = fixture();
     for (const name of ['build-dashboard.mjs', 'check-bun-version.mjs']) copyFileSync(
       fileURLToPath(new URL('../scripts/' + name, import.meta.url)), join(f.sourceRoot, 'scripts', name));
@@ -155,7 +158,7 @@ describe('persistent runtime deployment', () => {
     mkdirSync(join(f.sourceRoot, 'dist/dashboard-web')); writeFileSync(join(f.sourceRoot, 'dist/dashboard-web/published.js'), 'keep');
     const staged = stagePersistentRuntime(f);
     const script = pathToFileURL(join(staged.root, 'scripts/build-dashboard.mjs')).href;
-    const result = spawnSyncTsEval('process.argv.push(...' + JSON.stringify(args) + '); await import(' + JSON.stringify(script) + ');',
+    const result = spawnSyncTsEval('process.argv.push(...' + JSON.stringify(argv) + '); await import(' + JSON.stringify(script) + ');',
       { cwd: staged.root, encoding: 'utf8', timeout: 3000 });
     expect(result.status).toBe(1);
     expect(existsSync(join(staged.root, 'dist/dashboard-web/published.js'))).toBe(true);
