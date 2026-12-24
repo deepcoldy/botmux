@@ -240,9 +240,10 @@ function clientAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
 }
 
-/** Parse `lsof -n -U -F pcn` for non-Linux hosts (notably macOS). */
-export function parseLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
+function inspectLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
   const refs = new Map();
+  const holderSockets = new Set();
+  const unknownHolderSockets = new Set();
   let ok = true;
   let pid;
   let command;
@@ -253,19 +254,30 @@ export function parseLsofTmuxServers(output, sockets, identityForPid = testProce
     if (command !== 'tmux: server' && command !== 'tmux') continue;
     const socket = line.slice(1).replace(/ \(deleted\)$/, '');
     if (!sockets.has(socket)) continue;
+    // Holder evidence does not depend on ps/start-identity inspection. Even an
+    // unidentified holder vetoes socket-path absence as proof of process death.
+    holderSockets.add(socket);
     const identity = identityForPid(pid);
-    if (!identity) { ok = false; continue; }
+    if (!identity) { ok = false; unknownHolderSockets.add(socket); continue; }
     refs.set(`${pid}\t${socket}`, { pid, identity, socket });
   }
-  return { ok, refs: [...refs.values()] };
+  return { ok, refs: [...refs.values()], scanComplete: true, holderSockets, unknownHolderSockets };
+}
+
+/** Parse `lsof -n -U -F pcn` for non-Linux hosts (notably macOS). */
+export function parseLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
+  const { ok, refs } = inspectLsofTmuxServers(output, sockets, identityForPid);
+  return { ok, refs };
 }
 
 function discoverLsofTmuxServers(sockets) {
   const result = spawnSync('lsof', ['-n', '-U', '-F', 'pcn'], {
     encoding: 'utf8', timeout: 3_000,
   });
-  if (result.error || result.status !== 0) return { ok: false, refs: [] };
-  return parseLsofTmuxServers(String(result.stdout ?? ''), sockets);
+  if (result.error || result.status !== 0) {
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
+  return inspectLsofTmuxServers(String(result.stdout ?? ''), sockets);
 }
 
 /**
@@ -275,10 +287,14 @@ function discoverLsofTmuxServers(sockets) {
  * directory is gone; a pid captured later is only used with its start identity.
  */
 function discoverTmuxServers(sockets) {
-  if (sockets.size === 0) return { ok: true, refs: [] };
+  if (sockets.size === 0) {
+    return { ok: true, refs: [], scanComplete: true, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
   if (process.platform !== 'linux') return discoverLsofTmuxServers(sockets);
   let table;
-  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch { return { ok: false, refs: [] }; }
+  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch {
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
   const inodeToSocket = new Map();
   for (const line of table.split('\n')) {
     const fields = line.trim().split(/\s+/);
@@ -287,9 +303,19 @@ function discoverTmuxServers(sockets) {
     if (sockets.has(path)) inodeToSocket.set(fields[6], path);
   }
   const refs = new Map();
+  const holderSockets = new Set();
+  const unknownHolderSockets = new Set();
   let ok = true;
+  // Holder evidence has a separate completeness bit: failure to read a matching
+  // holder's ps identity makes `ok` false, but must not make an unrelated
+  // holder-less socket ineligible for death corroboration. Conversely, any
+  // structural table/process/fd inspection failure vetoes absence for all
+  // sockets in this scan because a holder could have been missed.
+  let scanComplete = true;
   let entries = [];
-  try { entries = readdirSync('/proc'); } catch { return { ok: false, refs: [] }; }
+  try { entries = readdirSync('/proc'); } catch {
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
   const reaperUid = typeof process.geteuid === 'function' ? process.geteuid() : null;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
@@ -298,7 +324,10 @@ function discoverTmuxServers(sockets) {
       let ownerUid;
       try { ownerUid = statSync(join('/proc', entry)).uid; }
       catch (error) {
-        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') ok = false;
+        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+          ok = false;
+          scanComplete = false;
+        }
         continue;
       }
       // The fence and its outer runner start every test server under their own
@@ -308,25 +337,44 @@ function discoverTmuxServers(sockets) {
       if (ownerUid !== reaperUid) continue;
     }
     let comm;
-    try { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); } catch { continue; }
+    try { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+        ok = false;
+        scanComplete = false;
+      }
+      continue;
+    }
     if (comm !== 'tmux: server') continue;
     let fds = [];
     try { fds = readdirSync(`/proc/${pid}/fd`); } catch (error) {
-      if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') ok = false;
+      if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+        ok = false;
+        scanComplete = false;
+      }
       continue;
     }
     for (const fd of fds) {
       let target;
-      try { target = readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
+      try { target = readlinkSync(`/proc/${pid}/fd/${fd}`); } catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+          ok = false;
+          scanComplete = false;
+        }
+        continue;
+      }
       const match = /^socket:\[(\d+)\]$/.exec(target);
       const socket = match ? inodeToSocket.get(match[1]) : undefined;
       if (!socket) continue;
+      // Record the holder before ps identity inspection. This includes sockets
+      // whose pathname has already been unlinked: a later "no such file" probe
+      // must not erase this contrary evidence and leave the live server behind.
+      holderSockets.add(socket);
       const identity = testProcessIdentity(pid);
-      if (!identity) { ok = false; continue; }
+      if (!identity) { ok = false; unknownHolderSockets.add(socket); continue; }
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  return { ok, refs: [...refs.values()] };
+  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets };
 }
 
 function reapingCandidates(registered, intents) {
@@ -336,9 +384,25 @@ function reapingCandidates(registered, intents) {
   // Registered rows are append-only history: a dead server's row must not hide
   // a later start on the same socket. Only a current discovery settles an intent.
   const pending = [...intents.keys()].filter(socket => !discovered.refs.some(ref => ref.socket === socket));
-  const unresolved = discovered.ok ? [] : pending
+  // Keep one unresolved record per socket, not merely per socket without a
+  // usable ref. An identified replacement and an unidentified old holder can
+  // coexist on the same pathname; the former must not hide the latter. A
+  // structurally incomplete scan is inconclusive even for sockets that already
+  // have a recognized ref, because another holder may have been missed.
+  const unresolvedSockets = new Set(discovered.ok ? [] : pending);
+  if (!discovered.scanComplete) {
+    for (const socket of intents.keys()) unresolvedSockets.add(socket);
+  }
+  for (const socket of discovered.unknownHolderSockets) unresolvedSockets.add(socket);
+  const unresolved = [...unresolvedSockets]
     .map(socket => ({ pid: 0, identity: 'inspection_unknown', socket }));
-  return { refs: [...refs.values()], discoveredRefs: discovered.refs, pending, unresolved };
+  // A socket probe can prove that no server answers at the pathname, not that
+  // no original process survives an unlink. Only a complete holder scan with no
+  // contrary holder is eligible for the subsequent two-probe reconciliation.
+  const noHolderSockets = new Set(discovered.scanComplete
+    ? [...intents.keys()].filter(socket => !discovered.holderSockets.has(socket))
+    : []);
+  return { refs: [...refs.values()], discoveredRefs: discovered.refs, pending, unresolved, noHolderSockets };
 }
 
 function reapServer(ref) {
@@ -638,10 +702,13 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // this root sweep (used by the in-child tmux fence teardown and the Bun
   // runner) previously did not. Reuse that proof here, with one shared deadline
   // across sockets so a genuinely unprovable host cannot spend the whole file
-  // wall; responding/unknown probes keep the failure (fail-closed).
+  // wall. Only a complete scan with no holder may enter reconciliation:
+  // responding/unknown probes, incomplete discovery and observed holders all
+  // keep the failure (fail-closed), including a live server whose socket was
+  // unlinked before the sweep.
   const unknownSockets = [...new Set(
     tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
-  )];
+  )].filter(socket => candidates.noHolderSockets.has(socket));
   if (unknownSockets.length > 0) {
     const env = options.env ?? process.env;
     const tmux = options.tmux ?? resolveTmuxBinary(env);

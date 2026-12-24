@@ -293,40 +293,88 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   }, 20_000);
 
-  it('root sweep runs socket corroboration when inspection stays unknown', () => {
-    // The test above kills the server before its second sweep, where ordinary
-    // rediscovery already clears the pending socket; that path does not prove
-    // the new reconcile wiring. Here `ps` inspection keeps failing across both
-    // sweeps (the loaded-host window), while the probe tmux wrapper gives two
-    // explicit absence answers, standing in for the real binary once the server
-    // has actually died. The root sweep must apply that proof and drop the
-    // inspection_unknown record. Removing the reconciliation block fails this.
+  it('root sweep clears a dead socket but retains an unlinked live holder when identity inspection fails', () => {
+    // A missing socket pathname is not proof of process death: Linux can keep
+    // the original /proc/net/unix path and the server fd after unlink. Force ps
+    // to fail so discovery sees the live holder but cannot establish its start
+    // identity. The dead target has no holder and two real absence answers, so
+    // only that target may be reconciled; the unlinked live target must retain
+    // inspection_unknown and its cleanup evidence.
     const dir = root('/tmp/bmx-reaper-root-sweep-prove-');
-    const socket = join(dir, 'tmux-0', 'botmux');
-    const pid = startServer(socket);
-    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), `pending\t${socket}\t999999\n`);
+    const deadSocket = join(dir, 'tmux-0', 'dead');
+    const liveSocket = join(dir, 'tmux-0', 'live-unlinked');
+    const deadPid = startServer(deadSocket);
+    const livePid = startServer(liveSocket);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME),
+      `pending\t${deadSocket}\t999999\npending\t${liveSocket}\t999999\n`);
     const fakeBin = join(dir, 'fakebin');
     mkdirSync(fakeBin, { recursive: true });
     writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
-    const absentTmux = join(dir, 'tmux-absent');
-    writeFileSync(absentTmux, `#!/bin/sh
-if [ "\$3" = "display-message" ]; then
-  echo "no server running on ${socket}" >&2
-  exit 1
-fi
-exit 0
-`, { mode: 0o755 });
+
+    const killed = spawnSync(realTmux!, ['-S', deadSocket, 'kill-server'], { stdio: 'ignore' });
+    expect(killed.status).toBe(0);
+    rmSync(liveSocket, { force: true });
 
     const previousPath = process.env.PATH;
-    process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+    let result: ReturnType<typeof reapRegisteredTestProcesses>;
     try {
-      const result = reapRegisteredTestProcesses(dir, { tmux: absentTmux, reconcileDeadlineMs: 5_000 });
-      expect(result.tmuxFailed).toEqual([]);
+      process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+      result = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 5_000 });
     } finally {
       process.env.PATH = previousPath;
-      spawnSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
-      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
     }
+    const liveAliveAfterSweep = alive(livePid);
+    const liveIdentity = serverIdentities.get(livePid);
+    if (liveIdentity && testProcessIdentity(livePid) === liveIdentity) {
+      try { process.kill(livePid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+
+    expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'inspection_unknown', socket: liveSocket }]);
+    expect(liveAliveAfterSweep).toBe(true);
+    expect(alive(deadPid)).toBe(false);
+  }, 20_000);
+
+  it('root sweep retains an unidentified old holder beside a recognized replacement on the same socket', () => {
+    // Unlink does not kill the old server, so a replacement can bind the same
+    // pathname with a second inode. The recognized replacement must not hide
+    // the old holder's identity failure: both are discovered under one socket,
+    // but only the replacement has a reapable ref.
+    const dir = root('/tmp/bmx-reaper-replacement-holder-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const oldPid = startServer(socket);
+    rmSync(socket, { force: true });
+    const replacementPid = startServer(socket);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), `pending\t${socket}\t999999\n`);
+
+    const previousPath = process.env.PATH;
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), `#!/bin/sh
+if [ "\$2" = "${oldPid}" ]; then
+  exit 2
+fi
+PATH=${JSON.stringify(previousPath ?? '')}
+export PATH
+exec ps "\$@"
+`, { mode: 0o755 });
+
+    let result: ReturnType<typeof reapRegisteredTestProcesses>;
+    try {
+      process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+      result = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 5_000 });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    const oldAliveAfterSweep = alive(oldPid);
+    const replacementAliveAfterSweep = alive(replacementPid);
+    const oldIdentity = serverIdentities.get(oldPid);
+    if (oldIdentity && testProcessIdentity(oldPid) === oldIdentity) {
+      try { process.kill(oldPid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+
+    expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'inspection_unknown', socket }]);
+    expect(oldAliveAfterSweep).toBe(true);
+    expect(replacementAliveAfterSweep).toBe(false);
   }, 20_000);
 
   it('resolveTmuxBinary skips the fence shim and finds the real binary', () => {
