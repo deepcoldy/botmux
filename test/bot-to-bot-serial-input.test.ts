@@ -304,11 +304,13 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     const session = ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } });
     const facts = {
       humanSender: true, isBotSenderType: false, isForeignBot: false, explicitBotSteer: false,
-      adopted: false, substituteTrigger: true, controlRewrite: false, messageListener: false,
+      adopted: false, substituteTrigger: true, codexAppSubstituteSteer: true, controlRewrite: false, messageListener: false,
       vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
     };
     const trigger = { target: { openId: 'ou_target' } };
     const policy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, trigger);
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: undefined }, trigger)).toEqual({});
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, trigger)).toEqual({});
     expect(policy().codexAppSubstituteKey).toBeTruthy();
     expect(policy().codexAppSteerable).toBeUndefined();
     expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});

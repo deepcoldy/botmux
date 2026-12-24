@@ -36,6 +36,7 @@ interface SteerFacts {
    */
   allowForeignBotSteer?: boolean;
   substituteTrigger: boolean;
+  codexAppSubstituteSteer?: boolean;
   controlRewrite: boolean;
   messageListener: boolean;
   vcMeetingReceiver: boolean;
@@ -77,7 +78,7 @@ export function codexAppAdmissionPolicy(
   trigger?: SubstituteTrigger,
 ): CodexAppSteerPolicy {
   if (!facts.substituteTrigger) return computeCodexAppSteerable(facts) ? { codexAppSteerable: true } : {};
-  if (!trigger || !sender || !eligibleForSteering(facts)) return {};
+  if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
   const target = trigger.target;
   if (!target.openId && !target.unionId && !target.userId) return {};
   return { codexAppSubstituteKey: JSON.stringify([sender, target.appId, target.openId, target.unionId, target.userId]) };

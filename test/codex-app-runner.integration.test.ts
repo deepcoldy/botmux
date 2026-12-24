@@ -4620,7 +4620,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     const send = (id: string, user: string, owner: string) => {
       const policy = codexAppAdmissionPolicy({
         humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
-        explicitBotSteer: false, substituteTrigger: !!owner, controlRewrite: false,
+        explicitBotSteer: false, codexAppSubstituteSteer: true, substituteTrigger: !!owner, controlRewrite: false,
         messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
       }, user, owner ? { target: { openId: owner } } : undefined);
       const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,

@@ -15391,6 +15391,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
+  const [substituteSteer, setSubstituteSteer] = useState(props.bot.codexAppSubstituteSteer === true);
   const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
   const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -15552,12 +15553,13 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setTopicGroups(next?.topicGroups !== false);
     setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
+    setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -15621,9 +15623,12 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         }
         props.patchBot(props.bot.larkAppId, {
           substituteMode: next,
-          // 仅在本次保存显式携带这两项时同步本地行；「关闭替身」等精简载荷不动它们。
+          // 仅同步本次保存显式携带的选项；「关闭替身」等精简载荷不动它们。
           ...(body.substituteIntentPlugin !== undefined
             ? { substituteIntentPlugin: body.substituteIntentPlugin || undefined }
+            : {}),
+          ...(body.codexAppSubstituteSteer !== undefined
+            ? { codexAppSubstituteSteer: body.codexAppSubstituteSteer }
             : {}),
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
@@ -15666,7 +15671,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -15792,6 +15797,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         title={tr('botDefaults.substituteTopicActive')}
         help={tr('botDefaults.substituteTopicActiveHelp')}
         onChange={setTopicActiveSessionTrigger}
+      />
+      <ToggleRow
+        checked={substituteSteer}
+        disabled={busy}
+        dataAction="toggle-codex-app-substitute-steer"
+        title={tr('botDefaults.codexAppSubstituteSteer')}
+        help={tr('botDefaults.codexAppSubstituteSteerHelp')}
+        onChange={setSubstituteSteer}
       />
       <ToggleRow
         checked={topicSessions}

@@ -7,6 +7,7 @@ import { executionDisplayTurnId } from '../src/core/session-execution-activity.j
 import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
 import { resolveQueuedActivationEffectiveTurn } from '../src/services/queued-activation-reconcile.js';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
+import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
 function stripTypeScriptTypes(source: string, _options?: unknown) {
   return ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
 }
@@ -464,20 +465,20 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
     assert.equal(facts.allowForeignBotSteer, false);
   });
 
-  it('freezes the scoped substitute key onto the new-topic ds without an unrestricted steer grant', () => {
+  it.each([undefined, false, true])('scopes new substitute turns only when opted in (%s)', enabled => {
     const key = '["ou_alice",null,"ou_owner",null,null]';
     const ds = newTopic({
       openingPostMention,
       session: {sessionId:'test-session', status:'active', cliId:'codex-app', createdAt:new Date().toISOString(),
         replyTargets: { firstTurn: { senderOpenId:'ou_alice' } }},
       larkAppId:'test-app',chatId:'test-chat',chatType:'group',scope:'thread',now:Date.now(),
-      cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg:{},pinnedWorkingDir:'/test/base',autoWt:true,
+      cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg:{codexAppSubstituteSteer:enabled},pinnedWorkingDir:'/test/base',autoWt:true,
       promptContent:'@owner 继续',replyAnchorId:'firstTurn',anchor:'firstTurn',codexAppVisibleText:undefined,
       codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
       parsed:{senderType:'user',mentions:[]},
       substituteTrigger:{ target: { openId: 'ou_owner' } },shouldSendSubstituteControlCard:false,
       newTopicSender:{openId:'ou_alice'},
-      codexAppAdmissionPolicy:()=>({ codexAppSubstituteKey: key }),
+      codexAppAdmissionPolicy,
       isKnownPeerBot:()=>false,
       config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_alice',isBotSenderType:false,
       botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
@@ -486,7 +487,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       resolveBotToBotSerialInput,
       readGlobalConfig:()=>({}),
     });
-    assert.equal(ds.pendingCodexAppSubstituteKey, key);
+    assert.equal(ds.pendingCodexAppSubstituteKey, enabled ? key : undefined);
     assert.equal(ds.pendingCodexAppSteerable, undefined);
   });
 });
