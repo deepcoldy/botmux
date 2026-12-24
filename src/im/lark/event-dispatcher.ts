@@ -10174,7 +10174,11 @@ export function createLarkEventDispatcherRuntime(
         }
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
-        && getBot(larkAppId).config.substituteTopicSessions === true;
+        && (getBot(larkAppId).config.substituteTopicSessions === true
+          // A group may already own an unrestricted app-server. Never reuse
+          // that runner or its context for a personal reply.
+          || (getBot(larkAppId).config.cliId === 'codex-app' && substituteCfg?.personalSubstitute
+            && substituteCfg.readOnlyTools === true));
       // A direct bot request keeps the regular-group policy even if the user
       // also mentions a configured substitute target in the same message.
       if (isolateSubstituteTopics && explicitlyMentionedThisBot) substituteTrigger = undefined;

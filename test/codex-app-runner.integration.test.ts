@@ -757,6 +757,7 @@ function readRequests(logPath: string): Array<Record<string, any>> {
 }
 
 async function exerciseRunner(opts: {
+  isolated?: boolean;
   version: string;
   behavior?: 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
@@ -792,7 +793,7 @@ async function exerciseRunner(opts: {
   };
   const harness = startRunner(
     fakeCodex, dir, logPath, opts.version, opts.behavior ?? 'success', control.bootstrap.path,
-    opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
+    opts.isolated ? { extraArgs: ['--isolated-substitute'] } : opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
       : opts.behavior?.startsWith('lost-terminal') ? { env: { BOTMUX_TEST_STALL_MS: '200' } } : {},
   );
 
@@ -841,6 +842,49 @@ async function exerciseRunner(opts: {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+it('isolates Codex App substitutes and preserves signed final routing', async () => {
+  const args = createCodexAppAdapter('codex').buildArgs({
+    sessionId: SESSION_ID, substituteReadOnly: true, resume: true, resumeSessionId: 'existing',
+    model: 'test-model', reasoningEffort: 'medium',
+  });
+  expect(args).toContain('--isolated-substitute');
+  expect(args).not.toContain('--thread-id');
+  expect(args).toContain('test-model');
+  const { requests, final } = await exerciseRunner({ version: '0.180.0', isolated: true });
+  expect(requests.find(r => r.method === 'thread/start')?.params).toMatchObject({
+    isolatedDynamicTools: true, ephemeral: true, dynamicTools: [], environments: [],
+    baseInstructions: expect.any(String), developerInstructions: expect.any(String),
+  });
+  const turn = requests.find(r => r.method === 'turn/start')!.params;
+  expect(turn).not.toHaveProperty('sandboxPolicy');
+  expect(turn).not.toHaveProperty('approvalPolicy');
+  expect(final).toMatchObject({ replyTurnId: 'om_integration_123', content: expect.stringContaining('fake answer') });
+});
+
+it('rejects an app-server that silently ignores isolation before sending input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-isolation-'));
+  const fakeCodex = join(dir, 'fake-codex');
+  const logPath = join(dir, 'requests.jsonl');
+  copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+  chmodSync(fakeCodex, 0o755);
+  const control = new ControlCollector(dir);
+  await control.listen();
+  const harness = startRunner(fakeCodex, dir, logPath, '0.180.0', 'success', control.bootstrap.path, {
+    extraArgs: ['--isolated-substitute'], env: { FAKE_IGNORE_ISOLATION: '1' },
+  });
+  try {
+    const code = await new Promise(resolve => harness.child.once('exit', resolve));
+    expect(code).toBeGreaterThan(0);
+    expect(readRequests(logPath).map(r => r.method)).toContain('thread/start');
+    expect(readRequests(logPath).map(r => r.method)).not.toContain('turn/start');
+    expect(control.states.some(state => state.acceptingInput)).toBe(false);
+  } finally {
+    await stopChild(harness.child);
+    await control.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it('native persistent fork only submits to the new child', async () => {
   const { requests } = await exerciseRunner({ version: '0.177.4', behavior: 'persistent-fork' });

@@ -13544,6 +13544,9 @@ export function latestReplyDeliveryForRespawn(
   ds: DaemonSession,
   restartEnv?: { env?: Record<string, string> | null; envUnset?: readonly string[] | null },
 ): 'send' | 'transcript' | undefined {
+  // Keep the same frozen delivery contract as a fresh worker. A restricted
+  // substitute cannot call botmux send, even if the bot's default changes.
+  if (ds.session.substituteTranscriptDelivery === true) return 'transcript';
   try {
     const botCfg = getBot(ds.larkAppId).config;
     const sourceEnv = restartEnv === undefined

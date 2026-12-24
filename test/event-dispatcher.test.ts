@@ -1215,6 +1215,7 @@ function setupBotState(opts?: {
 	  cardActionAckTimeoutMs?: number;
 	  clientAssertion?: { command: string; args?: string[] };
 	  substituteIntentPlugin?: string;
+  cliId?: 'claude-code' | 'codex-app';
   substituteTopicSessions?: boolean;
   substituteMode?: {
 	    enabled: boolean;
@@ -1233,7 +1234,7 @@ function setupBotState(opts?: {
     config: {
       larkAppId: MY_APP_ID,
       larkAppSecret: 'secret',
-      cliId: 'claude-code',
+      cliId: opts?.cliId ?? 'claude-code',
       // 生产里 config.allowedUsers 是原始配置（启动后 resolvedAllowedUsers 才是解析结果）。
       // 默认镜像, 单测可用 configAllowedUsers 单独构造「配了但解析为空」的 fail-closed 场景。
       allowedUsers: opts?.configAllowedUsers ?? opts?.allowedUsers,
@@ -9727,6 +9728,26 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: isolates a Codex App owner reply from the existing group runner', async () => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      transport: 'platform', groupRequirePrefix: false, readOnlyTools: true,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_owner_question',
+      content: JSON.stringify({ text: '@_sub question' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', anchor: 'om_owner_question',
+      substituteTrigger: expect.objectContaining({ personalSubstitute: true }),
+    }));
   });
 
   it('personalSubstitute: routes mention + exact prefix with stripped model text and custom policy', async () => {
