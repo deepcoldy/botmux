@@ -92,31 +92,3 @@ export function unknownFlags(
   }
   return out;
 }
-
-/** Parse `--lines <N>` / `--lines=<N>` for `botmux logs`.
- *  Rejects duplicates, missing values (including `--lines --no-follow`), and
- *  non-positive / non-integer values so invalid tokens are never passed to `tail`. */
-export function parseLogsLinesArg(
-  args: readonly string[],
-  defaultLines = '50',
-): { ok: true; lines: string } | { ok: false; message: string } {
-  const lineFlags = args.filter(arg => arg === '--lines' || arg.startsWith('--lines='));
-  if (lineFlags.length > 1 || flagPresentButValueMissing(args, '--lines', false)) {
-    return { ok: false, message: '❌ --lines 需要一个正整数，例如 --lines 100 或 --lines=100。' };
-  }
-  if (lineFlags.length === 0) return { ok: true, lines: defaultLines };
-  let raw: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === '--lines' && i + 1 < args.length) { raw = args[i + 1]; break; }
-    if (a.startsWith('--lines=')) { raw = a.slice('--lines='.length); break; }
-  }
-  if (raw === undefined || !/^\d+$/.test(raw)) {
-    return { ok: false, message: `❌ --lines 必须是正整数，收到: ${raw ?? ''}` };
-  }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    return { ok: false, message: `❌ --lines 必须是正整数，收到: ${raw}` };
-  }
-  return { ok: true, lines: String(parsed) };
-}

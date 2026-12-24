@@ -224,7 +224,7 @@ import { reapLegacyPm2, liveGodAt } from './core/legacy-pm2-reaper.js';
 import { withFileLock, withFileLockSync, FileLockTimeoutError } from './utils/file-lock.js';
 import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
-import { firstPositional, parseLogsLinesArg, unknownFlags } from './cli/arg-utils.js';
+import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
@@ -5011,19 +5011,16 @@ function warnIfLegacyBotmuxAlive(): void {
 // 也就没有「外部 God 抢占」这个状态需要拒绝；「fleet 停了也能看历史」不变。
 async function cmdLogs(): Promise<void> {
   warnIfLegacyBotmuxAlive();
-  const args = process.argv.slice(3);
-  const parsedLines = parseLogsLinesArg(args);
-  if (!parsedLines.ok) {
-    console.error(parsedLines.message);
-    process.exit(1);
-  }
-  const lines = parsedLines.lines;
-  const follow = !args.includes('--no-follow'); // default: stream like pm2 logs
+  const lines = process.argv.includes('--lines')
+    ? process.argv[process.argv.indexOf('--lines') + 1] || '50'
+    : '50';
+  const follow = !process.argv.includes('--no-follow'); // default: stream like pm2 logs
 
   const bots = loadBotsJson();
   // Support --bot <0-based-index|name|appId> to filter one bot's logs; otherwise
   // tail every bot's files. The supervisor writes daemon-<index>-out/err.log
   // (see fleet-supervisor spawnBot), replacing pm2's out_file/error_file.
+  const args = process.argv.slice(3);
   const selectors = args.filter(arg => arg === '--bot' || arg.startsWith('--bot='));
   if (selectors.length > 1 || flagPresentButValueMissing(args, '--bot')) {
     console.error('❌ 请提供一个 --bot <序号、名称或 appId> 选择。');
@@ -5203,10 +5200,11 @@ async function cmdStatus(): Promise<void> {
   if (restartHint) console.log(restartHint);
   await printTmuxStatusAdvice();
   if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
+  warnIfLegacyBotmuxAlive();
   // The pm2 read-only projection print is gone: the fleet-state table above IS
   // the authoritative status now (supervisor-owned), so there is no second
-  // registry to reconcile against. Legacy pm2 still gets surfaced once by
-  // warnIfLegacyBotmuxAlive at the start of cmdStatus.
+  // registry to reconcile against. Legacy pm2 still gets surfaced by
+  // warnIfLegacyBotmuxAlive above, which is what a pre-migration host needs.
 }
 
 /** tmux below the recommended version, or upgraded but the botmux server
