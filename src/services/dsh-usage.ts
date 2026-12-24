@@ -271,7 +271,7 @@ function scanCandidate(
 
     const text = data.toString('utf8');
     const header = readSessionHeader(text);
-    if (!header || header.id !== nativeId) return { kind: 'ignored', bytes: st.size };
+    if (!header || header.version !== 4 || header.id !== nativeId) return { kind: 'ignored', bytes: st.size };
     const canonical = canonicalPathForHeader(root, header, nativeId);
     if (expected !== canonical && !samePhysicalFile(expected, canonical)) {
       return { kind: 'ignored', bytes: st.size }; // header cwd/id do not identify this path

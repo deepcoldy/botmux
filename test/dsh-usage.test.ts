@@ -171,6 +171,13 @@ describe('DSH usage reader identity and location', () => {
     expect(readDshUsage(id, '/wrong-project', { DSH_HOME: home })).toBeNull();
   });
 
+  it('rejects a log carrying an unsupported header format version', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-badver-')); paths.push(home);
+    const oldHeader = JSON.stringify({ type: 'session', version: 3, id, createdAt: 1, isSeeded: false, delegationDepth: 0, cwd: '/proj' }) + '\n';
+    writeSessionAt(home, '--proj--', id, zlib.zstdCompressSync(Buffer.from(oldHeader + row(1, 1, 19, 4))));
+    expect(readDshUsage(id, '/proj', { DSH_HOME: home })).toBeNull();
+  });
+
   it('fails closed when the same native id has two identity-valid copies', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-usage-dup-')); paths.push(home);
     writeSessionAt(home, '--aaa--', 'session-dup', sessionLog(row(1, 1, 11, 1), { id: 'session-dup', cwd: '/aaa' }));
