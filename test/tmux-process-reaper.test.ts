@@ -11,6 +11,7 @@ import {
   reconcileSocketInspection,
   registerSandboxScriptForCleanup,
   registerTmuxServer,
+  resolveTmuxBinary,
   socketProbeState,
   testProcessIdentity,
 } from '../scripts/test-process-reaper.mjs';
@@ -291,6 +292,54 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
     }
   }, 20_000);
+
+  it('root sweep runs socket corroboration when inspection stays unknown', () => {
+    // The test above kills the server before its second sweep, where ordinary
+    // rediscovery already clears the pending socket; that path does not prove
+    // the new reconcile wiring. Here `ps` inspection keeps failing across both
+    // sweeps (the loaded-host window), while the probe tmux wrapper gives two
+    // explicit absence answers, standing in for the real binary once the server
+    // has actually died. The root sweep must apply that proof and drop the
+    // inspection_unknown record. Removing the reconciliation block fails this.
+    const dir = root('/tmp/bmx-reaper-root-sweep-prove-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const pid = startServer(socket);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), `pending\t${socket}\t999999\n`);
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+    const absentTmux = join(dir, 'tmux-absent');
+    writeFileSync(absentTmux, `#!/bin/sh
+if [ "\$3" = "display-message" ]; then
+  echo "no server running on ${socket}" >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+    try {
+      const result = reapRegisteredTestProcesses(dir, { tmux: absentTmux, reconcileDeadlineMs: 5_000 });
+      expect(result.tmuxFailed).toEqual([]);
+    } finally {
+      process.env.PATH = previousPath;
+      spawnSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 20_000);
+
+  it('resolveTmuxBinary skips the fence shim and finds the real binary', () => {
+    const dir = root('/tmp/bmx-resolve-tmux-');
+    const shimDir = join(dir, 'shim');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(join(shimDir, 'tmux'), '#!/bin/sh\necho refusing host tmux socket\n', { mode: 0o755 });
+    // Only the refusing shim is reachable: the runner must fail closed (null)
+    // rather than probe through a binary that cannot answer private sockets.
+    expect(resolveTmuxBinary({ PATH: `${shimDir}:${dir}/does-not-exist` })).toBeNull();
+    // The real binary later on PATH is selected once the marker shim is skipped.
+    expect(resolveTmuxBinary({ PATH: `${shimDir}:${dirname(realTmux!)}` })).toBe(realTmux);
+  });
 
   it('waits out slow loaded probes when corroborating death (wide reconcile window)', () => {
     // CI run 46784109087 bun-test (1/2): the Bun shard runs one process per
