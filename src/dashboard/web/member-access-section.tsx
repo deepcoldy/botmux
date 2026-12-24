@@ -46,9 +46,13 @@ export function MemberAccessSection(props: {
   // 挂载即加载：群管理抽屉在「成员权限」页签首次打开时才挂载本组件，
   // 所以打开抽屉本身不会打 members-display / 黑名单 / readback 请求。
   const seqRef = useRef(0);
-  // global GET 的独立请求代际：手动重试 / partial 刷新与主加载共用，appId 切换或
-  // 卸载时递增，使旧 Bot 的慢响应不能回写到当前 Bot（app-scoped 身份边界）。
-  const globalSeqRef = useRef(0);
+  // global 操作的两代际：
+  // - targetSeqRef：仅在 appId/chatId 切换或卸载（effect cleanup）时递增，写/读都捕获，
+  //   用于阻止旧 Bot 的慢响应跨目标落地。
+  // - readSeqRef：读操作（手动/partial 刷新）成为最新一代、或写成功落地时递增，
+  //   用于让先于写发起的旧 GET 不得回写覆盖新结果。
+  const targetSeqRef = useRef(0);
+  const readSeqRef = useRef(0);
 
   useEffect(() => {
     if (!members.some(member => member.larkAppId === appId)) {
@@ -67,6 +71,9 @@ export function MemberAccessSection(props: {
       return;
     }
     const seq = ++seqRef.current;
+    // cleanup 已在切换前递增 targetSeq；这里捕获本次目标代际与读版本。
+    const targetGen = targetSeqRef.current;
+    const readGen = readSeqRef.current;
     setDisplays(null);
     setLoadError(false);
     setGranted(new Set());
@@ -75,9 +82,9 @@ export function MemberAccessSection(props: {
     setBlocked({ raw: [], resolved: [] });
     setSelected(new Set());
     setSearch('');
-    void loadAll(seq, appId);
+    void loadAll(seq, targetGen, readGen, appId);
 
-    async function loadAll(seq: number, currentAppId: string): Promise<void> {
+    async function loadAll(seq: number, targetGen: number, readGen: number, currentAppId: string): Promise<void> {
       try {
         const [memberList, blockedState] = await Promise.all([
           loadGroupMemberDisplays(currentAppId, chat.chatId),
@@ -91,6 +98,8 @@ export function MemberAccessSection(props: {
           loadGlobalGranted(currentAppId),
         ]);
         if (seq !== seqRef.current) return;
+        // global 读必须同时仍是同一目标、且读版本未被更新的重试/写推进，否则丢弃。
+        if (targetGen !== targetSeqRef.current || readGen !== readSeqRef.current) return;
         setGranted(active);
         if (activeGlobal.ok) {
           setGlobalGranted(activeGlobal.ids);
@@ -109,16 +118,34 @@ export function MemberAccessSection(props: {
     }
     return () => {
       seqRef.current++;
-      globalSeqRef.current++;
+      targetSeqRef.current++;
     };
   }, [appId, chat.chatId, loadAttempt]);
 
+  /** 写操作开始：捕获目标代际（不推进读版本，避免误杀同目标并发重试）。 */
+  function beginGlobalWrite(): { targetGen: number; targetApp: string } | null {
+    if (!appId) return null;
+    return { targetGen: targetSeqRef.current, targetApp: appId };
+  }
+
+  /** await 后确认写响应仍属于当前目标（切 Bot/chat/卸载会推进 targetSeq）。 */
+  function globalWriteCurrent(handle: { targetGen: number; targetApp: string }): boolean {
+    return handle.targetGen === targetSeqRef.current && handle.targetApp === appId;
+  }
+
+  /** 写成功落地后推进读版本，使任何先于写发起的旧 GET 不得回写。 */
+  function invalidateStaleGlobalReads(): void {
+    readSeqRef.current++;
+  }
+
   async function retryGlobalGrants(): Promise<void> {
     if (!appId) return;
-    const generation = ++globalSeqRef.current;
-    const result = await loadGlobalGranted(appId);
-    // 仅接受最新一代请求：期间发生了更新的重试、appId 切换或卸载都丢弃本响应。
-    if (generation !== globalSeqRef.current) return;
+    const targetGen = targetSeqRef.current;
+    const readGen = ++readSeqRef.current;
+    const targetApp = appId;
+    const result = await loadGlobalGranted(targetApp);
+    // 目标切换或已有更新的读/写代际都丢弃本响应。
+    if (targetGen !== targetSeqRef.current || readGen !== readSeqRef.current) return;
     if (result.ok) {
       setGlobalGranted(result.ids);
       setGlobalLoadError(null);
@@ -172,6 +199,8 @@ export function MemberAccessSection(props: {
     setBusy(true);
     try {
       if (scopeOption === 'global') {
+        const write = beginGlobalWrite();
+        if (!write) return;
         const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -184,10 +213,14 @@ export function MemberAccessSection(props: {
           }),
         });
         const body = await r.json().catch(() => ({}));
+        // 慢写返回时若已切 Bot/chat，整笔结果（含 partial 刷新）都不得落地。
+        if (!globalWriteCurrent(write)) return;
         if (r.ok && body.ok) {
           const subjectIds = (body.subjects ?? []).map((s: any) => String(s.subjectOpenId));
           setGlobalGranted(cur => new Set([...cur, ...subjectIds]));
           setSelected(new Set());
+          // 写已落地：推进读版本，作废先于本写发起、可能返回旧快照的 GET。
+          invalidateStaleGlobalReads();
           toast(tr('grantAdmin.grantGlobalOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
           return;
         }
@@ -291,6 +324,7 @@ export function MemberAccessSection(props: {
   async function revokeRowGlobal(openId: string): Promise<void> {
     if (disabled || busy) return;
     setBusy(true);
+    const write = beginGlobalWrite();
     try {
       const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, {
         method: 'POST',
@@ -302,12 +336,14 @@ export function MemberAccessSection(props: {
         }),
       });
       const body = await r.json().catch(() => ({}));
+      if (!write || !globalWriteCurrent(write)) return;
       if (r.ok && body.ok) {
         setGlobalGranted(cur => {
           const next = new Set(cur);
           next.delete(openId);
           return next;
         });
+        invalidateStaleGlobalReads();
         toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
       } else if (body.error === 'would_open_bot') {
         toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });

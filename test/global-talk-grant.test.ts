@@ -480,6 +480,124 @@ describe('MemberAccessSection global talk grant workflow', () => {
     expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' })
       .findAllByProps({ 'data-action': 'row-revoke-global' })).toHaveLength(0);
   });
+
+  it('旧的初始 global GET 不得覆盖 grant 成功写入的徽章', async () => {
+    let resolveInitialGet: (v: unknown) => void = () => {};
+    const initialGet = new Promise<unknown>(resolve => { resolveInitialGet = resolve; });
+
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (target.endsWith('/members-display')) return jsonResponse(200, { members: MEMBERS });
+      if (target.endsWith('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+      if (target.endsWith('/grants/chat')) return jsonResponse(200, { ok: true, subjects: [] });
+      if (target.endsWith('/grants/global') && method === 'GET') {
+        // 初始读保持 pending，稍后才返回授权前空快照。
+        await initialGet;
+        return jsonResponse(200, { ok: true, items: [] });
+      }
+      if (target.endsWith('/grants/global') && method === 'POST' && body.operation === 'grant') {
+        return jsonResponse(200, { ok: true, subjects: [{ subjectOpenId: 'ou_u1' }] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(MemberAccessSection, { chat: CHAT, members: IN_CHAT, tr }));
+    });
+    await settle(8);
+
+    // 成员已可操作（global 初始读仍 pending）。切全局范围并授权 ou_u1。
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'scope-select' }).props.onChange({ currentTarget: { value: 'global' } });
+    });
+    await act(async () => {
+      renderer.root.findAllByProps({ 'data-action': 'member-select' })
+        .find((c: any) => c.props.value === 'ou_u1')!
+        .props.onChange({ currentTarget: { checked: true } });
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'grant-selected' }).props.onClick();
+    });
+    await settle(6);
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' })
+      .findAllByProps({ 'data-action': 'row-revoke-global' })).toHaveLength(1);
+
+    // 旧的空快照 GET 现在才返回：不得覆盖已成功的写入。
+    await act(async () => { resolveInitialGet(null); });
+    await settle(10);
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' })
+      .findAllByProps({ 'data-action': 'row-revoke-global' })).toHaveLength(1);
+  });
+
+  it('A 的 grant POST pending 时切到 B，partial 响应不得落地或触发 A 刷新', async () => {
+    let resolveAPost: (v: unknown) => void = () => {};
+    const aPost = new Promise<unknown>(resolve => { resolveAPost = resolve; });
+    const cliAGlobalGets: string[] = [];
+
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (target.endsWith('/members-display')) return jsonResponse(200, { members: MEMBERS });
+      if (target.endsWith('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+      if (target.endsWith('/grants/chat')) return jsonResponse(200, { ok: true, subjects: [] });
+      if (target.includes('/grants/global')) {
+        if (method === 'GET') {
+          if (target.includes('/cli_a/')) cliAGlobalGets.push(target);
+          return jsonResponse(200, { ok: true, items: [] });
+        }
+        if (method === 'POST' && target.includes('/cli_a/') && body.operation === 'grant') {
+          await aPost;
+          // partial：第一主体已落库，但响应在切 Bot 后才放行。
+          return jsonResponse(500, { ok: false, partial: [{ subjectOpenId: 'ou_u1' }] });
+        }
+        return jsonResponse(200, { ok: true, items: [] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    const chatA: GroupChat = { chatId: 'oc_a', memberBots: [{ larkAppId: 'cli_a', botName: 'A', inChat: true }] };
+    const botsA: GroupMemberBot[] = [{ larkAppId: 'cli_a', botName: 'A', inChat: true }];
+    const chatB: GroupChat = { chatId: 'oc_b', memberBots: [{ larkAppId: 'cli_b', botName: 'B', inChat: true }] };
+    const botsB: GroupMemberBot[] = [{ larkAppId: 'cli_b', botName: 'B', inChat: true }];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(MemberAccessSection, { chat: chatA, members: botsA, tr }));
+    });
+    await settle(8);
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'scope-select' }).props.onChange({ currentTarget: { value: 'global' } });
+    });
+    await act(async () => {
+      renderer.root.findAllByProps({ 'data-action': 'member-select' })
+        .find((c: any) => c.props.value === 'ou_u1')!
+        .props.onChange({ currentTarget: { checked: true } });
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'grant-selected' }).props.onClick();
+    });
+    await settle(3);
+    const getsBeforeSwitch = cliAGlobalGets.length;
+
+    // 父级切到 B。
+    act(() => {
+      renderer.update(React.createElement(MemberAccessSection, { chat: chatB, members: botsB, tr }));
+    });
+    await settle(8);
+
+    // 放行 A 的 partial 写响应。
+    await act(async () => { resolveAPost(null); });
+    await settle(10);
+
+    // B 不得出现 A 的 ou_u1 徽章；partial 不得在 cleanup 后启动新的 A GET。
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' })
+      .findAllByProps({ 'data-action': 'row-revoke-global' })).toHaveLength(0);
+    expect(cliAGlobalGets.length).toBe(getsBeforeSwitch);
+  });
 });
 
 describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {
