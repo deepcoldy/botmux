@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { copyText } from './clipboard.js';
-import { useT } from './react-hooks.js';
+import { useT, useDashboardLocale } from './react-hooks.js';
 import { t as defaultT } from './ui.js';
 import { zeroInjectionPreviewNotice, type CustomizationScenario } from './customization-scenario.js';
+import { CUSTOMIZATION_CHANNEL_TITLE_EN, customizationMetaText } from './customization-meta-en.js';
 
 export type PreviewChannelKind = 'system-prompt' | 'hook-additional-context' | 'pty-inline' | 'terminal-echo';
 export interface PreviewChannel {
@@ -49,6 +50,7 @@ export function CustomizationPreviewPanel(props: {
 }) {
   const { preview } = props;
   const tr = useT();
+  const uiLocale = useDashboardLocale();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState<string | null>(null);
   const refs = useRef<Record<string, HTMLElement | null>>({});
@@ -89,7 +91,7 @@ export function CustomizationPreviewPanel(props: {
             >
               <div className="cz-channel-head">
                 <span className={`cz-channel-badge cz-channel-${item.channelKind}`}>{channelBadge(item.channelKind, tr)}</span>
-                <b>{item.label}</b>
+                <b>{customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.id, item.label, uiLocale)}</b>
               </div>
               <div className="cz-channel-meta">{tr('customization.preview.channelMeta', { chars: item.charCount, tokens: item.estTokens, fragments: item.fragmentKeys.length })}</div>
               <pre className={`cz-channel-text${isOpen ? '' : ' cz-channel-text-closed'}`}>{item.text}</pre>

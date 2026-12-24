@@ -7,7 +7,15 @@ import { setLeaveGuard } from './leave-guard.js';
 import { copyText } from './clipboard.js';
 import { useProviderRoster } from './provider-roster.js';
 import { controlCsrfHeaders } from './control-csrf.js';
-import { useT } from './react-hooks.js';
+import { useT, useDashboardLocale } from './react-hooks.js';
+import {
+  CUSTOMIZATION_BLOCK_LABEL_EN,
+  CUSTOMIZATION_BLOCK_HINT_EN,
+  CUSTOMIZATION_FRAGMENT_LABEL_EN,
+  CUSTOMIZATION_GATE_NOTE_EN,
+  CUSTOMIZATION_CHANNEL_TITLE_EN,
+  customizationMetaText,
+} from './customization-meta-en.js';
 import {
   CustomizationScenarioSelector,
   DEFAULT_CUSTOMIZATION_SCENARIO,
@@ -73,6 +81,24 @@ function fallbackStages(tr: ReturnType<typeof useT>): StageMeta[] {
     { id: 'followup', label: tr('customization.stage.followup.label'), blurb: tr('customization.stage.followup.blurb') },
     { id: 'send', label: tr('customization.stage.send.label'), blurb: tr('customization.stage.send.blurb') },
   ];
+}
+
+const STAGE_I18N_KEYS: Record<StageId, { label: string; blurb: string }> = {
+  new: { label: 'customization.stage.new.label', blurb: 'customization.stage.new.blurb' },
+  followup: { label: 'customization.stage.followup.label', blurb: 'customization.stage.followup.blurb' },
+  send: { label: 'customization.stage.send.label', blurb: 'customization.stage.send.blurb' },
+};
+
+/** The API serves canonical zh stage metadata; re-localize by stable id only
+ *  for the English UI so the normal (non-fallback) path is translated while zh
+ *  keeps the server values verbatim (and any test/custom metadata). Unknown ids
+ *  pass through. */
+function localizeStages(stages: StageMeta[], tr: ReturnType<typeof useT>, uiLocale: string): StageMeta[] {
+  if (uiLocale !== 'en') return stages;
+  return stages.map((s) => {
+    const keys = STAGE_I18N_KEYS[s.id];
+    return keys ? { ...s, label: tr(keys.label), blurb: tr(keys.blurb) } : s;
+  });
 }
 
 function belongsToStage(frag: Fragment, stage: StageId): boolean {
@@ -144,7 +170,14 @@ function FragmentRow(props: {
 }) {
   const { frag, scope, onDirtyChange } = props;
   const tr = useT();
+  const uiLocale = useDashboardLocale();
   const locale = rowLocale(frag, props.locale);
+  // Catalog metadata names follow the Dashboard UI language, not the body
+  // editing locale tab (which defaults to zh).
+  const fragLabel = customizationMetaText(CUSTOMIZATION_FRAGMENT_LABEL_EN, frag.key, frag.label, uiLocale);
+  const gateLabel = frag.gateLabel
+    ? customizationMetaText(CUSTOMIZATION_GATE_NOTE_EN, frag.key, frag.gateLabel, uiLocale)
+    : undefined;
   const ls = frag.locales[locale] ?? { factory: '', override: null };
   const savedValue = ls.override ?? ls.factory;
   const modified = ls.override !== null;
@@ -244,7 +277,7 @@ function FragmentRow(props: {
       <div className="cz-frag-inner">
         <div className="cz-frag-top">
           {props.stageTag ? <span className="cz-stage-tag">{props.stageTag}</span> : null}
-          <span className="cz-frag-label">{frag.label}</span>
+          <span className="cz-frag-label">{fragLabel}</span>
           <code className="cz-frag-key">{frag.key}</code>
           <span className="cz-frag-badges">
             {props.active !== undefined ? <span className={`cz-chip ${props.active ? 'cz-chip-active' : 'cz-chip-inactive'}`}>{props.active ? tr('customization.fragment.active') : tr('customization.fragment.inactive')}</span> : null}
@@ -272,7 +305,7 @@ function FragmentRow(props: {
             {modified ? <button className="cz-link cz-link-reset" disabled={busy} onClick={() => void save(null)}>{tr('customization.fragment.resetFactory')}</button> : null}
           </span>
         </div>
-        {frag.gateLabel ? <div className="cz-gate">{tr('customization.fragment.gatePrefix', { gate: frag.gateLabel })}</div> : null}
+        {gateLabel ? <div className="cz-gate">{tr('customization.fragment.gatePrefix', { gate: gateLabel })}</div> : null}
         {props.active === false && props.inactiveReason ? <div className="cz-inactive-reason"><span>{props.inactiveReason}</span>
           {props.onScenarioPreview && scenarioPatchForFragment(frag.key, frag.block) ? <button type="button" className="cz-link" onClick={() => props.onScenarioPreview?.(frag)}>{tr('customization.fragment.jumpScenario')}</button> : null}
         </div> : null}
@@ -334,11 +367,18 @@ function BlockGroup(props: {
   onScenarioPreview?: (frag: Fragment) => void;
   onActivate?: (key: string) => void;
 }) {
+  const uiLocale = useDashboardLocale();
+  const blockLabel = props.meta
+    ? customizationMetaText(CUSTOMIZATION_BLOCK_LABEL_EN, props.blockId, props.meta.label, uiLocale)
+    : props.blockId;
+  const blockHint = props.meta?.hint
+    ? customizationMetaText(CUSTOMIZATION_BLOCK_HINT_EN, props.blockId, props.meta.hint, uiLocale)
+    : undefined;
   return (
     <div className="cz-block">
       <div className="cz-block-label">
-        <span className="cz-block-tag">{props.meta?.label ?? props.blockId}</span>
-        {props.meta?.hint ? <span className="cz-block-hint">{props.meta.hint}</span> : null}
+        <span className="cz-block-tag">{blockLabel}</span>
+        {blockHint ? <span className="cz-block-hint">{blockHint}</span> : null}
         <span className="cz-block-line" />
       </div>
       {props.fragments.map(f => (
@@ -667,6 +707,7 @@ function ScopedCustomization(props: {
 }) {
   const { scope, hasWecomBots, data, loadErr } = props;
   const tr = useT();
+  const uiLocale = useDashboardLocale();
   const [toast, setToast] = useState<string | null>(null);
   const [locale, setLocale] = useState<string>('zh');
   const [tab, setTab] = useState<TabId>('new');
@@ -792,7 +833,7 @@ function ScopedCustomization(props: {
     } catch (e: any) { onError(e?.message ?? tr('customization.error.operationFailed')); }
   };
 
-  const stages = data?.stages?.length ? data.stages : fallbackStages(tr);
+  const stages = data?.stages?.length ? localizeStages(data.stages, tr, uiLocale) : fallbackStages(tr);
   const blockMeta = useMemo(() => new Map((data?.blocks ?? []).map(b => [b.id, b])), [data]);
   const stageLabel = useMemo(() => new Map(stages.map(s => [s.id, s.label])), [stages]);
 
@@ -816,7 +857,9 @@ function ScopedCustomization(props: {
     if (!q) return null;
     return (data?.fragments ?? []).filter(f => {
       const ls = f.locales[rowLocale(f, locale)] ?? { factory: '', override: null };
+      const enLabel = CUSTOMIZATION_FRAGMENT_LABEL_EN[f.key] ?? '';
       return f.label.toLowerCase().includes(q)
+        || enLabel.toLowerCase().includes(q)
         || f.key.toLowerCase().includes(q)
         || (ls.override ?? ls.factory).toLowerCase().includes(q);
     });
@@ -953,7 +996,9 @@ function ScopedCustomization(props: {
   const inactiveFragments = currentPreview ? stageFragments.filter(fragment => !activeKeySet.has(fragment.key)) : [];
   const activeChannelGroups: Array<{ id: string; label: string; kind: 'system-prompt' | 'hook-additional-context' | 'pty-inline' | 'terminal-echo'; fragments: Fragment[] }> = currentPreview
     ? currentPreview.channels.map(item => ({
-      id: item.id, label: item.label, kind: item.channelKind,
+      id: item.id,
+      label: customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.id, item.label, uiLocale),
+      kind: item.channelKind,
       fragments: item.fragmentKeys.map(key => fragmentByKey.get(key)).filter((fragment): fragment is Fragment => !!fragment),
     })).filter(group => group.fragments.length > 0)
     : [{ id: 'all', label: tr('customization.channel.allPending'), kind: 'pty-inline', fragments: activeFragments }];

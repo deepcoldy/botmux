@@ -19,6 +19,13 @@ import {
   zeroInjectionPreviewNotice,
 } from '../src/dashboard/web/customization-scenario.js';
 import { channelBadge } from '../src/dashboard/web/customization-preview-panel.js';
+import {
+  CUSTOMIZATION_BLOCK_HINT_EN,
+  CUSTOMIZATION_BLOCK_LABEL_EN,
+  CUSTOMIZATION_FRAGMENT_LABEL_EN,
+  CUSTOMIZATION_GATE_NOTE_EN,
+} from '../src/dashboard/web/customization-meta-en.js';
+import { PROMPT_FRAGMENTS, BLOCK_META, PROMPT_STAGES } from '../src/skills/prompt-fragments.js';
 import { FederationIdentityList } from '../src/dashboard/web/federation-page.js';
 import { WorkflowSidebarPage, type WorkflowSidebarFetch } from '../src/dashboard/web/workflow-sidebar-page.js';
 import { ui } from '../src/dashboard/web/ui.js';
@@ -391,5 +398,106 @@ describe('Customization, Federation, and Workflow Sidebar i18n', () => {
         expect(extractPlaceholders(en[key]), `placeholder mismatch for ${key}`).toEqual(extractPlaceholders(zh[key]));
       }
     }
+  });
+});
+
+describe('Customization catalog metadata localization (real API shape)', () => {
+  it('covers every real stage/block/fragment id with English metadata', () => {
+    // The GET /api/customization snapshot serves canonical zh metadata straight
+    // from the catalog; the render-layer EN map must cover every current id or
+    // an English UI silently falls back to Chinese.
+    for (const stage of PROMPT_STAGES) {
+      expect(['new', 'followup', 'send']).toContain(stage.id);
+    }
+    for (const [id, meta] of Object.entries(BLOCK_META)) {
+      expect(CUSTOMIZATION_BLOCK_LABEL_EN[id], `missing EN block label ${id}`).toBeTruthy();
+      if (meta.hint) {
+        expect(CUSTOMIZATION_BLOCK_HINT_EN[id], `missing EN block hint ${id}`).toBeTruthy();
+      }
+    }
+    for (const frag of PROMPT_FRAGMENTS) {
+      expect(CUSTOMIZATION_FRAGMENT_LABEL_EN[frag.key], `missing EN fragment label ${frag.key}`).toBeTruthy();
+      if (frag.gateLabel) {
+        expect(CUSTOMIZATION_GATE_NOTE_EN[frag.key], `missing EN gate note ${frag.key}`).toBeTruthy();
+      }
+      // English overrides must not themselves contain CJK.
+      expect(CUSTOMIZATION_FRAGMENT_LABEL_EN[frag.key] ?? '').not.toMatch(/[一-鿿]/);
+    }
+  });
+
+  it('renders real catalog metadata in English instead of the zh server labels', async () => {
+    setTestLocale('en');
+    // Build a snapshot with the REAL catalog metadata (the exact Chinese strings
+    // the API returns) but Latin factory bodies, so the assertion isolates the
+    // metadata localization under test.
+    const snapshot = {
+      enabled: true,
+      stages: PROMPT_STAGES.map(s => ({ id: s.id, label: s.label, blurb: s.blurb })),
+      blocks: Object.entries(BLOCK_META).map(([id, meta]) => ({ id, ...meta })),
+      fragments: PROMPT_FRAGMENTS.map(f => ({
+        key: f.key,
+        block: f.block,
+        stage: f.stage,
+        label: f.label,
+        kind: f.kind,
+        gateLabel: f.gateLabel,
+        locales: {
+          zh: { factory: `ZH-BODY-${f.key}`, override: null },
+          en: { factory: `EN-BODY-${f.key}`, override: null },
+        },
+      })),
+      skills: [],
+      history: [],
+    };
+    const preview = {
+      ok: true, stage: 'new', locale: 'en',
+      scenario: { cliId: 'claude-code', replyDelivery: 'send', chatMode: 'group-multi-bot', promptInjection: 'default' },
+      hookMode: false, pathSummary: 'PATH',
+      activeKeys: ['ai.routing.intro', 'ai.routing.intro_transcript'],
+      inactiveReasons: {},
+      channels: [{
+        id: 'opening-hook', label: 'UserPromptSubmit Hook · additionalContext（终端不可见）',
+        channelKind: 'hook-additional-context', text: 'hook body', charCount: 9, estTokens: 2,
+        fragmentKeys: ['ai.routing.intro'],
+      }],
+    };
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const path = String(url);
+      if (path.includes('/api/customization/preview')) return new Response(JSON.stringify(preview), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (path.includes('/api/bots') || path.includes('/api/provider-roster')) return new Response(JSON.stringify({ bots: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as any;
+
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(CustomizationPage));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const text = collectText(renderer!.toJSON());
+
+    // Stage tabs re-localized by stable id even though data.stages is zh.
+    expect(text).toContain('Session Start');
+    expect(text).not.toContain('会话开始');
+    // Block + fragment names from the real catalog are translated.
+    expect(text).toContain('System prompt path · routing rules');
+    expect(text).not.toContain('系统提示路径 · 路由规则');
+    expect(text).toContain('Opening note (standard send mode)');
+    expect(text).not.toContain('开场说明（标准 send 模式）');
+    // Gate note translated too.
+    expect(text).toContain('Replaces the standard version above only when replyDelivery=transcript');
+    expect(text).not.toContain('仅 replyDelivery=transcript（自动转发最终回复）时替代上面的标准版');
+    // Stable-id preview channel titles are localized in both the editor group
+    // header and the preview panel.
+    expect(text).toContain('additionalContext (invisible in terminal)');
+    expect(text).not.toContain('终端不可见');
+
+    await act(async () => { renderer?.unmount(); });
+    ui.setLocale(originalLocale);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 });
