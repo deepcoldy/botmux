@@ -1,10 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
 import { DashboardRequestError, requestJson } from './dashboard-api.js';
 import { usageAnalyticsQuery, usageDateRange, type UsagePageFilters, type UsagePreset } from './usage-filters.js';
 import { usageMetricNumber, usageMetricShare } from './usage-format.js';
-import type { UsageAgentProviderBreakdown, UsageBreakdown, UsageReport } from '../usage-types.js';
+import {
+  clusterSessionsByCaller,
+  sortAgentProviders,
+  sortUsageBreakdowns,
+  sortUsageCallers,
+  sortUsageSessions,
+  toggleSort,
+  type AgentProviderSortKey,
+  type BreakdownSortKey,
+  type CallerSortKey,
+  type SessionSortKey,
+  type SortState,
+} from './usage-sort.js';
+import type {
+  UsageAgentProviderBreakdown,
+  UsageBreakdown,
+  UsageCallerBreakdown,
+  UsageReport,
+  UsageSession,
+} from '../usage-types.js';
 
 type Bot = { larkAppId: string; botName?: string; name?: string };
 const buckets = ['inputTokens', 'cacheReadTokens', 'cacheCreateTokens', 'outputTokens'] as const;
@@ -13,11 +32,57 @@ const count = (value: number) => new Intl.NumberFormat(undefined, { notation: 'c
 const exact = (value: number) => new Intl.NumberFormat().format(value);
 const money = (value: number | null) => value === null ? '—' : new Intl.NumberFormat(undefined, { style: 'currency', currency: 'CNY' }).format(value);
 
+const BREAKDOWN_TEXT_KEYS = new Set<BreakdownSortKey>(['name']);
+const AGENT_PROVIDER_TEXT_KEYS = new Set<AgentProviderSortKey>(['bot', 'cliId', 'provider']);
+const CALLER_TEXT_KEYS = new Set<CallerSortKey>(['name']);
+const SESSION_TEXT_KEYS = new Set<SessionSortKey>(['session', 'caller', 'bot']);
+
+function SortHeader<K extends string>({
+  columnKey,
+  label,
+  sort,
+  onSort,
+}: {
+  columnKey: K;
+  label: string;
+  sort: SortState<K>;
+  onSort: (key: K) => void;
+}): React.JSX.Element {
+  const active = sort.key === columnKey;
+  return (
+    <th scope="col" aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+      <button
+        type="button"
+        className={`usage-sort-btn${active ? ' is-active' : ''}`}
+        data-sort-key={columnKey}
+        onClick={() => onSort(columnKey)}
+      >
+        <span>{label}</span>
+        <span className="usage-sort-arrow" aria-hidden="true">
+          {active ? (sort.dir === 'asc' ? '↑' : '↓') : '↕'}
+        </span>
+      </button>
+    </th>
+  );
+}
+
 function GroupTable({ rows, label }: { rows: UsageBreakdown[]; label: (id: string) => string }): React.JSX.Element {
   const t = useT();
+  const [sort, setSort] = useState<SortState<BreakdownSortKey>>({ key: 'totalTokens', dir: 'desc' });
+  const sorted = useMemo(() => sortUsageBreakdowns(rows, sort, label), [rows, sort, label]);
+  const onSort = (key: BreakdownSortKey) => setSort(prev => toggleSort(prev, key, BREAKDOWN_TEXT_KEYS));
   return <div className="usage-table-scroll"><table className="usage-table">
-    <thead><tr><th>{t('usage.name')}</th><th>{t('usage.prompt')}</th><th>{t('usage.output')}</th><th>{t('usage.cacheRead')}</th><th>{t('usage.total')}</th><th>{t('usage.averageTpm')}</th><th>{t('usage.cacheShare')}</th><th>{t('usage.cost')}</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.id}>
+    <thead><tr>
+      <SortHeader columnKey="name" label={t('usage.name')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="prompt" label={t('usage.prompt')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="output" label={t('usage.output')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cacheRead" label={t('usage.cacheRead')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="totalTokens" label={t('usage.total')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="averageTpm" label={t('usage.averageTpm')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cacheReadShare" label={t('usage.cacheShare')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="costCny" label={t('usage.cost')} sort={sort} onSort={onSort} />
+    </tr></thead>
+    <tbody>{sorted.map(row => <tr key={row.id}>
       <th scope="row" title={row.id}>{label(row.id)}</th>
       <td title={exact(row.inputTokens + row.cacheReadTokens + row.cacheCreateTokens)}>{count(row.inputTokens + row.cacheReadTokens + row.cacheCreateTokens)}</td>
       <td title={exact(row.outputTokens)}>{count(row.outputTokens)}</td><td title={exact(row.cacheReadTokens)}>{count(row.cacheReadTokens)}</td>
@@ -35,9 +100,23 @@ function AgentProviderTable({
   botName: (id: string) => string;
 }): React.JSX.Element {
   const t = useT();
+  const [sort, setSort] = useState<SortState<AgentProviderSortKey>>({ key: 'totalTokens', dir: 'desc' });
+  const sorted = useMemo(() => sortAgentProviders(rows, sort, botName), [rows, sort, botName]);
+  const onSort = (key: AgentProviderSortKey) => setSort(prev => toggleSort(prev, key, AGENT_PROVIDER_TEXT_KEYS));
   return <div className="usage-table-scroll"><table className="usage-table">
-    <thead><tr><th>{t('usage.bot')}</th><th>{t('usage.cli')}</th><th>{t('usage.provider')}</th><th>{t('usage.prompt')}</th><th>{t('usage.output')}</th><th>{t('usage.cacheRead')}</th><th>{t('usage.total')}</th><th>{t('usage.averageTpm')}</th><th>{t('usage.cacheShare')}</th><th>{t('usage.cost')}</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.id}>
+    <thead><tr>
+      <SortHeader columnKey="bot" label={t('usage.bot')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cliId" label={t('usage.cli')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="provider" label={t('usage.provider')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="prompt" label={t('usage.prompt')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="output" label={t('usage.output')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cacheRead" label={t('usage.cacheRead')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="totalTokens" label={t('usage.total')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="averageTpm" label={t('usage.averageTpm')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cacheReadShare" label={t('usage.cacheShare')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="costCny" label={t('usage.cost')} sort={sort} onSort={onSort} />
+    </tr></thead>
+    <tbody>{sorted.map(row => <tr key={row.id}>
       <th scope="row" title={row.bot}>{botName(row.bot)}</th>
       <td title={row.cliId}>{row.cliId || t('usage.unknownCli')}</td>
       <td title={row.provider}>{row.provider || t('usage.unknownProvider')}</td>
@@ -49,9 +128,250 @@ function AgentProviderTable({
   </table>{!rows.length && <p className="usage-empty">{t('usage.empty')}</p>}</div>;
 }
 
+function CallerTable({
+  rows,
+  activeCaller,
+  onSelectCaller,
+}: {
+  rows: UsageCallerBreakdown[];
+  activeCaller: string;
+  onSelectCaller: (callerId: string) => void;
+}): React.JSX.Element {
+  const t = useT();
+  const [sort, setSort] = useState<SortState<CallerSortKey>>({ key: 'totalTokens', dir: 'desc' });
+  const sorted = useMemo(() => sortUsageCallers(rows, sort), [rows, sort]);
+  const onSort = (key: CallerSortKey) => setSort(prev => toggleSort(prev, key, CALLER_TEXT_KEYS));
+  return <div className="usage-table-scroll"><table className="usage-table">
+    <thead><tr>
+      <SortHeader columnKey="name" label={t('usage.caller')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="sessionCount" label={t('usage.callerSessions')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="prompt" label={t('usage.prompt')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="output" label={t('usage.output')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cacheRead" label={t('usage.cacheRead')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="totalTokens" label={t('usage.total')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="averageTpm" label={t('usage.averageTpm')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="cacheReadShare" label={t('usage.cacheShare')} sort={sort} onSort={onSort} />
+      <SortHeader columnKey="costCny" label={t('usage.cost')} sort={sort} onSort={onSort} />
+    </tr></thead>
+    <tbody>{sorted.map(row => {
+      const displayLabel = row.name || row.id || t('usage.unknownCaller');
+      const tooltip = row.openIds.length > 0 ? `${row.id} (${row.openIds.join(', ')})` : row.id || t('usage.unknownCaller');
+      const isSelected = Boolean(row.id) && activeCaller === row.id;
+      return <tr key={row.id || '__unknown__'} className={isSelected ? 'is-active-filter' : undefined}>
+        <th scope="row" title={tooltip}>
+          {row.id ? (
+            <button
+              type="button"
+              className={`usage-caller-link${isSelected ? ' is-selected' : ''}`}
+              data-action="filter-usage-caller"
+              data-caller-id={row.id}
+              onClick={() => onSelectCaller(isSelected ? '' : row.id)}
+            >
+              <span>{displayLabel}</span>
+              {row.openIds.length > 1 ? (
+                <small className="usage-cluster-pill" title={t('usage.callerMergedHint', { count: row.openIds.length })}>
+                  {t('usage.callerMergedCount', { count: row.openIds.length })}
+                </small>
+              ) : null}
+            </button>
+          ) : (
+            <span>{displayLabel}</span>
+          )}
+        </th>
+        <td>{row.sessionCount}</td>
+        <td title={exact(row.inputTokens + row.cacheReadTokens + row.cacheCreateTokens)}>{count(row.inputTokens + row.cacheReadTokens + row.cacheCreateTokens)}</td>
+        <td title={exact(row.outputTokens)}>{count(row.outputTokens)}</td>
+        <td title={exact(row.cacheReadTokens)}>{count(row.cacheReadTokens)}</td>
+        <td title={exact(row.totalTokens)}><strong>{count(row.totalTokens)}</strong></td>
+        <td>{usageMetricNumber(row.averageTpm)}</td>
+        <td>{usageMetricShare(row.cacheReadShare)}</td>
+        <td>{money(row.costCny)}</td>
+      </tr>;
+    })}</tbody>
+  </table>{!rows.length && <p className="usage-empty">{t('usage.empty')}</p>}</div>;
+}
+
+function SessionsSection({
+  sessions,
+  sessionCount,
+  botName,
+  onSelectCaller,
+}: {
+  sessions: UsageSession[];
+  sessionCount: number;
+  botName: (id: string) => string;
+  onSelectCaller: (callerId: string) => void;
+}): React.JSX.Element {
+  const t = useT();
+  const [viewMode, setViewMode] = useState<'flat' | 'clustered'>('flat');
+  const [sort, setSort] = useState<SortState<SessionSortKey>>({ key: 'totalTokens', dir: 'desc' });
+  const onSort = (key: SessionSortKey) => setSort(prev => toggleSort(prev, key, SESSION_TEXT_KEYS));
+  const sortedSessions = useMemo(() => sortUsageSessions(sessions, sort, botName), [sessions, sort, botName]);
+  const clusters = useMemo(
+    () => (viewMode === 'clustered' ? clusterSessionsByCaller(sessions, sort, botName) : []),
+    [viewMode, sessions, sort, botName],
+  );
+
+  const callerLabel = (session: UsageSession): string => (
+    session.primaryCallerName || session.primaryCallerId || t('usage.unknownCaller')
+  );
+
+  return (
+    <section className="panel" data-usage-breakdown="sessions">
+      <div className="usage-section-bar">
+        <div>
+          <h2>{t('usage.sessions')}</h2>
+          <p className="usage-hint">{t('usage.sessionHint', { shown: sessions.length, count: sessionCount })}</p>
+        </div>
+        <div className="usage-session-controls">
+          <div className="segmented usage-view-toggle" role="tablist" aria-label={t('usage.sessionViewLabel')}>
+            <button
+              type="button"
+              role="tab"
+              data-action="sessions-view-flat"
+              aria-selected={viewMode === 'flat' ? 'true' : 'false'}
+              className={viewMode === 'flat' ? 'active' : ''}
+              onClick={() => setViewMode('flat')}
+            >{t('usage.sessionViewFlat')}</button>
+            <button
+              type="button"
+              role="tab"
+              data-action="sessions-view-clustered"
+              aria-selected={viewMode === 'clustered' ? 'true' : 'false'}
+              className={viewMode === 'clustered' ? 'active' : ''}
+              onClick={() => setViewMode('clustered')}
+            >{t('usage.sessionViewClustered')}</button>
+          </div>
+          {viewMode === 'clustered' ? (
+            <div className="usage-cluster-sort-group" role="group" aria-label={t('usage.clusterSortLabel')}>
+              <button
+                type="button"
+                className={`usage-sort-chip${sort.key === 'totalTokens' ? ' is-active' : ''}`}
+                data-action="cluster-sort-tokens"
+                onClick={() => onSort('totalTokens')}
+              >{t('usage.total')} {sort.key === 'totalTokens' ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+              <button
+                type="button"
+                className={`usage-sort-chip${sort.key === 'caller' ? ' is-active' : ''}`}
+                data-action="cluster-sort-caller"
+                onClick={() => onSort('caller')}
+              >{t('usage.caller')} {sort.key === 'caller' ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+              <button
+                type="button"
+                className={`usage-sort-chip${sort.key === 'records' ? ' is-active' : ''}`}
+                data-action="cluster-sort-records"
+                onClick={() => onSort('records')}
+              >{t('usage.records')} {sort.key === 'records' ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {!sessions.length ? (
+        <p className="usage-empty">{t('usage.empty')}</p>
+      ) : viewMode === 'flat' ? (
+        <div className="usage-table-scroll">
+          <table className="usage-table">
+            <thead>
+              <tr>
+                <SortHeader columnKey="session" label={t('usage.session')} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="caller" label={t('usage.caller')} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="bot" label={t('usage.bot')} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="totalTokens" label={t('usage.total')} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="records" label={t('usage.records')} sort={sort} onSort={onSort} />
+              </tr>
+            </thead>
+            <tbody>
+              {sortedSessions.map(row => {
+                const extraCallers = Math.max(0, (row.callerCount ?? 0) - 1);
+                return (
+                  <tr key={`${row.bot}:${row.id}`}>
+                    <th scope="row" title={row.id}>{row.title || row.id}</th>
+                    <td className="usage-caller-cell" title={row.primaryCallerId || t('usage.unknownCaller')}>
+                      {row.primaryCallerId ? (
+                        <button
+                          type="button"
+                          className="usage-caller-link"
+                          data-action="filter-session-caller"
+                          onClick={() => onSelectCaller(row.primaryCallerId!)}
+                        >
+                          <span>{callerLabel(row)}</span>
+                          {extraCallers > 0 ? (
+                            <small className="usage-cluster-pill" title={t('usage.sessionMultiCallerHint', { count: row.callerCount ?? 0 })}>
+                              +{extraCallers}
+                            </small>
+                          ) : null}
+                        </button>
+                      ) : (
+                        <span>{callerLabel(row)}</span>
+                      )}
+                    </td>
+                    <td>{botName(row.bot)}</td>
+                    <td title={exact(row.totalTokens)}>{count(row.totalTokens)}</td>
+                    <td>{row.records}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="usage-session-clusters" data-usage-session-clusters>
+          {clusters.map(cluster => (
+            <details className="usage-session-cluster" data-caller-cluster={cluster.callerId || '__unknown__'} open key={cluster.callerId || '__unknown__'}>
+              <summary className="usage-session-cluster-summary">
+                <span className="usage-session-cluster-title">
+                  <strong>{cluster.callerName || cluster.callerId || t('usage.unknownCaller')}</strong>
+                  <small>{t('usage.clusterSessionCount', { count: cluster.sessionCount })}</small>
+                </span>
+                <span className="usage-session-cluster-metrics">
+                  <strong title={exact(cluster.totalTokens)}>{count(cluster.totalTokens)}</strong>
+                  <small>{t('usage.clusterRecords', { count: cluster.records })}</small>
+                </span>
+              </summary>
+              <div className="usage-table-scroll">
+                <table className="usage-table">
+                  <thead>
+                    <tr>
+                      <th>{t('usage.session')}</th>
+                      <th>{t('usage.bot')}</th>
+                      <th>{t('usage.total')}</th>
+                      <th>{t('usage.records')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cluster.sessions.map(row => {
+                      const extraCallers = Math.max(0, (row.callerCount ?? 0) - 1);
+                      return (
+                        <tr key={`${row.bot}:${row.id}`}>
+                          <th scope="row" title={row.id}>
+                            <span>{row.title || row.id}</span>
+                            {extraCallers > 0 ? (
+                              <small className="usage-cluster-pill" title={t('usage.sessionMultiCallerHint', { count: row.callerCount ?? 0 })}>
+                                +{extraCallers}
+                              </small>
+                            ) : null}
+                          </th>
+                          <td>{botName(row.bot)}</td>
+                          <td title={exact(row.totalTokens)}>{count(row.totalTokens)}</td>
+                          <td>{row.records}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function UsagePage({ initialData, initialBots = [] }: { initialData?: UsageReport; initialBots?: Bot[] } = {}): React.JSX.Element {
   const t = useT();
-  const [draft, setDraft] = useState<UsagePageFilters>(() => ({ ...usageDateRange('7d'), bot: '', cliId: '', provider: '', model: '' }));
+  const [draft, setDraft] = useState<UsagePageFilters>(() => ({ ...usageDateRange('7d'), bot: '', cliId: '', provider: '', model: '', caller: '' }));
   const [query, setQuery] = useState(() => usageAnalyticsQuery(draft).toString());
   const [bots, setBots] = useState(initialBots);
   const [confirmed, setConfirmed] = useState(() => initialData ? { query, report: initialData } : undefined);
@@ -134,6 +454,16 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
   const allClis = [...new Set([...(data?.options.clis ?? []), ...(draft.cliId ? [draft.cliId] : [])])];
   const allProviders = [...new Set([...(data?.options.providers ?? []), ...(draft.provider ? [draft.provider] : [])])];
   const allModels = [...new Set([...(data?.options.models ?? []), ...(draft.model ? [draft.model] : [])])];
+  const allCallers = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const option of data?.options.callers ?? []) {
+      if (option?.id) map.set(option.id, option.name || '');
+    }
+    if (draft.caller && !map.has(draft.caller)) {
+      map.set(draft.caller, '');
+    }
+    return [...map.entries()].map(([id, name]) => ({ id, name }));
+  }, [data?.options.callers, draft.caller]);
   const max = Math.max(1, ...(data?.trend.map(row => row.totalTokens) ?? []));
   const metrics = [
     { label: 'usage.total', value: summary?.totalTokens }, { label: 'usage.input', value: summary?.inputTokens },
@@ -169,6 +499,8 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
           <option value="">{t('usage.allProviders')}</option>{allProviders.map(id => <option key={id} value={id}>{id}</option>)}</select></label>
         <label htmlFor="usage-model">{t('usage.model')}<select id="usage-model" value={draft.model} onChange={e => setDraft(old => ({ ...old, model: e.target.value }))}>
           <option value="">{t('usage.allModels')}</option>{allModels.map(id => <option key={id}>{id}</option>)}</select></label>
+        <label htmlFor="usage-caller">{t('usage.caller')}<select id="usage-caller" value={draft.caller ?? ''} onChange={e => setDraft(old => ({ ...old, caller: e.target.value }))}>
+          <option value="">{t('usage.allCallers')}</option>{allCallers.map(item => <option key={item.id} value={item.id}>{item.name || item.id}</option>)}</select></label>
         <button type="submit" className="primary">{t('usage.apply')}</button>
       </div>
       <div className="usage-presets">{(['today', '7d', '30d', 'week', 'month'] as UsagePreset[]).map(preset => <button key={preset} type="button" onClick={() => apply({ ...draft, ...usageDateRange(preset) })}>{t(`usage.preset.${preset}`)}</button>)}</div>
@@ -224,10 +556,21 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
       <div className="usage-breakdowns"><section className="panel"><h2>{t('usage.byCli')}</h2><GroupTable rows={data.clis ?? []} label={id => id || t('usage.unknownCli')} /></section>
       <section className="panel"><h2>{t('usage.byModel')}</h2><GroupTable rows={data.models} label={id => id || t('usage.unknownModel')} /></section></div>
       <section className="panel" data-usage-breakdown="agent-provider"><h2>{t('usage.byBotProvider')}</h2><AgentProviderTable rows={data.botProviders ?? []} botName={botName} /></section>
-      <section className="panel"><h2>{t('usage.sessions')}</h2><p className="usage-hint">{t('usage.sessionHint', { shown: data.sessions.length, count: data.sessionCount })}</p>
-        <div className="usage-table-scroll"><table className="usage-table"><thead><tr><th>{t('usage.session')}</th><th>{t('usage.bot')}</th><th>{t('usage.total')}</th><th>{t('usage.records')}</th></tr></thead>
-          <tbody>{data.sessions.map(row => <tr key={`${row.bot}:${row.id}`}><th scope="row" title={row.id}>{row.title || row.id}</th><td>{botName(row.bot)}</td><td title={exact(row.totalTokens)}>{count(row.totalTokens)}</td><td>{row.records}</td></tr>)}</tbody></table>
-          {!data.sessions.length && <p className="usage-empty">{t('usage.empty')}</p>}</div></section>
+      <section className="panel" data-usage-breakdown="caller">
+        <h2>{t('usage.byCaller')}</h2>
+        <p className="usage-hint">{t('usage.callerClusterHint')}</p>
+        <CallerTable
+          rows={data.callers ?? []}
+          activeCaller={draft.caller ?? ''}
+          onSelectCaller={callerId => apply({ ...draft, caller: callerId })}
+        />
+      </section>
+      <SessionsSection
+        sessions={data.sessions}
+        sessionCount={data.sessionCount}
+        botName={botName}
+        onSelectCaller={callerId => apply({ ...draft, caller: callerId })}
+      />
       <p className="usage-hint">{t('usage.recordHint')}</p><p className="usage-hint">{t('usage.updated', { time: new Date(data.generatedAt).toLocaleString() })}</p>
     </>}
   </div>;

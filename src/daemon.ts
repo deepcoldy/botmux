@@ -79,6 +79,8 @@ import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUT
 import { sessionChatAuthority } from './core/session-chat-authority.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
+import { readPlatformBinding, readPlatformBindingByUrl } from './platform/binding.js';
+import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
 import { resolveStewardChat } from './core/decision-board/steward-chat.js';
 import { chatSessionRefFromSession, peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
@@ -46639,6 +46641,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return body.session && typeof body.session === 'object' ? body.session as Record<string, unknown> : undefined;
     },
   };
+  let ownerSendPlatformSupported = false;
+  let ownerSendPlatformCheckedAt = 0;
+  let ownerSendPlatformProbe: Promise<boolean> | undefined;
+  const refreshOwnerSendPlatform = (): Promise<boolean> => {
+    if (Date.now() - ownerSendPlatformCheckedAt < 60_000) return Promise.resolve(ownerSendPlatformSupported);
+    if (ownerSendPlatformProbe) return ownerSendPlatformProbe;
+    ownerSendPlatformProbe = (async () => {
+      try {
+        const bot = getBot(cfg.larkAppId).config;
+        const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
+        const binding = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
+        const probe = binding ? await probeLarkCapabilities({}, { binding, timeoutMs: 5_000 }) : undefined;
+        ownerSendPlatformSupported = probe?.sendAsUserSupported === true;
+      } catch {
+        ownerSendPlatformSupported = false;
+      }
+      ownerSendPlatformCheckedAt = Date.now();
+      return ownerSendPlatformSupported;
+    })();
+    return ownerSendPlatformProbe.finally(() => { ownerSendPlatformProbe = undefined; });
+  };
   const decisionBoard = new DecisionBoardService({
     dataDir: config.session.dataDir,
     larkAppId: () => cfg.larkAppId,
@@ -46654,6 +46677,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // 插件注册表暂时不可读时保留旧 guide，不让按需规则查询拖垮看板。
         return [];
       }
+    },
+    ownerSendPlatform: {
+      cached: () => ownerSendPlatformSupported,
+      refresh: refreshOwnerSendPlatform,
     },
     ownerName: async () => {
       const owner = getOwnerOpenId(cfg.larkAppId);

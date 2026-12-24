@@ -3320,8 +3320,17 @@ export async function handleCommand(
   // (chat-scope) session triggered from inside a Lark thread anchors them into
   // that thread (resolveSessionReplyTarget turnId gate) instead of leaking a
   // plain top-level message.
-  const sessionReply = (rid: string, content: string, msgType?: string) =>
-    deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
+  let replyAttemptFailed = false;
+  const sessionReply = async (rid: string, content: string, msgType?: string) => {
+    try {
+      const result = await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
+      replyAttemptFailed = false;
+      return result;
+    } catch (replyErr) {
+      replyAttemptFailed = true;
+      throw replyErr;
+    }
+  };
   const replyHere: GuardReply = (content) => sessionReply(rootId, content);
   const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
   const logTag = ds ? tag(ds) : rootId.substring(0, 12);
@@ -10129,7 +10138,14 @@ export async function handleCommand(
       }
     }
   } catch (err: any) {
-    logger.error(`[${logTag}] Command ${cmd} error: ${err.message}`);
+    logger.error(`[${logTag}] Command ${cmd} error: ${err?.message ?? err}`);
+    if (!replyAttemptFailed) {
+      try {
+        await deps.sessionReply(rootId, t('cmd.internal_error', { cmd }, loc), undefined, larkAppId, message.messageId);
+      } catch (replyErr: any) {
+        logger.debug(`[${logTag}] Command ${cmd} error reply failed: ${replyErr?.message ?? replyErr}`);
+      }
+    }
   }
 }
 
