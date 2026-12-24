@@ -93,7 +93,10 @@ function findEntries(entries: unknown, id: string, parentEnabled = true): Array<
 
 export function parseDshModels(stdout: string, dshHome: string): string[] {
   const entries = readConfigYaml(stdout, '--dump-config');
-  const selection = configuredDshModel(entries, dshHome);
+  // Catalog discovery only needs the provider route. Effort is an SDK
+  // initialize concern: validating it here would turn a dynamic/non-literal
+  // value (which the SDK path rejects) into a fail-soft null catalog.
+  const selection = configuredDshModel(entries, dshHome, false);
   const plugins = findEntries(entries, 'llm-pi-ai').filter(item => item.enabled);
   if (plugins.length !== 1) return [];
   const plugin = plugins[0].entry.config;
@@ -134,7 +137,7 @@ export function resolveDshModel(options: {
   }
 
   const entries = readConfigYaml(result.stdout, '--dump-config');
-  const selection = configuredDshModel(entries, options.dshHome);
+  const selection = configuredDshModel(entries, options.dshHome, true);
   if (options.model?.trim()) {
     selection.model = options.model.trim();
     selection.modelSource = '--model';
@@ -146,7 +149,11 @@ export function resolveDshModel(options: {
   return selection;
 }
 
-function configuredDshModel(entries: unknown, dshHome: string): DshModelSelection {
+function configuredDshModel(
+  entries: unknown,
+  dshHome: string,
+  includeReasoningEffort: boolean,
+): DshModelSelection {
   const defaults = findEntries(entries, 'agent-default-model');
   if (defaults.length > 1) throw new Error('dsh --dump-config: duplicate agent-default-model entries');
 
@@ -162,7 +169,9 @@ function configuredDshModel(entries: unknown, dshHome: string): DshModelSelectio
     if (!isRecord(entry.config) || typeof entry.config.__jsExpr === 'string') {
       throw new Error('dsh --dump-config: agent-default-model.config must be a literal mapping');
     }
-    const reasoningEffort = optionalReasoningEffort(entry.config, '--dump-config');
+    const reasoningEffort = includeReasoningEffort
+      ? optionalReasoningEffort(entry.config, '--dump-config')
+      : undefined;
     selection = {
       provider: modelField(entry.config, 'provider', '--dump-config'),
       model: modelField(entry.config, 'model', '--dump-config'),
@@ -190,17 +199,19 @@ function configuredDshModel(entries: unknown, dshHome: string): DshModelSelectio
         selection[key === 'provider' ? 'providerSource' : 'modelSource'] = 'settings.yaml';
         routeOverridden = true;
       }
-      const legacyEffort = optionalReasoningEffort(legacy, 'settings.yaml');
-      if (legacyEffort !== undefined) {
-        selection.reasoningEffort = legacyEffort;
-        selection.reasoningEffortSource = 'settings.yaml';
-      } else if (routeOverridden) {
-        // The composed effort belongs to the profile's provider/model route.
-        // An explicit legacy provider/model replacement changes the route; do
-        // not carry that effort to the replacement unless the legacy file
-        // states its own effort.
-        delete selection.reasoningEffort;
-        delete selection.reasoningEffortSource;
+      if (includeReasoningEffort) {
+        const legacyEffort = optionalReasoningEffort(legacy, 'settings.yaml');
+        if (legacyEffort !== undefined) {
+          selection.reasoningEffort = legacyEffort;
+          selection.reasoningEffortSource = 'settings.yaml';
+        } else if (routeOverridden) {
+          // The composed effort belongs to the profile's provider/model route.
+          // An explicit legacy provider/model replacement changes the route; do
+          // not carry that effort to the replacement unless the legacy file
+          // states its own effort.
+          delete selection.reasoningEffort;
+          delete selection.reasoningEffortSource;
+        }
       }
     }
   }

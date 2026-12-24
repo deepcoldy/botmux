@@ -90,9 +90,14 @@ it('keeps reasoningEffort undefined when the field is absent', () => {
   expect(selection.reasoningEffortSource).toBeUndefined();
 });
 
-it.each(['', '   ', '""', 'null'])('treats an empty or null effort as unset (%j)', effort => {
-  const yaml = effort === 'null' ? 'null' : effort;
-  const h = makeHarness(profileConfig(yaml));
+it.each([
+  ['field absent', undefined],
+  ['blank scalar (YAML null)', '   '],
+  ['empty quoted string', '""'],
+  ['whitespace-only quoted string', '"   "'],
+  ['explicit null', 'null'],
+])('treats an empty or null effort as unset (%s)', (_label, effort) => {
+  const h = makeHarness(profileConfig(effort));
   expect(h.resolve().reasoningEffort).toBeUndefined();
 });
 
