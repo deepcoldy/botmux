@@ -486,6 +486,67 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner_file'));
   });
 
+  it('hides personal work cards even at cold start and keeps ordinary topic cards', async () => {
+    const { freezeSubstituteSessionPolicy } = await import('../src/core/substitute-mode-policy.js');
+    const { streamingStatusCardSuppressed } = await import('../src/core/worker-pool.js');
+    const { streamingCardDisabledFor } = await import('../src/core/turn-reaction-receipt.js');
+    const ds = makeDs();
+    ds.scope = 'thread';
+    ds.streamingCardForced = true;
+    freezeSubstituteSessionPolicy(ds.session, { replyAsOwner: true, ownerPolicy: { personal: true } });
+    expect(streamingStatusCardSuppressed(ds)).toBe(true);
+    const updatedAt = new Date().toISOString();
+    ds.session.replyTargets = {
+      direct: { updatedAt },
+      twin: { updatedAt, substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+    };
+    ds.currentTurnId = 'direct';
+    for (const hidden of [streamingStatusCardSuppressed, streamingCardDisabledFor]) {
+      expect(hidden(ds, 'twin')).toBe(true);
+      expect(hidden(ds, 'direct')).toBe(false);
+    }
+  });
+
+  it('settles signed owner rejection once across replay without posting the answer or blocking the next turn', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'thread';
+    ds.session.cliId = 'codex-app';
+    ds.session.substituteOwnerSession = true;
+    ds.session.replyTargets = {
+      twin: { updatedAt: new Date().toISOString(), substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+    };
+    ds.session.codexAppDispatchLedger = [
+      { dispatchId: 'dispatch-twin', turnId: 'twin', state: 'prepared', content: 'A',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_root' } },
+      { dispatchId: 'dispatch-b', turnId: 'turn-b', state: 'accepted', content: 'B' },
+    ];
+    substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('owner_not_authorized'));
+    const sessionReply = vi.fn().mockResolvedValue('om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    for (const requestId of ['initial', 'replay']) {
+      worker.emit('message', { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId: 'twin',
+        codexAppSettlement: { requestId, generation: 'generation-1', seq: 1, dispatchId: 'dispatch-twin' } });
+      await vi.advanceTimersByTimeAsync(35_000);
+      await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'codex_app_dispatch_persisted', requestId, ok: true,
+      })));
+    }
+    expect(ds.session.codexAppDispatchLedger?.[0]?.turnId).toBe('turn-b');
+    expect(substituteOwnerMocks.send).toHaveBeenCalledOnce();
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+    expect(sessionReply.mock.calls[0][5]).toMatchObject({ responseKind: 'auxiliary' });
+    const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    try {
+      expect(journal.settled(ds.session.sessionId, 'twin')[0]).toMatchObject({
+        ownerSendFailure: 'owner_not_authorized', receipt: { status: 'suppressed' },
+      });
+    } finally { journal.close(); }
+  });
+
   it('surfaces owner-bridge failure as an explicit auxiliary Bot notice without delivering the answer as a Bot final', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;

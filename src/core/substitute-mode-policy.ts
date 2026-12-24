@@ -25,18 +25,21 @@ export function freezeSubstituteSessionPolicy(
     substituteReadOnly?: SubstituteReadOnlySessionMarker;
     substituteTranscriptDelivery?: boolean;
     substituteOwnerSession?: boolean;
+    substitutePersonalSession?: true;
     substitutePersonalBridge?: true;
   },
   trigger: {
     readOnly?: SubstituteReadOnlyTurnPolicy;
     replyAsOwner?: boolean;
     personalEvidence?: { bridge?: unknown };
+    ownerPolicy?: { personal: boolean };
   } | undefined,
 ): void {
   if (!trigger) return;
   if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
   if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
   if (trigger.replyAsOwner) session.substituteOwnerSession = true;
+  if (trigger.replyAsOwner && trigger.ownerPolicy?.personal) session.substitutePersonalSession = true;
   if (trigger.personalEvidence?.bridge) session.substitutePersonalBridge = true;
 }
 

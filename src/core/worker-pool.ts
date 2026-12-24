@@ -283,7 +283,7 @@ import {
   initialPiLaunchSessionTitle,
 } from './initial-native-rename.js';
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
-import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
+import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
@@ -3474,6 +3474,7 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
+  if (isPersonalSubstituteTurn(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
     return streamingCardConfigSuppressed(ds)
@@ -35149,6 +35150,9 @@ function setupWorkerHandlers(
             try { await cb.onCodexAppLedgerDrained?.(ds); }
             catch (err) { logger.error(`[${t}] post-drain cleanup failed: ${err instanceof Error ? err.message : String(err)}`); }
           }
+          if (persisted && outputControl?.record.ownerSendFailure) {
+            return { status: 'suppressed', owner: 'codex_app_dispatch_persisted' };
+          }
           return persisted ? { status: 'delegated', owner: 'codex_app_dispatch_persisted' } : undefined;
         }
 
@@ -47386,6 +47390,8 @@ async function deliverFinalOutputWithOutputControl(
     });
   };
   if (control.record.sink.kind !== 'im') return dispatch();
+  const ownerFailure: OutputReceipt = { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
+  if (control.record.ownerSendFailure) return ownerFailure;
   const internalBridgeFinal = isInternalBridgeFinal(control.record.sink, msg);
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
@@ -47417,6 +47423,9 @@ async function deliverFinalOutputWithOutputControl(
         || (options?.allowSuppressedWithoutMessageId === true && !control.recoveredFinalPublication
           && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED),
     }).catch(error => {
+      // No provider ID is fabricated. Preserve the ledger's uncertainty
+      // fence, but allow native FIFO settlement once failure is durable.
+      if (control.record.ownerSendFailure) return undefined;
       // The ledger preserves any earlier uncertain publication as FinalPublicationUnknownError.
       if (options?.allowSuppressedWithoutMessageId && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED) {
         return undefined;
@@ -47425,6 +47434,7 @@ async function deliverFinalOutputWithOutputControl(
       throw error;
     }).finally(() => ledger.close());
   if (!publication) {
+    if (control.record.ownerSendFailure) return ownerFailure;
     return { status: 'suppressed', owner: control.rejectedReason ? `rejected:${control.rejectedReason}` : 'rejected:message_withdrawn' };
   }
   if (!receipt && options?.reconcileKnownFinal && publication.replayed) {
@@ -50263,8 +50273,17 @@ function deliverFinalOutput(
         return;
       }
       const next = attempt + 1;
-      if (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
+      if (err instanceof SubstituteOwnerSendError || next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
         if (err instanceof SubstituteOwnerSendError) {
+          if (outputControl?.recordOwnerSendFailure) {
+            try {
+              if (!outputControl.recordOwnerSendFailure(err.code)) { onComplete?.(false); return; }
+            } catch {
+              logger.warn(`[${t}] Could not persist owner delivery failure; withholding notice`);
+              onComplete?.(false);
+              return;
+            }
+          }
           const reason = 'substitute_owner_send_failed';
           observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
             resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
@@ -50287,9 +50306,8 @@ function deliverFinalOutput(
           } catch (noticeError) {
             logger.warn(`[${t}] Owner-send failure notice failed: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
           }
-          // Keep the original final unsettled for the existing undelivered-reply
-          // archive/recovery path. A Bot notice is explicit degradation, never
-          // a substitute for the owner-authored message itself.
+          // This callback reports provider success only. The outer journal
+          // settles the failure as suppressed, retaining the original output.
           onComplete?.(false);
           return;
         }

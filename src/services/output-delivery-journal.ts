@@ -43,6 +43,8 @@ export interface OutputDeliveryRecord extends OutputSnapshot {
    *  this output (original chat/type/private-reply policy changed, HTTP owner
    *  gone). Never retried or re-settled; retained for human inspection. */
   state: 'pending' | 'processing' | 'settled' | 'blocked' | 'rejected';
+  /** Persisted before any auxiliary notice or native FIFO settlement. */
+  ownerSendFailure?: string;
   receipt?: OutputReceipt;
   reason?: string;
 }
@@ -129,6 +131,17 @@ export class OutputDeliveryJournal {
   }
   owns(id: string, owner: string, now = Date.now()): boolean {
     return !!this.db.prepare("SELECT id FROM outputs WHERE id=? AND owner=? AND lease_until>? AND state='processing'").get(id, owner, now);
+  }
+  recordOwnerSendFailure(id: string, owner: string, code: string): boolean {
+    return this.transaction(() => {
+      const record = this.read(id);
+      if (!record || !this.owns(id, owner)) throw new Error('output_authority_changed');
+      if (record.ownerSendFailure) return false;
+      record.ownerSendFailure = code;
+      this.db.prepare('UPDATE outputs SET value=?,updated_at=? WHERE id=? AND owner=?')
+        .run(JSON.stringify(record), Date.now(), id, owner);
+      return true;
+    });
   }
   complete(id: string, owner: string, receipt: OutputReceipt): boolean {
     return this.transaction(() => {

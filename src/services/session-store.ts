@@ -2782,7 +2782,7 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
   /** Substitute launch/delivery authority frozen in the same transaction as the
    * initial row; a later updateSession is not part of the safety boundary. */
-  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner'>;
+  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
