@@ -236,6 +236,7 @@ vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', re
   // /term (and /card) gate on this. Default owner is ou_owner; tests flip the
   // sender to ou_owner / a non-owner to exercise the gate.
   getOwnerOpenId: vi.fn(() => 'ou_owner'),
+  getStrictOwnerOpenId: vi.fn(() => 'ou_owner'),
   // Hot-apply hooks the real setBotAllowedUsers calls after a successful write.
   republishResolvedAllowedUsersDescriptor: vi.fn(),
   scheduleAllowedUsersResolveRetryFromMutation: vi.fn(),
@@ -275,6 +276,7 @@ vi.mock('../src/services/session-store.js', () => ({
   hydratePrincipalLaneForIngress: vi.fn(async () => ({ status: 'missing', reason: 'lane_missing' })),
   retirePrincipalLane: vi.fn(() => ({ status: 'retired' })),
   listSessions: vi.fn(() => []),
+  listSessionsStrict: vi.fn(() => []),
   collectBotmuxSessionIdentities: vi.fn(() => new Set<string>()),
 }));
 
@@ -283,6 +285,8 @@ vi.mock('../src/services/schedule-store.js', () => ({
 }));
 
 vi.mock('../src/core/scheduler.js', () => ({
+  getRuntimeTasks: vi.fn(() => []),
+  resolveTaskExecutionPosition: vi.fn(task => task.executionPosition),
   removeTask: vi.fn(),
   enableTask: vi.fn(),
   disableTask: vi.fn(),
@@ -893,7 +897,7 @@ import type { LarkMessage, Session } from '../src/types.js';
 import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, forkClosedSession, isForkCapableSession, forkCapabilityError, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
-import { getOwnerOpenId } from '../src/bot-registry.js';
+import { getOwnerOpenId, getStrictOwnerOpenId } from '../src/bot-registry.js';
 import { detectUnusableOwnerEntries } from '../src/setup/owner-identity.js';
 import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../src/im/lark/event-dispatcher.js';
 import { deleteWorktreeCleanupJob, getWorktreeCleanupJob, putWorktreeCleanupJob } from '../src/services/worktree-cleanup-store.js';
@@ -1255,7 +1259,7 @@ describe('/models inherit', () => {
 
 describe('DAEMON_COMMANDS set', () => {
   it('should contain all expected commands', () => {
-    const expected = ['/dismiss', '/close', '/cleanup-wt', '/lane', '/stop', '/restart', '/status', '/retry', '/help', '/cd', '/repo', '/rename', '/schedule', '/role', '/botconfig', '/skills', '/pair', '/login', '/logout', '/adopt', '/detach', '/disconnect', '/oncall', '/project', '/context-sharing', '/group', '/g', '/relay', '/quote', '/fork', '/forklist', '/card', '/cot', '/term', '/list-slash-command', '/slash', '/subscribe-lark-doc', '/watch-comment', '/vc', '/insight', '/dashboard', '/dash', '/sessions', '/vc-auth', '/issue', '/cli'];
+    const expected = ['/dismiss', '/close', '/cleanup-wt', '/lane', '/stop', '/restart', '/status', '/retry', '/help', '/cd', '/repo', '/rename', '/schedule', '/role', '/botconfig', '/skills', '/pair', '/login', '/logout', '/adopt', '/connections', '/detach', '/disconnect', '/oncall', '/project', '/context-sharing', '/group', '/g', '/relay', '/quote', '/fork', '/forklist', '/card', '/cot', '/term', '/list-slash-command', '/slash', '/subscribe-lark-doc', '/watch-comment', '/vc', '/insight', '/dashboard', '/dash', '/sessions', '/vc-auth', '/issue', '/cli'];
     for (const cmd of expected) {
       expect(DAEMON_COMMANDS.has(cmd), `Expected DAEMON_COMMANDS to contain ${cmd}`).toBe(true);
     }
@@ -6041,6 +6045,109 @@ describe('handleCommand', () => {
       if ((close as { outcome?: string }).outcome !== 'closed') {
         expect(reply).not.toContain('App Server 和 Codex App 会话仍在运行');
       }
+    });
+
+    describe('/connections', () => {
+      const share = (sessionId: string, overrides: Partial<Session> = {}) => makeSession({
+        sessionId, cliId: 'codex', larkAppId: LARK_APP_ID, existingAppServerEndpoint: 'unix:///test.sock',
+        title: 'Codex App ' + sessionId, scope: 'thread', chatType: 'group', larkThreadId: 'omt_' + sessionId,
+        rootMessageId: 'om_' + sessionId, ...overrides,
+      });
+      const invoke = (deps: CommandHandlerDeps, overrides: Partial<LarkMessage> = {}) =>
+        handleCommand('/connections', ROOT_ID, makeLarkMessage('/connections', {
+          senderId: 'ou_owner', chatType: 'p2p', ...overrides,
+        }), deps, LARK_APP_ID);
+
+      it('lists only this bot’s shared connections in an unbound owner DM, linking to the exact scheduled topic', async () => {
+        const deps = makeDeps();
+        const live = share('live');
+        deps.activeSessions.set('group', makeDaemonSession({ session: live }));
+        deps.activeSessions.set('normal', makeDaemonSession({ session: makeSession({ sessionId: 'normal' }) }));
+        deps.activeSessions.set('another', makeDaemonSession({ larkAppId: 'other', session: share('foreign') }));
+        vi.mocked(sessionStore.listSessionsStrict).mockReturnValueOnce([
+          live, share('dormant'), share('closed', { status: 'closed' }), share('other', { larkAppId: 'other' }),
+          share('normal'), makeSession({ sessionId: 'local', larkAppId: LARK_APP_ID }),
+        ]);
+        vi.mocked(scheduler.getRuntimeTasks).mockReturnValueOnce([
+          { enabled: true, chatId: CHAT_ID, rootMessageId: 'om_live', executionPosition: 'topic' },
+          { enabled: false, chatId: CHAT_ID, rootMessageId: 'om_dormant', executionPosition: 'topic' },
+          { enabled: true, chatId: CHAT_ID, rootMessageId: 'om_dormant', executionPosition: 'new-topic' },
+        ] as any);
+        vi.mocked(getChatName).mockResolvedValueOnce('Dining').mockResolvedValueOnce('Dining');
+        await invoke(deps);
+        expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+        const [root, body, kind] = vi.mocked(deps.sessionReply).mock.calls[0];
+        expect([root, kind]).toEqual([ROOT_ID, 'interactive']);
+        const card = JSON.parse(body);
+        expect(card.config.enable_forward).toBe(false);
+        const rows = card.elements.filter((r: any) => r.extra);
+        expect(rows).toHaveLength(2);
+        const active = rows.find((r: any) => r.text.content.includes('Codex App live'));
+        const dormant = rows.find((r: any) => r.text.content.includes('Codex App dormant'));
+        expect(active.text.content).toContain(t('cmd.connections.scheduled', undefined, 'zh'));
+        expect(dormant.text.content).not.toContain(t('cmd.connections.scheduled', undefined, 'zh'));
+        expect(new URL(active.extra.multi_url.url).searchParams.get('open_thread_id')).toBe('omt_live');
+        expect(active.extra.value).toBeUndefined();
+        expect(body).not.toContain('/test.sock');
+        expect(getMessageThreadId).not.toHaveBeenCalled();
+        expect(closeSession).not.toHaveBeenCalled();
+        expect(sessionStore.updateSession).not.toHaveBeenCalled();
+        expect(deps.activeSessions.size).toBe(3);
+      });
+
+      it.each([{ senderId: 'ou_admin' }, { senderType: 'app' as const }, { chatType: 'group' as const }])(
+        'keeps cross-chat results private for %j', async overrides => {
+          const deps = makeDeps();
+          await invoke(deps, overrides);
+          expect(sessionStore.listSessionsStrict).not.toHaveBeenCalled();
+          expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it('denies unresolved owners and bot peers even when the sender looks like a user', async () => {
+        vi.mocked(getStrictOwnerOpenId).mockReturnValueOnce(undefined);
+        await invoke(makeDeps());
+        vi.mocked(isKnownPeerBot).mockReturnValueOnce(true);
+        await invoke(makeDeps());
+        expect(sessionStore.listSessionsStrict).not.toHaveBeenCalled();
+      });
+
+      it('distinguishes an empty list from a failed inventory read', async () => {
+        const deps = makeDeps();
+        await invoke(deps);
+        vi.mocked(sessionStore.listSessionsStrict).mockImplementationOnce(() => { throw new Error('db'); });
+        await invoke(deps);
+        expect(vi.mocked(deps.sessionReply).mock.calls[0][1]).toBe(t('cmd.connections.empty', undefined, 'zh'));
+        expect(vi.mocked(deps.sessionReply).mock.calls[1][1]).toBe(t('cmd.connections.unavailable', undefined, 'zh'));
+      });
+
+      it('keeps a manual /detach scoped to the original selected topic', async () => {
+        const deps = makeDeps(makeDaemonSession({ session: share('chosen') }));
+        const other = makeDaemonSession({ session: share('other-topic') });
+        deps.activeSessions.set('other-topic', other);
+        await handleCommand('/detach', ROOT_ID, makeLarkMessage('/detach'), deps, LARK_APP_ID);
+        expect(closeSession).toHaveBeenCalledTimes(1);
+        expect(closeSession).toHaveBeenCalledWith('chosen');
+        expect(deps.activeSessions.get('other-topic')).toBe(other);
+      });
+
+      it('uses chat links for flat DMs and missing thread IDs, and splits long lists without dropping rows', async () => {
+        const deps = makeDeps();
+        vi.mocked(sessionStore.listSessionsStrict).mockReturnValueOnce([
+          share('unknown', { larkThreadId: 'om_not_a_thread' }),
+          ...Array.from({ length: 8 }, (_, n) => share('dm' + n, { chatType: 'p2p', scope: 'chat' })),
+        ]);
+        vi.mocked(getChatName).mockRejectedValueOnce(new Error('unavailable'));
+        vi.mocked(getMessageThreadId).mockRejectedValueOnce(new Error('unavailable'));
+        await invoke(deps);
+        const cards = vi.mocked(deps.sessionReply).mock.calls.map(([, body]) => JSON.parse(body));
+        expect(cards).toHaveLength(2);
+        const rows = cards.flatMap(card => card.elements.filter((r: any) => r.extra));
+        expect(rows).toHaveLength(9);
+        expect(rows.every(row => new URL(row.extra.multi_url.url).pathname === '/client/chat/open')).toBe(true);
+        expect(getMessageThreadId).toHaveBeenCalledTimes(1);
+        expect(closeSession).not.toHaveBeenCalled();
+      });
     });
 
     it.each(['/detach', '/disconnect'])('%s fails closed in durable primary before closing an adopted worker', async command => {

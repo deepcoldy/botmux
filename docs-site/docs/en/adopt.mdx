@@ -57,6 +57,12 @@ When you adopt a live session, Botmux only observes and writes input to the targ
 
 > The old "🔄 Take Over" button is retired: new cards don't show it, and tapping it on an old card does nothing. Today adopt has a single form, the shared bridge.
 
+## View this bot’s connections
+
+The bot owner can send `/connections` in a **direct message** without first adopting a session. The list includes shared connections across chats and topics, even when the worker is asleep. A clock marks topics with an active schedule.
+
+Opening a link leaves the connection intact. To disconnect just one session, send `/detach` in its original chat or topic. Disconnecting can interrupt scheduled tasks that rely on that connection.
+
 ## Resuming a past session
 
 Pick a "🕘 History" entry on the card, or send `/adopt <session ID>`. Botmux relaunches the CLI with `--resume` in the original working directory and picks up that conversation. Unlike the bridge, **Botmux now starts and manages the CLI**, just like any new session (it can be restarted, and closing it ends the process).
