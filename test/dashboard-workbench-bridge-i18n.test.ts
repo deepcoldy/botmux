@@ -89,7 +89,7 @@ function extractPlaceholders(template: string): string[] {
   return [...new Set([...template.matchAll(/\{(\w+)\}/g)].map(match => match[1]))].sort();
 }
 
-describe('PR #9 Workbench, Duty Sessions & Web Chat Bridge i18n', () => {
+describe('PR #6106 Workbench, Duty Sessions & Web Chat Bridge i18n', () => {
   let renderer: TestRenderer.ReactTestRenderer | undefined;
   const localeStorage = new Map<string, string>();
 
@@ -202,6 +202,41 @@ describe('PR #9 Workbench, Duty Sessions & Web Chat Bridge i18n', () => {
     expect(workbenchWorkspaceDetail(rows[1])).toContain('Source unknown');
   });
 
+  it('keeps every dynamic group key identical across zh and en so collapsed prefs survive locale switch', () => {
+    const now = new Date(2026, 0, 15, 12, 0, 0, 0).getTime();
+    const rows: WorkbenchSessionRow[] = [
+      sampleSession({ sessionId: 'k-thread', scope: 'thread', chatType: 'group', botName: 'Builder', chatDisplayName: 'Ops Group', lastMessageAt: now - 60_000 }),
+      sampleSession({ sessionId: 'k-group', scope: 'chat', chatType: 'group', botName: 'Reviewer', chatDisplayName: 'Release Group', lastMessageAt: now - 2 * 86_400_000 }),
+      sampleSession({ sessionId: 'k-p2p', scope: 'p2p', chatType: 'p2p', botName: '', chatId: '', chatDisplayName: '', lastMessageAt: now - 8 * 86_400_000 }),
+      sampleSession({ sessionId: 'k-nobin', botName: '', chatId: '', chatDisplayName: '', workingDir: '/tmp/app', lastMessageAt: now - 30 * 60_000 }),
+    ];
+    const dimensions = ['status', 'bot', 'chat', 'kind', 'cli', 'time', 'worktree'] as const;
+    const keysByLocale = (locale: 'zh' | 'en') => {
+      setTestLocale(locale);
+      return Object.fromEntries(dimensions.map(dimension => [
+        dimension,
+        groupWorkbenchSessionsForDimension(rows, { dimension, now }).map(group => group.key),
+      ]));
+    };
+    const zhKeys = keysByLocale('zh');
+    const enKeys = keysByLocale('en');
+    for (const dimension of dimensions) {
+      expect(enKeys[dimension], `${dimension} keys must not be localized`).toEqual(zhKeys[dimension]);
+    }
+    // Pin the stable suffixes the persistence layer stores: Chinese bucket
+    // literals stay the key; only labels are translated.
+    setTestLocale('en');
+    const kindKeys = groupWorkbenchSessionsForDimension(rows, { dimension: 'kind', now }).map(g => g.key);
+    for (const key of kindKeys) {
+      expect(key.startsWith('kind:')).toBe(true);
+      expect(['kind:话题', 'kind:群', 'kind:单聊', 'kind:其他']).toContain(key);
+    }
+    const timeKeys = groupWorkbenchSessionsForDimension(rows, { dimension: 'time', now }).map(g => g.key);
+    for (const key of timeKeys) {
+      expect(['time:今天', 'time:昨天', 'time:本周', 'time:更早']).toContain(key);
+    }
+  });
+
   it('renders DutySessionsPage with localized copy and locale-aware date formatting', () => {
     const row = sampleSession({ lastMessageAt: Date.UTC(2026, 0, 15, 8, 30) });
 
@@ -288,6 +323,9 @@ describe('PR #9 Workbench, Duty Sessions & Web Chat Bridge i18n', () => {
     expect(zhPanes).toContain('网页预览面板');
     expect(zhPanes).toContain('未注册网页预览');
     expect(zhPanes).toContain('会话 ID');
+    // CLOSED_PREVIEW carries an empty notice, so the localized fallback must
+    // render the exact legacy Chinese security notice.
+    expect(zhPanes).toContain('交互遮罩用于防误触，不是应用级安全边界。');
 
     setTestLocale('en');
     const enView = renderToStaticMarkup(React.createElement(AgentWorkbenchView, {
@@ -314,6 +352,7 @@ describe('PR #9 Workbench, Duty Sessions & Web Chat Bridge i18n', () => {
     expect(enPanes).toContain('Web preview pane');
     expect(enPanes).toContain('No web preview registered');
     expect(enPanes).toContain('Session ID');
+    expect(enPanes).toContain('interaction shield prevents accidental clicks');
     expect(CJK_RE.test(enPanes)).toBe(false);
   });
 
