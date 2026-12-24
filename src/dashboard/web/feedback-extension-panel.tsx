@@ -26,10 +26,20 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
   const [executions, setExecutions] = useState<any[]>([]);
   const request = useRef(0);
   const alive = useRef(true);
+  const dialogScopeRef = useRef(0);
+  const dialogAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
+    dialogScopeRef.current += 1;
+    dialogAbortRef.current?.abort();
+    dialogAbortRef.current = null;
+    return () => {
+      alive.current = false;
+      dialogScopeRef.current += 1;
+      dialogAbortRef.current?.abort();
+      dialogAbortRef.current = null;
+    };
+  }, [props.appId]);
   async function reload() {
     const response = await fetch('/api/feedback/extensions');
     const body = await response.json();
@@ -101,34 +111,54 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
     } catch (error) { if (alive.current) setError(String(error)); }
   }
   async function reconcile(jobId: string, outcome: 'succeeded' | 'failed_before_effect') {
+    const scope = dialogScopeRef.current;
+    dialogAbortRef.current?.abort();
+    const controller = new AbortController();
+    dialogAbortRef.current = controller;
     const evidence = await promptText({
       title: tr('feedbackExt.reconcileTitle'),
       message: tr('feedbackExt.reconcileEvidencePrompt'),
+      signal: controller.signal,
     });
-    if (!alive.current || !evidence?.trim()) return;
+    if (dialogAbortRef.current === controller) dialogAbortRef.current = null;
+    if (!alive.current || controller.signal.aborted || dialogScopeRef.current !== scope || !evidence?.trim()) return;
+    const confirmController = new AbortController();
+    dialogAbortRef.current = confirmController;
     const confirmed = await confirm({
       title: tr('feedbackExt.reconcileConfirmTitle'),
       message: tr(outcome === 'succeeded' ? 'feedbackExt.reconcileConfirmSucceeded' : 'feedbackExt.reconcileConfirmFailed'),
+      signal: confirmController.signal,
     });
-    if (!alive.current || !confirmed) return;
+    if (dialogAbortRef.current === confirmController) dialogAbortRef.current = null;
+    if (!alive.current || confirmController.signal.aborted || dialogScopeRef.current !== scope || !confirmed) return;
     const response = await sendJson('POST', '/api/feedback/extensions/reconcile', { jobId, outcome, evidence, confirmed: true });
-    if (!alive.current) return;
+    if (!alive.current || dialogScopeRef.current !== scope) return;
     if (!response.ok) setError(response.body.error ?? tr('feedbackExt.reconcileStale'));
     await loadExecutions();
   }
   async function reconcileSurface(jobId: string) {
+    const scope = dialogScopeRef.current;
+    dialogAbortRef.current?.abort();
+    const firstController = new AbortController();
+    dialogAbortRef.current = firstController;
     const messageId = await promptText({
       title: tr('feedbackExt.reconcileSurfaceTitle'),
       message: tr('feedbackExt.reconcileSurfaceMessageIdPrompt'),
+      signal: firstController.signal,
     });
-    if (!alive.current || !messageId?.trim()) return;
+    if (dialogAbortRef.current === firstController) dialogAbortRef.current = null;
+    if (!alive.current || firstController.signal.aborted || dialogScopeRef.current !== scope || !messageId?.trim()) return;
+    const secondController = new AbortController();
+    dialogAbortRef.current = secondController;
     const evidence = await promptText({
       title: tr('feedbackExt.reconcileSurfaceTitle'),
       message: tr('feedbackExt.reconcileSurfaceEvidencePrompt'),
+      signal: secondController.signal,
     });
-    if (!alive.current || !evidence?.trim()) return;
+    if (dialogAbortRef.current === secondController) dialogAbortRef.current = null;
+    if (!alive.current || secondController.signal.aborted || dialogScopeRef.current !== scope || !evidence?.trim()) return;
     const response = await sendJson('POST', '/api/feedback/extensions/reconcile-surface', { jobId, messageId: messageId.trim(), evidence, confirmed: true });
-    if (!alive.current) return;
+    if (!alive.current || dialogScopeRef.current !== scope) return;
     if (!response.ok) setError(response.body.error ?? tr('feedbackExt.reconcileSurfaceUnverified'));
     await loadExecutions();
   }
@@ -181,12 +211,18 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
         <button type="button" disabled={saving} onClick={() => void save('hooks')}>保存 Hook 配置</button>
         <button type="button" disabled={saving} onClick={() => {
           void (async () => {
+            const scope = dialogScopeRef.current;
+            dialogAbortRef.current?.abort();
+            const controller = new AbortController();
+            dialogAbortRef.current = controller;
             const ok = await confirm({
               title: tr('feedbackExt.enableHooksTitle'),
               message: tr('feedbackExt.enableHooksConfirm', { hostId: String(config.hostId ?? '') }),
               danger: true,
+              signal: controller.signal,
             });
-            if (alive.current && ok) await save('hooks', true);
+            if (dialogAbortRef.current === controller) dialogAbortRef.current = null;
+            if (alive.current && !controller.signal.aborted && dialogScopeRef.current === scope && ok) await save('hooks', true);
           })();
         }}>确认启用／更新启用配置</button>
       </> : <p>只有宿主管理员可注册脚本。展示规则可引用已批准动作。</p>}

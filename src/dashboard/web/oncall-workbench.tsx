@@ -78,6 +78,19 @@ export function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refresh
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const appId = bot.larkAppId;
+  const confirmAbortRef = useRef<AbortController | null>(null);
+  const scopeRef = useRef(0);
+
+  useEffect(() => {
+    scopeRef.current += 1;
+    confirmAbortRef.current?.abort();
+    confirmAbortRef.current = null;
+    return () => {
+      scopeRef.current += 1;
+      confirmAbortRef.current?.abort();
+      confirmAbortRef.current = null;
+    };
+  }, [appId, edit?.id]);
 
   useEffect(() => {
     let current = true;
@@ -141,11 +154,19 @@ export function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refresh
       <div className="oc-actions">
         {edit.bound && <button type="button" className="btn-sm" disabled={saving} onClick={() => {
           void (async () => {
-            if (await confirm({
+            const scope = scopeRef.current;
+            confirmAbortRef.current?.abort();
+            const controller = new AbortController();
+            confirmAbortRef.current = controller;
+            const accepted = await confirm({
               title: tr('oncallBoard.confirmRemoveTitle'),
               message: tr('oncallBoard.confirmRemove', { name: edit.name }),
               danger: true,
-            })) await save(true);
+              signal: controller.signal,
+            });
+            if (confirmAbortRef.current === controller) confirmAbortRef.current = null;
+            if (!accepted || controller.signal.aborted || scopeRef.current !== scope) return;
+            await save(true);
           })();
         }}>{tr('oncallBoard.remove')}</button>}
         <button type="button" className="btn-sm btn-primary" disabled={saving || !edit.dir.trim()} onClick={() => void save(false)}>

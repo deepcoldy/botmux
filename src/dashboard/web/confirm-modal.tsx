@@ -40,6 +40,8 @@ export interface PromptOptions {
   placeholder?: string;
   /** 输入框初始值（取消仍返回 null，与 window.prompt 一致） */
   defaultValue?: string;
+  /** 撤回：signal 中止时这个弹窗从队列移除（展示中的随即关闭），按「取消」resolve null */
+  signal?: AbortSignal;
 }
 
 type PendingItem =
@@ -77,7 +79,10 @@ function withdraw(item: PendingItem): void {
  */
 export function promptText(options: PromptOptions): Promise<string | null> {
   return new Promise<string | null>(resolve => {
-    queue = [...queue, { kind: 'prompt', options, resolve }];
+    if (options.signal?.aborted) { resolve(null); return; }
+    const item: PendingItem = { kind: 'prompt', options, resolve };
+    queue = [...queue, item];
+    options.signal?.addEventListener('abort', () => withdraw(item), { once: true });
     emit();
   });
 }

@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 import React, { Fragment } from 'react';
 import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ConfirmModalRoot } from '../src/dashboard/web/confirm-modal.js';
+import { ConfirmModalRoot, promptText } from '../src/dashboard/web/confirm-modal.js';
+import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
 import { ToastStack } from '../src/dashboard/web/toast.js';
 import { FeedbackExtensionPanel } from '../src/dashboard/web/feedback-extension-panel.js';
 import { TraceSettings } from '../src/dashboard/web/oncall-traces.js';
@@ -111,6 +112,7 @@ afterEach(async () => {
     installFakeBrowser();
     act(() => { ui.setLocale('zh'); });
   }
+  __testOnly_resetGroupsSnapshotCache();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -383,5 +385,161 @@ describe('Oncall traces & workbench — ConfirmModal instead of window.confirm',
     await flush();
     expect(deletes).toEqual(['/api/groups/oc_oncall_1/oncall/cli_oc']);
     expect(win.confirm).not.toHaveBeenCalled();
+  });
+
+  it('aborts pending OncallGroups unbind confirmation on unmount and bot switch with zero DELETE writes', async () => {
+    installFakeBrowser();
+    const deletes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/groups') && init?.method === 'DELETE') {
+        deletes.push(url);
+        return Response.json({ ok: true });
+      }
+      if (url.startsWith('/api/groups')) {
+        return Response.json({
+          chats: [{
+            chatId: 'oc_old_bot',
+            name: 'Old Group',
+            memberBots: [
+              { larkAppId: 'cli_old', inChat: true, oncallChat: { workingDir: '/srv/old' } },
+              { larkAppId: 'cli_new', inChat: true, oncallChat: { workingDir: '/srv/new' } },
+            ],
+          }],
+        });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    function Harness(props: { show: boolean; appId: string }) {
+      return React.createElement(
+        Fragment,
+        null,
+        props.show ? React.createElement(OncallGroups, { bot: { larkAppId: props.appId, botName: props.appId } as any }) : null,
+        React.createElement(ConfirmModalRoot),
+      );
+    }
+
+    await act(async () => {
+      activeRenderer = TestRenderer.create(React.createElement(Harness, { show: true, appId: 'cli_old' }));
+    });
+    await flush();
+
+    // 1. Open unbind confirmation, then unmount OncallGroups while keeping ConfirmModalRoot mounted.
+    const rowBtn = activeRenderer!.root.findAllByType('button').find(b => b.props.className === 'oc-row')!;
+    await act(async () => { rowBtn.props.onClick(); });
+    const removeBtn = activeRenderer!.root.findAllByType('button').find(b => collectText(b) === zh['oncallBoard.remove'])!;
+    await act(async () => { removeBtn.props.onClick(); });
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(1);
+
+    await act(async () => {
+      activeRenderer!.update(React.createElement(Harness, { show: false, appId: 'cli_old' }));
+    });
+    await flush();
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(0);
+    expect(deletes).toEqual([]);
+
+    // 2. Remount, open unbind confirmation on cli_old, then switch bot to cli_new.
+    await act(async () => {
+      activeRenderer!.update(React.createElement(Harness, { show: true, appId: 'cli_old' }));
+    });
+    await flush();
+    const rowBtn2 = activeRenderer!.root.findAllByType('button').find(b => b.props.className === 'oc-row')!;
+    await act(async () => { rowBtn2.props.onClick(); });
+    const removeBtn2 = activeRenderer!.root.findAllByType('button').find(b => collectText(b) === zh['oncallBoard.remove'])!;
+    await act(async () => { removeBtn2.props.onClick(); });
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(1);
+
+    await act(async () => {
+      activeRenderer!.update(React.createElement(Harness, { show: true, appId: 'cli_new' }));
+    });
+    await flush();
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(0);
+    expect(deletes).toEqual([]);
+  });
+
+  it('aborts pending TraceSettings retention confirmation on unmount and bot switch with zero PUT writes', async () => {
+    installFakeBrowser();
+    const writes: Array<{ url: string; method?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      writes.push({ url: String(input), method: init?.method });
+      return Response.json({ ok: true, defaultOncall: { traceDir: '/tmp/traces', traceRetentionDays: 30 } });
+    }));
+    const saved = vi.fn();
+
+    function Harness(props: { show: boolean; appId: string }) {
+      return React.createElement(
+        Fragment,
+        null,
+        props.show ? React.createElement(TraceSettings, {
+          bot: {
+            larkAppId: props.appId,
+            botName: props.appId,
+            defaultOncall: { traceDir: '/tmp/traces', traceRetentionDays: 30 },
+          } as any,
+          saved,
+        }) : null,
+        React.createElement(ConfirmModalRoot),
+      );
+    }
+
+    await act(async () => {
+      activeRenderer = TestRenderer.create(React.createElement(Harness, { show: true, appId: 'cli_old' }));
+    });
+    await flush();
+
+    const dirInput = activeRenderer!.root.findAllByType('input').find(i => i.props.value === '/tmp/traces')!;
+    await act(async () => { dirInput.props.onChange({ target: { value: '/tmp/traces-changed' } }); });
+    const saveBtn = activeRenderer!.root.findAllByType('button').find(b => b.props.className?.includes('btn-primary'))!;
+    await act(async () => { saveBtn.props.onClick(); });
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(1);
+
+    // Unmount TraceSettings while keeping ConfirmModalRoot mounted → modal closes, no PUT or saved().
+    await act(async () => {
+      activeRenderer!.update(React.createElement(Harness, { show: false, appId: 'cli_old' }));
+    });
+    await flush();
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(0);
+    expect(writes).toEqual([]);
+    expect(saved).not.toHaveBeenCalled();
+
+    // Remount, trigger confirmation on cli_old, switch bot to cli_new → modal closes, no PUT or saved().
+    await act(async () => {
+      activeRenderer!.update(React.createElement(Harness, { show: true, appId: 'cli_old' }));
+    });
+    await flush();
+    const dirInput2 = activeRenderer!.root.findAllByType('input').find(i => i.props.value === '/tmp/traces')!;
+    await act(async () => { dirInput2.props.onChange({ target: { value: '/tmp/traces-changed-2' } }); });
+    const saveBtn2 = activeRenderer!.root.findAllByType('button').find(b => b.props.className?.includes('btn-primary'))!;
+    await act(async () => { saveBtn2.props.onClick(); });
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(1);
+
+    await act(async () => {
+      activeRenderer!.update(React.createElement(Harness, { show: true, appId: 'cli_new' }));
+    });
+    await flush();
+    expect(activeRenderer!.root.findByType(ConfirmModalRoot).findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(0);
+    expect(writes).toEqual([]);
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it('withdraws an open promptText dialog when its AbortSignal aborts', async () => {
+    installFakeBrowser();
+    await act(async () => {
+      activeRenderer = TestRenderer.create(React.createElement(ConfirmModalRoot));
+    });
+    const controller = new AbortController();
+    let result: string | null | undefined;
+    let pending!: Promise<string | null>;
+    await act(async () => {
+      pending = promptText({ title: 'Title', message: 'Enter value', signal: controller.signal });
+    });
+    expect(activeRenderer!.root.findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(1);
+    await act(async () => {
+      controller.abort();
+      result = await pending;
+    });
+    expect(result).toBeNull();
+    expect(activeRenderer!.root.findAllByProps({ className: 'confirm-modal-card' })).toHaveLength(0);
   });
 });

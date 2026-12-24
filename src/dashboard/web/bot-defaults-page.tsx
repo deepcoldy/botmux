@@ -5785,6 +5785,18 @@ export function BotAgentSection(props: {
   const [cliConfigDirTouched, setCliConfigDirTouched] = useState(false);
   const [dshProfileList, setDshProfileList] = useState<string[]>([]);
   const [dshProfileStatus, setDshProfileStatus] = useState<StatusMessage>(null);
+  const dshPromptAbortRef = useRef<AbortController | null>(null);
+  const dshPromptScopeRef = useRef(0);
+  useEffect(() => {
+    dshPromptScopeRef.current += 1;
+    dshPromptAbortRef.current?.abort();
+    dshPromptAbortRef.current = null;
+    return () => {
+      dshPromptScopeRef.current += 1;
+      dshPromptAbortRef.current?.abort();
+      dshPromptAbortRef.current = null;
+    };
+  }, [bot.larkAppId]);
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeDraft>(() => runtimeDraftFromBot(bot));
   const [runtimeTouched, setRuntimeTouched] = useState(false);
   const [runtimeStatus, setRuntimeStatus] = useState<StatusMessage>(null);
@@ -7265,12 +7277,20 @@ export function BotAgentSection(props: {
                 className="bd-aux"
                 disabled={agentBusy}
                 onClick={async () => {
+                  const scope = dshPromptScopeRef.current;
+                  dshPromptAbortRef.current?.abort();
+                  const controller = new AbortController();
+                  dshPromptAbortRef.current = controller;
                   const name = await promptText({
                     title: tr('botDefaults.dshProfileCreateTitle'),
                     message: tr('botDefaults.dshProfileCreatePrompt'),
+                    signal: controller.signal,
                   });
+                  if (dshPromptAbortRef.current === controller) dshPromptAbortRef.current = null;
+                  if (controller.signal.aborted || dshPromptScopeRef.current !== scope) return;
                   if (!name || !name.trim()) return;
                   const created = await createDshProfile(name.trim());
+                  if (dshPromptScopeRef.current !== scope) return;
                   if (created) {
                     setDshProfileList(prev => prev.includes(created) ? prev : [...prev, created]);
                     setDshProfile(created);
