@@ -4942,6 +4942,11 @@ export async function handleCommand(
           await replyHere(t('cmd.connections.denied', undefined, loc));
           break;
         }
+        // A primary replica has only its own inventory and cannot handle /detach.
+        if (coordinationModeIsPrimary()) {
+          await replyHere(t('cmd.connections.primary_unsupported', undefined, loc));
+          break;
+        }
         let cards: string[];
         try {
           cards = await buildConnectionCards(larkAppId, activeSessions, normalizeBrand(getBot(larkAppId).config.brand), loc);

@@ -61,7 +61,11 @@ When you adopt a live session, Botmux only observes and writes input to the targ
 
 The bot owner can send `/connections` in a **direct message** without first adopting a session. The list includes shared connections across chats and topics, even when the worker is asleep. A clock marks topics with an active schedule.
 
-Opening a link leaves the connection intact. To disconnect just one session, send `/detach` in its original chat or topic. Disconnecting can interrupt scheduled tasks that rely on that connection.
+Opening a link leaves the connection intact. Send `/detach` in the original chat or topic for a restored session, including a sleeping one. Disconnecting can interrupt scheduled tasks that rely on it. Sessions with only a stored record are marked “Not restored, cannot disconnect yet” and are read-only.
+
+Multi-replica `primary` deployments do not support `/connections` yet. The bot withholds incomplete replica-local results.
+
+![Shared connections with a scheduled topic and an unrestored session](/img/adopt-connections.png)
 
 ## Resuming a past session
 
