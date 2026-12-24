@@ -1,14 +1,19 @@
 /**
- * Behavioral regression for PR #6091 runner fallback.
+ * Behavioral regression for PR #6091 runner probe handling.
  *
  * The `docs +update` path probes the daemon for an Owner document-edit grant
- * before spawning lark-cli. When that grant is unavailable for a reason that
- * does NOT contradict the invocation (default-off, or a native-lark worker
- * that cannot use the managed Owner token), the runner must fall back to the
- * ordinary `--as user` identity path so pre-existing native/machine logins keep
- * working. A hard document-scope mismatch is a security denial and must NOT fall
- * back. This test spawns the real runner with a fake native CLI and fake IPC
- * daemon; it does not depend on an installed lark-cli.
+ * before spawning lark-cli. A generic `owner_document_edit_unavailable` refusal
+ * (feature off / no grant) lets the runner reuse the ordinary identity path.
+ * By contrast, `owner_document_edit_native_unsupported` is an explicit
+ * Owner-delegation boundary on a native-lark worker: the daemon rejects before
+ * comparing the grant document, so retrying with the plain machine-login path
+ * would substitute a different, unbound identity. That must stay a hard exit 77
+ * with no plain/machine retry and no spawned write. A document-scope mismatch is
+ * likewise a security denial. These tests spawn the real runner with a fake
+ * native CLI and fake IPC daemon; they do not depend on an installed lark-cli.
+ *
+ * Each case owns its own temp dir/server/port so the file is safe under runners
+ * that execute cases concurrently.
  */
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'node:fs';
@@ -68,110 +73,116 @@ esac
 exit 0
 `;
 
-interface RecordedRequest { editOnly?: boolean; machine?: boolean; plain?: boolean; mismatch?: boolean }
+type DaemonMode = 'native-unsupported' | 'mismatch';
+interface Harness {
+  root: string;
+  server: Server;
+  port: number;
+  requests: string[];
+  callsFile: string;
+  bindingPath: string;
+}
 
-describe('lark-tool-runner Owner document-edit probe fallback', () => {
-  let root: string;
-  let server: Server;
-  let port: number;
-  let requests: RecordedRequest[];
-  let callsFile: string;
-  let bindingPath: string;
-  let daemonMode: 'native-unsupported' | 'mismatch';
+const harnesses: Harness[] = [];
 
-  async function setup(mode: 'native-unsupported' | 'mismatch'): Promise<void> {
-    daemonMode = mode;
-    root = mkdtempSync(join(tmpdir(), 'botmux-edit-fallback-'));
-    const configDir = join(root, 'config');
-    const dataDir = join(root, 'data');
-    const home = join(root, 'home');
-    mkdirSync(configDir, { recursive: true });
-    mkdirSync(dataDir, { recursive: true });
-    mkdirSync(home, { recursive: true });
-    const fakeCli = join(root, 'fake-lark');
-    callsFile = join(root, 'calls.log');
-    writeFileSync(fakeCli, FAKE_CLI, { mode: 0o755 });
-    chmodSync(fakeCli, 0o755);
-    bindingPath = join(root, 'binding.json');
-    writeFileSync(bindingPath, JSON.stringify({
-      version: 2, sessionId: 'edit-fallback-sess', appId: 'cli_probe', brand: 'feishu', defaultAs: 'user',
-      accessKey: 'a'.repeat(64), realBinary: fakeCli, configDir, dataDir,
-    }), { mode: 0o600 });
-    chmodSync(bindingPath, 0o600);
+async function setup(mode: DaemonMode): Promise<Harness> {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-edit-fallback-'));
+  const configDir = join(root, 'config');
+  const dataDir = join(root, 'data');
+  const home = join(root, 'home');
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  const fakeCli = join(root, 'fake-lark');
+  const callsFile = join(root, 'calls.log');
+  writeFileSync(fakeCli, FAKE_CLI, { mode: 0o755 });
+  chmodSync(fakeCli, 0o755);
+  const bindingPath = join(root, 'binding.json');
+  writeFileSync(bindingPath, JSON.stringify({
+    version: 2, sessionId: 'edit-fallback-sess', appId: 'cli_probe', brand: 'feishu', defaultAs: 'user',
+    accessKey: 'a'.repeat(64), realBinary: fakeCli, configDir, dataDir,
+  }), { mode: 0o600 });
+  chmodSync(bindingPath, 0o600);
 
-    requests = [];
-    server = createServer((req, res) => {
-      let body = '';
-      req.on('data', c => { body += c; });
-      req.on('end', () => {
-        let parsed: any = {};
-        try { parsed = JSON.parse(body || '{}'); } catch { /* ignore */ }
-        if (parsed.ownerDocumentEditOnly === true) {
-          requests.push({ editOnly: true });
-          res.setHeader('content-type', 'application/json');
-          if (daemonMode === 'native-unsupported') {
-            res.statusCode = 403;
-            res.end(JSON.stringify({ ok: false, error: 'owner_document_edit_native_unsupported' }));
-          } else {
-            res.statusCode = 403;
-            res.end(JSON.stringify({ ok: false, error: 'owner_document_edit_document_mismatch' }));
-          }
-          return;
-        }
-        if (parsed.machineCredential === true) {
-          requests.push({ machine: true });
-          res.end(JSON.stringify({ ok: true, mode: 'user', issuer: 'machine', brand: 'feishu', userName: 'Probe',
-            credentialType: 'user_access_token', credential: 'fake-token', appId: 'cli_probe' }));
-          return;
-        }
-        requests.push({ plain: true });
-        res.end(JSON.stringify({ ok: true, mode: 'user', native: true, appId: 'cli_probe' }));
-      });
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      let parsed: any = {};
+      try { parsed = JSON.parse(body || '{}'); } catch { /* ignore */ }
+      if (parsed.ownerDocumentEditOnly === true) {
+        requests.push('editOnly');
+        res.setHeader('content-type', 'application/json');
+        res.statusCode = 403;
+        const error = mode === 'native-unsupported'
+          ? 'owner_document_edit_native_unsupported'
+          : 'owner_document_edit_document_mismatch';
+        res.end(JSON.stringify({ ok: false, error }));
+        return;
+      }
+      if (parsed.machineCredential === true) {
+        requests.push('machine');
+        res.end(JSON.stringify({ ok: true, mode: 'user', issuer: 'machine', brand: 'feishu', userName: 'Probe',
+          credentialType: 'user_access_token', credential: 'fake-token', appId: 'cli_probe' }));
+        return;
+      }
+      requests.push('plain');
+      res.end(JSON.stringify({ ok: true, mode: 'user', native: true, appId: 'cli_probe' }));
     });
-    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
-    port = (server.address() as { port: number }).port;
-  }
-
-  function runRunner(): Promise<{ code: number | null; stderr: string }> {
-    const child = spawnTsScript(RUNNER, [
-      '--binding', bindingPath, '--',
-      'docs', '+update', '--doc', 'doc_target_1', '--command', 'append', '--content', '<p>x</p>', '--as', 'user',
-    ], {
-      env: {
-        ...process.env,
-        HOME: join(root, 'home'),
-        BOTMUX_DAEMON_IPC_PORT: String(port),
-        FAKE_LARK_CALLS: callsFile,
-        PATH: process.env.PATH,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stderr = '';
-    child.stderr!.on('data', d => { stderr += d; });
-    return new Promise(resolve => child.on('close', code => resolve({ code, stderr })));
-  }
-
-  afterEach(async () => {
-    await new Promise<void>(r => server?.close(() => r()));
-    if (root) rmSync(root, { recursive: true, force: true });
   });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  const h: Harness = { root, server, port, requests, callsFile, bindingPath };
+  harnesses.push(h);
+  return h;
+}
 
-  it('falls back to the native machine-login path when the edit probe says native unsupported', async () => {
-    await setup('native-unsupported');
-    const result = await runRunner();
-    expect(result.code, result.stderr).toBe(0);
-    expect(requests.map(r => Object.keys(r)[0])).toEqual(['editOnly', 'plain', 'machine']);
-    const calls = readFileSync(callsFile, 'utf8');
-    expect(calls).toContain('docs +update --doc doc_target_1');
+function runRunner(h: Harness): Promise<{ code: number | null; stderr: string }> {
+  const child = spawnTsScript(RUNNER, [
+    '--binding', h.bindingPath, '--',
+    'docs', '+update', '--doc', 'doc_target_1', '--command', 'append', '--content', '<p>x</p>', '--as', 'user',
+  ], {
+    env: {
+      ...process.env,
+      HOME: join(h.root, 'home'),
+      BOTMUX_DAEMON_IPC_PORT: String(h.port),
+      FAKE_LARK_CALLS: h.callsFile,
+      PATH: process.env.PATH,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  let stderr = '';
+  child.stderr!.on('data', d => { stderr += d; });
+  return new Promise(resolve => child.on('close', code => resolve({ code, stderr })));
+}
+
+afterEach(async () => {
+  while (harnesses.length) {
+    const h = harnesses.pop()!;
+    await new Promise<void>(r => h.server.close(() => r()));
+    rmSync(h.root, { recursive: true, force: true });
+  }
+});
+
+describe('lark-tool-runner Owner document-edit probe handling', () => {
+  it('hard-refuses a native-lark edit probe without falling back to the machine identity', async () => {
+    const h = await setup('native-unsupported');
+    const result = await runRunner(h);
+    // The native refusal is an Owner-delegation boundary, not a missing grant:
+    // the runner must not retry the plain/machine path with an unbound identity.
+    expect(result.code).toBe(77);
+    expect(result.stderr).toContain('owner_document_edit_native_unsupported');
+    expect(h.requests).toEqual(['editOnly']);
+    expect(readFileSync(h.callsFile, 'utf8')).not.toContain('docs +update --doc doc_target_1 --command');
+  }, 30_000);
 
   it('does not fall back when the probe reports a document-scope mismatch', async () => {
-    await setup('mismatch');
-    const result = await runRunner();
+    const h = await setup('mismatch');
+    const result = await runRunner(h);
     expect(result.code).toBe(77);
     expect(result.stderr).toContain('owner_document_edit_document_mismatch');
-    expect(requests.map(r => Object.keys(r)[0])).toEqual(['editOnly']);
-    const calls = readFileSync(callsFile, 'utf8');
-    expect(calls).not.toContain('docs +update --doc doc_target_1 --command');
-  });
+    expect(h.requests).toEqual(['editOnly']);
+    expect(readFileSync(h.callsFile, 'utf8')).not.toContain('docs +update --doc doc_target_1 --command');
+  }, 30_000);
 });
