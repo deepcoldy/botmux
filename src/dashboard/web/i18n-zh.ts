@@ -2616,6 +2616,8 @@ export const zh = {
   'schedules.form.create': '创建',
   'schedules.form.silentNewTopicConflict': '静默时将延迟创建话题：无通知则自动关闭隐藏会话，首次 botmux send 才创建新话题；仅支持静态标题。',
   'schedules.form.silentDynamicTitleConflict': '静默的新话题/专属话题不支持动态标题模板；保存时会拒绝，请关闭静默或改用静态标题。',
+  'schedules.form.personalSilentTopicHelp': '静默时结果直接私聊发送，不创建话题；上方话题方式仅决定执行会话的隔离位置。',
+  'schedules.personalSilentDirectSuffix': '静默时结果直发',
   'schedules.modelChipHelp': '本任务专用的模型 / 思考强度（不是 Bot 配置）',
   'schedules.form.model': '模型',
   'schedules.form.modelPlaceholder': '留空＝用 Bot 配置的模型',

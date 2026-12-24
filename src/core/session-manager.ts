@@ -26,7 +26,8 @@ import { randomUUID } from 'node:crypto';
 import { resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, privateScheduleExecutionAnchor } from './schedule-result-targets.js';
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
-import { recordScheduledSessionRun } from './scheduled-send.js';
+import { recordScheduledSessionRun, scheduledSessionRun } from './scheduled-send.js';
+import { readScheduleResultRoute } from '../services/schedule-result-route-store.js';
 import { scheduledAuthorityAdmissionKey } from './scheduled-turn-provenance.js';
 import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
@@ -7319,8 +7320,17 @@ export async function executeScheduledTask(
     : rawTopicTitle;
 
   if (privateDelivery && resultDelivery) resultDelivery = { ...resultDelivery,
-    position: executionPosition as 'top-level' | 'new-topic' | 'task',
-    ...(topicTitle ? { topicTitle } : {}),
+    // Freeze the output shape with the run so late sends and recovery keep the
+    // same route. Silent personal runs publish only their result, while their
+    // execution conversation still follows the configured isolation position.
+    position: (silent ? 'top-level' : executionPosition) as 'top-level' | 'new-topic' | 'task',
+    ...(topicTitle ? { topicTitle } : !silent && createsOwnTopic ? {
+      topicTitle: resultDelivery.topicTitle
+        // Task names have no title-length limit; keep the generated snapshot
+        // within the result-route budget without splitting Unicode characters.
+        || Array.from(t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)))
+          .slice(0, 200).join(''),
+    } : {}),
   };
 
   // Decide where to route the "🕐 task started" notification and where the
@@ -7748,8 +7758,28 @@ export async function executeScheduledTask(
         if (runtime?.runId) {
           const authority = getScheduleAuthorityRecord(task.id, larkAppId);
           applyProgressPolicy(existing.session);
+          // A same-turn retry (parked/deferred or restart) must keep the route
+          // frozen at first admission. The derived title/position depends on
+          // the task name, live locale and hot-updatable copy, and an upgrade
+          // may newly add a default title; recomputing would disagree with the
+          // immutable route and make recordScheduleResultRoute reject the retry.
+          // Reuse the prior run's full delivery; fall back to the durable route
+          // when the bounded run cache was evicted.
+          const priorResultDelivery = scheduledSessionRun(existing.session, scheduledTurnId)?.resultDelivery;
+          let frozenResultDelivery = priorResultDelivery;
+          if (!frozenResultDelivery) {
+            try {
+              frozenResultDelivery = readScheduleResultRoute(config.session.dataDir, {
+                sessionId: existing.session.sessionId, larkAppId, turnId: scheduledTurnId,
+              }) ?? undefined;
+            } catch {
+              // Unreadable/unsafe route: keep the freshly derived delivery so
+              // the record call below re-validates and fails closed.
+            }
+          }
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
+            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent,
+            resultDelivery: frozenResultDelivery ?? resultDelivery, trigger: runtime.trigger,
             ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
           sessionStore.updateSession(existing.session);
         }

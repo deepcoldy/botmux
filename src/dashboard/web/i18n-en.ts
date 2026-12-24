@@ -2612,6 +2612,8 @@ export const en: Record<keyof typeof zh, string> = {
   'schedules.form.create': 'Create',
   'schedules.form.silentNewTopicConflict': 'Silent mode defers the topic: no alert closes the hidden session; the first botmux send creates the topic. Only literal titles are supported.',
   'schedules.form.silentDynamicTitleConflict': 'Silent new-topic/dedicated-topic runs do not support dynamic title templates. Saving is rejected; disable silent mode or use a literal title.',
+  'schedules.form.personalSilentTopicHelp': 'When silent, results are sent as direct messages without creating a topic; the topic option above only controls execution-session isolation.',
+  'schedules.personalSilentDirectSuffix': 'direct result when silent',
   'schedules.modelChipHelp': 'Model / reasoning effort for this task only (not the bot config)',
   'schedules.form.model': 'Model',
   'schedules.form.modelPlaceholder': 'Empty = the bot\'s configured model',
