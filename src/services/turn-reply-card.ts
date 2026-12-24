@@ -366,6 +366,49 @@ export class TurnReplyCardStore {
     });
   }
 
+  /** Persist buffered tool/activity progress directly into the durable record
+   *  without touching Lark. Used right before an authoritative final/terminal
+   *  update so pending or rate-limit-backed-off progress stays in the card's
+   *  process panel without issuing a stale working PATCH into the rate limit. */
+  async absorbPendingTools(
+    key: TurnReplyCardKey,
+    input: { tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean },
+    beforeEffect?: () => void | Promise<void>,
+  ): Promise<boolean> {
+    if (!this.read(key)) return false;
+    return withFileLock(this.path(key), async () => {
+      const record = this.read(key);
+      if (!record || record.withdrawn) return false;
+      await beforeEffect?.();
+      const terminal = replyCardIsTerminal(record) && !record.disconnected;
+      const allowBackgroundTools = input.allowWhileTerminal === true
+        && record.phase === 'completed'
+        && !record.displayRetired;
+      if (terminal && !allowBackgroundTools) return false;
+      record.activity ??= [
+        ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: `progress:${i}`, text })),
+        ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
+      ];
+      record.tools = input.tools;
+      if (!terminal && !record.finalDelivered) record.stage = 'tool_running';
+      const incoming = collapseThinkingActivity(
+        input.activity ?? input.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
+        false,
+      );
+      const ids = new Set(record.activity.map(item => `${item.kind}:${item.id}`));
+      for (const item of incoming) {
+        if (!ids.has(`${item.kind}:${item.id}`)) record.activity.push(item);
+      }
+      if (record.pendingPatch && !record.pendingPatch.final && record.pendingPatch.content !== record.lastCard) {
+        delete record.pendingPatch;
+        if (terminal && allowBackgroundTools) record.publishPending = true;
+      }
+      record.updatedAtMs = Date.now();
+      this.write(key, record);
+      return true;
+    }, { maxWaitMs: 60_000 });
+  }
+
   /** Record that this turn's final was delivered as a separate message in the
    * card's chat. Persistence only: no provider I/O, no card creation. A turn
    * without a reply-card record, a different destination or an answer already
