@@ -330,12 +330,20 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     )).toEqual({});
     // Different target identities produce distinct scoped keys.
     expect(appPolicy.codexAppSubstituteKey).not.toBe(policy().codexAppSubstituteKey);
+    const direct = { ...facts, substituteTrigger: false, directGroupBotMention: true, codexAppMixedSubstituteSteer: true };
+    const directPolicy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, direct);
+    expect(directPolicy().codexAppSubstituteKey).toBeTruthy();
+    for (const override of [{ codexAppMixedSubstituteSteer: false }, { codexAppSubstituteSteer: false }, { directGroupBotMention: false }]) {
+      expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...direct, ...override })).toEqual({ codexAppSteerable: true });
+    }
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, messageListener: true }, trigger)).toEqual({});
     session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
     expect(policy()).toEqual({});
+    expect(directPolicy()).toEqual({ codexAppReceiveSteer: true });
     session.session.codexAppFollowUpMode = { mode: 'steer', revision: 2 };
     session.chatId = GROUP_CHAT;
     expect(policy()).toEqual({});
+    expect(directPolicy()).toEqual({});
   });
 
   it('queues ordinary human and relaxed peer-bot messages without taking away their future root authority', () => {

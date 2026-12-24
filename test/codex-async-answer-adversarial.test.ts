@@ -1,3 +1,4 @@
+import { boundSteerKey, matchesSteerScope } from '../src/utils/codex-app-steerable.js';
 import { dutySteerBatch, isHistoryInput } from '../src/utils/duty-steering.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,7 +35,7 @@ function runnerScope(): Record<string, any> {
   const scope: Record<string, any> = {
     generationFenced: false, cleanInputUnsupported: false,
     detectedCodexVersion: () => ({ major: 0, minor: 162, patch: 1 }),
-    isDutyTurn, isHistoryInput, dutySteerBatch, supportsClientUserMessageId,
+    isDutyTurn, isHistoryInput, dutySteerBatch, boundSteerKey, matchesSteerScope, supportsClientUserMessageId,
     codexAsyncSteerTargetMatches, steerAdmitting: false,
     // Runner marker sink extracted out of the steer-driver functions under test.
     publishInterruptTarget: vi.fn(),

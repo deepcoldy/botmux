@@ -10428,6 +10428,26 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       }
     });
 
+  it.each([false, true])('substituteMode: distinguish direct and dual mentions (dual=%s)', async dual => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
+      enabled: true, targets: [{ openId: 'ou_sub' }],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: dual ? '@_bot @_sub help' : '@_bot help' }),
+      mentions: [
+        { key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } },
+        ...(dual ? [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }] : []),
+      ],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      directGroupBotMention: !dual, substituteTrigger: dual ? expect.anything() : undefined,
+    }));
+  });
+
   it('substituteMode: direct @bot still answers when @target misses keywords', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
       enabled: true, targets: [{ openId: 'ou_sub' }], keywords: ['oncall'],
@@ -11063,6 +11083,26 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
 
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('substituteMode: distinguish direct and dual mentions (dual=%s)', async dual => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
+      enabled: true, targets: [{ openId: 'ou_sub' }],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: dual ? '@_bot @_sub help' : '@_bot help' }),
+      mentions: [
+        { key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } },
+        ...(dual ? [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }] : []),
+      ],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      directGroupBotMention: !dual, substituteTrigger: dual ? expect.anything() : undefined,
+    }));
   });
 
   it('substituteMode: direct @bot still answers in a blocklisted chat (R5)', async () => {

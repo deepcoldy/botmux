@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
+import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
 import { INTERNAL_TASK_AUTHORITY_SCHEMA } from './services/internal-task-authority.js';
@@ -44721,8 +44721,8 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || entry.requesterOpenId !== caller.requestUserOpenId) return;
   // The recovered root keeps its scoped substitute key on the durable entry
   // even though the reservation projects it to the generic steerable bit. The
-  // upgrade token must only release a follow-up from the same sender+target.
-  if (entry.codexAppSubstituteKey !== next.codexAppSubstituteKey) return;
+  // upgrade token still requires a compatible sender and target scope.
+  if (!matchesSteerScope(entry.codexAppSubstituteKey, next.codexAppSubstituteKey)) return;
   return cap.token;
 }
 

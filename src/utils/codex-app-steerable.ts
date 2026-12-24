@@ -37,6 +37,8 @@ interface SteerFacts {
   allowForeignBotSteer?: boolean;
   substituteTrigger: boolean;
   codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
+  directGroupBotMention?: boolean;
   controlRewrite: boolean;
   messageListener: boolean;
   vcMeetingReceiver: boolean;
@@ -77,7 +79,13 @@ export function codexAppAdmissionPolicy(
   sender?: string,
   trigger?: SubstituteTrigger,
 ): CodexAppSteerPolicy {
-  if (!facts.substituteTrigger) return computeCodexAppSteerable(facts) ? { codexAppSteerable: true } : {};
+  const mixed = facts.codexAppSubstituteSteer === true && facts.codexAppMixedSubstituteSteer === true
+    && facts.humanSender && !facts.isForeignBot && !facts.isBotSenderType && sender
+    ? 'mixed:' + encodeURIComponent(sender) + ':' : undefined;
+  if (!facts.substituteTrigger) {
+    if (!computeCodexAppSteerable(facts)) return {};
+    return mixed && facts.directGroupBotMention ? { codexAppSubstituteKey: mixed } : { codexAppSteerable: true };
+  }
   if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
   // The merge lane is scoped to inputs that actually mention the substitute
   // target, matching the documented "continuous @-mentions" contract. Mention-less
@@ -89,7 +97,29 @@ export function codexAppAdmissionPolicy(
   // App-only targets are legal substitute targets (bot/app identities carry no
   // human open_id/union_id/user_id); appId is part of the scoped key below.
   if (!target.appId && !target.openId && !target.unionId && !target.userId) return {};
-  return { codexAppSubstituteKey: JSON.stringify([sender, target.appId, target.openId, target.unionId, target.userId]) };
+  const key = JSON.stringify([sender, target.appId, target.openId, target.unionId, target.userId]);
+  return { codexAppSubstituteKey: mixed ? mixed + key : key };
+}
+
+// A direct mention has the sender prefix only. A target-bearing key always
+// ends in a JSON array. Only the direct side can match by prefix.
+export function isMixedDirectKey(key?: string): boolean {
+  return !!key && key.startsWith('mixed:') && key.endsWith(':');
+}
+
+export function matchesSteerScope(root?: string, next?: string): boolean {
+  if (root === next) return true;
+  if (!root || !next) return false;
+  return (isMixedDirectKey(root) && next.startsWith(root))
+    || (isMixedDirectKey(next) && root.startsWith(next));
+}
+
+// Only accepted inputs bind the turn. A later direct mention cannot remove
+// the first target, even if the turn itself began with a direct mention.
+export function boundSteerKey(accepted: readonly { input: CodexAppSteerPolicy }[]): string | undefined {
+  const root = accepted[0]?.input.codexAppSubstituteKey;
+  if (!isMixedDirectKey(root)) return root;
+  return accepted.find(item => !isMixedDirectKey(item.input.codexAppSubstituteKey))?.input.codexAppSubstituteKey ?? root;
 }
 
 /** A real inbound mention (group or personal @) leaves observation evidence;

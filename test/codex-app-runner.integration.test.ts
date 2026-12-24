@@ -4689,7 +4689,12 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     ['different target', 'alice', 'other', false],
     ['direct follow-up', 'alice', '', false],
     ['direct opening', 'alice', 'owner', false, ''],
-  ] as const)('routes substitute turns with %s', async (_, sender, target, merge, rootTarget = 'owner') => {
+    ['mixed direct opening', 'alice', 'owner', true, '', true, ''],
+    ['mixed direct follow-up', 'alice', '', true, 'owner', true, 'owner'],
+    ['mixed different sender', 'bob', '', false, 'owner', true],
+    ['mixed changed target after direct', 'alice', '', true, 'owner', true, 'other', true],
+    ['mixed changed target after binding', 'alice', 'owner', true, '', true, 'other', true],
+  ] as const)('routes substitute turns with %s', async (_, sender, target, merge, rootTarget = 'owner', mixed = false, third = target, split = false) => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-steer-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -4697,12 +4702,15 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
     await control.listen();
-    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', merge ? 'steer' : 'delayed-first', control.bootstrap.path);
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6',
+      split ? 'steer-started-first' : merge ? 'steer' : 'delayed-first', control.bootstrap.path,
+      split ? { env: { FAKE_CODEX_STEER_FIRST_TURN_ONLY: '1' } } : {});
     const send = (id: string, user: string, owner: string) => {
       const identity = owner.startsWith('cli_') ? { appId: owner } : { openId: owner };
       const policy = codexAppAdmissionPolicy({
         humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
         explicitBotSteer: false, codexAppSubstituteSteer: true, substituteTrigger: !!owner, controlRewrite: false,
+        codexAppMixedSubstituteSteer: mixed, directGroupBotMention: !owner,
         messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
       }, user, owner ? { target: identity, observedMention: identity } : undefined);
       const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
@@ -4714,12 +4722,12 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       send('om_root', 'alice', rootTarget);
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
       send('om_second', sender, target);
-      if (merge) send('om_third', sender, target);
+      if (merge) send('om_third', sender, third);
       await waitFor(harness, () => control.finals.length === (merge ? 3 : 2));
       expect(readRequests(logPath).map(r => r.method).filter(m => m === 'turn/start' || m === 'turn/steer'))
-        .toEqual(merge ? ['turn/start', 'turn/steer', 'turn/steer'] : ['turn/start', 'turn/start']);
+        .toEqual(merge ? ['turn/start', 'turn/steer', split ? 'turn/start' : 'turn/steer'] : ['turn/start', 'turn/start']);
       expect(control.finals.filter(f => f.content).map(f => f.turnId))
-        .toEqual(merge ? ['om_third'] : ['om_root', 'om_second']);
+        .toEqual(split ? ['om_second', 'om_third'] : merge ? ['om_third'] : ['om_root', 'om_second']);
     } finally {
       await stopChild(harness.child);
       await control.close();

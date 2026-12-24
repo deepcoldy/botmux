@@ -90,6 +90,11 @@ describe('Codex App runner control-channel primitives', () => {
     expect(admit()).toBe(token);
     input.codexAppSubstituteKey = 'other';
     expect(admit()).toBeUndefined();
+    owner.codexAppSubstituteKey = 'mixed:ou_owner:["A"]';
+    input.codexAppSubstituteKey = 'mixed:ou_owner:';
+    expect(admit()).toBe(token);
+    input.codexAppSubstituteKey = 'mixed:ou_other:';
+    expect(admit()).toBeUndefined();
   });
 
   it('keeps the proof timer armed for acceptingInput:false and clears it only for true', async () => {

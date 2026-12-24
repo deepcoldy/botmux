@@ -1,3 +1,4 @@
+import { boundSteerKey, matchesSteerScope } from '../src/utils/codex-app-steerable.js';
 import { dutySteerBatch } from '../src/utils/duty-steering.js';
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
@@ -57,6 +58,16 @@ describe('Codex App runner input protocol', () => {
     const b = input('om_b', 'B');
     expect(dutySteerBatch(root, [b, a], 'om_a')).toBeUndefined();
     expect(dutySteerBatch(root, [a, b], 'om_b')).toEqual([a]);
+    const direct = { replyTurnId: 'om_bot', codexAppSubstituteKey: 'mixed:alice:' };
+    const first = input('om_first', 'mixed:alice:["A"]');
+    const other = input('om_other', 'mixed:alice:["B"]');
+    const prefix = [first, direct, other];
+    expect(dutySteerBatch(direct, prefix, 'om_other')).toEqual([first, direct]);
+    for (const inputs of [[direct, first, direct], [first, direct]]) {
+      const scope = boundSteerKey(inputs.map(input => ({ input })));
+      expect(matchesSteerScope(scope, other.codexAppSubstituteKey)).toBe(false);
+      expect(dutySteerBatch(inputs[0], [other], 'om_other', scope)).toBeUndefined();
+    }
   });
 
   it('forwards the scoped key on an upgrade-steer frame so the runner keeps strict matching', () => {
