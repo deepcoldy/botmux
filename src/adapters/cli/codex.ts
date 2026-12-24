@@ -691,7 +691,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
             const owned = findCodexRolloutSetByPid(cliPid);
             if (owned?.has(sid.toLowerCase())) return true;
             if (!hookedSessionId) return !owned?.size;
-            if (owned?.size) return declaredSession(sid, writeStartedAt) === hookedSessionId;
+            if (owned?.size) return declaredSession(sid) === hookedSessionId;
             // Unmarked text says nothing about whose line this is, but a CLI with a
             // conversation of its own cannot have started one before its launch.
             if (freshSince !== undefined && (codexThreadCreatedAt(sid) ?? freshSince) < freshSince) return false;

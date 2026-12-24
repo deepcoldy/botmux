@@ -236,7 +236,6 @@ describe('a Codex opening whose declarations travel through the hook', () => {
     it.each([
       ['another session', 'another-session', 0],
       ['no session', undefined, 0],
-      ['this session, before this message', SESSION, -60_000],
     ])('does not take a conversation declared by %s for the fork', async (_label, declared, age) => {
       const target = pane(text => { history(FOREIGN_SID, text); rollout(FOREIGN_SID, declared, Date.now() + age); });
       const result = await submit(target);
@@ -244,6 +243,12 @@ describe('a Codex opening whose declarations travel through the hook', () => {
       expect(codexTerminalSessionIsBound(target, FOREIGN_SID)).toBe(false);
       history(SID, '继续'); rollout(SID, SESSION);
       expect(await result?.recheck?.()).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    });
+
+    it('accepts this session\'s declaration even when it was recorded before this message', async () => {
+      const target = pane(text => { history(FOREIGN_SID, text); rollout(FOREIGN_SID, SESSION, Date.now() - 60_000); });
+      expect(await submit(target)).toMatchObject({ submitted: true, cliSessionId: FOREIGN_SID, ownershipProven: true });
+      expect(codexTerminalSessionIsBound(target, FOREIGN_SID)).toBe(true);
     });
 
     it('does not take its source, sent the same message at that moment, for the fork', async () => {
