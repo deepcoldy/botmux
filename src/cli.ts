@@ -6563,17 +6563,22 @@ function sanitizeCellText(str: string): string {
 
 /** Truncate string to fit within maxWidth display columns, append '…' if truncated. */
 function truncate(str: string, maxWidth: number): string {
+  const chars = [...str];
+  const totalWidth = chars.reduce((sum, ch) => sum + displayWidth(ch), 0);
+  // An exact fit is not a truncation: keep the whole string instead of
+  // replacing its final column with '…' (which clipped labels such as the
+  // 7-char `dormant` status inside the fixed 7-col TUI status column).
+  if (totalWidth <= maxWidth) return str;
   let width = 0;
   let i = 0;
-  const chars = [...str];
   for (; i < chars.length; i++) {
     const cw = displayWidth(chars[i]);
     if (width + cw > maxWidth - 1) {  // reserve 1 col for '…'
-      return chars.slice(0, i).join('') + '…';
+      break;
     }
     width += cw;
   }
-  return str;
+  return chars.slice(0, i).join('') + '…';
 }
 
 /** Pad string to exact display width with trailing spaces. */
