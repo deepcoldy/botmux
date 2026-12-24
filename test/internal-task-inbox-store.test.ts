@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
-import { InternalTaskInboxStore } from '../src/core/internal-task-inbox-store.js';
+import { INTERNAL_TASK_INBOX_BUSY_TIMEOUT_MS, InternalTaskInboxStore } from '../src/core/internal-task-inbox-store.js';
 import type { InternalTaskEnvelope } from '../src/services/internal-task-protocol.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 const dirs: string[] = [];
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'internal-inbox-')); dirs.push(dir);
@@ -13,6 +14,58 @@ const envelope: InternalTaskEnvelope = { version: 1, eventId: 'event', kind: 'RE
 const fingerprint = 'a'.repeat(64);
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 describe('durable internal protocol inbox', () => {
+  it('aligns the steady-state SQLite lock wait with other durable stores', () => {
+    expect(INTERNAL_TASK_INBOX_BUSY_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it('waits for a cross-process write lock longer than the old 5s budget', async () => {
+    const { dir, store } = fixture();
+    store.accept(envelope, fingerprint);
+    const dbPath = join(
+      dir,
+      'internal-task-inbox-v1',
+      readdirSync(join(dir, 'internal-task-inbox-v1')).find(name => name.endsWith('.sqlite'))!,
+    );
+
+    const holderSource = `
+      import { openDatabaseSyncOrThrow } from './src/services/sqlite-compat.js';
+      const db = openDatabaseSyncOrThrow(process.env.INBOX_TEST_DB);
+      db.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');
+      process.stdout.write('HOLDER_READY\\n');
+      await new Promise(resolve => setTimeout(resolve, 5200));
+      db.exec('ROLLBACK');
+      db.close();
+    `;
+    const holder = spawnTsEvalWithRepoImports(holderSource, {
+      env: { ...process.env, INBOX_TEST_DB: dbPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let holderOutput = '';
+    let holderError = '';
+    holder.stdout?.on('data', chunk => { holderOutput += String(chunk); });
+    holder.stderr?.on('data', chunk => { holderError += String(chunk); });
+
+    try {
+      const readyDeadline = Date.now() + 20_000;
+      while (!holderOutput.includes('HOLDER_READY') && Date.now() < readyDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      expect(holderOutput, holderError).toContain('HOLDER_READY');
+
+      const startedAt = Date.now();
+      const result = store.accept(
+        { ...envelope, eventId: 'lock-wait-event', taskId: 'lock-wait-task' },
+        'b'.repeat(64),
+      );
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(result).toBe('new');
+      expect(elapsedMs).toBeGreaterThan(4_500);
+    } finally {
+      holder.kill('SIGTERM');
+    }
+  }, 30_000);
+
   it('recovers received results before processing without duplicate insertion', () => {
     const { dir, store } = fixture();
     expect(store.accept(envelope, fingerprint)).toBe('new');

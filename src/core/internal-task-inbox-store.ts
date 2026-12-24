@@ -11,6 +11,10 @@ export type InternalInboxStatus = 'pending' | 'processing' | 'deferred' | 'retry
  * event kind (not only RESULT facts). */
 export interface InternalEventIdentity { parentTaskId: string; taskId: string; planRevision: number; attempt: number; sourceAppId: string; chatId: string | null; rootId: string | null }
 export interface InternalInboxClaim { envelope: InternalTaskEnvelope; fingerprint: string; token: string; attempts: number; eventKey: string; conflictOriginalKey?: string; conflictOriginalParentId?:string; reconcileOnly?: boolean; reconcileAttempts?: number; /** Durable ready epoch captured at claim time, for settlement epoch fencing. */ epoch?: number; /** Immutable original identity for conflict rows. */ originalIdentity?: InternalEventIdentity }
+
+/** Cross-process write-lock wait budget, aligned with the other SQLite stores. */
+export const INTERNAL_TASK_INBOX_BUSY_TIMEOUT_MS = 30_000;
+
 /** Receiver-local durable intake. Terminal fingerprints survive compaction. Claims,
  * retry clocks and quarantine survive restart; receiving never runs the consumer. */
 export class InternalTaskInboxStore {
@@ -25,7 +29,7 @@ export class InternalTaskInboxStore {
     const db = openDatabaseSyncOrThrow(this.path);
     try {
       chmodSync(this.path, 0o600);
-      db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
+      db.exec(`PRAGMA busy_timeout=${INTERNAL_TASK_INBOX_BUSY_TIMEOUT_MS}; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS internal_inbox (
           event_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT, received_at INTEGER NOT NULL,
           parent_id TEXT, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
