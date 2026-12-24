@@ -13,6 +13,7 @@
  * are skipped, so every subsequent boot is a no-op.
  */
 import { promises as fsp, existsSync } from 'node:fs';
+import { dirname, basename, join } from 'node:path';
 import { FileLockTimeoutError, withFileLock, type FileLockOptions } from '../utils/file-lock.js';
 import { writeRawConfigAtomic } from './config-store.js';
 import { isLegacyPtyBackend } from '../core/backend-type.js';
@@ -29,36 +30,70 @@ async function isJsonArrayFile(file: string): Promise<boolean> {
   }
 }
 
+/** Remove `${bak}.tmp-*` fragments left by a process killed mid-backup. These
+ *  are incomplete copies of a secret-bearing bots.json; we hold the bots.json
+ *  lock, so no other migrator can own one of these temp names concurrently.
+ *  If unlink fails, lock it down to 0o600; a failure there must surface rather
+ *  than leave a world-readable credential fragment behind. */
+async function sweepStaleTempBackups(bak: string): Promise<void> {
+  const dir = dirname(bak);
+  const prefix = `${basename(bak)}.tmp-`;
+  let entries: string[];
+  try {
+    entries = await fsp.readdir(dir);
+  } catch {
+    return; // directory unreadable — the later write will surface the real error
+  }
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    const full = join(dir, name);
+    try {
+      await fsp.unlink(full);
+    } catch {
+      await fsp.chmod(full, 0o600);
+      logger.warn(`[pty-migration] removed stale backup temp failed; locked down ${full} to 0600`);
+    }
+  }
+}
+
 /**
- * Publish the one-time rollback backup at `bak` atomically with 0o600.
+ * Publish the one-time rollback backup at `bak` with mode 0o600.
  *
- * A valid existing backup is kept (first-wins). A missing or corrupt canonical
- * backup (an interrupted copy / ENOSPC may have left a truncated file under the
- * final name on older runs) is replaced: bytes are copied to a same-directory
- * temp file, chmod'ed to 0o600 and validated as a JSON array BEFORE the atomic
- * rename, so a crash can never leave a half-written file at `bak` that later
- * boots mistake for a valid backup. The pre-migration `path` is still untouched
- * at this point, so the new copy is the correct rollback generation.
+ * Security properties:
+ *  - A valid existing backup is kept first-wins and tightened to 0o600; a chmod
+ *    failure is NOT swallowed (the caller aborts the migration instead of
+ *    silently leaving a group/world-readable secret copy).
+ *  - A corrupt canonical backup is replaced atomically (rename over it unlinks
+ *    the truncated secret-bearing inode) rather than retained as a quarantine
+ *    copy that could stay broad-permissioned.
+ *  - The new backup is written to a same-directory temp file created with
+ *    mode 0o600 from the first byte (never copyFile-then-chmod, whose crash
+ *    window leaves a broad temp), validated as a JSON array, then renamed.
+ *  - Stale temp fragments from earlier crashed runs are swept first.
+ *
+ * The pre-migration `path` is still untouched at this point, so the published
+ * copy is the correct rollback generation.
  */
 async function ensurePtyBackup(path: string, bak: string): Promise<void> {
-  if (existsSync(bak) && await isJsonArrayFile(bak)) {
-    // A valid backup is kept first-wins, but an earlier interrupted chmod may
-    // have left it group/world-readable; re-harden it (best effort).
-    try { await fsp.chmod(bak, 0o600); } catch { /* read-only FS etc.; content is valid */ }
-    return;
-  }
+  await sweepStaleTempBackups(bak);
+
   if (existsSync(bak)) {
-    // Preserve the corrupt artifact for forensics; best-effort — the atomic
-    // rename below replaces it even if this quarantine rename fails.
-    const quarantined = `${bak}.corrupt-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-    try { await fsp.rename(bak, quarantined); } catch { /* fall through to atomic replace */ }
+    if (await isJsonArrayFile(bak)) {
+      await fsp.chmod(bak, 0o600); // strict: propagate failure to the caller
+      return;
+    }
+    // Corrupt/unusable backup: fall through to an atomic 0600 replacement.
   }
+
   const tmp = `${bak}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    await fsp.copyFile(path, tmp);
+    const bytes = await fsp.readFile(path);
+    // mode 0o600 is applied at creation; 0600 has no group/other bits, so umask
+    // cannot broaden it. The explicit chmod makes the intent unambiguous.
+    await fsp.writeFile(tmp, bytes, { mode: 0o600 });
     await fsp.chmod(tmp, 0o600);
     if (!await isJsonArrayFile(tmp)) throw new Error('pty backup failed JSON-array validation');
-    await fsp.rename(tmp, bak); // same directory → atomic
+    await fsp.rename(tmp, bak); // same directory → atomic replace of any corrupt bak
   } finally {
     await fsp.rm(tmp, { force: true }).catch(() => { /* tmp may already be renamed */ });
   }

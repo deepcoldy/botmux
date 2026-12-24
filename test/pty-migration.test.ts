@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync, promises as fsPromises } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -98,11 +98,12 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
     expect(existsSync(`${botsPath}.bak-pty-v1`)).toBe(false);
   });
 
-  it('rebuilds a corrupt/truncated canonical backup instead of trusting it forever', async () => {
+  it('rebuilds a corrupt/truncated canonical backup as a valid 0600 copy without keeping a secret-bearing quarantine', async () => {
     write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
     const bak = `${botsPath}.bak-pty-v1`;
     // A half-written backup from an interrupted copy / ENOSPC.
     writeFileSync(bak, '[{"larkAppId":"cli_a","backendType":"pty","PARTIAL');
+    chmodSync(bak, 0o644);
 
     const res = await migrateLegacyPtyConfigOnDisk(botsPath);
     expect(res.migrated).toEqual(['cli_a']);
@@ -112,11 +113,51 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
     expect(Array.isArray(restored)).toBe(true);
     expect(restored[0].backendType).toBe('pty');
     expect(statSync(bak).mode & 0o777).toBe(0o600);
-    // The corrupt artifact is quarantined rather than silently discarded.
-    const quarantined = readdirSync(dir).filter((n) => n.startsWith('bots.json.bak-pty-v1.corrupt-'));
-    expect(quarantined.length).toBeGreaterThan(0);
-    // No temp backup leftovers.
+    const names = readdirSync(dir);
+    // No broad-permission corrupt quarantine and no temp leftovers.
+    expect(names.some((n) => n.includes('.corrupt-'))).toBe(false);
+    expect(names.filter((n) => n.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('sweeps a world-readable stale .tmp backup fragment left by a crashed run', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    const stale = `${bak}.tmp-deadbeef`;
+    writeFileSync(stale, '[{"larkAppSecret":"LEAK"}]', { mode: 0o644 });
+    chmodSync(stale, 0o644);
+
+    await migrateLegacyPtyConfigOnDisk(botsPath);
+    expect(existsSync(stale)).toBe(false);
     expect(readdirSync(dir).filter((n) => n.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('tightens a valid but world-readable existing backup to 0600', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, JSON.stringify([{ larkAppId: 'cli_a', backendType: 'pty' }]));
+    chmodSync(bak, 0o644);
+
+    await migrateLegacyPtyConfigOnDisk(botsPath);
+    expect(statSync(bak).mode & 0o777).toBe(0o600);
+  });
+
+  it('fails closed (does not rewrite bots.json) when the existing backup cannot be chmoded to 0600', async () => {
+    write([{ larkAppId: 'cli_a', larkAppSecret: 's', backendType: 'pty' }]);
+    const bak = `${botsPath}.bak-pty-v1`;
+    writeFileSync(bak, JSON.stringify([{ larkAppId: 'cli_a', backendType: 'pty' }]));
+    chmodSync(bak, 0o644);
+    // `promises` from node:fs is the same singleton object the migration calls.
+    const chmodSpy = vi.spyOn(fsPromises, 'chmod').mockRejectedValueOnce(
+      Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }),
+    );
+    try {
+      const res = await migrateLegacyPtyConfigOnDisk(botsPath);
+      // The chmod failure aborts before the atomic config write.
+      expect(res.migrated).toEqual([]);
+      expect(JSON.parse(readFileSync(botsPath, 'utf-8'))[0].backendType).toBe('pty');
+    } finally {
+      chmodSpy.mockRestore();
+    }
   });
 
   it('never publishes a non-0600 backup when the source config is group/world readable', async () => {
