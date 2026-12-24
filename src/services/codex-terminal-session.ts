@@ -1,4 +1,4 @@
-import type { PtyHandle, SessionRenameSurface } from '../adapters/cli/types.js';
+import type { PtyHandle, SessionRenameSurface, TerminalInputState } from '../adapters/cli/types.js';
 import { findCodexRolloutSetByPid } from './codex-transcript.js';
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { detectCodexComposerState } from './codex-composer-state.js';
@@ -128,6 +128,36 @@ export function codexNativeComposerState(
   const coarse = detectCodexComposerState(state);
   if (coarse !== 'empty') return coarse;
   return codexEmptyComposerFooter(state, opts) !== undefined ? 'empty' : 'unknown';
+}
+
+/** A visible Codex draft on the current, idle composer. A collapsed paste
+ * reports only a character count, so this check requires the caller to have
+ * tracked exclusive pane ownership from before the paste. */
+export function codexComposerHoldsParkedPaste(state: TerminalInputState, text: string): boolean {
+  const rows = stripAnsiScreenText(state.viewport).split(/\r?\n/);
+  const chars = Array.from(text).length;
+  const chip = `[Pasted Content ${chars} chars]`;
+  const cursorRow = rows[state.cursor.y]?.trimEnd() ?? '';
+  const collapsed = chars > 1000 && cursorRow.endsWith(chip);
+  const draftLines = collapsed ? [chip] : text.split('\n');
+  const first = state.cursor.y - draftLines.length + 1;
+  const prompt = /^( *[›»] )(.*)$/.exec(rows[first]?.trimEnd() ?? '');
+  if (!prompt) return false;
+  const [, prefix = '', body = ''] = prompt;
+  if (body !== draftLines[0] || !body || state.cursor.x <= prefix.length) return false;
+  if (collapsed && state.cursor.x !== prefix.length + chip.length) return false;
+  const indent = ' '.repeat(prefix.length);
+  if (!draftLines.slice(1).every((line, index) =>
+    rows[first + index + 1]?.trimEnd() === (line ? indent + line : ''))) return false;
+  // Apply the normal composer geometry, footer and modal checks to the same
+  // screen with the verified draft replaced by a native empty row.
+  const nearby = [...rows.slice(Math.max(0, first - 6), first), ...rows.slice(state.cursor.y + 1, state.cursor.y + 5)].join('\n');
+  if (/esc to interrupt|tab to queue|queued for capacity|resuming session/i.test(nearby)) return false;
+  rows.splice(first, draftLines.length, prefix);
+  return codexEmptyComposerFooter({
+    viewport: rows.join('\n'),
+    cursor: { x: prefix.length, y: first },
+  }) !== undefined;
 }
 
 function emptyComposerFooter(terminal: PtyHandle): string | undefined {
