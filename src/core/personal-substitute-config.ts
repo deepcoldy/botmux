@@ -52,6 +52,8 @@ export interface PersonalSubstituteGlobalConfig {
   enableDm?: boolean;
   chatScope?: 'all' | 'allowlist' | 'blocklist';
   chats?: string[];
+  /** Exempts groups only from the daily time window, never from scope or mention checks. */
+  alwaysOnChats?: string[];
   ownerCommandChats?: string[];
   ownerCommandEnabled?: boolean;
   ownerCommandPrefixes?: string[];
@@ -82,7 +84,7 @@ export interface PersonalSubstituteGlobalConfig {
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
+  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats',
   'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
@@ -183,7 +185,7 @@ export function normalizePersonalSubstituteConfig(
     ? input.chatScope : undefined, value => { out.chatScope = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
-  for (const key of ['chats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {
+  for (const key of ['chats', 'alwaysOnChats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {
     read(key, normalizeStringList(input[key], key === 'keywords' ? { caseInsensitiveDedupe: true } : {}),
       value => { out[key] = value; });
   }

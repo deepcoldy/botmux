@@ -176,6 +176,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     enableDm: source.enableDm !== false,
     chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
     chats: stringList(source.chats),
+    alwaysOnChats: stringList(source.alwaysOnChats),
     revision: typeof source.revision === 'string' ? source.revision : undefined,
     ownerCommandChats: stringList(source.ownerCommandChats),
     ownerCommandEnabled: typeof source.ownerCommandEnabled === 'boolean'
@@ -255,6 +256,7 @@ export function personalSubstituteConfigForSave(
     enableDm: value.enableDm,
     chatScope: value.chatScope,
     chats: normalizedList(value.chats),
+    alwaysOnChats: normalizedList(value.alwaysOnChats),
     ownerCommandChats: normalizedList(value.ownerCommandChats),
     ownerCommandEnabled: value.ownerCommandEnabled,
     ownerCommandPrefixes: normalizedList(value.ownerCommandPrefixes),
@@ -732,7 +734,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   ].join(' · ');
 
   const listField = (
-    field: 'chats' | 'ownerCommandChats' | 'ownerCommandPrefixes' | 'excludedChats' | 'triggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
+    field: 'chats' | 'alwaysOnChats' | 'ownerCommandChats' | 'ownerCommandPrefixes' | 'excludedChats' | 'triggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
     label: string,
     help: string,
     placeholder?: string,
@@ -1239,6 +1241,8 @@ export function PersonalSubstituteSettingsEditor(props: {
                 </label>
               ))}
             </div>
+            {draft.enableGroup && listField('alwaysOnChats', tr('settings.personalAlwaysOnChats'),
+              tr('settings.personalAlwaysOnChatsHelp'), 'oc_xxx\noc_yyy')}
             <p className="settings-help">{tr('settings.personalHoursHelp')}</p>
             {invalidHours && <p role="alert" className="hint-warn-inline">{tr('settings.personalHoursInvalid')}</p>}
           </>}

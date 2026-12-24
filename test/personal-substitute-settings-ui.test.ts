@@ -110,6 +110,7 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'all',
       chats: [],
+      alwaysOnChats: [],
       ownerCommandChats: [],
       ownerCommandEnabled: false,
       ownerCommandPrefixes: ['!', '！', '!!', '！！'],
@@ -199,6 +200,7 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'blocklist',
       chats: ['oc_allow'],
+      alwaysOnChats: [],
       ownerCommandChats: [],
       ownerCommandEnabled: false,
       ownerCommandPrefixes: ['!', '！', '!!', '！！'],
@@ -1116,6 +1118,7 @@ it('edits a saved overnight window and prevents ambiguous all-day saves', async 
   await change('21:00');
   expect(field('personal-substitute-save').disabled).toBe(true);
   await change('09:30');
+  await act(async () => field('personal-substitute-alwaysOnChats').onChange({ currentTarget: { value: 'oc_one\noc_two' } }));
   await act(async () => field('personal-substitute-save').onClick());
-  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { ...activeHours, end: '09:30' } }));
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ alwaysOnChats: ['oc_one', 'oc_two'], activeHours: { ...activeHours, end: '09:30' } }));
 });

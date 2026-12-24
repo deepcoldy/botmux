@@ -290,11 +290,14 @@ describe('AI Twin dual-transport visual evidence', () => {
         await toggle.locator('xpath=..').click();
         expect(await start.inputValue()).toBe('21:00');
         expect(await end.inputValue()).toBe('10:00');
+        const groups = card.getByTestId('personal-substitute-alwaysOnChats');
+        await groups.fill('oc_example');
         await end.fill('09:30');
         await toggle.locator('xpath=..').click();
         expect(await end.count()).toBe(0);
         await toggle.locator('xpath=..').click();
         expect(await end.inputValue()).toBe('09:30');
+        expect(await groups.inputValue()).toBe('oc_example');
       }
       if (scenario === 'platform-unauthorized') {
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').getAttribute('href'))

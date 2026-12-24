@@ -1729,6 +1729,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
       enableGroup: true,
+      alwaysOnChats: ['oc_example'],
       enableDm: false,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],

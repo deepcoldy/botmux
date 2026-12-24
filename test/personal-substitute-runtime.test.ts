@@ -278,6 +278,22 @@ describe('daily personal auto-reply window (Beijing time)', () => {
     expect(check('11:00:00', { ...activeHours, enabled: false })).toBe(true);
   });
 
+  it('exempts only configured groups from the window and keeps all other gates', () => {
+    const policy = { activeHours, alwaysOnChats: ['oc_group'], ownerPresencePauseMinutes: 5,
+      groupRequirePrefix: false, explicitPrefixBypassesPresencePause: false };
+    const current = mode(policy);
+    const day = { mode: current, now: at('02:00:00'), text: 'please answer' };
+    expect(gate(day).ok).toBe(true);
+    expect(gate({ ...day, chatId: 'oc_other' }).reason).toBe('outside_active_hours');
+    expect(gate({ ...day, chatId: 'oc_other', now: at('13:00:00') }).ok).toBe(true);
+    expect(gate({ ...day, chatType: 'p2p' }).reason).toBe('outside_active_hours');
+    expect(gate({ ...day, targetMentioned: false }).reason).toBe('mention_required');
+    expect(gate({ ...day, ownerSpokeAt: day.now - 1 }).ok).toBe(false);
+    expect(gate({ ...day, mode: mode({ ...policy, excludedChats: ['oc_group'] }) }).reason).toBe('chat_blocked');
+    expect(gate({ ...day, mode: mode({ ...policy, chatScope: 'allowlist', chats: ['oc_other'] }) }).reason).toBe('chat_not_allowed');
+    expect(gate({ ...day, mode: mode({ ...policy, alwaysOnChats: [] }) }).ok).toBe(false);
+  });
+
   it('keeps manual commands available without widening automatic access', () => {
     const current = mode({
       activeHours, transport: 'platform', ownerCommandChats: ['oc_group'],

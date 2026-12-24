@@ -299,7 +299,8 @@ export function evaluatePersonalSubstituteGate(
   const ownerCommand = input.chatType === 'group' && !input.targetMentioned
     && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
   const hours = config.activeHours;
-  if (hours?.enabled && !ownerCommand) {
+  const alwaysOnGroup = input.chatType === 'group' && matchesChat(config.alwaysOnChats);
+  if (hours?.enabled && !ownerCommand && !alwaysOnGroup) {
     // Use the gate clock for both initial admission and queued work, independent of host TZ.
     const local = new Date(input.now + 8 * 60 * 60 * 1000).toISOString().slice(11, 16);
     const active = hours.start > hours.end
