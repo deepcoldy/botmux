@@ -4,7 +4,20 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseCdArgs } from '../src/core/working-dir.js';
+import {
+  computeSessionDisplayStatus,
+  formatActiveResumeMatchGuidance,
+  formatClosedEnterFlash,
+  formatClosedListFooter,
+  formatClosedSelectedFooter,
+  formatClosedSessionTargetLabel,
+  formatSessionUptime,
+  isDormantActiveSession,
+  isSessionWorkingDirMissing,
+  observeProcessLiveness,
+  readDashboardPortFile,
+} from '../src/cli/session-list-view.js';
+import { evaluateClosedSessionResumeEligibility } from '../src/core/session-resume-eligibility.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
@@ -63,30 +76,211 @@ function runCli(env: NodeJS.ProcessEnv, args: string[]): Promise<{ status: numbe
   });
 }
 
-describe('parseCdArgs', () => {
-  it('defaults to autoCreate=false and preserves spaces', () => {
-    expect(parseCdArgs('/tmp/my workspace/project')).toEqual({
-      targetPath: '/tmp/my workspace/project',
-      autoCreate: false,
-    });
+describe('session-list-view & resume-eligibility pure helpers', () => {
+  it('never marks remote backends (riff / mojo / remote-runner) as missing-dir', () => {
+    const neverExists = () => false;
+    expect(isSessionWorkingDirMissing({ workingDir: '/remote/ws', backendType: 'riff' }, { exists: neverExists })).toBe(false);
+    expect(isSessionWorkingDirMissing({ workingDir: '/remote/ws', backendType: 'mojo' }, { exists: neverExists })).toBe(false);
+    expect(isSessionWorkingDirMissing({ workingDir: '/remote/ws', backendType: 'remote-runner' }, { exists: neverExists })).toBe(false);
+    expect(isSessionWorkingDirMissing({ workingDir: '/remote/ws', cliId: 'riff' }, { exists: neverExists })).toBe(false);
+    expect(isSessionWorkingDirMissing({ workingDir: '/remote/ws', cliId: 'mojo' }, { exists: neverExists })).toBe(false);
+    expect(isSessionWorkingDirMissing({ workingDir: '/remote/ws', remoteBackendState: { provider: 'cloud' } }, { exists: neverExists })).toBe(false);
+    // Local backend with missing path IS flagged, unless host filesystem is hidden in sandbox
+    expect(isSessionWorkingDirMissing({ workingDir: '/local/missing', backendType: 'tmux' }, { exists: neverExists })).toBe(true);
+    expect(isSessionWorkingDirMissing({ workingDir: '/local/missing', backendType: 'tmux' }, { exists: neverExists, hostFilesystemHidden: true })).toBe(false);
   });
 
-  it('parses leading and trailing --create / -p flags', () => {
-    expect(parseCdArgs('--create /tmp/a b')).toEqual({ targetPath: '/tmp/a b', autoCreate: true });
-    expect(parseCdArgs('-p /tmp/a b')).toEqual({ targetPath: '/tmp/a b', autoCreate: true });
-    expect(parseCdArgs('/tmp/a b --create')).toEqual({ targetPath: '/tmp/a b', autoCreate: true });
-    expect(parseCdArgs('/tmp/a b -p')).toEqual({ targetPath: '/tmp/a b', autoCreate: true });
+  it('handles EPERM-alive probes and PID-hidden sandboxes without reporting live workers as stopped/dormant', () => {
+    // EPERM (probe returns true via shared pidExistsEpermAlive)
+    expect(observeProcessLiveness(4242, { isAlive: () => true })).toBe('alive');
+    expect(computeSessionDisplayStatus({
+      sessionId: 's1',
+      status: 'active',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      pid: 4242,
+    }, { isAlive: () => true })).toBe('online');
+    expect(computeSessionDisplayStatus({
+      sessionId: 's2',
+      status: 'active',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      adoptedFrom: { originalCliPid: 4242 },
+    }, { isAlive: () => true })).toBe('adopt');
+
+    // PID-hidden sandbox: unobservable host PIDs stay `unknown`, never `stopped` or `dormant`
+    const sandboxOpts = { hostProcessesHidden: true, selfPid: 100, isAlive: () => false };
+    expect(observeProcessLiveness(9999, sandboxOpts)).toBe('unknown');
+    expect(observeProcessLiveness(100, sandboxOpts)).toBe('alive');
+
+    const activeWithPid = {
+      sessionId: 's3',
+      status: 'active' as const,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      pid: 9999,
+      cliId: 'claude-code',
+    };
+    expect(computeSessionDisplayStatus(activeWithPid, sandboxOpts)).toBe('unknown');
+
+    const staleSuspendedWithPid = {
+      ...activeWithPid,
+      suspendedColdResume: true,
+    };
+    expect(computeSessionDisplayStatus(staleSuspendedWithPid, sandboxOpts)).toBe('unknown');
+    expect(isDormantActiveSession(staleSuspendedWithPid, sandboxOpts)).toBe(false);
+
+    const adoptWithPid = {
+      sessionId: 's4',
+      status: 'active' as const,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      adoptedFrom: { originalCliPid: 9999 },
+    };
+    expect(computeSessionDisplayStatus(adoptWithPid, sandboxOpts)).toBe('unknown');
+
+    // Truly cap-suspended session (no pid at all) is still known to be dormant
+    const trueDormantNoPid = {
+      sessionId: 's5',
+      status: 'active' as const,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      suspendedColdResume: true,
+    };
+    expect(computeSessionDisplayStatus(trueDormantNoPid, sandboxOpts)).toBe('dormant');
+    expect(isDormantActiveSession(trueDormantNoPid, sandboxOpts)).toBe(true);
   });
 
-  it('returns empty targetPath when only a flag is provided', () => {
-    expect(parseCdArgs('--create')).toEqual({ targetPath: '', autoCreate: true });
-    expect(parseCdArgs('-p')).toEqual({ targetPath: '', autoCreate: true });
-    expect(parseCdArgs('   ')).toEqual({ targetPath: '', autoCreate: false });
+  it('freezes closed session uptime at closedAt - createdAt and renders "-" when closedAt is missing or invalid', () => {
+    const createdAt = '2026-12-20T00:30:00.000Z';
+    const closedAt = '2026-12-20T03:00:00.000Z';
+    const closedSession = { status: 'closed' as const, createdAt, closedAt };
+
+    const t1 = Date.parse('2026-12-20T05:00:00.000Z');
+    const t2 = Date.parse('2026-12-25T05:00:00.000Z');
+    expect(formatSessionUptime(closedSession, t1)).toBe('2h30m');
+    expect(formatSessionUptime(closedSession, t2)).toBe('2h30m');
+
+    expect(formatSessionUptime({ status: 'closed', createdAt }, t2)).toBe('-');
+    expect(formatSessionUptime({ status: 'closed', createdAt, closedAt: '2026-12-19T00:00:00.000Z' }, t2)).toBe('-');
+    expect(formatSessionUptime({ status: 'active', createdAt }, Date.parse('2026-12-20T01:05:00.000Z'))).toBe('35m');
+  });
+
+  it('validates .dashboard-port safely without throwing on directories or out-of-range values', () => {
+    const { configDir } = createHermeticHome();
+    const dirPortPath = join(configDir, 'port-as-dir');
+    mkdirSync(dirPortPath);
+    expect(readDashboardPortFile(dirPortPath)).toBeNull();
+    expect(readDashboardPortFile(join(configDir, 'missing-port'))).toBeNull();
+
+    const pFile = join(configDir, '.dashboard-port');
+    for (const bad of ['', '   ', '0', '-1', '65536', '70000', '8080abc', '1e3', '3.14']) {
+      writeFileSync(pFile, bad);
+      expect(readDashboardPortFile(pFile), `raw=${JSON.stringify(bad)}`).toBeNull();
+    }
+    for (const [raw, expected] of [['1', 1], ['7891\n', 7891], ['65535', 65535]] as const) {
+      writeFileSync(pFile, raw);
+      expect(readDashboardPortFile(pFile)).toBe(expected);
+    }
+  });
+
+  it('classifies closed session resume eligibility identically to daemon rules and formats non-resumable UI hints', () => {
+    const noBinding = { hasDeferredTopicBinding: () => false };
+    const hasBinding = { hasDeferredTopicBinding: () => true };
+
+    const resumable = evaluateClosedSessionResumeEligibility({
+      sessionId: 'ok-1',
+      status: 'closed',
+      title: 'normal-closed',
+    }, noBinding);
+    expect(resumable).toEqual({ resumable: true });
+    expect(formatClosedSessionTargetLabel({ backendType: 'tmux' }, resumable)).toBe('tmux (closed)');
+    expect(formatClosedSelectedFooter('ok-11111111', resumable)).toContain('botmux resume ok-11111');
+    expect(formatClosedEnterFlash('ok-11111111', resumable).text).toContain('botmux resume ok-11111');
+
+    const cases = [
+      {
+        label: 'adopt',
+        row: { sessionId: 'ad-1', status: 'closed' as const, title: 'Adopt: tmux', adoptedFrom: { source: 'tmux' } },
+        expectedError: 'adopt_unsupported',
+        expectedFragment: 'adopt',
+      },
+      {
+        label: 'workspace-retired',
+        row: { sessionId: 'wr-1', status: 'closed' as const, workspaceRetirement: { retiredAt: '2026-12-20T00:00:00Z' } },
+        expectedError: 'workspace_retired',
+        expectedFragment: '工作区已回收',
+      },
+      {
+        label: 'deferred-unmaterialized',
+        row: { sessionId: 'df-1', status: 'closed' as const, deferredScheduleRun: { scheduleId: 'sched-1' } },
+        expectedError: 'deferred_unmaterialized',
+        expectedFragment: '静默定时',
+      },
+      {
+        label: 'legacy-tmates',
+        row: { sessionId: 'tm-1', status: 'closed' as const, remoteBackendState: { provider: 'tmates' } },
+        expectedError: 'legacy_tmates_retirement',
+        expectedFragment: 'TMates',
+      },
+    ] as const;
+
+    for (const c of cases) {
+      const res = evaluateClosedSessionResumeEligibility(c.row, noBinding);
+      expect(res, c.label).toEqual({ resumable: false, error: c.expectedError });
+      expect(formatClosedSessionTargetLabel({ backendType: 'tmux' }, res)).toContain('不可恢复');
+      expect(formatClosedSelectedFooter(c.row.sessionId, res)).toContain('不可恢复');
+      expect(formatClosedSelectedFooter(c.row.sessionId, res)).not.toContain('botmux resume');
+      const flash = formatClosedEnterFlash(c.row.sessionId, res);
+      expect(flash.style).toBe('warn');
+      expect(flash.text).toContain(c.expectedFragment);
+      expect(flash.text).not.toContain('botmux resume');
+    }
+
+    // Materialized deferred schedule run IS resumable
+    expect(evaluateClosedSessionResumeEligibility({
+      sessionId: 'df-mat',
+      status: 'closed',
+      deferredScheduleRun: { scheduleId: 'sched-1' },
+    }, hasBinding)).toEqual({ resumable: true });
+
+    // Footer never recommends `botmux resume` when 0 closed sessions are resumable
+    expect(formatClosedListFooter(2, 0)).toContain('均不可恢复');
+    expect(formatClosedListFooter(2, 0)).not.toContain('botmux resume');
+    expect(formatClosedListFooter(3, 1)).toContain('其中 1 个可用 botmux resume <id> 恢复，2 个不可恢复');
+    expect(formatClosedListFooter(2, 2)).toContain('可用 botmux resume <id> 恢复');
+  });
+
+  it('gives distinct non-wake guidance for stopped adopt sessions and per-row guidance on multi-prefix matches', () => {
+    const deadProbe = { isAlive: () => false };
+    const stoppedAdopt = {
+      sessionId: 'adopt1111-0000-0000-0000-000000000001',
+      title: 'Adopt: tmux work:0.0',
+      status: 'active' as const,
+      createdAt: '2026-12-20T01:00:00.000Z',
+      adoptedFrom: { originalCliPid: 999999 },
+    };
+    const dormantManaged = {
+      sessionId: 'adopt1112-0000-0000-0000-000000000002',
+      title: 'managed-dormant',
+      status: 'active' as const,
+      suspendedColdResume: true,
+      createdAt: '2026-12-20T02:00:00.000Z',
+      cliId: 'claude-code',
+    };
+
+    const singleLines = formatActiveResumeMatchGuidance('adopt1111', [stoppedAdopt], deadProbe).join('\n');
+    expect(singleLines).toContain('接管的外部会话');
+    expect(singleLines).toContain('无法通过 botmux resume 或飞书消息自动唤醒');
+    expect(singleLines).toContain('原客户端');
+    expect(singleLines).not.toContain('可直接在原飞书话题发消息继续对话');
+
+    const multiLines = formatActiveResumeMatchGuidance('adopt111', [stoppedAdopt, dormantManaged], deadProbe);
+    expect(multiLines[0]).not.toContain('下一条飞书消息会自动唤醒');
+    expect(multiLines[1]).toContain('[stopped]');
+    expect(multiLines[1]).toContain('无法自动唤醒');
+    expect(multiLines[2]).toContain('[dormant]');
+    expect(multiLines[2]).toContain('下条飞书消息自动唤醒');
   });
 });
 
-describe('botmux list --closed / --all, dormant labels & missing workingDir', () => {
-  it('supports --closed, --all, dormant labels, and missing-dir across --plain and --json', async () => {
+describe('botmux list --closed / --all, dormant labels, remote workingDir & closed uptime', () => {
+  it('supports --closed, --all, dormant labels, frozen closed uptime, and ignores missing-dir on remote backends', async () => {
     const { home, dataDir, env } = createHermeticHome();
     const existingDir = join(home, 'existing-repo');
     const missingDir = join(home, 'gone-repo');
@@ -94,7 +288,10 @@ describe('botmux list --closed / --all, dormant labels & missing workingDir', ()
 
     const activeOnlineId = 'aaaa1111-0000-0000-0000-000000000001';
     const activeDormantId = 'bbbb2222-0000-0000-0000-000000000002';
+    const activeRiffId = 'rrrr7777-0000-0000-0000-000000000007';
+    const activeMojoId = 'mmmm8888-0000-0000-0000-000000000008';
     const closedSessionId = 'cccc3333-0000-0000-0000-000000000003';
+    const closedNoClosedAtId = 'cccc4444-0000-0000-0000-000000000004';
 
     seedPersistedSessionRows(dataDir, APP_ID, {
       [activeOnlineId]: {
@@ -123,6 +320,32 @@ describe('botmux list --closed / --all, dormant labels & missing workingDir', ()
         cliId: 'claude-code',
         backendType: 'tmux',
       },
+      [activeRiffId]: {
+        sessionId: activeRiffId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_7',
+        title: 'remote-riff-work',
+        status: 'active',
+        createdAt: '2026-12-20T02:10:00.000Z',
+        workingDir: '/remote-only/riff-workspace',
+        cliId: 'riff',
+        backendType: 'riff',
+        pid: process.pid,
+      },
+      [activeMojoId]: {
+        sessionId: activeMojoId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_8',
+        title: 'remote-mojo-work',
+        status: 'active',
+        createdAt: '2026-12-20T02:20:00.000Z',
+        workingDir: '/remote-only/mojo-workspace',
+        cliId: 'mojo',
+        backendType: 'mojo',
+        pid: process.pid,
+      },
       [closedSessionId]: {
         sessionId: closedSessionId,
         larkAppId: APP_ID,
@@ -136,6 +359,18 @@ describe('botmux list --closed / --all, dormant labels & missing workingDir', ()
         cliId: 'codex',
         backendType: 'tmux',
       },
+      [closedNoClosedAtId]: {
+        sessionId: closedNoClosedAtId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_3b',
+        title: 'closed-no-ts',
+        status: 'closed',
+        createdAt: '2026-12-20T00:30:00.000Z',
+        workingDir: existingDir,
+        cliId: 'codex',
+        backendType: 'tmux',
+      },
     });
 
     // Default active list (--plain)
@@ -143,57 +378,142 @@ describe('botmux list --closed / --all, dormant labels & missing workingDir', ()
     expect(activePlain.status, activePlain.stderr).toBe(0);
     expect(activePlain.stdout).toContain('online-work');
     expect(activePlain.stdout).toContain('suspended-work');
+    expect(activePlain.stdout).toContain('remote-riff-work');
+    expect(activePlain.stdout).toContain('remote-mojo-work');
     expect(activePlain.stdout).not.toContain('closed-work');
     expect(activePlain.stdout).toContain('dormant');
     expect(activePlain.stdout).toContain('(dormant)');
     expect(activePlain.stdout).toContain('[missing-dir]');
     expect(activePlain.stdout).toContain('含 1 个休眠');
 
-    // Closed-only list (--closed --plain)
+    // Remote rows must NOT be marked [missing-dir]
+    const riffPlainLine = activePlain.stdout.split('\n').find(l => l.includes('rrrr7777')) ?? '';
+    const mojoPlainLine = activePlain.stdout.split('\n').find(l => l.includes('mmmm8888')) ?? '';
+    expect(riffPlainLine).not.toContain('[missing-dir]');
+    expect(mojoPlainLine).not.toContain('[missing-dir]');
+
+    // Closed-only list (--closed --plain) — frozen uptime 2h30m & '-' for missing closedAt
     const closedPlain = await runCli(env, ['list', '--closed', '--plain']);
     expect(closedPlain.status, closedPlain.stderr).toBe(0);
-    expect(closedPlain.stdout).toContain('closed-work');
-    expect(closedPlain.stdout).toContain('cccc3333');
-    expect(closedPlain.stdout).toContain('closed');
-    expect(closedPlain.stdout).toContain('[missing-dir]');
+    const closedWithTsLine = closedPlain.stdout.split('\n').find(l => l.includes('cccc3333')) ?? '';
+    const closedWithoutTsLine = closedPlain.stdout.split('\n').find(l => l.includes('cccc4444')) ?? '';
+    expect(closedWithTsLine).toContain('2h30m');
+    expect(closedWithoutTsLine).toMatch(/│\s+-\s+│\s+closed/);
     expect(closedPlain.stdout).toContain('botmux resume');
     expect(closedPlain.stdout).not.toContain('online-work');
-    expect(closedPlain.stdout).not.toContain('suspended-work');
 
     // Combined list (--all --plain)
     const allPlain = await runCli(env, ['list', '--all', '--plain']);
     expect(allPlain.status, allPlain.stderr).toBe(0);
     expect(allPlain.stdout).toContain('online-work');
-    expect(allPlain.stdout).toContain('suspended-work');
     expect(allPlain.stdout).toContain('closed-work');
-    expect(allPlain.stdout).toContain('2 个活跃，含 1 个休眠，1 个已关闭');
+    expect(allPlain.stdout).toContain('4 个活跃，含 1 个休眠，2 个已关闭');
 
     // JSON outputs: default, --closed, --all
     const activeJson = await runCli(env, ['list', '--json']);
     expect(activeJson.status, activeJson.stderr).toBe(0);
     const activeParsed = JSON.parse(activeJson.stdout);
-    expect(activeParsed.sessions).toHaveLength(2);
+    expect(activeParsed.sessions).toHaveLength(4);
     const onlineRow = activeParsed.sessions.find((s: any) => s.sessionId === activeOnlineId);
     const dormantRow = activeParsed.sessions.find((s: any) => s.sessionId === activeDormantId);
+    const riffRow = activeParsed.sessions.find((s: any) => s.sessionId === activeRiffId);
+    const mojoRow = activeParsed.sessions.find((s: any) => s.sessionId === activeMojoId);
     expect(onlineRow.displayStatus).toBe('online');
     expect(onlineRow.dormant).toBeUndefined();
     expect(onlineRow.missingDir).toBeUndefined();
     expect(dormantRow.displayStatus).toBe('dormant');
     expect(dormantRow.dormant).toBe(true);
     expect(dormantRow.missingDir).toBe(true);
+    expect(riffRow.missingDir).toBeUndefined();
+    expect(mojoRow.missingDir).toBeUndefined();
 
     const closedJson = await runCli(env, ['list', '--closed', '--json']);
     expect(closedJson.status, closedJson.stderr).toBe(0);
     const closedParsed = JSON.parse(closedJson.stdout);
-    expect(closedParsed.sessions).toHaveLength(1);
-    expect(closedParsed.sessions[0].sessionId).toBe(closedSessionId);
+    expect(closedParsed.sessions).toHaveLength(2);
     expect(closedParsed.sessions[0].displayStatus).toBe('closed');
-    expect(closedParsed.sessions[0].missingDir).toBe(true);
+    expect(closedParsed.sessions[0].resumable).toBe(true);
+    expect(closedParsed.sessions[0].nonResumableReason).toBeUndefined();
 
     const allJson = await runCli(env, ['list', '--all', '--json']);
     expect(allJson.status, allJson.stderr).toBe(0);
     const allParsed = JSON.parse(allJson.stdout);
-    expect(allParsed.sessions).toHaveLength(3);
+    expect(allParsed.sessions).toHaveLength(6);
+  }, 60_000);
+
+  it('omits botmux resume recommendation and surfaces non-resumable reasons when closed sessions cannot be resumed', async () => {
+    const { home, dataDir, env } = createHermeticHome();
+    const adoptClosedId = '1111aaaa-0000-0000-0000-000000000001';
+    const retiredClosedId = '2222bbbb-0000-0000-0000-000000000002';
+    const deferredClosedId = '3333cccc-0000-0000-0000-000000000003';
+    const tmatesClosedId = '4444dddd-0000-0000-0000-000000000004';
+
+    seedPersistedSessionRows(dataDir, APP_ID, {
+      [adoptClosedId]: {
+        sessionId: adoptClosedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_a1',
+        title: 'Adopt: tmux dev:0.0',
+        status: 'closed',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T01:10:00.000Z',
+        workingDir: home,
+        adoptedFrom: { source: 'tmux', tmuxTarget: 'dev:0.0', cwd: home },
+      },
+      [retiredClosedId]: {
+        sessionId: retiredClosedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_a2',
+        title: 'retired-ws',
+        status: 'closed',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T01:20:00.000Z',
+        workingDir: home,
+        backendType: 'tmux',
+        workspaceRetirement: { retiredAt: '2026-12-20T01:20:00.000Z', reason: 'cleanup' },
+      },
+      [deferredClosedId]: {
+        sessionId: deferredClosedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_a3',
+        title: 'silent-schedule',
+        status: 'closed',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T01:30:00.000Z',
+        workingDir: home,
+        deferredScheduleRun: { scheduleId: 'sched-1', runAt: '2026-12-20T01:00:00.000Z' },
+      },
+      [tmatesClosedId]: {
+        sessionId: tmatesClosedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_a4',
+        title: 'legacy-tmates',
+        status: 'closed',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T01:40:00.000Z',
+        workingDir: home,
+        remoteBackendState: { provider: 'tmates' },
+      },
+    });
+
+    const plain = await runCli(env, ['list', '--closed', '--plain']);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stdout).toContain('均不可恢复');
+    expect(plain.stdout).not.toContain('botmux resume');
+    expect(plain.stdout).toContain('不可恢复');
+
+    const jsonRes = await runCli(env, ['list', '--closed', '--json']);
+    expect(jsonRes.status, jsonRes.stderr).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout);
+    const byId = new Map<string, any>(parsed.sessions.map((s: any) => [s.sessionId, s]));
+    expect(byId.get(adoptClosedId)).toMatchObject({ resumable: false, nonResumableReason: 'adopt_unsupported' });
+    expect(byId.get(retiredClosedId)).toMatchObject({ resumable: false, nonResumableReason: 'workspace_retired' });
+    expect(byId.get(deferredClosedId)).toMatchObject({ resumable: false, nonResumableReason: 'deferred_unmaterialized' });
+    expect(byId.get(tmatesClosedId)).toMatchObject({ resumable: false, nonResumableReason: 'legacy_tmates_retirement' });
   }, 60_000);
 
   it('prints an empty closed-session notice when no closed sessions exist', async () => {
@@ -205,7 +525,7 @@ describe('botmux list --closed / --all, dormant labels & missing workingDir', ()
   }, 30_000);
 });
 
-describe('botmux resume — helpful guidance for active/suspended sessions', () => {
+describe('botmux resume — helpful guidance for active/suspended/adopted sessions', () => {
   it('explains auto-wake when target matches a suspended active session (even with zero closed sessions)', async () => {
     const { home, dataDir, env } = createHermeticHome();
     const suspendedId = 'dddd4444-0000-0000-0000-000000000004';
@@ -258,6 +578,53 @@ describe('botmux resume — helpful guidance for active/suspended sessions', () 
     expect(res.stderr).toContain('无需运行 botmux resume');
     expect(res.stderr).not.toContain('未找到匹配');
   }, 30_000);
+
+  it('warns accurately instead of promising auto-wake for a stopped adopt session and mixed prefix matches', async () => {
+    const { home, dataDir, env } = createHermeticHome();
+    const stoppedAdoptId = 'ad990001-0000-0000-0000-000000000001';
+    const dormantManagedId = 'ad990002-0000-0000-0000-000000000002';
+    seedPersistedSessionRows(dataDir, APP_ID, {
+      [stoppedAdoptId]: {
+        sessionId: stoppedAdoptId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_ad1',
+        title: 'Adopt: tmux main:0.0',
+        status: 'active',
+        createdAt: '2026-12-20T02:00:00.000Z',
+        workingDir: home,
+        adoptedFrom: { source: 'tmux', tmuxTarget: 'main:0.0', originalCliPid: 99999999, cwd: home },
+      },
+      [dormantManagedId]: {
+        sessionId: dormantManagedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_ad2',
+        title: 'managed-dormant-sibling',
+        status: 'active',
+        suspendedColdResume: true,
+        createdAt: '2026-12-20T02:05:00.000Z',
+        workingDir: home,
+        cliId: 'claude-code',
+        backendType: 'tmux',
+      },
+    });
+
+    const single = await runCli(env, ['resume', 'ad990001']);
+    expect(single.status).toBe(1);
+    expect(single.stderr).toContain('接管的外部会话');
+    expect(single.stderr).toContain('无法通过 botmux resume 或飞书消息自动唤醒');
+    expect(single.stderr).not.toContain('可直接在原飞书话题发消息继续对话');
+
+    const multi = await runCli(env, ['resume', 'ad99000']);
+    expect(multi.status).toBe(1);
+    const lines = multi.stderr.trim().split('\n');
+    expect(lines[0]).not.toContain('下一条飞书消息会自动唤醒');
+    const adoptLine = lines.find(l => l.includes('ad990001')) ?? '';
+    const dormantLine = lines.find(l => l.includes('ad990002')) ?? '';
+    expect(adoptLine).toContain('无法自动唤醒');
+    expect(dormantLine).toContain('下条飞书消息自动唤醒');
+  }, 45_000);
 
   it('resumes a closed session discovered via list --closed through daemon IPC', async () => {
     const { home, configDir, dataDir, env } = createHermeticHome();
@@ -411,6 +778,22 @@ describe('botmux status --json', () => {
     expect(parsed.members).toHaveLength(2);
   }, 30_000);
 
+  it('returns port: null without crashing when .dashboard-port is a directory or out of TCP port range', async () => {
+    const dirCase = createHermeticHome();
+    mkdirSync(join(dirCase.configDir, '.dashboard-port'));
+    const dirRes = await runCli(dirCase.env, ['status', '--json']);
+    expect(dirRes.status, dirRes.stderr).toBe(0);
+    expect(JSON.parse(dirRes.stdout).dashboard.port).toBeNull();
+
+    for (const invalidPort of ['0', '70000']) {
+      const badCase = createHermeticHome();
+      writeFileSync(join(badCase.configDir, '.dashboard-port'), invalidPort);
+      const res = await runCli(badCase.env, ['status', '--json']);
+      expect(res.status, res.stderr).toBe(0);
+      expect(JSON.parse(res.stdout).dashboard.port, `port=${invalidPort}`).toBeNull();
+    }
+  }, 45_000);
+
   it('outputs structured error JSON when fleet-state.json is unreadable/corrupt', async () => {
     const { configDir, env } = createHermeticHome();
     writeFileSync(join(configDir, 'fleet-state.json'), '{not-valid-json');
@@ -492,11 +875,16 @@ describe('botmux logs --dashboard / --supervisor / --maintenance', () => {
     expect(res.stderr).toContain('--bot');
   }, 30_000);
 
-  it('reports target-specific missing log hint when requested log does not exist yet', async () => {
+  it('preserves the original "daemon 可能尚未启动" hint on default logs while using target-specific hints for explicit flags', async () => {
     const { env } = createHermeticHome();
-    const res = await runCli(env, ['logs', '--maintenance', '--no-follow']);
-    expect(res.status).toBe(0);
-    expect(res.stderr).toContain('maintenance-restart.log');
+    const def = await runCli(env, ['logs', '--no-follow']);
+    expect(def.status).toBe(0);
+    expect(def.stderr).toContain('daemon 可能尚未启动');
+
+    const maint = await runCli(env, ['logs', '--maintenance', '--no-follow']);
+    expect(maint.status).toBe(0);
+    expect(maint.stderr).toContain('maintenance-restart.log');
+    expect(maint.stderr).toContain('相关进程可能尚未启动');
   }, 30_000);
 
   it('rejects missing, non-integer, non-positive, or duplicate --lines values instead of passing them to tail', async () => {

@@ -16,59 +16,42 @@ export function expandHome(p: string): string {
 }
 
 /**
- * Parse `/cd` command arguments, supporting explicit `--create` or `-p` opt-in
- * to create a missing directory while preserving unquoted space-containing paths.
- */
-export function parseCdArgs(raw: string): { targetPath: string; autoCreate: boolean } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { targetPath: '', autoCreate: false };
-  const leadingFlag = trimmed.match(/^(?:--create|-p)(?:\s+([\s\S]*))?$/);
-  if (leadingFlag) {
-    return { targetPath: (leadingFlag[1] ?? '').trim(), autoCreate: true };
-  }
-  const trailingFlag = trimmed.match(/^([\s\S]+?)\s+(?:--create|-p)$/);
-  if (trailingFlag) {
-    return { targetPath: trailingFlag[1].trim(), autoCreate: true };
-  }
-  return { targetPath: trimmed, autoCreate: false };
-}
-
-/**
  * Validate a user-supplied path for `/cd` and `/oncall bind`. Trust model is
  * "owner explicitly chose a directory" — the daemon already runs CLI prompts
  * with full filesystem access, so an allowlist would be theater. We only do
  * the typo guards: exists and is a directory.
  *
- * Auto-create is opt-in (`opts.autoCreate`): only commands where the owner
- * explicitly requests directory creation (`/cd --create`, `/cd -p`, `/oncall bind`)
- * pass it — a missing path gets `mkdir -p` and `created: true` so the caller can
- * tell the user. Bare `/cd <path>` and every other call site (stored/derived
- * paths at trigger time, dashboard writes, repo cards) keep the exists-check as
- * a typo guard so a mistyped path never silently materializes an empty directory.
+ * Auto-create is opt-in (`opts.autoCreate`): only commands where the owner is
+ * explicitly typing a fresh path right now (`/cd`, `/oncall bind`) pass it —
+ * a missing path gets `mkdir -p` and `created: true` so the caller can tell
+ * the user. Every other call site (stored/derived paths at trigger time,
+ * dashboard writes, repo cards) keeps the exists-check as its typo guard —
+ * silently materializing an empty dir there would mask a stale or mistyped
+ * path instead of surfacing it.
  */
 export function validateWorkingDir(
   input: string,
   locale?: Locale,
   opts?: { autoCreate?: boolean },
-): { ok: true; resolvedPath: string; created?: boolean } | { ok: false; error: string; path: string; code: 'not_found' | 'cannot_create' | 'cannot_read' | 'not_a_directory' } {
+): { ok: true; resolvedPath: string; created?: boolean } | { ok: false; error: string; path: string } {
   const resolvedPath = resolve(expandHome(input));
   if (!existsSync(resolvedPath)) {
     if (!opts?.autoCreate) {
-      return { ok: false, code: 'not_found', path: resolvedPath, error: t('cmd.cd.dir_not_exist', { path: resolvedPath }, locale) };
+      return { ok: false, path: resolvedPath, error: t('cmd.cd.dir_not_exist', { path: resolvedPath }, locale) };
     }
     try {
       mkdirSync(resolvedPath, { recursive: true });
       return { ok: true, resolvedPath, created: true };
     } catch (e: any) {
-      return { ok: false, code: 'cannot_create', path: resolvedPath, error: t('cmd.cd.cannot_create', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
+      return { ok: false, path: resolvedPath, error: t('cmd.cd.cannot_create', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
     }
   }
   let isDir = false;
   try { isDir = statSync(resolvedPath).isDirectory(); } catch (e: any) {
-    return { ok: false, code: 'cannot_read', path: resolvedPath, error: t('cmd.cd.cannot_read', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
+    return { ok: false, path: resolvedPath, error: t('cmd.cd.cannot_read', { path: resolvedPath, msg: e?.message ?? String(e) }, locale) };
   }
   if (!isDir) {
-    return { ok: false, code: 'not_a_directory', path: resolvedPath, error: t('cmd.cd.not_a_directory', { path: resolvedPath }, locale) };
+    return { ok: false, path: resolvedPath, error: t('cmd.cd.not_a_directory', { path: resolvedPath }, locale) };
   }
   return { ok: true, resolvedPath };
 }

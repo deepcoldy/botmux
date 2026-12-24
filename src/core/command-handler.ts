@@ -130,7 +130,7 @@ import {
 import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
 import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
-import { parseCdArgs, validateWorkingDir } from './working-dir.js';
+import { validateWorkingDir } from './working-dir.js';
 import { resolveRepoSelection } from './repo-selection.js';
 import { repinSessionWorkingDir } from './session-cwd.js';
 import { answerRestartWithoutWorkingDir, onlyUnstartedOpeningHolds, publishWorkingDirRecovery, reclaimUnstartedOpening } from './working-dir-recovery.js';
@@ -5148,7 +5148,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.assistant.cwd_locked', undefined, loc));
           break;
         }
-        const { targetPath, autoCreate } = parseCdArgs(message.content.replace(/^\/cd\s*/, ''));
+        const targetPath = message.content.replace(/^\/cd\s*/, '').trim();
         if (!targetPath) {
           await sessionReply(rootId, t('cmd.cd.usage', undefined, loc));
           break;
@@ -5203,12 +5203,9 @@ export async function handleCommand(
           );
           break;
         }
-        const validation = validateWorkingDir(targetPath, loc, { autoCreate });
+        const validation = validateWorkingDir(targetPath, loc, { autoCreate: true });
         if (!validation.ok) {
-          const errorMsg = !autoCreate && validation.code === 'not_found'
-            ? t('cmd.cd.dir_not_exist_create_hint', { path: validation.path }, loc)
-            : validation.error;
-          await sessionReply(rootId, scrubCd(errorMsg, validation.path));
+          await sessionReply(rootId, scrubCd(validation.error, validation.path));
           break;
         }
         const resolvedPath = validation.resolvedPath;

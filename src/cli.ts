@@ -90,9 +90,29 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as parseDotEnv } from 'dotenv';
 import { canonicalJson } from './utils/canonical-input-hash.js';
-import { expandHome, validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
+import { validateNewBotWorkingDir, validateWorkingDir } from './core/working-dir.js';
 import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { resumeFailureMessage } from './cli/resume-error.js';
+import { isProcessAlive } from './core/session-liveness.js';
+import {
+  evaluateClosedSessionResumeEligibility,
+  type ClosedSessionResumeEligibility,
+} from './core/session-resume-eligibility.js';
+import {
+  computeSessionDisplayStatus,
+  formatActiveResumeMatchGuidance,
+  formatAllListFooter,
+  formatClosedEnterFlash,
+  formatClosedListFooter,
+  formatClosedSelectedFooter,
+  formatClosedSessionTargetLabel,
+  formatSessionUptime,
+  isDormantActiveSession,
+  isSessionWorkingDirMissing,
+  observeProcessLiveness,
+  readDashboardPortFile,
+  type ProcessLivenessOptions,
+} from './cli/session-list-view.js';
 import {
   advanceAncestorSessionTurn,
   extractOpencodeSessionIdFromEnv,
@@ -5094,7 +5114,11 @@ async function cmdLogs(): Promise<void> {
       process.exit(1);
     }
     const hintStr = missingHints.map(h => `${logDir}/${h}`).join(', ');
-    console.error(`ℹ️  暂无日志文件（${hintStr}）。相关进程可能尚未启动或还没有输出。`);
+    if (hasExplicitTarget) {
+      console.error(`ℹ️  暂无日志文件（${hintStr}）。相关进程可能尚未启动或还没有输出。`);
+    } else {
+      console.error(`ℹ️  暂无日志文件（${hintStr}）。daemon 可能尚未启动或还没有输出。`);
+    }
     process.exit(0);
   }
 
@@ -5219,8 +5243,7 @@ async function cmdStatus(): Promise<void> {
   if (jsonMode) {
     const dashRow = status.rows.find(r => r.name === DASHBOARD_PROCESS_NAME);
     const portFile = join(CONFIG_DIR, '.dashboard-port');
-    const rawPort = existsSync(portFile) ? readFileSync(portFile, 'utf-8').trim() : '';
-    const parsedPort = /^\d+$/.test(rawPort) ? Number(rawPort) : null;
+    const parsedPort = readDashboardPortFile(portFile);
     const members = status.rows.map((r, i) => {
       const descriptor = r.appId ? descriptorByApp.get(r.appId) : undefined;
       const shownStatus = r.status === 'online' && !r.alive ? 'dead?' : r.status;
@@ -6022,6 +6045,14 @@ interface SessionData {
   /** Deliberately suspended by the resident-session cap. No process/backing
    * session is expected until the next message cold-resumes the CLI. */
   suspendedColdResume?: boolean;
+  workspaceRetirement?: import('./types.js').Session['workspaceRetirement'];
+  existingAppServerEndpoint?: string;
+  sharedServer?: import('./types.js').Session['sharedServer'];
+  remoteBackendState?: import('./types.js').Session['remoteBackendState'];
+  riffParentTaskId?: string;
+  wrapperCli?: string;
+  legacyTMatesResidual?: import('./types.js').Session['legacyTMatesResidual'];
+  legacyTMatesRetirementNotice?: import('./types.js').Session['legacyTMatesRetirementNotice'];
 }
 
 /**
@@ -6494,15 +6525,6 @@ async function bindSessionWhiteboard(
   return bound;
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function waitForRecordedWorkerExit(
   target: { pid: number; processStart: string },
   timeoutMs = 2_000,
@@ -6513,17 +6535,6 @@ async function waitForRecordedWorkerExit(
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   return !recordedSessionWorkerAlive(target);
-}
-
-function formatDuration(ms: number): string {
-  const seconds = Math.floor(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h${minutes % 60}m`;
-  const days = Math.floor(hours / 24);
-  return `${days}d${hours % 24}h`;
 }
 
 /**
@@ -6598,22 +6609,27 @@ function loadBotConfigsForDisplay(): Array<{ larkAppId: string; cliId?: string }
 
 type SessionListMode = 'active' | 'closed' | 'all';
 
-function isSessionWorkingDirMissing(s: Pick<SessionData, 'workingDir'>): boolean {
-  if (!s.workingDir || !s.workingDir.trim()) return false;
-  return !existsSync(expandHome(s.workingDir));
+function cliLivenessOptions(): ProcessLivenessOptions {
+  return { hostProcessesHidden: detectSandboxContext().hostProcessesHidden };
 }
 
-function formatSessionDirDisplay(s: Pick<SessionData, 'workingDir'>, shorten = false): string {
+function closedResumeEligibilityForCli(s: SessionData): ClosedSessionResumeEligibility {
+  const dataDir = resolveDataDir();
+  return evaluateClosedSessionResumeEligibility(s, {
+    hasDeferredTopicBinding: id => !!readDeferredTopicBinding(dataDir, id),
+  });
+}
+
+function formatSessionDirDisplay(
+  s: Pick<SessionData, 'workingDir' | 'backendType' | 'cliId' | 'remoteBackendState' | 'riffParentTaskId'>,
+  shorten = false,
+  livenessOpts?: ProcessLivenessOptions,
+): string {
   const raw = s.workingDir || '-';
   const shown = shorten ? shortenPath(raw) : raw;
-  return isSessionWorkingDirMissing(s) ? `[missing-dir] ${shown}` : shown;
-}
-
-function isDormantActiveSession(s: SessionData): boolean {
-  return s.status === 'active'
-    && !isAdoptedSession(s)
-    && isColdResumeDormant(s)
-    && !(s.pid && isProcessAlive(s.pid));
+  return isSessionWorkingDirMissing(s, { hostFilesystemHidden: livenessOpts?.hostProcessesHidden })
+    ? `[missing-dir] ${shown}`
+    : shown;
 }
 
 /** Format a single session row for display (used by both plain table and TUI). */
@@ -6623,6 +6639,8 @@ function formatSessionRow(
   botLabels: Map<string, string>,
   cols: { id: number; bot?: number; title: number; dir: number; pid: number; uptime: number; status: number; target: number },
   probeSnapshot: BackingProbeSnapshot,
+  livenessOpts: ProcessLivenessOptions,
+  closedEligibility?: ClosedSessionResumeEligibility,
 ): { text: string; alive: boolean } {
   const id = padEndDisplay(s.sessionId.substring(0, 8), cols.id);
   const parts = [id];
@@ -6632,13 +6650,16 @@ function formatSessionRow(
   }
   const titleText = `${s.headless ? '[headless] ' : ''}${s.title || '(untitled)'}`;
   const title = padEndDisplay(truncate(titleText.replace(/[\r\n]+/g, ' '), cols.title), cols.title);
-  const dir = padEndDisplay(truncate(formatSessionDirDisplay(s, false), cols.dir), cols.dir);
+  const dir = padEndDisplay(truncate(formatSessionDirDisplay(s, false, livenessOpts), cols.dir), cols.dir);
   const displayPid = s.status === 'closed' ? undefined : sessionDisplayPid(s);
   const pid = displayPid ? String(displayPid).padEnd(cols.pid) : '-'.padEnd(cols.pid);
-  const uptime = formatDuration(Date.now() - new Date(s.createdAt).getTime()).padEnd(cols.uptime);
-  const alive = s.status === 'closed' ? false : isSessionAliveForList(s);
-  const status = padEndDisplay(sessionStatusLabel(s), cols.status);
-  const target = padEndDisplay(truncate(sessionTargetLabel(s, probeSnapshot), cols.target), cols.target);
+  const uptime = formatSessionUptime(s).padEnd(cols.uptime);
+  const alive = s.status === 'closed' ? false : isSessionAliveForList(s, livenessOpts);
+  const status = padEndDisplay(sessionStatusLabel(s, livenessOpts), cols.status);
+  const target = padEndDisplay(
+    truncate(sessionTargetLabel(s, probeSnapshot, livenessOpts, closedEligibility), cols.target),
+    cols.target,
+  );
   parts.push(title, dir, pid, uptime, status, target);
   return { text: parts.join(' │ '), alive };
 }
@@ -6648,6 +6669,7 @@ function printSessionTable(
   sessions: SessionData[],
   probeSnapshot: BackingProbeSnapshot,
   mode: SessionListMode = 'active',
+  livenessOpts: ProcessLivenessOptions = cliLivenessOptions(),
 ): void {
   const botConfigs = loadBotConfigsForDisplay();
   const multiBot = botConfigs.length > 1 || new Set(sessions.map(s => s.larkAppId).filter(Boolean)).size > 1;
@@ -6676,20 +6698,24 @@ function printSessionTable(
   console.log(header);
   console.log(separator);
 
+  const closedEligibilities = new Map<string, ClosedSessionResumeEligibility>();
   for (const s of sessions) {
-    const { text } = formatSessionRow(s, multiBot, botLabels, cols, probeSnapshot);
+    const closedEligibility = s.status === 'closed' ? closedResumeEligibilityForCli(s) : undefined;
+    if (closedEligibility) closedEligibilities.set(s.sessionId, closedEligibility);
+    const { text } = formatSessionRow(s, multiBot, botLabels, cols, probeSnapshot, livenessOpts, closedEligibility);
     console.log(text);
   }
 
   console.log(separator);
-  const dormantCount = sessions.filter(isDormantActiveSession).length;
+  const dormantCount = sessions.filter(s => isDormantActiveSession(s, livenessOpts)).length;
   if (mode === 'closed') {
-    console.log(`共 ${sessions.length} 个已关闭会话（可用 botmux resume <id> 恢复）`);
+    const resumableCount = sessions.filter(s => closedEligibilities.get(s.sessionId)?.resumable).length;
+    console.log(formatClosedListFooter(sessions.length, resumableCount));
   } else if (mode === 'all') {
     const activeCount = sessions.filter(s => s.status === 'active').length;
-    const closedCount = sessions.filter(s => s.status === 'closed').length;
-    const dormantNote = dormantCount > 0 ? `，含 ${dormantCount} 个休眠` : '';
-    console.log(`共 ${sessions.length} 个会话（${activeCount} 个活跃${dormantNote}，${closedCount} 个已关闭）`);
+    const closedSessions = sessions.filter(s => s.status === 'closed');
+    const nonResumableClosedCount = closedSessions.filter(s => !closedEligibilities.get(s.sessionId)?.resumable).length;
+    console.log(formatAllListFooter(sessions.length, activeCount, dormantCount, closedSessions.length, nonResumableClosedCount));
   } else {
     const dormantNote = dormantCount > 0 ? `（含 ${dormantCount} 个休眠，下条消息自动唤醒）` : '';
     console.log(`共 ${sessions.length} 个活跃会话${dormantNote}`);
@@ -6739,20 +6765,13 @@ function sessionDisplayPid(s: SessionData): number | undefined {
   return adoptedCliPid(s) ?? s.pid;
 }
 
-function isSessionAliveForList(s: SessionData): boolean {
+function isSessionAliveForList(s: SessionData, livenessOpts?: ProcessLivenessOptions): boolean {
   const pid = sessionDisplayPid(s);
-  return !!(pid && isProcessAlive(pid));
+  return observeProcessLiveness(pid, livenessOpts) === 'alive';
 }
 
-function sessionStatusLabel(s: SessionData): string {
-  if (s.status === 'closed') return 'closed';
-  if (isAdoptedSession(s)) {
-    const pid = adoptedCliPid(s);
-    if (pid) return isProcessAlive(pid) ? 'adopt' : 'stopped';
-    return s.pid && isProcessAlive(s.pid) ? 'adopt' : 'idle';
-  }
-  if (isColdResumeDormant(s) && !(s.pid && isProcessAlive(s.pid))) return 'dormant';
-  return s.pid && isProcessAlive(s.pid) ? 'online' : s.pid ? 'stopped' : 'idle';
+function sessionStatusLabel(s: SessionData, livenessOpts?: ProcessLivenessOptions): string {
+  return computeSessionDisplayStatus(s, livenessOpts);
 }
 
 type BackingProbeSnapshot = ReadonlyMap<string, SessionProbe>;
@@ -6800,7 +6819,12 @@ function backingProbe(
     ?? probePersistentBackendTarget(target);
 }
 
-function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
+function sessionBackingInfo(
+  s: SessionData,
+  snapshot?: BackingProbeSnapshot,
+  livenessOpts?: ProcessLivenessOptions,
+  closedEligibility?: ClosedSessionResumeEligibility,
+): {
   backendType?: BackendType;
   target?: PersistentBackendTarget;
   probe: 'exists' | 'missing' | 'unknown';
@@ -6808,10 +6832,11 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
   attachBackend?: ManagedAttachBackend;
 } {
   if (s.status === 'closed') {
+    const eligibility = closedEligibility ?? closedResumeEligibilityForCli(s);
     return {
       backendType: s.backendType,
       probe: 'missing',
-      label: s.backendType ? `${s.backendType} (closed)` : 'closed',
+      label: formatClosedSessionTargetLabel(s, eligibility),
     };
   }
   if (isSuspendableBackendType(s.backendType)) {
@@ -6819,7 +6844,7 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
     const probe = backingProbe(snapshot, target);
     const suffix = probe === 'exists'
       ? ''
-      : isDormantActiveSession(s)
+      : isDormantActiveSession(s, livenessOpts)
         ? ' (dormant)'
         : ` (${probe})`;
     return {
@@ -6871,11 +6896,18 @@ function sessionBackingInfo(s: SessionData, snapshot?: BackingProbeSnapshot): {
   return { probe: 'missing', label: '-' };
 }
 
-function sessionTargetLabel(s: SessionData, snapshot?: BackingProbeSnapshot): string {
-  if (s.status === 'closed') return s.backendType ? `${s.backendType} (closed)` : 'closed';
+function sessionTargetLabel(
+  s: SessionData,
+  snapshot?: BackingProbeSnapshot,
+  livenessOpts?: ProcessLivenessOptions,
+  closedEligibility?: ClosedSessionResumeEligibility,
+): string {
+  if (s.status === 'closed') {
+    return formatClosedSessionTargetLabel(s, closedEligibility ?? closedResumeEligibilityForCli(s));
+  }
   if (s.headless || isHeadlessChatId(s.chatId)) return 'headless';
   if (isAdoptedSession(s)) return adoptTargetLabel(s);
-  return sessionBackingInfo(s, snapshot).label;
+  return sessionBackingInfo(s, snapshot, livenessOpts).label;
 }
 
 function hasRecoverableBackingSession(s: SessionData, snapshot?: BackingProbeSnapshot): boolean {
@@ -6945,6 +6977,7 @@ function interactiveSessionPicker(
   active: SessionData[],
   probeSnapshot: BackingProbeSnapshot,
   mode: SessionListMode = 'active',
+  livenessOpts: ProcessLivenessOptions = cliLivenessOptions(),
 ): Promise<void> {
   const botConfigs = loadBotConfigsForDisplay();
   const multiBot = botConfigs.length > 1 || new Set(active.map(s => s.larkAppId).filter(Boolean)).size > 1;
@@ -6967,31 +7000,33 @@ function interactiveSessionPicker(
     isAdopt: boolean;
     isClosed: boolean;
     isDormant: boolean;
+    closedEligibility?: ClosedSessionResumeEligibility;
     targetLabel: string;
     canAttach: boolean;
     canWake: boolean;
   }> {
     return active.map(s => {
       const isClosed = s.status === 'closed';
-      const isDormant = isDormantActiveSession(s);
+      const closedEligibility = isClosed ? closedResumeEligibilityForCli(s) : undefined;
+      const isDormant = isDormantActiveSession(s, livenessOpts);
       const isAdopt = !isClosed && isAdoptedSession(s);
       const backing = isClosed
-        ? { probe: 'missing' as const, label: sessionTargetLabel(s, probeSnapshot) }
+        ? { probe: 'missing' as const, label: sessionTargetLabel(s, probeSnapshot, livenessOpts, closedEligibility) }
         : isAdopt
           ? { probe: 'missing' as const, label: adoptTargetLabel(s) }
-          : sessionBackingInfo(s, probeSnapshot);
+          : sessionBackingInfo(s, probeSnapshot, livenessOpts);
       const targetLabel = backing.label;
       const displayPid = isClosed ? undefined : sessionDisplayPid(s);
-      const alive = isClosed ? false : isSessionAliveForList(s);
+      const alive = isClosed ? false : isSessionAliveForList(s, livenessOpts);
       const botLabel = s.larkAppId ? (botLabels.get(s.larkAppId) ?? s.larkAppId.substring(0, 16)) : '-';
       const cells: Record<SessionPickerColumnKey, string> = {
         id: s.sessionId.substring(0, 8),
         bot: botLabel,
         title: s.title || '(untitled)',
-        dir: formatSessionDirDisplay(s, true),
+        dir: formatSessionDirDisplay(s, true, livenessOpts),
         pid: displayPid ? String(displayPid) : '-',
-        uptime: formatDuration(Date.now() - new Date(s.createdAt).getTime()),
-        status: sessionStatusLabel(s),
+        uptime: formatSessionUptime(s),
+        status: sessionStatusLabel(s, livenessOpts),
         target: targetLabel,
       };
       const text = layout.columns
@@ -7013,6 +7048,7 @@ function interactiveSessionPicker(
         isAdopt,
         isClosed,
         isDormant,
+        closedEligibility,
         targetLabel,
         canAttach: !isClosed
           && !isAdopt
@@ -7185,7 +7221,12 @@ function interactiveSessionPicker(
     const width = footerContentWidth();
     let footerLine: string;
     if (selected.isClosed) {
-      footerLine = styledFooter('dim', `已关闭会话（运行 botmux resume ${selected.session.sessionId.substring(0, 8)} 恢复）`, width);
+      const eligibility = selected.closedEligibility ?? closedResumeEligibilityForCli(selected.session);
+      footerLine = styledFooter(
+        eligibility.resumable ? 'dim' : 'warn',
+        formatClosedSelectedFooter(selected.session.sessionId, eligibility),
+        width,
+      );
     } else if (selected.isAdopt) {
       const suffix = '  Enter 已禁用；请直接使用原 tmux/zellij/herdr 客户端。';
       const labelWidth = Math.max(0, width - displayWidth(suffix));
@@ -7356,7 +7397,8 @@ function interactiveSessionPicker(
       if (key === '\r' || key === '\n') {
         const selected = rows[cursor];
         if (selected.isClosed) {
-          flash = { style: 'dim', text: `该会话已关闭，请运行 botmux resume ${selected.session.sessionId.substring(0, 8)} 恢复` };
+          const eligibility = selected.closedEligibility ?? closedResumeEligibilityForCli(selected.session);
+          flash = formatClosedEnterFlash(selected.session.sessionId, eligibility);
           render();
           return;
         }
@@ -7535,6 +7577,7 @@ async function cmdList(): Promise<void> {
   const showAll = process.argv.includes('--all');
   const showClosedOnly = !showAll && process.argv.includes('--closed');
   const listMode: SessionListMode = showAll ? 'all' : showClosedOnly ? 'closed' : 'active';
+  const livenessOpts = cliLivenessOptions();
 
   const sessions = loadSessions();
   // 个人助理模式：从某个 owner 的会话里跑 list，只列同一 owner 的会话。
@@ -7563,13 +7606,22 @@ async function cmdList(): Promise<void> {
     console.log(JSON.stringify({
       ...(partial ? { partial: true, reason: 'unmigrated_store' } : {}),
       sessions: selected.map(session => {
-        const missingDir = isSessionWorkingDirMissing(session);
-        const dormant = isDormantActiveSession(session);
+        const missingDir = isSessionWorkingDirMissing(session, {
+          hostFilesystemHidden: livenessOpts.hostProcessesHidden,
+        });
+        const dormant = isDormantActiveSession(session, livenessOpts);
+        const closedEligibility = session.status === 'closed'
+          ? closedResumeEligibilityForCli(session)
+          : undefined;
         return {
           ...session,
-          displayStatus: sessionStatusLabel(session),
+          displayStatus: sessionStatusLabel(session, livenessOpts),
           ...(dormant ? { dormant: true } : {}),
           ...(missingDir ? { missingDir: true } : {}),
+          ...(closedEligibility ? {
+            resumable: closedEligibility.resumable,
+            ...(!closedEligibility.resumable ? { nonResumableReason: closedEligibility.error } : {}),
+          } : {}),
           ...(session.dispatchLaunchSpec ? {
             requestedLaunch: session.dispatchLaunchSpec.requested,
             ...(session.dispatchLaunchSpec.effectiveRuntime ? {
@@ -7610,7 +7662,7 @@ async function cmdList(): Promise<void> {
         continue;
       }
 
-      const hasPid = !!(s.pid && isProcessAlive(s.pid));
+      const hasPid = !!(s.pid && observeProcessLiveness(s.pid, livenessOpts) !== 'dead');
       const hasBackingSession = hasRecoverableBackingSession(s, probeSnapshot);
       const disposition = sessionListDisposition(s, { hasPid, hasBackingSession }, listNowMs);
       // Non-adopt sessions are only ever kept or pruned-as-scratch now: a real
@@ -7676,12 +7728,12 @@ async function cmdList(): Promise<void> {
 
   // Non-TTY (piped output) or explicit --plain flag: plain table
   if (!process.stdout.isTTY || process.argv.includes('--plain')) {
-    printSessionTable(displayed, probeSnapshot, listMode);
+    printSessionTable(displayed, probeSnapshot, listMode, livenessOpts);
     return;
   }
 
   // Interactive TUI
-  await interactiveSessionPicker(displayed, probeSnapshot, listMode);
+  await interactiveSessionPicker(displayed, probeSnapshot, listMode, livenessOpts);
 }
 
 async function cmdDelete(): Promise<void> {
@@ -7718,11 +7770,14 @@ async function cmdDelete(): Promise<void> {
       // real-vs-scratch discriminator the server-side isSessionStopped and
       // `botmux list` prune both use, so the three entry points can't drift.
       if (isColdResumeDormant(s)) return false;
+      const livenessOpts = cliLivenessOptions();
       if (isAdoptedSession(s)) {
         const pid = adoptedCliPid(s);
-        return pid ? !isProcessAlive(pid) : !(s.pid && isProcessAlive(s.pid));
+        return pid
+          ? observeProcessLiveness(pid, livenessOpts) === 'dead'
+          : !(s.pid && observeProcessLiveness(s.pid, livenessOpts) !== 'dead');
       }
-      const hasPid = !!(s.pid && isProcessAlive(s.pid));
+      const hasPid = !!(s.pid && observeProcessLiveness(s.pid, livenessOpts) !== 'dead');
       // `delete stopped` shares the prune/stopped discriminator (broad: keeps
       // pending /cli launch selections); the picker wake path uses the narrow
       // transcript-backed isRealManagedSession instead.
@@ -10069,22 +10124,8 @@ async function cmdResume(): Promise<void> {
   if (matches.length === 0) {
     const activeMatches = active.filter(s => s.sessionId.startsWith(target));
     if (activeMatches.length > 0) {
-      if (activeMatches.length === 1) {
-        const s = activeMatches[0];
-        const statusLabel = sessionStatusLabel(s);
-        const dormant = isDormantActiveSession(s) || isColdResumeDormant(s);
-        if (dormant) {
-          console.error(`ℹ️  会话 ${s.sessionId.substring(0, 12)} (${s.title || '(untitled)'}) 当前处于休眠/挂起状态（status=active, ${statusLabel}），无需运行 botmux resume。`);
-          console.error('   该会话仍为活跃路由，下一条飞书消息会自动冷启动唤醒并续接上下文；或用 `botmux list` 进入交互式列表按 Enter 立即唤醒。');
-        } else {
-          console.error(`ℹ️  会话 ${s.sessionId.substring(0, 12)} (${s.title || '(untitled)'}) 当前仍处于活跃状态（status=active, ${statusLabel}），无需运行 botmux resume。`);
-          console.error('   可直接在原飞书话题发消息继续对话（挂起/休眠会话也会在下条飞书消息时自动唤醒）；用 `botmux list --closed` 查看已关闭会话。');
-        }
-      } else {
-        console.error(`ℹ️  "${target}" 匹配了 ${activeMatches.length} 个活跃/挂起中的会话（无需 botmux resume，下一条飞书消息会自动唤醒）：`);
-        for (const s of activeMatches) {
-          console.error(`   ${s.sessionId.substring(0, 12)}  [${sessionStatusLabel(s)}]  ${s.title || '(untitled)'}`);
-        }
+      for (const line of formatActiveResumeMatchGuidance(target, activeMatches, cliLivenessOptions())) {
+        console.error(line);
       }
       process.exit(1);
     }
