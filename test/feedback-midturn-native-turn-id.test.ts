@@ -850,6 +850,55 @@ describe('Turn-terminal native_turn_id backfill across SQLite, PostgreSQL, and S
     });
   });
 
+  it('re-runs the terminal write once when nativeTurnId merges while the first id-less write is in flight', async () => {
+    __testOnly_reopenTurnTerminalAdmission();
+    const dataDir = tempDir('botmux-queue-inflight-');
+    const calls: any[] = [];
+    let releaseFirstWrite: () => void = () => {};
+    const firstWriteEntered = new Promise<void>(resolve => { releaseFirstWrite = resolve; });
+    let firstWrite = true;
+    // An async remote store (Postgres/Supabase) keeps the first write in flight
+    // across an await, so a same-key duplicate can merge nativeTurnId after the
+    // first call already captured its (undefined) id.
+    const fakeStore: any = {
+      async tryRecordTurnTerminal(input: any) {
+        calls.push(input);
+        if (firstWrite && input.nativeTurnId === undefined) {
+          firstWrite = false;
+          await firstWriteEntered;
+        }
+        return { done: true, payload: undefined };
+      },
+    };
+
+    const p1 = enqueueTurnTerminal({
+      dataDir,
+      botAppId: 'app_inflight',
+      sessionId: 'sid_inflight',
+      terminal: { turnId: 'turn_inflight', dispatchAttempt: 0, status: 'completed' },
+      store: fakeStore,
+    });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // Duplicate arrives while the first (id-less) write is still pending.
+    const p2 = enqueueTurnTerminal({
+      dataDir,
+      botAppId: 'app_inflight',
+      sessionId: 'sid_inflight',
+      terminal: { turnId: 'turn_inflight', dispatchAttempt: 0, status: 'completed', nativeTurnId: 'nt_late' },
+      store: fakeStore,
+    });
+
+    // Let the first write settle; the queue must perform one follow-up write
+    // carrying the merged id before resolving the shared promise.
+    releaseFirstWrite();
+    await Promise.all([p1, p2]);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[0].nativeTurnId).toBeUndefined();
+    expect(calls[1].nativeTurnId).toBe('nt_late');
+    expect(await drainTurnTerminalQueue(5000)).toBe(0);
+  });
+
   it('migrates v9 SQLite idempotently to v10 and preserves turn_terminals.native_turn_id through maintenance snapshot', async () => {
     const dataDir = tempDir('botmux-sqlite-v9-to-v10-');
     const { DatabaseSync } = await import('node:sqlite');

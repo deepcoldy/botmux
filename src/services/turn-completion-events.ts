@@ -75,6 +75,8 @@ export interface EnqueueTurnTerminalInput {
   terminal: PersistedTurnTerminal;
   onError?: (error: unknown) => void;
   resolveStatusAtWrite?: ResolveTurnTerminalStatus;
+  /** Inject a store (tests / remote backends). Defaults to the local store. */
+  store?: CompatibleFeedbackStore;
   /** Test/tuning knobs. */
   retryBaseMs?: number;
   maxRetryMs?: number;
@@ -190,7 +192,7 @@ async function attempt(key: string): Promise<void> {
   const maxAttempts = input.maxAttempts ?? 50;
   item.attempts += 1;
   try {
-    const store = await getSkillFeedbackStore(input.dataDir);
+    const store = input.store ?? await getSkillFeedbackStore(input.dataDir);
     const sentNativeTurnId = input.terminal.nativeTurnId?.trim() || undefined;
     const result = await store.tryRecordTurnTerminal({
       botAppId: input.botAppId,
