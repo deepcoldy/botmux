@@ -79,11 +79,23 @@ export function codexAppAdmissionPolicy(
 ): CodexAppSteerPolicy {
   if (!facts.substituteTrigger) return computeCodexAppSteerable(facts) ? { codexAppSteerable: true } : {};
   if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
+  // The merge lane is scoped to inputs that actually mention the substitute
+  // target, matching the documented "continuous @-mentions" contract. Mention-less
+  // synthetic triggers (prefix-free personal DM or requireMention=false keyword
+  // routes) are legitimate substitute turns but stay serial until that broader
+  // scope is explicitly supported and documented.
+  if (!hasExplicitMentionEvidence(trigger)) return {};
   const target = trigger.target;
   // App-only targets are legal substitute targets (bot/app identities carry no
   // human open_id/union_id/user_id); appId is part of the scoped key below.
   if (!target.appId && !target.openId && !target.unionId && !target.userId) return {};
   return { codexAppSubstituteKey: JSON.stringify([sender, target.appId, target.openId, target.unionId, target.userId]) };
+}
+
+/** A real inbound mention (group or personal @) leaves observation evidence;
+ *  synthetic DM / keyword triggers do not. */
+export function hasExplicitMentionEvidence(trigger: SubstituteTrigger): boolean {
+  return !!trigger.observedMention || trigger.personalEvidence?.targetMentioned === true;
 }
 
 /** Never downgrade a scoped grant to unrestricted steering. */

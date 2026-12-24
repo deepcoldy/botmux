@@ -307,7 +307,7 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
       adopted: false, substituteTrigger: true, codexAppSubstituteSteer: true, controlRewrite: false, messageListener: false,
       vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
     };
-    const trigger = { target: { openId: 'ou_target' } };
+    const trigger = { target: { openId: 'ou_target' }, observedMention: { openId: 'ou_target' } };
     const policy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, trigger);
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: undefined }, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, trigger)).toEqual({});
@@ -315,8 +315,14 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     expect(policy().codexAppSteerable).toBeUndefined();
     expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, { target: { name: 'Owner' } })).toEqual({});
+    // Mention-less synthetic personal-DM / prefix-free triggers stay serial even
+    // with the merge switch on; only explicit mention evidence opens the lane.
+    const syntheticDm = { target: { openId: 'ou_owner' }, personalSubstitute: true, personalEvidence: { targetMentioned: false } };
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, syntheticDm)).toEqual({});
+    const explicitPersonalAt = { target: { openId: 'ou_owner' }, observedMention: { openId: 'ou_owner' }, personalSubstitute: true, personalEvidence: { targetMentioned: true } };
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, explicitPersonalAt).codexAppSubstituteKey).toBeTruthy();
     // App-only (bot/app) substitute targets carry a stable appId and must merge too.
-    const appTrigger = { target: { appId: 'cli_target_app' } };
+    const appTrigger = { target: { appId: 'cli_target_app' }, observedMention: { appId: 'cli_target_app' } };
     const appPolicy = resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, appTrigger);
     expect(appPolicy.codexAppSubstituteKey).toBe(JSON.stringify(['ou_b2b_owner', 'cli_target_app', null, null, null]));
     expect(resolveThreadReplyCodexAppSteerPolicy(

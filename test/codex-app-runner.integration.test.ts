@@ -4699,11 +4699,12 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     await control.listen();
     const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', merge ? 'steer' : 'delayed-first', control.bootstrap.path);
     const send = (id: string, user: string, owner: string) => {
+      const identity = owner.startsWith('cli_') ? { appId: owner } : { openId: owner };
       const policy = codexAppAdmissionPolicy({
         humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
         explicitBotSteer: false, codexAppSubstituteSteer: true, substituteTrigger: !!owner, controlRewrite: false,
         messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
-      }, user, owner ? { target: owner.startsWith('cli_') ? { appId: owner } : { openId: owner } } : undefined);
+      }, user, owner ? { target: identity, observedMention: identity } : undefined);
       const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
         policy.codexAppSubstituteKey ? { substituteKey: policy.codexAppSubstituteKey } : policy.codexAppSteerable);
       harness.child.stdin.write(`${CONTROL_PREFIX}${line}\r`);

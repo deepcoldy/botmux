@@ -476,7 +476,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       promptContent:'@owner 继续',replyAnchorId:'firstTurn',anchor:'firstTurn',codexAppVisibleText:undefined,
       codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
       parsed:{senderType:'user',mentions:[]},
-      substituteTrigger:{ target: { openId: 'ou_owner' } },shouldSendSubstituteControlCard:false,
+      substituteTrigger:{ target: { openId: 'ou_owner' }, observedMention: { openId: 'ou_owner' } },shouldSendSubstituteControlCard:false,
       newTopicSender:{openId:'ou_alice'},
       codexAppAdmissionPolicy,
       isKnownPeerBot:()=>false,
