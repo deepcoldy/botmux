@@ -265,7 +265,7 @@ describe('drainOmpTranscript', () => {
       text: '',
       terminalStatus: 'failed',
     });
-    expect(flushed.events[0]?.terminalErrorCode).toBeTruthy();
+    expect(flushed.events[0]?.terminalErrorCode).toBe('codex_task_failed');
     expect(flushed.events[0]?.terminalErrorSummary).toContain('Thinking loop detected');
     expect(flushed.events[0]?.terminalErrorSummary).not.toContain('sk-secret1234567890abcdef');
   });
