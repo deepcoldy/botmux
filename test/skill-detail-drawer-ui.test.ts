@@ -293,6 +293,89 @@ describe('skills detail side drawer UI', () => {
     expect(textarea.props.value).toContain('Follow the checklist.');
   });
 
+  it('rejects save while a reload GET is in flight so a late GET cannot overwrite the editor state', async () => {
+    const skill = {
+      name: 'deploy-api',
+      displayName: 'Deploy API',
+      description: 'd',
+      tags: ['release'],
+      source: { type: 'github', owner: 'acme', repo: 's', path: 'p' },
+    };
+    const revOne = '---\nname: deploy-api\n---\n\n# Server Rev One\n';
+    let contentGets = 0;
+    let resolveReloadGet: (response: any) => void = () => {};
+    const reloadGate = new Promise<any>(resolve => { resolveReloadGet = resolve; });
+    const putBodies: any[] = [];
+    const doc = (content: string, revision: string) => jsonRes(200, {
+      ok: true, skill, entrypoint: 'SKILL.md', content, revision,
+      sizeBytes: content.length, updatedAt: '2026-12-20T00:00:00.000Z',
+      editable: true, sourceType: 'github', overwriteWarning: 'remote',
+    });
+    const fetchMock = vi.fn(async (url: any, init?: any) => {
+      const u = String(url);
+      if (u === '/api/skills') return jsonRes(200, { skills: [skill], nativeSkillGroups: [], trustProjectSkills: 'off', delivery: 'auto' });
+      if (u === '/api/bots') return jsonRes(200, { bots: [] });
+      if (u === '/api/skill-packs') return jsonRes(200, { packs: [] });
+      if (u === '/api/skills/deploy-api/content') {
+        if (init?.method === 'PUT') {
+          putBodies.push(JSON.parse(String(init.body)));
+          return doc(revOne, 'rev-put');
+        }
+        contentGets += 1;
+        if (contentGets === 1) return doc(revOne, 'rev-1');
+        return reloadGate;
+      }
+      return jsonRes(404, { error: 'not_found' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+    const root = renderer.root;
+
+    await act(async () => {
+      root.findByProps({ 'data-action': 'inspect-skill' }).props.onClick({ stopPropagation: () => {} });
+    });
+    await flush();
+    expect(root.findByProps({ 'data-skill-markdown-html': true }).props.dangerouslySetInnerHTML.__html)
+      .toContain('Server Rev One');
+
+    await act(async () => { root.findByProps({ 'data-action': 'skill-drawer-mode-edit' }).props.onClick(); });
+    await act(async () => {
+      root.findByProps({ 'data-skill-content-input': true }).props.onChange({
+        currentTarget: { value: '# Unsaved Rev Two' },
+      });
+    });
+
+    // Confirm reload; the second GET is held pending.
+    await act(async () => { root.findByProps({ 'data-action': 'skill-drawer-reload' }).props.onClick(); });
+    await flush();
+    await act(async () => {
+      root.findByProps({ 'data-action': 'skill-drawer-confirm-discard' }).props.onClick();
+    });
+    await flush();
+    await flush();
+
+    const saveButton = root.findByProps({ 'data-action': 'skill-drawer-save' });
+    expect(saveButton.props.disabled).toBe(true);
+
+    // A direct handler invocation (e.g. a probe bypassing the disabled attr)
+    // must still be rejected at the entry guard while a load is in flight.
+    await act(async () => { await saveButton.props.onClick(); });
+    await flush();
+    expect(putBodies).toHaveLength(0);
+
+    // Release the late GET; it must settle to the reloaded server content.
+    await act(async () => { resolveReloadGet(doc(revOne, 'rev-1')); });
+    await flush();
+    await flush();
+    const textarea = root.findByProps({ 'data-skill-content-input': true });
+    expect(textarea.props.value).toContain('Server Rev One');
+    expect(textarea.props.value).not.toContain('Unsaved Rev Two');
+    expect(putBodies).toHaveLength(0);
+  });
+
   it('disables edit mode for read-only skills', async () => {
     setupPage({
       contentDoc: {

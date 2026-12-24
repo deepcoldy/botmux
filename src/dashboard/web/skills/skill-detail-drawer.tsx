@@ -161,7 +161,10 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
   const draftTooLarge = draftBytes > MAX_SKILL_CONTENT_BYTES;
   const draftEmpty = !draft.trim();
   const canEdit = doc?.editable === true;
-  const canSave = Boolean(doc && canEdit && isDirty && !draftEmpty && !draftTooLarge && !saving);
+  // A reload GET in flight will replace doc/draft when it resolves, so saving
+  // the pre-reload draft then would race the write-back (and can be clobbered
+  // by the late GET). Block save both in the UI and at the handler entry.
+  const canSave = Boolean(doc && canEdit && isDirty && !draftEmpty && !draftTooLarge && !saving && !loading);
 
   const activeSkill = doc?.skill ?? skill;
   const parsedMarkdown = useMemo(() => splitSkillMarkdown(draft), [draft]);
@@ -201,7 +204,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
   }, [discardIntent, skillName, fetchContent, props]);
 
   const handleSave = useCallback(async () => {
-    if (!skillName || !doc || !canEdit || savingRef.current) return;
+    if (!skillName || !doc || !canEdit || savingRef.current || loading) return;
     if (!draft.trim()) {
       setSaveError(tr('skills.drawerErrorEmpty'));
       return;
@@ -256,7 +259,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
       savingRef.current = false;
       if (mountedRef.current) setSaving(false);
     }
-  }, [canEdit, doc, draft, props, skillName, tr]);
+  }, [canEdit, doc, draft, loading, props, skillName, tr]);
 
   const applyLatestConflict = useCallback(() => {
     if (!conflictDoc || !doc) return;
