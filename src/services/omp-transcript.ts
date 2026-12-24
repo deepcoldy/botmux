@@ -5,7 +5,11 @@
  * assistant `stop`. Therefore terminal assistant records remain provisional
  * until a decisive later record or the worker's guarded quiet-tick flush.
  */
-import type { CodexBridgeEvent } from './codex-transcript.js';
+import {
+  codexTaskFailureCode,
+  safeFailureSummary,
+  type CodexBridgeEvent,
+} from './codex-transcript.js';
 import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import {
   contentHasToolCall as hasToolCall,
@@ -44,16 +48,29 @@ export function ompMessageText(content: unknown): string {
   return messageContentText(content);
 }
 
-function terminalOutcome(stopReason: OmpTerminalStopReason): Pick<
-  CodexBridgeEvent,
-  'terminalStatus' | 'terminalErrorCode'
-> {
+function terminalOutcome(
+  stopReason: OmpTerminalStopReason,
+  errorMessage?: string,
+): Pick<CodexBridgeEvent, 'terminalStatus' | 'terminalErrorCode' | 'terminalErrorSummary'> {
   switch (stopReason) {
     case 'stop':
     case 'length':
       return {};
-    case 'error':
-      return { terminalStatus: 'failed', terminalErrorCode: 'omp_turn_error' };
+    case 'error': {
+      if (!errorMessage) {
+        return { terminalStatus: 'failed', terminalErrorCode: 'omp_turn_error' };
+      }
+      // Mirror the Pi adapter: classify the provider/CLI error through the
+      // shared Codex-family taxonomy and carry a redacted summary, so the
+      // failure card can name the real cause instead of the opaque
+      // "no error summary was safe to display" fallback.
+      const summary = safeFailureSummary(errorMessage);
+      return {
+        terminalStatus: 'failed',
+        terminalErrorCode: codexTaskFailureCode(errorMessage),
+        ...(summary ? { terminalErrorSummary: summary } : {}),
+      };
+    }
     case 'aborted':
       return { terminalStatus: 'ambiguous', terminalErrorCode: 'omp_turn_aborted' };
   }
@@ -63,9 +80,19 @@ function stringField(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+/** Metadata records proving the preceding assistant stop was NOT the turn's
+ *  end. `prewalk-continue` is an explicit plugin continuation;
+ *  `thinking-loop-redirect` is appended by OMP's loop guard right before it
+ *  auto-retries the turn (AIError ThinkingLoop path), so the preceding
+ *  `stopReason:"error"` record is an intermediate attempt, not a terminal. */
+const CONTINUATION_CUSTOM_TYPES: Record<string, true> = {
+  'prewalk-continue': true,
+  'thinking-loop-redirect': true,
+};
+
 function isExplicitContinuation(entry: Record<string, unknown>, message?: Record<string, unknown>): boolean {
   const customType = stringField(entry.customType) ?? stringField(message?.customType);
-  return customType === 'prewalk-continue';
+  return customType !== undefined && CONTINUATION_CUSTOM_TYPES[customType] === true;
 }
 
 function candidateTracksParent(
@@ -187,12 +214,17 @@ export function drainOmpTranscript(
       && !hasToolCall(message.content);
     if (!isHardTerminal && !isTextTerminal) continue;
 
+    const errorMessage = typeof message.errorMessage === 'string'
+      ? message.errorMessage
+      : typeof entry.errorMessage === 'string'
+        ? entry.errorMessage
+        : undefined;
     const event: CodexBridgeEvent = {
       uuid: `${path}:${lineStart}`,
       timestampMs: timestampMs(entry, message),
       kind: 'assistant_final',
       text: ompMessageText(message.content),
-      ...terminalOutcome(stopReason as OmpTerminalStopReason),
+      ...terminalOutcome(stopReason as OmpTerminalStopReason, errorMessage),
     };
     state = {
       provisionalFinal: {

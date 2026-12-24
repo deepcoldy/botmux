@@ -173,6 +173,87 @@ describe('drainOmpTranscript', () => {
     });
   });
 
+  it('classifies an error record via its errorMessage and carries a redacted summary', () => {
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + message('a1', 'u1', 'assistant', [], {
+        stopReason: 'error',
+        errorMessage: 'upstream stream error: rpc error: code = 1 desc = Cancelled by backend [biz error]',
+      }));
+    const result = drainOmpTranscript(PATH, 0);
+    expect(result.state.provisionalFinal?.event).toMatchObject({
+      kind: 'assistant_final',
+      text: '',
+      terminalStatus: 'failed',
+      terminalErrorCode: 'codex_upstream_error',
+    });
+    expect(result.state.provisionalFinal?.event.terminalErrorSummary).toContain('Cancelled by backend');
+  });
+
+  it('keeps a retrying loop-guard error out of the quiet-final flush', () => {
+    // Real shape (omp 18.8.4): the loop guard interrupts the stream with an
+    // assistant stopReason=error record, then immediately appends a
+    // thinking-loop-redirect custom_message before re-sampling. The quiet
+    // flush must not publish that interim error as the turn failure.
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + message('a1', 'u1', 'assistant', [], {
+        stopReason: 'error',
+        errorMessage: 'Thinking loop detected: the model repeated near-identical content (repeated an exact 234-character cycle 5× back-to-back). Treating as a stream stall and retrying.',
+      })
+      + entry({
+        type: 'custom_message',
+        id: 'c1',
+        parentId: 'a1',
+        timestamp: TS,
+        customType: 'thinking-loop-redirect',
+        content: '<system-interrupt reason="thinking_loop_detected">',
+        display: false,
+      }));
+    const interrupted = drainOmpTranscript(PATH, 0);
+    expect(interrupted.events.map(event => event.kind)).toEqual(['user']);
+    expect(interrupted.state.provisionalFinal).toBeUndefined();
+
+    const quiet = drainOmpTranscript(PATH, interrupted.newOffset, interrupted.state, {
+      flushTrailingFinal: true,
+    });
+    expect(quiet.events).toEqual([]);
+
+    appendFileSync(PATH,
+      message('a2', 'c1', 'assistant', text('recovered final'), { stopReason: 'stop' }));
+    const recovered = drainOmpTranscript(PATH, quiet.newOffset, quiet.state);
+    expect(recovered.events).toEqual([]);
+    expect(recovered.state.provisionalFinal?.event).toMatchObject({
+      kind: 'assistant_final',
+      text: 'recovered final',
+    });
+  });
+
+  it('still flushes a terminal error with its summary when no retry follows', () => {
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + message('a1', 'u1', 'assistant', [], {
+        stopReason: 'error',
+        errorMessage: 'Retry budget exhausted after 3 retries: Thinking loop detected: repeated content',
+      }));
+    const drained = drainOmpTranscript(PATH, 0);
+    expect(drained.state.provisionalFinal?.event).toMatchObject({
+      kind: 'assistant_final',
+      terminalStatus: 'failed',
+      terminalErrorCode: 'codex_task_failed',
+    });
+
+    const flushed = drainOmpTranscript(PATH, drained.newOffset, drained.state, {
+      flushTrailingFinal: true,
+    });
+    expect(flushed.events).toHaveLength(1);
+    expect(flushed.events[0]).toMatchObject({
+      kind: 'assistant_final',
+      terminalStatus: 'failed',
+    });
+    expect(flushed.events[0]?.terminalErrorSummary).toContain('Retry budget exhausted');
+  });
+
   it('keeps a tool-free length terminal provisional', () => {
     appendFileSync(PATH,
       message('u1', null, 'user', text('hello'))
