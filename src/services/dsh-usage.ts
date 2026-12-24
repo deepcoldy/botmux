@@ -251,9 +251,18 @@ function scanCandidate(
 ): ScanResult {
   let fd: number | undefined;
   try {
-    // Reject symlinked session/project directories and anything escaping root.
-    if (realpathSync(dirname(expected)) !== dirname(expected)
-      || relative(root, expected).startsWith('..')) return { kind: 'ignored', bytes: 0 };
+    // Reject symlinked session directories and anything escaping root. A path
+    // that exists but is an unresolvable alias cannot be counted as a proven
+    // unique copy -> bound (fail closed) rather than silently ignored.
+    let dirReal: string;
+    try {
+      dirReal = realpathSync(dirname(expected));
+    } catch {
+      return { kind: 'ignored', bytes: 0 }; // session dir absent: no candidate
+    }
+    if (dirReal !== dirname(expected) || relative(root, expected).startsWith('..')) {
+      return { kind: 'bound', bytes: 0 };
+    }
     fd = openSync(expected, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size <= 0) return { kind: 'ignored', bytes: 0 };
@@ -302,8 +311,11 @@ function scanCandidate(
     if (contentCache.size >= 32) contentCache.delete(contentCache.keys().next().value!);
     contentCache.set(expected, { stamp, usage });
     return { kind: 'valid', fileKey, usage, bytes: st.size };
-  } catch {
-    return { kind: 'ignored', bytes: 0 }; // missing file / unavailable codec / incomplete frame
+  } catch (err: any) {
+    // A present file we are not allowed to read could be another copy we cannot
+    // validate -> fail closed. ENOENT/ELOOP and similar mean no usable candidate.
+    if (err?.code === 'EACCES' || err?.code === 'EPERM') return { kind: 'bound', bytes: 0 };
+    return { kind: 'ignored', bytes: 0 }; // missing file / symlink refusal / incomplete frame
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

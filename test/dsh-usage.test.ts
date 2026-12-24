@@ -273,6 +273,18 @@ describe('DSH usage reader identity and location', () => {
     expect(readDshUsage('session-decap', undefined, { DSH_HOME: home })).toBeNull();
   });
 
+  it('fails closed when the session directory is a symlink alias that cannot be proven unique', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-diralias-')); paths.push(home);
+    writeSessionAt(home, '--real--', 'session-alias', sessionLog(row(1, 1, 11, 1), { id: 'session-alias', cwd: '/real' }));
+    symlinkSync(join(home, 'sessions', '--real--'), join(home, 'sessions', '--link--'));
+    // cwd '/link' derives the '--link--' project key, reaching the symlinked session dir.
+    const scan = collectDshUsageAtRoot(realpathSync(join(home, 'sessions')), 'session-alias', '/link', {
+      maxProjectDirs: 64, maxReadFiles: 64, maxTotalBytes: 256 * 1024 * 1024,
+    });
+    expect(scan.truncated).toBe(true);
+    expect(scan.usage).toBeNull();
+  });
+
   it('reads a log under a space-containing cwd using the escaped project key', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-usage-space-')); paths.push(home);
     const cwd = '/tmp/a b';
