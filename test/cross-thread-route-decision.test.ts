@@ -278,7 +278,11 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.stderr).toContain('--reply-origin');
   }, 40_000);
 
-  it('accepts chat-scope explicit --quote as a real cross-chat route and reports the quoted chat in the receipt', () => {
+  it('routes chat-scope foreign --quote to the quote message without an extra lookup and omits the unknown chat', () => {
+    // A foreign quote is a real route (the reply hits the quote endpoint), but
+    // its chat is not known locally. Do NOT add a provider GET on the hot path
+    // (the ordinary quote path pins exactly one request); omit targetChatId
+    // rather than record the nominal session chat.
     const origin = crossChatOrigin;
     const chatSession = {
       ownerOpenId: 'ou_owner',
@@ -292,25 +296,40 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       chatSession,
       'om_turn_cross',
       { replyFooterEnabled: false },
-      { BOTMUX_TEST_QUOTE_CHAT: 'oc_foreign' },
     );
     expect(chatRes.status, chatRes.stderr).toBe(0);
     expect(chatRes.requests).toHaveLength(1);
     expect(chatRes.requests[0].path).toContain('/messages/om_foreign_message/reply');
-    // The receipt must name the quote target's real chat, not the nominal session chat.
-    expect(chatRes.receipt?.targetChatId).toBe('oc_foreign');
     expect(chatRes.receipt?.targetRootMessageId).toBe('om_foreign_message');
-    // The ledger marker must also credit the quoted cross-thread destination so
-    // the followed-thread dedup recognizes the answer (no duplicate fallback).
+    expect(chatRes.receipt?.targetChatId).toBeUndefined();
+    // Marker credits the detour by kind + root; chat stays unknown (no nominal fallback).
     expect(chatRes.ledgerMarker?.deliveryKind).toBe('detoured_send');
-    expect(chatRes.ledgerMarker?.targetChatId).toBe('oc_foreign');
     expect(chatRes.ledgerMarker?.targetRootMessageId).toBe('om_foreign_message');
+    expect(chatRes.ledgerMarker?.targetChatId).toBeUndefined();
   }, 60_000);
 
-  it('reports the real quoted chat in the receipt on a NORMAL (non-cross-thread) chat-scope turn', () => {
-    // P2 (review 6494508379): quote chat resolution must not be gated on
-    // crossChatOrigin. A normal turn quoting a foreign message still replies to
-    // that message's chat; the receipt must not keep the nominal session chat.
+  it('binds the known followed chat when --quote targets the frozen source root', () => {
+    const origin = crossChatOrigin;
+    const chatSession = {
+      ownerOpenId: 'ou_owner',
+      scope: 'chat',
+      turnReplyContexts: {
+        om_turn_cross: { target: { mode: 'plain' }, sourceMessageId: 'om_turn_cross', quoteTargetId: 'om_turn_cross', crossChatOrigin: origin },
+      },
+    };
+    const res = runCapturedSend(
+      ['--quote', origin.followedRootMessageId, '--response-kind', 'final', '--no-mention', 'quote origin'],
+      chatSession,
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests[0].path).toContain(`/messages/${origin.followedRootMessageId}/reply`);
+    expect(res.receipt?.targetChatId).toBe(origin.followedChatId);
+    expect(res.ledgerMarker?.targetChatId).toBe(origin.followedChatId);
+  }, 60_000);
+
+  it('omits targetChatId on a NORMAL turn quoting a foreign message (no cross-thread origin)', () => {
     const normalChatSession = {
       ownerOpenId: 'ou_owner',
       scope: 'chat',
@@ -323,12 +342,12 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       normalChatSession,
       'om_normal_turn',
       { replyFooterEnabled: false },
-      { BOTMUX_TEST_QUOTE_CHAT: 'oc_foreign' },
     );
     expect(res.status, res.stderr).toBe(0);
+    expect(res.requests).toHaveLength(1);
     expect(res.requests[0].path).toContain('/messages/om_foreign_message/reply');
-    expect(res.receipt?.targetChatId).toBe('oc_foreign');
     expect(res.receipt?.targetRootMessageId).toBe('om_foreign_message');
+    expect(res.receipt?.targetChatId).toBeUndefined();
   }, 60_000);
 
   it('omits targetChatId in receipt and marker when the quote chat cannot be resolved (no nominal fallback)', () => {
@@ -347,9 +366,9 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
       chatSession,
       'om_turn_cross',
       { replyFooterEnabled: false },
-      {}, // no BOTMUX_TEST_QUOTE_CHAT → lookup returns no chat_id
     );
     expect(res.status, res.stderr).toBe(0);
+    expect(res.requests).toHaveLength(1);
     expect(res.requests[0].path).toContain('/messages/om_foreign_message/reply');
     expect(res.receipt?.targetChatId).toBeUndefined();
     expect(res.ledgerMarker?.targetChatId).toBeUndefined();

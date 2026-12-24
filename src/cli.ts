@@ -18740,17 +18740,19 @@ async function cmdSend(
       console.error(`botmux send: ${anchorLanded.error}`);
       process.exit(2);
     }
-    // Bind the effective quote anchor's real chat once for EVERY quote send
-    // (not only cross-thread turns): the reply lands in the quoted message's
-    // chat. Best-effort; unknown stays undefined so callers omit rather than
-    // record the nominal session chat.
-    if (effectiveQuoteTargetId && !quoteRouteChatId) {
-      try {
-        const { getMessageChatId } = await import('./im/lark/client.js');
-        quoteRouteChatId = (await getMessageChatId(s.larkAppId!, effectiveQuoteTargetId)) ?? undefined;
-      } catch {
-        quoteRouteChatId = undefined;
-      }
+    // The quote anchor's chat is known locally only when it is exactly the
+    // frozen source root of this cross-thread turn. An arbitrary foreign quote
+    // would need a provider lookup, but adding a read on every quoted send
+    // breaks the exact-request contract of the ordinary quote path; leave the
+    // chat unset so receipts/markers omit it rather than recording the wrong
+    // nominal session chat. The authoritative landing is still captured by
+    // the delivery layer from the send response.
+    if (
+      routeGateCrossChatOrigin
+      && effectiveQuoteTargetId
+      && effectiveQuoteTargetId === routeGateCrossChatOrigin.followedRootMessageId
+    ) {
+      quoteRouteChatId = routeGateCrossChatOrigin.followedChatId;
     }
     // --no-mention 显式不 @ 任何人 → 连 footer 的"发送给/cc"寻址 <at> 也清空，
     // 否则 footer 仍会 @ 人，与 --no-mention 语义和"未@任何人"输出自相矛盾

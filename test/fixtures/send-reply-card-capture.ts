@@ -170,10 +170,6 @@ let providerFileUploadSequence = 0;
     // so read-only commands such as `botmux history` complete without extra
     // per-test fixture surface.
     data = { code: 0, data: { has_more: false, page_token: '', items: [] } };
-  } else if (url.pathname.includes('/im/v1/messages/') && method === 'GET' && process.env.BOTMUX_TEST_QUOTE_CHAT) {
-    const quoteChat = process.env.BOTMUX_TEST_QUOTE_CHAT;
-    data = { code: 0, data: { items: [{ message_id: url.pathname.split('/').at(-1), chat_id: quoteChat,
-      root_id: 'om_foreign_root', deleted: false, body: { content: '{}' } }] } };
   } else if (url.pathname.includes('/im/v1/messages/')) {
     // BOTMUX_TEST_THREAD_ID: the looked-up message now belongs to that topic.
     const threadId = process.env.BOTMUX_TEST_THREAD_ID;
