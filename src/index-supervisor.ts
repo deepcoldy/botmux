@@ -23,6 +23,8 @@ import {
 import { scrubDetachedRestartEnvRefresh } from './core/restart-env-refresh.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import { runSupervisorBugfixRestart } from './core/supervisor-bugfix-restart.js';
+import { inspectRuntimeFiles, watchRuntimeFiles } from './core/runtime-file-health.js';
+import { isStandaloneBinary } from './core/self-spawn.js';
 
 installStdioEpipeGuard();
 
@@ -128,12 +130,21 @@ async function main(): Promise<void> {
   });
 
   let shuttingDown = false;
+  const runtimeEntry = isStandaloneBinary() ? process.execPath : process.argv[1];
+  const reportRuntimeFiles = (health: ReturnType<typeof inspectRuntimeFiles>) => {
+    if (health.status === 'missing') logger.error('[supervisor] 运行入口文件缺失，受管进程可能无法启动：' + health.paths.join(', '));
+    else logger.info('[supervisor] 运行入口文件已恢复');
+  };
+  const initialRuntimeFiles = inspectRuntimeFiles(runtimeEntry);
+  if (initialRuntimeFiles.status === 'missing') reportRuntimeFiles(initialRuntimeFiles);
+  const runtimeWatcher = watchRuntimeFiles({ entry: runtimeEntry, onChange: reportRuntimeFiles });
   // Started only after this process wins fleet ownership (below); stopped
   // first on shutdown so no incident is dispatched to a daemon being killed.
   let bugfixWatcher: { stop(): Promise<void> } | null = null;
   const shutdown = async (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    runtimeWatcher.stop();
     logger.info(`[supervisor] ${sig} → stopping fleet`);
     await bugfixWatcher?.stop().catch(() => undefined);
     await supervisor.stopAll();

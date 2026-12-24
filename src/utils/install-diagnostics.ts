@@ -19,6 +19,7 @@ import { isLocalDevInstallAt, botmuxVersionAt, botmuxInstallRoot } from './insta
 import { detectGlobalInstallManager } from './global-install.js';
 import { mainPackageRootForSubpackageBinary } from '../core/binary-install-shape.js';
 import { parseVersion } from '../core/update-check.js';
+import { readPersistentRuntimeManifest } from '../core/persistent-runtime-manifest.js';
 
 /** Minimum Node major (mirrors package.json `engines.node`). */
 export const MIN_NODE_MAJOR = 22;
@@ -64,6 +65,18 @@ export function checkNode(version: string = process.version, required = MIN_NODE
  * explicitly via {@link invalidateResolveCurrentVersionCache}.
  */
 export function resolveCurrentVersionAt(rootDir: string): string {
+  const persistent = readPersistentRuntimeManifest(rootDir);
+  if (persistent) {
+    // Keep following the source's Git refs while it exists, including tag/HEAD
+    // changes after staging. Once it is gone, the immutable staging snapshot is
+    // the only truthful version left; never run git in the release itself.
+    const source = resolveCheckoutVersionAt(persistent.sourceRoot);
+    return source !== '0.0.0' ? source : persistent.effectiveVersion;
+  }
+  return resolveCheckoutVersionAt(rootDir);
+}
+
+function resolveCheckoutVersionAt(rootDir: string): string {
   const raw = botmuxVersionAt(rootDir);
   if (raw !== '0.0.0') return raw;
 

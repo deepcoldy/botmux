@@ -81,7 +81,7 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
 };
 
 /** dist/<entry>.js filename for the Node path. */
-const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
+export const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'core-only': 'index-core-only.js',
   'daemon': 'index-daemon.js',
   'worker': 'worker.js',
@@ -115,6 +115,10 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'oncall-trace-bytedcli-runner': 'oncall-trace-bytedcli-runner.js',
   'trae-login-runner': 'trae-login-runner.js',
 };
+
+/** Every internal entry that a supervisor or adapter can launch. Runtime health
+ * uses the same registry so a newly-added entry cannot silently escape checks. */
+export const RUNTIME_ENTRY_SCRIPTS: readonly string[] = Object.values(ENTRY_SCRIPT);
 
 /**
  * The CLI-adapter runners, i.e. the entries a `createXAdapter()` launches as the
