@@ -7569,10 +7569,13 @@ async function cmdList(): Promise<void> {
   const livenessOpts = cliLivenessOptions();
 
   const sessions = loadSessions();
-  // 个人助理模式：从某个 owner 的会话里跑 list，只列同一 owner 的会话。
+  // 个人助理模式：从某个 owner 的会话里跑 list，只列同一 owner 的会话。自身
+  // owner 解析失败（陈旧 SID / 沙盒不可读）时按 fail-closed 隐藏带 owner 的行，
+  // 与 cmdResume 共用同一解析与可见性规则，避免 --closed/--all 泄露其他 owner。
   const selfSid = findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID;
-  const selfOwner = selfSid ? (sessions.get(selfSid) as any)?.assistantOwnerOpenId as string | undefined : undefined;
-  const ownerScoped = [...sessions.values()].filter(s => !selfOwner || (s as any).assistantOwnerOpenId === selfOwner);
+  const selfOwner = await resolveInvokerAssistantOwner(selfSid, sessions);
+  const ownerScoped = [...sessions.values()].filter(s =>
+    sessionVisibleToInvokerOwner(s, selfSid, selfOwner));
   const active = ownerScoped.filter(s => s.status === 'active');
   const closed = ownerScoped.filter(s => s.status === 'closed');
   const sortNewestFirst = (list: SessionData[]): SessionData[] =>
@@ -10108,28 +10111,12 @@ async function cmdResume(): Promise<void> {
   }
 
   const sessions = loadSessions();
-  // 个人助理模式：复用与 assertAssistantPeerSessionOrExit 一致的 owner 隔离规则，
-  // 在 closed/active 前缀匹配前即过滤跨 owner 会话；自身 owner 无法解析且目标带
-  // assistantOwnerOpenId 时 fail-closed，避免跨 owner 信息泄露或越权触发 resume IPC。
+  // 个人助理模式：与 cmdList 共用 owner 解析/可见性规则，在 closed/active
+  // 前缀匹配前过滤跨 owner 会话；自身 owner 无法解析且目标带 owner 时 fail-closed。
   const selfSid = findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID;
-  let visibleSessions = [...sessions.values()];
-  if (selfSid) {
-    let selfOwner: string | undefined;
-    const localSelf = sessions.get(selfSid);
-    if (localSelf) {
-      selfOwner = (localSelf as any).assistantOwnerOpenId as string | undefined;
-    } else {
-      const resolved = await resolveSessionById(selfSid, { dataDir: resolveDataDir() });
-      selfOwner = resolved.ok ? (resolved.session as any).assistantOwnerOpenId as string | undefined : undefined;
-    }
-    visibleSessions = visibleSessions.filter(s => {
-      if (s.sessionId === selfSid) return true;
-      const targetOwner = (s as any).assistantOwnerOpenId as string | undefined;
-      if (!selfOwner && !targetOwner) return true;
-      if (!selfOwner || targetOwner !== selfOwner) return false;
-      return true;
-    });
-  }
+  const selfOwner = await resolveInvokerAssistantOwner(selfSid, sessions);
+  const visibleSessions = [...sessions.values()].filter(s =>
+    sessionVisibleToInvokerOwner(s, selfSid, selfOwner));
   const closed = visibleSessions.filter(s => s.status === 'closed');
   const active = visibleSessions.filter(s => s.status === 'active');
   const matches = closed.filter(s => s.sessionId.startsWith(target));
@@ -12320,6 +12307,43 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
  *  prelude for `history` / `quoted` / similar commands that need to talk to
  *  Lark on behalf of the session that spawned them. Exits with stderr on
  *  failure so callers can stay focused on the happy path. */
+/**
+ * Resolve the assistant owner of the session that invoked this CLI. Shared by
+ * `botmux list` and `botmux resume` so their read boundaries cannot drift.
+ * A missing local row (assistant sandbox sessions.db may be unreadable/stale)
+ * falls back to daemon IPC; on failure selfOwner stays undefined and callers
+ * must hide every owner-tagged target rather than fail open.
+ */
+async function resolveInvokerAssistantOwner(
+  selfSid: string | undefined,
+  sessions: Map<string, SessionData>,
+): Promise<string | undefined> {
+  if (!selfSid) return undefined;
+  const local = sessions.get(selfSid);
+  if (local) return (local as any).assistantOwnerOpenId as string | undefined;
+  const resolved = await resolveSessionById(selfSid, { dataDir: resolveDataDir() });
+  return resolved.ok ? (resolved.session as any).assistantOwnerOpenId as string | undefined : undefined;
+}
+
+/**
+ * Owner visibility predicate shared by list/resume prefix matching. Host
+ * terminals (no invoking session id) see everything; in assistant mode an
+ * unresolvable self owner hides owner-tagged rows (fail-closed), while rows
+ * without an owner tag remain visible as before.
+ */
+function sessionVisibleToInvokerOwner(
+  session: SessionData,
+  selfSid: string | undefined,
+  selfOwner: string | undefined,
+): boolean {
+  if (!selfSid) return true;
+  if (session.sessionId === selfSid) return true;
+  const targetOwner = (session as any).assistantOwnerOpenId as string | undefined;
+  if (!selfOwner && !targetOwner) return true;
+  if (!selfOwner || targetOwner !== selfOwner) return false;
+  return true;
+}
+
 /**
  * 个人助理模式的宿主侧读闸：沙盒里 sessions.db 对所有 owner 只读可见，`--session-id`
  * 指向别人会话时，history/quoted 会替它读别人的聊天。规则：当前进程所属会话有

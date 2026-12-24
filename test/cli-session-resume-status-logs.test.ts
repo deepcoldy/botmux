@@ -24,7 +24,7 @@ import {
 import { observeDeferredTopicBinding, writeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
 import { evaluateClosedSessionResumeEligibility } from '../src/core/session-resume-eligibility.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
-import { spawnTsScript } from './helpers/ts-runner.js';
+import { spawnTsScript, tsEvalArgs } from './helpers/ts-runner.js';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = join(TEST_DIR, '..', 'src', 'cli.ts');
@@ -968,6 +968,23 @@ describe('botmux resume — helpful guidance for active/suspended/adopted sessio
     expect(failClosedClosed.status).toBe(1);
     expect(resumedIds).toEqual([]);
 
+    // 3b. list must apply the same fail-closed owner boundary (closed + all, JSON)
+    const unknownListClosed = await runCli(unknownSelfEnv, ['list', '--closed', '--json']);
+    expect(unknownListClosed.status, unknownListClosed.stderr).toBe(0);
+    expect(unknownListClosed.stdout).not.toContain('SECRET-owner-B-closed-title');
+    expect(unknownListClosed.stdout).not.toContain('owner-B-repo');
+    const unknownListAll = await runCli(unknownSelfEnv, ['list', '--all', '--json']);
+    expect(unknownListAll.status, unknownListAll.stderr).toBe(0);
+    expect(unknownListAll.stdout).not.toContain('SECRET-owner-B-closed-title');
+    expect(unknownListAll.stdout).not.toContain('SECRET-owner-B-active-title');
+
+    // Known owner A list sees its own closed row but never B's
+    const ownerAListClosed = await runCli(ownerAEnv, ['list', '--closed', '--json']);
+    expect(ownerAListClosed.status, ownerAListClosed.stderr).toBe(0);
+    const ownerAClosedList = JSON.parse(ownerAListClosed.stdout).sessions as any[];
+    expect(ownerAClosedList.map(s => s.sessionId)).toEqual([ownerAClosedId]);
+    expect(ownerAListClosed.stdout).not.toContain('SECRET-owner-B-closed-title');
+
     // 4. Owner A CAN still resume their own closed session
     const ownClosed = await runCli(ownerAEnv, ['resume', 'aaaa2222']);
     expect(ownClosed.status, ownClosed.stderr).toBe(0);
@@ -1198,7 +1215,8 @@ describe('botmux status --json', () => {
   it('excludes external plugin services from daemons and reports pending dashboard while supervisor is alive without dashboard row', async () => {
     const { configDir, env } = createHermeticHome();
     // Spawn a real dummy supervisor process whose argv includes `__supervisor` so identity verification returns `exact`
-    const fakeSup = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)', '__supervisor'], {
+    const { command: supCommand, args: supArgs } = tsEvalArgs('setInterval(() => {}, 10000)');
+    const fakeSup = spawn(supCommand, [...supArgs, '__supervisor'], {
       stdio: 'ignore',
     });
     try {
