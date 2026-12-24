@@ -368,6 +368,7 @@ import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } fro
 import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import {
+  ExistingAppServerAdoptRequiredError,
   isAntigravityExistingAppServerConfig,
   isCodexExistingAppServerConfig,
   normalizeExistingAppServerEndpoint,
@@ -31276,7 +31277,8 @@ function forkWorkerPrepared(
     && (!entrySelection || (entrySelection.cliId === 'codex' && !entrySelection.wrapperCli))
     && ds.session.existingAppServerEndpoint === undefined
   ) {
-    throw new Error(
+    throw new ExistingAppServerAdoptRequiredError(
+      'codex',
       'this BotMux bot attaches only to an existing Codex App conversation; '
       + 'use /adopt to select the thread before sending task input',
     );
@@ -31287,7 +31289,8 @@ function forkWorkerPrepared(
     && (!entrySelection || (entrySelection.cliId === 'antigravity' && !entrySelection.wrapperCli))
     && ds.session.sharedServer === undefined
   ) {
-    throw new Error(
+    throw new ExistingAppServerAdoptRequiredError(
+      'antigravity',
       'this BotMux bot attaches only to an existing Antigravity shared-server conversation; '
       + 'use /adopt to select a conversation before sending task input',
     );
@@ -31305,7 +31308,8 @@ function forkWorkerPrepared(
       );
     }
     if (!ds.session.cliSessionId) {
-      throw new Error(
+      throw new ExistingAppServerAdoptRequiredError(
+        'codex',
         'existing Codex App Server session has no selected thread id; '
         + 'use /adopt to select a Codex App conversation first',
       );
@@ -31339,7 +31343,8 @@ function forkWorkerPrepared(
       );
     }
     if (!ds.session.cliSessionId) {
-      throw new Error(
+      throw new ExistingAppServerAdoptRequiredError(
+        'antigravity',
         'Antigravity shared-server session has no selected conversation id; '
         + 'use /adopt to select an Antigravity conversation first',
       );

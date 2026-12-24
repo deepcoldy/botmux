@@ -2646,6 +2646,7 @@ export const messages: Record<string, string> = {
   'help.plugin_commands_header': '🧩 Plugin commands:',
   'daemon.foreign_bot_mention_prefix': '[@mention from {botName}]',
   'daemon.ordinary_ingress_failed': '⚠️ This message did not reach the CLI. Please resend; if it keeps failing, `/close` and reopen the topic.',
+  'daemon.existing_app_server_adopt_required': '⚠️ This bot is configured to attach only to an existing {target} conversation, so it cannot start a new task directly. Send /adopt in this topic to choose an existing thread, then resend your message.\nIf you manage this bot, you can instead add "newTopics": "create" under existingAppServer in bots.json and restart so ordinary new topics create threads automatically.',
   'daemon.xpi_shared_cwd_queue_full': '⚠️ The shared-workspace queue is full. This message was not accepted and will not run. Please resend it later.',
   'daemon.ordinary_ingress_admitted_reply_failed': '⚠️ This message was received — do not resend it as-is (a resend would run it twice); the failure happened in a follow-up status reply or post-accept step. If nothing happens in this topic, `/close` and reopen the topic to continue.',
   'daemon.cmd_needs_active_cli': '{cmd} needs an active CLI process; no running session in this topic.',
