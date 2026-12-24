@@ -161,7 +161,14 @@ class PostgresFeedbackStore implements FeedbackStore {
       if (!write) return undefined;
       input = write;
       if (previous && previous.status !== input.status) throw new Error('turn_terminal_status_conflict');
-      await this.insert(client, 'turn_terminals', { bot_app_id: input.botAppId, session_id: input.sessionId, turn_id: input.turnId, dispatch_attempt: input.dispatchAttempt ?? 0, status: input.status, completed_at: input.completedAt ?? new Date().toISOString(), completed_at_estimated: input.completedAt === undefined ? 1 : 0, duration_ms: input.durationMs ?? null, usage_json: json(input.usage) });
+      const nativeTurnId = input.nativeTurnId?.trim() || null;
+      await this.insert(client, 'turn_terminals', { bot_app_id: input.botAppId, session_id: input.sessionId, turn_id: input.turnId, dispatch_attempt: input.dispatchAttempt ?? 0, status: input.status, completed_at: input.completedAt ?? new Date().toISOString(), completed_at_estimated: input.completedAt === undefined ? 1 : 0, duration_ms: input.durationMs ?? null, usage_json: json(input.usage), native_turn_id: nativeTurnId });
+      if (nativeTurnId !== null) {
+        if (previous) {
+          await client.query('UPDATE turn_terminals SET native_turn_id=COALESCE(native_turn_id,$5) WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND dispatch_attempt=$4 AND native_turn_id IS NULL', [...identity, nativeTurnId]);
+        }
+        await client.query('UPDATE deliveries SET native_turn_id=COALESCE(native_turn_id,$5) WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND COALESCE(dispatch_attempt,0)=$4 AND native_turn_id IS NULL', [...identity, nativeTurnId]);
+      }
       const rows = (await client.query('SELECT delivery_id FROM deliveries WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND COALESCE(dispatch_attempt,0)=$4 ORDER BY created_at,delivery_id', identity)).rows;
       let payload: TurnCompletionEventPayload | undefined;
       for (const row of rows) payload = await this.reconcile(client, row.delivery_id) ?? payload;
@@ -182,20 +189,22 @@ class PostgresFeedbackStore implements FeedbackStore {
     }
   }
   private async reconcile(client: PoolClient, deliveryId: string): Promise<TurnCompletionEventPayload | undefined> {
-    const row = (await client.query(`SELECT d.*,r.content_hash,r.content_ref,t.status terminal_status,t.completed_at terminal_completed_at,t.completed_at_estimated,t.duration_ms terminal_duration_ms,t.usage_json terminal_usage_json
+    const row = (await client.query(`SELECT d.*,r.content_hash,r.content_ref,t.status terminal_status,t.completed_at terminal_completed_at,t.completed_at_estimated,t.duration_ms terminal_duration_ms,t.usage_json terminal_usage_json,t.native_turn_id terminal_native_turn_id
       FROM deliveries d JOIN responses r ON r.response_id=d.response_id JOIN turn_terminals t ON t.bot_app_id=d.bot_app_id AND t.session_id=d.session_id AND t.turn_id=d.turn_id AND t.dispatch_attempt=COALESCE(d.dispatch_attempt,0) WHERE d.delivery_id=$1`, [deliveryId])).rows[0];
     if (!row) return undefined;
     const existing = (await client.query('SELECT payload_json FROM turn_completion_events WHERE delivery_id=$1', [deliveryId])).rows[0];
     if (existing) return decode(existing.payload_json);
+    const effectiveNativeTurnId = row.native_turn_id || row.terminal_native_turn_id || null;
     const payload: Row = { type: 'turn.completed', version: 1, eventId: stableId('evt', deliveryId, row.terminal_status), time: row.terminal_completed_at, status: row.terminal_status, deliveryId, contentHash: row.content_hash };
     for (const column of ['platform', 'platform_message_id', 'platform_app_id', 'bot_app_id', 'session_id', 'turn_id', 'content_ref', 'native_session_id', 'native_turn_id', 'chat_id', 'topic_root_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'workflow_id', 'task_id', 'parent_task_id']) {
       if (row[column]) payload[camel(column)] = row[column];
     }
+    if (effectiveNativeTurnId) payload.nativeTurnId = effectiveNativeTurnId;
     if (row.dispatch_attempt != null) payload.dispatchAttempt = row.dispatch_attempt;
     if (row.completed_at_estimated) payload.completedAtEstimated = true;
     if (row.terminal_duration_ms != null || row.duration_ms != null) payload.durationMs = numeric(row.terminal_duration_ms ?? row.duration_ms);
     if (row.terminal_usage_json || row.usage_json) payload.usage = decode(row.terminal_usage_json ?? row.usage_json);
-    await client.query('UPDATE deliveries SET status=$1,duration_ms=COALESCE($2,duration_ms),usage_json=COALESCE($3,usage_json),completed_at=$4 WHERE delivery_id=$5', [row.terminal_status, row.terminal_duration_ms, row.terminal_usage_json, row.terminal_completed_at, deliveryId]);
+    await client.query('UPDATE deliveries SET status=$1,duration_ms=COALESCE($2,duration_ms),usage_json=COALESCE($3,usage_json),completed_at=$4,native_turn_id=COALESCE(native_turn_id,$5) WHERE delivery_id=$6', [row.terminal_status, row.terminal_duration_ms, row.terminal_usage_json, row.terminal_completed_at, row.terminal_native_turn_id ?? null, deliveryId]);
     await this.insert(client, 'turn_completion_events', { event_id: payload.eventId, delivery_id: deliveryId, event_type: 'turn.completed', version: 1, payload_json: json(payload), created_at: payload.time });
     await this.event(client, payload as TurnCompletionEventPayload, deliveryId, decode(row.webhook_destinations_json) ?? []);
     return payload as TurnCompletionEventPayload;

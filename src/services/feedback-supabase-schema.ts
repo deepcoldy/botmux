@@ -49,8 +49,9 @@ CREATE INDEX IF NOT EXISTS feedback_latest ON feedback_revisions(delivery_id,ope
 CREATE TABLE IF NOT EXISTS turn_terminals(
   bot_app_id TEXT NOT NULL,session_id TEXT NOT NULL,turn_id TEXT NOT NULL,dispatch_attempt INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL CHECK(status IN ('completed','failed','cancelled','ambiguous')),completed_at TEXT NOT NULL,
-  duration_ms BIGINT,usage_json TEXT,completed_at_estimated INTEGER NOT NULL DEFAULT 1,
+  duration_ms BIGINT,usage_json TEXT,completed_at_estimated INTEGER NOT NULL DEFAULT 1,native_turn_id TEXT,
   PRIMARY KEY(bot_app_id,session_id,turn_id,dispatch_attempt));
+ALTER TABLE turn_terminals ADD COLUMN IF NOT EXISTS native_turn_id TEXT;
 CREATE TABLE IF NOT EXISTS turn_completion_events(event_id TEXT PRIMARY KEY,delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries,event_type TEXT NOT NULL CHECK(event_type='turn.completed'),version INTEGER NOT NULL CHECK(version=1),payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback_events(event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL CHECK(event_type IN ('turn.completed','feedback.revised')),version INTEGER NOT NULL CHECK(version=1),aggregate_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback_outbox(
@@ -229,7 +230,7 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION feedback_reconcile(p_instance_id text,delivery_key text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path TO "${schema}",pg_catalog AS $fn$
-DECLARE delivery deliveries; terminal turn_terminals; content responses; payload jsonb; previous text; field text; envelope jsonb;
+DECLARE delivery deliveries; terminal turn_terminals; content responses; payload jsonb; previous text; field text; envelope jsonb; effective_native_turn_id text;
 BEGIN
   PERFORM feedback_require_active(p_instance_id);
   SELECT * INTO delivery FROM deliveries WHERE delivery_id=delivery_key;
@@ -238,10 +239,12 @@ BEGIN
   SELECT payload_json INTO previous FROM turn_completion_events WHERE delivery_id=delivery_key;
   IF FOUND THEN RETURN previous::jsonb; END IF;
   SELECT * INTO content FROM responses WHERE response_id=delivery.response_id;
+  effective_native_turn_id:=COALESCE(NULLIF(btrim(COALESCE(delivery.native_turn_id,'')),''),NULLIF(btrim(COALESCE(terminal.native_turn_id,'')),''));
   payload:=jsonb_build_object('type','turn.completed','version',1,'eventId',feedback_stable_id('evt',jsonb_build_array(delivery_key,terminal.status)),'time',terminal.completed_at,'status',terminal.status,'deliveryId',delivery_key,'contentHash',content.content_hash);
   FOREACH field IN ARRAY ARRAY['platform','platform_message_id','platform_app_id','bot_app_id','session_id','turn_id','native_session_id','native_turn_id','chat_id','topic_root_id','cli_id','cli_version','model','reasoning_effort','skill_name','skill_version','workflow_id','task_id','parent_task_id'] LOOP
     IF NULLIF(to_jsonb(delivery)->>field,'') IS NOT NULL THEN payload:=payload||feedback_camel_row(jsonb_build_object(field,to_jsonb(delivery)->field)); END IF;
   END LOOP;
+  IF effective_native_turn_id IS NOT NULL THEN payload:=payload||jsonb_build_object('nativeTurnId',effective_native_turn_id); END IF;
   IF content.content_ref<>'' THEN payload:=payload||jsonb_build_object('contentRef',content.content_ref); END IF;
   IF delivery.dispatch_attempt IS NOT NULL THEN payload:=payload||jsonb_build_object('dispatchAttempt',delivery.dispatch_attempt); END IF;
   IF terminal.completed_at_estimated<>0 THEN payload:=payload||jsonb_build_object('completedAtEstimated',true); END IF;
@@ -250,7 +253,7 @@ BEGIN
     payload:=payload||jsonb_build_object('durationMs',COALESCE(terminal.duration_ms,delivery.duration_ms));
   END IF;
   IF COALESCE(terminal.usage_json,delivery.usage_json) IS NOT NULL THEN payload:=payload||jsonb_build_object('usage',COALESCE(terminal.usage_json,delivery.usage_json)::jsonb); END IF;
-  UPDATE deliveries SET status=terminal.status,duration_ms=COALESCE(terminal.duration_ms,duration_ms),usage_json=COALESCE(terminal.usage_json,usage_json),completed_at=terminal.completed_at WHERE delivery_id=delivery_key;
+  UPDATE deliveries SET status=terminal.status,duration_ms=COALESCE(terminal.duration_ms,duration_ms),usage_json=COALESCE(terminal.usage_json,usage_json),completed_at=terminal.completed_at,native_turn_id=COALESCE(NULLIF(btrim(COALESCE(native_turn_id,'')),''),NULLIF(btrim(COALESCE(terminal.native_turn_id,'')),'')) WHERE delivery_id=delivery_key;
   INSERT INTO turn_completion_events VALUES(payload->>'eventId',delivery_key,'turn.completed',1,payload::text,payload->>'time') ON CONFLICT DO NOTHING;
   envelope:=jsonb_build_object('eventId',payload->>'eventId','type','turn.completed','version',1,'time',payload->>'time','data',payload-ARRAY['eventId','type','version','time']);
   PERFORM feedback_emit_event(p_instance_id,envelope,delivery_key,delivery.webhook_destinations_json::jsonb);
@@ -283,6 +286,7 @@ DECLARE
   offset_value bigint; limit_value bigint; filters jsonb; page jsonb; cursor_data jsonb; cursor_text text;
   cohort text; feedback_cohort text; query_text text; delivery_counts record; vote_counts record; outbox_count bigint;
   rows_json jsonb; selected jsonb; last_row jsonb; filter_field text; filter_column text; existing_canonical jsonb; incoming_canonical jsonb;
+  terminal_native_turn_id text;
 BEGIN
   IF p_operation IS NULL OR p_operation <> ALL(ARRAY[
     'createResponse','getResponse','createDelivery','recordTurnDelivery','recordTurnTerminal',
@@ -429,9 +433,19 @@ BEGIN
     result:=feedback_delivery_result(to_jsonb(delivery));
   WHEN 'recordTurnTerminal' THEN
     attempt:=COALESCE(feedback_safe_integer(input->'dispatchAttempt'),0)::integer;
+    terminal_native_turn_id:=NULLIF(btrim(COALESCE(input->>'nativeTurnId','')),'');
     SELECT to_jsonb(t) INTO previous FROM turn_terminals t WHERE bot_app_id=input->>'botAppId' AND session_id=input->>'sessionId' AND turn_id=input->>'turnId' AND dispatch_attempt=attempt;
     IF previous IS NOT NULL AND previous->>'status'<>input->>'status' THEN RAISE EXCEPTION 'turn_terminal_status_conflict'; END IF;
-    INSERT INTO turn_terminals VALUES(input->>'botAppId',input->>'sessionId',input->>'turnId',attempt,input->>'status',COALESCE(input->>'completedAt',created_time),feedback_safe_integer(input->'durationMs'),NULLIF(input->'usage','null'::jsonb)::text,CASE WHEN input->>'completedAt' IS NULL THEN 1 ELSE 0 END) ON CONFLICT DO NOTHING;
+    INSERT INTO turn_terminals(bot_app_id,session_id,turn_id,dispatch_attempt,status,completed_at,duration_ms,usage_json,completed_at_estimated,native_turn_id)
+      VALUES(input->>'botAppId',input->>'sessionId',input->>'turnId',attempt,input->>'status',COALESCE(input->>'completedAt',created_time),feedback_safe_integer(input->'durationMs'),NULLIF(input->'usage','null'::jsonb)::text,CASE WHEN input->>'completedAt' IS NULL THEN 1 ELSE 0 END,terminal_native_turn_id) ON CONFLICT DO NOTHING;
+    IF terminal_native_turn_id IS NOT NULL THEN
+      IF previous IS NOT NULL THEN
+        UPDATE turn_terminals SET native_turn_id=COALESCE(NULLIF(btrim(COALESCE(native_turn_id,'')),''),terminal_native_turn_id)
+          WHERE bot_app_id=input->>'botAppId' AND session_id=input->>'sessionId' AND turn_id=input->>'turnId' AND dispatch_attempt=attempt AND NULLIF(btrim(COALESCE(native_turn_id,'')),'') IS NULL;
+      END IF;
+      UPDATE deliveries SET native_turn_id=COALESCE(NULLIF(btrim(COALESCE(native_turn_id,'')),''),terminal_native_turn_id)
+        WHERE bot_app_id=input->>'botAppId' AND session_id=input->>'sessionId' AND turn_id=input->>'turnId' AND COALESCE(dispatch_attempt,0)=attempt AND NULLIF(btrim(COALESCE(native_turn_id,'')),'') IS NULL;
+    END IF;
     FOR delivery_key IN SELECT delivery_id FROM deliveries WHERE bot_app_id=input->>'botAppId' AND session_id=input->>'sessionId' AND turn_id=input->>'turnId' AND COALESCE(dispatch_attempt,0)=attempt ORDER BY created_at,delivery_id LOOP
       result:=COALESCE(feedback_reconcile(p_instance_id,delivery_key),result);
     END LOOP;
