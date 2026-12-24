@@ -51,6 +51,7 @@ export async function sendSubstituteOwnerPlatform(
       ...(input.target.mode === 'thread' ? { replyInThread: true } : {}),
     },
     text: input.text,
+    personalPost: input.ownerPolicy.personal ? { signature: input.ownerPolicy.ownerSendSignature } : undefined,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     clientRequestId: input.clientRequestId,
     ...(input.signal ? { signal: input.signal } : {}),

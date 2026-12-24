@@ -1,3 +1,4 @@
+import { substituteOwnerMessage } from './substitute-owner-post.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
@@ -28,6 +29,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Signature, when configured, is applied by the caller before this boundary. */
   text: string;
+  personalPost?: { signature?: string };
   attachments?: readonly unknown[];
   clientRequestId: string;
   signal?: AbortSignal;
@@ -87,7 +89,7 @@ function providerFailure(code: string): OwnerPlatformSendOutcome {
   return { ok: false, code, providerAttempted: true };
 }
 
-/** Send one text message with a short-lived owner token. The Lark POST is the
+/** Send one message with a short-lived owner token. The Lark POST is the
  * point of no return: every result after it stays provider-attempted. Neither
  * grant variables nor provider response details are included in the outcome. */
 export async function sendOwnerTextViaPlatform(
@@ -143,17 +145,18 @@ export async function sendOwnerTextViaPlatform(
   const url = replying
     ? `${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId!)}/reply`
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
+  const message = input.personalPost
+    ? substituteOwnerMessage(input.text, input.personalPost.signature)
+    : { msg_type: 'text', content: JSON.stringify({ text: input.text }) };
   const body = replying
     ? {
-        msg_type: 'text',
-        content: JSON.stringify({ text: input.text }),
+        ...message,
         reply_in_thread: input.target.replyInThread === true,
         uuid,
       }
     : {
         receive_id: input.target.chatId,
-        msg_type: 'text',
-        content: JSON.stringify({ text: input.text }),
+        ...message,
         uuid,
       };
 

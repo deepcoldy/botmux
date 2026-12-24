@@ -80,7 +80,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       expect(effectHooks.providerRequestStarted).toHaveBeenCalledOnce();
       expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
       const body = deps.post.mock.calls[0][1] as { content: string };
-      expect(JSON.parse(body.content).text).toBe('answer\n\n本条消息由AI回答');
+      expect(JSON.parse(body.content).zh_cn.content.flat().map((n: { text: string }) => n.text.trim())).toEqual(['answer', '', '本条消息由AI回答']);
       expect(isPersonalSubstituteOwnerMessage('cli_target', 'oc_group', 'om_platform')).toBe(true);
 
       await sendSubstituteOwnerFinal({
@@ -90,7 +90,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
         platform: deps,
       });
       const secondBody = deps.post.mock.calls[1][1] as { content: string };
-      expect(JSON.parse(secondBody.content).text.match(/本条消息由AI回答/gu)).toHaveLength(1);
+      expect(secondBody.content.match(/本条消息由AI回答/gu)).toHaveLength(1);
     } finally {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });

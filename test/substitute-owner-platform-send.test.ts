@@ -48,7 +48,7 @@ function successPost() {
 }
 
 describe('substitute owner platform OpenAPI transport', () => {
-  it('requests only the on-demand scope and sends a deterministic 50-byte-uuid text message', async () => {
+  it('requests only the on-demand scope and sends a deterministic 50-byte-uuid post', async () => {
     const requestGrant = vi.fn(async () => grantResult());
     const post = successPost();
     const result = await sendSubstituteOwnerPlatform(input(), { requestGrant, post });
@@ -61,7 +61,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     const [url, body, options] = post.mock.calls[0];
     expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id');
     expect(body).toEqual({
-      receive_id: 'oc_group', msg_type: 'text', content: JSON.stringify({ text: 'signed answer' }),
+      receive_id: 'oc_group', msg_type: 'post', content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: 'signed answer' }]] } }),
       uuid: substituteOwnerPlatformUuid('stable-turn-request'),
     });
     expect(Buffer.byteLength(body.uuid)).toBe(50);
@@ -71,6 +71,42 @@ describe('substitute owner platform OpenAPI transport', () => {
       headers: { authorization: 'Bearer user-token-fixture' }, freshConnection: true,
     });
     expect(options.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('formats personal replies with a clickable signature, even after an unclosed fence', async () => {
+    const post = successPost();
+    const signature = '🤖 [Assistant](https://example.org/open) 回复';
+    await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: { ...OWNER_POLICY, ownerSendSignature: signature },
+      text: '- **重点**：看[说明](https://example.org/doc)\n```ts\n**literal**\n\n' + signature,
+    }), { requestGrant: async () => grantResult(), post });
+    const rows = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
+    expect(rows[0]).toEqual([
+      { tag: 'text', text: '• ' },
+      { tag: 'text', text: '重点', style: ['bold'] },
+      { tag: 'text', text: '：看' },
+      { tag: 'a', text: '说明', href: 'https://example.org/doc' },
+    ]);
+    expect(rows[1]).toEqual([{ tag: 'text', text: '**literal**' }]);
+    expect(rows.at(-1)).toContainEqual({ tag: 'a', text: 'Assistant', href: 'https://example.org/open' });
+  });
+
+  it('never emits active mentions, raw HTML or non-web links', async () => {
+    const post = successPost();
+    await sendSubstituteOwnerPlatform(input({
+      text: '<at user_id="all">all</at> [bad](javascript:alert(1)) [local](file:///secret) [mail](mailto:a@example.com)',
+    }), { requestGrant: async () => grantResult(), post });
+    const nodes = JSON.parse(post.mock.calls[0][1].content).zh_cn.content.flat();
+    expect(nodes.length).toBeGreaterThan(0);
+    expect(nodes.every((node: { tag: string }) => node.tag === 'text')).toBe(true);
+  });
+
+  it('selects text once before sending if formatting would inflate the payload', async () => {
+    const post = successPost();
+    const text = '**a** '.repeat(2500);
+    await sendSubstituteOwnerPlatform(input({ text }), { requestGrant: async () => grantResult(), post });
+    expect(post).toHaveBeenCalledOnce();
+    expect(post.mock.calls[0][1]).toMatchObject({ msg_type: 'text', content: JSON.stringify({ text }) });
   });
 
   it.each([
@@ -87,7 +123,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     const [url, body] = post.mock.calls[0];
     expect(url).toBe(`${origin}/open-apis/im/v1/messages/${encodeURIComponent('om_root/unsafe?')}/reply`);
     expect(body).toEqual({
-      msg_type: 'text', content: JSON.stringify({ text: 'signed answer' }),
+      msg_type: 'post', content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: 'signed answer' }]] } }),
       reply_in_thread: replyInThread, uuid: substituteOwnerPlatformUuid('中文 id 也通过确定性哈希'),
     });
     expect(body).not.toHaveProperty('receive_id');
