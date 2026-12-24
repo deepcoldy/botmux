@@ -203,7 +203,7 @@ function defaultFormState(): OnboardingFormState {
     appName: '',
     cliId: DEFAULT_CLI_OPTION.id,
     dirMode: 'fixed',
-    workingDir: '~',
+    workingDir: '',
     model: '',
     autoAvoidApproval: true,
   };
@@ -995,8 +995,7 @@ function OnboardingForm(props: {
     ? t('botOnboarding.dirPlaceholderCard')
     : t('botOnboarding.dirPlaceholderFixed');
   // 按名称首字母排序，方便在 20+ 个 CLI 里定位；排序用原始 label（缺失告警前缀不参与）。
-  const cliOptions = props.cliState.options
-    .filter(option => option.id !== 'tmates' || (props.platform === 'lark' && props.form.connection !== 'local'))
+  const cliOptions = [...props.cliState.options]
     .sort((a, b) => a.label.localeCompare(b.label, 'en', { sensitivity: 'base' }))
     .map(option => ({
       value: option.id,
@@ -1929,13 +1928,6 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
     setCliRecheckSeq(0);
     setForm(current => syncModelForCli(current, cliId, cliState));
   }, [cliState]);
-
-  // Switching transports must not leave a hidden, Lark-only launch selected.
-  useEffect(() => {
-    if (form.cliId !== 'tmates' || (platform === 'lark' && form.connection !== 'local')) return;
-    const options = cliState.options.filter(option => option.id !== 'tmates');
-    handleCliChange(selectDefaultOnboardingCliId(DEFAULT_CLI_OPTION.id, options));
-  }, [platform, form.connection, form.cliId, cliState.options, handleCliChange]);
 
   const handleRecheckCli = useCallback(() => {
     setCliRecheckSeq(seq => seq + 1);

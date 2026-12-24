@@ -92,6 +92,22 @@ export function updateClaudeStateFile(
   }
 }
 
+/** Read the user's existing negative decision without changing the state file.
+ * Missing/unreadable state is not treated as a denial: first-run auto-confirm
+ * retains its legacy behaviour, while an explicit false always fails closed. */
+export function hasExplicitClaudeFolderTrustDenial(
+  workingDir: string,
+  stateJsonPath = join(homedir(), '.claude.json'),
+): boolean {
+  try {
+    const canonical = realpathSync(workingDir);
+    const state = JSON.parse(readFileSync(stateJsonPath, 'utf8')) as ClaudeState;
+    return state?.projects?.[canonical]?.hasTrustDialogAccepted === false;
+  } catch {
+    return false;
+  }
+}
+
 /** Only add a missing project decision. Claude identifies projects by real cwd. */
 export function ensureClaudeFolderTrust(workingDir: string, stateJsonPath = join(homedir(), '.claude.json')): 'locked' | void {
   let canonical: string;

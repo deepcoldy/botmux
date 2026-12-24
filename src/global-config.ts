@@ -15,6 +15,8 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from './core/personal-substitute-config.js';
 export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
+import { normalizeOwnerReadDelegationConfig, type OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
+export type { OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
@@ -595,6 +597,8 @@ export interface GlobalConfig {
   scheduleTimeZone?: string;
   /** Machine-wide cross-bot schedule delegation policy. */
   scheduleDelegation?: ScheduleDelegationGlobalConfig;
+  /** Owner-authorized read-only delegation for allowlisted collaborating Super-Agent workers. */
+  ownerReadDelegation?: OwnerReadDelegationGlobalConfig;
   /** Session environment overlay for every bot's sessions, applied after the
    *  inherited baseline and before each bot's own layer (core/session-env.ts).
    *  Managed from Dashboard「设置 → 会话环境变量」. Values may be credentials. */
@@ -1623,6 +1627,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   }
   const scheduleDelegation = readScheduleDelegation(raw.scheduleDelegation);
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
+  const ownerReadDelegation = normalizeOwnerReadDelegationConfig(raw.ownerReadDelegation);
+  if (ownerReadDelegation) out.ownerReadDelegation = ownerReadDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
   // Top-level bot-to-bot serial queue switch (default ON when absent). Keep an

@@ -225,6 +225,9 @@ export interface BridgePendingTurn {
    *  local turns so emit can fetch the user-typed content from the source
    *  jsonl alongside the assistant uuids. Lark turns don't need it because
    *  the user content is already known on the daemon side. */
+  /** Opening user record UUID from the Claude transcript (additive metadata
+   *  for observability; unlike `userUuid`, set on regular Lark turns too). */
+  nativeTurnId?: string;
   userUuid?: string;
   /** A late text block after an empty terminal still belongs to the same
    * native local input; reuse its captured reply address. */
@@ -3451,6 +3454,7 @@ export class BridgeTurnQueue {
       // sessions capture it daemon-side via terminal_turn_started).
       replyContextTurnId: this.lastLocalTurnId,
       userUuid: uuid,
+      nativeTurnId: uuid,
       assistantUuids: [],
       sourceJsonlPath,
       markTimeMs: eventTimeMs,
@@ -3635,6 +3639,7 @@ export class BridgeTurnQueue {
       if (typeof ev.uuid === 'string' && ev.uuid) {
         const live = this.recordChainUuid(next, ev.uuid, ev);
         live.startUuid = ev.uuid;
+        if (!next.nativeTurnId) next.nativeTurnId = ev.uuid;
       }
     }
     this.lastLarkTurnId = next.turnId;
@@ -3793,6 +3798,7 @@ export class BridgeTurnQueue {
     if (consumedNext && next) {
       next.fullContentMatch = fullContentMatch;
       next.exactContentMatch = exactContentMatch;
+      if (!next.nativeTurnId && uuid) next.nativeTurnId = uuid;
       const live = this.recordChainUuid(next, uuid, ev);
       live.startUuid = uuid;
       this.resolveResidueConflictFor(next);
@@ -3820,6 +3826,7 @@ export class BridgeTurnQueue {
         ...(directSubmitLive ? { directSubmitLive: true } : {}),
         precedingLarkTurnId: this.lastLarkTurnId,
         userUuid: uuid,
+        nativeTurnId: uuid,
         assistantUuids: [],
         sourceJsonlPath,
         markTimeMs: eventTimeMs,

@@ -5551,6 +5551,51 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
 
+  it.each([true, null] as const)(
+    'rechecks routing after bot edit-auth resolves %s even when the subscription rebinds mid-await',
+    async authResult => {
+      const fileToken = `doc-auth-rebind-${String(authResult)}-${Date.now()}`;
+      const sub = docSub(fileToken);
+      const oldDs = seedThreadSession(sub.sessionAnchor, 'auth rebind old');
+      const oldSend = vi.fn();
+      oldDs.worker = { killed: false, send: oldSend } as any;
+      bindSubToSession(sub, oldDs);
+
+      const docCommentMod = await import('../src/im/lark/doc-comment.js');
+      let resolveAuth!: (value: boolean | null) => void;
+      const authGate = new Promise<boolean | null>(resolve => { resolveAuth = resolve; });
+      const authSpy = vi.spyOn(docCommentMod, 'canBotEditDoc').mockReturnValue(authGate);
+
+      const suffix = `authrebind-${String(authResult)}`;
+      const turnId = `reply-${suffix}`;
+      const delivery = handleDocComment({ ...docCtx(sub, suffix), authorOpenId: OWNER, mentionsSelf: true });
+      try {
+        await vi.waitFor(() => expect(authSpy).toHaveBeenCalled());
+
+        // Rebind the subscription to a fresh session while the auth probe is in flight.
+        const newDs = seedThreadSession(`om_auth_rebound_${fileToken}`, 'auth rebind new');
+        const newSend = vi.fn();
+        newDs.worker = { killed: false, send: newSend } as any;
+        bindSubToSession(sub, newDs);
+
+        resolveAuth(authResult);
+
+        await expect(delivery).resolves.toBe(true);
+        // The stale session must not have persisted this turn's CLI input before the
+        // rebound route was detected (the routing/subscription re-check must run
+        // unconditionally after the auth await, not only on authoritative false).
+        expect(oldDs.session.lastCliInputTurnId).not.toBe(turnId);
+        expect(oldDs.session.lastUserPrompt).toBeUndefined();
+        expect(oldSend).not.toHaveBeenCalled();
+        // The retried turn is delivered on the new session.
+        await vi.waitFor(() => expect(newSend).toHaveBeenCalled());
+      } finally {
+        authSpy.mockRestore();
+        removeDocSubscription(config.session.dataDir, APP, fileToken);
+      }
+    },
+  );
+
   it('keeps a live-worker comment accepted when post-send projection fails', async () => {
     const fileToken = `doc-live-projection-${Date.now()}`;
     const sub = docSub(fileToken);

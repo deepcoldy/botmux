@@ -40,6 +40,28 @@ describe('decideSubmitConfirmationAction', () => {
     }
   });
 
+  it('preserves a rebuilt transcript floor through deferred settlement and native notify', async () => {
+    vi.useFakeTimers();
+    const h = workerSubmitHarness();
+    const notify = vi.fn();
+    h.scope.codexBridgeNotifyCliSessionId = notify;
+    h.recheck.mockResolvedValue({ submitted: true, cliSessionId: 'sid', transcriptFloorOffset: 4321,
+      transcriptFloorPath: '/v2/session.v2.jsonl', transcriptFloorFileIdentity: '7:9' });
+    try {
+      await h.flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.settlements[0]).toMatchObject({
+        action: { kind: 'suppress-confirmed' }, cliSessionId: 'sid', transcriptFloorOffset: 4321,
+        transcriptFloorPath: '/v2/session.v2.jsonl', transcriptFloorFileIdentity: '7:9',
+      });
+      expect(notify).toHaveBeenCalledWith('sid', expect.objectContaining({ transcriptFloorOffset: 4321,
+        transcriptFloorPath: '/v2/session.v2.jsonl', transcriptFloorFileIdentity: '7:9' }));
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('skips a late worker adapter recheck once the exact structured head has already expired', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);

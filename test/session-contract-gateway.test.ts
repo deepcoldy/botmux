@@ -1003,7 +1003,12 @@ describe('contract gateway and real worker boundaries', () => {
       const request = restart(ds, { source: 'slash', notify: vi.fn() });
       expect(request).toMatchObject({ joined: false }); expect(request.startFailure).toBeUndefined();
       expect(scope.destroyLivePaneBeforeRestart).toHaveBeenCalledWith(ds);
-      expect(scope.forkWorker).toHaveBeenCalledWith(ds, '', expect.objectContaining({ restartAttemptId: request.attemptId }));
+      expect(scope.forkWorker).toHaveBeenCalledWith(
+        ds,
+        '',
+        expect.objectContaining({ restartAttemptId: request.attemptId }),
+        expect.objectContaining({ onAdmission: expect.any(Function) }),
+      );
       expect(controller.operation()).toMatchObject({ operationId: request.attemptId, kind: 'restart', phase: 'applying' });
       expect(controller.allowsInput()).toBe(false);
     } finally { scope.restartCoordinator.reset(); }

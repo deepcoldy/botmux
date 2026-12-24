@@ -37,6 +37,9 @@ export interface PendingCliInput {
    * receives `content`. */
   logicalContent?: string;
   turnId?: string;
+  /** Original logical turn ID preserved across Antigravity Eligibility Check
+   *  recovery retries so per-turn restart caps hold across fresh turn IDs. */
+  eligibilityRecoveryOriginTurnId?: string;
   structuredSourceTurnIds?: string[];
   replyTurnId?: string;
   dispatchAttempt?: number;
@@ -52,6 +55,7 @@ export interface PendingCliInput {
   /** Explicit positive steer authorization copied from the daemon ledger entry
    * (plain-human-interactive turns only). Missing/false ⇒ forced serial. */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
   /** Explicit Remote Runner in-turn steer authorization. */
   activeTurnSteer?: true;
   /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
@@ -583,7 +587,7 @@ function isTransparentBoardHint(item: PendingCliInput): boolean {
   return item.trustedCaller === undefined
     && !!item.turnId && parseHintTurnId(item.turnId) !== null
     && !item.queueAfterActiveTurn && !item.foreignBotInput
-    && !item.activeTurnSteer && !item.codexAppSteerable && !item.steerSenderOpenId
+    && !item.activeTurnSteer && !item.codexAppSteerable && !item.codexAppReceiveSteer && !item.steerSenderOpenId
     && !item.steeredBotInput
     && !item.turnCallerOpenId && !item.scheduledRun && !item.traexAutoModelPreflightDone
     // Per-turn credential snapshots make order semantically visible: an older

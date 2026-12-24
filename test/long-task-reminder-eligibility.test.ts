@@ -20,7 +20,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getBotClient: () => ({ im: { v1: { message: { create: vi.fn() } } } }),
   getAllBots: () => [], loadBotConfigs: () => [], formatLarkError: String,
 }));
-vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: false }) }));
+vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: false }), groupContextReadState: () => ({ policy: 'normal' }) }));
 vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: vi.fn() }));
 
 import { canSendLongTaskReminder } from '../src/core/long-task-reminder-eligibility.js';

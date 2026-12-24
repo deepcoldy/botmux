@@ -503,6 +503,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `codexAuthSync` | Codex 登录策略：`shared`（默认）沿用全局登录；`isolated` 始终用这个 bot 自己的 `CODEX_HOME`，不读也不复制全局凭证 |
 | `triggerUserAuth` | 默认关闭。开启后，会话里的 `lark-cli` 等工具以「发这条消息的人」自己的授权调用；没授权的人会收到授权链接 |
 | `larkToolBinding` | 默认开启：会话里的 `lark-cli` 默认用当前 bot 的应用身份调用，可用 `--as user`、`--profile` 切换。设 `false` 完全不注入 bot 凭据 |
+| `docCommentEditPolicy` | 文档评论里 `@bot` 时谁可直接修改文档正文：`owner`（默认，仅主人）、`allowed-users`（允许名单成员）、`doc-editors`（核验具备文档编辑权限的评论人）、`always`（始终允许）。即时生效 |
+| `docCommentNotifyOwner` | 默认开启：非 bot owner 在云文档评论里 `@bot` 时先私信通知 owner（通知失败则拒答）。设 `false` 关闭通知，直接回复。即时生效 |
 
 > ZMX 后端没法执行文件沙盒，开着沙盒的配置组合会直接拒绝启动，见 [ZMX 后端](/zmx)。
 
@@ -642,11 +644,13 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
 | `replyFooterConsole` | 开 | 页脚的平台控制台入口；仅远程访问开启、绑定中心平台且品牌签名显示时出现，关闭不影响远程访问终端能力 |
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
-| `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
+| `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示（或与 `costDisplay` / `replyFooterTokens` / `replyFooterTemplate` 配合） |
+| `replyFooterTokens` | 关 | 在回复页脚展示会话累计 Token 消耗（`累计 ↑… ↓…`）与缓存命中率（`缓存命中 …%`）；独立于 `usageDisplay`，不泄露上下文占用或账号额度，仍受 `replyFooterEnabled` / `replyFooterUsage` 约束 |
+| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
-| `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
+| `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，会话名或短会话 ID（开启 `replyFooterSession` 时）排在最前，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |
 
 - 关掉总开关不会清空各项设置，重新打开后恢复原样。所有块都关了或没内容时，整个页脚和分隔线都会省略。

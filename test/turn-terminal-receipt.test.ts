@@ -110,6 +110,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 import {
   initWorkerPool,
   __testOnly_setupWorkerHandlers,
+  __testOnly_resetOrdinaryImDeliveries,
   __testOnly_setSuspendBackingVerifier,
   recordTurnExplicitMention,
   ensureOrdinaryTurnRecoveryAttached,
@@ -250,6 +251,9 @@ const sessionReplyMock = vi.fn(async () => 'om_terminal_receipt');
 
 describe('independent turn terminal receipt', () => {
   beforeEach(() => {
+    __testOnly_resetOrdinaryImDeliveries();
+    rmSync(dataDir, { recursive: true, force: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     terminalPersistGate = undefined;
     readOrigin.mockReset();
     readEvidence.mockReset();

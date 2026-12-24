@@ -22,17 +22,10 @@ export interface SessionCloseBusyEvidence {
   queuedCardCommand?: boolean;
 }
 
-/** The native busy-card dialog and the backend fallback confirmation card both
- *  count as confirmation. The reply-menu marker preserves its existing flow. */
+/** The native busy-card dialog and the existing reply-menu confirmation both
+ *  count as confirmation. */
 export function closeBusyAlreadyConfirmed(value: Record<string, unknown> | undefined): boolean {
   return value?.confirm_busy === '1' || value?.menu_reply_card === '1';
-}
-
-/** Cancellation deliberately remains a `close` action: durable-primary can then
- *  apply the same session binding, operator gate, and owner-routed FIFO before
- *  turning it into a no-op that restores the live streaming card. */
-export function busyCloseCancelRequested(value: Record<string, unknown> | undefined): boolean {
-  return value?.busy_close_cancel === '1';
 }
 
 function hasDaemonBufferedInput(ds: DaemonSession): boolean {

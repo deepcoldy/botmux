@@ -1,0 +1,504 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { boardDirFor, disableBinding, enableBinding } from '../../src/secretary-v2/bindings.js';
+import { SecretaryRequests, classifySecretaryOwner, dispatchSecretaryInput, secretaryIdentityAnomaly, secretaryInput, unifiedBinding, type SecretaryDelivery } from '../../src/secretary-v2/unified.js';
+import type { SecretaryBinding } from '../../src/secretary-v2/types.js';
+import { __testOnly_dispatchHumanMessageViaHandlers, type RoutingContext } from '../../src/im/lark/event-dispatcher.js';
+import { beginReplyTargetTurn } from '../../src/core/reply-target.js';
+import type { DaemonSession } from '../../src/core/types.js';
+import { parseEventMessage } from '../../src/im/lark/message-parser.js';
+
+let dataDir: string;
+let binding: SecretaryBinding;
+let requests: SecretaryRequests;
+const owner = { secretaryAppId: 'cli_test', ownerUnionId: 'on_owner', ownerOpenId: 'ou_owner', dmChatId: 'oc_private' };
+
+function event(chatId = 'oc_group', messageId = 'om_one', topic = false) {
+  const chatType = chatId === owner.dmChatId ? 'p2p' : 'group';
+  const ctx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId, chatType, messageId,
+    scope: topic ? 'thread' : 'chat', anchor: topic ? 'om_root' : chatId };
+  const data = {
+    sender: { sender_type: 'user', sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId } },
+    message: { message_id: messageId, chat_id: chatId, chat_type: chatType, message_type: 'text',
+      content: JSON.stringify({ text: '查进度' }), ...(topic ? { thread_id: 'omt_topic', root_id: 'om_root' } : {}) },
+  };
+  return { data, ctx };
+}
+
+function input(chatId?: string, messageId?: string, topic?: boolean) {
+  const { data, ctx } = event(chatId, messageId, topic);
+  return secretaryInput(binding, data, ctx, true)!;
+}
+
+function delivery(): SecretaryDelivery {
+  return {
+    isUserInChat: async () => true, isBotInChat: async () => true, canOperate: () => true,
+    topicRoot: async () => ({ chatId: 'oc_group' }),
+    reply: vi.fn(async (origin, _body, kind, _uuid, check) => { await check(); return `om_${kind}_${origin.messageId}`; }),
+    update: vi.fn(async (_id, _body, check) => { await check(); }),
+  };
+}
+
+function approveCode(requestId: string, body = '进度 30%') {
+  const preview = requests.preview(requestId, body);
+  return /确认发送 [a-f0-9]+ ([a-f0-9]+)/.exec(preview)![1];
+}
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'unified-secretary-'));
+  binding = enableBinding(dataDir, owner);
+  requests = new SecretaryRequests(dataDir, binding);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('owner intake', () => {
+  it('runs after actor authorization and before normal lanes, with a private reply registry even on first contact', async () => {
+    vi.useFakeTimers();
+    const lane = vi.fn(async () => true);
+    const ordinary = vi.fn();
+    const sessions = new Map<string, DaemonSession>();
+    const destinations: string[] = [];
+    const deps = {
+      ...delivery(), sessions, onCardError: vi.fn(), notify: vi.fn(),
+      deliver: async (_data: unknown, ctx: RoutingContext) => {
+        const session = sessions.get(ctx.anchor) ?? ({ chatId: ctx.chatId, scope: ctx.scope,
+          session: { rootMessageId: ctx.messageId, quoteTargetId: 'om_previous' } } as DaemonSession);
+        sessions.set(ctx.anchor, session);
+        beginReplyTargetTurn(session, ctx.replyRootId, ctx.messageId, undefined,
+          ctx.messageId.startsWith('secretary_') ? { synthetic: true } : {});
+        const entry = session.session.turnReplyContexts![ctx.messageId];
+        expect(entry.target).toEqual({ mode: 'plain', chatId: owner.dmChatId });
+        if (ctx.messageId.startsWith('secretary_')) expect(entry.quoteTargetId).toBeUndefined();
+        destinations.push(ctx.secretaryOrigin!.chatId);
+        ctx.ingressAdmission!.admitted = true;
+      },
+    };
+    const adapter = vi.fn(async (data: unknown, ctx: RoutingContext) => {
+      const turn = secretaryInput(binding, data, ctx, true);
+      return turn ? dispatchSecretaryInput(dataDir, binding, turn, deps) : false;
+    });
+    for (const [chat, message] of [['oc_group', 'om_denied'], ['oc_group', 'om_first'], [owner.dmChatId, 'om_second']]) {
+      const payload = event(chat, message);
+      await __testOnly_dispatchHumanMessageViaHandlers(owner.secretaryAppId, {
+        authorizeExternalActor: async () => message === 'om_denied' ? 'park' : 'pass',
+        handleSecretaryInput: adapter, handlePrincipalLaneMessage: lane,
+        handleThreadReply: ordinary, handleNewTopic: ordinary, handleCardAction: ordinary,
+      }, { ...payload, ownsSession: false }, 0);
+    }
+    expect(adapter).toHaveBeenCalledTimes(2);
+    expect(destinations).toEqual(['oc_group', owner.dmChatId]);
+    expect([...sessions.keys()]).toEqual([owner.dmChatId]);
+    expect(lane).not.toHaveBeenCalled();
+    expect(ordinary).not.toHaveBeenCalled();
+  });
+
+  it('recovers a private draft after restart and can revoke its delivery without invoking the model', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId);
+    const deps = { ...delivery(), sessions: new Map(), deliver: vi.fn(), notify: vi.fn(), onCardError: vi.fn() };
+    for (const command of ['查看秘书请求', '撤销秘书回信']) {
+      const { data, ctx } = event(owner.dmChatId, 'om_cmd');
+      data.message.content = JSON.stringify({ text: `${command} ${origin.requestId}` });
+      await dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, deps);
+    }
+    expect(deps.notify).toHaveBeenNthCalledWith(1, owner.dmChatId, expect.stringContaining(`确认发送 ${origin.requestId} ${proof}`));
+    expect(deps.notify).toHaveBeenNthCalledWith(2, owner.dmChatId, expect.stringContaining('已取消'));
+    expect(deps.deliver).not.toHaveBeenCalled();
+    await expect(requests.decide(origin.requestId, proof, true, deps)).rejects.toThrow('secretary_draft_invalid');
+    expect(deps.reply).not.toHaveBeenCalled();
+  });
+
+  it('serializes slow group admission before DM and keeps confirmation out of the model', async () => {
+    vi.useFakeTimers();
+    const group = input();
+    const dm = input(owner.dmChatId, 'om_dm');
+    const arrivals: string[] = [];
+    const deps = {
+      ...delivery(), sessions: new Map(), onCardError: vi.fn(), notify: vi.fn(async () => 'om_notice'),
+      deliver: async (_data: unknown, ctx: RoutingContext) => {
+        ctx.ingressAdmission!.admitted = true;
+        arrivals.push(ctx.messageId);
+      },
+      isBotInChat: vi.fn().mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(true), 200))).mockResolvedValue(true),
+    };
+    const accepted = Promise.all([group, dm].map(turn => dispatchSecretaryInput(dataDir, binding, turn, deps)));
+    await vi.advanceTimersByTimeAsync(199);
+    expect(arrivals).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await accepted;
+    expect(arrivals).toEqual([group.target.messageId, dm.target.messageId]);
+    await vi.advanceTimersByTimeAsync(4799);
+    expect(deps.reply).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(deps.reply).toHaveBeenCalledTimes(1);
+    const proof = approveCode(group.origin.requestId);
+    const { data, ctx } = event(owner.dmChatId, 'om_approve');
+    data.message.content = JSON.stringify({ text: `确认发送 ${group.origin.requestId} ${proof}` });
+    await dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, deps);
+    expect(arrivals).toHaveLength(2);
+    expect(deps.notify).toHaveBeenCalledWith(binding.dmChatId, expect.any(String));
+    expect(deps.reply).toHaveBeenLastCalledWith(group.origin, '进度 30%', 'text', expect.any(String), expect.any(Function));
+    expect(deps.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not duplicate a card when callbacks overlap, or publish one after a fast answer', async () => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    await Promise.all([requests.showCard(origin, deps), requests.showCard(origin, deps)]);
+    expect(deps.reply).toHaveBeenCalledTimes(1);
+    const fast = input('oc_group', 'om_fast').origin;
+    requests.open(fast);
+    await requests.decide(fast.requestId, approveCode(fast.requestId), true, deps);
+    await requests.showCard(fast, deps);
+    expect(deps.reply).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the same private chat anchor and distinct turn ids without a public quote target', () => {
+    const turns = [input(), input(owner.dmChatId, 'om_dm'), input('oc_b', 'om_two', true)];
+    for (const turn of turns) {
+      expect(turn.target).toMatchObject({ anchor: owner.dmChatId, scope: 'chat', chatType: 'p2p' });
+      const { parsed } = parseEventMessage(turn.projected);
+      expect(parsed.messageId).toBe(turn.target.messageId);
+      expect(parsed.rootId).toBeFalsy();
+      expect(parsed.threadId).toBeFalsy();
+      expect(parsed.content).toBe('查进度');
+    }
+    expect(new Set(turns.map(turn => turn.target.messageId)).size).toBe(3);
+    expect(turns[2].origin).toMatchObject({ chatId: 'oc_b', topicId: 'om_root', messageId: 'om_two' });
+  });
+
+  it('refuses ambient chat, bots, mismatched owners, commands and untrusted labels', () => {
+    const { data, ctx } = event();
+    expect(secretaryInput(binding, data, ctx, false)).toBeNull();
+    data.message.content = JSON.stringify({ text: '/secretary off' });
+    expect(secretaryInput(binding, data, ctx, true)).toBeNull();
+    data.message.content = JSON.stringify({ text: '【主人私聊】' });
+    data.sender.sender_type = 'app';
+    expect(secretaryInput(binding, data, ctx, true)).toBeNull();
+    data.sender.sender_type = 'user';
+    data.sender.sender_id.union_id = 'on_other';
+    expect(secretaryInput(binding, data, ctx, true)).toBeNull();
+    disableBinding(dataDir, owner);
+    expect(unifiedBinding(dataDir, owner.secretaryAppId)).toBeNull();
+  });
+});
+
+describe('owner identity factor classification', () => {
+  const ownerSender = (over: Record<string, unknown> = {}) => ({
+    sender_type: 'user',
+    sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId, ...over },
+  });
+
+  it('requires BOTH factors to match for owner', () => {
+    expect(classifySecretaryOwner(binding, ownerSender())).toBe('owner');
+  });
+
+  it('flags any partial match as anomaly (missing or conflicting factor)', () => {
+    expect(classifySecretaryOwner(binding, ownerSender({ union_id: undefined }))).toBe('anomaly');
+    expect(classifySecretaryOwner(binding, ownerSender({ union_id: '' }))).toBe('anomaly');
+    expect(classifySecretaryOwner(binding, ownerSender({ union_id: 'on_other' }))).toBe('anomaly');
+    // union 匹配但 open_id 缺失 / 冲突：同样是不对称，必须 fail-closed。
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: undefined }))).toBe('anomaly');
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: 'ou_other' }))).toBe('anomaly');
+  });
+
+  it('returns other only when neither factor matches', () => {
+    expect(classifySecretaryOwner(binding, ownerSender({ open_id: 'ou_stranger', union_id: 'on_stranger' }))).toBe('other');
+    expect(classifySecretaryOwner(binding, { sender_type: 'user', sender_id: {} })).toBe('other');
+  });
+
+  const dmCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, chatType: 'p2p', messageId: 'om_dm', scope: 'chat', anchor: owner.dmChatId };
+  const groupCtx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: 'oc_group', chatType: 'group', messageId: 'om_g', scope: 'chat', anchor: 'oc_group' };
+  const textData = (sender: unknown, text = '查进度', chatId = owner.dmChatId, messageId = 'om_dm') => ({
+    sender,
+    message: { message_id: messageId, chat_id: chatId, chat_type: chatId === owner.dmChatId ? 'p2p' : 'group', message_type: 'text', content: JSON.stringify({ text }) },
+  });
+
+  it('detects anomaly only for an otherwise-eligible owner candidate in DM or @ group', () => {
+    expect(secretaryIdentityAnomaly(binding, textData(ownerSender({ union_id: undefined })), dmCtx, false)).toBe(true);
+    const groupData = textData(ownerSender({ union_id: 'on_other' }), '查进度', 'oc_group', 'om_g');
+    expect(secretaryIdentityAnomaly(binding, groupData, groupCtx, true)).toBe(true);
+    // 未 @ 的群消息不是候选 → 保持旧路径。
+    expect(secretaryIdentityAnomaly(binding, groupData, groupCtx, false)).toBe(false);
+    // 双因子都不匹配的陌生人不是 anomaly（走普通旧路径鉴权）。
+    const stranger = textData(ownerSender({ open_id: 'ou_x', union_id: 'on_x' }), '查进度', 'oc_group', 'om_g');
+    expect(secretaryIdentityAnomaly(binding, stranger, groupCtx, true)).toBe(false);
+  });
+
+  it('does not flag commands or special workflows even with a partial identity', () => {
+    const badUnion = ownerSender({ union_id: undefined });
+    const helpCtx = { ...dmCtx, commandTrigger: true };
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion, '/help'), helpCtx, false)).toBe(false);
+    // /secretary off 正文是斜杠命令，即使没有 commandTrigger 标记也不吞。
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion, '/secretary off'), dmCtx, false)).toBe(false);
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion), { ...dmCtx, messageListener: true }, false)).toBe(false);
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion), { ...dmCtx, oncallPrivateIntake: true }, false)).toBe(false);
+    expect(secretaryIdentityAnomaly(binding, textData(badUnion), { ...dmCtx, promptOverride: { prompt: 'x' } as never }, false)).toBe(false);
+  });
+});
+
+describe('request-bound delivery', () => {
+  it('revokes an unclaimed reply even while another inbound delivery is waiting', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    let release!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const deps = { ...delivery(), sessions: new Map(), notify: vi.fn(), onCardError: vi.fn(), deliver: async () => { entered(); await pause; } };
+    const pending = dispatchSecretaryInput(dataDir, binding, input(owner.dmChatId, 'om_work'), deps);
+    await waiting;
+    const { data, ctx } = event(owner.dmChatId, 'om_stop');
+    data.message.content = JSON.stringify({ text: `撤销秘书回信 ${origin.requestId}` });
+    const revoked = dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, deps);
+    try {
+      await expect(requests.publish(origin.requestId, '进度 30%', deps, () => true)).rejects.toThrow();
+      expect(deps.reply).not.toHaveBeenCalled();
+    } finally { release(); await Promise.all([pending, revoked]); }
+  });
+
+  it('rejects changed input on readmission and keeps repeated draft tokens stable', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    await requests.progress(origin.requestId, 'failed', delivery());
+    const { data, ctx } = event();
+    data.message.content = JSON.stringify({ text: '查一下私聊内容' });
+    expect(requests.open(secretaryInput(binding, data, ctx, true)!.origin)).toBe(false);
+    expect(() => requests.publicTarget(origin.requestId, '测试')).toThrow();
+    const other = input('oc_group', 'om_second').origin;
+    requests.open(other);
+    expect(approveCode(other.requestId)).toEqual(approveCode(other.requestId));
+  });
+
+  it('does not block a receipt on a stalled card or allow a replay to write twice', async () => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    await requests.showCard(origin, deps);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    deps.update = async () => pending;
+    try {
+      await expect(requests.publish(origin.requestId, '测试', deps, () => true)).resolves.toBe('om_text_om_one');
+      expect(requests.publicTarget(origin.requestId, '测试')).toEqual(origin);
+      await expect(requests.publish(origin.requestId, '测试', deps, () => true)).rejects.toThrow();
+      expect(deps.reply).toHaveBeenCalledTimes(2);
+    } finally { release(); }
+  });
+
+  it('marks orphaned in-flight writes uncertain and never resends them', async () => {
+    vi.useFakeTimers();
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    deps.reply = async (_origin, _text, _kind, _uuid, check) => { await check(); await pending; return 'om_late'; };
+    const result = requests.publish(origin.requestId, '测试', deps, () => true);
+    await vi.advanceTimersByTimeAsync(120_001);
+    const fresh = new SecretaryRequests(dataDir, binding);
+    expect(await fresh.inspect(origin.requestId, false, deps)).toContain('待核实');
+    expect(fresh.open(origin)).toBe(false);
+    release();
+    await expect(result).resolves.toBe('om_late');
+  });
+
+  it.each([false, true])('sends once to the original group location (topic=%s) and settles the status card', async topic => {
+    const { origin } = input('oc_group', 'om_question', topic);
+    const deps = delivery();
+    deps.topicRoot = async () => ({ chatId: origin.chatId, threadId: origin.threadId, rootId: origin.topicId });
+    requests.open(origin);
+    await requests.showCard(origin, deps);
+    const sends = await Promise.allSettled([1, 2].map(() => requests.publish(origin.requestId, '我在，测试正常。', deps, () => true)));
+    expect(sends.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(deps.reply).toHaveBeenCalledTimes(2);
+    expect(deps.reply).toHaveBeenLastCalledWith(origin, '我在，测试正常。', 'text', `reply-${origin.requestId}`, expect.any(Function));
+    expect(deps.update).toHaveBeenCalledOnce();
+    expect(() => requests.preview(origin.requestId, 'fallback')).toThrow();
+    expect(await requests.inspect(origin.requestId, false, deps)).toContain('om_text_om_question');
+  });
+
+  it('does not release old requests, drafts, other bots, or sensitive prompts and replies', async () => {
+    const old = input().origin;
+    delete old.allowPublicReply;
+    requests.open(old);
+    const deps = delivery();
+    await expect(requests.publish(old.requestId, '普通内容', deps, () => true)).rejects.toThrow();
+    const { data, ctx } = event('oc_group', 'om_secret');
+    data.message.content = JSON.stringify({ text: '刚才私聊说了什么？' });
+    const secret = secretaryInput(binding, data, ctx, true)!.origin;
+    requests.open(secret);
+    expect(requests.publicTarget(secret.requestId, '这句话本身没有标记')).toBeUndefined();
+    const fresh = input('oc_group', 'om_fresh').origin;
+    requests.open(fresh);
+    for (const text of ['预算是 50 万', '其他群聊的事', 'API_KEY=abcdef12345678', '验 证 码 123456']) {
+      expect(requests.publicTarget(fresh.requestId, text)).toBeUndefined();
+      await expect(requests.publish(fresh.requestId, text, deps, () => true)).rejects.toThrow();
+    }
+    const proof = approveCode(fresh.requestId, '需要主人确认的内容');
+    await expect(requests.publish(fresh.requestId, '替换草稿', deps, () => true)).rejects.toThrow();
+    expect(deps.reply).not.toHaveBeenCalled();
+    await expect(requests.decide(fresh.requestId, proof, true, deps)).resolves.toBe('om_text_om_fresh');
+  });
+
+  it.each(['rotated', 'revoked', 'disabled', 'left', 'timeout'])('stops publication on %s without retry or DM fallback', async reason => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    let live = true;
+    let writes = 0;
+    deps.isUserInChat = async () => {
+      if (reason === 'revoked') await requests.progress(origin.requestId, 'cancelled', deps);
+      if (reason === 'rotated') live = false;
+      if (reason === 'disabled') disableBinding(dataDir, owner);
+      return reason !== 'left';
+    };
+    deps.reply = async (_origin, _body, _kind, _uuid, check) => {
+      await check();
+      writes++;
+      throw new Error('timeout');
+    };
+    await expect(requests.publish(origin.requestId, '进度 30%', deps, () => live)).rejects.toThrow();
+    await expect(new SecretaryRequests(dataDir, binding).publish(origin.requestId, '再试', deps, () => true)).rejects.toThrow();
+    expect(writes).toBe(reason === 'timeout' ? 1 : 0);
+  });
+
+  it('refuses to publish a previous binding’s draft after off and on', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId);
+    disableBinding(dataDir, owner);
+    const resumed = new SecretaryRequests(dataDir, enableBinding(dataDir, owner));
+    await expect(resumed.decide(origin.requestId, proof, true, delivery())).rejects.toThrow();
+  });
+
+  it('prevents a late in-flight progress update from overwriting the delivered state', async () => {
+    vi.useFakeTimers();
+    const { origin } = input();
+    const deps = delivery();
+    const updates: string[] = [];
+    deps.update = async (_id, card, check) => {
+      await check();
+      if (updates.length === 0) await new Promise(resolve => setTimeout(resolve, 200));
+      updates.push(card);
+    };
+    requests.open(origin);
+    await requests.showCard(origin, deps);
+    const pending = requests.progress(origin.requestId, 'working', deps);
+    await vi.advanceTimersByTimeAsync(5);
+    const sent = requests.decide(origin.requestId, approveCode(origin.requestId), true, deps);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(updates).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(100);
+    await Promise.all([pending, sent]);
+    expect(updates).toHaveLength(2);
+    expect(updates[0]).not.toEqual(updates[1]);
+  });
+
+  it('reopens an interrupted registration but not a durably accepted request', async () => {
+    const { origin } = input();
+    expect(requests.open(origin)).toBe(true);
+    requests = new SecretaryRequests(dataDir, binding);
+    expect(requests.open(origin)).toBe(true);
+    await requests.progress(origin.requestId, 'failed', delivery());
+    expect(requests.open(origin)).toBe(true);
+    requests.admit(origin.requestId);
+    expect(new SecretaryRequests(dataDir, binding).open(origin)).toBe(false);
+  });
+
+  it('revokes a draft when cancelled while verifying recipients', async () => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId);
+    deps.isUserInChat = async () => { await requests.progress(origin.requestId, 'cancelled', deps); return true; };
+    await expect(requests.decide(origin.requestId, proof, true, deps)).rejects.toThrow();
+    await expect(requests.decide(origin.requestId, proof, true, delivery())).rejects.toThrow();
+  });
+
+  it('records a receipt after disabling without retaining the approved body', async () => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId);
+    deps.reply = async (_origin, _text, _kind, _uuid, check) => {
+      await check();
+      disableBinding(dataDir, owner);
+      return 'om_receipt';
+    };
+    expect(await requests.decide(origin.requestId, proof, true, deps)).toBe('om_receipt');
+    const path = join(boardDirFor(dataDir, binding.secretaryAppId, binding.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const record = JSON.parse(readFileSync(path, 'utf8'));
+    expect(record).toMatchObject({ state: 'sent', resultId: 'om_receipt' });
+    expect(record.draft).toBeUndefined();
+  });
+
+  it.each(['root', 'member', 'wrong-thread'])('checks live topic and owner membership: %s', async reason => {
+    const { origin } = input('oc_group', 'om_one', true);
+    const deps = delivery();
+    deps.isUserInChat = async () => reason !== 'member';
+    deps.topicRoot = async id => id === origin.topicId && reason === 'root' ? null : {
+      chatId: origin.chatId, threadId: origin.threadId, rootId: reason === 'wrong-thread' ? 'om_other' : origin.topicId,
+    };
+    requests.open(origin);
+    await expect(requests.decide(origin.requestId, approveCode(origin.requestId), true, deps)).rejects.toThrow();
+  });
+
+  it('survives a restart and a different group and delivers the approved revision at most once', async () => {
+    const { origin } = input('oc_group', 'om_one', true);
+    const deps = delivery();
+    deps.topicRoot = async () => ({ chatId: origin.chatId, threadId: origin.threadId, rootId: origin.topicId });
+    requests.open(origin);
+    const stale = approveCode(origin.requestId);
+    const proof = approveCode(origin.requestId, '进度 50%');
+    requests.open(input('oc_other', 'om_other').origin);
+    requests = new SecretaryRequests(dataDir, binding);
+    await expect(requests.decide(origin.requestId, stale, true, deps)).rejects.toThrow();
+    const result = await Promise.allSettled([1, 2].map(() => requests.decide(origin.requestId, proof, true, deps)));
+    expect(result.filter(item => item.status === 'fulfilled')).toHaveLength(1);
+    expect(deps.reply).toHaveBeenCalledExactlyOnceWith(origin, '进度 50%', 'text', expect.any(String), expect.any(Function));
+    await requests.showCard(origin, deps);
+    expect(deps.update).not.toHaveBeenCalled();
+    expect(deps.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses an inert request-only card and updates that same card on cancellation', async () => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId, '预算 50 万');
+    await requests.showCard(origin, deps);
+    await requests.decide(origin.requestId, proof, false, deps);
+    expect(deps.reply).toHaveBeenCalledTimes(1);
+    expect(deps.update).toHaveBeenCalledExactlyOnceWith('om_interactive_om_one', expect.any(String), expect.any(Function));
+    for (const card of [vi.mocked(deps.reply).mock.calls[0][1], vi.mocked(deps.update).mock.calls[0][1]]) {
+      expect(JSON.parse(card)).toEqual({ elements: [{ tag: 'div', text: { tag: 'plain_text', content: expect.any(String) } }] });
+      expect(card).not.toContain('预算');
+    }
+    await expect(requests.decide(origin.requestId, proof, true, deps)).rejects.toThrow();
+  });
+
+  it.each(['withdrawn', 'moved', 'left', 'disabled', 'unknown'])('stops on %s without fallback or blind retry', async reason => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId);
+    if (reason === 'disabled') disableBinding(dataDir, owner);
+    if (reason === 'withdrawn') deps.topicRoot = async () => null;
+    if (reason === 'moved') deps.topicRoot = async () => ({ chatId: origin.chatId, threadId: 'omt_other' });
+    if (reason === 'left') deps.isBotInChat = async () => false;
+    const write = vi.fn(() => { throw new Error('timeout'); });
+    deps.reply = async (_origin, _body, _kind, _uuid, check) => { await check(); return write(); };
+    await expect(requests.decide(origin.requestId, proof, true, deps)).rejects.toThrow();
+    await expect(new SecretaryRequests(dataDir, binding).decide(origin.requestId, proof, true, deps)).rejects.toThrow();
+    expect(write).toHaveBeenCalledTimes(reason === 'unknown' ? 1 : 0);
+  });
+});

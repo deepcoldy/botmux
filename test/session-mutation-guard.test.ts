@@ -6,6 +6,8 @@ import {
   hasProtectedSessionMutationOwnership,
   protectedSessionMutationReasons,
   restartBlockedMessage,
+  sessionMutationBlockedMessage,
+  type SessionMutationBlockAction,
 } from '../src/core/session-mutation-guard.js';
 
 function session(overrides: Partial<Session> = {}): Session {
@@ -259,4 +261,176 @@ describe('restartBlockedMessage', () => {
       expect(msg).not.toContain('仓库选择');
     },
   );
+});
+
+describe('sessionMutationBlockedMessage', () => {
+  const nonRestartActions: readonly [SessionMutationBlockAction, string][] = [
+    ['switch_working_dir', '暂不能切换工作目录'],
+    ['switch_repo', '暂不能切换仓库'],
+    ['switch_native_thread', '不能切换原生 thread'],
+    ['adopt_external', '不能切换到外部会话'],
+    ['import_external', '不能导入外部会话'],
+    ['switch_antigravity_shared', '不能切换 Antigravity 共享对话'],
+  ];
+
+  it.each(nonRestartActions)(
+    'retains Codex App wording only for codex-app unsettled dispatches (%s)',
+    (action, expectedAction) => {
+      const codexApp = session({
+        cliId: 'codex-app',
+        codexAppDispatchLedger: [{
+          dispatchId: 'd1', turnId: 't1', state: 'accepted', content: 'hi',
+        }],
+      });
+      const codexMsg = sessionMutationBlockedMessage(codexApp, action);
+      expect(codexMsg).toContain('Codex App');
+      expect(codexMsg).toContain(expectedAction);
+
+      const nonCodex = session({
+        cliId: 'claude',
+        codexAppDispatchLedger: [{
+          dispatchId: 'd1', turnId: 't1', state: 'accepted', content: 'hi',
+        }],
+      });
+      const neutralMsg = sessionMutationBlockedMessage(nonCodex, action);
+      expect(neutralMsg).not.toContain('Codex App');
+      expect(neutralMsg).toContain(expectedAction);
+    },
+  );
+
+  it.each(nonRestartActions)(
+    'reports the actual non-Codex-App owner instead of blaming Codex App (%s)',
+    (action, expectedAction) => {
+      const queued = sessionMutationBlockedMessage(session({ queued: true }), action);
+      expect(queued).toContain('排队中的待办消息');
+      expect(queued).toContain(expectedAction);
+      expect(queued).not.toContain('Codex App');
+
+      const repoPicker = sessionMutationBlockedMessage(
+        session({
+          queued: true,
+          pendingRepoSetup: { mode: 'picker', turnId: 't1', prompt: 'hi' } as never,
+        }),
+        action,
+      );
+      expect(repoPicker).toContain('仓库选择');
+      expect(repoPicker).toContain(expectedAction);
+      expect(repoPicker).not.toContain('Codex App');
+
+      const activationHead = sessionMutationBlockedMessage(
+        { session: session({ queuedActivationPending: true }), initialStartPending: true },
+        action,
+      );
+      expect(activationHead).toContain('待启动的首条消息');
+      expect(activationHead).toContain(expectedAction);
+      expect(activationHead).not.toContain('Codex App');
+
+      const principalTail = sessionMutationBlockedMessage(
+        session({ principalLaneQueuedTurns: [{ turnId: 't2' }] as never }),
+        action,
+      );
+      expect(principalTail).toContain('排队中的消息');
+      expect(principalTail).toContain(expectedAction);
+      expect(principalTail).not.toContain('Codex App');
+
+      const initialStart = sessionMutationBlockedMessage(
+        { session: session(), initialStartPending: true },
+        action,
+      );
+      expect(initialStart).toContain('首次启动');
+      expect(initialStart).toContain(expectedAction);
+      expect(initialStart).not.toContain('Codex App');
+
+      const neutralFallback = sessionMutationBlockedMessage(session(), action);
+      expect(neutralFallback).toContain('当前会话仍有未结算消息');
+      expect(neutralFallback).toContain(expectedAction);
+      expect(neutralFallback).not.toContain('Codex App');
+    },
+  );
+
+  it.each([
+    ['switch_native_thread', '不能切换原生 thread'],
+    ['adopt_external', '不能切换到外部会话'],
+    ['import_external', '不能导入外部会话'],
+    ['switch_antigravity_shared', '不能切换 Antigravity 共享对话'],
+  ] as const)(
+    'names Antigravity shared-opening reconciliation for takeover actions (%s)',
+    (action, expectedAction) => {
+      const creatingOnly = session({
+        cliId: 'antigravity',
+        antigravitySharedOpening: { phase: 'creating' } as never,
+      });
+      const msg = sessionMutationBlockedMessage(creatingOnly, action);
+      expect(msg).toContain('Antigravity 共享对话创建记录');
+      expect(msg).toContain('对账');
+      expect(msg).toContain(expectedAction);
+      expect(msg).not.toContain('Codex App');
+
+      // Even when an activation head is also retained, waiting for the turn
+      // will not resolve an uncertain shared-opening create failure.
+      const withActivationHead = session({
+        cliId: 'antigravity',
+        queuedActivationPending: true,
+        antigravitySharedOpening: { phase: 'creating' } as never,
+      });
+      expect(sessionMutationBlockedMessage(withActivationHead, action)).toContain('Antigravity 共享对话创建记录');
+    },
+  );
+
+  it('does not change restart wording for antigravitySharedOpening creating phase', () => {
+    const creating = session({
+      cliId: 'antigravity',
+      queued: true,
+      antigravitySharedOpening: { phase: 'creating' } as never,
+    });
+    const msg = restartBlockedMessage(creating);
+    expect(msg).toContain('排队中的待办消息');
+    expect(msg).not.toContain('Antigravity 共享对话创建记录');
+  });
+
+  it('renders localized English owner-specific wording when locale is en', () => {
+    const action = 'switch_antigravity_shared' as const;
+    const creating = sessionMutationBlockedMessage(
+      session({ cliId: 'antigravity', antigravitySharedOpening: { phase: 'creating' } as never }),
+      action,
+      'en',
+    );
+    expect(creating).toContain('unreconciled Antigravity shared conversation creation record');
+    expect(creating).toContain('cannot switch to an Antigravity shared conversation yet');
+
+    const lane = sessionMutationBlockedMessage(
+      session({ principalLaneQueuedTurns: [{ turnId: 't1' }] as never }),
+      action,
+      'en',
+    );
+    expect(lane).toContain('queued messages');
+    expect(lane).toContain('cannot switch to an Antigravity shared conversation yet');
+
+    const repo = sessionMutationBlockedMessage(
+      session({ queued: true, pendingRepoSetup: { mode: 'picker', turnId: 't1', prompt: 'hi' } as never }),
+      action,
+      'en',
+    );
+    expect(repo).toContain('repository selection');
+    expect(repo).toContain('cannot switch to an Antigravity shared conversation yet');
+
+    const codexApp = sessionMutationBlockedMessage(
+      session({
+        cliId: 'codex-app',
+        codexAppDispatchLedger: [{ dispatchId: 'd1', turnId: 't1', state: 'accepted', content: 'hi' }],
+      }),
+      action,
+      'en',
+    );
+    expect(codexApp).toContain('Codex App');
+
+    const neutral = sessionMutationBlockedMessage(session(), action, 'en');
+    // Semantic assertions: the neutral default must name the unsettled turn,
+    // the action verb and the close/finish guidance without pinning a sentence.
+    expect(neutral).toContain('unsettled turn');
+    expect(neutral).toContain('cannot switch to an Antigravity shared conversation yet');
+    expect(neutral).toContain('Wait for the current turn to finish');
+    expect(neutral).toContain('close the session first');
+    expect(neutral).not.toMatch(/[一-鿿]/);
+  });
 });

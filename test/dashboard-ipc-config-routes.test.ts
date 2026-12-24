@@ -58,6 +58,8 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
+  ['/api/bot-doc-comment-edit-policy', LEGACY],
+  ['/api/bot-doc-comment-notify-owner', LEGACY],
   ['/api/bot-task-routing', LEGACY],
 ];
 
@@ -200,6 +202,20 @@ const CASES: readonly Case[] = [
   ['/api/bot-lark-user-owner-fallback', '{"enabled":true,"larkUserOwnerFallback":false}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', 'null', 400, { ok: false, error: 'no_valid_fields' }],
+  // Default owner: only non-default policies are persisted in bots.json; setting owner clears the key.
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"allowed-users"}', 200, { ok: true, docCommentEditPolicy: 'allowed-users' }, { docCommentEditPolicy: 'allowed-users' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"doc-editors"}', 200, { ok: true, docCommentEditPolicy: 'doc-editors' }, { docCommentEditPolicy: 'doc-editors' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"always"}', 200, { ok: true, docCommentEditPolicy: 'always' }, { docCommentEditPolicy: 'always' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"owner"}', 200, { ok: true, docCommentEditPolicy: 'owner' }, { docCommentEditPolicy: undefined }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"invalid"}', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  ['/api/bot-doc-comment-edit-policy', 'null', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  // Default on: only explicit false is persisted in bots.json; enabling clears the key.
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true}', 200, { ok: true, docCommentNotifyOwner: true }, { docCommentNotifyOwner: undefined }],
+  ['/api/bot-doc-comment-notify-owner', '{"docCommentNotifyOwner":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true,"docCommentNotifyOwner":false}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', 'null', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"low","strengths":"小修和文案","limitations":"不做大重构"}}', 200, {
     ok: true,
     taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },
@@ -688,27 +704,6 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       setBot('antigravity', 'zmx');
       expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
-    });
-
-    it('rejects TMates on apiOnly (local/WeCom) bots at the shared agent route and allows it on Lark bots', async () => {
-      const reload = () => {
-        __testOnly_resetBotRegistry();
-        loadBotConfigs().forEach((c: any) => registerBot(c));
-      };
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', apiOnly: true }]));
-      reload();
-      const before = readFileSync(configPath, 'utf8');
-      const denied = await put('/api/bot-agent', '{"cliId":"tmates"}');
-      expect(denied.status).toBe(400);
-      await expect(denied.json()).resolves.toMatchObject({ ok: false, error: 'tmates_requires_lark' });
-      expect(readFileSync(configPath, 'utf8')).toBe(before);
-
-      // Positive control: a normal Feishu/Lark bot is the supported target.
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' }]));
-      reload();
-      const allowed = await put('/api/bot-agent', '{"cliId":"tmates"}');
-      expect(allowed.status).toBe(200);
-      expect(persistedBot()).toMatchObject({ cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner' });
     });
 
     it('validates the inherited backend when removing a working override', async () => {

@@ -24,6 +24,7 @@ import {
   parseAntigravityFooterSubagents,
 } from '../src/adapters/cli/antigravity.js';
 import {
+  drainAntigravityTranscript,
   hasAntigravityPendingTasks,
   hasAntigravityTranscriptPendingTasks,
   reconcileAntigravityDaemonHistory,
@@ -2131,6 +2132,359 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       ], screen);
       expect(devServer.h.structuredBridgeDriverState?.activeDaemonTaskIds).toEqual([`${CID}/task-2`]);
       expect(devServer.h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+    });
+
+    it('unblocks one-shot schedule(DurationSeconds) timers in footer/idle probe while still blocking mixed real commands and retiring credit on kill or expiry', () => {
+      const TIMER = `${CID}/task-2`;
+      const CMD = `${CID}/task-6`;
+      const cleanScreen = '>\n────────\n? for shortcuts\n';
+      const screen1 = footerScreen('1 task(s)');
+      const screen2 = footerScreen('2 task(s)');
+
+      // Pure one-shot schedule(DurationSeconds: 360) on a normal baselined turn ->
+      // footer task count is fully accounted for and does not block idle or queued messages.
+      let currentScreen = cleanScreen;
+      const { h, transcriptPath } = sendModeHarness({
+        screen: cleanScreen,
+        records: [],
+        bridgeActive: true,
+      });
+      h.captureBackendScreen = () => currentScreen;
+      h.captureAntigravityFooterScreen = () => currentScreen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeQueue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue.mark('turn-a', 'Check pipeline in 6m', Date.now());
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      expect(h.antigravityFooterTurnBaseline).toBeDefined();
+
+      const baselineRecords = [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck pipeline in 6m\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: 360, Prompt: 'Check pipeline status' } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${TIMER}\nTask Description: Timer: 6m, Prompt: Check pipeline status` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Scheduled a 6-minute check.' },
+      ];
+      writeFileSync(transcriptPath, `${baselineRecords.map(r => JSON.stringify(r)).join('\n')}\n`);
+      const drained1 = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+      h.structuredBridgeDriverState = drained1.state;
+      h.antigravityBridgeState = () => h.structuredBridgeDriverState ?? {};
+      h.codexBridgeQueue.ingest(drained1.events);
+      currentScreen = screen1;
+
+      expect(h.hasLiveAntigravityPendingTasks(screen1)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+
+      // Queued-message idle probe must NOT skip when only a one-shot timer is sleeping.
+      const logs: string[] = [];
+      const probeScope: Record<string, any> = {
+        ...h,
+        traexQuestionHoldsIdle: () => false,
+        cliAdapter: { id: 'antigravity', busyPattern: /esc to cancel/i, readyPattern: /\? for shortcuts/i },
+        deferBusyReady: vi.fn(),
+        log: (msg: string) => logs.push(msg),
+        scheduleBusyPatternIdleProbe: vi.fn(),
+        programStatusHoldReasonForBusyProbe: () => undefined,
+        idleDetector: undefined,
+        lastSpawnEffectiveCliSessionId: CID,
+        sessionId: 'sess-timer-probe',
+        cliProcessAliveProbe: () => true,
+        reattachedTurnStillOpen: () => false,
+        shouldHoldBusyProbeForScreen: () => false,
+        markPromptReady: vi.fn(),
+        clearBusyReadyDeferral: vi.fn(),
+        busyReadyDeferral: { active: false },
+        awaitingFirstPrompt: false,
+        isPromptReady: false,
+        backendScreenRevision: 1,
+        stripAnsiScreenText: (s: string) => s,
+      };
+      const probeBusyPatternIdle = loadWorkerFunction<(source: string, be: unknown) => boolean>('probeBusyPatternIdle', probeScope);
+      probeBusyPatternIdle('Antigravity queued-message', h.backend);
+      expect(logs.some(line => line.includes('idle probe skipped: Antigravity background task(s)/subagent(s) pending'))).toBe(false);
+      expect(probeScope.deferBusyReady).not.toHaveBeenCalled();
+
+      // Reattached worker with a matching turn baseline also credits a live one-shot timer.
+      h.backend = { isReattach: true };
+      expect(h.hasLiveAntigravityPendingTasks(screen1)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      h.backend = { isReattach: false };
+
+      // Mixed: one-shot timer + real background run_command (footer = 2 task(s)) -> MUST block!
+      const mixedRecords = [
+        ...baselineRecords,
+        { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nRun tests now\n</USER_REQUEST>' },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun test' } }] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CMD}\nTask Description: bun test` },
+        { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Tests are running.' },
+      ];
+      writeFileSync(transcriptPath, `${mixedRecords.map(r => JSON.stringify(r)).join('\n')}\n`);
+      const drained2 = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+      h.structuredBridgeDriverState = drained2.state;
+      currentScreen = screen2;
+      expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      probeBusyPatternIdle('Antigravity queued-message', h.backend);
+      expect(logs.some(line => line.includes('Antigravity queued-message idle probe skipped: Antigravity background task(s)/subagent(s) pending'))).toBe(true);
+      expect(probeScope.deferBusyReady).toHaveBeenCalledWith('db-busy', 'Antigravity queued-message');
+
+      // After manage_task(kill) cancels the timer, credit drops to 0 so any remaining
+      // footer task slot blocks immediately.
+      const killedRecords = [
+        ...baselineRecords,
+        { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCancel timer\n</USER_REQUEST>' },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: TIMER } }] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Created At: 2026-12-23T15:21:36+08:00\nCompleted At: 2026-12-23T15:21:37+08:00\nTask "${TIMER}" cancelled.` },
+        { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Cancelled.' },
+      ];
+      writeFileSync(transcriptPath, `${killedRecords.map(r => JSON.stringify(r)).join('\n')}\n`);
+      const drainedKilled = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+      h.structuredBridgeDriverState = drainedKilled.state;
+      currentScreen = screen1;
+      expect(drainedKilled.state.activeDaemonTaskIds).toBeUndefined();
+      expect(drainedKilled.state.oneShotScheduleTaskIds).toBeUndefined();
+      expect(h.hasLiveAntigravityPendingTasks(screen1)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+      // After natural timer expiry, credit also drops to 0 so a subsequent footer task holds.
+      const expiredRecords = [
+        ...baselineRecords,
+        { step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${TIMER} priority=MESSAGE_PRIORITY_HIGH content=Check pipeline status\n</SYSTEM_MESSAGE>` },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Pipeline succeeded.' },
+      ];
+      writeFileSync(transcriptPath, `${expiredRecords.map(r => JSON.stringify(r)).join('\n')}\n`);
+      const drainedExpired = drainAntigravityTranscript(transcriptPath, 0, {}, {});
+      h.structuredBridgeDriverState = drainedExpired.state;
+      expect(drainedExpired.state.activeDaemonTaskIds).toBeUndefined();
+      expect(drainedExpired.state.oneShotScheduleTaskIds).toBeUndefined();
+      expect(h.hasLiveAntigravityPendingTasks(screen1)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    });
+
+    it('absorbs one-shot retirement footer lag beside a standing cron without latching permanent ordinary work', () => {
+      const TIMER = `${CID}/task-6`;
+      const screen2 = footerScreen('2 task(s)');
+      const screen1 = footerScreen('1 task(s)');
+      let currentScreen = screen1;
+      const cronRecords = cronCreation(0, CRON, '0 10 * * *', 'daily report');
+      const timerRecords = [
+        { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck pipeline later\n</USER_REQUEST>' },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: 60, Prompt: 'Check pipeline' } }] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${TIMER}\nTask Description: Timer: 60s, Prompt: Check pipeline` },
+        { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Timer set.' },
+      ];
+      const { h, transcriptPath } = sendModeHarness({ screen: screen1, records: cronRecords, bridgeActive: true });
+      h.captureBackendScreen = () => currentScreen;
+      h.captureAntigravityFooterScreen = () => currentScreen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeQueue = new CodexBridgeQueue(Date.now);
+      const cronBaseline = drainAntigravityTranscript(transcriptPath, 0, {}, { flushTrailingFinal: true });
+      h.structuredBridgeDriverState = cronBaseline.state;
+      h.antigravityBridgeState = () => h.structuredBridgeDriverState ?? {};
+      h.codexBridgeQueue.mark('turn-a', 'Check pipeline later', Date.now());
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+
+      appendFileSync(transcriptPath, `${timerRecords.map(record => JSON.stringify(record)).join('\n')}\n`);
+      const launched = drainAntigravityTranscript(transcriptPath, cronBaseline.newOffset, cronBaseline.state, {});
+      h.structuredBridgeDriverState = launched.state;
+      h.codexBridgeQueue.ingest(launched.events);
+      currentScreen = screen2;
+      expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(false);
+
+      appendFileSync(transcriptPath, `${[
+        { step_index: 8, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${TIMER} priority=MESSAGE_PRIORITY_HIGH content=Check pipeline\n</SYSTEM_MESSAGE>` },
+        { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Pipeline is healthy.' },
+      ].map(record => JSON.stringify(record)).join('\n')}\n`);
+      const woke = drainAntigravityTranscript(transcriptPath, launched.newOffset, launched.state, {});
+      h.structuredBridgeDriverState = woke.state;
+      h.codexBridgeQueue.ingest(woke.events);
+      expect(woke.state.oneShotScheduleTaskIds).toBeUndefined();
+      expect(woke.state.activeDaemonTaskIds).toEqual([CRON]);
+
+      // The transcript retires the timer before the TUI repaints 2 -> 1. Keep the
+      // conservative hold for that lag frame, but do not latch a permanent floor.
+      expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+      expect(h.antigravityFooterTurnBaseline?.pendingTrackedFooterDrains).toBe(1);
+
+      // A human follow-up can start before the physical footer repaint. The
+      // drain evidence belongs to the CLI generation, not to the replaced turn.
+      h.activeTurnAuthority.clear();
+      h.activeTurnAuthority.reserve({ turnId: 'turn-b' });
+      h.codexBridgeQueue.mark('turn-b', 'Add another standing cron', Date.now());
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-b' });
+      expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-b', pendingTrackedFooterDrains: 1 });
+      currentScreen = screen1;
+      expect(h.hasLiveAntigravityPendingTasks(screen1)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.hasLiveAntigravityPendingTasks(screen1)).toBe(false);
+
+      const logs: string[] = [];
+      const probeScope: Record<string, any> = {
+        ...h,
+        traexQuestionHoldsIdle: () => false,
+        cliAdapter: { id: 'antigravity', busyPattern: /esc to cancel/i, readyPattern: /\? for shortcuts/i },
+        deferBusyReady: vi.fn(),
+        log: (msg: string) => logs.push(msg),
+        scheduleBusyPatternIdleProbe: vi.fn(),
+        programStatusHoldReasonForBusyProbe: () => undefined,
+        idleDetector: undefined,
+        lastSpawnEffectiveCliSessionId: CID,
+        sessionId: 'sess-timer-cron-drain',
+        cliProcessAliveProbe: () => true,
+        reattachedTurnStillOpen: () => false,
+        shouldHoldBusyProbeForScreen: () => false,
+        markPromptReady: vi.fn(),
+        clearBusyReadyDeferral: vi.fn(),
+        busyReadyDeferral: { active: false },
+        awaitingFirstPrompt: false,
+        isPromptReady: false,
+        backendScreenRevision: 1,
+        stripAnsiScreenText: (s: string) => s,
+      };
+      const probeBusyPatternIdle = loadWorkerFunction<(source: string, be: unknown) => boolean>('probeBusyPatternIdle', probeScope);
+      probeBusyPatternIdle('Antigravity queued-message', h.backend);
+      expect(logs.some(line => line.includes('idle probe skipped: Antigravity background task(s)/subagent(s) pending'))).toBe(false);
+      expect(probeScope.deferBusyReady).not.toHaveBeenCalled();
+
+      // Once another legitimate cron arrives, no retired-timer floor may remain
+      // to misclassify either live cron as ordinary work.
+      const SECOND_CRON = `${CID}/task-7`;
+      appendFileSync(transcriptPath, `${[
+        { step_index: 10, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nAdd another standing cron\n</USER_REQUEST>' },
+        { step_index: 11, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'Second periodic check' } }] },
+        { step_index: 12, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${SECOND_CRON}\nTask Description: Cron: */30 * * * *, Prompt: Second periodic check` },
+        { step_index: 13, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Second cron added.' },
+      ].map(record => JSON.stringify(record)).join('\n')}\n`);
+      const secondCron = drainAntigravityTranscript(transcriptPath, woke.newOffset, woke.state, { flushTrailingFinal: true });
+      h.structuredBridgeDriverState = secondCron.state;
+      h.codexBridgeQueue.ingest(secondCron.events);
+      currentScreen = screen2;
+      expect(secondCron.state.activeDaemonTaskIds).toEqual([CRON, SECOND_CRON]);
+      expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+    });
+
+    it('accounts accurately on reattach for both (pre-existing one-shot + new cron) and (pre-existing cron + new one-shot)', () => {
+      const TIMER_PRE = `${CID}/task-2`;
+      const CRON_NEW = `${CID}/task-6`;
+      const CRON_PRE = `${CID}/task-2`;
+      const TIMER_NEW = `${CID}/task-6`;
+      const screen1 = footerScreen('1 task(s)');
+      const screen2 = footerScreen('2 task(s)');
+      const screen3 = footerScreen('3 task(s)');
+
+      // Direction A: pre-existing one-shot timer (footer=1 at turn start) + THIS turn
+      // launches a new standing IsDaemon cron (footer rises 1 -> 2). Covers both
+      // baselined reattach (verifying the new cron does NOT reduce preCap for the
+      // pre-existing one-shot timer) and unbaselined reattach.
+      {
+        let currentScreen = screen1;
+        const { h, transcriptPath } = sendModeHarness({
+          screen: screen1,
+          records: [],
+          bridgeActive: true,
+        });
+        h.backend = { isReattach: false };
+        h.captureBackendScreen = () => currentScreen;
+        h.captureAntigravityFooterScreen = () => currentScreen;
+        h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+        const turn1Records = [
+          { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nSet 6m timer\n</USER_REQUEST>' },
+          { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: 360, Prompt: 'Check status' } }] },
+          { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${TIMER_PRE}\nTask Description: Timer: 6m, Prompt: Check status` },
+          { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Timer set.' },
+        ];
+        writeFileSync(transcriptPath, `${turn1Records.map(r => JSON.stringify(r)).join('\n')}\n`);
+        const afterTurn1 = drainAntigravityTranscript(transcriptPath, 0, {}, { flushTrailingFinal: true });
+        h.structuredBridgeDriverState = afterTurn1.state;
+        h.antigravityBridgeState = () => h.structuredBridgeDriverState ?? {};
+        h.codexBridgeQueue = new CodexBridgeQueue(Date.now);
+        h.codexBridgeQueue.mark('turn-a', 'Add standing cron', Date.now());
+        loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+        expect(h.antigravityFooterTurnBaseline).toMatchObject({ count: 1, preExistingDaemonCap: 1 });
+        h.backend = { isReattach: true };
+
+        const turn2Records = [
+          { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nAdd standing cron\n</USER_REQUEST>' },
+          { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'Periodic check' } }] },
+          { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CRON_NEW}\nTask Description: Cron: */30 * * * *, Prompt: Periodic check` },
+          { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Standing cron added.' },
+        ];
+        appendFileSync(transcriptPath, `${turn2Records.map(r => JSON.stringify(r)).join('\n')}\n`);
+        const afterTurn2 = drainAntigravityTranscript(transcriptPath, afterTurn1.newOffset, afterTurn1.state, {});
+        h.structuredBridgeDriverState = afterTurn2.state;
+        h.codexBridgeQueue.ingest(afterTurn2.events);
+        currentScreen = screen2;
+
+        // Baselined reattach: new cron must NOT subtract from preCap=1 for pre-existing TIMER_PRE.
+        expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(false);
+        expect(h.antigravityFooterBackgroundTasks).toBe(0);
+        // Any 3rd slot (ordinary task) still blocks.
+        currentScreen = screen3;
+        expect(h.hasLiveAntigravityPendingTasks(screen3)).toBe(true);
+        expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+        // Unbaselined reattach (production isReattach with undefined baseline) also credits both.
+        h.antigravityFooterTurnBaseline = undefined;
+        currentScreen = screen2;
+        expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(false);
+        expect(h.antigravityFooterBackgroundTasks).toBe(0);
+        currentScreen = screen3;
+        expect(h.hasLiveAntigravityPendingTasks(screen3)).toBe(true);
+        expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      }
+
+      // Direction B: pre-existing standing IsDaemon cron (footer=1 at turn start) + THIS
+      // turn launches a new one-shot timer (footer rises 1 -> 2). Both must be credited
+      // under both baselined and unbaselined reattach, while any 3rd footer slot still blocks.
+      {
+        let currentScreen = screen1;
+        const { h, transcriptPath } = sendModeHarness({
+          screen: screen1,
+          records: [],
+          bridgeActive: true,
+        });
+        h.backend = { isReattach: false };
+        h.captureBackendScreen = () => currentScreen;
+        h.captureAntigravityFooterScreen = () => currentScreen;
+        h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+        const turn1Records = cronCreation(0, CRON_PRE, '0 10 * * *', 'daily report');
+        writeFileSync(transcriptPath, `${turn1Records.map(r => JSON.stringify(r)).join('\n')}\n`);
+        const afterTurn1 = drainAntigravityTranscript(transcriptPath, 0, {}, { flushTrailingFinal: true });
+        h.structuredBridgeDriverState = afterTurn1.state;
+        h.antigravityBridgeState = () => h.structuredBridgeDriverState ?? {};
+        h.codexBridgeQueue = new CodexBridgeQueue(Date.now);
+        h.codexBridgeQueue.mark('turn-a', 'Set 6m timer', Date.now());
+        loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+        expect(h.antigravityFooterTurnBaseline).toMatchObject({ count: 1, preExistingDaemonCap: 1 });
+        h.backend = { isReattach: true };
+
+        const turn2Records = [
+          { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nSet 6m timer\n</USER_REQUEST>' },
+          { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: 360, Prompt: 'Check pipeline' } }] },
+          { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${TIMER_NEW}\nTask Description: Timer: 6m, Prompt: Check pipeline` },
+          { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Timer set.' },
+        ];
+        appendFileSync(transcriptPath, `${turn2Records.map(r => JSON.stringify(r)).join('\n')}\n`);
+        const afterTurn2 = drainAntigravityTranscript(transcriptPath, afterTurn1.newOffset, afterTurn1.state, {});
+        h.structuredBridgeDriverState = afterTurn2.state;
+        h.codexBridgeQueue.ingest(afterTurn2.events);
+        currentScreen = screen2;
+
+        expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(false);
+        expect(h.antigravityFooterBackgroundTasks).toBe(0);
+        currentScreen = screen3;
+        expect(h.hasLiveAntigravityPendingTasks(screen3)).toBe(true);
+        expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+        h.antigravityFooterTurnBaseline = undefined;
+        currentScreen = screen2;
+        expect(h.hasLiveAntigravityPendingTasks(screen2)).toBe(false);
+        expect(h.antigravityFooterBackgroundTasks).toBe(0);
+        currentScreen = screen3;
+        expect(h.hasLiveAntigravityPendingTasks(screen3)).toBe(true);
+        expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      }
     });
   });
 });

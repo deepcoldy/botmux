@@ -32,13 +32,15 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join } from 'node:path';
-import { closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualClause, legacyTMatesResidualTaskIds } from '../../core/legacy-tmates.js';
+import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from '../../core/legacy-tmates-delivery.js';
 import { previewCardPath, resolvePreviewAction } from '../../features/preview-card/store.js';
 import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
-import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getConfiguredOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, submittedNextStepElement } from './next-step-card.js';
 import { serializeCardWrite } from '../../core/card-element-writes.js';
@@ -67,6 +69,7 @@ import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessag
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
 import type { GrantCardDelivery, GrantTargetEntry } from './card-builder.js';
 import { normalizeGrantTargetIdentity, normalizeGrantTargetName, type GrantTargetIdentity } from './grant-target.js';
+import { streamingCardSession } from '../../core/session-history-link.js';
 import { codexServiceTierBadge } from '../../services/codex-service-tier.js';
 import {
   findConfigField,
@@ -172,6 +175,8 @@ import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markR
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { nativeSessionWebLink } from '../../core/native-session-web.js';
+import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
@@ -212,16 +217,17 @@ import {
   openLocalCliInIterm,
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from '../../core/session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
-import { busyCloseCancelRequested, closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
-import { buildBusyCloseConfirmCard } from './close-busy-confirm.js';
+import { closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
+import { busyCloseRefreshToast } from './close-busy-confirm.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
+import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -513,7 +519,9 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     lastCliInputTurnId: ds.session.lastCliInputTurnId,
     lastCodexAppInput: ds.session.lastCodexAppInput,
   };
-  const { lastScreenStatus, streamCardPending, streamCardPendingTurnId } = ds;
+  const {
+    lastScreenStatus, streamCardPending, streamCardPendingTurnId, streamCardPendingConfigSuppressed,
+  } = ds;
   const savedTurnSlot = snapshotTurnStreamingCardPostSlot(ds);
   const expectedClickGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
   return () => {
@@ -525,6 +533,7 @@ function captureTurnStateBeforePurgeClick(ds: DaemonSession): () => void {
     if (ds.streamCardPending && (ds.streamCardTurnGeneration ?? 0) === expectedClickGeneration) {
       ds.streamCardPending = streamCardPending;
       ds.streamCardPendingTurnId = streamCardPendingTurnId;
+      ds.streamCardPendingConfigSuppressed = streamCardPendingConfigSuppressed;
       invalidateTurnStreamingCardPostSlot(ds);
       if (streamCardPending) {
         restoreTurnStreamingCardPostSlotIfUnchanged(ds, savedTurnSlot);
@@ -818,8 +827,10 @@ async function moveSessionForRecovery(
       candidate => candidate.session.sessionId === targetSessionId
         && candidate.session.status === 'active',
     );
-    if (!current || current !== ds) return 'gone' as const;
-    if (hasProtectedSessionMutationOwnership(current)) return 'pending' as const;
+    if (!current || current !== ds) return { status: 'gone' as const };
+    if (hasProtectedSessionMutationOwnership(current)) {
+      return { status: 'pending' as const, message: sessionMutationBlockedMessage(current, 'switch_repo') };
+    }
     const suspended = !current.adoptedFrom && suspendWorker(current, 'working_dir_changed');
     if (!suspended) killWorker(current);
     repinSessionWorkingDir(current, dirPath);
@@ -828,13 +839,13 @@ async function moveSessionForRecovery(
     markRepoCardConsumed(current, cardToWithdraw);
     current.repoCardMessageId = undefined;
     current.workingDirRecovery = undefined;
-    return 'moved' as const;
+    return { status: 'moved' as const };
   });
-  if (outcome === 'pending') {
-    await sessionReply(rootId, '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。');
+  if (outcome.status === 'pending') {
+    await sessionReply(rootId, outcome.message);
     return false;
   }
-  if (outcome === 'gone') return false;
+  if (outcome.status === 'gone') return false;
   deferRepoCardWithdraw(larkAppId, cardToWithdraw);
   return true;
 }
@@ -921,7 +932,7 @@ export async function commitRepoSelection(
     && hasProtectedSessionMutationOwnership(ds)) {
     await sessionReply(
       rootId,
-      '当前会话仍有待提交消息，暂不能切换仓库；请等待提交完成或关闭会话。',
+      sessionMutationBlockedMessage(ds, 'switch_repo'),
     );
     return false;
   }
@@ -1221,7 +1232,11 @@ export async function commitRepoSelection(
           return { ok: false as const, error: 'session_replaced' as const };
         }
         if (hasProtectedSessionMutationOwnership(current)) {
-          return { ok: false as const, error: 'dispatch_pending' as const };
+          return {
+            ok: false as const,
+            error: 'dispatch_pending' as const,
+            message: sessionMutationBlockedMessage(current, 'switch_repo'),
+          };
         }
         const closedCard = await buildClosedSessionCardAsync(current, locTarget);
         // Preserve the old card in memory before durable close clears its old
@@ -1305,19 +1320,42 @@ export async function commitRepoSelection(
       if (switched.error === 'dispatch_pending') {
         await sessionReply(
           rootId,
-          '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
+          switched.message ?? sessionMutationBlockedMessage(ds, 'switch_repo'),
         );
       } else if (switched.error === 'close_residual') {
-        await sessionReply(
-          rootId,
-          closeResidualIsLocal(switched.residual)
-            ? '⚠️ 原会话已在本地关闭、远端会话已取消，但**本机可能残留带凭证的子进程未确认终止**'
-              + `（${describeCloseResidual(switched.residual)}），请人工核查该主机进程。\n`
-              + '**未创建新会话** —— 请先确认该子进程已终止，再重新切换仓库。'
-            : '⚠️ 原会话已在本地关闭，但它的远端会话未能取消（控制面无法验证），'
-              + `需要人工清理：\`${switched.residual.taskId}\`。\n`
-              + '**未创建新会话** —— 请先处理遗留的远端会话，再重新切换仓库。',
-        );
+        const legacyTMates = switched.residual?.reason === LEGACY_TMATES_RESIDUAL_REASON;
+        if (legacyTMates) {
+          const content = '⚠️ 原会话已在本地关闭，聊天记录保留。\n'
+            + `⚠️ ${closeResidualClause(switched.residual)}\n`
+            + '**未创建新会话** —— 请先处理遗留的 TMates 远端任务，再重新切换仓库。';
+          const appId = ds.larkAppId;
+          const ownerOpenId = ds.session.ownerOpenId ?? getOwnerOpenId(appId) ?? getConfiguredOwnerOpenId(appId);
+          await deliverLegacyTMatesNoticeWithFallback({
+            primary: () => sessionReply(rootId, content),
+            fallback: () => ownerOpenId ? sendUserMessage(appId, ownerOpenId, content, 'text') : Promise.resolve(''),
+            acknowledge: () => sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, {
+              remoteTaskIds: legacyTMatesResidualTaskIds(switched.residual),
+            }),
+            onError: error => logger.warn(
+              `[${tag(ds)}] legacy TMates repo-switch delivery/ack issue: `
+              + `${error instanceof Error ? error.message : String(error)}`,
+            ),
+          });
+          // Reconcile even after delivery: the ack write may have failed, or
+          // another surface may already have retired the pending notice.
+          scheduleLegacyTMatesRetirementRetry(ds.session.sessionId);
+        } else {
+          await sessionReply(
+            rootId,
+            closeResidualIsLocal(switched.residual)
+              ? '⚠️ 原会话已在本地关闭、远端会话已取消，但**本机可能残留带凭证的子进程未确认终止**'
+                + `（${describeCloseResidual(switched.residual)}），请人工核查该主机进程。\n`
+                + '**未创建新会话** —— 请先确认该子进程已终止，再重新切换仓库。'
+              : '⚠️ 原会话已在本地关闭，但它的远端会话未能取消（控制面无法验证），'
+                + `需要人工清理：\`${switched.residual.taskId}\`。\n`
+                + '**未创建新会话** —— 请先处理遗留的远端会话，再重新切换仓库。',
+          );
+        }
       } else if (switched.error === 'close_refused') {
         // Without this the user taps the card and gets nothing back, while the old
         // session is still active and its remote session still running.
@@ -1754,6 +1792,12 @@ function menuNoticeCard(markdown: string): string {
   });
 }
 
+function privateTerminalCardUrl(ds: DaemonSession, native: ReturnType<typeof nativeSessionWebLink>): string | undefined {
+  if (native) return native.ok && sendableCardLink(native.url, ds.larkAppId) ? native.url : undefined;
+  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) return buildTerminalUrl(ds, { write: true });
+  return undefined;
+}
+
 /** Privately deliver a writable-terminal link card for the session.
  *  Returns true when the link card was handed off (caller may show a toast). */
 /** 'write-sent': private write-link card delivered (toast).
@@ -1767,7 +1811,8 @@ async function deliverMenuTerminalLink(
 ): Promise<'write-sent' | 'read-sent' | undefined> {
   const effectiveCliId = sessionCliId(ds);
   const loc = localeForBot(ds.larkAppId);
-  if (!sessionSupportsWebTerminal(ds)) {
+  const native = nativeSessionWebLink(ds);
+  if (!native && !sessionSupportsWebTerminal(ds)) {
     const card = menuNoticeCard(t('card.action.terminal_unsupported', undefined, loc));
     await deliverEphemeralOrReply(ds, operatorOpenId, card, 'interactive', () => sessionReply(rootId, card, 'interactive'));
     return undefined;
@@ -1780,7 +1825,7 @@ async function deliverMenuTerminalLink(
   // fallback, which clicks through get_write_link and its own canOperate gate.
   // Riff sessions are excluded: their AIO Sandbox URL is only produced on the
   // write path (their read URL falls back to the local log-view terminal).
-  if (platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
+  if (!native && platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
     const readUrl = readableTerminalUrlFor(ds);
     if (readUrl) {
       const cardJson = buildSessionCard(
@@ -1796,6 +1841,9 @@ async function deliverMenuTerminalLink(
         sessionRuntimeDisplayName(ds),
         sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
         ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
+        sessionCloseBusyNow(ds),
+        undefined,
+        'direct-auxiliary',
       );
       // viewToken is read-only and already present on the in-chat streaming
       // card, so this card needs no private delivery; ephemeral just keeps it
@@ -1804,8 +1852,8 @@ async function deliverMenuTerminalLink(
       return 'read-sent';
     }
   }
-  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) {
-    const writeUrl = buildTerminalUrl(ds, { write: true });
+  const writeUrl = privateTerminalCardUrl(ds, native);
+  if (writeUrl) {
     const cardJson = buildSessionCard(
       ds.session.sessionId,
       sessionAnchorId(ds),
@@ -1819,6 +1867,8 @@ async function deliverMenuTerminalLink(
       sessionRuntimeDisplayName(ds),
       sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
       ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
+      sessionCloseBusyNow(ds),
+      'private',
     );
     void deliverWriteLinkCard(ds, operatorOpenId, cardJson);
     return 'write-sent';
@@ -5030,23 +5080,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // 会话」却静默无反应会让人以为按钮坏了，给一条失败 toast（成功路径不弹，已关卡即反馈）。
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
-      if (busyCloseCancelRequested(value)) {
-        // Private ephemeral cards cannot be PATCHed; withdraw the confirmation.
-        // A visible fallback reply may have the same private visibility marker,
-        // so fall back to the ordinary message delete when ephemeral delete is
-        // unavailable. Public/inline confirmations restore the live card instead.
-        if (value.visibility === 'private') {
-          if (cardMessageId) {
-            const deleted = await deleteEphemeralCard(ds.larkAppId, cardMessageId, { acceptWithdrawn: true })
-              .catch(() => false);
-            if (!deleted) await deleteMessage(ds.larkAppId, cardMessageId).catch(() => false);
-          }
-          return {};
-        }
+      // Compatibility only for confirmation cards already sent by an older
+      // daemon. New cards never emit this marker; cancel must never become a
+      // close merely because the session has since gone idle.
+      if (value?.busy_close_cancel === '1') {
+        if (value.visibility === 'private') return {};
         return {
           card: {
             type: 'raw' as const,
-            data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)),
+            data: JSON.parse(buildStreamingCardJson(
+              ds,
+              ds.session.suspendedColdResume ? 'idle' : undefined,
+              sessionCloseBusyNow(ds),
+            )),
           },
         };
       }
@@ -5171,33 +5217,33 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (closed.status === 'busy_confirmation_required') {
         const { current, busy } = closed;
         const loc = localeForBot(current.larkAppId);
-        const binding = {
-          sessionId: current.session.sessionId,
-          rootId: sessionAnchorId(current),
-          larkAppId: current.larkAppId,
-          chatId: current.chatId,
-          cliId: sessionCliId(current),
-        };
-        // A principal-lane callback is authenticated by the clicked message's
-        // trusted provenance. Keep the two-step card on that same message; a
-        // separate ephemeral message would fail the existing authority fence.
-        if (current.session.principalLane) {
-          return {
-            card: {
-              type: 'raw' as const,
-              data: JSON.parse(buildBusyCloseConfirmCard(binding, busy, loc)),
-            },
-          };
-        }
-        const cardJson = buildBusyCloseConfirmCard({ ...binding, visibility: 'private' }, busy, loc);
-        await deliverEphemeralOrReply(
-          current,
-          operatorOpenId,
-          cardJson,
-          'interactive',
-          () => sessionReply(binding.rootId, cardJson, 'interactive'),
+        const privateSnapshot = value?.visibility === 'private';
+        const patchable = !privateSnapshot && (
+          !!current.session.principalLane
+          || (!!cardMessageId && cardMessageId === current.streamCardId)
         );
-        return {};
+        const feedback = privateSnapshot ? 'private' : patchable ? 'public' : 'unpatchable';
+        return {
+          toast: {
+            type: 'warning' as const,
+            content: busyCloseRefreshToast(busy, loc, feedback),
+          },
+          // Private one-shot snapshots cannot be PATCHed. Historical unmarked
+          // off-current cards are also handled conservatively because their
+          // delivery channel is unknowable from the old callback value.
+          ...(patchable
+            ? {
+                card: {
+                  type: 'raw' as const,
+                  data: JSON.parse(buildStreamingCardJson(
+                    current,
+                    current.session.suspendedColdResume ? 'idle' : undefined,
+                    busy,
+                  )),
+                },
+              }
+            : {}),
+        };
       }
       if (closed.status === 'teardown_failed') {
         return {
@@ -5211,14 +5257,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // Closed locally, with a residual. A LOCAL-subtree residual has no taskId,
         // so the old wording rendered "远端会话 undefined 未被取消" and pointed the
         // operator at a nonexistent remote session (round-11 P1-2).
+        const legacyTMates = closed.residual.reason === LEGACY_TMATES_RESIDUAL_REASON;
+        if (legacyTMates) {
+          // A card toast has no durable message id, so do not ack it as an IM
+          // delivery. Reconcile unconditionally: the shared pump will deliver
+          // and acknowledge the outbox, or retire an already-acked stale timer.
+          scheduleLegacyTMatesRetirementRetry(targetSessionId);
+        }
         return {
           toast: {
             type: 'warning',
-            content: closeResidualIsLocal(closed.residual)
-              ? `会话已在本地关闭、远端会话已取消，但本机可能残留带凭证子进程未确认终止`
-                + `（${describeCloseResidual(closed.residual)}），请人工核查该主机进程。`
-              : `会话已在本地关闭，但远端会话 ${closed.residual.taskId} 未被取消`
-                + '（控制面无法验证），需要人工清理。',
+            content: legacyTMates
+              ? `会话已在本地关闭。${closeResidualClause(closed.residual)}`
+              : closeResidualIsLocal(closed.residual)
+                ? `会话已在本地关闭、远端会话已取消，但本机可能残留带凭证子进程未确认终止`
+                  + `（${describeCloseResidual(closed.residual)}），请人工核查该主机进程。`
+                : `会话已在本地关闭，但远端会话 ${closed.residual.taskId} 未被取消`
+                  + '（控制面无法验证），需要人工清理。',
           },
         };
       }
@@ -5352,6 +5407,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           await sessionReply(rootId, t('card.action.resume_cancelled', undefined, locDsResume));
         } else if (result.error === 'workspace_retired') {
           await sessionReply(rootId, t('card.action.resume_workspace_retired', undefined, locDsResume));
+        } else if (result.error === 'legacy_tmates_retirement') {
+          await sessionReply(rootId, `⚠️ ${legacyTMatesResidualClause()}`);
         } else if (result.error === 'codex_unarchive_failed') {
           await sessionReply(rootId, t('card.action.resume_codex_unarchive_failed', undefined, locDsResume));
         } else if (result.error === 'resume_start_failed') {
@@ -5499,7 +5556,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
         );
         cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           cardTitle,
@@ -6103,7 +6160,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (actionType === 'get_write_link' && ds && operatorOpenId) {
       const effectiveCliId = sessionCliId(ds);
       const locDs = localeForBot(ds.larkAppId);
-      if (!sessionSupportsWebTerminal(ds)) {
+      const native = nativeSessionWebLink(ds);
+      if (!native && !sessionSupportsWebTerminal(ds)) {
         // Old cards can retain a get_write_link callback and stale port/token
         // fields after the session is restored onto ZMX. This is a permanent
         // backend capability boundary, not a transient startup delay.
@@ -6114,8 +6172,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await deliverEphemeralOrReply(ds, operatorOpenId, unsupportedCard, 'interactive', () => sessionReply(rootId, unsupportedCard, 'interactive'));
         return;
       }
-      if (sessionSupportsWebTerminal(ds) && (ds.riffAccessUrl || (ds.workerPort && ds.workerToken))) {
-        const writeUrl = buildTerminalUrl(ds, { write: true });
+      const writeUrl = privateTerminalCardUrl(ds, native);
+      if (writeUrl) {
         const cardJson = buildSessionCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
@@ -6129,6 +6187,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           sessionRuntimeDisplayName(ds),
           sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged),
           ds.session.modelPin ? resolveSessionModelPinView(ds, getBot(ds.larkAppId).config) : undefined,
+          sessionCloseBusyNow(ds),
+          'private',
         );
         // 普通群发「仅自己可见」私密卡，话题群 / 单聊自动回退私聊 DM（两条通道都私密，
         // 不泄露写入 token）。fire-and-forget，保持卡片回调快速返回。
@@ -6281,7 +6341,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const unavailable = mode === 'screenshot' && !imageKey && !opts.canReceiveFreshFrame;
         const status = cachedStreamingCardStatus(ds);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -6455,6 +6515,30 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return;
     }
 
+    if (actionType === 'set_codex_app_follow_up_mode') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const desired = value?.desired;
+      const revision: unknown = value?.revision;
+      const state = ds ? codexAppFollowUpModeState(ds) : undefined;
+      if (!ds || !larkAppId || ds.larkAppId !== larkAppId || !operatorOpenId || !state
+        || ds.session.status !== 'active' || isSessionTransferring(ds) || isStreamingCardParkedOrPending(ds)
+        || !cardMessageId?.startsWith('om_') || cardMessageId !== ds.streamCardId
+        || !ds.streamCardNonce || value.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (desired !== 'steer' && desired !== 'queue')
+        || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+        return { toast: { type: 'warning', content: t('card.follow_up.unavailable', undefined, loc) } };
+      }
+      if (state.groupLocked) return { toast: { type: 'warning', content: t('card.follow_up.group_locked', undefined, loc) } };
+      let result;
+      try { result = sessionStore.setCodexAppFollowUpMode(ds.session, desired, revision); }
+      catch {
+        return { toast: { type: 'warning', content: t('card.follow_up.save_failed', undefined, loc) } };
+      }
+      scheduleCardPatch(ds, buildStreamingCardJson(ds), undefined, { userInitiated: true });
+      if (result === 'stale') return { toast: { type: 'warning', content: t('card.follow_up.stale', undefined, loc) } };
+      return { toast: { type: 'success', content: t(`card.follow_up.saved_${desired}`, undefined, loc) } };
+    }
+
     // Native header clicks are local to each viewer. Only this explicit
     // operator action changes the default shared by future card refreshes.
     if (actionType === 'pin_more_actions') {
@@ -6562,7 +6646,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -6701,7 +6785,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
         );
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,
@@ -7207,7 +7291,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // its Web Terminal port, so the status cannot assume a running CLI.
         const status = cachedStreamingCardStatus(ds);
         const cardJson = buildStreamingCard(
-          ds.session.sessionId,
+          streamingCardSession(ds),
           sessionAnchorId(ds),
           readUrl,
           turnTitle,

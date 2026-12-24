@@ -38,6 +38,8 @@ import {
   type TerminalWriteAction,
 } from './agent-workbench-terminal-control.js';
 import type { WorkbenchCapabilities } from './agent-workbench-capabilities.js';
+import { controlCsrfHeaders } from './control-csrf.js';
+import { openSessionWebLink } from './sessions.js';
 // 触屏鉴权契约只有一份实现，终端面板和会话坞共用（P1-17）。
 import { useTerminalViewLink, useTouchEnvironment } from './agent-workbench-touch.js';
 import {
@@ -363,7 +365,7 @@ function TerminalControlUnknown(props: { onRetry(): void }): React.JSX.Element {
   );
 }
 
-export function TerminalPane(props: PaneCommonProps & {
+type TerminalPaneProps = PaneCommonProps & {
   location: WorkbenchTerminalLocation | null;
   /** 这块面板是按哪个意图挂起来的，**两态**：
    *    false     行内「终端」的只读打开 → 还攥着租约就还回去；
@@ -385,7 +387,28 @@ export function TerminalPane(props: PaneCommonProps & {
   /** 同上，注入「这块 iframe 自报能不能写」的读数源（生产走
    *  `readTerminalFrameWrite`，读终端页同源的 `wsHasWrite`）。 */
   readFrameWrite?: (frame: HTMLIFrameElement | null) => TerminalFrameWrite;
-}): React.JSX.Element {
+};
+
+export function TerminalPane(props: TerminalPaneProps): React.JSX.Element {
+  if (props.session.nativeSessionWeb && props.session.status !== 'closed') {
+    const canOpen = props.authenticated && props.capabilities.canControl;
+    return (
+      <section className="wb-pane wb-terminal-pane" aria-label="终端面板">
+        <div className="wb-pane-empty">
+          {canOpen ? (
+            <button type="button" onClick={event => void openSessionWebLink(() => fetch(
+              `/api/sessions/${encodeURIComponent(props.session.sessionId)}/control/takeover?target=native`,
+              { method: 'POST', headers: controlCsrfHeaders() },
+            ), event.currentTarget)}>接管输入</button>
+          ) : <p>拥有终端操作权限后可打开此会话。</p>}
+        </div>
+      </section>
+    );
+  }
+  return <PtyTerminalPane {...props} />;
+}
+
+function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
   // 控制权的唯一状态机。散着的 useState 版本让观察轮询和写操作共用一个
   // generation，15 秒一发的轮询会把在途写的回执丢掉；失败又一律乐观压成只读。
   const [model, dispatch] = useReducer(terminalControlReducer, undefined, initialTerminalControlModel);

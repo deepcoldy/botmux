@@ -42,7 +42,9 @@ export function secureCodexHome(botHome: string): string {
       throw new Error('per-bot Codex home is not a regular directory');
     }
   } else {
-    mkdirSync(codexHome, { mode: 0o700 });
+    // recursive: concurrent cold starts for one bot can both pass the
+    // existsSync check; a plain mkdir then throws EEXIST for the loser.
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
   }
   const canonicalCodexHome = realpathSync(codexHome);
   if (!isInside(canonicalBotHome, canonicalCodexHome)) {

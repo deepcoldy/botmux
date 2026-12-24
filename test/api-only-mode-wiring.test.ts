@@ -24,6 +24,13 @@ import * as userToken from '../src/utils/user-token.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
+const coreOnlyDaemon = vi.hoisted(() => ({
+  startDaemon: async () => {},
+}));
+vi.mock('../src/daemon.js', () => ({
+  startDaemon: () => coreOnlyDaemon.startDaemon(),
+}));
+
 /**
  * API-only (core-only / headless) bot mode and no-Feishu-transport sessions.
  *
@@ -391,8 +398,8 @@ describe('core-only entrypoint', () => {
     const before = { ...process.env };
     let envAtStart: NodeJS.ProcessEnv | undefined;
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    coreOnlyDaemon.startDaemon = async () => { envAtStart = { ...process.env }; };
     vi.resetModules();
-    vi.doMock('../src/daemon.js', () => ({ startDaemon: async () => { envAtStart = { ...process.env }; } }));
     try {
       Object.assign(process.env, {
         HOME: home,
@@ -417,7 +424,7 @@ describe('core-only entrypoint', () => {
       expect(envAtStart!.BOTMUX_WORKER_HOST).toBeUndefined();
       expect(exit).not.toHaveBeenCalled();
     } finally {
-      vi.doUnmock('../src/daemon.js');
+      coreOnlyDaemon.startDaemon = async () => {};
       for (const k of Object.keys(process.env)) if (!(k in before)) delete process.env[k];
       Object.assign(process.env, before);
       rmSync(home, { recursive: true, force: true });

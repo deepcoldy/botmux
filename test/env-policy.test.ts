@@ -49,6 +49,19 @@ describe('per-bot environment policy', () => {
     expect('BOTMUX_DASHBOARD_FEISHU_H5_FUTURE' in env).toBe(false);
     expect(buildSessionChildEnv(host, { mode: 'inherit' })).toEqual(env);
   });
+  it('strips the retired TMates profile at inherited and configured normalization boundaries', () => {
+    const profile = { TMATES_BOT_PROFILE: '/retired/private-profile.json' };
+    for (const policy of [undefined, { mode: 'inherit' as const }, { mode: 'strict' as const }]) {
+      const inherited = inheritBotEnv({ ...host, ...profile, KEEP: 'host' }, policy);
+      const child = buildSessionChildEnv({ ...host, ...profile }, policy);
+      const injected = botInjectedEnv({ ...profile, KEEP: 'configured' }, policy);
+      expect(inherited.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(child.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(injected).toEqual({ KEEP: 'configured' });
+    }
+    // Even the worker-control boundary cannot carry the locator into a new worker.
+    expect(buildBotWorkerEnv({ ...host, ...profile }, { mode: 'inherit' }).TMATES_BOT_PROFILE).toBeUndefined();
+  });
   it('excludes unknown credentials at worker and CLI boundaries, grants exact names only', () => {
     const worker = buildBotWorkerEnv(host, strict);
     const env = buildSessionChildEnv(worker, strict);

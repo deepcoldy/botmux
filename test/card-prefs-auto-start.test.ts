@@ -9,6 +9,36 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+// Preload the transform graph outside any test body's 30s budget. freshModules
+// still resets and re-evaluates these modules for per-test isolation; only the
+// one-time cold transformation happens here, during file setup.
+import '../src/bot-registry.js';
+import '../src/services/bot-config-store.js';
+import '../src/services/card-prefs-store.js';
+import '../src/services/pin-streaming-card-change.js';
+import '../src/services/away-summary-focus-revocation.js';
+
+const configStoreMock = vi.hoisted(() => ({
+  factory: undefined as undefined | ((
+    actual: typeof import('../src/services/config-store.js'),
+  ) => Promise<typeof import('../src/services/config-store.js')> | typeof import('../src/services/config-store.js')),
+}));
+vi.mock('../src/services/config-store.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/services/config-store.js')>();
+  return {
+    ...actual,
+    get rmwBotEntry() {
+      // Static mock modules survive resetModules; start a fresh actual load for
+      // each cold importer so rmwBotEntry binds to that registry graph.
+      const currentPromise = vi.importActual<typeof import('../src/services/config-store.js')>('../src/services/config-store.js');
+      return (async (...args: any[]) => {
+        const current = await currentPromise;
+        const effective = configStoreMock.factory ? await configStoreMock.factory(current) : current;
+        return effective.rmwBotEntry(...args);
+      }) as typeof actual.rmwBotEntry;
+    },
+  };
+});
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
   class FakeClient {
@@ -21,8 +51,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 });
 
 async function freshModules() {
+  configStoreMock.factory = undefined;
   vi.resetModules();
-  vi.doUnmock('../src/services/config-store.js');
   const registry = await import('../src/bot-registry.js');
   const botConfigStore = await import('../src/services/bot-config-store.js');
   const store = await import('../src/services/card-prefs-store.js');
@@ -36,11 +66,8 @@ async function freshModulesWithConfigStoreMock(
     actual: typeof import('../src/services/config-store.js'),
   ) => Promise<typeof import('../src/services/config-store.js')> | typeof import('../src/services/config-store.js'),
 ) {
+  configStoreMock.factory = mockFactory;
   vi.resetModules();
-  vi.doMock('../src/services/config-store.js', async () => {
-    const actual = await vi.importActual<typeof import('../src/services/config-store.js')>('../src/services/config-store.js');
-    return mockFactory(actual);
-  });
   const registry = await import('../src/bot-registry.js');
   const botConfigStore = await import('../src/services/bot-config-store.js');
   const store = await import('../src/services/card-prefs-store.js');
@@ -70,7 +97,7 @@ describe('card-prefs store — 主动开工 fields', () => {
 
   afterEach(() => {
     delete process.env.BOTS_CONFIG;
-    vi.doUnmock('../src/services/config-store.js');
+    configStoreMock.factory = undefined;
   });
 
   function writeConfig(entry: Record<string, unknown> = {}) {

@@ -273,3 +273,7 @@ jobs:
             ip -6 addr add fd55::1/128 dev lo nodad
             bun test test/sandbox-network-linux.test.ts --timeout=30000
           '
+      - name: Verify compiled single-file __worker boots inside real Linux bwrap
+        env:
+          BOTMUX_TEST_BINARY: ${{ runner.temp }}/botmux-network-test
+        run: bun test test/worker-bwrap-compiled-binary.integration.test.ts --timeout=60000

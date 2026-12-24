@@ -37,6 +37,7 @@ import { createKiroCliAdapter } from './kiro-cli.js';
 import { createRiffAdapter } from './riff.js';
 import { createReasonixAdapter } from './reasonix.js';
 import { createDshAdapter } from './dsh.js';
+import { createDshWebAdapter } from './dsh-web.js';
 import { createDshTuiAdapter } from './dsh-tui.js';
 import { createMojoAdapter } from './mojo.js';
 import { createMinimaxAdapter } from './minimax.js';
@@ -96,6 +97,7 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   // The adapter itself launches a bundled Node runner; `dsh` (the CLI) is
   // its real second-stage dependency.
   dsh: 'dsh',
+  'dsh-web': undefined,
   // PTY-driven TUI variant of dsh. Selected via the bot's dshRuntime='tui'
   // toggle, not directly from the CLI dropdown (absent from CLI_ID_CHOICES).
   'dsh-tui': 'dsh-tui',
@@ -185,6 +187,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   reasonix: [],
   dsh: [],
   'dsh-tui': [],
+  'dsh-web': [],
   mojo: [],
   minimax: [],
   'remote-runner': [],
@@ -435,7 +438,7 @@ export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: 
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshWebAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -450,6 +453,51 @@ export function resolveEffectiveCliId(
   dshRuntime?: 'official' | 'tui',
 ): CliId {
   return (cliId === 'dsh' && dshRuntime === 'tui' ? 'dsh-tui' : cliId) as CliId;
+}
+
+/**
+ * Whether a CLI's native conversation id is an exact target that must survive
+ * the tier-2 repeated-restart fresh-demotion path. DSH SDK and DSH Web both
+ * address one stable server/SDK session (`session-<botmux id>` or the resumed
+ * native id); dropping `--resume` would silently create a different Host
+ * conversation. The PTY `dsh-tui` variant is intentionally excluded.
+ */
+export function cliKeepsExactResumeAcrossRestarts(cliId: string | undefined): boolean {
+  return cliId === 'dsh' || cliId === 'dsh-web';
+}
+
+const nativeSessionWebAdapters = new Map<string, () => CliAdapter>([['dsh-web', createDshWebAdapter]]);
+
+export function hasNativeSessionWeb(cliId: string | undefined): boolean {
+  return !!cliId && nativeSessionWebAdapters.has(cliId.toLowerCase());
+}
+
+export function nativeSessionWebAdapter(cliId: string | undefined): CliAdapter | undefined {
+  return cliId ? nativeSessionWebAdapters.get(cliId.toLowerCase())?.() : undefined;
+}
+
+/**
+ * Whether the session runs a dsh runner that auto-captures the turn's final
+ * text and delivers it to the chat itself (its first-turn `<botmux_identity>`
+ * forbids `botmux send`), so prompt envelopes must not demand the explicit
+ * `botmux send --response-kind final` reminder — the same runner-auto-delivery
+ * caliber as codex-app.
+ *
+ * `dsh-web` (the official Web API Gateway runner) is always runner-auto and is
+ * unaffected by the legacy `dshRuntime: 'tui'` toggle. For bare `dsh`, the
+ * PTY-driven `dsh-tui` variant (`dshRuntime: 'tui'`, effective id `dsh-tui`) is
+ * an ordinary send-mode PTY CLI and must keep the standard reminder; an
+ * undefined/unknown runtime is the official default. Passing the already-resolved
+ * `dsh-tui` id also returns false.
+ */
+export function isDshOfficialRunnerCliId(
+  cliId: string | null | undefined,
+  dshRuntime?: 'official' | 'tui',
+): boolean {
+  // dsh-web always runs the auto-delivering Web Gateway runner; the legacy
+  // dshRuntime tui toggle applies only to bare `dsh`.
+  if (cliId === 'dsh-web') return true;
+  return cliId === 'dsh' && dshRuntime !== 'tui';
 }
 
 /** Synchronous version for use in worker process. */
@@ -485,6 +533,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'riff': return createRiffAdapter(pathOverride);
     case 'reasonix': return createReasonixAdapter(pathOverride);
     case 'dsh': return createDshAdapter(pathOverride);
+    case 'dsh-web': return createDshWebAdapter();
     case 'dsh-tui': return createDshTuiAdapter(pathOverride);
     case 'mojo': return createMojoAdapter(pathOverride);
     case 'minimax': return createMinimaxAdapter(pathOverride);
