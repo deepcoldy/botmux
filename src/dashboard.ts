@@ -901,7 +901,7 @@ function dashboardRequestIdentity(
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
     platformMachineId: platformBinding?.machineId ?? null,
-    platformUrl: platformBinding?.platformUrl ?? null,
+    platformUrl: resolution.authScopePlatformUrl ?? platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),

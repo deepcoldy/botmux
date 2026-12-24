@@ -702,7 +702,7 @@ describe('platform request and capability revocation', () => {
     expect(resolvePlatformRequestBinding({ peer: null, bindings, primary: bindings[0]! }).trusted).toBe(true);
     expect(resolvePlatformRequestBinding({
       peer: { machineId: ID_A.machineId, platformUrl: A }, bindings, primary: bindings[0]!, pendingRemovals: [],
-    })).toEqual({ binding: bindings[0], trusted: true });
+    })).toMatchObject({ binding: bindings[0], trusted: true });
     expect(resolvePlatformRequestBinding({
       peer: { machineId: 'gone', platformUrl: A }, bindings, primary: bindings[0]!, pendingRemovals: [],
     }).trusted).toBe(false);

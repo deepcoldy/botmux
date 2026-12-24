@@ -252,6 +252,8 @@ export interface PlatformRequestBindingInput {
 
 export interface PlatformRequestBindingResolution {
   binding: PlatformBinding | null;
+  /** Stable alias-group scope for SSE/CSRF/terminal lease/audit, independent of active origin. */
+  authScopePlatformUrl?: string;
   /** False when a bridged request cannot be attributed to a live, non-revoked binding. */
   trusted: boolean;
 }
@@ -283,7 +285,22 @@ export function resolvePlatformRequestBinding(
       || pending.bindingGeneration === peerGeneration),
   );
   if (revoked) return { binding: peerBinding, trusted: false };
-  return { binding: peerBinding, trusted: true };
+  const authScope = bindings
+    .filter(binding => binding.machineId === peer.machineId
+      && (!peer.platformUrls || peer.platformUrls.includes(binding.platformUrl))
+      && (binding.bindingGeneration ?? 0) === (peer.platformGenerations?.[binding.platformUrl] ?? 0)
+      && !(input.pendingRemovals ?? []).some(pending =>
+        pending.machineId === binding.machineId
+        && pending.platformUrl === binding.platformUrl
+        && (pending.bindingGeneration === undefined
+          || pending.bindingGeneration === (peer.platformGenerations?.[binding.platformUrl] ?? 0))))
+    .map(binding => binding.platformUrl)
+    .sort()[0];
+  return {
+    binding: peerBinding,
+    trusted: true,
+    ...(authScope ? { authScopePlatformUrl: authScope } : {}),
+  };
 }
 
 /**

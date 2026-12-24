@@ -48,7 +48,7 @@ describe('multi-platform request identity', () => {
       platformUrls: [A, B],
     });
     const peer = platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32125 });
-    expect(resolvePlatformRequestBinding({ peer, bindings, primary: bindings[0]!, pendingRemovals: [] })).toEqual({
+    expect(resolvePlatformRequestBinding({ peer, bindings, primary: bindings[0]!, pendingRemovals: [] })).toMatchObject({
       binding: bindings[1], trusted: true,
     });
     expect(resolvePlatformRequestBinding({
@@ -74,7 +74,7 @@ describe('multi-platform request identity', () => {
     });
     const peer = platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32126 })!;
     expect(peer).toMatchObject({ platformUrl: B, bindingGeneration: 2 });
-    expect(resolvePlatformRequestBinding({ peer, bindings, primary: bindings[0]!, pendingRemovals: [] })).toEqual({
+    expect(resolvePlatformRequestBinding({ peer, bindings, primary: bindings[0]!, pendingRemovals: [] })).toMatchObject({
       binding: bindings[1], trusted: true,
     });
     expect(resolvePlatformRequestBinding({
@@ -116,6 +116,63 @@ describe('multi-platform request identity', () => {
       pendingRemovals: [],
     })).toEqual({ binding: null, trusted: false });
     forget();
+  });
+
+  it('keeps viewer auth scope stable across actual origin changes and retires revoked aliases', () => {
+    const bindings = [
+      { platformUrl: A, machineId: 'shared-machine', machineToken: 'token-a', bindingGeneration: 1 },
+      { platformUrl: B, machineId: 'shared-machine', machineToken: 'token-b', bindingGeneration: 2 },
+    ];
+    const peerA = {
+      machineId: 'shared-machine',
+      platformUrl: A,
+      platformUrls: [A, B],
+      bindingGeneration: 1,
+      platformGenerations: { [A]: 1, [B]: 2 },
+    };
+    const peerB = { ...peerA, platformUrl: B, bindingGeneration: 2 };
+    const first = resolvePlatformRequestBinding({ peer: peerA, bindings, primary: bindings[0]!, pendingRemovals: [] });
+    const second = resolvePlatformRequestBinding({ peer: peerB, bindings, primary: bindings[0]!, pendingRemovals: [] });
+    expect(first.binding?.platformUrl).toBe(A);
+    expect(second.binding?.platformUrl).toBe(B);
+    expect(first.authScopePlatformUrl).toBe(A);
+    expect(second.authScopePlatformUrl).toBe(A);
+
+    const common = {
+      legacyCookie: 'active-token',
+      activeToken: 'active-token',
+      roleHeader: 'owner' as const,
+      actorHeader: 'on_person',
+      scopesHeader: 'dashboard:manage',
+      platformMachineId: 'shared-machine',
+      platformActorScope: (machineId: string, platformUrl?: string) => `${machineId}:${platformUrl}`,
+      legacyAuthSessionId: (token: string) => `legacy-${token}`,
+      h5: null,
+    };
+    const firstIdentity = resolveDashboardIdentity({ ...common, platformUrl: first.authScopePlatformUrl });
+    const secondIdentity = resolveDashboardIdentity({ ...common, platformUrl: second.authScopePlatformUrl });
+    expect(firstIdentity?.authSessionId).toBe(secondIdentity?.authSessionId);
+
+    expect(resolvePlatformRequestBinding({
+      peer: peerB,
+      bindings: [bindings[1]!],
+      primary: bindings[1]!,
+      pendingRemovals: [],
+    }).authScopePlatformUrl).toBe(B);
+    expect(resolvePlatformRequestBinding({
+      peer: peerB,
+      bindings,
+      primary: bindings[0]!,
+      pendingRemovals: [{ platformUrl: A, machineId: 'shared-machine', bindingGeneration: 1 }],
+    }).authScopePlatformUrl).toBe(B);
+    expect(resolvePlatformRequestBinding({
+      peer: peerB,
+      bindings,
+      primary: bindings[0]!,
+      // Legacy pending has no generation and must retire the preferred scope
+      // across every generation, not only generation 0.
+      pendingRemovals: [{ platformUrl: A, machineId: 'shared-machine' }],
+    }).authScopePlatformUrl).toBe(B);
   });
 
   it('derives distinct actor sessions when two platforms share a machineId', () => {
