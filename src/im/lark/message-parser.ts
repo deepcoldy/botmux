@@ -2802,18 +2802,26 @@ function isNonEmptyLocalizedValue(value: unknown): boolean {
 function firstLocalizedValue(i18n: unknown, requireNonEmpty = true): unknown {
   if (!i18n || typeof i18n !== 'object' || Array.isArray(i18n)) return undefined;
   const record = i18n as Record<string, unknown>;
-  const localeLikeKey = /^[a-z]{2,3}(?:_[a-z]{2,4})?$/i;
-  const keys = [
-    ...CARD_LOCALIZED_PREFERENCE,
-    ...Object.keys(record).filter(key => !CARD_LOCALES.includes(key) && localeLikeKey.test(key)),
-  ];
-  for (const key of new Set(keys)) {
+  for (const key of CARD_LOCALIZED_PREFERENCE) {
     const candidate = record[key];
     if (candidate === undefined || candidate === null) continue;
     if (requireNonEmpty && !isNonEmptyLocalizedValue(candidate)) continue;
     return candidate;
   }
   return undefined;
+}
+
+const CARD_INVISIBLE_CHARS_RE = /\p{Cf}/gu;
+
+function localizedElementsAreReadable(elements: unknown, numberer: ImgNumberer): elements is any[] {
+  if (!Array.isArray(elements) || elements.length === 0) return false;
+  const synthetic = JSON.stringify({ elements });
+  const resources = extractResources('interactive', synthetic, numberer);
+  if (resources.length > 0) return true;
+  const rendered = extractCardContent(synthetic, numberer)
+    .replace(CARD_INVISIBLE_CHARS_RE, '')
+    .trim();
+  return rendered.length > 0 && !isPlaceholderOnlyText(rendered);
 }
 
 function resolveCardHeader(card: any): Record<string, any> | undefined {
@@ -2827,8 +2835,15 @@ function resolveCardHeader(card: any): Record<string, any> | undefined {
 function resolveCardRootElements(card: any): any[] | null {
   if (Array.isArray(card?.body?.elements)) return card.body.elements;
   if (Array.isArray(card?.elements)) return card.elements;
-  const localized = firstLocalizedValue(card?.i18n_elements);
-  return Array.isArray(localized) ? localized : null;
+  const i18nElements = card?.i18n_elements;
+  if (!i18nElements || typeof i18nElements !== 'object' || Array.isArray(i18nElements)) return null;
+  const record = i18nElements as Record<string, unknown>;
+  const numberer = createImgNumberer();
+  for (const key of CARD_LOCALIZED_PREFERENCE) {
+    const candidate = record[key];
+    if (localizedElementsAreReadable(candidate, numberer)) return candidate;
+  }
+  return null;
 }
 
 /** True when a Format A (simplified API list view) interactive card carries a

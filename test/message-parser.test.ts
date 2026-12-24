@@ -2915,6 +2915,44 @@ describe('Inbound card link targets across formats', () => {
       },
     };
     expect(extractCardContent(JSON.stringify(emptyChinese))).toBe('English body');
+
+    for (const nonLocaleKey of ['url', 'id', 'app', 'foo']) {
+      const unknownKeyCard = {
+        i18n_elements: {
+          [nonLocaleKey]: [
+            { tag: 'markdown', content: `BODY:${nonLocaleKey}` },
+            { tag: 'img', img_key: `img_${nonLocaleKey}` },
+          ],
+        },
+      };
+      const raw = JSON.stringify(unknownKeyCard);
+      expect(extractCardContent(raw)).toBe('[卡片]');
+      expect(extractResources('interactive', raw)).toEqual([]);
+    }
+  });
+
+  it('falls back from non-empty but unreadable locale bodies and resources', () => {
+    const card = {
+      i18n_elements: {
+        zh_cn: [
+          { tag: 'markdown', content: '' },
+          { tag: 'markdown', content: '   ' },
+          { tag: 'markdown', content: '\u200b' },
+          { tag: 'custom', secret: 'hidden node' },
+        ],
+        en_us: [
+          { tag: 'markdown', content: 'English fallback' },
+          { tag: 'img', img_key: 'img_en' },
+        ],
+      },
+    };
+    const raw = JSON.stringify(card);
+    const numberer = createImgNumberer();
+    const resources = extractResources('interactive', raw, numberer);
+    const out = extractCardContent(raw, numberer);
+    expect(resources).toEqual([{ type: 'image', key: 'img_en', name: 'img_en.jpg' }]);
+    expect(out).toBe('English fallback\n[图片 1]');
+    expect(out).not.toContain('hidden node');
   });
 
   it('keeps href variables inside tilde fences literal', () => {
