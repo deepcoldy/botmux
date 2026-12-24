@@ -191,6 +191,13 @@ class PostgresFeedbackStore implements FeedbackStore {
   /** Advance only the cursor revision of an event corrected in place. The write
    *  order transaction serializes the counter with other event producers. */
   private async reviseFeedbackEventStream(client: PoolClient, eventId: string): Promise<void> {
+    // The stream/counter tables are created lazily by readFeedbackEventsAfter.
+    // A webhook-only deployment with no cursor consumer may never have created
+    // them; skipping the revision is safe because the first later read backfills
+    // every feedback_event, including this correction. Without this guard the
+    // missing relation would throw and roll back the whole correction txn.
+    const streamReg = (await client.query(`SELECT to_regclass('feedback_event_stream') AS reg`)).rows[0]?.reg;
+    if (!streamReg) return;
     const existing = (await client.query('SELECT sequence FROM feedback_event_stream WHERE event_id=$1', [eventId])).rows[0];
     if (!existing) return;
     const revision = (await client.query('UPDATE feedback_event_stream_counter SET value=value+1 WHERE singleton=1 RETURNING value')).rows[0].value;

@@ -312,4 +312,26 @@ describe('PostgreSQL feedback integration', () => {
     expect(correctedClaim[0].outboxId).toBe(initialPending.outboxId);
     expect(correctedClaim[0].event.data.nativeTurnId).toBe('nt-pending-late');
   });
+
+  it('commits the late native ID correction when the cursor stream tables were never created', async () => {
+    const { store, target } = await fixture();
+    // A webhook-only deployment never calls readFeedbackEventsAfter, so the lazy
+    // feedback_event_stream/_counter tables do not exist yet.
+    const streamReg = await admin!.query(`SELECT to_regclass($1) AS reg`, [`${target.schema}.feedback_event_stream`]);
+    expect(streamReg.rows[0].reg).toBeNull();
+
+    const delivery = await store.recordTurnDelivery({
+      botAppId: 'app', sessionId: 'session', turnId: 'no-stream-late', platform: 'lark',
+      platformAppId: 'app', platformMessageId: 'no-stream-late', content: 'answer', cardMode: 'card', status: 'delivered',
+    });
+    await store.recordTurnTerminal({ botAppId: 'app', sessionId: 'session', turnId: 'no-stream-late', status: 'completed' });
+    // Must not throw "relation feedback_event_stream does not exist" and roll back.
+    const corrected = await store.recordTurnTerminal({
+      botAppId: 'app', sessionId: 'session', turnId: 'no-stream-late', status: 'completed', nativeTurnId: 'nt-no-stream',
+    });
+    expect(corrected?.nativeTurnId).toBe('nt-no-stream');
+    expect((await store.findDeliveryById(delivery.deliveryId))?.nativeTurnId).toBe('nt-no-stream');
+    const completion = (await store.listTurnCompletionEvents()).find(event => event.deliveryId === delivery.deliveryId);
+    expect(completion?.payload.nativeTurnId).toBe('nt-no-stream');
+  });
 });
