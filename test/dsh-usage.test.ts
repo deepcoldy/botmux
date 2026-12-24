@@ -1,14 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { foldDshUsage, readDshUsage } from '../src/services/dsh-usage.js';
+import { compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
 import { buildReplyCardFooter } from '../src/im/lark/md-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 
 const paths: string[] = [];
-afterEach(() => { vi.unstubAllEnvs(); for (const p of paths.splice(0)) rmSync(p, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); for (const p of paths.splice(0)) rmSync(p, { recursive: true, force: true }); });
 const row = (turn: number, step: number, inputTokens: number, outputTokens: number, cacheReadTokens = 0, cacheWriteTokens = 0) =>
   JSON.stringify({ type: 'assistant/message', data: { turn, step, usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } } }) + '\n';
 const id = 'session-test';
@@ -68,5 +68,41 @@ describe('DSH usage', () => {
     writeFileSync(outside, zlib.zstdCompressSync(Buffer.from(row(1, 1, 3, 2))));
     symlinkSync(outside, path);
     expect(readDshUsage(id, '/example/project.v1', { DSH_HOME: home })).toBeNull();
+  });
+  it('encodes the project key exactly like the native store, including escapes', () => {
+    expect(dshProjectKey('/example/project.v1')).toBe('--example-project.v1--');
+    expect(dshProjectKey('/tmp/a b')).toBe('--tmp-a~0020b--');
+    expect(dshProjectKey('/Users/张三/proj')).toBe('--Users-~5F20~4E09-proj--');
+    // Upstream keeps a trailing separator dash inside the wrapping.
+    expect(dshProjectKey('/a/b/')).toBe('--a-b---');
+    expect(dshProjectKey('/')).toBe('--root--');
+    const key = dshProjectKey(`/${'a'.repeat(300)}`);
+    expect(key).toBe(`--${'a'.repeat(251)}--`);
+  });
+  it('reads a log under a space-containing cwd using the escaped project key', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-space-')); paths.push(home);
+    const cwd = '/tmp/a b';
+    const dir = join(home, 'sessions', dshProjectKey(cwd), id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(row(1, 1, 3, 2))));
+    expect(readDshUsage(id, cwd, { DSH_HOME: home })).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+  });
+  it('rejects a compressed log larger than the cap', () => {
+    const { home, path } = store();
+    const fd = openSync(path, 'w');
+    try { ftruncateSync(fd, MAX_COMPRESSED + 1); } finally { closeSync(fd); }
+    expect(readDshUsage(id, '/example/project.v1', { DSH_HOME: home })).toBeNull();
+  });
+  it('rejects a payload whose decompressed size exceeds the cap', () => {
+    const { home, path } = store();
+    writeFileSync(path, zlib.zstdCompressSync(Buffer.alloc(MAX_DECOMPRESSED + 1)));
+    expect(readDshUsage(id, '/example/project.v1', { DSH_HOME: home })).toBeNull();
+  });
+  it('keeps the cap boundaries inclusive at the limit and exclusive above it', () => {
+    expect(compressedSizeAllowed(MAX_COMPRESSED)).toBe(true);
+    expect(compressedSizeAllowed(MAX_COMPRESSED + 1)).toBe(false);
+    expect(compressedSizeAllowed(0)).toBe(false);
+    expect(decompressedSizeAllowed(MAX_DECOMPRESSED)).toBe(true);
+    expect(decompressedSizeAllowed(MAX_DECOMPRESSED + 1)).toBe(false);
   });
 });

@@ -3,14 +3,51 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 
-const MAX_COMPRESSED = 32 * 1024 * 1024;
-const MAX_DECOMPRESSED = 96 * 1024 * 1024;
+export const MAX_COMPRESSED = 32 * 1024 * 1024;
+export const MAX_DECOMPRESSED = 96 * 1024 * 1024;
+/** A non-empty artifact at or under the compressed byte bound is readable. */
+export function compressedSizeAllowed(size: number): boolean {
+  return Number.isSafeInteger(size) && size > 0 && size <= MAX_COMPRESSED;
+}
+/** Decompressed output at or under the byte bound may be folded. */
+export function decompressedSizeAllowed(size: number): boolean {
+  return Number.isSafeInteger(size) && size <= MAX_DECOMPRESSED;
+}
 const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
 type Counters = Record<typeof fields[number], number>;
 const zero = (): Counters => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 });
 type Context = { usedTokens: number; windowTokens?: number; percentUsed?: number };
 export type DshSessionUsage = Counters & { turns: number; latest: Counters; context?: Context };
 const cache = new Map<string, { stamp: string; usage: DshSessionUsage | null }>();
+
+/**
+ * Project directory key used by the native dsh JSONL persistence
+ * (`projectKey` in @deepseek-ai/dsh-session-persistence-jsonl). The native
+ * store groups logs under `sessions/<key>/<session-id>/`, so this must match
+ * its encoding exactly: separators collapse to one `-`; every other code unit
+ * outside `[A-Za-z0-9._-]` (including spaces and non-ASCII) is escaped as
+ * `~XXXX`; the result is wrapped in `--…--` and bounded to 251 chars.
+ * The encoding is stable across the 0.1.x–0.3.x dsh releases.
+ */
+export function dshProjectKey(cwd: string): string {
+  let readable = '';
+  let separatorRun = false;
+  for (let i = 0; i < cwd.length; i++) {
+    const code = cwd.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-';
+      separatorRun = true;
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch;
+      separatorRun = false;
+    } else {
+      readable += `~${code.toString(16).toUpperCase().padStart(4, '0')}`;
+      separatorRun = false;
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`;
+}
 
 /** One usage sample per native turn/step; totalTokens is redundant. */
 export function foldDshUsage(jsonl: string): DshSessionUsage | null {
@@ -80,16 +117,15 @@ export function readDshUsage(nativeId: string | undefined, cwd: string | undefin
     const paths = new Set([resolve(cwd)]);
     try { paths.add(realpathSync(cwd)); } catch { /* The lexical directory may have moved. */ }
     for (const dir of paths) {
-      const slug = dir.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '');
-      if (!slug) continue;
+      const slug = dshProjectKey(dir);
       const name = 'session.v4.jsonl.zstd';
-      const expected = join(root, `--${slug}--`, nativeId, name);
+      const expected = join(root, slug, nativeId, name);
       let fd: number | undefined;
       try {
         if (realpathSync(dirname(expected)) !== dirname(expected) || relative(root, expected).startsWith('..')) continue;
         fd = openSync(expected, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         const st = fstatSync(fd);
-        if (!st.isFile() || st.size <= 0 || st.size > MAX_COMPRESSED) return null;
+        if (!st.isFile() || !compressedSizeAllowed(st.size)) return null;
         const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
         const saved = cache.get(expected);
         if (saved?.stamp === stamp) return saved.usage;
@@ -101,7 +137,7 @@ export function readDshUsage(nativeId: string | undefined, cwd: string | undefin
           offset += n;
         }
         const data = zlib.zstdDecompressSync(buf, { maxOutputLength: MAX_DECOMPRESSED });
-        if (data.length > MAX_DECOMPRESSED) return null;
+        if (!decompressedSizeAllowed(data.length)) return null;
         const usage = foldDshUsage(data.toString('utf8'));
         if (cache.size >= 32) cache.delete(cache.keys().next().value!);
         cache.set(expected, { stamp, usage });
