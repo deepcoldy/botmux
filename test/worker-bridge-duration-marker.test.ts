@@ -263,14 +263,18 @@ describe('worker bridge: a held turn when the CLI generation ends', () => {
     const w = exitPath(heldTurn(3));
     w.drainBeforeInterrupt();
     w.cliExit('om_turn', 3);
-    expect(w.terminals).toEqual([['om_turn', 'completed', undefined, 3, undefined, undefined]]);
+    // PR #6108 appends remoteMeta/releaseClaim/nativeTurnId; the fixture user
+    // record id "u1" is carried as the Claude native turn id.
+    expect(w.terminals).toEqual([['om_turn', 'completed', undefined, 3, undefined, undefined,
+      ...Array(7).fill(undefined), true, 'u1']]);
   });
 
   it('settles an ordinary held turn at watcher teardown instead of clearing it away', () => {
     const queue = heldTurn();
     const w = exitPath(queue);
     w.stopBridgeWatcher();
-    expect(w.terminals).toEqual([['om_turn', 'completed', undefined, undefined, undefined, undefined]]);
+    expect(w.terminals).toEqual([['om_turn', 'completed', undefined, undefined, undefined, undefined,
+      ...Array(7).fill(undefined), true, 'u1']]);
     expect(queue.peek()).toEqual([]);
   });
 });

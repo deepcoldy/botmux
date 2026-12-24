@@ -297,6 +297,7 @@ import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import { scrubWorktreeNoticeText, worktreeNoticeRedacted } from './services/worktree-notice-privacy.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
+import { lookupTurnNativeTurnId } from './core/turn-native-anchor.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
 import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescriptionsOnOpenPlatform, updateBotDescriptionsOnOpenPlatform } from './services/open-platform-rename.js';
@@ -42639,6 +42640,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // enqueues (a hosted-team may have enabled feedback with no bot-level
       // config, so we must not gate on bot config alone).
       if (context.deliveryStatus !== 'pending' && !getBot(ds.larkAppId).config.apiOnly) {
+        const nativeTurnId = terminal.nativeTurnId
+          ?? lookupTurnNativeTurnId(ds, terminal.turnId, terminal.dispatchAttempt);
         void enqueueTurnTerminal({
           dataDir: config.session.dataDir,
           botAppId: ds.larkAppId,
@@ -42647,6 +42650,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             turnId: terminal.turnId,
             dispatchAttempt: terminal.dispatchAttempt,
             status: context.deliveryStatus ?? terminal.status,
+            ...(nativeTurnId ? { nativeTurnId } : {}),
             // Carry the worker's real completion instant and native execution
             // span. Without these the store can only stamp its own write time
             // and leave duration NULL, which is what made recorded "completion
