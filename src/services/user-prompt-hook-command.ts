@@ -34,18 +34,16 @@ export async function runUserPromptHook(): Promise<void> {
 
   let prompt: string | undefined;
   let rolloutPath: string | undefined;
-  let cwd: string | undefined;
   let nativeWakeTaskIds: string[] | undefined;
   try {
     const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0]
-      & { hook_event_name?: unknown; transcript_path?: unknown; cwd?: unknown } | null;
+      & { hook_event_name?: unknown; transcript_path?: unknown } | null;
     if (typeof p?.transcript_path === 'string') rolloutPath = p.transcript_path;
-    if (typeof p?.cwd === 'string') cwd = p.cwd;
     // Codex SessionStart(compact): the compaction just dropped the fixed
     // declarations an earlier hook delivered.
     if (p?.hook_event_name === 'SessionStart') {
-      const { keptSessionRules, sessionRulesAfterCompaction } = await import('./codex-session-rules.js');
-      const rules = rolloutPath
+      const { isExtraHookCopy, keptSessionRules, sessionRulesAfterCompaction } = await import('./codex-session-rules.js');
+      const rules = rolloutPath && !await isExtraHookCopy(rolloutPath)
         && await sessionRulesAfterCompaction(rolloutPath, sessionId, keptSessionRules(sessionId, resolveBotmuxDataDir()));
       if (rules) return writeAdditionalContext('SessionStart', rules);
       process.exit(0);
@@ -148,11 +146,12 @@ export async function runUserPromptHook(): Promise<void> {
   if (!nativeWakeTaskIds) {
     let context = claimed;
     try {
-      const { keptSessionRules, withSessionRules } = await import('./codex-session-rules.js');
+      const { isExtraHookCopy, keptSessionRules, withSessionRules } = await import('./codex-session-rules.js');
       context = await withSessionRules({
-        sessionId, rolloutPath, cwd, prompt, claimed, kept: keptSessionRules(sessionId, resolveBotmuxDataDir()),
+        sessionId, rolloutPath, prompt, claimed, kept: keptSessionRules(sessionId, resolveBotmuxDataDir()),
         // Codex names its thread to the commands it runs, never to its own hooks.
         nested: !!process.env.CODEX_THREAD_ID,
+        extraCopy: await isExtraHookCopy(rolloutPath),
       });
     } catch { /* fail open with what was claimed */ }
     if (context) return writeAdditionalContext('UserPromptSubmit', context);

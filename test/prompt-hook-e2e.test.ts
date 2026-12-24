@@ -88,6 +88,8 @@ async function runUserPromptHook(opts: {
   payload?: Record<string, unknown>;
   /** The Codex thread whose model ran the CLI this hook belongs to. */
   codexThreadId?: string;
+  /** The command an installed hooks.json has for it, run the way Codex does. */
+  installed?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -108,7 +110,10 @@ async function runUserPromptHook(opts: {
   } else delete env[CLAUDE_NATIVE_WAKE_MARKER];
 
   return new Promise((resolveDone, rejectDone) => {
-    const child = spawn(command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook'], {
+    const [file, args] = opts.installed
+      ? ['sh', ['-c', opts.installed]] as const
+      : [command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook']] as const;
+    const child = spawn(file, args, {
       cwd: REPO_ROOT,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -278,18 +283,82 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(await run('01a2a8e2-af4e-74d0-8bed-878d7e302388')).toMatchObject({ status: 0, stdout: '' });
   });
 
-  it('leaves a second copy of the hook, from the project Codex runs in, with nothing to add', async () => {
+  describe('of a bot with a CODEX_HOME of its own, run in the home directory: Codex starts the hook of both', () => {
     const sessionId = 'e2e-two-hooks';
-    keepSessionRules(sessionId, declarations(sessionId), dataDir);
-    const sessions = join(rootDir, 'bot-codex', 'sessions');
-    mkdirSync(sessions, { recursive: true });
-    const transcript_path = join(sessions, 'rollout-2026-12-24T10-00-00-e2e.jsonl');
-    writeFileSync(transcript_path, readFileSync(codexRollout()));
-    const run = () => runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: 1, prompt: '',
-      payload: { hook_event_name: 'UserPromptSubmit', prompt: '继续', transcript_path, cwd: homeDir } });
-    expect((await run()).stdout).toContain(declarations(sessionId).split('\n')[0]);
-    installHook('codex', { configPath: join(homeDir, '.codex', 'hooks.json'), format: 'codex-hooks', userPromptSubmitCommand: 'botmux user-prompt-hook' }, 'botmux hook codex');
-    expect(await run()).toMatchObject({ status: 0, stdout: '' });
+    const reminder = '<botmux_reminder>提醒</botmux_reminder>';
+    let commands: string[];
+    let userPromptSubmitCommand: string;
+    let transcript_path: string;
+    const start = async (installed: string, payload: Record<string, unknown>, ipcPort = 1) => {
+      const { status, stdout, stderr } = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort, prompt: '', installed,
+        payload: { transcript_path, cwd: homeDir, ...payload } });
+      expect(status, stderr).toBe(0);
+      return stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext as string : '';
+    };
+    const startBoth = (payload: Record<string, unknown>) => Promise.all(commands.map(command => start(command, payload)));
+    beforeEach(() => {
+      const { command, prefixArgs } = tsRunnerPrefix();
+      userPromptSubmitCommand = [command, ...prefixArgs, CLI_ENTRY, 'user-prompt-hook'].map(arg => JSON.stringify(arg)).join(' ')
+        .replace(/"user-prompt-hook"$/, 'user-prompt-hook');
+      const codexHome = join(rootDir, 'bots', APP_ID, 'codex');
+      commands = [codexHome, join(homeDir, '.codex')].map(dir => {
+        const configPath = join(dir, 'hooks.json');
+        mkdirSync(dir, { recursive: true });
+        installHook('codex', { configPath, format: 'codex-hooks', userPromptSubmitCommand }, 'botmux hook codex');
+        return JSON.parse(readFileSync(configPath, 'utf8')).hooks.UserPromptSubmit[0].hooks[0].command;
+      });
+      transcript_path = join(codexHome, 'sessions', 'rollout-2026-12-24T10-00-00-e2e.jsonl');
+      mkdirSync(join(codexHome, 'sessions'));
+      keepSessionRules(sessionId, declarations(sessionId), dataDir);
+    });
+
+    /** The daemon hands a context out once; `claimer` is the one that asks first. */
+    it.each([
+      ['its own hook gets the opening\'s context', 0, false],
+      ['the other hook gets the opening\'s context', 1, false],
+      ['the answer to its own hook is lost', 0, true],
+      ['the answer to the other hook is lost', 1, true],
+    ])('they add the declarations once when %s', async (_label, claimer, lost) => {
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      const opening = `${declarations(sessionId)}\n\n${reminder}`;
+      let claims = 0;
+      const server = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          if (req.method !== 'POST') { res.writeHead(404).end(); return; } // someone else on this host
+          const first = claims++ === 0;
+          if (first && lost) req.socket.destroy();
+          else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, ...(first ? { envelope: opening } : {}) }));
+        });
+      });
+      await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+      const { port } = server.address() as { port: number };
+      try {
+        const turn = { hook_event_name: 'UserPromptSubmit', prompt: '继续' };
+        const added = [await start(commands[claimer]!, turn, port), await start(commands[1 - claimer]!, turn, port)].join('');
+        expect(claims).toBe(2);
+        expect(added.split(declarations(sessionId))).toHaveLength(2);
+        expect(added.split(reminder)).toHaveLength(lost ? 1 : 2);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>(done => server.close(() => done()));
+      }
+    });
+
+    it('they add the declarations once for a message typed in the terminal, and after a compaction', async () => {
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      expect(await startBoth({ hook_event_name: 'UserPromptSubmit', prompt: '继续' })).toEqual([declarations(sessionId), '']);
+      writeFileSync(transcript_path, readFileSync(codexRollout(
+        hookRecord(declarations(sessionId)), { type: 'compacted', payload: { message: '', replacement_history: [] } })));
+      expect(await startBoth({ hook_event_name: 'SessionStart', source: 'compact' })).toEqual([declarations(sessionId), '']);
+    });
+
+    it('neither leaves them to the other in a Codex that loaded both before an upgrade', async () => {
+      commands = [userPromptSubmitCommand, userPromptSubmitCommand];
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      expect(await startBoth({ hook_event_name: 'UserPromptSubmit', prompt: '继续' }))
+        .toEqual([declarations(sessionId), declarations(sessionId)]);
+    });
   });
 
   it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {

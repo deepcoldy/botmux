@@ -1,9 +1,11 @@
 import { dirname, join } from 'node:path';
 import { config } from '../config.js';
+import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveSandboxMode, resolveSpawnNetworkShape } from '../adapters/cli/sandbox-mode.js';
+import { codexRpcEligible } from '../codex-rpc-lifecycle.js';
 import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { credentialSourceForcesBotHome } from '../services/cli-credential-source.js';
 import { sessionRulesIn } from '../services/codex-session-rules.js';
@@ -21,7 +23,8 @@ const LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
  * closed so the caller inlines the envelope instead of writing a sidecar that
  * a reforked/non-hook generation might never claim. An envelope holding the fixed
  * session declarations also needs the hook that restores them after a compaction,
- * the same condition under which an opening hides them.
+ * the same condition under which an opening hides them. For Codex the same goes for
+ * everything else that can keep its hooks from running.
  */
 export function canReplayViaLivePromptHook(ds: DaemonSession, hookEnvelope: string): boolean {
   if (!ds.worker || ds.worker.killed || ds.worker.connected === false || !ds.initConfig) return false;
@@ -40,6 +43,9 @@ export function canReplayViaLivePromptHook(ds: DaemonSession, hookEnvelope: stri
     return false;
   }
   if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return false;
+  const isCodex = adapter.id === 'codex';
+  // Input that goes through the app server brings its context along by itself.
+  if (isCodex && codexRpcEligible({ ...init, prompt: 'replay' })) return false;
   const base = adapter.hookInstall.configPath;
   if (!base) return false;
 
@@ -74,17 +80,19 @@ export function canReplayViaLivePromptHook(ds: DaemonSession, hookEnvelope: stri
 
   let effectivePath: string;
   if (init.assistantOwnerOpenId !== undefined) {
-    if (!isValidAssistantOpenId(init.assistantOwnerOpenId) || sandboxMode !== 'oncall' || !needsRedirect || !dataDir) {
+    if (isCodex || !isValidAssistantOpenId(init.assistantOwnerOpenId) || sandboxMode !== 'oncall' || !needsRedirect || !dataDir) {
       return false;
     }
     const botHome = botHomePath(dirname(dataDir), ds.larkAppId);
     effectivePath = join(assistantUserHome(botHome, init.assistantOwnerOpenId), 'claude', 'settings.json');
   } else if (needsRedirect) {
     if (!dataDir) return false;
-    effectivePath = join(botHomePath(dirname(dataDir), ds.larkAppId), 'claude', 'settings.json');
+    const botHome = botHomePath(dirname(dataDir), ds.larkAppId);
+    effectivePath = isCodex ? join(botHome, 'codex', 'hooks.json') : join(botHome, 'claude', 'settings.json');
   } else {
     effectivePath = base;
   }
+  if (isCodex && !codexRunsPromptHooks(effectivePath, init, config.bypassCodexHookTrust !== false)) return false;
   return sessionRulesIn(hookEnvelope)
     ? hasInstalledSessionRulesHookCached(effectivePath) : hasInstalledPromptHookCached(effectivePath);
 }

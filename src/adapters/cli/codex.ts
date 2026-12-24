@@ -94,6 +94,21 @@ export function codexPromptHookConfigEnabled(configPath: string, profile?: strin
   return enabled !== false;
 }
 
+/** Whether a Codex launched this way runs the prompt hooks installed at `hooksPath`.
+ * A botmux-owned plain TUI has no human available for Codex's "Press t to trust"
+ * review: without the process-level bypass, stripped input could wedge behind that
+ * page. Config and hooks are those of the same effective CODEX_HOME, including
+ * oncall BOT_HOME redirects, and the launch profile. */
+export function codexRunsPromptHooks(
+  hooksPath: string,
+  launch: { cliVersion?: string; disableCliBypass?: boolean; codexProfile?: string },
+  bypassHookTrust: boolean,
+): boolean {
+  return (launch.cliVersion === undefined || codexInvisiblePromptHookVersionSupported(launch.cliVersion))
+    && launch.disableCliBypass !== true && bypassHookTrust
+    && codexPromptHookConfigEnabled(join(dirname(hooksPath), 'config.toml'), launch.codexProfile);
+}
+
 const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
 const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
 
@@ -312,6 +327,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
   /** When the CLI in this pane was launched into a conversation of its own;
    *  undefined when it resumed one, or unknown (reattached). */
   let freshSince: number | undefined;
+  /** The conversation it was launched to fork, which is another session's. */
+  let forkedFrom: string | undefined;
   const supportsInvisiblePromptHook = (): boolean => {
     if (invisiblePromptHookSupported !== undefined) return invisiblePromptHookSupported;
     const cacheKey = `${rawBin}\0${dataHome()}\0${process.env.PATH ?? ''}`;
@@ -575,6 +592,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // before the subcommand so a launcher's earlier -c remains active; keep
       // other flags in their original subcommand scope.
       freshSince = codexSessionId ? undefined : Date.now();
+      forkedFrom = forkSession ? codexSessionId?.toLowerCase() : undefined;
       if (!codexSessionId) return freshArgs;
       onResumeTarget?.(codexSessionId);
       const rootConfigArgs: string[] = [];
@@ -667,10 +685,13 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         ? (sid) => !!sid && sid.toLowerCase() === expectedRemoteSid.toLowerCase()
         : cliPid
           ? (sid) => {
-            if (!sid) return false;
+            // A starting fork can still hold only its source's rollout, while the
+            // source is sent the same words.
+            if (!sid || (hookedSessionId && sid.toLowerCase() === forkedFrom)) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
-            if (owned?.size) return owned.has(sid.toLowerCase());
-            if (!hookedSessionId) return true;
+            if (owned?.has(sid.toLowerCase())) return true;
+            if (!hookedSessionId) return !owned?.size;
+            if (owned?.size) return declaredSession(sid, writeStartedAt) === hookedSessionId;
             // Unmarked text says nothing about whose line this is, but a CLI with a
             // conversation of its own cannot have started one before its launch.
             if (freshSince !== undefined && (codexThreadCreatedAt(sid) ?? freshSince) < freshSince) return false;
@@ -691,8 +712,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           ? (sid) => {
             if (!sid) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
-            if (owned?.size) return owned.has(sid.toLowerCase());
-            return (correlated || (!!hookedSessionId && declaredSession(sid) === hookedSessionId))
+            if (owned?.has(sid.toLowerCase())) return true;
+            // With other rollouts open, only an accepted declaration of this write gets here.
+            return (hookedSessionId ? declaredSession(sid) === hookedSessionId : correlated && !owned?.size)
               && bindCodexSessionFromCorrelatedInput(pty, cliPid, sid);
           }
           : undefined;

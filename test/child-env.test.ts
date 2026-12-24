@@ -123,6 +123,12 @@ describe('redactChildEnv()', () => {
     expect(out.KEEP).toBe('v');
   });
 
+  it('does not pass on the thread of a Codex whose shell restarted the daemon', () => {
+    // The hooks of a session's own Codex would take it for one nested in that thread.
+    expect(redactChildEnv({ CODEX_THREAD_ID: '019dd80d-d922-7a11-8339-0208d8c5b4e0', CODEX_HOME: '/h', KEEP: 'v' }))
+      .toEqual({ CODEX_HOME: '/h', KEEP: 'v' });
+  });
+
   it('removes companion authority from non-serving process environments', () => {
     const env = Object.fromEntries(COMPANION_STARTUP_ENV_KEYS.map(key => [key, 'private']));
     stripCompanionStartupEnv(env);

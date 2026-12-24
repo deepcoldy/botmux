@@ -17,25 +17,36 @@ const SESSION_ID_BLOCK = /<session_id>([^<]+)<\/session_id>(?=\n\n|$)/y;
  * verification as proof that a rollout belongs to a session.
  *
  * Per-turn blocks carry user-editable text that may quote any tag, so only the
- * exact block sequence counts, never a `<session_id>` found somewhere inside.
+ * exact block sequence counts, never a `<session_id>` found somewhere inside. Nor
+ * does a bare one: a cold refork types it in front of a message without the rest.
  */
 export function sessionRulesIn(text: string, sessionId?: string): string | undefined {
   const parsed = parseSessionRules(text);
   return parsed && (sessionId === undefined || parsed.sessionId === sessionId) ? parsed.text : undefined;
 }
 
-function parseSessionRules(text: string): { text: string; sessionId: string } | undefined {
+interface SessionRules {
+  text: string;
+  sessionId: string;
+  /** Where `<botmux_formatting>` is in `text`, if there. */
+  formatting?: [start: number, end: number];
+}
+
+function parseSessionRules(text: string): SessionRules | undefined {
   let end = 0;
+  let formatting: SessionRules['formatting'];
   for (const tag of RULE_BLOCKS) {
     if (!text.startsWith(`<${tag}>`, end)) continue;
     const close = `</${tag}>\n\n`;
     const at = text.indexOf(close, end);
     if (at < 0) return undefined;
+    if (tag === 'botmux_formatting') formatting = [end, at + close.length - 2];
     end = at + close.length;
   }
+  if (end === 0) return undefined;
   SESSION_ID_BLOCK.lastIndex = end;
   const id = SESSION_ID_BLOCK.exec(text);
-  return id ? { text: text.slice(0, end + id[0].length), sessionId: id[1]! } : undefined;
+  return id ? { text: text.slice(0, end + id[0].length), sessionId: id[1]!, ...(formatting ? { formatting } : {}) } : undefined;
 }
 
 /** Next to the session's prompt contexts, and removed with them on close. */
@@ -64,13 +75,38 @@ export function keptSessionRules(sessionId: string, dataDir: string): string | u
   try { return readFileSync(sessionRulesFile(sessionId, dataDir), 'utf8') || undefined; } catch { return undefined; }
 }
 
+/** A cold refork types the current `<botmux_formatting>` in front of its message.
+ *  Give the kept declarations the same one, or their hook could send another. */
+export function refreshKeptFormatting(sessionId: string, formatting: string, dataDir: string): void {
+  const kept = keptSessionRules(sessionId, dataDir);
+  const at = kept && parseSessionRules(kept)?.formatting;
+  if (!at || kept.slice(...at) === formatting) return;
+  keepSessionRules(sessionId, kept.slice(0, at[0]) + formatting + kept.slice(at[1]), dataDir);
+}
+
+/** How far a rollout has been searched, up to its last line: that one may still be
+ *  being written. */
+const searched = new Map<string, { end: number; sessionId?: string; at?: number }>();
+
 /** The session whose opening went to this rollout, if its hook has said so.
- *  Asked repeatedly right after an opening, so only the end of the file is read.
+ *  Asked again and again until it has, about a file that can be long already or
+ *  grow by many megabytes meanwhile, so only what was added is read again.
  *  With `since` (ms), older declarations do not count: a resumed conversation
  *  keeps those of the session that had it before. */
 export function sessionDeclaredInRollout(rolloutPath: string, since?: number): string | undefined {
-  const newest = newestSessionRules(rolloutPath, { maxBytes: 2 * 1024 * 1024 });
-  return newest && (since === undefined || newest.at >= since) ? newest.sessionId : undefined;
+  let size: number;
+  try { size = statSync(rolloutPath).size; } catch { return undefined; }
+  const before = searched.get(rolloutPath);
+  const known = before && before.end <= size ? before : undefined;
+  let end = known?.end ?? 0;
+  let lastLine = true;
+  const { sessionId, at } = newestSessionRules(rolloutPath, {
+    floor: end,
+    endOffset: size,
+    onLine: offset => { if (lastLine) end = offset; lastLine = false; },
+  }) ?? known ?? {};
+  searched.set(rolloutPath, { end, sessionId, at });
+  return since === undefined || (at !== undefined && at >= since) ? sessionId : undefined;
 }
 
 /** The newest declarations in a Codex conversation, any session's: a native fork
@@ -89,26 +125,28 @@ export async function readCodexSessionRules(rolloutPath: string): Promise<string
  *  its hook finished, or rewound away, leaves none behind. `kept` is the session's
  *  current declarations, absent when they were typed into the composer. `nested`
  *  is for a Codex the session's model runs in its shell, which inherits the
- *  session's environment but is not the one to answer its user. */
+ *  session's environment but is not the one to answer its user. `extraCopy` is for
+ *  the second of two hooks: either may get the claim, or lose the answer to it, so
+ *  the declarations are left to the other one whatever this one has claimed. */
 export async function withSessionRules(input: {
   sessionId: string;
   rolloutPath: string | undefined;
-  cwd: string | undefined;
   prompt: string;
   claimed: string | undefined;
   kept: string | undefined;
   nested: boolean;
+  extraCopy: boolean;
 }): Promise<string | undefined> {
   const { sessionId, rolloutPath, prompt, claimed } = input;
   const claimedRules = claimed && sessionRulesIn(claimed);
   const rules = input.kept ?? claimedRules;
   if (!rules || !rolloutPath || !isCodexRollout(rolloutPath)) return claimed;
   // Text typed in the terminal has nothing to claim. Neither has a subagent's or
-  // a nested Codex's, nor what another copy of this hook has just claimed.
-  if (!claimed && (input.nested || !await isUserConversation(rolloutPath)
-    || await projectRepeatsHook(input.cwd, rolloutPath))) return undefined;
+  // a nested Codex's.
+  if (!claimed && (input.nested || !await isUserConversation(rolloutPath))) return undefined;
   const ofTurn = claimedRules ? claimed.slice(claimedRules.length).trimStart() : claimed ?? '';
-  if (sessionRulesIn(prompt, sessionId) || await holdsSessionRules(rolloutPath, sessionId)) return ofTurn || undefined;
+  if ((input.extraCopy && input.kept) || sessionRulesIn(prompt, sessionId)
+    || await holdsSessionRules(rolloutPath, sessionId)) return ofTurn || undefined;
   const whole = [rules, ofTurn].filter(Boolean).join('\n\n');
   return hookEnvelopeFits(whole, 'codex') ? whole : claimed;
 }
@@ -133,15 +171,18 @@ async function isUserConversation(rolloutPath: string): Promise<boolean> {
   return header.verified && !header.internal;
 }
 
-/** With a CODEX_HOME of its own, a Codex started where `.codex/hooks.json` also has
- *  this hook (`~`, usually) loads both files and runs the hook twice. */
-async function projectRepeatsHook(cwd: string | undefined, rolloutPath: string): Promise<boolean> {
-  const project = cwd && join(cwd, '.codex');
-  const codexHome = codexHomeOf(rolloutPath);
-  if (!project || !codexHome) return false;
-  try { if (realpathSync(project) === realpathSync(codexHome)) return false; } catch { return false; }
-  const { hasInstalledPromptHookAtPath } = await import('../adapters/hook-installer.js');
-  return hasInstalledPromptHookAtPath(join(project, 'hooks.json'));
+/** Besides CODEX_HOME's, Codex loads the `.codex/hooks.json` of the directories it
+ *  runs in. With this hook in `~/.codex` too, a session working under `~` that has a
+ *  CODEX_HOME of its own runs it twice on the same input. Whether this process is
+ *  the one CODEX_HOME did not ask for. A command from before an upgrade does not say
+ *  where it is from, and then counts as asked for: twice does less harm than never. */
+export async function isExtraHookCopy(rolloutPath: string | undefined): Promise<boolean> {
+  const { CODEX_HOOKS_FILE_ENV, hasInstalledPromptHookAtPath } = await import('../adapters/hook-installer.js');
+  const file = process.env[CODEX_HOOKS_FILE_ENV];
+  const codexHome = rolloutPath && codexHomeOf(rolloutPath);
+  if (!file || !codexHome) return false;
+  const own = join(codexHome, 'hooks.json');
+  try { return realpathSync(file) !== realpathSync(own) && hasInstalledPromptHookAtPath(own); } catch { return false; }
 }
 
 function codexHomeOf(rolloutPath: string): string | undefined {
@@ -205,18 +246,17 @@ function rolloutFileNamed(id: string, codexHome: string): string | undefined {
   return undefined;
 }
 
-interface RecordedSessionRules {
-  text: string;
-  sessionId: string;
+interface RecordedSessionRules extends SessionRules {
   /** When Codex recorded them; NaN when the record has no time. */
   at: number;
 }
 
 function newestSessionRules(
-  rolloutPath: string, range: { maxBytes?: number; endOffset?: number } = {},
+  rolloutPath: string, range: RolloutRange & { onLine?: (offset: number) => void } = {},
 ): RecordedSessionRules | undefined {
   let found: RecordedSessionRules | undefined;
-  scanRolloutBackward(rolloutPath, range, line => {
+  scanRolloutBackward(rolloutPath, range, (line, offset) => {
+    range.onLine?.(offset);
     if (!line.includes('<session_id>')) return false;
     let record: any;
     try { record = JSON.parse(line.toString('utf8')); } catch { return false; }
@@ -231,16 +271,14 @@ function newestSessionRules(
   return found;
 }
 
+/** Both ends at the start of a line. */
+interface RolloutRange { floor?: number; endOffset?: number }
+
 function scanRolloutBackward(
-  rolloutPath: string, range: { maxBytes?: number; endOffset?: number }, onLine: (line: Buffer) => boolean,
+  rolloutPath: string, range: RolloutRange, onLine: (line: Buffer, offset: number) => boolean,
 ): void {
   try {
     const endOffset = Math.min(statSync(rolloutPath).size, range.endOffset ?? Number.POSITIVE_INFINITY);
-    scanJsonlBackward(rolloutPath, {
-      endOffset,
-      floor: Math.max(0, endOffset - (range.maxBytes ?? Number.POSITIVE_INFINITY)),
-      dropPartialAtFloor: true,
-      onLine,
-    });
+    scanJsonlBackward(rolloutPath, { endOffset, floor: range.floor, onLine });
   } catch { /* missing or unreadable rollout */ }
 }

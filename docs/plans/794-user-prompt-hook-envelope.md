@@ -282,24 +282,27 @@ Claude Code 的固定声明（routing / skill / identity / formatting / session_
 没领到上下文的消息（直接在终端里输入的、整体内联的）也补，但先要确认它属于本会话：
 
 - 子代理的 rollout 不补。
-- 模型在 shell 里再启动的 Codex 继承了 `BOTMUX_SESSION_ID`，也会跑这个 hook。Codex 只给自己执行的命令设置 `CODEX_THREAD_ID`，不给自己的 hook 设置，所以 hook 里看到它就说明是嵌套启动的，不补（0.177.4 / 0.180.0 实测）。
-- bot 有自己的 `CODEX_HOME`、工作目录又是 `~` 时，Codex 会把 `~/.codex/hooks.json` 当项目配置再加载一遍，同一条消息跑两个 hook。这时只有领到上下文的那个补。
+- 模型在 shell 里再启动的 Codex 继承了 `BOTMUX_SESSION_ID`，也会跑这个 hook。Codex 只给自己执行的命令设置 `CODEX_THREAD_ID`，不给自己的 hook 设置，所以 hook 里看到它就说明是嵌套启动的，不补（0.177.4 / 0.180.0 实测）。在 Codex 的 shell 里重启 daemon 时这个变量会一路继承下来，因此启动会话的 CLI 前要清掉（`REDACTED_CHILD_ENV_KEYS`）。
 
 **压缩后怎么补回。** Codex 压缩会话时保留用户消息、丢弃 hook 注入的 developer 消息，而自动压缩可能发生在一轮中间，等不到下一条用户消息。安装器给同一条命令再注册一个 `SessionStart`（matcher `compact`）：它只在手动或自动压缩时触发，早于压缩后的下一次模型请求；新开、`/new`、resume 都不触发。它输出另存的那份；会话关闭过、那份已删时，从 rollout 里读回最近一份。对话里从来没有过声明，或者声明是随用户消息键入、压缩后还在的，就什么都不输出。
 
-**已知的两处不足：** 上面说的双 hook 场景，压缩后两个 hook 都会输出，声明会有两份，下次压缩时清掉；压缩可能发生在一轮中间，宁可多一份也不让剩下的半轮没有声明。声明和本轮上下文加起来连续多轮都超过 10,000 字节时，声明会一直推迟到有一轮放得下。
+**同一条消息可能跑两个 hook。** bot 有自己的 `CODEX_HOME`、工作目录又是 `~` 时，Codex 会把 `~/.codex/hooks.json` 当项目配置再加载一遍，同一条消息、同一次压缩都会跑两个 hook，环境变量和输入完全相同（0.177.4 / 0.180.0 实测）。上下文只能领一次，由谁领到、领到的响应会不会丢都说不准，所以声明不跟着领取走，固定由 `CODEX_HOME` 那份负责；另一份领到什么就只输出本轮上下文，压缩后不输出。为了让进程知道自己是哪一份，安装器在每个 hooks.json 的命令前都加 `BOTMUX_CODEX_HOOKS_FILE=<所在文件>`（Windows 的 shell 不支持这种写法，不加）：标记的文件不是 `CODEX_HOME` 那份、而 `CODEX_HOME` 里也装了这个 hook，才算多余的一份。说不清自己来自哪里时照常补：升级前就在运行的 Codex 内存里还是没有标记的旧命令，那时声明最多重复一份，不会丢，CLI 重启后恢复成一份（0.177.4 / 0.180.0 实测）。
+
+用户在 botmux 之外用 `~/.codex` 启动 Codex 时，升级后会看到一次「Hooks need review」：多了 `SessionStart` 这一条本来就要审核，命令加标记后 `UserPromptSubmit` 那条在同一页里一起审核，不会多出一次（0.177.4 / 0.180.0 实测）。
+
+**已知的不足：** 声明和本轮上下文加起来连续多轮都超过 10,000 字节时，声明会一直推迟到有一轮放得下。
 
 **一段对话可能分在几个 rollout 文件里。** `codex fork` 和回退都另起一个文件，只写之后的内容，在 `session_meta.history_base` 里写明从哪个文件的什么位置接起（0.177.4 / 0.180.0 实测）。其中的 `thread_id` 是文件名里最后一个 id，回退过的对话文件名是 `rollout-<时间>-<会话 id>_<新 id>.jsonl`，所以按文件名找，不按会话找最新的一个；源会话归档后文件在 `archived_sessions/` 下，两处都找。源会话是旧格式（`history_mode` 不是 `paginated`）时，Codex 在分叉启动时把源记录抄进新文件，时间写成分叉时刻。
 
-**怎么认出声明。** 信封里声明排在最前，`src/services/codex-session-rules.ts` 只认「routing / skill / identity / formatting（可缺、顺序固定）+ 收尾的 `<session_id>`」这个完整形状：每轮上下文里有用户可自定义的文案，正文里可能原样写着这些标签。
+**怎么认出声明。** 信封里声明排在最前，`src/services/codex-session-rules.ts` 只认「routing / skill / identity / formatting（可缺、顺序固定，至少一个）+ 收尾的 `<session_id>`」这个完整形状：每轮上下文里有用户可自定义的文案，正文里可能原样写着这些标签。单独一个 `<session_id>` 不算：冷重拉（refork）会把它和当前的 formatting 键入到消息前面，但不带 routing 等其余声明。冷重拉时另存的那份同步换成同样的 formatting，补发时不会和看得见的冲突。同一条输入再次准备时，变了的 formatting 换在 `<session_id>` 后面，不放到它前面，否则会凑成完整形状。
 
 **同一条记录还回答两个问题：**
 
 | 问题 | 原来靠什么 | 首轮不再有 XML 后 |
 |---|---|---|
-| 这个 rollout 是不是本会话的（fd 表不可读时） | 输入末尾追加的 `botmux_input_id` 标记 | rollout 里有本会话 `<session_id>` 的声明；带声明的首轮不再追加标记。本次写入之后才出现的声明属于别的会话时（两个会话用同一句话开场），那条历史不算本次提交；更早的声明只说明这段对话以前属于谁（resume 别的会话），按「已提交、暂不绑定」处理；CLI 自己新开的对话不存在这种情况：别的会话的声明一律不算，创建时间（会话 id 是 UUIDv7，开头就是时间）早于本次启动的对话也不算 |
+| 这个 rollout 是不是本会话的（fd 表不可读时） | 输入末尾追加的 `botmux_input_id` 标记 | rollout 里有本会话 `<session_id>` 的声明；带声明的首轮不再追加标记。本次写入之后才出现的声明属于别的会话时（两个会话用同一句话开场），那条历史不算本次提交；更早的声明只说明这段对话以前属于谁（resume 别的会话），按「已提交、暂不绑定」处理；CLI 自己新开的对话不存在这种情况：别的会话的声明一律不算，创建时间（会话 id 是 UUIDv7，开头就是时间）早于本次启动的对话也不算。fd 表读得到、但还只打开着别的 rollout 时（fork 刚启动，先打开源会话的），要等本次写入之后出现本会话的声明才认；源会话本身不算，它可能恰好同时收到同一句话。声明之后写了多少内容都查得到；反复查询时只读新增的部分 |
 | 可接管列表里哪些是 botmux 自己的会话 | 首条用户消息里的 XML | 紧随首条用户消息的几条 developer 记录里有没有声明（每个 hook 各写一条，用户自己的排在前面） |
 
-**什么时候仍然进输入框**（`newTopicHookEnvelope`）：没装 `SessionStart(compact)`（例如旧版本装的 hooks.json，或 matcher 不是 `compact`）、声明加本轮上下文超过 10,000 字节、自定义文案让声明切不回原样、没有正文可提交、声明另存失败、以及 §3.4 原有的各种 inline 条件。重试一条带声明的信封时按同样条件重新判断。`<botmux_credentials>` 始终留在输入框：hook 没跑成时信封会无声丢失，而它是凭证边界的唯一声明。
+**什么时候仍然进输入框**（`newTopicHookEnvelope`）：没装 `SessionStart(compact)`（例如旧版本装的 hooks.json，或 matcher 不是 `compact`）、声明加本轮上下文超过 10,000 字节、自定义文案让声明切不回原样、没有正文可提交、声明另存失败、以及 §3.4 原有的各种 inline 条件。重试一条带声明的信封时按同样条件重新判断，Codex 自己会不会跑 hook（版本、bypass、`features.hooks`、profile、是否走 app-server）也用同一个判断。`<botmux_credentials>` 始终留在输入框：hook 没跑成时信封会无声丢失，而它是凭证边界的唯一声明。
 
 同一条首轮要重新键入（hook 领走 sidecar 后 CLI 随即退出）时，worker 用这条输入上保留的信封重写 sidecar，新进程照样拿得到那一轮自己的发送者等信息。

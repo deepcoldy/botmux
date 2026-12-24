@@ -460,6 +460,10 @@ export const REDACTED_CHILD_ENV_KEYS = [
   ...DASHBOARD_H5_ENV_KEYS,
   ...PEER_FORWARD_ENV_KEYS,
   ...CLAUDE_SESSION_MARKER_ENV_KEYS,
+  // Codex sets its thread id on the shell commands it runs. A daemon restarted by
+  // one would hand it to every session, whose hooks take it for being nested in
+  // that Codex (user-prompt-hook-command.ts).
+  'CODEX_THREAD_ID',
   // Parent-tmux client vars: when the daemon itself was started inside a tmux
   // session, process.env carries TMUX (server socket path) + TMUX_PANE. Leaking
   // these into a spawned CLI makes tmux-aware tools (codex integrates with tmux)

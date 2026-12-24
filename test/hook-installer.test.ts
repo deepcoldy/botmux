@@ -6,9 +6,10 @@
  *   (b) 幂等——二次调用内容不变
  *   (c) 既有无关配置保留（合并而非覆盖）
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { botmuxShellCommand } from '../src/adapters/hook-command.js';
@@ -749,7 +750,7 @@ describe('installHook — codex-hooks', () => {
     const botmuxPromptGroups = doc.hooks.UserPromptSubmit.filter((group: any) =>
       group.hooks?.some((entry: any) => entry.command?.endsWith('user-prompt-hook')));
     expect(botmuxPromptGroups).toHaveLength(1);
-    expect(botmuxPromptGroups[0].hooks[0].command).toBe('/opt/botmux/bin/botmux user-prompt-hook');
+    expect(botmuxPromptGroups[0].hooks[0].command).toMatch(/ \/opt\/botmux\/bin\/botmux user-prompt-hook$/);
     expect(hasInstalledPromptHook(hookInstall)).toBe(true);
     expect(statSync(configPath).mode & 0o777).toBe(0o600);
   });
@@ -791,9 +792,34 @@ describe('installHook — codex-hooks', () => {
     expect(groups).toHaveLength(2);
     expect(groups).toContainEqual(userGroup);
     expect(groups.find((group: any) => group.matcher === 'compact')?.hooks[0].command)
-      .toBe('/opt/botmux/bin/botmux user-prompt-hook');
+      .toMatch(/ \/opt\/botmux\/bin\/botmux user-prompt-hook$/);
     install('/opt/botmux/bin/botmux user-prompt-hook');
     expect(readFileSync(configPath, 'utf8')).toBe(installed);
+  });
+
+  it('命令跑起来能说出自己装在哪个文件', () => {
+    const script = join(tmpDir, 'cli.js');
+    writeFileSync(script, 'process.stdout.write(process.env.BOTMUX_CODEX_HOOKS_FILE ?? "")');
+    const userPromptSubmitCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} user-prompt-hook`;
+    const commandsIn = (path: string) => {
+      mkdirSync(dirname(path), { recursive: true });
+      installHook('codex', { configPath: path, format: 'codex-hooks', userPromptSubmitCommand }, 'botmux hook codex');
+      const { hooks } = JSON.parse(readFileSync(path, 'utf8'));
+      return ['UserPromptSubmit', 'SessionStart'].map(event => hooks[event].at(-1).hooks[0].command as string);
+    };
+    const quoted = join(tmpDir, `it's a bot`, 'hooks.json');
+    for (const path of [configPath, quoted]) {
+      for (const command of commandsIn(path)) {
+        expect(execFileSync('sh', ['-c', command], { encoding: 'utf8' })).toBe(path);
+      }
+    }
+    // Windows 的 shell 不支持 `A=b 命令`。
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    try {
+      expect(commandsIn(quoted)).toEqual([userPromptSubmitCommand, userPromptSubmitCommand]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it.each(['UserPromptSubmit', 'SessionStart'])('%s 不是数组时整个文件保持原样', eventName => {

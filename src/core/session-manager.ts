@@ -53,7 +53,7 @@ import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
-import { codexPromptHookConfigEnabled, codexInvisiblePromptHookVersionSupported } from '../adapters/cli/codex.js';
+import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
 import { readPersistedExecutionContract } from './session-controller.js';
@@ -176,7 +176,7 @@ import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-host
 import { initialLinkRefSources } from './link-ref-turn.js';
 import { runtimePluginActive } from './runtime-plugin-setting.js';
 import type { LinkRefMode, LinkRefSourceType } from '../services/link-ref-types.js';
-import { keepSessionRules, sessionRulesIn } from '../services/codex-session-rules.js';
+import { keepSessionRules, refreshKeptFormatting, sessionRulesIn } from '../services/codex-session-rules.js';
 import { removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { fitRelatedTopicsHintToBudget, relatedTopicsHintForSession } from '../services/related-topics-hint.js';
 import { hookEnvelopeFits } from './hook-envelope-budget.js';
@@ -3443,6 +3443,13 @@ function codexRpcStructuredInputEnabled(cfg: EnvelopeInjectionCfg): boolean {
   return codexRpcEligible(probe);
 }
 
+function codexPlanRunsPromptHooks(plan: PromptHookLaunchPlan, hooksPath: string): boolean {
+  const { disableCliBypass, codexProfile } = plan.launchConfig;
+  return codexRunsPromptHooks(
+    hooksPath, { cliVersion: plan.cliVersion, disableCliBypass, codexProfile }, config.bypassCodexHookTrust !== false,
+  );
+}
+
 /** The settings file whose installed hook carries this turn's envelope, or
  *  undefined when the turn must be sent inline. */
 function envelopeHookConfigPath(cfg?: EnvelopeInjectionCfg): string | undefined {
@@ -3473,19 +3480,7 @@ function envelopeHookConfigPath(cfg?: EnvelopeInjectionCfg): string | undefined 
   if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return undefined;
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, cfg.larkAppId, cfg.sessionBackendType);
   if (!effectivePath) return undefined;
-  if (adapter.id === 'codex') {
-    if (plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion)) return undefined;
-    // A botmux-owned plain TUI has no human available for Codex's "Press t to
-    // trust" review. Without the process-level bypass, stripped input could
-    // wedge behind that page; restricted/retained-review launches stay inline.
-    if (plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false) return undefined;
-    // Config and hook preflight MUST come from the same effective CODEX_HOME,
-    // including oncall BOT_HOME redirects and the frozen launch profile.
-    if (!codexPromptHookConfigEnabled(
-      join(dirname(effectivePath), 'config.toml'),
-      plan.launchConfig.codexProfile,
-    )) return undefined;
-  }
+  if (adapter.id === 'codex' && !codexPlanRunsPromptHooks(plan, effectivePath)) return undefined;
   return hasInstalledPromptHookCached(effectivePath) ? effectivePath : undefined;
 }
 
@@ -3591,12 +3586,7 @@ export function promptHookRunsInCli(target: PromptHookTarget): boolean {
   if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return false;
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, target.larkAppId, target.sessionBackendType);
   if (!effectivePath) return false;
-  if (adapter.id === 'codex'
-    && ((plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion))
-      || plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false
-      || !codexPromptHookConfigEnabled(
-        join(dirname(effectivePath), 'config.toml'), plan.launchConfig.codexProfile,
-      ))) return false;
+  if (adapter.id === 'codex' && !codexPlanRunsPromptHooks(plan, effectivePath)) return false;
   return hasInstalledPromptHookCached(effectivePath);
 }
 
@@ -4371,7 +4361,18 @@ export function prepareFollowUpReforkInput(
     ...(!hasSessionMarker ? [sessionMarker] : []),
     ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
   ];
-  content = insertReforkDeclarations(content, declarations);
+  const roleClose = content.startsWith('<role') ? content.indexOf('</role>\n\n') : -1;
+  const headerAt = roleClose < 0 ? 0 : roleClose + '</role>\n\n'.length;
+  if (declarations.length > 0 && content.startsWith(sessionMarker, headerAt)) {
+    // Prepared before, with no formatting or (a bare turn) that of the time right
+    // behind the marker. In front of it, the two would read as the whole declarations.
+    const end = headerAt + sessionMarker.length;
+    const old = /^\n\n<botmux_formatting>[\s\S]*?<\/botmux_formatting>/.exec(content.slice(end));
+    content = `${content.slice(0, end)}\n\n${formatting}${content.slice(end + (old?.[0].length ?? 0))}`;
+  } else {
+    content = insertReforkDeclarations(content, declarations);
+  }
+  if (formatting) refreshKeptFormatting(ds.session.sessionId, formatting, config.session.dataDir);
   // A non-bare live payload may carry the one-line hideLocalAddresses reminder
   // in its structured header. Cold-fork replaces that header block with the
   // complete declaration, never a same-shaped block inside the user body.

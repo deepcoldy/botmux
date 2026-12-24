@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installHook } from '../src/adapters/hook-installer.js';
 import {
-  keepSessionRules, keptSessionRules, readCodexSessionRules, sessionDeclaredInRollout, sessionRulesAfterCompaction,
-  sessionRulesIn, withSessionRules,
+  isExtraHookCopy, keepSessionRules, keptSessionRules, readCodexSessionRules, refreshKeptFormatting, sessionDeclaredInRollout,
+  sessionRulesAfterCompaction, sessionRulesIn, withSessionRules,
 } from '../src/services/codex-session-rules.js';
 
 const rules = (session: string, note = 'rules') =>
@@ -44,7 +44,7 @@ describe('sessionRulesIn', () => {
   const id = '<session_id>s1</session_id>';
 
   it('takes every declaration block, and any of them may be absent', () => {
-    for (const blocks of [all, all.slice(1), all.slice(0, 1), [all[0]!, '<botmux_ask>a</botmux_ask>', all[2]!], []]) {
+    for (const blocks of [all, all.slice(1), all.slice(0, 1), [all[0]!, '<botmux_ask>a</botmux_ask>', all[2]!]]) {
       const text = [...blocks, id].join('\n\n');
       expect(sessionRulesIn(text)).toBe(text);
       expect(sessionRulesIn(`${text}\n\n<sender name="A" />`)).toBe(text);
@@ -59,6 +59,7 @@ describe('sessionRulesIn', () => {
     ['blocks out of order', `${all[2]}\n\n${all[0]}\n\n${id}`],
     ['a repeated block', `${all[0]}\n\n${all[0]}\n\n${id}`],
     ['the tag not alone in its block', `${all[0]}\n\n${id} 之后`],
+    ['the tag alone, as a cold refork types it', `${id}\n\n${all[3]}\n\n继续`],
   ])('is not fooled by %s', (_label, text) => {
     expect(sessionRulesIn(text)).toBeUndefined();
   });
@@ -153,7 +154,7 @@ describe('declarations kept in a Codex rollout', () => {
 
     it('does not count what a rewind cut off as still in the conversation', async () => {
       const ask = () => withSessionRules({
-        sessionId: 's1', rolloutPath: rollout, cwd: undefined, prompt: '继续', claimed: undefined, kept: rules('s1'), nested: false,
+        sessionId: 's1', rolloutPath: rollout, prompt: '继续', claimed: undefined, kept: rules('s1'), nested: false, extraCopy: false,
       });
       const beforeOpening = thread(1, undefined);
       const afterOpening = thread(1, undefined, record('developer', rules('s1')), record('user', '首轮'));
@@ -192,6 +193,32 @@ describe('declarations kept in a Codex rollout', () => {
     expect(await readCodexSessionRules(rollout)).toBe(rules('s1'));
   });
 
+  it('knows whose a rollout is however much was recorded after its declarations, and as it grows', () => {
+    const grow = (...lines: unknown[]) => appendFileSync(rollout, lines.map(line => `${JSON.stringify(line)}\n`).join(''));
+    const large = record('assistant', 'x'.repeat(5 * 1024 * 1024));
+    write({ type: 'session_meta', payload: { id: 'native' } });
+    expect(sessionDeclaredInRollout(rollout)).toBeUndefined();
+    grow(record('developer', rules('s1')), large);
+    expect(sessionDeclaredInRollout(rollout)).toBe('s1');
+    grow(large, record('user', '继续'));
+    expect(sessionDeclaredInRollout(rollout)).toBe('s1');
+    // The hook's record is read while Codex is still writing it.
+    const takeover = `${JSON.stringify(record('developer', rules('s2')))}\n`;
+    appendFileSync(rollout, takeover.slice(0, 80));
+    expect(sessionDeclaredInRollout(rollout)).toBe('s1');
+    appendFileSync(rollout, takeover.slice(80));
+    expect(sessionDeclaredInRollout(rollout)).toBe('s2');
+    // Another conversation, and a file that is no longer the one it was.
+    const [first, other] = [rollout, join(dir, 'rollout-2026-12-24T11-00-00-o.jsonl')];
+    rollout = other;
+    write(record('developer', rules('s3')), large);
+    expect(sessionDeclaredInRollout(other)).toBe('s3');
+    expect(sessionDeclaredInRollout(first)).toBe('s2');
+    rollout = first;
+    write({ type: 'session_meta', payload: { id: 'native' } });
+    expect(sessionDeclaredInRollout(first)).toBeUndefined();
+  });
+
   it('has no answer for a missing rollout', async () => {
     expect(await readCodexSessionRules(join(dir, 'absent.jsonl'))).toBeUndefined();
     expect(sessionDeclaredInRollout(join(dir, 'absent.jsonl'))).toBeUndefined();
@@ -202,7 +229,7 @@ describe('what a hook adds to a prompt', () => {
   const REMINDER = '<botmux_reminder>提醒</botmux_reminder>';
   const meta = (payload = {}) => ({ type: 'session_meta', payload: { id: 'native', ...payload } });
   const ask = (input: Partial<Parameters<typeof withSessionRules>[0]> = {}) => withSessionRules({
-    sessionId: 's1', rolloutPath: rollout, cwd: undefined, prompt: '继续', claimed: REMINDER, kept: rules('s1'), nested: false, ...input,
+    sessionId: 's1', rolloutPath: rollout, prompt: '继续', claimed: REMINDER, kept: rules('s1'), nested: false, extraCopy: false, ...input,
   });
   const compacted = (...replacement_history: unknown[]) => ({ type: 'compacted', payload: { message: '', replacement_history } });
 
@@ -237,6 +264,17 @@ describe('what a hook adds to a prompt', () => {
     expect(await ask({ prompt, claimed: `${rules('s1')}\n\n${REMINDER}` })).toBe(REMINDER);
     expect(await ask({ prompt, claimed: `${rules('s1')}\n\n${REMINDER}`, kept: undefined })).toBe(REMINDER);
     expect(await ask({ prompt, claimed: rules('s1') })).toBeUndefined();
+  });
+
+  it('does not take the bare session id of a cold refork for them, before or after a compaction', async () => {
+    const reforked = '<session_id>s1</session_id>\n\n<botmux_formatting>f</botmux_formatting>\n\n继续';
+    const typed = record('user', reforked);
+    write(meta());
+    expect(await ask({ prompt: reforked })).toBe(`${rules('s1')}\n\n${REMINDER}`);
+    write(meta(), typed);
+    expect(await ask()).toBe(`${rules('s1')}\n\n${REMINDER}`);
+    write(meta(), record('developer', rules('s1')), typed, compacted(typed.payload));
+    expect(await sessionRulesAfterCompaction(rollout, 's1', rules('s1'))).toBe(rules('s1'));
   });
 
   it('counts only what a compaction left', async () => {
@@ -278,27 +316,61 @@ describe('what a hook adds to a prompt', () => {
     expect(await ask({ claimed: undefined })).toBeUndefined();
   });
 
-  it('leaves them to the hook that claimed the context when Codex runs two', async () => {
-    const home = join(dir, 'home');
-    const codexHome = join(home, 'bot-codex');
-    mkdirSync(join(codexHome, 'sessions'), { recursive: true });
-    mkdirSync(join(home, '.codex'));
-    const rolloutPath = join(codexHome, 'sessions', 'rollout-2026-12-24T10-00-00-s.jsonl');
-    writeFileSync(rolloutPath, `${JSON.stringify(meta())}\n`);
-    const both = async (cwd: string) => [
-      await ask({ rolloutPath, cwd, claimed: undefined }), await ask({ rolloutPath, cwd }),
-    ];
+  it('leaves them to the hook of its CODEX_HOME when Codex runs two, whichever claims the context', async () => {
+    write(meta());
     const whole = `${rules('s1')}\n\n${REMINDER}`;
-    expect(await both(home)).toEqual([rules('s1'), whole]);
-    installHook('codex', { configPath: join(home, '.codex', 'hooks.json'), format: 'codex-hooks', userPromptSubmitCommand: 'botmux user-prompt-hook' }, 'botmux hook codex');
-    expect(await both(home)).toEqual([undefined, whole]);
-    expect(await both(codexHome)).toEqual([rules('s1'), whole]);
-    // Codex's own home, which it loads once.
-    symlinkSync(join(home, '.codex'), join(dir, 'same'));
-    const own = join(dir, 'same', 'sessions', 'rollout-2026-12-24T10-00-00-s.jsonl');
-    mkdirSync(join(dir, 'same', 'sessions'));
-    writeFileSync(own, `${JSON.stringify(meta())}\n`);
-    expect(await ask({ rolloutPath: own, cwd: home, claimed: undefined })).toBe(rules('s1'));
+    for (const claimed of [undefined, rules('s1'), REMINDER, whole]) {
+      const ofTurn = claimed?.includes(REMINDER) ? REMINDER : undefined;
+      expect(await ask({ claimed, extraCopy: true })).toBe(ofTurn);
+      expect(await ask({ claimed })).toBe(ofTurn ? whole : rules('s1'));
+    }
+    // Nothing else would send these.
+    expect(await ask({ claimed: whole, kept: undefined, extraCopy: true })).toBe(whole);
+  });
+});
+
+describe('the second of two hooks', () => {
+  const HOOK = '/opt/botmux/bin/botmux user-prompt-hook';
+  const install = (codexHome: string) => {
+    mkdirSync(codexHome, { recursive: true });
+    const configPath = join(codexHome, 'hooks.json');
+    installHook('codex', { configPath, format: 'codex-hooks', userPromptSubmitCommand: HOOK }, 'botmux hook codex');
+    return JSON.parse(readFileSync(configPath, 'utf8')).hooks.UserPromptSubmit[0].hooks[0].command as string;
+  };
+  /** Whether a process started by this command, in a Codex of that home, is extra. */
+  const extra = async (command: string, codexHome: string) => {
+    vi.stubEnv('BOTMUX_CODEX_HOOKS_FILE', /^BOTMUX_CODEX_HOOKS_FILE='([^']+)' /.exec(command)?.[1]);
+    return isExtraHookCopy(join(codexHome, 'sessions', '2026', 'rollout-2026-12-24T10-00-00-s.jsonl'));
+  };
+  let user: string;
+  let bot: string;
+  beforeEach(() => { user = join(dir, '.codex'); bot = join(dir, 'bots', 'a', 'codex'); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('is the one CODEX_HOME did not ask for', async () => {
+    const [ofUser, ofBot] = [install(user), install(bot)];
+    expect(await extra(ofUser, bot)).toBe(true);
+    expect(await extra(ofBot, bot)).toBe(false);
+    expect(await extra(ofBot, user)).toBe(true);
+    expect(await extra(ofUser, user)).toBe(false);
+    // Codex loads its own home once, by any path to it.
+    symlinkSync(user, join(dir, 'same'));
+    expect(await extra(ofUser, join(dir, 'same'))).toBe(false);
+    expect(await isExtraHookCopy(undefined)).toBe(false);
+  });
+
+  it('is not known to be extra when it does not say where it is from, or no other is', async () => {
+    const ofUser = install(user);
+    // Nothing in CODEX_HOME yet, then hooks of the user alone.
+    expect(await extra(ofUser, bot)).toBe(false);
+    mkdirSync(bot, { recursive: true });
+    writeFileSync(join(bot, 'hooks.json'), JSON.stringify({ hooks: {} }));
+    expect(await extra(ofUser, bot)).toBe(false);
+    install(bot);
+    // A Codex that has been running since before the upgrade starts both this way.
+    expect(await extra(HOOK, bot)).toBe(false);
+    rmSync(join(user, 'hooks.json'));
+    expect(await extra(ofUser, bot)).toBe(false);
   });
 });
 
@@ -310,4 +382,18 @@ it('says so when the declarations could not be kept: they must stay visible then
   expect(keptSessionRules('s1', dir)).toBeUndefined();
   writeFileSync(join(dir, 'not-a-directory'), '');
   expect(keepSessionRules('s1', rules('s1'), join(dir, 'not-a-directory'))).toBe(false);
+});
+
+it('replaces only the formatting of the kept declarations, when they have any', () => {
+  const kept = (formatting: string) => `<botmux_routing>r</botmux_routing>\n\n${formatting}<session_id>s1</session_id>`;
+  refreshKeptFormatting('s1', '<botmux_formatting>new</botmux_formatting>', dir);
+  expect(keptSessionRules('s1', dir)).toBeUndefined();
+  for (const [before, after] of [
+    [kept('<botmux_formatting>old $&</botmux_formatting>\n\n'), kept('<botmux_formatting>new $&</botmux_formatting>\n\n')],
+    [kept(''), kept('')],
+  ] as const) {
+    keepSessionRules('s1', before, dir);
+    refreshKeptFormatting('s1', '<botmux_formatting>new $&</botmux_formatting>', dir);
+    expect(keptSessionRules('s1', dir)).toBe(after);
+  }
 });

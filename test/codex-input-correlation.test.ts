@@ -219,6 +219,55 @@ describe('a Codex opening whose declarations travel through the hook', () => {
     expect(await submit(target)).toMatchObject({ cliSessionId: SID, ownershipProven: true });
   });
 
+  describe('while the CLI still holds only the rollout it was forked from', () => {
+    const SOURCE = '019dd80d-d922-7a11-8339-0208d8c5b4e0';
+    beforeEach(() => { owned.mockReturnValue(new Set([SOURCE])); });
+
+    it('waits for the fork\'s own declarations, past a sibling\'s identical message', async () => {
+      const target = pane(text => {
+        history(FOREIGN_SID, text); rollout(FOREIGN_SID, 'another-session');
+        history(SID, text); rollout(SID, SESSION);
+      });
+      expect(await submit(target)).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+      expect(codexTerminalSessionIsBound(target, SID)).toBe(true);
+      expect(codexTerminalSessionIsBound(target, FOREIGN_SID)).toBe(false);
+    });
+
+    it.each([
+      ['another session', 'another-session', 0],
+      ['no session', undefined, 0],
+      ['this session, before this message', SESSION, -60_000],
+    ])('does not take a conversation declared by %s for the fork', async (_label, declared, age) => {
+      const target = pane(text => { history(FOREIGN_SID, text); rollout(FOREIGN_SID, declared, Date.now() + age); });
+      const result = await submit(target);
+      expect(result).toMatchObject({ submitted: false });
+      expect(codexTerminalSessionIsBound(target, FOREIGN_SID)).toBe(false);
+      history(SID, '继续'); rollout(SID, SESSION);
+      expect(await result?.recheck?.()).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    });
+
+    it('does not take its source, sent the same message at that moment, for the fork', async () => {
+      const type = launched({ resume: true, resumeSessionId: SOURCE.toUpperCase(), forkSession: true });
+      const target = pane(text => { history(SOURCE, text); rollout(SOURCE, 'source-session'); });
+      const result = await type(target);
+      expect(result).toMatchObject({ submitted: false });
+      expect(codexTerminalSessionIsBound(target, SOURCE)).toBe(false);
+      history(SID, '继续'); rollout(SID, SESSION);
+      expect(await result?.recheck?.()).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+      // Resumed itself, that conversation is this session's.
+      const resumed = launched({ resume: true, resumeSessionId: SOURCE });
+      expect(await resumed(target)).toMatchObject({ submitted: true, cliSessionId: SOURCE, ownershipProven: true });
+    });
+
+    it('leaves a message without hidden declarations to the rollouts it holds', async () => {
+      const type = launched({ resume: false });
+      const own = threadCreated(Date.now() + 10);
+      const target = pane(text => { history(own, text); rollout(own, SESSION); });
+      expect(await type(target, '')).toMatchObject({ submitted: false });
+      expect(codexTerminalSessionIsBound(target, own)).toBe(false);
+    });
+  });
+
   it('does not take another session\'s identical opening for its own lost submit', async () => {
     const target = pane(text => { history(FOREIGN_SID, text); rollout(FOREIGN_SID, 'another-session'); });
     const result = await submit(target);
@@ -242,7 +291,7 @@ describe('a Codex opening whose declarations travel through the hook', () => {
 
   /** Codex's thread ids are UUIDv7: the time first. */
   const threadCreated = (at: number) => at.toString(16).padStart(12, '0').replace(/(.{8})(.{4})/, '$1-$2-7a11-8339-0208d8c5b4ee');
-  const launched = (...launches: Array<{ resume: boolean; resumeSessionId?: string }>) => {
+  const launched = (...launches: Array<{ resume: boolean; resumeSessionId?: string; forkSession?: boolean }>) => {
     const adapter = createCodexAdapter('/opt/codex');
     for (const launch of launches) adapter.buildArgs({ sessionId: SESSION, ...launch } as Parameters<typeof adapter.buildArgs>[0]);
     return (target: PtyHandle, hookedSessionId: string | undefined = SESSION) =>

@@ -1474,11 +1474,13 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     });
 
     const RULES = `<botmux_routing>规则</botmux_routing>\n\n<session_id>${SESSION_ID}</session_id>`;
-    const replay = (turnId: string, content: string, hookEnvelope: string) => prepareHookEnvelopeForReplay({
+    const replay = (turnId: string, content: string, hookEnvelope: string, init = {}) => prepareHookEnvelopeForReplay({
       ds: {
         session: { sessionId: SESSION_ID, status: 'active' }, larkAppId: LARK_APP_ID,
         worker: { killed: false, connected: true },
-        initConfig: { sessionId: SESSION_ID, cliId: 'codex', cliPathOverride: '/opt/codex', backendType: 'tmux', sandbox: 'off' },
+        initConfig: {
+          sessionId: SESSION_ID, cliId: 'codex', cliPathOverride: '/opt/codex', backendType: 'tmux', sandbox: 'off', ...init,
+        },
       } as any,
       content, turnId, hookEnvelope, willUseLiveWorker: true,
     });
@@ -1489,6 +1491,63 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
       sessionRulesHookMock.mockReturnValue(false);
       expect(replay('retry-2', '信封二', RULES)).toEqual({ content: `${RULES}\n\n信封二` });
       expect(replay('retry-3', '信封三', '<sender name="A" />')).toEqual({ content: '信封三', hookEnvelope: '<sender name="A" />' });
+    });
+
+    describe('重试只在这个 Codex 真会跑 hook 时才隐藏上下文，与首轮、续轮的判断一致', () => {
+      const SENDER = '<sender name="A" />';
+      let codexHome: string;
+      let fs: typeof import('node:fs');
+      let attempt = 0;
+      /** 每次用新的正文：同正文的在途 sidecar 会因去重回退，盖住要看的判断。 */
+      const hides = (init = {}) => [RULES, SENDER].map(envelope => {
+        const text = `重试 ${++attempt}`;
+        const replayed = replay(text, text, envelope, init);
+        expect(replayed).toEqual(replayed.hookEnvelope
+          ? { content: text, hookEnvelope: envelope } : { content: `${envelope}\n\n${text}` });
+        return !!replayed.hookEnvelope;
+      });
+      beforeEach(async () => {
+        fs = await import('node:fs');
+        codexHome = `/tmp/codex-replay-${++attempt}`;
+        fs.mkdirSync(codexHome, { recursive: true });
+        fs.mkdirSync('/tmp/bots/app_test/codex', { recursive: true });
+        fs.rmSync('/tmp/bots/app_test/codex/config.toml', { force: true });
+        vi.stubEnv('CODEX_HOME', codexHome);
+        (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+      });
+      afterEach(() => { vi.unstubAllEnvs(); });
+
+      it('config.toml 或启动时的 profile 关了 hooks', () => {
+        fs.writeFileSync(join(codexHome, 'off.config.toml'), '[features]\nhooks = false\n');
+        expect(hides()).toEqual([true, true]);
+        expect(hides({ codexProfile: 'off' })).toEqual([false, false]);
+        fs.writeFileSync(join(codexHome, 'config.toml'), '[features]\nhooks = false\n');
+        expect(hides()).toEqual([false, false]);
+      });
+
+      it('hook 要人工审核才能跑，或进程还是不支持的旧版本', () => {
+        expect(hides({ disableCliBypass: true })).toEqual([false, false]);
+        expect(hides({ cliVersion: 'codex-cli 0.177.3' })).toEqual([false, false]);
+        (config as any).bypassCodexHookTrust = false;
+        expect(hides()).toEqual([false, false]);
+      });
+
+      it('输入走 app-server，不经过输入框', () => {
+        expect(hides({ cliPathOverride: undefined })).toEqual([true, true]);
+        expect(hides({ cliPathOverride: undefined, codexRpcInput: true })).toEqual([false, false]);
+      });
+
+      it('隔离的 bot 看它自己的 CODEX_HOME，不看宿主的，也不看 Claude 的', () => {
+        fs.writeFileSync(join(codexHome, 'config.toml'), '[features]\nhooks = false\n');
+        preflightMock.mockImplementation(path => path === '/tmp/bots/app_test/codex/hooks.json');
+        expect(hides({ sandbox: 'oncall' })).toEqual([true, true]);
+        fs.writeFileSync('/tmp/bots/app_test/codex/config.toml', '[features]\nhooks = false\n');
+        expect(hides({ sandbox: 'oncall' })).toEqual([false, false]);
+      });
+
+      it('助理模式只有 Claude 有自己的 hook 配置', () => {
+        expect(hides({ sandbox: 'oncall', assistantOwnerOpenId: 'ou_0123456789abcdef0123456789abcdef' })).toEqual([false, false]);
+      });
     });
 
     const kept = () => keptSessionRules(SESSION_ID, config.session.dataDir);
@@ -1882,6 +1941,21 @@ describe('promptHookRunsInCli — the UserPromptSubmit hook runs on every submit
   it('runs on every backend that hosts the CLI on this host, hc included', () => {
     for (const sessionBackendType of ['tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const) {
       expect(promptHookRunsInCli(target({ sessionBackendType }))).toBe(true);
+    }
+  });
+
+  it('for Codex only while it is launched without a review of its hooks', () => {
+    invalidateCodexInvisiblePromptHookVersionCache();
+    (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+    const codex = target({ cliId: 'codex', cliPathOverride: '/opt/codex' });
+    try {
+      expect(promptHookRunsInCli(codex)).toBe(true);
+      (config as any).bypassCodexHookTrust = false;
+      expect(promptHookRunsInCli(codex)).toBe(false);
+    } finally {
+      (config as any).bypassCodexHookTrust = true;
+      (execFileSync as any).mockReturnValue('');
+      invalidateCodexInvisiblePromptHookVersionCache();
     }
   });
 

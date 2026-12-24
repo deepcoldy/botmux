@@ -567,6 +567,15 @@ function installClaudeSettings(
 
 // ─── Codex hooks.json 格式 ─────────────────────────────────────────────────────
 
+/** Set by the hook command itself to the file it was installed in: Codex runs the
+ *  hooks of several files on the same input, and tells none of them where it is
+ *  from. A Windows shell has no such prefix. */
+export const CODEX_HOOKS_FILE_ENV = 'BOTMUX_CODEX_HOOKS_FILE';
+
+function codexHookCommand(configPath: string, command: string): string {
+  return process.platform === 'win32' ? command : `${CODEX_HOOKS_FILE_ENV}=${shellQuote(configPath)} ${command}`;
+}
+
 /** Merge only Botmux's user-prompt-hook entries. The Codex notifier owns a separate
  * codex-watch-hook command in the same event; both coexist with user groups.
  * Codex keeps user messages across a compaction but drops hook context, so the
@@ -590,11 +599,12 @@ function installCodexHooks(configPath: string, userPromptSubmitCommand?: string)
       throw new Error(`hooks_config_invalid_${eventName.toLowerCase()}`);
     }
   }
+  const command = codexHookCommand(configPath, userPromptSubmitCommand);
   for (const [eventName, matcher] of events) {
     removeBotmuxPromptHookGroups(existingHooks, eventName);
     existingHooks[eventName] = [
       ...(existingHooks[eventName] ?? []),
-      { matcher, hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] },
+      { matcher, hooks: [{ type: 'command', command, timeout: 10 }] },
     ];
   }
   settings.hooks = existingHooks;

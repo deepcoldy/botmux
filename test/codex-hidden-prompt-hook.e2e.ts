@@ -292,29 +292,36 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
     }
   }, 60_000);
 
+  /** A claim the daemon answered, but whose answer the hook never got. */
+  const LOST = Symbol('lost');
+
   /** Codex as a botmux session runs it: the real installer and the real hook command, with
-   *  `claim` standing in for the daemon's route. */
+   *  `claim` standing in for the daemon's route. `ownHome`: a bot with a CODEX_HOME of its
+   *  own whose working directory is `~`, next to one that uses `~/.codex`. */
   const botmuxSession = async (
-    sessionId: string, claim: () => string | undefined | Promise<string | undefined>, command?: (body: any) => string | undefined,
+    sessionId: string, claim: () => string | undefined | typeof LOST | Promise<string | undefined>,
+    { command, ownHome = false }: { command?: (body: any) => string | undefined; ownHome?: boolean } = {},
   ) => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-opening-'));
-    const codexHome = join(directory, '.codex');
-    const workspace = join(directory, 'workspace');
+    const userHome = join(directory, '.codex');
+    const codexHome = ownHome ? join(directory, 'bots', 'one', 'codex') : userHome;
+    const workspace = ownHome ? directory : join(directory, 'workspace');
     const dataDir = join(directory, '.botmux', 'sessions');
-    mkdirSync(codexHome); mkdirSync(workspace); mkdirSync(dataDir, { recursive: true });
+    for (const path of [userHome, codexHome, workspace, dataDir]) mkdirSync(path, { recursive: true });
     writeFileSync(join(directory, '.botmux', '.dashboard-secret'), 'real-codex-opening-secret-0123456789abcdef', { mode: 0o600 });
     const provider = await localProvider(command);
     writeConfig(codexHome, workspace, provider.port);
-    installHook('codex', {
-      configPath: join(codexHome, 'hooks.json'), format: 'codex-hooks',
-      userPromptSubmitCommand: botmuxShellCommand(['user-prompt-hook']),
-    }, botmuxShellCommand(['hook', 'codex']));
+    const [userPromptSubmitCommand, hookCommand] = [botmuxShellCommand(['user-prompt-hook']), botmuxShellCommand(['hook', 'codex'])];
+    for (const home of new Set([userHome, codexHome])) {
+      installHook('codex', { configPath: join(home, 'hooks.json'), format: 'codex-hooks', userPromptSubmitCommand }, hookCommand);
+    }
     const rules = `<botmux_routing>\n${'固定规则。'.repeat(500)}\n</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
     expect(keepSessionRules(sessionId, rules, dataDir)).toBe(true);
     const daemon = createServer(async (req, res) => {
       req.resume();
       if (!req.url?.endsWith('/prompt-ctx/claim')) { res.writeHead(404).end(); return; }
       const envelope = await claim();
+      if (envelope === LOST) { req.socket.destroy(); return; }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ ok: true, envelope }));
     });
@@ -478,15 +485,48 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
     }
   }, 150_000);
 
+  it('a Codex that runs the hook of its CODEX_HOME and of ~ is told the declarations once, whichever claims what', async () => {
+    const sessionId = 'real-codex-two-hooks';
+    const claims: Array<string | typeof LOST | undefined> = [];
+    let claimed = 0;
+    const codex = await botmuxSession(sessionId, () => { claimed++; return claims.shift(); }, { ownHome: true });
+    const opening = `${codex.rules}\n\n<sender name="Sender" />`;
+    /** Both hooks have to have asked, or the case is not the one it is about. */
+    const ask = async (text: string, ...answers: typeof claims) => {
+      claimed = 0;
+      claims.splice(0, claims.length, ...answers);
+      await codex.ask(text);
+      expect(claimed).toBe(2);
+      return codex.copies(codex.requestFor(text), '<sender name="Sender" />');
+    };
+    try {
+      await codex.start([]);
+      expect(await ask('First to ask gets it.', opening)).toBe(1);
+      await codex.compact();
+      await ask('Continue after the compaction.');
+      for (const [text, answers, senders] of [
+        ['Second to ask gets it.', [undefined, opening], 1],
+        ['The answer is lost.', [LOST], 0],
+        ['Typed in the terminal.', [], 0],
+      ] as const) {
+        await codex.submit('/new');
+        await codex.pause(1500);
+        expect(await ask(text, ...answers), text).toBe(senders);
+      }
+    } finally {
+      await codex.close();
+    }
+  }, 150_000);
+
   it('a Codex the model runs in its shell is not told it is the botmux session', async () => {
     const nested = 'Review the change.';
     let command: string | undefined = `"${codexBin}" exec --dangerously-bypass-hook-trust --skip-git-repo-check '${nested}'`;
-    const codex = await botmuxSession('real-codex-nested', () => undefined, body => {
+    const codex = await botmuxSession('real-codex-nested', () => undefined, { command: body => {
       if (!codex.userText(body).includes(RAW) || !body.tools?.some((tool: any) => tool.name === 'exec_command')) return undefined;
       const once = command;
       command = undefined;
       return once;
-    });
+    } });
     try {
       await codex.start([]);
       await codex.ask(RAW);
