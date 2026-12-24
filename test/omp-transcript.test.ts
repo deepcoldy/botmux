@@ -327,4 +327,34 @@ describe('drainOmpTranscript', () => {
     });
     expect(drained.state.provisionalFinal?.event.terminalErrorSummary).toBeUndefined();
   });
+
+  it('falls back to top-level entry.errorMessage when nested message.errorMessage is blank and classifies non-default error codes', () => {
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + entry({
+        type: 'message',
+        id: 'a1',
+        parentId: 'u1',
+        timestamp: TS,
+        errorMessage: '503 Service Unavailable',
+        message: {
+          role: 'assistant',
+          content: [],
+          stopReason: 'error',
+          errorMessage: '   ',
+        },
+      }));
+
+    const drained = drainOmpTranscript(PATH, 0);
+    const flushed = drainOmpTranscript(PATH, drained.newOffset, drained.state, {
+      flushTrailingFinal: true,
+    });
+    expect(flushed.events).toHaveLength(1);
+    expect(flushed.events[0]).toMatchObject({
+      kind: 'assistant_final',
+      terminalStatus: 'failed',
+      terminalErrorCode: 'codex_upstream_error',
+    });
+    expect(flushed.events[0]?.terminalErrorSummary).toContain('503 Service Unavailable');
+  });
 });

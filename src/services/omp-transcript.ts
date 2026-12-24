@@ -209,7 +209,7 @@ export function drainOmpTranscript(
       && !hasToolCall(message.content);
     if (!isHardTerminal && !isTextTerminal) continue;
 
-    const errorMessage = stringField(message.errorMessage) ?? stringField(entry.errorMessage);
+    const errorMessage = stringField(message.errorMessage)?.trim() || stringField(entry.errorMessage)?.trim() || undefined;
     const event: CodexBridgeEvent = {
       uuid: `${path}:${lineStart}`,
       timestampMs: timestampMs(entry, message),
