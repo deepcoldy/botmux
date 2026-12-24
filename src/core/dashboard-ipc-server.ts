@@ -643,6 +643,7 @@ import {
   docWatchAnchor,
   isDocNativeWatchSubscription,
   isPollingDocTriggerMode,
+  docWatchModeGate,
   type CommentTriggerMode,
   type DocSubscription,
 } from '../services/doc-subs-store.js';
@@ -16273,6 +16274,12 @@ ipcRoute('PUT', '/api/doc-watches/:fileToken', requireBoundBot(async (req, res, 
   }
   const existing = getDocSubscription(config.session.dataDir, cachedLarkAppId, p.fileToken);
   if (!existing) return jsonRes(res, 404, { ok: false, error: 'unknown_doc_watch' });
+  // 硬闸：owner-mention 必须有有效负责人（旧行缺 ownerOpenId 时回落本 app 当前
+  // owner，命中则在下面随模式写入一并回填；真正 ownerless 才拒绝）；轮询模式不能挂在
+  // poller 不选的旧式 subscribe-lark-doc 行上。前端禁用只是体验，这里才是边界。
+  const effectiveOwnerOpenId = existing.ownerOpenId || getOwnerOpenId(cachedLarkAppId);
+  const gateError = docWatchModeGate({ mode, ownerOpenId: effectiveOwnerOpenId, managedBy: existing.managedBy });
+  if (gateError) return jsonRes(res, 400, { ok: false, error: gateError });
   // 切到 'all' 必须**先清游标、后改 mode**：mention-only 从不进轮询、游标可能极旧，
   // 若先改 mode 后清游标，两步不是一次原子写，一旦前者成功后者失败（ENOSPC/EIO），
   // 会留下「mode=all + 陈旧游标 + baselineReady=true」，poller 下一轮就从远古游标
@@ -16282,7 +16289,8 @@ ipcRoute('PUT', '/api/doc-watches/:fileToken', requireBoundBot(async (req, res, 
   if (isPollingDocTriggerMode(mode) && !isPollingDocTriggerMode(existing.commentTriggerMode)) {
     setDocCommentPollCursor(config.session.dataDir, cachedLarkAppId, p.fileToken, undefined, false);
   }
-  if (!setCommentTriggerMode(config.session.dataDir, cachedLarkAppId, p.fileToken, mode)) {
+  const backfillOwner = mode === 'owner-mention' && !existing.ownerOpenId ? effectiveOwnerOpenId : undefined;
+  if (!setCommentTriggerMode(config.session.dataDir, cachedLarkAppId, p.fileToken, mode, backfillOwner)) {
     return jsonRes(res, 404, { ok: false, error: 'unknown_doc_watch' });
   }
   const updated = getDocSubscription(config.session.dataDir, cachedLarkAppId, p.fileToken);
@@ -16315,9 +16323,11 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
   if (!docRef) return jsonRes(res, 400, { ok: false, error: 'doc_ref_required' });
   const mode: CommentTriggerMode = body?.commentTriggerMode === 'all'
     ? 'all'
-    : body?.commentTriggerMode === 'mention-only'
-      ? 'mention-only'
-      : (getBot(cachedLarkAppId).config.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
+    : body?.commentTriggerMode === 'owner-mention'
+      ? 'owner-mention'
+      : body?.commentTriggerMode === 'mention-only'
+        ? 'mention-only'
+        : (getBot(cachedLarkAppId).config.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
 
   // workingDir 走与 /cd、/watch-comment --dir 同一个校验器；刻意不开 autoCreate，
   // 贴错的路径不该被静默 mkdir 成空目录掩盖掉。
@@ -16351,6 +16361,15 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     && isPollingDocTriggerMode(existing.commentTriggerMode)
     && existing.pollBaselineReady === true;
 
+  // owner-mention 必须有有效负责人：沿用绑定缺 ownerOpenId 的旧行时，回落到本 app
+  // 当前配置的 owner（getOwnerOpenId 已按 cachedLarkAppId 解析，ou_ 不跨 app 搬运）。
+  const resolvedOwnerOpenId = (keepsExistingBinding ? existing!.ownerOpenId : undefined)
+    ?? getOwnerOpenId(cachedLarkAppId);
+  // POST 重登记恒写 managedBy='watch-comment'（旧式行借此迁移进 poller 覆盖范围），
+  // 因此这里只卡 owner；legacy 轮询闸在保留 managedBy 的 PUT 里。
+  const postGateError = docWatchModeGate({ mode, ownerOpenId: resolvedOwnerOpenId, managedBy: 'watch-comment' });
+  if (postGateError) return jsonRes(res, 400, { ok: false, error: postGateError });
+
   const subscription: DocSubscription = {
     fileToken: file.fileToken,
     fileType: file.fileType,
@@ -16361,8 +16380,9 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     commentTriggerMode: mode,
     managedBy: 'watch-comment',
     // 沿用原绑定时也沿用原 ownerOpenId（它会被 auto-create session 当 session owner）；
-    // 新建时记本 app 的真人 owner。open_id 是 app-scoped，不能搬别处的 ou_。
-    ownerOpenId: keepsExistingBinding ? existing!.ownerOpenId : getOwnerOpenId(cachedLarkAppId),
+    // 旧行缺 owner 时用本 app 当前 owner 补齐。新建时记本 app 的真人 owner。
+    // open_id 是 app-scoped，不能搬别处的 ou_。
+    ownerOpenId: resolvedOwnerOpenId,
     workingDir: workingDir ?? existing?.workingDir ?? getBot(cachedLarkAppId).config.docRepoMap?.[file.fileToken],
     pollCursorAt: reuseBaseline ? existing?.pollCursorAt : undefined,
     pollCursorReplyId: reuseBaseline ? existing?.pollCursorReplyId : undefined,
