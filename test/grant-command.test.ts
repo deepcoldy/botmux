@@ -1385,6 +1385,20 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     expect(content).not.toContain('{"text"');
   });
 
+  it('session group: /revoke owner also revokes the inherited source-DM grant, leaving others', async () => {
+    await addChatGrant('b2', 'oc_dm_rv', 'ou_a', 5, Date.now() + 60_000);
+    await addChatGrant('b2', 'oc_dm_rv', 'ou_other', 5, Date.now() + 60_000);
+    initSessionGroups('b2');
+    registerSessionGroup('oc_session_rv', {
+      ownerOpenId: 'ou_a', lastSessionId: '', originReason: 'chatGrant',
+      originQuotaKey: 'chat:oc_dm_rv:ou_a', originChatId: 'oc_dm_rv',
+    });
+
+    await tryHandleGrantCommand('b2', revokeMultiMsg('oc_session_rv'), 'ou_owner');
+    expect(getBot('b2').config.chatGrants?.oc_dm_rv).toEqual(['ou_other']);
+    expect(getBot('b2').config.quotaState?.['chat:oc_dm_rv:ou_a']).toBeUndefined();
+  });
+
   it('does not replay an old targeted revoke after a subsequent grant', async () => {
     await addChatGrant('b2', 'oc_room', 'ou_a');
     await tryHandleGrantCommand('b2', revokeMultiMsg(), 'ou_owner');

@@ -529,6 +529,13 @@ export async function tryHandleGrantCommand(
         }
         continue;
       }
+      // 会话群里的群主实际生效的是来源私聊的 chatGrant，需一并撤销（只动群主本人那一条）。
+      const sg = getSessionGroup(chatId);
+      if (sg?.originReason === 'chatGrant' && sg.originChatId && sg.originChatId !== chatId
+        && sg.ownerOpenId === tgt.openId) {
+        const src = await revokeGrant(larkAppId, sg.originChatId, tgt.openId);
+        if (src.ok && src.removed.chat) r.removed.chat = true;
+      }
       const scope = `${r.removed.chat ? t('cmd.revoke.scope_chat', undefined, loc) : ''}${r.removed.globalTalk ? t('cmd.revoke.scope_global_talk', undefined, loc) : ''}${r.removed.global ? t('cmd.revoke.scope_global', undefined, loc) : ''}`.trim()
         || t('cmd.revoke.scope_none', undefined, loc);
       lines.push(targets.length === 1
