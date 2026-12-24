@@ -16,9 +16,10 @@ import {
 } from '../src/core/turn-reply-card.js';
 import { replyMessage } from '../src/im/lark/client.js';
 import { patchPublishedGroupCard } from '../src/services/group-context-publication.js';
-import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { selectUnifiedTransportProvenanceOwner } from '../src/core/plugins/card-action-provenance.js';
 
 const { getBotMock, getBotClientMock } = vi.hoisted(() => ({
   getBotMock: vi.fn(),
@@ -860,6 +861,63 @@ describe('outbound progress 429 vs final reply priority (real gate + client + re
     expect(okPatch?.content).toContain('PRE_CRASH_2_ABSORBED');
   });
 
+  it('crash recovery re-renders absorbed tools instead of replaying an older final pendingPatch', async () => {
+    const key = { larkAppId: 'app_absorb_final_pending', sessionId: 'sid_absorb_final_pending', turnId: 'om_turn_absorb_final_pending' };
+    const store = new TurnReplyCardStore(dir);
+    store.prepareSync(key, { mode: 'unified', chatId: 'oc_progress_test', rootId: 'om_root_1' });
+    const providerPatches: string[] = [];
+    const io = {
+      beforeEffect: () => {},
+      isWithdrawn: () => false,
+      send: async () => 'om_card_absorb_final_pending',
+      patch: async (_id: string, body: string) => { providerPatches.push(body); },
+      render: (record: TurnReplyCardRecord) => buildTurnReplyCard(record, {
+        ...replyCardPresentation({ replyCardMode: 'unified' } as any, 'oc_progress_test'),
+        showProcess: true,
+      }),
+    };
+    await store.update(key, {
+      kind: 'final', text: 'FINAL_PENDING_ALREADY_DELIVERED', source: 'bridge',
+      card: buildCanonicalFinalReplyCard({ markdown: 'FINAL_PENDING_ALREADY_DELIVERED' }),
+    }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+
+    const oldTool = { id: 'bg-old', name: 'Bash', subject: 'OLD_FINAL_PENDING_REVISION' };
+    const newTool = { id: 'bg-new', name: 'Bash', subject: 'NEWER_ABSORBED_REVISION_MUST_RECOVER' };
+    await expect(store.update(key, {
+      kind: 'tools', tools: [oldTool], activity: [{ kind: 'tool', id: oldTool.id }], allowWhileTerminal: true,
+    }, {
+      ...io,
+      patch: async () => { throw new Error('simulated lost PATCH response'); },
+    })).rejects.toThrow('simulated lost PATCH response');
+    expect(store.read(key)?.pendingPatch?.final).toBe(true);
+    expect(store.read(key)?.pendingPatch?.content).toContain('OLD_FINAL_PENDING_REVISION');
+
+    await store.absorbPendingTools(key, {
+      tools: [oldTool, newTool],
+      activity: [{ kind: 'tool', id: oldTool.id }, { kind: 'tool', id: newTool.id }],
+      allowWhileTerminal: true,
+    });
+    expect(store.read(key)?.tools.map(tool => tool.subject)).toContain('NEWER_ABSORBED_REVISION_MUST_RECOVER');
+
+    const reopened = new TurnReplyCardStore(dir);
+    await reopened.update(key, { kind: 'recover' }, {
+      ...io,
+      send: async () => { throw new Error('recovery must not create a card'); },
+    });
+    expect(providerPatches.at(-1)).toContain('NEWER_ABSORBED_REVISION_MUST_RECOVER');
+    expect(reopened.read(key)?.lastCard).toContain('NEWER_ABSORBED_REVISION_MUST_RECOVER');
+    expect(reopened.read(key)?.publishPending).toBeFalsy();
+    expect(reopened.read(key)?.pendingPatch).toBeUndefined();
+
+    const patchesAfterRecovery = providerPatches.length;
+    await reopened.update(key, { kind: 'recover' }, {
+      ...io,
+      send: async () => { throw new Error('recovery must not create a card'); },
+    });
+    expect(providerPatches).toHaveLength(patchesAfterRecovery);
+  });
+
   it('drops a backed-off retry even when newer tools arrived during backoff if external explicit final already delivered', async () => {
     const ds = makeSession('app_ext2', 'sid_ext2', 'om_turn_ext2');
     const send = makeSender(ds);
@@ -954,5 +1012,49 @@ describe('outbound progress 429 vs final reply priority (real gate + client + re
     expect(bgPatches[1]?.atMs).toBe(6000);
     expect(bgPatches[1]?.content).toContain('BG_TASK_STEP');
     expect(bgPatches[1]?.content).toContain('MAIN_FINAL_DONE');
+  });
+
+  it('republishes terminal background tools absorbed by a duplicate final', async () => {
+    const ds = makeSession('app_bg_absorb', 'sid_bg_absorb', 'om_turn_bg_absorb');
+    const send = makeSender(ds);
+    const finalCard = buildCanonicalFinalReplyCard({ markdown: 'BG_ABSORB_FINAL' });
+    await updateTurnReplyCard(ds, 'om_turn_bg_absorb', { kind: 'start' }, send);
+    await updateTurnReplyCard(ds, 'om_turn_bg_absorb', {
+      kind: 'final', text: 'BG_ABSORB_FINAL', card: finalCard, source: 'bridge', senderPluginId: 'plugin-a',
+    }, send);
+    await settleTurnReplyCardTerminal(ds, {
+      turnId: 'om_turn_bg_absorb', status: 'completed',
+    }, send, () => true);
+    const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn_bg_absorb' };
+    const ownerBeforeRetry = new TurnReplyCardStore(dir).read(key)?.senderPluginId;
+    expect(ownerBeforeRetry).toBe('plugin-a');
+
+    ds.cotHeldForBackground = { turnId: 'om_turn_bg_absorb' };
+    queueTurnReplyTools(ds, {
+      turnId: 'om_turn_bg_absorb',
+      entries: [{ kind: 'tool_call', id: 'bg_absorbed', name: 'Bash', args: '{}', subject: 'BG_ABSORBED_MUST_PUBLISH' }],
+    }, send, () => true);
+    const patchesBeforeDuplicate = timeline.filter(e => e.op === 'patch').length;
+
+    const retryCard = buildCanonicalFinalReplyCard({ markdown: 'PLUGIN_B_RETRY_MUST_NOT_REPLACE_FINAL' });
+    const republished = await updateTurnReplyCard(ds, 'om_turn_bg_absorb', {
+      kind: 'final', text: 'BG_ABSORB_FINAL', card: retryCard, source: 'bridge', senderPluginId: 'plugin-b',
+    }, send);
+
+    const patches = timeline.filter(e => e.op === 'patch');
+    expect(patches).toHaveLength(patchesBeforeDuplicate + 1);
+    expect(patches.at(-1)?.outcome).toBe('ok');
+    expect(patches.at(-1)?.content).toContain('BG_ABSORBED_MUST_PUBLISH');
+    expect(patches.at(-1)?.content).toContain('BG_ABSORB_FINAL');
+    expect(patches.at(-1)?.content).not.toContain('PLUGIN_B_RETRY_MUST_NOT_REPLACE_FINAL');
+    const record = new TurnReplyCardStore(dir).read(key);
+    expect(record?.lastCard).toContain('BG_ABSORBED_MUST_PUBLISH');
+    expect(record?.publishPending).toBeFalsy();
+    expect(record?.senderPluginId).toBe('plugin-a');
+    expect(selectUnifiedTransportProvenanceOwner(republished, 'plugin-b')).toBe('plugin-a');
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await settleIo(20);
+    expect(timeline.filter(e => e.op === 'patch')).toHaveLength(patchesBeforeDuplicate + 1);
   });
 });
