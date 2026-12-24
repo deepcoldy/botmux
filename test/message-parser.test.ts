@@ -2938,6 +2938,8 @@ describe('Inbound card link targets across formats', () => {
           { tag: 'markdown', content: '' },
           { tag: 'markdown', content: '   ' },
           { tag: 'markdown', content: '\u200b' },
+          { tag: 'markdown', content: '\uFE0F' },
+          { tag: 'markdown', content: '\u034F' },
           { tag: 'custom', secret: 'hidden node' },
         ],
         en_us: [

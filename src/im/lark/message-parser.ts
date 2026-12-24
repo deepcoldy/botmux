@@ -2811,7 +2811,7 @@ function firstLocalizedValue(i18n: unknown, requireNonEmpty = true): unknown {
   return undefined;
 }
 
-const CARD_INVISIBLE_CHARS_RE = /\p{Cf}/gu;
+const CARD_INVISIBLE_CHARS_RE = /\p{Default_Ignorable_Code_Point}/gu;
 
 function localizedElementsAreReadable(elements: unknown, numberer: ImgNumberer): elements is any[] {
   if (!Array.isArray(elements) || elements.length === 0) return false;
