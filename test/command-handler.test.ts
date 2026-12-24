@@ -17913,3 +17913,91 @@ describe('command guards — no-session / transfer-in-progress replies', () => {
     expect(sessionTexts(deps)).toEqual([t('cmd.session.transfer_in_progress')]);
   });
 });
+
+describe('case-insensitive slash command prefix stripping (mobile auto-capitalization)', () => {
+  it('/Cd strips capitalized prefix identically to /cd', async () => {
+    const ds1 = makeDaemonSession();
+    const deps1 = makeDeps(ds1);
+    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/Cd'), deps1, LARK_APP_ID);
+    expect((deps1.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]).toContain('用法');
+
+    vi.mocked(existsSync).mockReturnValue(true);
+    const deps2 = makeDeps();
+    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/CD /home/testuser/other'), deps2, LARK_APP_ID);
+    expect((deps2.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]).toContain('没有活跃的会话');
+  });
+
+  it('/Repo strips capitalized prefix identically to /repo', async () => {
+    const ds = makeDaemonSession({ pendingRepo: false });
+    const deps = makeDeps(ds);
+    deps.lastRepoScan.set(CHAT_ID, [
+      { name: 'project-a', path: '/home/testuser/project-a', branch: 'main' },
+      { name: 'project-b', path: '/home/testuser/project-b', branch: 'dev' },
+    ]);
+
+    await handleCommand('/repo', ROOT_ID, makeLarkMessage('/Repo 2'), deps, LARK_APP_ID);
+    expect(ds.workingDir).toBe('/home/testuser/project-b');
+
+    const depsBare = makeDeps(makeDaemonSession());
+    await handleCommand('/repo', ROOT_ID, makeLarkMessage('/REPO 1'), depsBare, LARK_APP_ID);
+    expect((depsBare.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]).toContain('请先执行 /repo');
+  });
+
+  it('/Schedule strips capitalized prefix identically to /schedule', async () => {
+    vi.mocked(scheduleStore.listTasks).mockReturnValue([]);
+    const ds = makeDaemonSession();
+    const depsLower = makeDeps(ds);
+    const depsUpper = makeDeps(makeDaemonSession());
+
+    await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule list'), depsLower, LARK_APP_ID);
+    await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/Schedule list'), depsUpper, LARK_APP_ID);
+    expect((depsUpper.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsLower.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
+  });
+
+  it('/Dashboard strips capitalized prefix identically to /dashboard', async () => {
+    const depsLower = makeDeps(makeDaemonSession());
+    const depsUpper = makeDeps(makeDaemonSession());
+
+    await handleCommand('/dashboard', ROOT_ID, makeLarkMessage('/dashboard link'), depsLower, LARK_APP_ID);
+    await handleCommand('/dashboard', ROOT_ID, makeLarkMessage('/Dashboard link'), depsUpper, LARK_APP_ID);
+    expect((depsUpper.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsLower.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
+  });
+
+  it('/Role strips capitalized prefix identically to /role', async () => {
+    vi.mocked(writeTeamRoleFile).mockClear();
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/Role team set 移动端自动大写角色'), deps, LARK_APP_ID);
+    expect(writeTeamRoleFile).toHaveBeenCalledWith(LARK_APP_ID, '移动端自动大写角色');
+  });
+
+  it('/Pair strips capitalized prefix identically to /pair', async () => {
+    const depsEmpty = makeDeps(makeDaemonSession());
+    await handleCommand('/pair', ROOT_ID, makeLarkMessage('/Pair'), depsEmpty, LARK_APP_ID);
+    expect((depsEmpty.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual(t('pair.usage', undefined, 'zh'));
+
+    const depsCode = makeDeps(makeDaemonSession());
+    await handleCommand('/pair', ROOT_ID, makeLarkMessage('/Pair NONEXISTENT-CODE'), depsCode, LARK_APP_ID);
+    expect((depsCode.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual(t('pair.not_found', undefined, 'zh'));
+  });
+
+  it('/Login strips capitalized prefix identically to /login', async () => {
+    const depsLower = makeDeps(makeDaemonSession());
+    const depsUpper = makeDeps(makeDaemonSession());
+
+    await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), depsLower, LARK_APP_ID);
+    await handleCommand('/login', ROOT_ID, makeLarkMessage('/Login'), depsUpper, LARK_APP_ID);
+    expect((depsUpper.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsLower.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
+
+    const depsStatusLower = makeDeps(makeDaemonSession());
+    const depsStatusUpper = makeDeps(makeDaemonSession());
+    await handleCommand('/login', ROOT_ID, makeLarkMessage('/login status'), depsStatusLower, LARK_APP_ID);
+    await handleCommand('/login', ROOT_ID, makeLarkMessage('/LOGIN status'), depsStatusUpper, LARK_APP_ID);
+    expect((depsStatusUpper.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsStatusLower.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
+  });
+});

@@ -5148,7 +5148,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.assistant.cwd_locked', undefined, loc));
           break;
         }
-        const targetPath = message.content.replace(/^\/cd\s*/, '').trim();
+        const targetPath = message.content.replace(/^\/cd\s*/i, '').trim();
         if (!targetPath) {
           await sessionReply(rootId, t('cmd.cd.usage', undefined, loc));
           break;
@@ -5342,7 +5342,7 @@ export async function handleCommand(
           logger.warn(`[${logTag}] Repo switch refused: remote session requires explicit close before replacement`);
           break;
         }
-        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/, '').trim();
+        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/i, '').trim();
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;
@@ -6731,7 +6731,7 @@ export async function handleCommand(
       }
 
       case '/schedule': {
-        const scheduleArgs = message.content.replace(/^\/schedule\s*/, '');
+        const scheduleArgs = message.content.replace(/^\/schedule\s*/i, '');
         const chatId = ds?.chatId!;
         const scheduleKnownPeerBot = !!larkAppId
           && message.senderId !== getBot(larkAppId).botOpenId
@@ -6767,7 +6767,7 @@ export async function handleCommand(
       }
 
       case '/dashboard': {
-        const dashboardArgs = message.content.replace(/^\/dashboard\s*/, '');
+        const dashboardArgs = message.content.replace(/^\/dashboard\s*/i, '');
         const chatId = ds?.chatId ?? message.chatId ?? '';
         await handleDashboardCommand(message, dashboardArgs, rootId, chatId, deps, larkAppId);
         logger.info(`[${logTag}] Dashboard command handled (sub=${dashboardArgs.trim().split(/\s+/)[0] || 'overview'})`);
@@ -6796,7 +6796,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('role.no_chat', undefined, loc));
           break;
         }
-        const roleArgs = message.content.replace(/^\/role\s*/, '');
+        const roleArgs = message.content.replace(/^\/role\s*/i, '');
         await handleRoleCommand(roleArgs, rootId, chatId, larkAppId, message.senderId, deps);
         logger.info(`[${logTag}] Role command handled`);
         break;
@@ -6873,7 +6873,7 @@ export async function handleCommand(
       }
 
       case '/pair': {
-        const code = message.content.replace(/^\/pair\s*/, '').trim();
+        const code = message.content.replace(/^\/pair\s*/i, '').trim();
         if (!larkAppId) { await sessionReply(rootId, t('role.no_chat', undefined, loc)); break; }
         if (!code) { await sessionReply(rootId, t('pair.usage', undefined, loc)); break; }
         // Resolve the sender's canonical union_id (best-effort) so the web
@@ -6957,7 +6957,7 @@ export async function handleCommand(
       }
 
       case '/login': {
-        const subCmd = message.content.replace(/^\/login\s*/, '').trim();
+        const subCmd = message.content.replace(/^\/login\s*/i, '').trim();
         // 先定位本 bot 配置——token 状态与 OAuth URL 都按 per-bot appId/brand 走。
         const botCfg2 = ds ? getBot(ds.larkAppId).config : (larkAppId ? getBot(larkAppId).config : getAllBots()[0]?.config);
         if (!botCfg2?.larkAppId || (!botCfg2.larkAppSecret && !botCfg2?.clientAssertion && botCfg2.larkTransport?.mode !== 'hosted')) {

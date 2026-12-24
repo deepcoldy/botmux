@@ -49,7 +49,7 @@ type Entry = {
   quota?: number;
   durationMs?: number;
   messageData?: any;
-  /** 待处理期间同一发送方（机器人）又来、被节流挡下的消息，按到达顺序；批准后跟在 messageData 后重放。
+  /** 待处理期间同一发送方又来、被节流挡下的消息，按到达顺序；批准后跟在 messageData 后重放。
    *  随 pending 落盘；旧版本读文件时忽略这个字段。 */
   heldMessages?: any[];
   /** 卡片已确认送达。只有送达的 pending 才落盘（denied 不看这个字段）。 */

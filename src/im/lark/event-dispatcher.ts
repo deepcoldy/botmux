@@ -4039,11 +4039,14 @@ export type GrantRequestOutcome =
 
 /**
  * 入口 A：无权限者 @bot（或私聊 bot）时弹授权申请卡，由管理员处置。
- * 受 grant-pending 节流：pending 中 / deny 冷却期内不再发卡。真人路径的调用方传
- * `notifyThrottledRequester`，申请人在这期间再来找 bot 时回一句原因（同一张卡 / 同一次拒绝
- * 只回一次，见 claimThrottleNotice）；卡片就回复在申请人自己消息下面时不回（卡片本身就是说明），
- * 只有转投管理员私聊、申请人看不见卡的情况才提示「还在等」。bot 发送方不传：不回话（免得两个
- * bot 互相回话），把消息挂到待处理的申请卡上，批准后按到达顺序重放；挂不上（已被拒绝 / 暂存已满）时记日志。
+ * 受 grant-pending 节流：pending 中 / deny 冷却期内不再发卡。
+ * pending 期间同一发送方（真人或 bot）后续再来的消息只要带有 messageData，就通过
+ * holdPendingMessage 按到达顺序挂到待处理的申请卡上，批准后连同触发消息一起按序重放（重复
+ * message_id 去重），避免等管理员批准期间追发的消息被静默吞掉。
+ * 挂不上时（已被拒绝 / 暂存队列已满 / 调用方未传 messageData）：真人路径传
+ * `notifyThrottledRequester`，回一句原因（同一张卡 / 同一次拒绝只回一次，见
+ * claimThrottleNotice；卡片就回复在申请人自己消息下面时不回「还在等」，只有转投管理员私聊、
+ * 申请人看不见卡的情况才提示）；bot 发送方不传该选项，不回话（免得两个 bot 互相回话），只记日志。
  * 开放模式（无 owner）兜底不发。关了 autoGrantRequestCards 是文档写明的静默拦截，不回话。
  *
  * 默认（grantRequestToOwnerDm 未开）：卡片回复在原会话、正文 @ resolveGrantApprover 选出的管理员；
@@ -4072,20 +4075,23 @@ export async function maybeSendGrantRequestCard(
     return 'no_admin';
   }
   if (isThrottled(larkAppId, chatId, requesterOpenId)) {
-    if (opts?.notifyThrottledRequester) {
-      return await replyThrottledRequester(larkAppId, message, chatId, requesterOpenId)
-        ? 'throttle_notice_sent'
-        : 'throttled_silent';
-    }
-    const held = messageData === undefined ? 'no_message' : holdPendingMessage(larkAppId, chatId, requesterOpenId, messageData);
+    const held = messageData === undefined
+      ? 'no_message'
+      : holdPendingMessage(larkAppId, chatId, requesterOpenId, messageData);
     if (held === 'held') {
       logger.info(`[grant:${larkAppId}] holding message ${String(message?.message_id ?? '?').substring(0, 12)} from ${requesterOpenId.substring(0, 12)} in ${chatId.substring(0, 12)} until the request card is handled`);
       return 'held';
     }
-    if (held !== 'duplicate') {
-      logSilentGrantDrop(larkAppId, chatId, requesterOpenId, `request throttled, message not held: ${held}`);
+    if (held === 'duplicate') {
+      return 'held';
     }
-    return held === 'duplicate' ? 'held' : 'throttled_silent';
+    if (opts?.notifyThrottledRequester) {
+      if (await replyThrottledRequester(larkAppId, message, chatId, requesterOpenId)) {
+        return 'throttle_notice_sent';
+      }
+    }
+    logSilentGrantDrop(larkAppId, chatId, requesterOpenId, `request throttled, message not held: ${held}`);
+    return 'throttled_silent';
   }
   const chatType: 'p2p' | 'group' = message?.chat_type === 'p2p' ? 'p2p' : 'group';
   const forwardToOwnerDm = getBot(larkAppId).config.grantRequestToOwnerDm === true;
