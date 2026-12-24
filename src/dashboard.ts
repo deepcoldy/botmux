@@ -427,6 +427,7 @@ import {
   installLocalSkillCopiesAsync,
   installLocalSkillLinks,
   MAX_SKILL_CONTENT_BYTES,
+  MAX_SKILL_CONTENT_REQUEST_BYTES,
   readInstalledSkillContent,
   readSkillRegistry,
   recoverLocalSkillCopyTransactions,
@@ -7586,8 +7587,9 @@ const server = createServer(async (req, res) => {
 
       let parsed: unknown;
       try {
-        // Allow JSON escaping overhead above the 256 KiB decoded UTF-8 limit.
-        parsed = await readJsonBody(req, MAX_SKILL_CONTENT_BYTES * 2);
+        // Envelope cap accounts for JSON escaping overhead above the decoded
+        // 256 KiB content limit (see MAX_SKILL_CONTENT_REQUEST_BYTES).
+        parsed = await readJsonBody(req, MAX_SKILL_CONTENT_REQUEST_BYTES);
       } catch (err) {
         if (err instanceof DashboardJsonBodyTooLargeError) {
           return jsonRes(res, 413, { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES });

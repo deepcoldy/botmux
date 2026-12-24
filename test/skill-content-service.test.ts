@@ -9,6 +9,7 @@ import { sessionWriteOriginAllowed } from '../src/dashboard/session-write-origin
 import {
   installLocalSkill,
   MAX_SKILL_CONTENT_BYTES,
+  MAX_SKILL_CONTENT_REQUEST_BYTES,
   readInstalledSkillContent,
   readSkillRegistry,
   saveInstalledSkillContent,
@@ -179,6 +180,21 @@ describe('installed skill content read & save service', () => {
       error: 'skill_content_too_large',
       maxBytes: MAX_SKILL_CONTENT_BYTES,
     });
+  });
+
+  it('request envelope cap admits every payload the content limit accepts, including worst-case JSON escaping', () => {
+    // C0 control bytes serialize as 6-char \u00XX escapes, the densest JSON
+    // expansion possible; the UI always sends expectedRevision too.
+    const worstCase = '\u0001'.repeat(MAX_SKILL_CONTENT_BYTES);
+    const wireBody = JSON.stringify({ content: worstCase, expectedRevision: 'a'.repeat(64) });
+    expect(Buffer.byteLength(worstCase, 'utf8')).toBe(MAX_SKILL_CONTENT_BYTES);
+    expect(Buffer.byteLength(wireBody, 'utf8')).toBeLessThanOrEqual(MAX_SKILL_CONTENT_REQUEST_BYTES);
+
+    // Quote/newline-heavy markdown (2x escaping) at the exact decoded limit.
+    const quoteHeavy = `"\\\n`.repeat(MAX_SKILL_CONTENT_BYTES).slice(0, MAX_SKILL_CONTENT_BYTES);
+    const quoteBody = JSON.stringify({ content: quoteHeavy, expectedRevision: 'a'.repeat(64) });
+    expect(Buffer.byteLength(quoteHeavy, 'utf8')).toBe(MAX_SKILL_CONTENT_BYTES);
+    expect(Buffer.byteLength(quoteBody, 'utf8')).toBeLessThanOrEqual(MAX_SKILL_CONTENT_REQUEST_BYTES);
   });
 
   it('marks remote-sourced skills with remote overwrite warning and bundled skills as read-only', () => {

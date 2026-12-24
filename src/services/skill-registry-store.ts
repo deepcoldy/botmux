@@ -2049,6 +2049,15 @@ export async function updateInstalledSkillAsync(name: string): Promise<{ ok: tru
 
 export const MAX_SKILL_CONTENT_BYTES = 256 * 1024;
 
+/**
+ * HTTP JSON envelope cap for the content PUT. The service limit above is on
+ * decoded UTF-8 bytes, but JSON escaping expands the wire payload: common
+ * escapes (`"`/`\`/newline) are 2x and C0 control characters serialize as
+ * `\u00XX` (6x). 6x plus a generous wrapper margin keeps every payload the
+ * service accepts below the body cap, while still bounding request memory.
+ */
+export const MAX_SKILL_CONTENT_REQUEST_BYTES = MAX_SKILL_CONTENT_BYTES * 6 + 4096;
+
 export type SkillContentOverwriteWarning = 'remote' | 'local-copy' | 'local-link' | null;
 
 export type SkillContentReadOnlyReason = 'bundled_read_only' | 'file_not_writable';
