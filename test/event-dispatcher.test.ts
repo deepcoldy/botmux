@@ -586,19 +586,22 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     vi.useRealTimers();
   });
 
-  it('holds a topic seed, then starts from its root-linked clarification', async () => {
+  it('keeps the real topic root as anchor when the clarification replies inside the forwarded topic (#6109)', async () => {
     const seed = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID,
       content: JSON.stringify({ text: '@BotA forwarded report' }),
       messageId: 'msg-forward-seed',
       chatId: 'chat-forward',
       chatType: 'group',
+      threadId: 'omt_forward_topic',
       mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
     });
     const clarification = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID,
       content: JSON.stringify({ text: '请分析这个慢查询' }),
       rootId: 'msg-forward-seed',
+      parentId: 'msg-forward-seed',
+      threadId: 'omt_forward_topic',
       messageId: 'msg-forward-clarification',
       chatId: 'chat-forward',
       chatType: 'group',
@@ -614,7 +617,10 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
       scope: 'thread',
-      anchor: 'msg-forward-clarification',
+      // The session must anchor at the topic root (the forwarding bubble), not
+      // at the clarification's own messageId, so later root_id-linked replies
+      // keep hitting this same session.
+      anchor: 'msg-forward-seed',
       messageId: 'msg-forward-clarification',
       forwardSeedData: seed,
     }));
@@ -653,7 +659,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
-      anchor: 'msg-racing-clarification',
+      anchor: 'msg-racing-seed',
       forwardSeedData: seed,
     }));
   });
@@ -1161,6 +1167,197 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(restoredData, expect.objectContaining({
       anchor: 'msg-restored-always-seed',
     }));
+  });
+
+  it('keeps the clarification as anchor for a threadless quote-linked follow-up (legacy shape)', async () => {
+    // A root_id without thread_id is a main-timeline quote reply (Lark UI
+    // quirk), NOT a reply inside a native topic. The #4042 coalescing rule
+    // must keep making the clarification the visible topic root here — it must
+    // not be re-anchored under the forwarding bubble (#6109).
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA forwarded report' }),
+      messageId: 'msg-quote-seed',
+      chatId: 'chat-quote-forward',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '请分析这个慢查询' }),
+      rootId: 'msg-quote-seed',
+      threadId: null,
+      messageId: 'msg-quote-clarification',
+      chatId: 'chat-quote-forward',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      scope: 'thread',
+      anchor: 'msg-quote-clarification',
+      messageId: 'msg-quote-clarification',
+      forwardSeedData: seed,
+    }));
+  });
+
+  it('does not attach a genuinely top-level clarification under the forward bubble', async () => {
+    // Both messages are top-level (no root_id/thread_id): no root-link pairing
+    // exists, so the clarification keeps its own messageId anchor instead of
+    // being folded under the forward bubble.
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA forwarded report' }),
+      messageId: 'msg-toplevel-seed',
+      chatId: 'chat-toplevel-forward',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA 这是顶层附言' }),
+      messageId: 'msg-toplevel-clarification',
+      chatId: 'chat-toplevel-forward',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+    await vi.advanceTimersByTimeAsync(30);
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      anchor: 'msg-toplevel-clarification',
+    }));
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
+      anchor: 'msg-toplevel-seed',
+    }));
+  });
+
+  it('routes the merged in-topic clarification to an already-owned root session', async () => {
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA forwarded report' }),
+      messageId: 'msg-owned-root',
+      chatId: 'chat-owned-root',
+      chatType: 'group',
+      threadId: 'omt_owned_root',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '补充附言' }),
+      rootId: 'msg-owned-root',
+      parentId: 'msg-owned-root',
+      threadId: 'omt_owned_root',
+      messageId: 'msg-owned-clarification',
+      chatId: 'chat-owned-root',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    // A session already owns the topic root by the time the clarification lands.
+    handlers.isSessionOwner.mockImplementation(anchor => anchor === 'msg-owned-root');
+
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+
+    expect(handlers.isSessionOwner).toHaveBeenCalledWith('msg-owned-root', MY_APP_ID);
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      scope: 'thread',
+      anchor: 'msg-owned-root',
+    }));
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('keeps mention-free and @ follow-ups on the same root session after an in-topic merge (#6109)', async () => {
+    // Reported production shape: mentionMode=topic + autoStartOnNewTopic. The
+    // non-@ forward seed is held as an auto-start seed; the in-topic reply
+    // pairs with it. Once the merged turn spawns the session at the topic root,
+    // every later root_id-linked reply must continue that one session.
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'topic',
+      autoStartOnNewTopic: true,
+    });
+    const ownedRoots = new Set<string>();
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (_data, ctx) => {
+      // Simulate the canonical session registering at the routed anchor.
+      ownedRoots.add(ctx.anchor);
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '一段转发的上下文' }),
+      messageId: 'msg-continue-root',
+      chatId: 'chat-continue',
+      chatType: 'group',
+      threadId: 'omt_continue_topic',
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '请分析这个问题' }),
+      rootId: 'msg-continue-root',
+      parentId: 'msg-continue-root',
+      threadId: 'omt_continue_topic',
+      messageId: 'msg-continue-0468',
+      chatId: 'chat-continue',
+      chatType: 'group',
+    });
+    const mentionlessFollowUp = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '再补充一点细节' }),
+      rootId: 'msg-continue-root',
+      parentId: 'msg-continue-root',
+      threadId: 'omt_continue_topic',
+      messageId: 'msg-continue-1405',
+      chatId: 'chat-continue',
+      chatType: 'group',
+    });
+    const mentionedFollowUp = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA 继续处理' }),
+      rootId: 'msg-continue-root',
+      parentId: 'msg-continue-root',
+      threadId: 'omt_continue_topic',
+      messageId: 'msg-continue-1426',
+      chatId: 'chat-continue',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      anchor: 'msg-continue-root',
+    }));
+
+    await capturedHandlers['im.message.receive_v1'](mentionlessFollowUp);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](mentionedFollowUp);
+    await flushForwardingEvents();
+
+    // Both follow-ups continue the root session; no second anchor is spawned.
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(mentionlessFollowUp, expect.objectContaining({
+      anchor: 'msg-continue-root',
+    }));
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(mentionedFollowUp, expect.objectContaining({
+      anchor: 'msg-continue-root',
+    }));
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -14449,7 +14646,9 @@ describe('im.message.receive_v1 — 主动开工 场景② (autoStartOnNewTopic)
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(comment, expect.objectContaining({
         scope: 'thread',
-        anchor: 'msg-auto-fwd-comment',
+        // #6109: the comment is a real in-topic reply, so the session anchors
+        // at the seed/topic root rather than the comment messageId.
+        anchor: 'msg-auto-fwd-seed',
         forwardSeedData: s,
       }));
       await new Promise(resolve => setTimeout(resolve, 40));
@@ -14555,7 +14754,7 @@ describe('im.message.receive_v1 — 主动开工 场景② (autoStartOnNewTopic)
       await flushEventWork();
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(comment, expect.objectContaining({
-        anchor: 'msg-auto-fwd-post-restart-comment',
+        anchor: 'msg-auto-fwd-seed',
         forwardSeedData: persistedSeed,
       }));
     });
@@ -14590,7 +14789,7 @@ describe('im.message.receive_v1 — 主动开工 场景② (autoStartOnNewTopic)
       await flushEventWork();
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(comment, expect.objectContaining({
-        anchor: 'msg-auto-fwd-gate-comment',
+        anchor: 'msg-auto-fwd-seed',
         forwardSeedData: s,
       }));
     });

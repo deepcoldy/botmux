@@ -10653,18 +10653,43 @@ export function createLarkEventDispatcherRuntime(
             `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} scope=${routing.scope}`,
           );
         } else {
-          // The clarification becomes the visible Lark topic root. The earlier
-          // forwarded seed is retained only as prompt context, so the bot never
-          // emits a reply under the forwarding bubble itself.
-          routing.scope = 'thread';
-          routing.anchor = messageId;
-          routingSource = 'topic-chat';
-          replyRootId = undefined;
-          ownsSession = false;
-          logger.info(
-            `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
-            `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
-          );
+          // Topic-group forward seed (non chat-forward). The seed is the
+          // top-level forwarding bubble; the clarification either is a genuine
+          // reply INSIDE the topic rooted at that bubble (root_id + thread_id)
+          // or a root-linked quote reply that lacks thread_id (the Lark
+          // main-timeline quote quirk), which is not a native-topic reply.
+          const mergedThreadReply = larkThreadReply(message);
+          if (mergedThreadReply) {
+            // Keep the real Lark topic root as the session anchor. Every later
+            // reply in the topic carries root_id=<seed root>; anchoring at the
+            // clarification messageId would mismatch those replies, so
+            // mentionMode=topic's mention-free continuation is rejected and an
+            // @-mention spawns a second session under the same thread (#6109).
+            // This mirrors decideRoutingWithSource's real-thread decision.
+            routing.scope = 'thread';
+            routing.anchor = mergedThreadReply.rootMessageId;
+            routingSource = 'real-thread';
+            replyRootId = undefined;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+            logger.info(
+              `[forward-followup] merged in-topic reply seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+              `into msg=${messageId.substring(0, 12)} root=${routing.anchor.substring(0, 12)} ` +
+              `chat=${chatId.substring(0, 12)} ownsSession=${ownsSession}`,
+            );
+          } else {
+            // The clarification becomes the visible Lark topic root. The earlier
+            // forwarded seed is retained only as prompt context, so the bot never
+            // emits a reply under the forwarding bubble itself.
+            routing.scope = 'thread';
+            routing.anchor = messageId;
+            routingSource = 'topic-chat';
+            replyRootId = undefined;
+            ownsSession = false;
+            logger.info(
+              `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+              `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
+            );
+          }
         }
       }
 
