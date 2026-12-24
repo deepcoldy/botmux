@@ -2,6 +2,7 @@ import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from '
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
+import { isLinboLocalModel } from '../linbo-protocol.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
@@ -238,6 +239,10 @@ export function resolveSessionLaunchEffort(
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
   if (resolveQoderEffortIntent(ds, botCfg, model)) return undefined;
+  // Keeping a Linbo preference on disk is independent of whether this launch
+  // may send it. Local/peer models always omit the launch effort, including a
+  // same-model pin or dispatch spec that carries the retained value.
+  if (cliId === 'linbo' && isLinboLocalModel(model)) return undefined;
   // Antigravity's verified standalone-effort table is exactly low/medium/high.
   // Empty for ids that encode the tier in the model id (hyphenated tier slugs,
   // orchestrator, -thinking, parenthesized labels): the flag must be omitted.
@@ -298,13 +303,11 @@ export function resolveSessionModelPinView(
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
   let currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
-  // The pin note describes the CURRENT model's selection. For Antigravity a tier
-  // or orchestrator id encodes the level and the launch omits --effort, so an
-  // unfiltered retained session level must not be reported as the active choice
-  // (mirrors card-runtime-identity filtering against the final current model).
-  if (cliId === 'antigravity' && currentEffort) {
+  // A retained Antigravity / Linbo preference describes a later compatible
+  // launch, not a tier/local runtime that cannot receive the flag.
+  if ((cliId === 'antigravity' || cliId === 'linbo') && currentEffort) {
     const currentEffortModel = ds.activeModel?.trim() || model;
-    if (!(reasoningEffortsForCliModel('antigravity', currentEffortModel) as readonly string[]).includes(currentEffort)) {
+    if (!(reasoningEffortsForCliModel(cliId, currentEffortModel) as readonly string[]).includes(currentEffort)) {
       currentEffort = undefined;
     }
   }

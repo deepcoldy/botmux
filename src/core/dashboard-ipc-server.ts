@@ -185,6 +185,7 @@ import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { emitHookEventLocal, parseHookCommand } from '../services/hook-runner.js';
 import {
   ANTIGRAVITY_REASONING_EFFORTS,
+  LINBO_REASONING_EFFORTS,
   catalogReasoningEffortsForModel,
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
@@ -193,6 +194,7 @@ import {
   isConfigurableReasoningCliId,
   isCodexReasoningEffort,
 } from '../services/codex-reasoning-effort.js';
+import { isLinboLocalModel } from '../linbo-protocol.js';
 import {
   formatClearedRemoteRunnerOptions,
   unsupportedRemoteRunnerModelOptions,
@@ -18459,6 +18461,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         ? (reasoningEffortFieldPresent ? reasoningEffort ?? undefined : entry.reasoningEffort)
         : undefined;
       let clearedIncompatibleEffort = false;
+      let keepLinboLocalEffort = false;
       // When the form omits reasoningEffort (untouched picker / API), the
       // inherited disk value is not an explicit choice in this request. Reconcile
       // it against the FINAL target model instead of rejecting the save:
@@ -18482,6 +18485,19 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
           if (antigravityModelOrCliChanged || !effortIsVerifiedAgyLevel) {
             clearedIncompatibleEffort = true;
           }
+        }
+      }
+      if (!reasoningEffortFieldPresent && selected.cliId === 'linbo' && nextReasoningEffort
+          && !cliModelSupportsReasoningEffort('linbo', model || undefined, nextReasoningEffort)) {
+        if (isLinboLocalModel(model || undefined)
+            && (LINBO_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort)) {
+          // An untouched picker may hide a cloud preference while this local
+          // launch cannot use it. Keep the raw pair and allow a later cloud save
+          // to restore it; explicit local effort writes remain rejected below.
+          keepLinboLocalEffort = true;
+        } else {
+          nextReasoningEffort = undefined;
+          clearedIncompatibleEffort = true;
         }
       }
       let fixedTraexEfforts: string[] | undefined;
@@ -18529,7 +18545,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         && Boolean(nextReasoningEffort)
         && nextReasoningEffort === entry.reasoningEffort
         && catalogUnconfirmed;
-      const keepUnconfirmedEffort = savedPairUnchanged || keepSavedEffortOnCustomLauncherEdit;
+      const keepUnconfirmedEffort = (savedPairUnchanged || keepSavedEffortOnCustomLauncherEdit)
+        && !(selected.cliId === 'linbo' && reasoningEffortFieldPresent);
       // The live-catalogue confirmation gate is Codex-only: the launcher model
       // probe and capabilityStatus exist only for Codex-compatible launchers.
       // Other configurable-reasoning CLIs with a custom launcher keep their
@@ -18547,8 +18564,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       if (nextReasoningEffort && effortModels.some(candidate =>
         !(model.toLowerCase() === TRAEX_AUTO_MODEL_ID && candidate && nextTraexAutoModel?.modelSettings && Object.prototype.hasOwnProperty.call(nextTraexAutoModel.modelSettings, candidate)) &&
         !(fixedTraexEfforts ? fixedTraexEfforts.includes(nextReasoningEffort)
-          : keepUnconfirmedEffort ? cliModelMayKeepReasoningEffort(selected.cliId, candidate, nextReasoningEffort)
-          : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
+          : (keepUnconfirmedEffort || keepLinboLocalEffort)
+            ? cliModelMayKeepReasoningEffort(selected.cliId, candidate, nextReasoningEffort)
+            : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
         return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
       }
       const remoteCleared = selected.cliId === 'remote-runner'

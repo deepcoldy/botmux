@@ -366,7 +366,11 @@ export function codexModelSupportsReasoningEffort(
  * catalogue. An empty model ("whatever the CLI defaults to") keeps only the
  * common four: no catalogue row can vouch for it.
  *
- * Every other CLI keeps its existing contract.
+ * Linbo keeps every shared legal level as a restorable preference, including
+ * while a local/peer launch cannot receive it. Launch and presentation must
+ * still use cliModelSupportsReasoningEffort for the current model.
+ *
+ * Other non-Codex CLIs keep their existing contract.
  */
 export function cliModelMayKeepReasoningEffort(
   cliId: string | undefined,
@@ -374,6 +378,7 @@ export function cliModelMayKeepReasoningEffort(
   effort: CodexReasoningEffort,
   catalog?: ReasoningCatalog | null,
 ): boolean {
+  if (cliId === 'linbo') return (LINBO_REASONING_EFFORTS as readonly string[]).includes(effort);
   if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort, catalog);
   const verdict = codexStaticTableVerdict(model);
   if (verdict?.direct) return verdict.levels.includes(effort);

@@ -162,6 +162,7 @@ import {
   ONCALL_AUTOMATION_FALLBACK_SECTION_ID,
   isOncallAutomationField,
 } from './bot-defaults.js';
+import { isLinboLocalModel } from '../../linbo-protocol.js';
 import {
   descriptionPreview,
   descriptionsFromSnapshot,
@@ -6227,13 +6228,18 @@ export function BotAgentSection(props: {
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
         ...(cliSupportsReasoningEffort(cliKey)
-          // An untouched Antigravity picker omits the field so the server keeps
-          // the disk pair (a tier/orchestrator model filters the legacy level
-          // out of the loaded config; it must survive unrelated saves and
-          // restore when switching back to a base model). Other CLIs keep the
-          // always-send contract so an invalid historical level is purged.
-          ? (reasoningEffortTouched || saveCliId !== 'antigravity'
-            ? { reasoningEffort: effectiveReasoningEffort }
+          // Antigravity tiers and Linbo local/peer models can hide a retained
+          // preference that this launch cannot use. An untouched picker omits
+          // the field so the server preserves/reconciles the disk pair; an
+          // explicit picker edit still sends a value, including an explicit ''.
+          ? (reasoningEffortTouched || (saveCliId !== 'antigravity' && saveCliId !== 'linbo')
+            ? {
+              // A touched hidden Linbo draft is still an explicit value. Send
+              // it verbatim so the server rejects local effort instead of
+              // turning a cloud edit into an accidental empty-string clear.
+              reasoningEffort: linboLocalEffortSuspended && reasoningEffort
+                ? reasoningEffort : effectiveReasoningEffort,
+            }
             : {})
           : { reasoningEffort: '' }),
         ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
@@ -6623,9 +6629,11 @@ export function BotAgentSection(props: {
     && CODEX_COMMON_REASONING_EFFORTS.includes(reasoningEffort);
   const preserveUnchangedSavedEffort = preserveSavedDefaultEffort
     || preserveSavedCustomLauncherDefaultEffort;
-  const effectiveReasoningEffort = !modelName && !preserveUnchangedSavedEffort
-    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
-    ? '' : reasoningEffort;
+  const linboLocalEffortSuspended = selectedCliId === 'linbo' && isLinboLocalModel(model);
+  const effectiveReasoningEffort = linboLocalEffortSuspended
+    ? '' : !modelName && !preserveUnchangedSavedEffort
+      && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+      ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
       ? reasoningEffortsForCliModel('traex', nativeModel)
@@ -6645,8 +6653,12 @@ export function BotAgentSection(props: {
     // the probe is still in flight (it would clear a catalogue-only max/ultra).
     if (isCodexSelection && !modelCatalogSettled) return;
     if (customLauncherMode && !launcherReasoningConfirmed) return;
+    // Keep the hidden Linbo draft across a local/peer detour. Untouched saves
+    // omit it; an explicit empty value clears; an explicit nonempty value is
+    // submitted verbatim and rejected rather than silently rewritten to empty.
+    if (linboLocalEffortSuspended) return;
     if (reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)) setReasoningEffort('');
-  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model, customLauncherMode, launcherReasoningConfirmed]);
+  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model, customLauncherMode, launcherReasoningConfirmed, linboLocalEffortSuspended]);
   useEffect(() => {
     if (nativeModelMode !== 'custom') {
       if (nativePolicyErrors.model) setNativePolicyErrors(current => ({ ...current, model: null }));

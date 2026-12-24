@@ -91,6 +91,7 @@ import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-ch
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
   ANTIGRAVITY_REASONING_EFFORTS,
+  LINBO_REASONING_EFFORTS,
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
@@ -100,6 +101,7 @@ import {
   reasoningEffortsForCliModel,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
+import { isLinboLocalModel } from '../linbo-protocol.js';
 import {
   formatClearedRemoteRunnerOptions,
   unsupportedRemoteRunnerModelOptions,
@@ -1064,6 +1066,8 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
     // An unrelated field preserves the raw pair, even if config load filters its effort.
+    // Linbo local/peer models retain an inherited shared legal level for a later
+    // cloud launch; only an illegal inherited level is purged. Explicit writes fail.
     // When switching model/CLI to an Antigravity model that cannot honor the
     // inherited effort, reconcile it instead of rejecting the switch:
     //   - a real model/CLI change clears the inherited effort;
@@ -1078,20 +1082,27 @@ async function applyConfigFieldInternal(
       if (spec.configKey === 'reasoningEffort') {
         return { write: false, result: 'reasoning_effort_not_supported_by_model' };
       }
-      if (nextCliId !== 'antigravity') {
+      if (nextCliId === 'linbo' && isLinboLocalModel(nextModel)) {
+        // A model/CLI write inherits the old preference. Keep a shared legal
+        // level dormant on local/peer disk state; purge only an illegal level.
+        if (!(LINBO_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort)) {
+          clearedIncompatibleEffort = true;
+        }
+      } else if (nextCliId !== 'antigravity') {
         return { write: false, result: 'reasoning_effort_not_supported_by_model' };
-      }
-      // Antigravity model ids are matched case-insensitively by its predicates
-      // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
-      // is the same tier and must not be treated as a real switch that drops the
-      // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
-      const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
-      const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
-      const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
-      if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
-        // Preserve the untouched legacy pair on disk; launch resolution filters it.
       } else {
-        clearedIncompatibleEffort = true;
+        // Antigravity model ids are matched case-insensitively by its predicates
+        // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
+        // is the same tier and must not be treated as a real switch that drops the
+        // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
+        const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
+        const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
+        const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
+        if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
+          // Preserve the untouched legacy pair on disk; launch resolution filters it.
+        } else {
+          clearedIncompatibleEffort = true;
+        }
       }
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'

@@ -25,10 +25,12 @@ import {
   normalizeGroupDefaultModels,
   parseGroupDefaultModels,
 } from '../src/core/group-default-models.js';
-import { resolveSessionLaunchEffort, resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
+import { resolveSessionLaunchEffort, resolveSessionLaunchModelChoice, resolveSessionModelPinView } from '../src/core/session-model.js';
 import { __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import {
   LINBO_REASONING_EFFORTS,
+  cliModelMayKeepReasoningEffort,
+  cliModelSupportsReasoningEffort,
   isConfigurableReasoningCliId,
   linboReasoningEffortsForModel,
   reasoningEffortsForCliModel,
@@ -40,6 +42,7 @@ import { catalogModelLabels, liveLinboReasoningEfforts } from '../src/dashboard/
 import { GroupDefaultModelsRow } from '../src/dashboard/web/group-default-models.js';
 import { DropdownField, ModelPickerField } from '../src/dashboard/web/field-controls.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
+import { withCardRuntimeIdentity } from '../src/core/card-runtime-identity.js';
 import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import {
   DEFAULT_LINBO_RUNNER_TIMEOUT_MS,
@@ -780,6 +783,45 @@ process.exit(1);
     } finally {
       config.session.dataDir = previousDataDir;
     }
+  });
+
+  it('keeps a legal Linbo preference dormant without launching or presenting it on local models', () => {
+    const local = 'local:qwen4_35b_a3b';
+    const cloud = 'ap/doubao-seed-2.1-lite';
+    expect(cliModelMayKeepReasoningEffort('linbo', local, 'high')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('linbo', 'qwen4_35b_a3b@office-mac', 'high')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('linbo', local, 'ultra')).toBe(false);
+    expect(cliModelSupportsReasoningEffort('linbo', local, 'high')).toBe(false);
+
+    const localPin = { cliId: 'linbo', model: local, effort: 'high', source: 'command', setBy: 'owner', setAt: 'now' } as const;
+    expect(resolveSessionLaunchEffort(
+      { session: { cliId: 'linbo', modelPin: localPin } },
+      { cliId: 'linbo' }, local, 'high',
+    )).toBeUndefined();
+    expect(resolveSessionLaunchEffort(
+      { session: { cliId: 'linbo', modelPin: localPin,
+        dispatchLaunchSpec: { effective: { model: local, reasoningEffort: 'high' } } } },
+      { cliId: 'linbo' }, local, 'high',
+    )).toBeUndefined();
+
+    const ds: any = {
+      session: {
+        cliId: 'linbo', model: local, reasoningEffort: 'high',
+        modelPin: { cliId: 'linbo', model: 'ap/pinned-cloud', effort: 'max', source: 'command', setBy: 'owner', setAt: 'now' },
+      },
+      activeModel: local,
+      activeReasoningEffort: undefined,
+    };
+    expect(withCardRuntimeIdentity(ds, {}).reasoningEffort).toBeUndefined();
+    expect(resolveSessionModelPinView(ds, { cliId: 'linbo', model: local })!.pendingEffortNote).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBe('high');
+
+    ds.session.model = cloud;
+    ds.activeModel = cloud;
+    expect(withCardRuntimeIdentity(ds, {}).reasoningEffort).toBe('high');
+    const cloudPin = resolveSessionModelPinView(ds, { cliId: 'linbo', model: cloud })!;
+    expect(cloudPin.pendingEffortNote).toContain(cloud);
+    expect(cloudPin.pendingEffortNote).toContain('high');
   });
 });
 
