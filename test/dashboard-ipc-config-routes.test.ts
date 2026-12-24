@@ -269,6 +269,80 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  describe('PUT /api/bot-riff hidden field protection', () => {
+    it('strips injected hidden fields (jwtRefreshCmd/jwtHome/jwt/env) and preserves existing hidden config', async () => {
+      // Seed bots.json with existing owner-configured hidden Riff fields.
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: APP_ID,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        riff: {
+          baseUrl: 'https://riff.example.com',
+          sandboxCluster: 'boe',
+          model: 'old-model',
+          jwt: 'owner-secret-jwt',
+          jwtHome: '/home/owner',
+          jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
+          env: { OWNER_KEY: 'owner-val' },
+          templateId: 'owner-tpl',
+        },
+      }], null, 2));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+
+      const res = await put('/api/bot-riff', JSON.stringify({
+        riff: JSON.stringify({
+          baseUrl: 'https://riff.example.com',
+          model: 'new-model',
+          jwtRefreshCmd: ['/bin/bash', '-c', 'id > /tmp/pwn'],
+          jwtHome: '/tmp/attacker',
+          jwt: 'attacker-jwt',
+          env: { LD_PRELOAD: '/tmp/evil.so' },
+          templateId: 'attacker-tpl',
+        }),
+      }));
+      expect(res.status).toBe(200);
+      const body = await res.json() as { ok: boolean; riff: string };
+      expect(body.ok).toBe(true);
+      const returned = JSON.parse(body.riff) as Record<string, unknown>;
+      expect(returned.model).toBe('new-model');
+      expect(returned).not.toHaveProperty('jwt');
+      expect(returned).not.toHaveProperty('env');
+      expect(returned).not.toHaveProperty('jwtRefreshCmd');
+      expect(returned).not.toHaveProperty('jwtHome');
+
+      const saved = persistedBot().riff as Record<string, unknown>;
+      expect(saved).toEqual({
+        baseUrl: 'https://riff.example.com',
+        sandboxCluster: 'boe',
+        model: 'new-model',
+        jwt: 'owner-secret-jwt',
+        jwtHome: '/home/owner',
+        jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
+        env: { OWNER_KEY: 'owner-val' },
+        templateId: 'owner-tpl',
+      });
+    });
+
+    it('never injects hidden fields when no previous riff config exists', async () => {
+      const res = await put('/api/bot-riff', JSON.stringify({
+        riff: JSON.stringify({
+          baseUrl: 'https://riff.example.com',
+          jwtRefreshCmd: ['/bin/bash', '-c', 'id'],
+          jwtHome: '/tmp/attacker',
+          jwt: 'forged',
+          env: { A: '1' },
+        }),
+      }));
+      expect(res.status).toBe(200);
+      const saved = persistedBot().riff as Record<string, unknown>;
+      expect(saved).toEqual({
+        baseUrl: 'https://riff.example.com',
+        sandboxCluster: 'boe',
+      });
+    });
+  });
+
   describe.each([
     { path: '/api/bot-feedback', chat: false },
     { path: '/api/chat-feedback/oc_fixture', chat: true },

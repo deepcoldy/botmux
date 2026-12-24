@@ -154,6 +154,7 @@ import {
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { hasSchedulePreconditionMutation, isHostOwnerOnlyPluginManagementRoute } from './dashboard/host-owner-guards.js';
 import { handleBotMemoryProxy } from './dashboard/bot-memory-proxy.js';
 import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
 import { handleSchedulePersonalRunAuthorizationProxy } from './dashboard/schedule-personal-run-authorization-api.js';
@@ -389,6 +390,7 @@ import { SourceReleaseInstall } from './core/source-release-install.js';
 import {
   applySettingsWrite,
   defaultSettingsWriteApplierDeps,
+  hasHostOwnerOnlySettingsKey,
   hasResolvedCodexNotifierRecipient,
   resolveCodexNotifierRecipientView,
   resolveGroupCreationSettings,
@@ -3907,9 +3909,14 @@ async function handlePluginManagementApi(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
+  legacyAuthed: boolean,
 ): Promise<boolean> {
   if (req.method === 'GET' && url.pathname === '/api/plugins') {
     return pluginJson(res, 200, await listDashboardPluginsPayload());
+  }
+
+  if (!legacyAuthed && isHostOwnerOnlyPluginManagementRoute(req.method ?? 'GET', url.pathname)) {
+    return pluginJson(res, 403, { ok: false, error: 'legacy_owner_required' });
   }
 
   const settingsMatch = url.pathname.match(/^\/api\/plugins\/([^/]+)\/settings$/);
@@ -6031,7 +6038,7 @@ const server = createServer(async (req, res) => {
     }
 
     if ((url.pathname === '/api/plugins' || url.pathname.startsWith('/api/plugins/'))
-      && await handlePluginManagementApi(req, res, url)) {
+      && await handlePluginManagementApi(req, res, url, legacyAuthed)) {
       return;
     }
 
@@ -6529,7 +6536,10 @@ const server = createServer(async (req, res) => {
       } catch {
         return jsonRes(res, 400, { ok: false, error: 'bad_json' });
       }
-      const result = await applySettingsWrite(parsed, settingsWriteApplierDeps);
+      if (!legacyAuthed && hasHostOwnerOnlySettingsKey(parsed)) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      }
+      const result = await applySettingsWrite(parsed, settingsWriteApplierDeps, { allowHostOwnerKeys: legacyAuthed });
       if (!result.ok) {
         const body: Record<string, unknown> = { ok: false, error: result.error };
         if ('feishuLoginQr' in result && result.feishuLoginQr) body.feishuLoginQr = result.feishuLoginQr;
@@ -8978,9 +8988,10 @@ const server = createServer(async (req, res) => {
     }
 
     // Test the current unsaved Bash precondition draft on the selected bot's
-    // daemon. This remains a management-only mutation route and intentionally
-    // has no schedule id, so testing cannot alter any task or dispatch a model.
+    // daemon. Executes arbitrary host Bash, so it is strictly local-owner-only
+    // (`legacyAuthed`) and intentionally has no schedule id.
     if (req.method === 'POST' && url.pathname === '/api/schedules/precondition/test') {
+      if (!legacyAuthed) return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       let body: unknown;
       try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -9009,6 +9020,9 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'body_must_be_object' });
       }
       const b = body as Record<string, unknown>;
+      if (!legacyAuthed && hasSchedulePreconditionMutation(b, 'create')) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      }
       const larkAppId = typeof b.larkAppId === 'string' ? b.larkAppId : '';
       if (!larkAppId) return jsonRes(res, 400, { ok: false, error: 'larkAppId_required' });
       const upstream = await proxyToDaemon(larkAppId, '/api/schedules', {
@@ -9032,6 +9046,9 @@ const server = createServer(async (req, res) => {
       try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       if (body === null || typeof body !== 'object') {
         return jsonRes(res, 400, { ok: false, error: 'body_must_be_object' });
+      }
+      if (!legacyAuthed && hasSchedulePreconditionMutation(body as Record<string, unknown>, 'update')) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       }
       const upstream = await proxyToDaemon(owner, `/api/schedules/${id}`, {
         method: 'PATCH',
@@ -10124,7 +10141,10 @@ const server = createServer(async (req, res) => {
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens,
       activeToken && parseCookie(req.headers.cookie) === activeToken ? process.env.BOTMUX_ONCALL_PERSONAL_APP_ID : undefined)) return;
     if (await handleBotMemoryProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
-    if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
+    if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, {
+      ...daemonProxyDeps,
+      isLegacyOwner: legacyAuthed,
+    })) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
     // POST /api/bots/:appId/slash-commands/{sync,sync-one,delete} — writes go
@@ -10157,6 +10177,7 @@ const server = createServer(async (req, res) => {
 
     // POST /api/dsh/profiles — create a new DSH profile with default base plugins
     if (req.method === 'POST' && url.pathname === '/api/dsh/profiles') {
+      if (!legacyAuthed) return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
       const raw = Buffer.concat(chunks).toString('utf8') || '{}';

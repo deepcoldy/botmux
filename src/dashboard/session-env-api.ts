@@ -11,15 +11,16 @@
  *   GET  /api/bots/:appId/sessions/:sid/env     a running session's real env
  *   GET  /api/bots/:appId/sessions/:sid/env/reveal?key=
  *
- * Every value in a view is masked. Raw values (`reveal`) and the tmux server
- * edit are host-level capabilities: only the local owner identity (the legacy
- * management cookie) gets them. Other managers see every value masked.
+ * Every value in a view is masked. Raw values (`reveal`), tmux server edits,
+ * and env-layer writes (`PUT`) are host-level capabilities: only the local
+ * owner identity (the legacy management cookie) gets them. Other managers see
+ * read-only masked views.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { parseEnvOps, type EnvOp } from '../core/session-env.js';
 
 export interface SessionEnvApiDeps {
-  /** Local owner: may read raw values and edit tmux server env tables. */
+  /** Local owner: may read raw values, edit tmux server env tables, and write session env layers. */
   canReveal: boolean;
   /**
    * A provider-owned core on this host (the WeCom managed core) that can serve
@@ -177,6 +178,7 @@ export async function handleSessionEnvRoute(
   if (url.pathname === '/api/session-env') {
     if (method === 'GET') { await globalView(res, deps); return true; }
     if (method === 'PUT') {
+      if (!deps.canReveal) { ownerOnly(); return true; }
       const ops = await readOps(req, res, deps);
       if (ops === undefined && res.writableEnded) return true;
       const parsed = parseEnvOps(ops);
@@ -243,6 +245,7 @@ export async function handleSessionEnvRoute(
       return true;
     }
     if (method === 'PUT') {
+      if (!deps.canReveal) { ownerOnly(); return true; }
       const ops = await readOps(req, res, deps);
       if (ops === undefined && res.writableEnded) return true;
       await relay(res, await deps.proxyToDaemon(appId, `/api/bot-session-env${mask}`, {
