@@ -126,7 +126,7 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
     const store = stores[0];
     stores[1].close();
     try {
-      expect(store.schemaVersion()).toBe(9);
+      expect(store.schemaVersion()).toBe(10);
       const legacy = store.findDeliveryById('del_v8');
       expect(legacy).toMatchObject({ deliveryId: 'del_v8', nativeSessionId: 'ns_v8' });
       expect(legacy?.nativeTurnId).toBeUndefined();
@@ -399,6 +399,7 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
               terminal_status: t.status, terminal_completed_at: t.completed_at,
               completed_at_estimated: t.completed_at_estimated,
               terminal_duration_ms: t.duration_ms, terminal_usage_json: t.usage_json,
+              terminal_native_turn_id: t.native_turn_id ?? null,
             }],
           };
         }
@@ -420,13 +421,14 @@ describe('nativeTurnId persistence and cross-backend schema parity', () => {
           const row = tables.turn_terminals.get(`${params[0]}|${params[1]}|${params[2]}|${params[3]}`);
           return { rowCount: row ? 1 : 0, rows: row ? [row] : [] };
         }
-        if (/^UPDATE\s+deliveries\s+SET\b/i.test(norm)) {
-          const d = tables.deliveries.get(params[4]);
+        if (/^UPDATE\s+deliveries\s+SET\s+status=/i.test(norm)) {
+          const d = tables.deliveries.get(params[5]);
           if (d) {
             d.status = params[0];
             d.duration_ms = params[1] ?? d.duration_ms;
             d.usage_json = params[2] ?? d.usage_json;
             d.completed_at = params[3];
+            if (!d.native_turn_id && params[4]) d.native_turn_id = params[4];
           }
           return { rowCount: d ? 1 : 0, rows: [] };
         }

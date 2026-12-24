@@ -413,7 +413,7 @@ import {
 } from '../src/vc-agent/push-source.js';
 // grant-pending is a real (unmocked) module-level table; reset it per test so the
 // grant-card throttle state never leaks across cases (it backs the @blocked card path).
-import { claimPendingGrant, getPendingGrantLimits, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
+import { claimPendingGrant, getPendingGrantLimits, markDenied, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
 import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
@@ -13530,15 +13530,18 @@ describe('im.message.receive_v1 — p2p from a non-allowed user (grantRequestToO
     const [, replyTo, ack] = mockReplyMessage.mock.calls[0] as any[];
     expect(replyTo).toBe('msg-dm-stranger-1');
     expect(ack).not.toContain(OWNER);
-    // pending 已开：同一人继续发不会重复发卡，只回一句「还在等确认」
+    // pending 已开：同一人继续发不会重复发卡，追发消息挂在 pending 上等批准后按序重放（不发误导性的「先不处理」提示）
     await capturedHandlers['im.message.receive_v1'](strangerDm('msg-dm-stranger-2'));
     await flushEventWork();
     expect(mockSendUserMessage).toHaveBeenCalledTimes(1);
-    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
-    expect((mockReplyMessage.mock.calls[1] as any[]).slice(1, 3)).toEqual([
-      'msg-dm-stranger-2',
-      t('card.grant.request_still_pending', undefined, localeForBot(MY_APP_ID)),
-    ]);
+    expect(mockReplyMessage).toHaveBeenCalledTimes(1);
+    const nonce = /"nonce":"([^"]+)"/.exec(card as string)?.[1] ?? '';
+    const claim = claimPendingGrant(MY_APP_ID, 'oc_dm_stranger', [STRANGER], nonce);
+    expect(claim.ok).toBe(true);
+    if (claim.ok) {
+      expect(claim.messageData?.message?.message_id).toBe('msg-dm-stranger-1');
+      expect((claim.heldMessages ?? []).map(m => m.message.message_id)).toEqual(['msg-dm-stranger-2']);
+    }
   });
 
   it('autoGrantRequestCards=false wins over grantRequestToOwnerDm (silent drop)', async () => {
@@ -18032,16 +18035,26 @@ describe('im.message.receive_v1 — mention-drop WARN for silently dropped @', (
     expect(lines[0]).not.toContain(BODY);
   });
 
-  it('stays quiet while the grant card is visible, and warns once a repeat @ gets no notice at all', async () => {
+  it('stays quiet while the grant card is pending (follow-up held for replay), and warns once a denied repeat @ gets no notice at all', async () => {
     setupBotState({ allowedUsers: ['ou_owner'] });
     mockGetOwnerOpenId.mockReturnValue('ou_owner');
     await deliver(groupEvent('om_drop_grant_first', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
     expect(mockReplyMessage).toHaveBeenCalledTimes(1);
     expect(dropLines()).toEqual([]);
 
-    // 卡已经回在申请人自己的消息下，待处理期间再 @ 不另发提示：这一条没有任何可见回执。
-    await deliver(groupEvent('om_drop_grant_again', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
+    // 待处理期间再 @ 会被挂起等批准后按序重放（非静默丢弃），不报 mention-drop。
+    await deliver(groupEvent('om_drop_grant_held', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
     expect(mockReplyMessage).toHaveBeenCalledTimes(1);
+    expect(dropLines()).toEqual([]);
+
+    // 被拒绝后：第 1 次再 @ 收到一次性拒绝提示（非静默）；第 2 次再 @ 既不挂起也无可见回执 → 报 grant_throttled。
+    expect(markDenied(MY_APP_ID, 'chat-drop', 'ou_guest_repeat')).toBe(true);
+    await deliver(groupEvent('om_drop_grant_denied_notice', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
+    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
+    expect(dropLines()).toEqual([]);
+
+    await deliver(groupEvent('om_drop_grant_again', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
+    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
     const lines = dropLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('reason=grant_throttled');

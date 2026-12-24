@@ -119,6 +119,7 @@ import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome } from '../services/im-delivery-recovery.js';
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
+import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -3052,8 +3053,13 @@ async function reconcileImDeliveryTerminals(journal: ReturnType<typeof outputDel
       try {
         let error: unknown;
         let committed: 'completed' | 'failed' | undefined;
+        const activeSession = active?.session.sessionId === item.sessionId ? active : findActiveBySessionId(item.sessionId);
+        const terminalNativeTurnId = activeSession?.larkAppId === journal.appId
+          ? lookupTurnNativeTurnId(activeSession, item.turnId, item.dispatchAttempt)
+          : undefined;
         await enqueueTurnTerminal({ dataDir: config.session.dataDir, botAppId: journal.appId, sessionId: item.sessionId,
           terminal: { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, status: initial,
+            ...(terminalNativeTurnId ? { nativeTurnId: terminalNativeTurnId } : {}),
             completedAtMs: item.completedAtMs, durationMs: item.durationMs },
           resolveStatusAtWrite: () => {
             error = undefined;
@@ -35196,11 +35202,14 @@ function setupWorkerHandlers(
                   // ordered duplicate terminal remains idempotent. The
                   // turn.finished notice waits until this write and the ledger
                   // write below both succeed.
+                  const settledNativeTurnId = msg.nativeTurnId
+                    ?? lookupTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt);
                   await cb.onTurnTerminal?.(ds, {
                     type: 'turn_terminal',
                     sessionId: ds.session.sessionId,
                     turnId: msg.turnId,
                     dispatchAttempt: msg.dispatchAttempt,
+                    ...(settledNativeTurnId ? { nativeTurnId: settledNativeTurnId } : {}),
                     ...codexAppSettlementOutcome(msg),
                     // The worker measured this turn; carry its numbers onto the
                     // synthesized terminal. This row is written FIRST and the
@@ -36356,6 +36365,20 @@ function setupWorkerHandlers(
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
           logger.warn(`[${t}] native input receipt handler failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        break;
+      }
+      case 'turn_native_anchor': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored turn_native_anchor from stale worker generation`);
+          break;
+        }
+        if (msg.turnId && msg.nativeTurnId) {
+          rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
         }
         break;
       }
@@ -42799,6 +42822,9 @@ function setupWorkerHandlers(
           );
           break;
         }
+        if (msg.nativeTurnId && msg.turnId) {
+          rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+        }
         if (msg.errorCode !== 'antigravity_eligibility_failed' && ownsLifecycleMutation()) {
           ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
         }
@@ -45535,6 +45561,9 @@ function setupWorkerHandlers(
       case 'final_output': {
         if (ds.worker === worker && ownsLifecycleMutation() && msg.sessionId === ds.session.sessionId) {
           ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
+          if (msg.nativeTurnId && msg.turnId) {
+            rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+          }
         }
         if (msg.turnId) callbacks?.onCodexCapacitySettle?.(ds, 'final_output', msg.turnId);
         if (!msg.handoff) {
@@ -46687,6 +46716,9 @@ function setupWorkerHandlers(
       }
       if (deliveryAdmission.kind === 'historical') {
         if (msg.type === 'turn_terminal') {
+          if (msg.sessionId === ds.session.sessionId && msg.nativeTurnId && msg.turnId) {
+            rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+          }
           await cb.onTurnTerminal?.(ds, msg, { workerGeneration: metadata!.producer.generation,
             ...(deferredHistorical ? { deliveryStatus: 'pending' as const } : {}) });
           if (deferredHistorical) await reconcileImDeliveryTerminals(journal!, msg.sessionId, msg.turnId, ds);
@@ -48273,41 +48305,6 @@ function settleDeferredBackgroundReactions(
  *
  * Best-effort: the answer is already delivered, so a persistence failure is
  * logged, never thrown. */
-function turnNativeTurnIdKey(turnId: string, dispatchAttempt?: number): string {
-  return dispatchAttempt !== undefined ? `${turnId}\0${dispatchAttempt}` : turnId;
-}
-
-function rememberTurnNativeTurnId(
-  ds: DaemonSession,
-  turnId: string,
-  dispatchAttempt: number | undefined,
-  nativeTurnId: string,
-): void {
-  const trimmed = nativeTurnId.trim();
-  if (!trimmed) return;
-  const map = ds.turnNativeTurnIds ??= new Map<string, string>();
-  const key = turnNativeTurnIdKey(turnId, dispatchAttempt);
-  map.delete(key);
-  map.set(key, trimmed);
-  while (map.size > 128) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
-function lookupTurnNativeTurnId(
-  ds: DaemonSession,
-  turnId: string,
-  dispatchAttempt?: number,
-): string | undefined {
-  const map = ds.turnNativeTurnIds;
-  if (!map) return undefined;
-  if (dispatchAttempt === undefined) return map.get(turnId);
-  return map.get(turnNativeTurnIdKey(turnId, dispatchAttempt))
-    ?? (dispatchAttempt <= 1 ? map.get(turnId) : undefined);
-}
-
 async function persistFinalOutputDelivery(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,

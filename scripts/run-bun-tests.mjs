@@ -44,7 +44,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
-import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
+import { resolveTmuxBinary, reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
 import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 import { createDurationWeigher } from './duration-shards.mjs';
 import {
@@ -497,6 +497,57 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // the widened budget alone. The 45s budget stays as host-load margin and the
   // early-exit guard keeps worker crashes failing fast.
   'test/worker-doubao-acp.integration.test.ts',
+  // --- 2026-12-24 self-hosted botmux-ci high-load wave (#6119/#6134/#6145/#6146) ---
+  // Evidence comments below cite the exact run/job where each file failed while
+  // passing in isolation; the shared mechanism is sibling process-tree/CPU
+  // starvation on the saturated 30-slot pool, and several also surfaced the
+  // tmux cleanup pid-0 false failure (root-sweep reconciliation fixed
+  // separately). Keep this set evidence-driven; do not bulk-add all
+  // integration files (serial tail is weighted into shard planning).
+  // argv-reaction-status (80.6s measured): the working-card admission
+  // assertion read turn_execution_started before its IPC message was ingested
+  // under load. Test now waits for the admission; serial placement removes the
+  // sibling process-tree overlap. #6134 run 51565285767 attempt 1 bun 1/12
+  // job 159402753998.
+  'test/worker-argv-reaction-status.integration.test.ts',
+  // doubao-parked-draft-clear is the heaviest suite in the wave (~172s measured,
+  // real Worker+tmux tree); it failed on the same run 51565285767 attempt 1
+  // bun 11/12 job 159402753971, alongside pid-0 tmux cleanup records.
+  'test/worker-doubao-parked-draft-clear.integration.test.ts',
+  // desktop-zero-bot-cli spawns the compiled CLI + Supervisor + Dashboard and
+  // asserts loopback/Desktop-lease lifecycle; its start/stop cases ran
+  // 28-46s under load vs the 25s exec budget and exited 1. #6134 run
+  // 51565285767 attempt 1 bun 9/12 job 159402753966; run 51640467708 bun 9/12
+  // job 159634316705 (30.4/32.1s code 1; #6038 family).
+  'test/desktop-zero-bot-cli.integration.test.ts',
+  // plugin-supervisor tears down a real built-in supervisor/recovery host;
+  // the torn-capability compensation case timed out under the herd. #6134 run
+  // 51565285767 attempt 1 bun 9/12 job 159402753966.
+  'test/plugin-supervisor.integration.test.ts',
+  // grok activity worker tree failed on master push run 51627402193 bun 6/12
+  // job 159579918443 (zero intersection with the merged PR).
+  'test/worker-grok-activity.integration.test.ts',
+  // structured-missing-final late/progress worker tree failed on the same
+  // master push run bun 11/12 job 159579918725; its two sibling suites share
+  // the harness and stay in the parallel pool unless they recur with evidence.
+  'test/worker-structured-missing-final-late-and-progress.integration.test.ts',
+  // restart-startup-commands: the case itself passed but the file was red on
+  // unconfirmed tmux cleanup ("tmux server pid 0 is still alive"). #6134
+  // run 51640467708 bun 5/12 (issue comment 2026-12-24 18:30 UTC; #5785).
+  // Reconciliation clears dead sockets; serial placement removes overlap.
+  'test/worker-restart-startup-commands.integration.test.ts',
+  // pi-sandbox-session-dir: 11 pass / 3 skip / 0 fail but the file was judged
+  // failed on pid-0 tmux cleanup across its sandbox dirs. #6146 run
+  // 51625569713 bun 7/12 job 159571852558.
+  'test/worker-pi-sandbox-session-dir.integration.test.ts',
+  // claude-carryover restart tree hit its 55s worker timeout on baseline master
+  // run 51549655480 bun 9/12 (same window as #6119 companion).
+  'test/worker-restart-interruption-claude-carryover.integration.test.ts',
+  // atomcode-program-status: all 6 cases passed but the file was red on pid-0
+  // tmux cleanup (#6134 run 51570919813 bun 8/12 job 159421145474). It also
+  // remains pinned in BUN_ISOLATED_FILES for the classifier guard; the serial
+  // phase is what removes sibling overlap for this integration suite.
+  'test/worker-atomcode-program-status.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
@@ -645,6 +696,9 @@ function readScratchFenceRoots(scratch) {
 function reapScratchProcesses(scratch) {
   let roots = [scratch];
   let ok = true;
+  // Resolve once: the runner's own PATH carries the real tmux on CI; the
+  // resolver skips a fence shim if this runner was itself started under one.
+  const tmuxBin = resolveTmuxBinary(process.env);
   try {
     const parsed = readScratchFenceRoots(scratch);
     roots.push(...parsed.roots);
@@ -663,7 +717,7 @@ function reapScratchProcesses(scratch) {
   }
   roots = [...new Set(roots)];
   for (const root of roots) {
-    const reaped = reapRegisteredTestProcesses(root);
+    const reaped = reapRegisteredTestProcesses(root, { tmux: tmuxBin, env: process.env });
     for (const ref of reaped.tmuxFailed) {
       process.stderr.write(`[runner] tmux server pid ${ref.pid} is still alive for ${ref.socket}\n`);
     }
