@@ -1811,18 +1811,35 @@ describe('im.message.receive_v1 — #6123 seed flush / root registration birth w
     await drainAsync();
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
 
+    const otherRoot = 'msg-scope-other-root';
     const otherReply = makeUserMessageEvent({
       ...base,
       content: JSON.stringify({ text: '另一个话题的免 @ 回复' }),
-      rootId: 'msg-scope-other-root', parentId: 'msg-scope-other-root', threadId: 'omt_scope_other',
+      rootId: otherRoot, parentId: otherRoot, threadId: 'omt_scope_other',
       messageId: 'msg-scope-other-reply',
     });
     void capturedHandlers['im.message.receive_v1'](otherReply);
     await drainAsync();
+    expect(handlers.isSessionOwner).toHaveBeenCalledWith(otherRoot, MY_APP_ID);
+
+    // A birth tail keyed to the seed root must not hold the chat-wide routing
+    // lane for a different root while seed registration is still blocked.
+    const thirdRoot = 'msg-scope-third-root';
+    const thirdReply = makeUserMessageEvent({
+      ...base,
+      content: JSON.stringify({ text: '第三个话题的免 @ 回复' }),
+      rootId: thirdRoot, parentId: thirdRoot, threadId: 'omt_scope_third',
+      messageId: 'msg-scope-third-reply',
+    });
+    void capturedHandlers['im.message.receive_v1'](thirdReply);
+    await drainAsync();
+    expect(handlers.isSessionOwner).toHaveBeenCalledWith(thirdRoot, MY_APP_ID);
+
     releaseRegistration();
     await drainAsync();
 
     expect(handlers.handleThreadReply).not.toHaveBeenCalledWith(otherReply, expect.anything());
+    expect(handlers.handleThreadReply).not.toHaveBeenCalledWith(thirdReply, expect.anything());
     expect(runtime.__testOnlySeedBirthSize()).toBe(0);
   });
 });
