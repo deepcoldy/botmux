@@ -2893,6 +2893,78 @@ describe('Inbound card link targets across formats', () => {
     expect(resolvedParsed.content).toContain('[卡片链接: https://example.com/card/@_user_1]');
     expect(resolvedParsed.content).toContain('请 @Alice 复核[变更单](https://example.com/pr/@_user_1)');
   });
+
+  it('ignores non-translation i18n metadata and falls back from an empty locale body', () => {
+    const metadataOnly = {
+      i18n_header: { metadata: { title: { tag: 'plain_text', content: 'metadata title' } } },
+      i18n_elements: {
+        metadata: [
+          { tag: 'markdown', content: 'metadata body' },
+          { tag: 'img', img_key: 'img_metadata' },
+        ],
+      },
+    };
+    const metadataRaw = JSON.stringify(metadataOnly);
+    expect(extractCardContent(metadataRaw)).toBe('[卡片]');
+    expect(extractResources('interactive', metadataRaw)).toEqual([]);
+
+    const emptyChinese = {
+      i18n_elements: {
+        zh_cn: [],
+        en_us: [{ tag: 'markdown', content: 'English body' }],
+      },
+    };
+    expect(extractCardContent(JSON.stringify(emptyChinese))).toBe('English body');
+  });
+
+  it('keeps href variables inside tilde fences literal', () => {
+    const card = {
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'markdown',
+          content: '~~~\n[代码]($release)\n~~~\n正文',
+          href: { release: { url: 'https://example.com/release' } },
+        }],
+      },
+    };
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('[代码]($release)');
+    expect(out).toContain('正文');
+    expect(out).not.toContain('https://example.com/release');
+  });
+
+  it('does not resolve mention keys introduced by an already-rendered display name', async () => {
+    const mentions = [
+      { key: '@_user_1', name: '@_user_2', id: { open_id: 'ou1' } },
+      { key: '@_user_2', name: 'Alice', id: { open_id: 'ou2' } },
+    ];
+    const eventData = {
+      sender: { sender_id: { open_id: 'ou_sender' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_nested_mention_name',
+        message_type: 'interactive',
+        content: JSON.stringify({ elements: [] }),
+        chat_id: 'oc_chat',
+        chat_type: 'group',
+        create_time: '1000',
+        mentions,
+      },
+    };
+    const readDetail = async (_app: string, _id: string, opts: { userCardContent: boolean }) => ({
+      items: [{
+        body: {
+          content: JSON.stringify(opts.userCardContent
+            ? { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'hi @_user_1' }] } }
+            : { elements: [] }),
+        },
+      }],
+    });
+    await resolveEventCard(eventData as any, 'app_test', readDetail as any);
+    const parsed = parseEventMessage(eventData as any).parsed;
+    expect(parsed.content).toContain('hi @@_user_2');
+    expect(parsed.content).not.toContain('Alice');
+  });
 });
 
 describe('resolved card text sentinel', () => {

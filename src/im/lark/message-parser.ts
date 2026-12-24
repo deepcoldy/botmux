@@ -2781,10 +2781,39 @@ function formatCardSelectOption(option: any, allowUrl: boolean): string | undefi
   return label || url || undefined;
 }
 
-function firstLocalizedValue(i18n: unknown): unknown {
+/** Locale keys Lark card i18n maps may use. Keep this aligned with the
+ *  Dashboard's card locale list so non-translation keys such as `metadata`
+ *  are never selected as card body text. */
+const CARD_LOCALES = ['en_us', 'zh_cn', 'zh_hk', 'zh_tw', 'ja_jp', 'id_id', 'vi_vn', 'th_th',
+  'pt_br', 'es_es', 'ko_kr', 'de_de', 'fr_fr', 'it_it', 'ru_ru', 'ms_my'];
+
+const CARD_LOCALIZED_PREFERENCE = [
+  'zh_cn', 'zh_hk', 'zh_tw', 'en_us',
+  ...CARD_LOCALES.filter(locale => locale !== 'zh_cn' && locale !== 'zh_hk' && locale !== 'zh_tw' && locale !== 'en_us'),
+];
+
+function isNonEmptyLocalizedValue(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return value !== undefined && value !== null;
+}
+
+function firstLocalizedValue(i18n: unknown, requireNonEmpty = true): unknown {
   if (!i18n || typeof i18n !== 'object' || Array.isArray(i18n)) return undefined;
   const record = i18n as Record<string, unknown>;
-  return record.zh_cn ?? record.en_us ?? Object.values(record).find(v => v !== undefined && v !== null);
+  const localeLikeKey = /^[a-z]{2,3}(?:_[a-z]{2,4})?$/i;
+  const keys = [
+    ...CARD_LOCALIZED_PREFERENCE,
+    ...Object.keys(record).filter(key => !CARD_LOCALES.includes(key) && localeLikeKey.test(key)),
+  ];
+  for (const key of new Set(keys)) {
+    const candidate = record[key];
+    if (candidate === undefined || candidate === null) continue;
+    if (requireNonEmpty && !isNonEmptyLocalizedValue(candidate)) continue;
+    return candidate;
+  }
+  return undefined;
 }
 
 function resolveCardHeader(card: any): Record<string, any> | undefined {
