@@ -12454,7 +12454,7 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
     try { syncCursorBoardSyncHooksAtPath(cursorHooksFile, anyStewardBoardSyncHookEnabled(readHookBots)); }
     catch (err) { logger.warn(`[cursor] board-sync hook install failed: ${String(err)}`); }
   }
-  if (cliId === 'codex' || cliId === 'codex-app') {
+  if (isCodexFamilyCliId(cliId)) {
     const codexHome = (cliSupportsConfigDir(cliId) && opts?.configDir?.trim())
       || process.env.CODEX_HOME?.trim()
       || join(homedir(), '.codex');

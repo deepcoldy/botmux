@@ -5096,7 +5096,7 @@ function provisionIsolatedBotHome(
           configPath: join(botHome, 'codex', 'hooks.json'),
         }, hookCommandFor(cliId));
       }
-      if (cliId === 'codex' || cliId === 'codex-app') {
+      if (isCodexFamilyCliId(cliId)) {
         try {
           syncCodexBoardSyncHooksAtPath(
             join(botHome, 'codex', 'hooks.json'),
