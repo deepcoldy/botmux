@@ -46798,6 +46798,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     workerThreadRoot?: string;
     requesterOpenId?: string;
     requesterIsOwner?: boolean;
+    documentEdit?: { documentId: string; operations?: readonly string[] };
   }): Promise<SignedOwnerReadDelegation | undefined> {
     const policy = readGlobalConfig().ownerReadDelegation;
     if (!ownerReadDelegationEnabledForWorker(policy, input.workerAppId)) return;
@@ -46818,6 +46819,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
       requesterOpenId: input.requesterOpenId,
       routerOwnerOpenId,
+      ...(input.documentEdit ? { documentEdit: input.documentEdit } : {}),
       resolveUnionId: (appId, openId) => resolveUnionIdFromOpenId(appId, openId),
     });
   }

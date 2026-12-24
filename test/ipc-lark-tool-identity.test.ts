@@ -2946,4 +2946,155 @@ describe('Owner read delegation for collaborating workers', () => {
     expect(text).not.toContain('should-not-return');
     expect(text).not.toContain('managed-owner-token');
   });
+
+  it('grants a delegated document edit descriptor and proxies only targeted docx edits without returning the Owner token', async () => {
+    const DOC = 'doc_owner_edit_1';
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+
+    const descriptor = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(descriptor.status).toBe(200);
+    const descriptorBody = await descriptor.json();
+    expect(descriptorBody).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      documentId: DOC, operations: ['docs +update'], appId: MANAGED_APP, brand: 'feishu' });
+    expect(descriptorBody.credential).toBeUndefined();
+    expect(JSON.stringify(descriptorBody)).not.toContain('managed-owner-token');
+
+    const editBody = JSON.stringify({ command: 'block_replace', block_id: 'blk_1', content: '<p>x</p>' });
+    const editRequest = { method: 'PUT', path: `/open-apis/docs_ai/v1/documents/${DOC}`,
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(editBody).toString('base64') };
+    const proxied = await post({ mode: 'user', ownerDocumentEditRequest: editRequest });
+    expect(proxied.status).toBe(200);
+    const proxiedBody = await proxied.json();
+    expect(proxiedBody).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      ownerDocumentEditResponse: { status: 200 } });
+    expect(JSON.stringify(proxiedBody)).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([{ method: 'PUT', url: editRequest.path,
+      authorization: 'Bearer managed-owner-token', body: editBody }]);
+    expect(managedTokenCalls()).toEqual([[MANAGED_APP, 'managed-secret', 'feishu', MANAGED_OWNER,
+      undefined, apiBase, undefined]]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit')
+      && line.includes(`document=${DOC}`) && line.includes('result=granted'))).toBe(true);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes(`document=${DOC}`) && line.includes('result=granted'))).toBe(true);
+  });
+
+  it('keeps the committed edit response when the live delegation changes and refuses a follow-up request', async () => {
+    const DOC = 'doc_owner_edit_1';
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    let upstreamCalls = 0;
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (_req, res) => {
+      upstreamCalls += 1;
+      // The write already reached upstream; revoke the live delegation before
+      // the post-flight check runs.
+      remember({ documentEdit: { documentId: 'doc_other', operations: ['docs +update'] } });
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":0,"data":{"document":{"revision_id":7}}}');
+    });
+    const editBody = JSON.stringify({ command: 'append', block_id: 'blk_1', content: '<p>x</p>' });
+    const editRequest = { method: 'PUT', path: `/open-apis/docs_ai/v1/documents/${DOC}`,
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(editBody).toString('base64') };
+    const response = await post({ mode: 'user', ownerDocumentEditRequest: editRequest });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      ownerDocumentEditResponse: { status: 200 } });
+    expect(Buffer.from(body.ownerDocumentEditResponse.body, 'base64').toString()).toContain('revision_id');
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes(`document=${DOC}`) && line.includes('result=committed:postflight_revoked'))).toBe(true);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=granted'))).toBe(false);
+
+    // A follow-up request after revocation is refused before token/upstream.
+    const followUp = await post({ mode: 'user', ownerDocumentEditRequest: editRequest });
+    expect(followUp.status).toBe(403);
+    expect(upstreamCalls).toBe(1);
+    expect(auditLines().some(line => line.includes('denied:cross_document'))).toBe(true);
+  });
+
+  it('does not record committed for an HTTP 200 business error after post-flight revocation', async () => {
+    const DOC = 'doc_owner_edit_1';
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (_req, res) => {
+      remember({ documentEdit: { documentId: 'doc_other', operations: ['docs +update'] } });
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":1770001,"msg":"business error"}');
+    });
+    const editBody = JSON.stringify({ command: 'append', block_id: 'blk_1', content: '<p>x</p>' });
+    const response = await post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+      path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(editBody).toString('base64') } });
+    expect(response.status).toBe(200);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=revoked:postflight_not_committed'))).toBe(true);
+    expect(auditLines().some(line => line.includes('result=committed:postflight_revoked'))).toBe(false);
+  });
+
+  it('refuses default read-only, cross-document, non-document writes, expired and non-allowlisted document edits before token', async () => {
+    const DOC = 'doc_owner_edit_1';
+    remember();
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+
+    // Default read-only task (no document edit grant) stays read-only.
+    let response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_unavailable' });
+    expect(managedTokenCalls()).toEqual([]);
+
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    // Cross-document descriptor is refused before any token resolution.
+    response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: 'doc_other' });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_document_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+
+    // Cross-document, non-document write, permission change and whole-document delete are refused.
+    for (const request of [
+      { method: 'PATCH', path: '/open-apis/docx/v1/documents/doc_other/blocks/blk_1', headers: {}, body: '' },
+      { method: 'POST', path: '/open-apis/im/v1/messages', headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"receive_id":"oc_chat"}').toString('base64') },
+      { method: 'DELETE', path: `/open-apis/drive/v1/permissions/${DOC}/members/ou_x`, headers: {}, body: '' },
+      { method: 'DELETE', path: `/open-apis/docx/v1/documents/${DOC}`, headers: {}, body: '' },
+      { method: 'PUT', path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ command: 'overwrite', content: '<p>x</p>' })).toString('base64') },
+    ]) {
+      response = await post({ mode: 'user', ownerDocumentEditRequest: request });
+      expect(response.status, JSON.stringify(request)).toBe(403);
+      expect(await response.text()).not.toContain('managed-owner-token');
+    }
+    expect(apiRequests).toEqual([]);
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('denied:cross_document'))).toBe(true);
+    expect(auditLines().some(line => line.includes('denied:non_document_write'))).toBe(true);
+
+    // Expired delegation and non-allowlisted worker never receive a document edit descriptor.
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] },
+      issuedAt: Date.now() - 25 * 60 * 60_000 });
+    response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_unavailable' });
+
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_other'], managedProfileAppId: MANAGED_APP });
+    response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_unavailable' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it('explicitly refuses native-lark Owner document edits without changing the policy-off path', async () => {
+    const DOC = 'doc_owner_edit_1';
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER,
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], capabilities: [] } } } as any);
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    const response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_native_unsupported' });
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:native_worker'))).toBe(true);
+  });
 });
