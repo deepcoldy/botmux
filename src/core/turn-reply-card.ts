@@ -35,7 +35,11 @@ import { logger } from '../utils/logger.js';
 import { getAskSnapshot, invalidateReplyCardAsks } from './ask-broker.js';
 import { readExplicitAskCardResult } from './explicit-ask-continuation.js';
 import { getSession } from '../services/session-store.js';
-import { MessageWithdrawnError, MessageUpdateExpiredError, uploadFile, replyMessage, sendMessage, deleteMessage } from '../im/lark/client.js';
+import { MessageWithdrawnError, uploadFile, replyMessage, sendMessage, deleteMessage } from '../im/lark/client.js';
+// Name/business-code predicate rather than the error class: many test suites
+// mock the lark client module with a hand-written factory that omits the class
+// export, and a value import would make Bun fail on the missing binding.
+import { isMessageUpdateExpiredError } from './streaming-card-post-slot.js';
 import { observeAcknowledgedGroupPublication, patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { appendFailedPromptActions } from '../im/lark/failed-prompt-card.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -591,7 +595,7 @@ export async function updateTurnReplyCard(
       }
       // 内容安全审计、本机跳转地址、确定的卡片内容拒收，以及超过编辑期限的
       // 230031 都不会因原样重试而恢复；若曾有不确定前次，上面的标记仍会阻止换通道。
-      if (attempt >= 2 || error instanceof MessageWithdrawnError || error instanceof MessageUpdateExpiredError
+      if (attempt >= 2 || error instanceof MessageWithdrawnError || isMessageUpdateExpiredError(error)
         || isLarkContentAuditError(error) || error instanceof LocalAddressOutboundError
         || isNonRetryableReplyCardContentError(error) || store.read(key)?.withdrawn) throw error;
       await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 800 : 2000));
