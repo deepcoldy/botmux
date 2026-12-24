@@ -224,9 +224,14 @@ export function isAbsentPathError(err: any): boolean {
   return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'ELOOP';
 }
 
-/** Permission / unknown I/O errors mean a real candidate could not be validated. */
-export function isDeniedPathError(err: any): boolean {
-  return err?.code === 'EACCES' || err?.code === 'EPERM';
+/**
+ * Classify a filesystem failure while probing a candidate. Only a genuinely
+ * absent/unresolvable path is `ignored`; permission (EACCES/EPERM) and unknown
+ * I/O (EIO, …) errors mean a real candidate may exist but could not be
+ * validated, so the scan must fail closed (`bound`/truncated).
+ */
+export function candidateErrorKind(err: any): 'ignored' | 'bound' {
+  return isAbsentPathError(err) ? 'ignored' : 'bound';
 }
 
 type ScanResult =
@@ -268,10 +273,10 @@ function scanCandidate(
     try {
       dirReal = realpathSync(dirname(expected));
     } catch (err) {
-      // Absent / not-a-directory / symlink loop => no usable candidate. A
+      // Absent / not-a-directory / symlink loop => no usable candidate. Any
       // permission or unknown I/O failure is a real path we could not validate:
       // it may hide a second copy, so fail closed (bound).
-      return isAbsentPathError(err) ? { kind: 'ignored', bytes: 0 } : { kind: 'bound', bytes: 0 };
+      return { kind: candidateErrorKind(err), bytes: 0 };
     }
     if (dirReal !== dirname(expected) || relative(root, expected).startsWith('..')) {
       return { kind: 'bound', bytes: 0 };
@@ -325,10 +330,10 @@ function scanCandidate(
     contentCache.set(expected, { stamp, usage });
     return { kind: 'valid', fileKey, usage, bytes: st.size };
   } catch (err: any) {
-    // A present file we are not allowed to read could be another copy we cannot
-    // validate -> fail closed. ENOENT/ELOOP and similar mean no usable candidate.
-    if (isDeniedPathError(err)) return { kind: 'bound', bytes: 0 };
-    return { kind: 'ignored', bytes: 0 };
+    // open/read/fstat failures share the realpath classification: only a truly
+    // absent/unresolvable candidate is ignored; EACCES/EPERM/EIO/unknown I/O
+    // must fail closed so an unreadable duplicate cannot be hidden.
+    return { kind: candidateErrorKind(err), bytes: 0 };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, isAbsentPathError, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
+import { candidateErrorKind, collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, isAbsentPathError, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
 import { buildReplyCardFooter } from '../src/im/lark/md-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 
@@ -301,16 +301,20 @@ describe('DSH usage reader identity and location', () => {
     expect(readDshUsage('session-enumalias', undefined, { DSH_HOME: home })).toBeNull();
   });
 
-  it('classifies realpath/open errno: absence is ignorable, permission denial is not', () => {
-    // The inner realpath catch must only treat true absence codes as ignored;
-    // EACCES/EPERM (and unknown I/O) must propagate as bound/fail-closed.
-    expect(isAbsentPathError({ code: 'ENOENT' })).toBe(true);
-    expect(isAbsentPathError({ code: 'ENOTDIR' })).toBe(true);
-    expect(isAbsentPathError({ code: 'ELOOP' })).toBe(true);
-    expect(isAbsentPathError({ code: 'EACCES' })).toBe(false);
-    expect(isAbsentPathError({ code: 'EPERM' })).toBe(false);
-    expect(isAbsentPathError({ code: 'EIO' })).toBe(false);
+  it('classifies realpath/open errno: absence is ignorable, any I/O failure is bound', () => {
+    // Both the inner realpath catch and the outer open/read catch share this
+    // decision. Only true absence codes are ignored; EACCES/EPERM/EIO and
+    // unknown I/O must fail closed so an unreadable duplicate cannot hide.
+    for (const code of ['ENOENT', 'ENOTDIR', 'ELOOP']) {
+      expect(isAbsentPathError({ code })).toBe(true);
+      expect(candidateErrorKind({ code })).toBe('ignored');
+    }
+    for (const code of ['EACCES', 'EPERM', 'EIO', 'EUNKNOWN']) {
+      expect(isAbsentPathError({ code })).toBe(false);
+      expect(candidateErrorKind({ code })).toBe('bound');
+    }
     expect(isAbsentPathError(null)).toBe(false);
+    expect(candidateErrorKind(null)).toBe('bound');
   });
 
   it('reads a log under a space-containing cwd using the escaped project key', () => {
