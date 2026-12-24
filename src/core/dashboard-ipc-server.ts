@@ -993,7 +993,6 @@ import {
   resolveOwnerReadTurn,
   getOwnerReadTurnDelegation,
   ownerReadDelegationEnabledForWorker,
-  ownerDocumentEditEnabledForWorker,
   ownerReadDelegationFreshAt,
   isReadOnlyOwnerReadRequest,
   ownerDocumentEditRequestDecision,
@@ -7157,7 +7156,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       return jsonRes(res, 403, { ok: false, error: 'owner_read_native_unsupported' });
     }
     if (body.ownerDocumentEditRequest !== undefined || (body.ownerDocumentEditOnly === true
-      && ownerDocumentEditEnabledForWorker(nativeOwnerReadPolicy, bot.larkAppId))) {
+      && ownerReadDelegationEnabledForWorker(nativeOwnerReadPolicy, bot.larkAppId))) {
       logger.info(ownerReadDelegationAuditLine({
         route: body.ownerDocumentEditRequest !== undefined ? 'lark-tool-owner-document-edit-proxy' : 'lark-tool-owner-document-edit',
         appId: bot.larkAppId, sessionId: params.sessionId, turnId: ds?.managedTurnOrigin?.turnId ?? '-',
@@ -7597,7 +7596,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       const documentEditRequested = body.ownerDocumentEditOnly === true || body.ownerDocumentEditRequest !== undefined;
       if (documentEditRequested) {
         const grant = identity.documentEdit;
-        if (!grant || !ownerDocumentEditEnabledForWorker(ownerReadConfig, bot.larkAppId)
+        if (!grant || !ownerReadDelegationEnabledForWorker(ownerReadConfig, bot.larkAppId)
           || !grant.operations.includes('docs +update')) {
           auditOwnerRead('denied:document_edit_unavailable', identity);
           return jsonRes(res, 403, { ok: false, error: 'owner_document_edit_unavailable' });
@@ -7614,6 +7613,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           ? 'owner_read_profile_not_configured' : 'owner_read_profile_owner_mismatch' });
       }
       const { managedConfig, managedOwnerOpenId } = managedProfile;
+      const resolveOwnerToken = async (): Promise<string | null> => {
+        try {
+          return await resolveUserToken(
+            managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
+            undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
+          );
+        } catch { return null; }
+      };
       const ownerReadTargetStillValid = async (): Promise<boolean> => {
         try {
           const liveBot = larkToolBotConfig(targetLarkAppId!);
@@ -7637,7 +7644,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
               || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
             && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
             && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
-            && (!documentEditRequested || (ownerDocumentEditEnabledForWorker(livePolicy, liveBot.larkAppId)
+            && (!documentEditRequested || (ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
               && !!identity.documentEdit
               && JSON.stringify(liveDelegation?.documentEdit ?? null) === JSON.stringify(identity.documentEdit)))
             && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
@@ -7694,13 +7701,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           return jsonRes(res, 403, { ok: false, error: message });
         }
         if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-        let token: string | null = null;
-        try {
-          token = await resolveUserToken(
-            managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
-            undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
-          );
-        } catch { token = null; }
+        const token = await resolveOwnerToken();
         if (!token) {
           auditOwnerRead('authorization_unavailable', identity);
           return jsonRes(res, 403, {
@@ -7767,13 +7768,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         try {
           if (ownerReadController.signal.aborted) return ownerReadCancelled();
           if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-          let token: string | null = null;
-          try {
-            token = await resolveUserToken(
-              managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
-              undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
-            );
-          } catch { token = null; }
+          const token = await resolveOwnerToken();
           if (!token) {
             auditOwnerRead('authorization_unavailable', identity);
             return jsonRes(res, 403, {

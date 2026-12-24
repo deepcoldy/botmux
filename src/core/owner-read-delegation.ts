@@ -96,13 +96,6 @@ export function ownerReadDelegationEnabledForWorker(
     && (config.allowedWorkerAppIds ?? []).includes(workerAppId);
 }
 
-export function ownerDocumentEditEnabledForWorker(
-  config: OwnerReadDelegationGlobalConfig | undefined,
-  workerAppId: string,
-): config is Required<Pick<OwnerReadDelegationGlobalConfig, 'managedProfileAppId'>> & OwnerReadDelegationGlobalConfig {
-  return ownerReadDelegationEnabledForWorker(config, workerAppId);
-}
-
 export function signOwnerReadDelegation(secret: string, value: OwnerReadDelegationPayload): SignedOwnerReadDelegation {
   if (!secret) throw new Error('missing owner read delegation signing key');
   const payload = ownerReadDelegationPayloadSchema.parse(value);
@@ -200,7 +193,7 @@ export async function mintOwnerReadDelegation(
   try { unionId = await input.resolveUnionId(input.routerAppId, input.requesterOpenId); } catch { return; }
   if (!unionId || !unionIdSchema.safeParse(unionId).success) return;
   let documentEdit: OwnerDocumentEditGrant | undefined;
-  if (input.documentEdit && ownerDocumentEditEnabledForWorker(input.config, input.workerAppId)) {
+  if (input.documentEdit && ownerReadDelegationEnabledForWorker(input.config, input.workerAppId)) {
     try {
       documentEdit = ownerDocumentEditGrantSchema.parse({
         documentId: input.documentEdit.documentId,

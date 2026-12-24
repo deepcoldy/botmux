@@ -12,7 +12,6 @@ import {
   normalizeOwnerReadDelegationConfig,
   ownerReadDelegationAuditLine,
   ownerReadDelegationEnabledForWorker,
-  ownerDocumentEditEnabledForWorker,
   ownerDocumentEditRequestDecision,
   rememberOwnerReadTurnDelegation,
   resolveOwnerReadTurn,
@@ -90,9 +89,6 @@ describe('owner read delegation policy', () => {
     expect(ownerReadDelegationEnabledForWorker({ ...config, enabled: false }, WORKER_APP)).toBe(false);
     expect(ownerReadDelegationEnabledForWorker(config, 'cli_other')).toBe(false);
     expect(ownerReadDelegationEnabledForWorker(config, WORKER_APP)).toBe(true);
-    expect(ownerDocumentEditEnabledForWorker(config, WORKER_APP)).toBe(true);
-    expect(ownerDocumentEditEnabledForWorker(config, 'cli_other')).toBe(false);
-    expect(ownerDocumentEditEnabledForWorker({ ...config, enabled: false }, WORKER_APP)).toBe(false);
   });
 });
 
