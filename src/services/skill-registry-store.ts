@@ -1,5 +1,5 @@
 import { withManagedDirectories, withManagedDirectoriesAsync } from './managed-directory-retention.js';
-import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, type Stats } from 'node:fs';
 import { chmod as chmodAsync, copyFile as copyFileAsync, mkdir as mkdirAsync, readdir as readdirAsync, realpath as realpathAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -10,6 +10,7 @@ import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { githubGitAuthEnv } from '../core/github-auth.js';
+import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
 import { isPathWithin, isValidSkillName, loadSkillPackage } from '../core/skills/package.js';
 import { skillRegistryPath, skillSourcesDir, skillStoreDir } from '../core/skills/registry-paths.js';
 import type { SkillPackage, SkillSource } from '../core/skills/types.js';
@@ -2044,4 +2045,300 @@ export async function updateInstalledSkillAsync(name: string): Promise<{ ok: tru
     }
   }
   return { ok: false, reason: `unsupported_source:${source.type}` };
+}
+
+export const MAX_SKILL_CONTENT_BYTES = 256 * 1024;
+
+/**
+ * HTTP JSON envelope cap for the content PUT. The service limit above is on
+ * decoded UTF-8 bytes, but JSON escaping expands the wire payload: common
+ * escapes (`"`/`\`/newline) are 2x and C0 control characters serialize as
+ * `\u00XX` (6x). 6x plus a generous wrapper margin keeps every payload the
+ * service accepts below the body cap, while still bounding request memory.
+ */
+export const MAX_SKILL_CONTENT_REQUEST_BYTES = MAX_SKILL_CONTENT_BYTES * 6 + 4096;
+
+export type SkillContentOverwriteWarning = 'remote' | 'local-copy' | 'local-link' | null;
+
+export type SkillContentReadOnlyReason = 'bundled_read_only' | 'file_not_writable';
+
+export type SkillContentErrorCode =
+  | 'skill_not_installed'
+  | 'invalid_entrypoint'
+  | 'skill_root_missing'
+  | 'skill_entrypoint_missing'
+  | 'skill_entrypoint_outside_root'
+  | 'skill_entrypoint_not_file'
+  | 'skill_content_too_large'
+  | 'invalid_content'
+  | 'skill_content_empty'
+  | 'skill_name_immutable'
+  | 'bundled_read_only'
+  | 'file_not_writable'
+  | 'skill_content_conflict';
+
+export interface SkillContentDocument {
+  skill: SkillPackage;
+  entrypoint: string;
+  content: string;
+  revision: string;
+  sizeBytes: number;
+  updatedAt: string;
+  editable: boolean;
+  readOnlyReason?: SkillContentReadOnlyReason;
+  sourceType: SkillSource['type'];
+  overwriteWarning: SkillContentOverwriteWarning;
+}
+
+export type SkillContentReadResult =
+  | ({ ok: true } & SkillContentDocument)
+  | { ok: false; error: SkillContentErrorCode; maxBytes?: number };
+
+export type SkillContentSaveResult =
+  | ({ ok: true } & SkillContentDocument)
+  | {
+      ok: false;
+      error: SkillContentErrorCode;
+      maxBytes?: number;
+      expectedName?: string;
+      actualName?: string;
+      currentRevision?: string;
+      content?: string;
+      skill?: SkillPackage;
+    };
+
+function skillContentOverwriteWarning(source: SkillSource): SkillContentOverwriteWarning {
+  if (source.type === 'git' || source.type === 'github' || source.type === 'agentbuddy') return 'remote';
+  if (source.type === 'local-copy') return 'local-copy';
+  if (source.type === 'local-link') return 'local-link';
+  return null;
+}
+
+function sha256Hex(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function resolveInstalledSkillEntrypoint(pkg: SkillPackage):
+  | {
+      ok: true;
+      rootDir: string;
+      entrypoint: string;
+      target: string;
+      stat: Stats;
+      editable: boolean;
+      readOnlyReason?: SkillContentReadOnlyReason;
+    }
+  | { ok: false; error: SkillContentErrorCode } {
+  const entrypoint = pkg.entrypoint || 'SKILL.md';
+  if (
+    !entrypoint
+    || entrypoint.startsWith('/')
+    || entrypoint.includes('\0')
+    || entrypoint.split(/[\\/]/).includes('..')
+  ) {
+    return { ok: false, error: 'invalid_entrypoint' };
+  }
+  let rootDir: string;
+  try {
+    rootDir = realpathSync(pkg.rootDir);
+  } catch {
+    return { ok: false, error: 'skill_root_missing' };
+  }
+  let target: string;
+  try {
+    target = realpathSync(join(rootDir, entrypoint));
+  } catch {
+    return { ok: false, error: 'skill_entrypoint_missing' };
+  }
+  if (!isPathWithin(rootDir, target)) {
+    return { ok: false, error: 'skill_entrypoint_outside_root' };
+  }
+  let stat: Stats;
+  try {
+    stat = statSync(target);
+  } catch {
+    return { ok: false, error: 'skill_entrypoint_missing' };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, error: 'skill_entrypoint_not_file' };
+  }
+  if (pkg.source.type === 'bundled') {
+    return {
+      ok: true,
+      rootDir,
+      entrypoint,
+      target,
+      stat,
+      editable: false,
+      readOnlyReason: 'bundled_read_only',
+    };
+  }
+  let editable = true;
+  let readOnlyReason: SkillContentReadOnlyReason | undefined;
+  try {
+    accessSync(target, fsConstants.W_OK);
+    accessSync(dirname(target), fsConstants.W_OK);
+  } catch {
+    editable = false;
+    readOnlyReason = 'file_not_writable';
+  }
+  return { ok: true, rootDir, entrypoint, target, stat, editable, readOnlyReason };
+}
+
+export function readInstalledSkillContent(name: string): SkillContentReadResult {
+  const registry = readSkillRegistry();
+  const pkg = Object.hasOwn(registry.skills, name) ? registry.skills[name] : undefined;
+  if (!pkg) return { ok: false, error: 'skill_not_installed' };
+  const resolved = resolveInstalledSkillEntrypoint(pkg);
+  if (!resolved.ok) return resolved;
+  if (resolved.stat.size > MAX_SKILL_CONTENT_BYTES) {
+    return { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES };
+  }
+  const raw = readFileSync(resolved.target);
+  if (raw.byteLength > MAX_SKILL_CONTENT_BYTES) {
+    return { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES };
+  }
+  return {
+    ok: true,
+    skill: pkg,
+    entrypoint: resolved.entrypoint,
+    content: raw.toString('utf-8'),
+    revision: sha256Hex(raw),
+    sizeBytes: raw.byteLength,
+    updatedAt: pkg.updatedAt ?? resolved.stat.mtime.toISOString(),
+    editable: resolved.editable,
+    ...(resolved.readOnlyReason ? { readOnlyReason: resolved.readOnlyReason } : {}),
+    sourceType: pkg.source.type,
+    overwriteWarning: skillContentOverwriteWarning(pkg.source),
+  };
+}
+
+export function saveInstalledSkillContent(
+  name: string,
+  input: { content: unknown; expectedRevision?: unknown },
+): SkillContentSaveResult {
+  if (typeof input.content !== 'string' || input.content.includes('\0')) {
+    return { ok: false, error: 'invalid_content' };
+  }
+  const nextContent = input.content;
+  if (!nextContent.trim()) {
+    return { ok: false, error: 'skill_content_empty' };
+  }
+  const nextBytes = Buffer.from(nextContent, 'utf-8');
+  if (nextBytes.byteLength > MAX_SKILL_CONTENT_BYTES) {
+    return { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES };
+  }
+  if (input.expectedRevision !== undefined && typeof input.expectedRevision !== 'string') {
+    return { ok: false, error: 'invalid_content' };
+  }
+  const expectedRevision = input.expectedRevision;
+  const fm = readSkillFrontmatter(nextContent);
+  const declaredName = fm.name?.trim();
+  if (declaredName && declaredName !== name) {
+    return {
+      ok: false,
+      error: 'skill_name_immutable',
+      expectedName: name,
+      actualName: declaredName,
+    };
+  }
+
+  return withSkillRegistryLockSync<SkillContentSaveResult>(() => {
+    const registry = readSkillRegistry();
+    const current = Object.hasOwn(registry.skills, name) ? registry.skills[name] : undefined;
+    if (!current) return { ok: false, error: 'skill_not_installed' };
+
+    const resolved = resolveInstalledSkillEntrypoint(current);
+    if (!resolved.ok) return resolved;
+    if (!resolved.editable) {
+      return { ok: false, error: resolved.readOnlyReason ?? 'file_not_writable' };
+    }
+    if (resolved.stat.size > MAX_SKILL_CONTENT_BYTES) {
+      return { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES };
+    }
+
+    const existingBytes = readFileSync(resolved.target);
+    const currentRevision = sha256Hex(existingBytes);
+    if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
+      return {
+        ok: false,
+        error: 'skill_content_conflict',
+        currentRevision,
+        content: existingBytes.toString('utf-8'),
+        skill: current,
+      };
+    }
+
+    const preserveMode = resolved.stat.mode & 0o777;
+    const assertStillRegularWithinRoot = (targetPath: string): void => {
+      const targetStat = lstatSync(targetPath);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        throw new Error('skill_entrypoint_not_file');
+      }
+      const canonicalParent = realpathSync(dirname(targetPath));
+      if (!isPathWithin(resolved.rootDir, canonicalParent)) {
+        throw new Error('skill_entrypoint_outside_root');
+      }
+    };
+
+    try {
+      atomicWriteFileSync(resolved.target, nextBytes, {
+        mode: preserveMode || 0o644,
+        followTargetSymlink: false,
+        preRename: assertStillRegularWithinRoot,
+      });
+    } catch (err: any) {
+      if (err?.message === 'skill_entrypoint_outside_root') {
+        return { ok: false, error: 'skill_entrypoint_outside_root' };
+      }
+      if (err?.message === 'skill_entrypoint_not_file') {
+        return { ok: false, error: 'skill_entrypoint_not_file' };
+      }
+      if (err?.code === 'EACCES' || err?.code === 'EROFS' || err?.code === 'EPERM') {
+        return { ok: false, error: 'file_not_writable' };
+      }
+      throw err;
+    }
+
+    const now = new Date().toISOString();
+    const updatedSkill: SkillPackage = {
+      id: current.id,
+      name: current.name,
+      ...(fm.displayName ? { displayName: fm.displayName } : {}),
+      ...(fm.description ? { description: fm.description } : {}),
+      ...(fm.version ? { version: fm.version } : {}),
+      tags: fm.tags ?? [],
+      rootDir: current.rootDir,
+      entrypoint: resolved.entrypoint,
+      source: current.source,
+      ...(current.installedAt ? { installedAt: current.installedAt } : {}),
+      updatedAt: now,
+    };
+    registry.skills[name] = updatedSkill;
+
+    try {
+      writeSkillRegistry(registry);
+    } catch (err) {
+      try {
+        atomicWriteFileSync(resolved.target, existingBytes, {
+          mode: preserveMode || 0o644,
+          followTargetSymlink: false,
+        });
+      } catch { /* best-effort rollback */ }
+      throw err;
+    }
+
+    return {
+      ok: true,
+      skill: updatedSkill,
+      entrypoint: resolved.entrypoint,
+      content: nextContent,
+      revision: sha256Hex(nextBytes),
+      sizeBytes: nextBytes.byteLength,
+      updatedAt: now,
+      editable: true,
+      sourceType: updatedSkill.source.type,
+      overwriteWarning: skillContentOverwriteWarning(updatedSkill.source),
+    };
+  });
 }
