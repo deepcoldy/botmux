@@ -1561,7 +1561,7 @@ describe('事项关联群', () => {
     const db = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
     db.prepare(`UPDATE board_items SET parent_seq = ? WHERE app_id = ? AND seq = ?`).run(cycB.item.seq, APP, cycA.item.seq);
     db.close();
-    const cycChanged = service.store().finishTasksFromCard(APP, [cycA.item.seq, cycB.item.seq], 'owner');
+    const cycChanged = service.store().finishTasksFromCard(APP, [cycA.item.seq, cycB.item.seq], 'owner', undefined, 'zh', { groupAction: false });
     expect(new Set(cycChanged)).toEqual(new Set([cycA.item.seq, cycB.item.seq]));
     expect(service.store().getItem(APP, cycA.item.seq)?.state).toBe('done');
     expect(service.store().getItem(APP, cycB.item.seq)?.state).toBe('done');

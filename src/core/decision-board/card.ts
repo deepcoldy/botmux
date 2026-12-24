@@ -419,30 +419,21 @@ export const MAX_TASK_BOARD_GROUP_DONE_SEQS = 200;
 
 function collectGroupDoneSeqs(
   group: OriginThreadGroup<TaskOriginEntry>,
-  unfinishedDescendantSeqsByRoot: ReadonlyMap<number, readonly number[]>,
+  sameOriginUnfinishedDescendantSeqsByRoot: ReadonlyMap<number, readonly number[]>,
 ): { seqs: number[]; totalCount: number } | undefined {
   const roots = group.items;
   // 未关联项之间没有共同原话题。所有主任务必须能放入回调，子孙可由服务端级联补齐。
   if (group.unbound || roots.length < 2 || roots.length > MAX_TASK_BOARD_GROUP_DONE_SEQS) return undefined;
-  const ordered: number[] = [];
-  const seen = new Set<number>();
+  // 回调只携带主任务根；子孙仅参与确认计数，由服务端按当前同原话题子树级联。
+  // 若把子孙也列为根，渲染后改链接/父子关系时，旧回调会绕过异源边界的 BFS 剪枝。
+  const seqs = roots.map(root => root.seq);
+  const affected = new Set(seqs);
   for (const root of roots) {
-    if (!seen.has(root.seq)) {
-      seen.add(root.seq);
-      ordered.push(root.seq);
-    }
-  }
-  for (const root of roots) {
-    for (const descSeq of unfinishedDescendantSeqsByRoot.get(root.seq) ?? []) {
-      if (!seen.has(descSeq)) {
-        seen.add(descSeq);
-        ordered.push(descSeq);
-      }
-    }
+    for (const descSeq of sameOriginUnfinishedDescendantSeqsByRoot.get(root.seq) ?? []) affected.add(descSeq);
   }
   return {
-    seqs: ordered.slice(0, MAX_TASK_BOARD_GROUP_DONE_SEQS),
-    totalCount: ordered.length,
+    seqs,
+    totalCount: affected.size,
   };
 }
 
@@ -450,6 +441,7 @@ function taskGroupDoneButton(
   input: TaskBoardCardInput,
   seqs: readonly number[],
   totalCount: number,
+  origin: string,
 ): Record<string, unknown> {
   const en = input.locale === 'en';
   return {
@@ -467,6 +459,7 @@ function taskGroupDoneButton(
         action: TASK_BOARD_ACTION_DONE,
         app: input.appId,
         kind: 'task_done_group',
+        origin,
         seqs: [...seqs],
         card: 'task_board',
       },
@@ -479,13 +472,14 @@ function wrapHeaderWithGroupDoneButton(
   input: TaskBoardCardInput,
   seqs: readonly number[],
   totalCount: number,
+  origin: string,
 ): Record<string, unknown> {
   return {
     tag: 'column_set',
     flex_mode: 'none',
     columns: [
       { tag: 'column', width: 'weighted', weight: 1, elements: [headerCell] },
-      { tag: 'column', width: 'auto', elements: [taskGroupDoneButton(input, seqs, totalCount)] },
+      { tag: 'column', width: 'auto', elements: [taskGroupDoneButton(input, seqs, totalCount, origin)] },
     ],
   };
 }
@@ -767,8 +761,10 @@ interface OriginThreadMainTaskData {
   roots: TaskEntry[];
   /** 全体 input.items 的原话题归属映射。 */
   originMap: Map<number, ResolvedOriginThread>;
-  /** 每个可见顶层主任务旗下全部未完成子孙的 seq 列表（不含自身，用于「整组完成」覆盖全组未完成事项）。 */
+  /** 单任务级联使用：每个可见主任务旗下全部未完成子孙（含显式异源子树，不含自身）。 */
   unfinishedDescendantSeqsByRoot: Map<number, number[]>;
+  /** 整组完成使用：仅同原话题子树内的未完成子孙；遇到显式异源节点即剪掉整枝。 */
+  sameOriginUnfinishedDescendantSeqsByRoot: Map<number, number[]>;
 }
 
 /**
@@ -803,6 +799,7 @@ function prepareOriginThreadMainTasks(input: TaskBoardCardInput): OriginThreadMa
 
   const roots: TaskEntry[] = [];
   const unfinishedDescendantSeqsByRoot = new Map<number, number[]>();
+  const sameOriginUnfinishedDescendantSeqsByRoot = new Map<number, number[]>();
 
   for (const entry of input.items) {
     const { item } = entry;
@@ -816,30 +813,42 @@ function prepareOriginThreadMainTasks(input: TaskBoardCardInput): OriginThreadMa
       continue;
     }
 
-    const queue: TaskEntry[] = [...directChildren];
+    // 单任务级联仍覆盖整棵树；整组完成则在显式异源节点处剪枝，异源子树的后代也不回并入本组。
+    const queue: Array<{ entry: TaskEntry; inSameOriginSubtree: boolean }> = directChildren.map(child => ({
+      entry: child,
+      inSameOriginSubtree: originKeyOf(child.item.seq) === rootKey,
+    }));
     const seen = new Set<number>([item.seq, ...directChildren.map(c => c.item.seq)]);
     const unfinishedDescendantSeqs: number[] = [];
+    const sameOriginUnfinishedDescendantSeqs: number[] = [];
     const sameOriginActiveDescendants: TaskEntry[] = [];
 
     for (let at = 0; at < queue.length; at++) {
-      const desc = queue[at]!;
+      const { entry: desc, inSameOriginSubtree } = queue[at]!;
       const unfinished = TASK_BOARD_STATES.some(state => state === desc.item.state);
       if (unfinished) {
         unfinishedDescendantSeqs.push(desc.item.seq);
-        if (originKeyOf(desc.item.seq) === rootKey) {
+        if (inSameOriginSubtree) {
+          sameOriginUnfinishedDescendantSeqs.push(desc.item.seq);
           sameOriginActiveDescendants.push(desc);
         }
       }
       for (const grand of childrenByParent.get(desc.item.seq) ?? []) {
         if (!seen.has(grand.item.seq)) {
           seen.add(grand.item.seq);
-          queue.push(grand);
+          queue.push({
+            entry: grand,
+            inSameOriginSubtree: inSameOriginSubtree && originKeyOf(grand.item.seq) === rootKey,
+          });
         }
       }
     }
 
     if (unfinishedDescendantSeqs.length) {
       unfinishedDescendantSeqsByRoot.set(item.seq, unfinishedDescendantSeqs);
+    }
+    if (sameOriginUnfinishedDescendantSeqs.length) {
+      sameOriginUnfinishedDescendantSeqsByRoot.set(item.seq, sameOriginUnfinishedDescendantSeqs);
     }
 
     if (!sameOriginActiveDescendants.length) {
@@ -872,7 +881,7 @@ function prepareOriginThreadMainTasks(input: TaskBoardCardInput): OriginThreadMa
     roots.push(addedDispatchLinks.length ? { ...entry, links: [...entry.links, ...addedDispatchLinks] } : entry);
   }
 
-  return { roots, originMap, unfinishedDescendantSeqsByRoot };
+  return { roots, originMap, unfinishedDescendantSeqsByRoot, sameOriginUnfinishedDescendantSeqsByRoot };
 }
 
 interface OriginBudgetGroupUnit {
@@ -1261,7 +1270,7 @@ function originCompact(input: TaskBoardCardInput, config: ResolvedBoardCardConfi
 
 function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: ResolvedBoardCardConfig): Record<string, unknown> {
   const en = input.locale === 'en';
-  const { roots, originMap, unfinishedDescendantSeqsByRoot } = prepareOriginThreadMainTasks(input);
+  const { roots, originMap, unfinishedDescendantSeqsByRoot, sameOriginUnfinishedDescendantSeqsByRoot } = prepareOriginThreadMainTasks(input);
   const { topElements, moreItems, emptyCard } = originCompact(input, config, roots);
   const moreTopics = (count: number) => en ? `${count} more topics` : `还有 ${count} 个原话题`;
 
@@ -1273,7 +1282,7 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Res
     locale: input.locale,
   });
   const groupData = groups.map(group => {
-    const groupDone = collectGroupDoneSeqs(group, unfinishedDescendantSeqsByRoot);
+    const groupDone = collectGroupDoneSeqs(group, sameOriginUnfinishedDescendantSeqsByRoot);
     return {
       id: group.key,
       group,
@@ -1300,7 +1309,7 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Res
       }
       const headerCell = originGroupExpandedHeader(group, input, config);
       elements.push(groupDone && budget.groupDoneButtons.has(id)
-        ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount)
+        ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount, group.key)
         : headerCell);
       for (const item of shown) {
         const limit = Math.min(budget.topicLimits.get(item.seq) ?? budget.globalDispatchCap, budget.globalDispatchCap);
@@ -1392,7 +1401,7 @@ function originTable(input: TaskBoardCardInput, config: ResolvedBoardCardConfig,
 function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: ResolvedBoardCardConfig): Record<string, unknown> {
   const en = input.locale === 'en';
   const data = prepareOriginThreadMainTasks(input);
-  const { roots, originMap, unfinishedDescendantSeqsByRoot } = data;
+  const { roots, originMap, sameOriginUnfinishedDescendantSeqsByRoot } = data;
   const { columns, budget, row, moreItems, chromeTop } = originTable(input, config, data);
   const moreTopics = (count: number) => en ? `${count} more topics` : `还有 ${count} 个原话题`;
 
@@ -1409,7 +1418,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Resol
   });
   const groupData = groups.map(group => {
     const collapsed = group.items.every(item => config.collapsedStates.includes(item.state as typeof TASK_BOARD_STATES[number]));
-    const groupDone = collectGroupDoneSeqs(group, unfinishedDescendantSeqsByRoot);
+    const groupDone = collectGroupDoneSeqs(group, sameOriginUnfinishedDescendantSeqsByRoot);
     return {
       id: group.key,
       group,
@@ -1439,7 +1448,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Resol
         const link = originGroupPanelLink(group, input, config);
         if (showGroupDone) {
           const leftCell = link ?? taskLine(escapeNoticeMarkdown(clip(oneLine(group.title), 60)));
-          children.push(wrapHeaderWithGroupDoneButton(leftCell, input, groupDone.seqs, groupDone.totalCount));
+          children.push(wrapHeaderWithGroupDoneButton(leftCell, input, groupDone.seqs, groupDone.totalCount, group.key));
         } else if (link) {
           children.push(link);
         }
@@ -1460,7 +1469,7 @@ function tableOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Resol
         elements.push(taskPanel(originGroupCollapsedTitle(group, input.locale), children));
       } else {
         const headerCell = originGroupExpandedHeader(group, input, config);
-        elements.push(showGroupDone ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount) : headerCell, ...children);
+        elements.push(showGroupDone ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount, group.key) : headerCell, ...children);
       }
     }
     if (hiddenTopics > 0) elements.push(taskLine(moreTopics(hiddenTopics)));
@@ -1575,7 +1584,7 @@ function buildStateOriginSections(
   input: TaskBoardCardInput,
   config: ResolvedBoardCardConfig,
 ) {
-  const { roots, originMap, unfinishedDescendantSeqsByRoot } = data;
+  const { roots, originMap, sameOriginUnfinishedDescendantSeqsByRoot } = data;
   const ordered = orderTaskEntries(roots, config.sort);
   const entries = toOriginThreadRootEntries(ordered, input.items, originMap);
   const topics = groupItemsByOriginThread(entries, { stewardChatId: input.stewardChatId, locale: input.locale });
@@ -1594,7 +1603,7 @@ function buildStateOriginSections(
       const id = `${state}:${slice.key}`;
       const topic = byKey.get(slice.key)!;
       if (!seenTopics.has(slice.key) && (config.layout === 'compact' || config.columns.includes('done'))) {
-        const action = collectGroupDoneSeqs(topic, unfinishedDescendantSeqsByRoot);
+        const action = collectGroupDoneSeqs(topic, sameOriginUnfinishedDescendantSeqsByRoot);
         if (action) groupDoneById.set(id, action);
       }
       seenTopics.add(slice.key);
@@ -1680,7 +1689,7 @@ function tableStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, confi
         const headerCell = originSubgroupHeader(group, input, config);
         const groupDone = groupDoneById.get(unitId);
         children.push(groupDone && budget.groupDoneButtons.has(unitId)
-          ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount)
+          ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount, group.key)
           : headerCell);
         for (const item of shown) {
           children.push(...row(item.entry, group.key, !section.collapsed && budget.dispatchPanels.has(item.seq)));
@@ -1746,7 +1755,7 @@ function compactStateAndOriginThreadTaskBoardCard(input: TaskBoardCardInput, con
         const headerCell = originSubgroupHeader(group, input, config);
         const groupDone = groupDoneById.get(unitId);
         children.push(groupDone && budget.groupDoneButtons.has(unitId)
-          ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount)
+          ? wrapHeaderWithGroupDoneButton(headerCell, input, groupDone.seqs, groupDone.totalCount, group.key)
           : headerCell);
         for (const item of shown) {
           const limit = Math.min(budget.topicLimits.get(item.seq) ?? budget.globalDispatchCap, budget.globalDispatchCap);

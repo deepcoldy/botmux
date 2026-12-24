@@ -79,6 +79,7 @@ import {
 } from './card.js';
 import { draftAskKey } from './ask-key.js';
 import { parseParentSpec } from './overview.js';
+import { parseBoardThreadRef } from './origin-thread.js';
 import {
   BOARD_STATE_LABELS,
   CHAT_REF_PATTERN,
@@ -1589,9 +1590,15 @@ export class DecisionBoardService {
         }
         parsedSeqs.push(n);
       }
+      const originThread = typeof v.origin === 'string' ? parseBoardThreadRef(v.origin)?.ref : undefined;
+      if (!originThread) {
+        return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+      }
       changedSeqs = this.store().finishTasksFromCard(this.appId, parsedSeqs, actor, undefined, this.deps.locale(), {
         cascadeChildren: true,
         groupAction: true,
+        originThread,
+        stewardChatId: this.deps.steward()?.chatId,
       });
     }
 

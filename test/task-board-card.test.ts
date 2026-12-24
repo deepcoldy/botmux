@@ -1325,7 +1325,7 @@ describe('task board card groupBy originThread', () => {
     expect(btnForSeq(48).confirm).toBeUndefined();
 
     // Group-done button exists ONLY on omt_shared (>=2 parallel top-level roots: #9, #112), NOT on single-root #372+#379 or #48!
-    // Callback seqs & totalCount cover BOTH top-level roots AND all their unfinished descendants (#9, #112, #109, #110, #114 = 5)!
+    // Callback seqs contain only the two main roots; totalCount still covers all five items including descendants.
     const groupBtns = allBtns.filter(b => b.behaviors?.[0]?.value?.kind === 'task_done_group');
     expect(groupBtns).toHaveLength(1);
     expect(groupBtns[0].text.content).toBe('整组完成');
@@ -1334,7 +1334,8 @@ describe('task board card groupBy originThread', () => {
       text: { tag: 'plain_text', content: '将该原话题下全部 5 个未完成事项（含子任务）标记为完成，确定继续吗？' },
     });
     expect(groupBtns[0].behaviors[0].value.seqs.slice(0, 2)).toEqual([9, 112]);
-    expect(new Set(groupBtns[0].behaviors[0].value.seqs)).toEqual(new Set([9, 112, 109, 110, 114]));
+    expect(new Set(groupBtns[0].behaviors[0].value.seqs)).toEqual(new Set([9, 112]));
+    expect(groupBtns[0].behaviors[0].value.origin).toBe('oc_steward/omt_shared');
 
     // 2) en compact stateAndOriginThread: verifies English confirm copy & Done group button.
     const enCompact = card(items, {
@@ -1377,7 +1378,8 @@ describe('task board card groupBy originThread', () => {
       const result = table(items, { layout, groupBy, collapsedStates: [] });
       const actions = groupDoneCallbacks(result);
       expect(actions).toHaveLength(1);
-      expect(new Set(actions[0].seqs)).toEqual(new Set([1, 2, 3, 5]));
+      expect(new Set(actions[0].seqs)).toEqual(new Set([1, 2]));
+      expect(actions[0].origin).toBe('oc_steward/omt_shared');
       expect(taskCallbacks(result).map(v => v.seq).sort()).toEqual([1, 2, 6, 7]);
     }
   });
@@ -1394,7 +1396,7 @@ describe('task board card groupBy originThread', () => {
       expect(requestBytes(over)).toBeLessThanOrEqual(28_000);
       const result = table(tree, options);
       const [action] = groupDoneCallbacks(result);
-      expect(action.seqs).toHaveLength(200);
+      expect(action.seqs).toHaveLength(2);
       expect(action.seqs.slice(0, 2)).toEqual([1, 2]);
       expect(buttons(result).find(b => b.behaviors[0].value === action).confirm.text.content).toContain('201');
     }
