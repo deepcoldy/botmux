@@ -1938,6 +1938,53 @@ function bytedcliNativePassthrough(realBinaryPath: string, native: NativeBytedcl
   return [`if ${condition}; then ${refuseBotmuxAs('exit')}; ${native.auditObserved ? '__botmux_audit_mode=machine; __botmux_audit_open=; __botmux_audit_turn=; ' : ''}exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
 }
 
+/** Recognize pure help forms before looking up a caller. Do not
+ * search argv for a flag: it could be data, an option value or after `--`.
+ * Shifts inside the shell function never change the real invocation. */
+function isolatedHelp(tool: IdentityTool, realBinaryPath: string): string[] {
+  return [
+    '__botmux_help_only() {',
+    ...(tool === 'lark-cli' ? [] : [
+      '  case "$#:$1" in 0:|1:-h|1:--help|1:-V|1:--version) return 0 ;; esac',
+      // Preserve the existing login help rules, including Meego's own handling.
+      '  if [ -n "$__botmux_sc_login" ] && [ -n "$__botmux_sc_help" ] && [ "$__botmux_sc_w1" != meego ]; then return 0; fi',
+    ]),
+    ...(tool === 'bytedcli' || tool === 'lark-cli' ? [
+      '  __botmux_help_first=',
+      // Meego keeps its own login/store routing and help passthrough; routing
+      // `meego ... --help` through the scratch HOME would bypass the shared
+      // person store and change the established exec path.
+      ...(tool === 'bytedcli' ? ['  if [ "$__botmux_sc_w1" = meego ]; then return 1; fi'] : []),
+      '  while [ "$#" -gt 0 ]; do',
+      '    case "$1" in',
+      '      -h|--help) [ "$#" -eq 1 ]; return ;;',
+      '      --as) shift; case "$1" in bot|user|app|auto) ;; *) return 1 ;; esac ;;',
+      '      --as=bot|--as=user|--as=app|--as=auto) ;;',
+      ...(tool === 'bytedcli' ? [
+        '      --no-auto-upgrade|-j|--json) [ -z "$__botmux_help_first" ] || return 1 ;;',
+        '      --site|--site=*)',
+        '        [ -z "$__botmux_help_first" ] || return 1',
+        '        if [ "$1" = --site ]; then shift; __botmux_site_arg=$1; else __botmux_site_arg=${1#--site=}; fi',
+        '        case "$__botmux_site_arg" in ""|-*|*[!a-z0-9-]*) return 1 ;; esac ;;',
+      ] : []),
+      '      ""|-*|*[!a-zA-Z0-9_+-]*) return 1 ;;',
+      '      *) [ -n "$__botmux_help_first" ] || __botmux_help_first=$1 ;;',
+      '    esac',
+      '    shift',
+      '  done',
+      '  [ "$__botmux_help_first" = help ] && return 0',
+    ] : []),
+    '  return 1',
+    '}',
+    'if __botmux_help_only "$@"; then',
+    '  __botmux_h=$(mktemp -d 2>/dev/null) || { printf \'%s\\n\' \'botmux: 无法创建临时目录，命令未执行。\' >&2; exit 77; }',
+    '  trap \'rm -rf "${__botmux_h:?}"\' EXIT',
+    `  __botmux_run_clean "$__botmux_h" "" run ${shellSingleQuote(realBinaryPath)} "$@"`,
+    '  exit $?',
+    'fi',
+  ];
+}
+
 export function renderIdentityWrapper(
   tool: IdentityTool,
   realBinaryPath: string,
@@ -2061,7 +2108,8 @@ export function renderIdentityWrapper(
       '  exec "$@"',
       '}',
     ] : []),
-    ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
+    ...BYTECLOUD_CLEAN_RUN_FN,
+    ...(isBytecloudFamily ? BYTEDCLI_SCAN_FN : []),
     ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
     ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
     ...(model !== 'proven' ? [
@@ -2105,6 +2153,7 @@ export function renderIdentityWrapper(
       `  __botmux_audit_mode=$${MODE_VAR}; __botmux_audit_open=$${OPEN_ID_VAR}; __botmux_audit_turn=$${TURN_VAR}`,
     ] : []),
     '}',
+    ...(tool === 'lark-cli' ? isolatedHelp(tool, realBinaryPath) : []),
     ...(isBytecloudFamily ? [
       '__botmux_scan "$@"',
       '__botmux_needs_codebase=',
@@ -2113,21 +2162,7 @@ export function renderIdentityWrapper(
         : tool === BITSCLI_COMPANION_TOOL
           ? ['if [ "$__botmux_sc_w1" = codebase ]; then __botmux_needs_codebase=1; fi'] : []),
       ...(tool === 'bytedcli' ? bytedcliNativePassthrough(realBinaryPath, nativeCapabilities) : []),
-      // Bare invocation or exactly one help/version flag needs no credential:
-      // it runs in a private throwaway HOME with a clean environment. Any other
-      // use of those flags goes the normal way, so a help flag cannot hide a login.
-      ...(governsByteCloud ? [
-        '__botmux_hp=',
-        'case "$#:$1" in 0:|1:-h|1:--help|1:-V|1:--version) __botmux_hp=1 ;; esac',
-        // `auth login --help` only prints help too; a Meego login with a help flag is the Meego block's.
-        '[ -z "$__botmux_sc_login" ] || [ -z "$__botmux_sc_help" ] || [ "$__botmux_sc_w1" = meego ] || __botmux_hp=1',
-        'if [ -n "$__botmux_hp" ]; then',
-        '  __botmux_h=$(mktemp -d 2>/dev/null) || { printf \'%s\\n\' \'botmux: 无法创建临时目录，命令未执行。\' >&2; exit 77; }',
-        '  trap \'rm -rf "${__botmux_h:?}"\' EXIT',
-        `  __botmux_run_clean "$__botmux_h" "" run ${shellSingleQuote(realBinaryPath)} "$@"`,
-        '  exit $?',
-        'fi',
-      ] : []),
+      ...(governsByteCloud ? isolatedHelp(tool, realBinaryPath) : []),
       ...(governsByteCloud || governsMeego ? [
         // The browser-session login (the Feishu web session Meego GoAPI needs) is no
         // ByteCloud login: attended, the real command runs below under the person's

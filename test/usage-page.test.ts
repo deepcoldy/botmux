@@ -145,4 +145,80 @@ describe('token usage page', () => {
     expect(rows[0]!.findAllByType('td').slice(0, 2).map(text)).toEqual(['codex', 'ark-official']);
     expect(rows[1]!.findAllByType('td').slice(0, 2).map(text).every(cell => cell.length > 0)).toBe(true);
   });
+
+  it('renders by-caller breakdown, sorts sessions by dialogue user, and supports caller-clustered session view', async () => {
+    const report = body(900);
+    report.options.callers = [
+      { id: 'on_alice', name: 'Alice' },
+      { id: 'ou_bob', name: 'Bob' },
+    ];
+    report.callers = [
+      { id: 'ou_bob', name: 'Bob', openIds: ['ou_bob'], sessionCount: 1, botCount: 1, ...emptyUsageTotals(), totalTokens: 600, records: 3, averageTpm: 30, cacheReadShare: 0.5 },
+      { id: 'on_alice', name: 'Alice', openIds: ['ou_a1', 'ou_a2'], sessionCount: 2, botCount: 2, ...emptyUsageTotals(), totalTokens: 300, records: 2, averageTpm: 15, cacheReadShare: 0.2 },
+    ];
+    report.sessions = [
+      { id: 's-bob', bot: 'bot-a', title: 'Bob Session', primaryCallerId: 'ou_bob', primaryCallerName: 'Bob', callerCount: 1, ...emptyUsageTotals(), totalTokens: 600, records: 3 },
+      { id: 's-alice-1', bot: 'bot-a', title: 'Alice Group', primaryCallerId: 'on_alice', primaryCallerName: 'Alice', callerCount: 3, ...emptyUsageTotals(), totalTokens: 200, records: 1 },
+      { id: 's-alice-2', bot: 'bot-a', title: 'Alice Direct', primaryCallerId: 'on_alice', primaryCallerName: 'Alice', callerCount: 1, ...emptyUsageTotals(), totalTokens: 100, records: 1 },
+    ];
+
+    api();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UsagePage as React.FC<{ initialData?: UsageReport; initialBots?: { larkAppId: string; botName?: string }[] }>, {
+        initialData: report,
+        initialBots: [{ larkAppId: 'bot-a', botName: 'Alpha Bot' }],
+      }));
+    });
+    const text = (node: TestRenderer.ReactTestInstance): string => node.children.map(c => typeof c === 'string' ? c : text(c)).join('');
+
+    // By-caller panel renders default token order (Bob -> Alice), then sorts by caller name ascending (Alice -> Bob).
+    const callerPanel = renderer!.root.findByProps({ 'data-usage-breakdown': 'caller' });
+    expect(callerPanel.findByType('tbody').findAllByType('tr').map(tr => text(tr.findByType('th')))).toEqual([
+      'Bob',
+      'Alice×2 ID',
+    ]);
+    await act(async () => {
+      callerPanel.findByProps({ 'data-sort-key': 'name' }).props.onClick();
+    });
+    expect(callerPanel.findByType('tbody').findAllByType('tr').map(tr => text(tr.findByType('th')))).toEqual([
+      'Alice×2 ID',
+      'Bob',
+    ]);
+
+    // Sessions panel sorts by dialogue user ascending (Alice sessions before Bob) and descending on second click.
+    const sessionsPanel = renderer!.root.findByProps({ 'data-usage-breakdown': 'sessions' });
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-sort-key': 'caller' }).props.onClick();
+    });
+    expect(sessionsPanel.findByType('tbody').findAllByType('tr').map(tr => text(tr.findByType('th')))).toEqual([
+      'Alice Group',
+      'Alice Direct',
+      'Bob Session',
+    ]);
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-sort-key': 'caller' }).props.onClick();
+    });
+    expect(sessionsPanel.findByType('tbody').findAllByType('tr').map(tr => text(tr.findByType('th')))).toEqual([
+      'Bob Session',
+      'Alice Group',
+      'Alice Direct',
+    ]);
+
+    // Switch to caller-clustered session view: creates 2 clusters (Bob & Alice) and sorts clusters by caller name.
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-view-clustered' }).props.onClick();
+    });
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'cluster-sort-caller' }).props.onClick();
+    });
+    const clusters = sessionsPanel.findByProps({ 'data-usage-session-clusters': true }).findAllByType('details');
+    expect(clusters.map(c => c.props['data-caller-cluster'])).toEqual(['on_alice', 'ou_bob']);
+
+    // Clicking a caller link triggers a filtered /api/usage/summary request carrying caller=on_alice.
+    await act(async () => {
+      callerPanel.findByProps({ 'data-caller-id': 'on_alice' }).props.onClick();
+    });
+    const callerReq = requests.find(r => r.url.pathname === '/api/usage/summary' && r.url.searchParams.get('caller') === 'on_alice');
+    expect(callerReq).toBeDefined();
+  });
 });
