@@ -441,6 +441,68 @@ describe('wrappers: a switched-off capability runs the real binary natively', ()
     };
     const botmuxCalls = () => existsSync(join(dir, 'botmux.calls')) ? readFileSync(join(dir, 'botmux.calls'), 'utf8') : '';
 
+    it.each([
+      ['bytedcli', ['bits', '--help']],
+      ['bytedcli', ['--as', 'app', '--site', 'cn', 'oncall', '--help']],
+      ['bytedcli', ['help', 'insearch']],
+      ['bytedcli', ['--no-auto-upgrade', '--site=cn', 'bits', '--help']],
+      ['bytedcli', ['insearch', 'get', '-h']],
+      ['bytedcli', ['--site', 'cn', 'oncall', 'flow', 'create', '--help']],
+      ['bytedcli', ['auth', '--help']],
+      ['lark-cli', ['im', '+threads-messages-list', '--help']],
+      ['lark-cli', ['--help']],
+      ['lark-cli', ['help', 'im']],
+      ['lark-cli', ['im', '+threads-messages-list', '--as', 'bot', '--help']],
+    ] as const)('%s %j prints isolated help without prompting an unauthorized caller', (tool, args) => {
+      writeSessionIdentity(dir, 'sess', {
+        tool, mode: 'denied', turnId: 't1', openId: 'ou_1', message: '[reason=platform_not_authorized]',
+      }, 'single');
+      const wrapper = join(dir, tool);
+      writeFileSync(wrapper, renderIdentityWrapper(tool, realBinary(tool), 'single'));
+      const r = run(wrapper, [...args], { PATH: `${fakeBotmux(3)}:/usr/bin:/bin`,
+        BYTEDCLI_USER_CLOUD_JWT: 'ambient', AIME_USER_CLOUD_JWT: 'ambient' });
+      expect(botmuxCalls()).toBe('');
+      expect(r.status).toBe(0);
+      expect(r.out).toContain(`ARGS=${args.join(' ')}`);
+      expect(r.out).toContain('CLOUD= AIME= ');
+      const home = /HOME=(\S+)/.exec(r.out)![1];
+      expect(home).not.toBe(machineHome);
+      expect(existsSync(home)).toBe(false);
+    });
+
+    it.each([
+      ['bytedcli', ['--site', '--help']],
+      ['bytedcli', ['--site=cn', 'bits', '--', '--help']],
+      ['bytedcli', ['bits', '--profile', '--help']],
+      ['bytedcli', ['bits', '--help', 'run']],
+      ['bytedcli', ['bits', 'run', '--yes', '--help']],
+      ['lark-cli', ['im', 'chats', 'get', '--chat-id', '--help']],
+      ['lark-cli', ['whoami', '--as', 'user']],
+      ['lark-cli', ['whoami', '--as', '--help']],
+    ] as const)('%s %j still requires identity for non-help or ambiguous argv', (tool, args) => {
+      writeSessionIdentity(dir, 'sess', {
+        tool, mode: 'denied', turnId: 't1', openId: 'ou_1', message: '[reason=platform_not_authorized]',
+      }, 'single');
+      const wrapper = join(dir, tool);
+      writeFileSync(wrapper, renderIdentityWrapper(tool, realBinary(tool), 'single'));
+      const r = run(wrapper, [...args], { PATH: `${fakeBotmux(3)}:/usr/bin:/bin` });
+      expect(r.status).toBe(77);
+      expect(r.out).toBe('');
+      expect(botmuxCalls()).toBe(`auth request --provider ${tool}\n`);
+    });
+
+    it('command help in proven mode needs no live turn and drops ambient Lark credentials', () => {
+      const real = join(dir, 'real-help.sh');
+      writeFileSync(real, '#!/bin/sh\n[ -z "$LARKSUITE_CLI_CONFIG_DIR$LARKSUITE_CLI_USER_ACCESS_TOKEN$LARKSUITE_CLI_APP_SECRET" ] || exit 9\necho "$*"\n', { mode: 0o755 });
+      const wrapper = join(dir, 'lark-cli');
+      writeFileSync(wrapper, renderIdentityWrapper('lark-cli', real, 'proven', ['/bin/false']));
+      const r = run(wrapper, ['im', '+threads-messages-list', '--help'], {
+        LARKSUITE_CLI_CONFIG_DIR: machineHome, LARKSUITE_CLI_USER_ACCESS_TOKEN: 'token', LARKSUITE_CLI_APP_SECRET: 'secret',
+      });
+      expect(r.status).toBe(0);
+      expect(r.out.trim()).toBe('im +threads-messages-list --help');
+    });
+
     it('bare invocation and a single help flag run in a private throwaway HOME that is gone afterwards', () => {
       const wrapper = installFor('bytedcli');
       for (const args of [[], ['--help'], ['-V']]) {
