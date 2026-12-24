@@ -47,7 +47,7 @@ import type { TopicSummary } from '../src/services/topic-search/query.js';
 import * as topicQuery from '../src/services/topic-search/query.js';
 import * as topicSources from '../src/services/topic-search/sources.js';
 import type { Session } from '../src/types.js';
-import { buildFollowUpCliInput, buildNewTopicCliInput } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, buildHookEnvelope, buildNewTopicCliInput } from '../src/core/session-manager.js';
 import { claimPromptContext, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 
 const SESSION_ID = 'related-hook-session';
@@ -213,6 +213,19 @@ describe('related topic prompt integration', () => {
     expect(envelope!.length).toBeGreaterThan(7600);
     expect((envelope!.match(/<mention /g) ?? []).length).toBe(70);
     expect(result.content).not.toContain('<user_message>');
+  });
+
+  it('yields topics to the Codex byte limit where Claude Code still has room', () => {
+    const core = `<botmux_reminder>${'提醒'.repeat(1550)}</botmux_reminder>`; // about 9.3k bytes, 3.1k characters
+    const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) => summary(`om_${i}`, `s_${i}`)));
+    const build = (cliId: string) => buildHookEnvelope(
+      [{ key: 'reminder', text: core }, { key: 'relatedTopics', text: related }],
+      new Set(['reminder', 'relatedTopics']), cliId);
+    expect(build('claude-code')).toBe(`${core}\n\n${related}`);
+    const codex = build('codex');
+    expect(codex.startsWith(core)).toBe(true);
+    expect(Buffer.byteLength(codex)).toBeLessThanOrEqual(10_000);
+    expect((codex.match(/<topic /g) ?? []).length).toBeLessThan(5);
   });
 
   it('uses the live session watermark in the production builder, including a later tag change', () => {

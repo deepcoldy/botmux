@@ -587,7 +587,7 @@ export function buildCustomizationPreview(input: {
       const typed = blocks as Array<{ key: NewTopicBlockKey; text: string }>;
       const hookBlocks = hookMode ? typed.filter(block => NEW_TOPIC_ENVELOPE_KEYS.has(block.key)) : [];
       const ptyBlocks = hookMode ? typed.filter(block => !NEW_TOPIC_ENVELOPE_KEYS.has(block.key)) : typed;
-      const hookText = hookMode ? buildHookEnvelope(typed, NEW_TOPIC_ENVELOPE_KEYS) : '';
+      const hookText = hookMode ? buildHookEnvelope(typed, NEW_TOPIC_ENVELOPE_KEYS, scenario.cliId) : '';
       const hook = channel('opening-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', hookText,
         hookBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (hook) channels.push(hook);
@@ -598,7 +598,7 @@ export function buildCustomizationPreview(input: {
       const typed = blocks as Array<{ key: FollowUpBlockKey; text: string }>;
       const hookBlocks = hookMode ? typed.filter(block => FOLLOW_UP_ENVELOPE_KEYS.has(block.key)) : [];
       const ptyBlocks = hookMode ? typed.filter(block => !FOLLOW_UP_ENVELOPE_KEYS.has(block.key)) : typed;
-      const hookText = hookMode ? buildHookEnvelope(typed, FOLLOW_UP_ENVELOPE_KEYS) : '';
+      const hookText = hookMode ? buildHookEnvelope(typed, FOLLOW_UP_ENVELOPE_KEYS, scenario.cliId) : '';
       const hook = channel('followup-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', hookText,
         hookBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (hook) channels.push(hook);

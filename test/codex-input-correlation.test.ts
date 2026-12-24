@@ -8,6 +8,12 @@ import { codexTerminalSessionIsBound } from '../src/services/codex-terminal-sess
 import { CodexBridgeQueue, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { strictInputHandle } from '../src/adapters/cli/strict-input-handle.js';
 import { drainCodexRollout, findCodexRolloutBySessionId } from '../src/services/codex-transcript.js';
+import {
+  bindPromptContextToWrittenText, buildHookPromptKeyCandidates, claimPromptContextAmongTurnsCandidates, writePromptContext,
+} from '../src/services/prompt-context-store.js';
+import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 
 const { owned } = vi.hoisted(() => ({ owned: vi.fn() }));
 vi.mock('../src/services/codex-transcript.js', async importOriginal => ({
@@ -199,5 +205,102 @@ describe('explicit Codex homes on the same host', () => {
     const target = pane(text => history(FOREIGN_SID, text));
     const result = await createCodexAdapter(undefined, targetHome).writeInput(target, INPUT, { correlateTranscript: true });
     expect(result.submitted).toBe(false);
+  });
+});
+
+describe('hidden prompt context of a Codex turn typed with the marker', () => {
+  const ENVELOPE = '<botmux_reminder>提醒</botmux_reminder>';
+  const SESSION = 'test-session';
+
+  beforeEach(() => { vi.stubEnv('SESSION_DATA_DIR', join(home, 'data')); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  /** The worker's own flush with the real Codex adapter, ledger and sidecar store. */
+  function codexWorker() {
+    const typed: string[] = [];
+    const target = pane(text => { typed.push(text); history(SID, text); });
+    const { scope, flush } = workerSubmitHarness();
+    const ledger = new WrittenInputLedger();
+    Object.assign(scope, {
+      sessionId: SESSION, backend: target, cliAdapter: createCodexAdapter(), lastInitConfig: { cliId: 'codex' },
+      bindPromptContextToWrittenText, writtenInputs: ledger, restoredUnsentInputs: new Set(),
+      webTerminalSubmitGeneration: 0, rawInputWriteGeneration: 0,
+      sampleAntigravityNativeLogInputSequence: () => undefined,
+      currentCodexObservedPid: () => target.cliPid, inputBoxJudgeable: () => false,
+      codexBridgeNotifyCliSessionId: vi.fn(),
+      inflightInputs: { ...scope.inflightInputs, onTurnStarted: vi.fn() },
+    });
+    scope.noteCliInputWritten = loadWorkerFunction('noteCliInputWritten', scope);
+    return {
+      ledger,
+      async type(turnId: string, content: string, dispatchAttempt = 1) {
+        scope.pendingMessages.splice(0, scope.pendingMessages.length, { turnId, content, dispatchAttempt });
+        scope.isPromptReady = true;
+        await flush();
+        return typed.at(-1)!;
+      },
+    };
+  }
+
+  /** What the submit hook does with the text Codex hands it. */
+  function submit(ledger: WrittenInputLedger, text: string, turnIds: string[]) {
+    const keys = buildHookPromptKeyCandidates(text);
+    return {
+      context: claimPromptContextAmongTurnsCandidates(SESSION, turnIds, keys),
+      turn: ledger.takeSubmittedIdentity({ ...keys[0]!, keyCandidates: keys }),
+    };
+  }
+
+  it.each(['继续', '请把刚才那份报告再完整检查一遍，尤其是最后三节的数据口径和引用来源是否一致。'])(
+    '%j still gets its context and is credited to its own turn', async userText => {
+      writePromptContext(SESSION, 'om_turn', userText, ENVELOPE);
+      const worker = codexWorker();
+      const text = await worker.type('om_turn', userText);
+      expect(text).not.toBe(userText);
+      expect(submit(worker.ledger, text, ['om_turn'])).toEqual({
+        context: { turnId: 'om_turn', envelope: ENVELOPE },
+        turn: { turnId: 'om_turn', dispatchAttempt: 1 },
+      });
+    });
+
+  it('a turn typed again under a new marker is claimed by its latest text, as its latest attempt', async () => {
+    writePromptContext(SESSION, 'om_turn', '继续', ENVELOPE);
+    const worker = codexWorker();
+    await worker.type('om_turn', '继续', 1);
+    const text = await worker.type('om_turn', '继续', 2);
+    expect(submit(worker.ledger, text, ['om_turn'])).toEqual({
+      context: { turnId: 'om_turn', envelope: ENVELOPE },
+      turn: { turnId: 'om_turn', dispatchAttempt: 2 },
+    });
+  });
+
+  it('a submit of a superseded attempt arriving late leaves the context to the latest one', async () => {
+    writePromptContext(SESSION, 'om_turn', '继续', ENVELOPE);
+    const worker = codexWorker();
+    const superseded = await worker.type('om_turn', '继续', 1);
+    const latest = await worker.type('om_turn', '继续', 2);
+    expect(submit(worker.ledger, superseded, ['om_turn']).context).toBeUndefined();
+    expect(submit(worker.ledger, latest, ['om_turn'])).toEqual({
+      context: { turnId: 'om_turn', envelope: ENVELOPE },
+      turn: { turnId: 'om_turn', dispatchAttempt: 2 },
+    });
+  });
+
+  it.each([
+    ['as it was', '<botmux_reminder>第一条</botmux_reminder>', ''],
+    ['with words added', '<botmux_reminder>第一条</botmux_reminder>', '\n人工补充'],
+    ['that never had any context', undefined, ''],
+  ])('recalling an earlier message %s does not take the context of a later one with the same words', async (_label, context, added) => {
+    const worker = codexWorker();
+    if (context) writePromptContext(SESSION, 'om_first', '继续', context);
+    const first = await worker.type('om_first', '继续');
+    expect(submit(worker.ledger, first, ['om_first']).turn).toMatchObject({ turnId: 'om_first' });
+
+    writePromptContext(SESSION, 'om_second', '继续', ENVELOPE);
+    const second = await worker.type('om_second', '继续');
+    expect(submit(worker.ledger, first + added, ['om_first', 'om_second'])).toEqual({ context: undefined, turn: undefined });
+    expect(submit(worker.ledger, second, ['om_first', 'om_second'])).toMatchObject({
+      context: { turnId: 'om_second', envelope: ENVELOPE }, turn: { turnId: 'om_second' },
+    });
   });
 });

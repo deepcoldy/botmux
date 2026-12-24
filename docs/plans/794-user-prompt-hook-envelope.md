@@ -106,7 +106,7 @@ Lark 消息 → daemon buildFollowUpCliInput（session-manager.ts:1198，唯一�
   - inline：`ptyText = buildFollowUpContent(...)`（现状函数不动）。
   - hook：`ptyText` = 去掉 reminder/whiteboard 两块的 join 结果；`hookEnvelope` = 这两块的 join。
 - `buildFollowUpCliInput`（session-manager.ts:1198-1229）调 `buildFollowUpParts`，hook 模式时写 sidecar，返回 `{content: ptyText}`（**返回类型不变，10 个调用点零改动**：daemon.ts:16345/18995/19133/19528/19618、doc-comment-prompt.ts:120,284、session-manager.ts:1398/2939、trigger-session.ts:687）。
-- 10k 保护：`hookEnvelope` 序列化 > 8000 字符 → 该 turn 降级 inline（不写 sidecar）。whiteboard 是唯一可能超限的块。
+- 上限保护（`src/core/hook-envelope-budget.ts`）：`hookEnvelope` > 8000 字符，或 Codex 会话里 UTF-8 编码后 > 10,000 字节 → 该 turn 降级 inline（不写 sidecar）。Codex 按字节从中间截断单条 hook 输出且不报错，中文信封约 3.3k 字就会碰到，不能只看字符数。whiteboard 是唯一可能超限的块。
 
 ### 3.5 preflight（新 `hasInstalledPromptHook`，hook-installer.ts）
 
@@ -124,7 +124,7 @@ per-bot `bots.json` 新字段（`BotConfig`，bot-registry.ts:1105）：
 "envelopeInjection": "auto" | "off"   // 默认 auto
 ```
 
-- `auto`：`adapter.supportsInvisiblePromptHook && preflight OK && envelope ≤ 8k` → hook 模式；否则 inline。
+- `auto`：`adapter.supportsInvisiblePromptHook && preflight OK && envelope 未超该 CLI 的上限` → hook 模式；否则 inline。
 - `off`：强制 inline（回退阀；已装的 hook 保留不卸，无 sidecar 时 no-op）。
 - 注册进 `CONFIG_FIELDS`（bot-config-store.ts:67），`effect: 'immediate'`——写后内存 `bot.config` 同步更新，下一个 turn 判定即生效，**已运行 session 无需重启**（模式判定在每 turn 的 `buildFollowUpCliInput` 里现读）。
 - 不做全局开关、不做 `on` 强制档：auto 已是「能用就用」，全局开关会让「哪个 bot 走哪条路」不可推断。
@@ -160,7 +160,7 @@ per-bot `bots.json` 新字段（`BotConfig`，bot-registry.ts:1105）：
 | exit 2 阻塞 prompt | 子命令结构性 exit 0 + try/catch 全包 + stdin 5s 超时；spike 实测 kill/超时 |
 | 只覆盖 claude 系 | 能力位 + auto 回退，其余 CLI 路径字节级不变；双路径分别测试 |
 | type-ahead 错配 | 内容指纹（非时序）；claude 未开 mergeQueuedInput 已确认；spike 连发 5 条验证 |
-| 10k 上限（whiteboard） | per-turn 8k 阈值降级 inline |
+| CLI 对 hook 输出的上限（whiteboard） | per-turn 按 CLI 上限判断，超出降级 inline |
 | JSONL 污染/发现正则失效 | 理论安全（system-reminder 挂 user turn，fallback 只读 assistant）；spike 真实会话验证形态 |
 | 沙盒内 hook 读不到 SESSION_DATA_DIR | spike 必查 bwrap bind；读不到则 preflight 失败 → auto 回退 inline |
 | 与用户自装 UserPromptSubmit hook 冲突 | additionalContext 是合并注入；与 superpowers 等共存测试 |
