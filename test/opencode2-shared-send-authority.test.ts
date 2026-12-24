@@ -1,20 +1,25 @@
 /** Real CLI provider-capture regressions for OpenCode 2 shared-service send
  * authority: fresh native identity outranks stale service-start env, and a
  * final may not degrade to a turn-less ordinary send without a live marker. */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { openCodeServiceFixture } from './helpers/opencode2-service.js';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
+import { startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
+import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { mutatePersistedSessionRow, seedPersistedSessionRows } from './helpers/session-store-disk.js';
-import { spawnSyncTsScript, spawnTsEval } from './helpers/ts-runner.js';
+import { spawnSyncTsScript, spawnTsEval, tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const SEND_CAPTURE = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
 const NATIVE_AMBIENT = 'ses_ambientAAAAAAAAAAAAAAAA';
 const NATIVE_CURRENT = 'ses_currentBBBBBBBBBBBBBBBB';
+const canRunBwrap = process.platform === 'linux' && spawnSync('bwrap', [
+  '--ro-bind', '/', '/', '--unshare-user', '--unshare-pid', '--proc', '/proc', '--', '/bin/true',
+], { stdio: 'ignore', timeout: 5_000 }).status === 0;
 const roots: string[] = [];
 const children: Array<ReturnType<typeof spawnTsEval>> = [];
 
@@ -24,7 +29,7 @@ afterEach(() => {
 });
 
 function makeWorld(cliId: 'opencode' | 'opencode2' = 'opencode2') {
-  const root = mkdtempSync(join(tmpdir(), 'botmux-oc2-send-authority-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-oc2-send-authority-')));
   roots.push(root);
   const dataDir = join(root, 'data');
   mkdirSync(dataDir, { recursive: true });
@@ -96,6 +101,7 @@ function makeWorld(cliId: 'opencode' | 'opencode2' = 'opencode2') {
   };
 
   return {
+    root, service,
     dataDir, markersDir, first, second, firstStart: firstStart!, secondStart: secondStart!,
     writeMarker, liveTurnMarker, run,
   };
@@ -256,4 +262,134 @@ describe('OpenCode 2 shared-service send authority', () => {
       expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_current.jsonl')), label).toBe(false);
     }
   }, 90_000);
+
+  it.skipIf(!canRunBwrap)('delegates a PID-namespace send only when native and relay sessions agree', async () => {
+    const world = makeWorld();
+    world.writeMarker(world.first.pid!, world.liveTurnMarker(world.firstStart));
+    const outbox = join(world.root, 'outbox');
+    const ambientOutbox = join(world.root, 'ambient-outbox');
+    mkdirSync(outbox);
+    mkdirSync(ambientOutbox);
+    const capability = 'ab'.repeat(32);
+    const ambientCapability = 'cd'.repeat(32);
+    writeFileSync(join(outbox, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
+      token: capability, turnId: 'om_current_live_turn', dispatchAttempt: 2,
+    }), { mode: 0o600 });
+    writeFileSync(join(ambientOutbox, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
+      token: ambientCapability, turnId: 'om_ambient_live_turn', dispatchAttempt: 1,
+    }), { mode: 0o600 });
+    const hostFixture = join(world.root, 'relay-host.mjs');
+    writeFileSync(hostFixture, `
+      import { readFileSync } from 'node:fs';
+      const argv = process.argv.slice(2);
+      const value = flag => argv[argv.indexOf(flag) + 1];
+      console.log('HOST_CAPTURE=' + JSON.stringify({
+        command: argv[0], content: readFileSync(value('--content-file'), 'utf8'),
+        sessionId: value('--session-id'), turnId: process.env.BOTMUX_TURN_ID,
+        dispatchAttempt: process.env.BOTMUX_DISPATCH_ATTEMPT,
+        nativeId: process.env.OPENCODE_SESSION_ID ?? null,
+        relay: process.env.BOTMUX_SEND_RELAY ?? null,
+      }));
+    `);
+    const authorized: Array<string | undefined> = [];
+    const ambientAuthorized: Array<string | undefined> = [];
+    const baseEnv = {
+      PATH: process.env.PATH!, HOME: world.root, SESSION_DATA_DIR: world.dataDir,
+      BOTS_CONFIG: join(world.root, 'bots.json'),
+    };
+    const stop = startOutboxWatcher(outbox, baseEnv, 'sid_current', {
+      cliPath: hostFixture,
+      authorize: claim => {
+        authorized.push(claim.capability);
+        return claim.capability === capability
+          ? { ok: true, origin: { turnId: 'om_current_live_turn', dispatchAttempt: 2 } }
+          : { ok: false, error: 'stale' };
+      },
+    });
+    const stopAmbient = startOutboxWatcher(ambientOutbox, baseEnv, 'sid_ambient', {
+      cliPath: hostFixture,
+      authorize: claim => {
+        ambientAuthorized.push(claim.capability);
+        return claim.capability === ambientCapability
+          ? { ok: true, origin: { turnId: 'om_ambient_live_turn', dispatchAttempt: 1 } }
+          : { ok: false, error: 'stale' };
+      },
+    });
+    try {
+      const runner = tsRunnerPrefix();
+      const inner = [runner.command, ...runner.prefixArgs, SEND_CAPTURE,
+        'send', '--no-mention', '--response-kind', 'final', 'body-from-pid-namespace'];
+      const wrapper = join(world.root, 'sandbox-send.ts');
+      writeFileSync(wrapper, `
+        import { spawnSync } from 'node:child_process';
+        const inner = ${JSON.stringify(inner)};
+        const result = spawnSync('bwrap', [
+          '--ro-bind', '/', '/',
+          '--bind', ${JSON.stringify(outbox)}, ${JSON.stringify(outbox)},
+          '--bind', ${JSON.stringify(ambientOutbox)}, ${JSON.stringify(ambientOutbox)},
+          '--unshare-user', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
+          '--', inner[0], ...inner.slice(1),
+        ], { env: process.env, encoding: 'utf8' });
+        process.stdout.write(result.stdout ?? '');
+        process.stderr.write(result.stderr ?? '');
+        if (result.error) console.error(result.error);
+        process.exit(result.status ?? 1);
+      `);
+      const runSandboxed = async (sessionId: string, larkAppId: string, relayDir: string) => {
+        const tool = world.service!.tool(wrapper, [], {
+          ...baseEnv, OPENCODE_SESSION_ID: NATIVE_CURRENT,
+          BOTMUX_SESSION_ID: sessionId, BOTMUX_LARK_APP_ID: larkAppId,
+          BOTMUX_SEND_RELAY: relayDir,
+        });
+        const child = spawn(tool.command, tool.args, { ...tool.options, stdio: ['ignore', 'pipe', 'pipe'] });
+        return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          let stdout = '';
+          let stderr = '';
+          const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`sandboxed send timed out: ${stderr}`)); }, 30_000);
+          child.stdout.on('data', chunk => { stdout += String(chunk); });
+          child.stderr.on('data', chunk => { stderr += String(chunk); });
+          child.once('error', reject);
+          child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+        });
+      };
+      const result = await runSandboxed('sid_current', 'cli_current', outbox);
+      expect(result.status, result.stderr).toBe(0);
+      expect(authorized).toEqual([capability]);
+      const capture = result.stdout.split('\n').find(line => line.startsWith('HOST_CAPTURE='));
+      expect(capture, result.stdout).toBeTruthy();
+      expect(JSON.parse(capture!.slice('HOST_CAPTURE='.length))).toEqual({
+        command: 'send', content: 'body-from-pid-namespace', sessionId: 'sid_current',
+        turnId: 'om_current_live_turn', dispatchAttempt: '2', nativeId: null, relay: null,
+      });
+
+      // A valid capability for the stale ambient session must not erase the
+      // fresher native identity. Otherwise service-start env would route B's
+      // tool call through A's outbox with a fully authorized A turn.
+      const crossed = await runSandboxed('sid_ambient', 'cli_ambient', ambientOutbox);
+      expect(crossed.status, crossed.stderr).toBe(2);
+      expect(crossed.stderr).toContain('unverified OpenCode 2 service ancestry');
+      expect(crossed.stdout).not.toContain('HOST_CAPTURE=');
+      expect(ambientAuthorized).toEqual([]);
+    } finally {
+      stop();
+      stopAmbient();
+    }
+  }, 90_000);
+
+  it('does not let a relay environment variable bypass failed origin verification on the host', () => {
+    const world = makeWorld();
+    const outbox = join(world.root, 'outbox-without-capability');
+    mkdirSync(outbox);
+    world.writeMarker(process.pid, {
+      sessionId: 'sid_ambient', turnId: 'om_ambient_live_turn', procStart: readProcessStartIdentity(process.pid),
+    });
+    const sent = world.run({
+      BOTMUX_SESSION_ID: 'sid_ambient', BOTMUX_LARK_APP_ID: 'cli_ambient',
+      BOTMUX_SEND_RELAY: outbox,
+    }, 'progress', false);
+    expect(sent.result.status, String(sent.result.stderr)).toBe(2);
+    expect(sent.result.stderr).toContain('unverified OpenCode 2 service ancestry');
+    expect(sent.requests).toEqual([]);
+    expect(existsSync(join(world.dataDir, 'turn-sends', 'sid_ambient.jsonl'))).toBe(false);
+  }, 60_000);
 });

@@ -14035,15 +14035,24 @@ async function cmdSend(
     await sendDryRun(rest, sendPlan);
     return;
   }
+  const relayDir = process.env.BOTMUX_SEND_RELAY;
   let verifiedOpenCode2Origin: AncestorSessionMarkerContext | undefined;
+  let deferredOpenCode2OriginError: SessionMarkerAuthenticationError | undefined;
   try {
     verifiedOpenCode2Origin = verifyOpenCode2ToolOrigin(resolveDataDir());
   } catch (error) {
     if (!(error instanceof SessionMarkerAuthenticationError)) throw error;
-    console.error(`botmux send refused: ${error.message}`);
-    process.exit(2);
+    // A PID namespace hides the service ancestry while a scratch sandbox can
+    // still read the native binding and use its host outbox. Defer this failure
+    // only long enough to take the capability-authorized relay branch below;
+    // every direct-send/fall-through path must still fail closed.
+    if (!relayDir) {
+      console.error(`botmux send refused: ${error.message}`);
+      process.exit(2);
+    }
+    deferredOpenCode2OriginError = error;
   }
-  const ancestorCtx = findAncestorSessionContext();
+  const ancestorCtx = deferredOpenCode2OriginError ? null : findAncestorSessionContext();
   const internalSource = ancestorCtx && [...loadSessions().values()].find(row => row.sessionId === ancestorCtx.sessionId);
   if (internalSource?.larkAppId) assertInternalWorkerImAllowed(resolveDataDir(), internalSource.larkAppId, internalSource);
   // Workflow subagents cannot own chat-facing effects: those belong to a
@@ -14075,7 +14084,6 @@ async function cmdSend(
   // may survive worker SIGKILL and is never direct-send authority.
   let sendDataDir = resolveDataDir();
   let liveMarkerCtx = verifiedOpenCode2Origin ?? findLiveAncestorSessionContext(sendDataDir);
-  const relayDir = process.env.BOTMUX_SEND_RELAY;
   const sessionIdArg = argValue(rest, '--session-id');
   const inheritedSessionId = process.env.BOTMUX_SESSION_ID?.trim();
   const inheritedOriginChannelId = process.env.BOTMUX_ORIGIN_CHANNEL_ID?.trim();
@@ -14193,6 +14201,18 @@ async function cmdSend(
   // Inside bwrap the PID namespace makes host marker traversal impossible.
   // The relay watcher therefore binds a short-lived host-issued capability to
   // the worker's live turn and performs the authoritative policy check.
+  if (relayDir && isolatedCapabilityCtx && deferredOpenCode2OriginError) {
+    // The outbox capability authorizes its env-selected session; it says
+    // nothing about the injected native identity. Preserve the native-over-
+    // stale-service-env rule by requiring both to name the same live session
+    // before using the deferred origin exemption.
+    const relayNativeIdentity = resolveSharedServerActiveSessionId(sendDataDir, process.env);
+    if (relayNativeIdentity.conflicted || !relayNativeIdentity.opencode2Matched
+      || relayNativeIdentity.opencode2SessionId !== isolatedCapabilityCtx.sessionId) {
+      console.error(`botmux send refused: ${deferredOpenCode2OriginError.message}`);
+      process.exit(2);
+    }
+  }
   if (relayDir && isolatedCapabilityCtx) {
     if (replyLayout) {
       const ownAppId = process.env.BOTMUX_LARK_APP_ID?.trim();
@@ -14211,6 +14231,13 @@ async function cmdSend(
     // routing hint and can survive worker death; never fall through to direct
     // Lark send when the live relay token is absent.
     console.error('botmux send refused: managed host relay capability is stale or missing');
+    process.exit(2);
+  }
+  if (deferredOpenCode2OriginError) {
+    // The relay branch above is the only exemption. In particular, a forged
+    // relay variable with visible host ancestry must not turn a failed native
+    // origin check into an ordinary direct send.
+    console.error(`botmux send refused: ${deferredOpenCode2OriginError.message}`);
     process.exit(2);
   }
   if (!relayDir && isolatedSendRequired && !isolatedCapabilityCtx) {
