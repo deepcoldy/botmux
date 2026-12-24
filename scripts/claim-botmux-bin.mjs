@@ -32,6 +32,7 @@ import { resolveBotmuxDataDir } from '../src/core/data-dir.ts';
 import { globalInstallUpdateLockTargetIn } from '../src/core/global-install-lock.ts';
 import { globalConfigPath } from '../src/global-config.ts';
 import { verifyDeploymentValidation } from '../src/core/deployment-validation.ts';
+import { guardPersistentDeployment, stagePersistentRuntime } from '../src/core/persistent-runtime.ts';
 
 // 原子写（与 src/utils/atomic-write.ts 同构，.mjs 不依赖 dist 故内联）：
 // 这个 wrapper 随时被并发会话 exec，裸写半截会让它们的 `botmux send` 全体失败。
@@ -157,6 +158,7 @@ function resolveCapableInterpreter() {
 let target;   // wrapper 里被 exec 的东西
 let content;  // wrapper 全文
 let candidateCommand;
+let candidateRoot = repoRoot;
 
 if (useBinary) {
   const requested = resolve(explicitBinary && !explicitBinary.startsWith('--') ? explicitBinary : defaultBinaryPath());
@@ -185,7 +187,12 @@ if (useBinary) {
   // 逐字同构（test/claim-botmux-bin-binary.test.ts 钉住三者一致）。
   content = `#!/bin/sh\nexec "${target}" "$@"\n`;
 } else {
-  target = join(repoRoot, 'dist', 'cli.js');
+  candidateRoot = stagePersistentRuntime({ sourceRoot: repoRoot }).root;
+  // A native synchronous copy can queue SIGINT/SIGTERM until it returns. Give
+  // those signals a check phase before interpreter probes, validation or wrapper
+  // writes; microtask-only validation is not enough to flush the queued signal.
+  await new Promise(resolve => setImmediate(resolve));
+  target = join(candidateRoot, 'dist', 'cli.js');
   const interpreter = resolveCapableInterpreter();
   candidateCommand = [interpreter, target];
   content = `#!/bin/sh\nexec "${interpreter}" "${target}" "$@"\n`;
@@ -197,7 +204,7 @@ if (useBinary) {
 
 const cliScript = target;
 
-const deploymentPermit = await verifyDeploymentValidation({
+const checkedDeployment = await verifyDeploymentValidation({
   configFile: globalConfigPath(), phase: 'claim', candidate: () => {
     let identity;
     try {
@@ -205,9 +212,10 @@ const deploymentPermit = await verifyDeploymentValidation({
         { encoding: 'utf8', timeout: 30_000, stdio: ['ignore','pipe','ignore'] }));
     } catch { throw new Error('deployment_validation_candidate_unknown'); }
     if (identity.status !== 'known') throw new Error('deployment_validation_candidate_unknown');
-    return { command: candidateCommand, buildId: identity.buildId, ...(!useBinary ? { root: repoRoot } : {}) };
+    return { command: candidateCommand, buildId: identity.buildId, ...(!useBinary ? { root: candidateRoot } : {}) };
   },
 });
+const deploymentPermit = useBinary ? checkedDeployment : guardPersistentDeployment(checkedDeployment, candidateRoot);
 try {
   mkdirSync(binDir, { recursive: true });
   const dataDir = resolveBotmuxDataDir();

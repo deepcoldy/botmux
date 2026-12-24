@@ -17,6 +17,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isStandaloneBinary } from '../core/self-spawn.js';
+import { readPersistentRuntimeManifest } from '../core/persistent-runtime-manifest.js';
 
 /** Pure check: is `rootDir` a source working copy rather than an npm install? */
 export function isLocalDevInstallAt(rootDir: string): boolean {
@@ -89,6 +90,11 @@ export function botmuxVersionAt(rootDir: string): string {
   // The compiled binary has no package.json to read (see bakedBinaryVersion).
   const baked = bakedBinaryVersion();
   if (baked) return baked;
+  const persistent = readPersistentRuntimeManifest(rootDir);
+  if (persistent) {
+    const source = diskVersionAt(persistent.sourceRoot);
+    return source !== '0.0.0' ? source : persistent.effectiveVersion;
+  }
   return diskVersionAt(rootDir);
 }
 
@@ -135,8 +141,8 @@ export function botmuxCliEntry(): string {
 }
 
 /** Absolute path to this install's root (the dir holding package.json). For a
- *  source checkout this is the git working tree — used to derive a real version
- *  via `git describe` when package.json is the unbuilt 0.0.0. */
+ * direct source checkout this is the git working tree; for a persistent release,
+ * botmuxVersionAt uses its manifest's source package/effective-version snapshot. */
 export function botmuxInstallRoot(): string {
   return packageRoot();
 }

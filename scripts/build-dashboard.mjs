@@ -4,6 +4,9 @@ import { existsSync, watch } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { build } from 'esbuild';
+import { assertSourceBuildAllowed } from './check-bun-version.mjs';
+
+assertSourceBuildAllowed();
 
 const require = createRequire(import.meta.url);
 
