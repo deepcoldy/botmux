@@ -12,10 +12,25 @@ afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); for (const p of path
 const row = (turn: number, step: number, inputTokens: number, outputTokens: number, cacheReadTokens = 0, cacheWriteTokens = 0) =>
   JSON.stringify({ type: 'assistant/message', data: { turn, step, usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } } }) + '\n';
 const id = 'session-test';
+
+function headerLine(sessionId: string, cwd: string | undefined) {
+  return JSON.stringify({
+    type: 'session', version: 4, id: sessionId, createdAt: 1700000000000,
+    isSeeded: false, delegationDepth: 0, ...(cwd ? { cwd } : {}),
+  }) + '\n';
+}
+/** Build a real v4 artifact: immutable session header first, then event lines. */
+function sessionLog(events: string, opts: { id?: string; cwd?: string } = {}) {
+  return zlib.zstdCompressSync(Buffer.from(headerLine(opts.id ?? id, opts.cwd) + events));
+}
 function store() {
   const home = mkdtempSync(join(tmpdir(), 'dsh-usage-')); paths.push(home);
   const dir = join(home, 'sessions', '--example-project.v1--', id); mkdirSync(dir, { recursive: true });
   return { home, path: join(dir, 'session.v4.jsonl.zstd') };
+}
+function writeSessionAt(home: string, projectKey: string, sessionId: string, body: Buffer) {
+  const dir = join(home, 'sessions', projectKey, sessionId); mkdirSync(dir, { recursive: true });
+  const p = join(dir, 'session.v4.jsonl.zstd'); writeFileSync(p, body); return p;
 }
 
 let seq = 1;
@@ -28,19 +43,18 @@ const messageEvent = (turn: number, step: number, u: ReturnType<typeof usage>, e
 const attemptEvent = (turn: number, step: number, u: ReturnType<typeof usage>, explicitSeq?: number) =>
   event('assistant/attempt', { turn, step, stream: [{ type: 'chunk', time: 0, chunk: { type: 'usage', usage: u } }] }, explicitSeq);
 
-describe('DSH usage', () => {
+describe('DSH usage folding', () => {
   it('sums distinct model calls including failed attempts, keeps cache buckets separate', () => {
     const json =
       attemptEvent(1, 1, usage(7, 2)) +
       messageEvent(1, 1, usage(7, 2)) +
-      event('bogus', {}) +
+      'bogus\n' +
       messageEvent(2, 1, usage(20, 4, 90, 5));
     expect(foldDshUsage(json)).toMatchObject({
       inputTokens: 34, outputTokens: 8, cacheReadTokens: 90, cacheCreateTokens: 5,
       turns: 3, nativeTurns: 2,
       latest: { inputTokens: 20, outputTokens: 4, cacheReadTokens: 90, cacheCreateTokens: 5 },
     });
-    // An attempt-only log still yields token evidence (a retried call was billed).
     expect(foldDshUsage(attemptEvent(1, 1, usage(7, 2)))).toMatchObject({ inputTokens: 7, turns: 1 });
     expect(foldDshUsage('not json\n')).toBeNull();
   });
@@ -72,39 +86,62 @@ describe('DSH usage', () => {
     expect(folded.nativeTurns).toBe(2);
     expect(folded.turns).toBe(1);
     expect(folded.latest).toEqual({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 });
-
-    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
-    writeFileSync(path, zlib.zstdCompressSync(Buffer.from(json)));
-    const query = { cliId: 'dsh' as const, sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' };
-    expect(getSessionUsageSnapshot(query).turnTokens).toBeNull();
-  });
-
-  it('reads concatenated frames into the real footer usage snapshot and refreshes after a write', () => {
-    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
-    const first = zlib.zstdCompressSync(Buffer.from(row(1, 1, 9, 2, 11)));
-    writeFileSync(path, first);
-    const query = { cliId: 'dsh' as const, sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' };
-    expect(getSessionUsageSnapshot(query).tokens).toMatchObject({ in: 20, out: 2, cacheReadTokens: 11 });
-    writeFileSync(path, Buffer.concat([first, zlib.zstdCompressSync(Buffer.from(row(2, 1, 10, 3, 12, 4)))]));
-    // Shared "this turn" convention: input + cache creation, excluding cache reads.
-    expect(getSessionUsageSnapshot(query)).toMatchObject({ context: null, tokens: { in: 46, out: 5, cacheReadTokens: 23, cacheCreateTokens: 4 }, turnTokens: { in: 14, out: 3 } });
-    const card = buildReplyCardFooter({ locale: 'en', usage: getSessionUsageSnapshot(query),
-      presentation: { footerPreferences: { replyFooterUsage: true, replyFooterTokens: true, replyFooterTemplate: '{tokens} · {cacheHit}' } } });
-    expect(card?.content).toContain('Cache hit');
-    expect(card?.content).toContain('50%');
-    expect(readDshUsage('session-other', query.cwd, { DSH_HOME: home })).toBeNull();
-    expect(readDshUsage('../session-test', query.cwd, { DSH_HOME: home })).toBeNull();
   });
 
   it('renders the latest call input against its matching window, not the cumulative usage', () => {
-    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
     const eventLine = (type: string, data: object) => JSON.stringify({ type, data }) + '\n';
     const sample = (step: number, model = 'flash') => eventLine('assistant/message', {
       turn: 1, step, message: { source: { model } },
       usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 4000, cacheWriteTokens: 500 },
     });
     const initial = eventLine('request/context', { model: 'flash', contextWindow: 10000 }) + sample(1) + sample(2);
-    writeFileSync(path, zlib.zstdCompressSync(Buffer.from(initial)));
+    expect(foldDshUsage(initial)).toMatchObject({ context: { usedTokens: 5500, windowTokens: 10000, percentUsed: 55 } });
+    expect(foldDshUsage(initial + sample(3, 'other'))?.context).toEqual({ usedTokens: 5500 });
+    expect(foldDshUsage(initial + eventLine('model/selection', { model: 'other' }))?.context).toBeUndefined();
+    expect(foldDshUsage(initial + eventLine('compaction/prune', {}))?.context).toBeUndefined();
+  });
+
+  it('encodes the project key exactly like the native store, including escapes', () => {
+    expect(dshProjectKey('/example/project.v1')).toBe('--example-project.v1--');
+    expect(dshProjectKey('/tmp/a b')).toBe('--tmp-a~0020b--');
+    expect(dshProjectKey('/Users/张三/proj')).toBe('--Users-~5F20~4E09-proj--');
+    expect(dshProjectKey('/a/b/')).toBe('--a-b---');
+    expect(dshProjectKey('/')).toBe('--root--');
+    const key = dshProjectKey(`/${'a'.repeat(300)}`);
+    expect(key).toBe(`--${'a'.repeat(251)}--`);
+  });
+});
+
+describe('DSH usage reader identity and location', () => {
+  it('reads concatenated frames into the real footer snapshot and refreshes after a write', () => {
+    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
+    const header = headerLine(id, '/example/project.v1');
+    const first = zlib.zstdCompressSync(Buffer.from(header + row(1, 1, 9, 2, 11)));
+    writeFileSync(path, first);
+    const query = { cliId: 'dsh' as const, sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' };
+    expect(getSessionUsageSnapshot(query).tokens).toMatchObject({ in: 20, out: 2, cacheReadTokens: 11 });
+    const secondFrame = zlib.zstdCompressSync(Buffer.from(row(2, 1, 10, 3, 12, 4)));
+    writeFileSync(path, Buffer.concat([first, secondFrame]));
+    // Shared "this turn" convention: input + cache creation, excluding cache reads.
+    expect(getSessionUsageSnapshot(query)).toMatchObject({ context: null, tokens: { in: 46, out: 5, cacheReadTokens: 23, cacheCreateTokens: 4 }, turnTokens: { in: 14, out: 3 } });
+    const card = buildReplyCardFooter({ locale: 'en', usage: getSessionUsageSnapshot(query),
+      presentation: { footerPreferences: { replyFooterUsage: true, replyFooterTokens: true, replyFooterTemplate: '{tokens} · {cacheHit}' } } });
+    expect(card?.content).toContain('Cache hit');
+    expect(card?.content).toContain('50%');
+    expect(readDshUsage('session-other', '/example/project.v1', { DSH_HOME: home })).toBeNull();
+    expect(readDshUsage('../session-test', '/example/project.v1', { DSH_HOME: home })).toBeNull();
+  });
+
+  it('renders context and model through the real footer from a header-backed log', () => {
+    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
+    const eventLine = (type: string, data: object) => JSON.stringify({ type, data }) + '\n';
+    const sample = (step: number, model = 'flash') => eventLine('assistant/message', {
+      turn: 1, step, message: { source: { model } },
+      usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 4000, cacheWriteTokens: 500 },
+    });
+    const body = headerLine(id, '/example/project.v1')
+      + eventLine('request/context', { model: 'flash', contextWindow: 10000 }) + sample(1) + sample(2);
+    writeFileSync(path, zlib.zstdCompressSync(Buffer.from(body)));
     const usage = getSessionUsageSnapshot({ cliId: 'dsh', sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' });
     expect(usage).toMatchObject({ context: { usedTokens: 5500, windowTokens: 10000, percentUsed: 55 }, tokens: { in: 11000 } });
     const footer = buildReplyCardFooter({ locale: 'en', usage: { ...usage, model: 'flash', reasoningEffort: 'high' },
@@ -112,31 +149,75 @@ describe('DSH usage', () => {
     expect(footer?.content).toContain('flash');
     expect(footer?.content?.toLowerCase()).toContain('high');
     expect(footer?.content).toContain('55%');
-    expect(foldDshUsage(initial + sample(3, 'other'))?.context).toEqual({ usedTokens: 5500 });
-    expect(foldDshUsage(initial + eventLine('model/selection', { model: 'other' }))?.context).toBeUndefined();
-    expect(foldDshUsage(initial + eventLine('compaction/prune', {}))?.context).toBeUndefined();
   });
 
   it('keeps reading the same native session after /cd moved the cwd to another directory', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-usage-cd-')); paths.push(home);
     const oldCwd = '/srv/old-project';
-    const dir = join(home, 'sessions', dshProjectKey(oldCwd), id); mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(row(1, 1, 7, 2))));
-    // New cwd key has no log; exact-id index must still find the immutable creation-cwd log.
+    writeSessionAt(home, dshProjectKey(oldCwd), id, sessionLog(row(1, 1, 7, 2), { cwd: oldCwd }));
     expect(readDshUsage(id, '/srv/new-project', { DSH_HOME: home })).toMatchObject({ inputTokens: 7, outputTokens: 2 });
   });
 
-  it('does not let an empty lexical-cwd shadow file block the canonical realpath candidate', () => {
+  it('rejects a log whose header id does not match the requested native id', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-badid-')); paths.push(home);
+    // Content belongs to session-other but is parked under session-requested.
+    writeSessionAt(home, '--proj--', 'session-requested', sessionLog(row(1, 1, 19, 4), { id: 'session-other', cwd: '/proj' }));
+    expect(readDshUsage('session-requested', '/proj', { DSH_HOME: home })).toBeNull();
+  });
+
+  it('rejects a log whose header cwd canonical path differs from its storage directory', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-badpath-')); paths.push(home);
+    writeSessionAt(home, '--wrong-project--', id, sessionLog(row(1, 1, 19, 4), { id, cwd: '/right-project' }));
+    expect(readDshUsage(id, '/wrong-project', { DSH_HOME: home })).toBeNull();
+  });
+
+  it('fails closed when the same native id has two identity-valid copies', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-dup-')); paths.push(home);
+    writeSessionAt(home, '--aaa--', 'session-dup', sessionLog(row(1, 1, 11, 1), { id: 'session-dup', cwd: '/aaa' }));
+    writeSessionAt(home, '--bbb--', 'session-dup', sessionLog(row(1, 1, 22, 2), { id: 'session-dup', cwd: '/bbb' }));
+    expect(readDshUsage('session-dup', undefined, { DSH_HOME: home })).toBeNull();
+  });
+
+  it('re-scans for a second copy added after the first positive read instead of pinning a location', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-dupcache-')); paths.push(home);
+    writeSessionAt(home, '--aaa--', 'session-dup2', sessionLog(row(1, 1, 11, 1), { id: 'session-dup2', cwd: '/aaa' }));
+    expect(readDshUsage('session-dup2', '/aaa', { DSH_HOME: home })).toMatchObject({ inputTokens: 11 });
+    writeSessionAt(home, '--bbb--', 'session-dup2', sessionLog(row(1, 1, 22, 2), { id: 'session-dup2', cwd: '/bbb' }));
+    expect(readDshUsage('session-dup2', '/aaa', { DSH_HOME: home })).toBeNull();
+  });
+
+  it('ignores zero-byte decoys and still reads the unique valid copy', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-decoys-')); paths.push(home);
+    for (const k of ['--z1--', '--z2--', '--z3--']) {
+      const dir = join(home, 'sessions', k, id); mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.alloc(0));
+    }
+    writeSessionAt(home, '--real--', id, sessionLog(row(1, 1, 5, 1), { cwd: '/real' }));
+    expect(readDshUsage(id, '/real', { DSH_HOME: home })).toMatchObject({ inputTokens: 5 });
+  });
+
+  it('does not let a decodable-but-empty lexical candidate shadow the canonical realpath copy', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-usage-symlink-')); paths.push(home);
     const realCwd = join(home, 'real-project'); mkdirSync(realCwd, { recursive: true });
     const linkCwd = join(home, 'link-project'); symlinkSync(realCwd, linkCwd);
-    // Valid log under the canonical (realpath) project key.
-    const canonDir = join(home, 'sessions', dshProjectKey(realCwd), id); mkdirSync(canonDir, { recursive: true });
-    writeFileSync(join(canonDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(row(1, 1, 3, 2))));
-    // Empty shadow under the lexical symlink-path project key.
+    writeSessionAt(home, dshProjectKey(realCwd), id, sessionLog(row(1, 1, 3, 2), { cwd: realCwd }));
+    // Non-empty valid Zstandard frame that decompresses to empty: no header.
     const lexDir = join(home, 'sessions', dshProjectKey(linkCwd), id); mkdirSync(lexDir, { recursive: true });
-    writeFileSync(join(lexDir, 'session.v4.jsonl.zstd'), Buffer.alloc(0));
+    writeFileSync(join(lexDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.alloc(0)));
     expect(readDshUsage(id, linkCwd, { DSH_HOME: home })).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+  });
+
+  it('accepts a relative DSH_HOME resolved against the session cwd like the runner does', () => {
+    const base = mkdtempSync(join(tmpdir(), 'dsh-usage-rel-')); paths.push(base);
+    writeSessionAt(join(base, '.dsh-rel'), '--proj--', id, sessionLog(row(1, 1, 8, 2), { cwd: '/proj' }));
+    expect(readDshUsage(id, base, { DSH_HOME: '.dsh-rel' })).toMatchObject({ inputTokens: 8, outputTokens: 2 });
+  });
+
+  it('reads a log under a space-containing cwd using the escaped project key', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-space-')); paths.push(home);
+    const cwd = '/tmp/a b';
+    writeSessionAt(home, dshProjectKey(cwd), id, sessionLog(row(1, 1, 3, 2), { cwd }));
+    expect(readDshUsage(id, cwd, { DSH_HOME: home })).toMatchObject({ inputTokens: 3, outputTokens: 2 });
   });
 
   it('ignores a broken frame and does not follow a symlink to another session', () => {
@@ -144,28 +225,11 @@ describe('DSH usage', () => {
     writeFileSync(path, 'not compressed');
     expect(readDshUsage(id, '/example/project.v1', { DSH_HOME: home })).toBeNull();
     rmSync(path); const outside = join(home, 'outside.zstd');
-    writeFileSync(outside, zlib.zstdCompressSync(Buffer.from(row(1, 1, 3, 2))));
+    writeFileSync(outside, sessionLog(row(1, 1, 3, 2), { cwd: '/elsewhere' }));
     symlinkSync(outside, path);
     expect(readDshUsage(id, '/example/project.v1', { DSH_HOME: home })).toBeNull();
   });
-  it('encodes the project key exactly like the native store, including escapes', () => {
-    expect(dshProjectKey('/example/project.v1')).toBe('--example-project.v1--');
-    expect(dshProjectKey('/tmp/a b')).toBe('--tmp-a~0020b--');
-    expect(dshProjectKey('/Users/张三/proj')).toBe('--Users-~5F20~4E09-proj--');
-    // Upstream keeps a trailing separator dash inside the wrapping.
-    expect(dshProjectKey('/a/b/')).toBe('--a-b---');
-    expect(dshProjectKey('/')).toBe('--root--');
-    const key = dshProjectKey(`/${'a'.repeat(300)}`);
-    expect(key).toBe(`--${'a'.repeat(251)}--`);
-  });
-  it('reads a log under a space-containing cwd using the escaped project key', () => {
-    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-space-')); paths.push(home);
-    const cwd = '/tmp/a b';
-    const dir = join(home, 'sessions', dshProjectKey(cwd), id);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(row(1, 1, 3, 2))));
-    expect(readDshUsage(id, cwd, { DSH_HOME: home })).toMatchObject({ inputTokens: 3, outputTokens: 2 });
-  });
+
   it('rejects a compressed log larger than the cap', () => {
     const { home, path } = store();
     const fd = openSync(path, 'w');

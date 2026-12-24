@@ -6,6 +6,13 @@ import * as zlib from 'node:zlib';
 export const MAX_COMPRESSED = 32 * 1024 * 1024;
 export const MAX_DECOMPRESSED = 96 * 1024 * 1024;
 const LOG_NAME = 'session.v4.jsonl.zstd';
+/** Hard caps on the synchronous index scan so a huge sessions root cannot amplify work. */
+const MAX_PROJECT_DIRS = 1024;
+const MAX_READ_FILES = 64;
+const MAX_TOTAL_COMPRESSED_BYTES = 256 * 1024 * 1024;
+/** Coalesce burst card snapshots for an id that has no log; short on purpose. */
+const NEGATIVE_TTL_MS = 1000;
+
 /** A non-empty artifact at or under the compressed byte bound is readable. */
 export function compressedSizeAllowed(size: number): boolean {
   return Number.isSafeInteger(size) && size > 0 && size <= MAX_COMPRESSED;
@@ -27,9 +34,8 @@ export type DshSessionUsage = Counters & {
   latest: Counters;
   context?: Context;
 };
-const cache = new Map<string, { stamp: string; usage: DshSessionUsage | null }>();
-/** native session id → resolved log path, so a `/cd`-moved cwd never rescans every project dir. */
-const nativeLocation = new Map<string, string>();
+const contentCache = new Map<string, { stamp: string; usage: DshSessionUsage | null }>();
+const negativeCache = new Map<string, number>();
 
 /**
  * Project directory key used by the native dsh JSONL persistence
@@ -184,74 +190,143 @@ export function foldDshUsage(jsonl: string): DshSessionUsage | null {
   };
 }
 
-type CandidateResult = { ok: true; usage: DshSessionUsage | null } | { ok: false };
+interface SessionHeader { id: string; version: number; cwd?: string }
 
-/** Open and fold one exact log path. `ok:false` means the candidate is unusable and the caller should try another. */
-function readCandidate(root: string, expected: string): CandidateResult {
+/** The first JSONL record is the immutable session header (see dsh persistence format). */
+function readSessionHeader(text: string): SessionHeader | null {
+  const nl = text.indexOf('\n');
+  const first = nl < 0 ? text : text.slice(0, nl);
+  if (!first.trim()) return null;
+  try {
+    const h = JSON.parse(first);
+    if (h?.type !== 'session' || typeof h.id !== 'string' || typeof h.version !== 'number') return null;
+    if (h.cwd !== undefined && (typeof h.cwd !== 'string' || !isAbsolute(h.cwd))) return null;
+    return { id: h.id, version: h.version, ...(typeof h.cwd === 'string' ? { cwd: h.cwd } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+/** Canonical log path the upstream identity rule derives from a header. */
+function canonicalPathForHeader(root: string, header: SessionHeader, nativeId: string): string {
+  const projectDir = header.cwd === undefined
+    ? join(root, '_no-cwd')
+    : join(root, dshProjectKey(header.cwd));
+  return join(projectDir, nativeId, LOG_NAME);
+}
+
+function samePhysicalFile(a: string, b: string): boolean {
+  try { return realpathSync(a) === realpathSync(b); } catch { return false; }
+}
+
+type ScanResult =
+  | { kind: 'valid'; fileKey: string; usage: DshSessionUsage | null; bytes: number }
+  | { kind: 'ignored'; bytes: number };
+
+/**
+ * Open and validate one candidate against the requested native id. A candidate
+ * is `valid` only when its header binds the same id and its header cwd canonical
+ * path resolves to this file (upstream assertStoredIdentity). Wrong/empty/torn
+ * candidates are `ignored`, so they never mask a genuine candidate.
+ */
+function scanCandidate(
+  root: string,
+  expected: string,
+  nativeId: string,
+  readBudget: { files: number; bytes: number },
+): ScanResult {
   let fd: number | undefined;
   try {
     // Reject symlinked session/project directories and anything escaping root.
     if (realpathSync(dirname(expected)) !== dirname(expected)
-      || relative(root, expected).startsWith('..')) return { ok: false };
+      || relative(root, expected).startsWith('..')) return { kind: 'ignored', bytes: 0 };
     fd = openSync(expected, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd);
-    if (!st.isFile() || !compressedSizeAllowed(st.size)) return { ok: false };
+    if (!st.isFile() || st.size <= 0) return { kind: 'ignored', bytes: 0 };
+    if (!compressedSizeAllowed(st.size)) return { kind: 'ignored', bytes: st.size };
+    if (readBudget.files >= MAX_READ_FILES || readBudget.bytes + st.size > MAX_TOTAL_COMPRESSED_BYTES) {
+      return { kind: 'ignored', bytes: 0 }; // caller treats budget exhaustion as truncated
+    }
+    readBudget.files += 1;
+    readBudget.bytes += st.size;
+    const fileKey = `${st.dev}:${st.ino}`;
     const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-    const saved = cache.get(expected);
-    if (saved?.stamp === stamp) return { ok: true, usage: saved.usage };
+    const cached = contentCache.get(expected);
+    if (cached?.stamp === stamp) return { kind: 'valid', fileKey, usage: cached.usage, bytes: st.size };
 
     const buf = Buffer.alloc(st.size);
     let offset = 0;
     while (offset < buf.length) {
       const n = readSync(fd, buf, offset, buf.length - offset, offset);
-      if (!n) return { ok: false }; // truncated read: try the next candidate
+      if (!n) return { kind: 'ignored', bytes: st.size };
       offset += n;
     }
     let data: Buffer;
     try {
       data = zlib.zstdDecompressSync(buf, { maxOutputLength: MAX_DECOMPRESSED });
     } catch {
-      return { ok: false }; // torn / unsupported frame: try the next candidate
+      return { kind: 'ignored', bytes: st.size }; // torn / unsupported frame
     }
-    if (!decompressedSizeAllowed(data.length)) return { ok: false };
-    const usage = foldDshUsage(data.toString('utf8'));
-    if (cache.size >= 32) cache.delete(cache.keys().next().value!);
-    cache.set(expected, { stamp, usage });
-    return { ok: true, usage };
+    if (!decompressedSizeAllowed(data.length)) return { kind: 'ignored', bytes: st.size };
+
+    const text = data.toString('utf8');
+    const header = readSessionHeader(text);
+    if (!header || header.id !== nativeId) return { kind: 'ignored', bytes: st.size };
+    const canonical = canonicalPathForHeader(root, header, nativeId);
+    if (expected !== canonical && !samePhysicalFile(expected, canonical)) {
+      return { kind: 'ignored', bytes: st.size }; // header cwd/id do not identify this path
+    }
+
+    const usage = foldDshUsage(text);
+    if (contentCache.size >= 32) contentCache.delete(contentCache.keys().next().value!);
+    contentCache.set(expected, { stamp, usage });
+    return { kind: 'valid', fileKey, usage, bytes: st.size };
   } catch {
-    return { ok: false }; // missing file, unavailable codec, or a concurrent/incomplete frame
+    return { kind: 'ignored', bytes: 0 }; // missing file / unavailable codec / incomplete frame
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-/** Find `<root>/<projectKey>/<nativeId>/<LOG_NAME>` across project dirs. nativeId is regex-safe. */
-function enumerateNativeLogs(root: string, nativeId: string): string[] {
-  let entries;
+/** Project directories under root, bounded; cwd-derived paths are added first. */
+function enumerateProjectCandidates(root: string, nativeId: string, seed: string[]): string[] {
+  const out = [...seed];
+  const seen = new Set(out);
+  let entries: import('node:fs').Dirent[];
   try {
     entries = readdirSync(root, { withFileTypes: true });
   } catch {
-    return [];
+    return out;
   }
-  const out: string[] = [];
-  for (const entry of entries) {
+  for (const entry of entries.slice(0, MAX_PROJECT_DIRS)) {
     if (!entry.isDirectory()) continue;
-    out.push(join(root, entry.name, nativeId, LOG_NAME));
+    const p = join(root, entry.name, nativeId, LOG_NAME);
+    if (!seen.has(p)) { seen.add(p); out.push(p); }
   }
   return out;
 }
 
 /**
- * Read the exact native session log. Location is derived from the current cwd
- * first (lexical + canonical), then — because `/cd` repins botmux's cwd while
- * dsh keeps the immutable creation-time project key — the exact native id is
- * located by a bounded index over the native sessions root. It never selects
- * a sibling or the newest transcript: every candidate must contain this id.
+ * Read the exact native session log. Discovery mirrors upstream `findLog`:
+ * enumerate project dirs for the id, validate the immutable header identity and
+ * canonical path, and fail closed when the same id has more than one physical
+ * match. The cwd-derived spelling is tried first so the normal `/cd`-unchanged
+ * case warms the stamp cache; the full scan still detects duplicates.
  */
 export function readDshUsage(nativeId: string | undefined, cwd: string | undefined, env = process.env): DshSessionUsage | null {
   if (!nativeId || !/^session-[A-Za-z0-9_-]{1,160}$/.test(nativeId)
     || typeof zlib.zstdDecompressSync !== 'function') return null;
-  const home = env.DSH_HOME?.trim() || join(env.HOME || homedir(), '.dsh');
+
+  const rawHome = env.DSH_HOME?.trim();
+  let home: string;
+  if (rawHome) {
+    // dsh-runner resolves a relative DSH_HOME against its spawn cwd, which botmux
+    // sets to the session working dir; use that same base instead of the daemon cwd.
+    const base = cwd && isAbsolute(cwd) ? cwd : process.cwd();
+    home = isAbsolute(rawHome) ? rawHome : resolve(base, rawHome);
+  } else {
+    home = join(env.HOME || homedir(), '.dsh');
+  }
   if (!isAbsolute(home)) return null;
 
   let root: string;
@@ -261,40 +336,42 @@ export function readDshUsage(nativeId: string | undefined, cwd: string | undefin
     return null; // absent native store
   }
 
-  const candidates: string[] = [];
-  const seen = new Set<string>();
-  const addCandidate = (p: string): void => { if (!seen.has(p)) { seen.add(p); candidates.push(p); } };
+  const negKey = `${root}\0${nativeId}`;
+  const negUntil = negativeCache.get(negKey);
+  if (negUntil !== undefined) {
+    if (negUntil > Date.now()) return null;
+    negativeCache.delete(negKey);
+  }
 
-  // Keyed by the resolved sessions root too: different bots can use different DSH_HOME.
-  const locationKey = `${root}\0${nativeId}`;
-  const remembered = nativeLocation.get(locationKey);
-  if (remembered) addCandidate(remembered);
-
+  const seed: string[] = [];
   if (cwd && isAbsolute(cwd)) {
     const dirs = new Set([resolve(cwd)]);
-    try { dirs.add(realpathSync(cwd)); } catch { /* the lexical dir may have moved */ }
-    for (const dir of dirs) addCandidate(join(root, dshProjectKey(dir), nativeId, LOG_NAME));
+    try { dirs.add(realpathSync(cwd)); } catch { /* lexical dir may have moved */ }
+    for (const dir of dirs) seed.push(join(root, dshProjectKey(dir), nativeId, LOG_NAME));
   }
 
-  // Candidate-level failures (empty/oversized shadow file, truncated read, …)
-  // must not block a later valid candidate (e.g. canonical realpath).
+  const candidates = enumerateProjectCandidates(root, nativeId, seed);
+  const budget = { files: 0, bytes: 0 };
+  const matches = new Map<string, DshSessionUsage | null>();
+  let truncated = false;
+
   for (const expected of candidates) {
-    const result = readCandidate(root, expected);
-    if (result.ok) {
-      if (nativeLocation.size >= 32) nativeLocation.delete(nativeLocation.keys().next().value!);
-      nativeLocation.set(locationKey, expected);
-      return result.usage;
+    if (budget.files >= MAX_READ_FILES || budget.bytes >= MAX_TOTAL_COMPRESSED_BYTES) {
+      truncated = true; // could not inspect every copy; uniqueness cannot be guaranteed
+      break;
+    }
+    const result = scanCandidate(root, expected, nativeId, budget);
+    if (result.kind === 'valid' && !matches.has(result.fileKey)) {
+      matches.set(result.fileKey, result.usage);
     }
   }
 
-  // `/cd` moved the botmux cwd away from the immutable creation cwd: index by exact id.
-  for (const expected of enumerateNativeLogs(root, nativeId)) {
-    const result = readCandidate(root, expected);
-    if (result.ok) {
-      if (nativeLocation.size >= 32) nativeLocation.delete(nativeLocation.keys().next().value!);
-      nativeLocation.set(locationKey, expected);
-      return result.usage;
-    }
-  }
+  // Fail closed on ambiguity: more than one physical copy of the id, or a scan
+  // that hit a work cap and therefore could not prove uniqueness.
+  if (matches.size > 1 || truncated) return null;
+  if (matches.size === 1) return [...matches.values()][0];
+
+  if (negativeCache.size >= 64) negativeCache.delete(negativeCache.keys().next().value!);
+  negativeCache.set(negKey, Date.now() + NEGATIVE_TTL_MS);
   return null;
 }
