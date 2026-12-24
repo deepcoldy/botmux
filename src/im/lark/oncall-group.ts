@@ -134,7 +134,16 @@ export async function handleOncallGroupAction(data: CardActionData, appId: strin
     await forwardOncallConversation(source);
     await refreshOncallSessionCard(source).catch(() => {});
     const after = store.getRequest(source);
-    if (after?.handoffError === 'restricted_merge') return oncallError(new Error('对话含受限消息，无法合并转交'));
+    if (after?.handoffError === 'restricted_merge') {
+      // The refresh above already patched the answer card with this exact
+      // status (attachOncallGroupButton handoffStatus). Own the post-ACK
+      // presentation via afterAck so the generic slow-toast DM fallback does
+      // not deliver the same sentence a second time.
+      return {
+        toast: { type: 'error' as const, content: '对话含受限消息，无法合并转交' },
+        afterAck: () => {},
+      };
+    }
     return after?.conversationScopePending || pendingOncallMessageIds(after).length
       ? oncallError(new Error(after?.forwardingBlocked ? '转发结果未知且已超出去重窗口，请管理员核对，勿重复转发' : '部分对话尚未转交，请检查机器人在 Oncall 群内的权限后重试'))
       : { toast: { type: 'success', content: '对话交接已完成' } };

@@ -7,7 +7,7 @@ import { resolveCardActionAckTimeoutMs } from '../src/core/card-action-ack.js';
 
 const mocks = {
   bot: { config: { brand: 'feishu', oncallGroup: { enabled: false, chatIds: ['oc_source'] } } },
-  invite: vi.fn(), patch: vi.fn(), reply: vi.fn(), sender: vi.fn(), warn: vi.fn(),
+  invite: vi.fn(), patch: vi.fn(), reply: vi.fn(), sender: vi.fn(), warn: vi.fn(), dm: vi.fn(),
 };
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => mocks.bot }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { warn: (...a: any[]) => mocks.warn(...a), info: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
@@ -61,7 +61,7 @@ function loadAckDispatcher(): typeof dispatcher {
     t: (key: string) => key,
     updateMessage: mocks.patch,
     updateInteractiveCardByToken: mocks.patch,
-    sendUserMessage: vi.fn(async () => 'om_dm'),
+    sendUserMessage: (...a: any[]) => mocks.dm(...a),
     replyMessage: mocks.reply,
     extractLarkErrorShape: (err: unknown) => ({ message: err instanceof Error ? err.message : String(err) }),
   };
@@ -111,6 +111,7 @@ beforeEach(() => {
   mocks.invite.mockReset().mockResolvedValue(inviteLink);
   mocks.patch.mockReset().mockImplementation(async (_app: string, _message: string, card: string) => { order.push('PATCH'); visibleCard = card; });
   mocks.reply.mockReset().mockImplementation(async () => { order.push('REPLY'); return 'om_synthetic'; });
+  mocks.dm.mockReset().mockResolvedValue('om_dm');
   dispatcher = loadAckDispatcher();
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
@@ -166,5 +167,54 @@ describe('Oncall join callback ACK ordering', () => {
     expect(mocks.patch).toHaveBeenCalledTimes(2);
     expect(mocks.invite).not.toHaveBeenCalled();
     expect(groups.claim(source)).toBe(false);
+  });
+  it('does not DM the restricted-merge status after ACK when the card already shows it', async () => {
+    const previousEnabled = mocks.bot.config.oncallGroup.enabled;
+    mocks.bot.config.oncallGroup.enabled = true;
+    try {
+      groups.recordSource(source);
+      groups.claim(source, 'ou_owner', { messageIds: [], cutoffMs: Date.now() - 60_000, forwardMode: 'individual' });
+      groups.finish(source, {
+        status: 'succeeded', openChatId: 'oc_created', inviteLink,
+        forwardMode: 'individual', handoffError: 'restricted_merge',
+      }, groups.getRequest(source)!.attemptId);
+
+      // Hold the card refresh open past the ACK budget so the wrapper takes the
+      // slow post-ACK fallback branch.
+      let releasePatch!: () => void;
+      mocks.patch.mockImplementationOnce(async (_app: string, _message: string, card: string) => {
+        await new Promise<void>(resolve => { releasePatch = resolve; });
+        order.push('PATCH');
+        visibleCard = card;
+      });
+
+      const event = {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: source.chatId, open_message_id: source.messageId },
+        action: { value: { action: 'oncall_group_forward' } },
+      };
+      const call = dispatcher(event, 'app', {
+        handleCardAction: async (data: any, appId: string) => {
+          const result = await handleOncallGroupAction(data, appId);
+          handlerSettled = true;
+          return result;
+        },
+      });
+      await until(() => mocks.patch.mock.calls.length > 0);
+      await vi.advanceTimersByTimeAsync(resolveCardActionAckTimeoutMs(undefined));
+      await expect(call).resolves.toMatchObject({ toast: { type: 'info' } });
+
+      releasePatch();
+      await until(() => handlerSettled);
+      await vi.advanceTimersByTimeAsync(20);
+
+      // The in-place card refresh already renders the exact restricted-merge line.
+      expect(visibleCard).toContain('对话含受限消息，无法合并转交');
+      // The generic slow-toast fallback must not duplicate it as a DM or reply.
+      expect(mocks.dm).not.toHaveBeenCalled();
+      expect(mocks.reply).not.toHaveBeenCalled();
+    } finally {
+      mocks.bot.config.oncallGroup.enabled = previousEnabled;
+    }
   });
 });
