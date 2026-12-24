@@ -177,7 +177,7 @@ import type { HerdrBackendConfig } from '../../adapters/backend/types.js';
 import { SessionEnvEditor } from './session-env-editor.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { confirm } from './confirm-modal.js';
+import { confirm, promptText } from './confirm-modal.js';
 import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
@@ -7265,7 +7265,10 @@ export function BotAgentSection(props: {
                 className="bd-aux"
                 disabled={agentBusy}
                 onClick={async () => {
-                  const name = window.prompt(tr('botDefaults.dshProfileCreatePrompt'));
+                  const name = await promptText({
+                    title: tr('botDefaults.dshProfileCreateTitle'),
+                    message: tr('botDefaults.dshProfileCreatePrompt'),
+                  });
                   if (!name || !name.trim()) return;
                   const created = await createDshProfile(name.trim());
                   if (created) {

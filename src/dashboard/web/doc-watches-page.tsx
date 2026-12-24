@@ -8,7 +8,6 @@ import {
   createDocWatch,
   deleteDocWatch,
   docWatchUrl,
-  isPollingMode,
   loadDocWatchResults,
   outcomeMeta,
   relTime,
@@ -20,9 +19,9 @@ import {
 
 interface BotRow { larkAppId: string; botName?: string | null }
 
-const MODE_OPTIONS: Array<{ value: DocWatchMode; label: string }> = [
-  { value: 'mention-only', label: '@ 本机器人才回复' },
-  { value: 'all', label: '所有新评论（含未 @ 机器人）' },
+const MODE_OPTION_KEYS: Array<{ value: DocWatchMode; labelKey: 'docWatches.mode.mentionOnly' | 'docWatches.mode.all' }> = [
+  { value: 'mention-only', labelKey: 'docWatches.mode.mentionOnly' },
+  { value: 'all', labelKey: 'docWatches.mode.all' },
 ];
 
 /** 判断一条订阅是不是文档原生 watch 会话（旧 `doc:<token>` 或新 `doc:<token>:watch`）。
@@ -49,6 +48,8 @@ function WatchCard(props: {
   onMode: (mode: DocWatchMode) => void;
   onDelete: () => void;
 }) {
+  const tr = useT();
+  const modeOptions = useMemo(() => MODE_OPTION_KEYS.map(o => ({ value: o.value, label: tr(o.labelKey) })), [tr]);
   const { row } = props;
   const href = docWatchUrl(row);
   const title = row.docTitle?.trim() || row.fileToken;
@@ -111,13 +112,13 @@ function WatchCard(props: {
           className="dw-mode"
           ariaLabel="触发范围"
           disabled={props.busy}
-          label={MODE_OPTIONS.find(o => o.value === row.commentTriggerMode)?.label ?? row.commentTriggerMode}
+          label={modeOptions.find(o => o.value === row.commentTriggerMode)?.label ?? row.commentTriggerMode}
           value={row.commentTriggerMode}
-          options={MODE_OPTIONS}
+          options={modeOptions}
           onChange={props.onMode}
         />
         <button type="button" className="danger" disabled={props.busy} onClick={props.onDelete}>
-          停止监听
+          {tr('docWatches.stopAction')}
         </button>
       </div>
     </div>
@@ -132,6 +133,8 @@ function AddForm(props: {
   rosterUnavailable: boolean;
   onSubmit: (input: { docRef: string; commentTriggerMode: DocWatchMode; workingDir?: string }) => void;
 }) {
+  const tr = useT();
+  const modeOptions = useMemo(() => MODE_OPTION_KEYS.map(o => ({ value: o.value, label: tr(o.labelKey) })), [tr]);
   const [docRef, setDocRef] = useState('');
   const [mode, setMode] = useState<DocWatchMode>('mention-only');
   const [workingDir, setWorkingDir] = useState('');
@@ -162,9 +165,9 @@ function AddForm(props: {
             className="dw-mode"
             ariaLabel="触发范围"
             disabled={props.submitting}
-            label={MODE_OPTIONS.find(o => o.value === mode)?.label ?? mode}
+            label={modeOptions.find(o => o.value === mode)?.label ?? mode}
             value={mode}
-            options={MODE_OPTIONS}
+            options={modeOptions}
             onChange={setMode}
           />
         </div>
@@ -204,19 +207,17 @@ function AddForm(props: {
         </button>
       </div>
       <p className="hint">
-        监听后，该文档的评论会喂进会话、bot 的回复发回评论串。
+        {tr('docWatches.helpIntro')}
         <br />
-        「@ 本机器人才回复」：只在评论里 @ 了这个机器人时回复。飞书只会把「@ 了本机器人」的评论推送给它——@ 自己或 @ 同事的评论它收不到。
+        {tr('docWatches.helpMentionOnly')}
         <br />
-        「@ 负责人才回复（替身）」：别人在文档里 @ 了本监听的负责人时，bot 代为回复（替身逻辑）。飞书不推送这类评论，所以 bot 会主动轮询；没 @ 负责人的普通评论不回复。
-        <br />
-        「所有新评论」：bot 轮询所有评论，未 @ 任何人的也回复，适合专用文档。后两种都会先重建轮询基线、不重放历史评论。
+        {tr('docWatches.helpAll')}
       </p>
     </div>
   );
 }
 
-function DocWatchesPage() {
+export function DocWatchesPage() {
   const tr = useT();
   const mountedRef = useRef(false);
   const loadGeneration = useRef(0);
@@ -275,12 +276,8 @@ function DocWatchesPage() {
     const r = await setDocWatchMode(appId, row.fileToken, mode);
     if (!mountedRef.current) return;
     setBusyToken(null);
-    if (!r.ok) { toast(`切换失败：${r.error}`, { kind: 'error' }); return; }
-    toast(isPollingMode(mode)
-          ? (mode === 'owner-mention'
-              ? '已改为「@ 负责人才回复（替身）」（下一轮先重建基线）'
-              : '已改为「所有新评论（含未 @ 机器人）」（下一轮先重建基线）')
-          : '已改为「@ 本机器人才回复」');
+    if (!r.ok) { toast(tr('docWatches.modeChangeFailed', { error: r.error ?? '' }), { kind: 'error' }); return; }
+    toast(tr(mode === 'all' ? 'docWatches.modeChangedAll' : 'docWatches.modeChangedMentionOnly'));
     await reload();
   }
 
@@ -289,18 +286,18 @@ function DocWatchesPage() {
     if (!appId) return;
     const label = row.docTitle?.trim() || row.fileToken.slice(0, 16);
     const ok = await confirm({
-      title: '停止监听该文档？',
-      message: `将删除「${label}」的监听绑定。之后该文档的评论不再喂进会话；如果有人在文档里 @bot，会重新自动创建一条 mention-only 监听。`,
+      title: tr('docWatches.stopConfirmTitle'),
+      message: tr('docWatches.stopConfirmMessage', { label }),
       danger: true,
-      confirmLabel: '停止监听',
+      confirmLabel: tr('docWatches.stopAction'),
     });
     if (!ok) return;
     setBusyToken(row.fileToken);
     const r = await deleteDocWatch(appId, row.fileToken);
     if (!mountedRef.current) return;
     setBusyToken(null);
-    if (!r.ok) { toast(`停止失败：${r.error}`, { kind: 'error' }); return; }
-    toast('已停止监听');
+    if (!r.ok) { toast(tr('docWatches.stopFailed', { error: r.error ?? '' }), { kind: 'error' }); return; }
+    toast(tr('docWatches.stopped'));
     await reload();
   }
 

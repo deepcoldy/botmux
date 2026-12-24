@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { confirm } from './confirm-modal.js';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { copyText } from './clipboard.js';
@@ -356,7 +357,11 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const cannotSave = busy || (enabled && !dir.trim()) || invalidRegex;
   async function save() {
     if (cannotSave) return;
-    if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
+    if (enabled && days && !await confirm({
+      title: tr('ocTrace.confirmTitle'),
+      message: tr('ocTrace.confirm', { days }),
+      danger: true,
+    })) return;
     const threadPayload = threadFf.payload();
     const chatPayload = chatFf.payload();
     if (threadPayload === 'invalid' || chatPayload === 'invalid') {

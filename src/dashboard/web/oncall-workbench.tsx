@@ -1,4 +1,5 @@
 import { DropdownField } from './field-controls.js';
+import { confirm } from './confirm-modal.js';
 import { Html } from './dashboard-components.js';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { BotDefaultsRow } from './bot-defaults.js';
@@ -66,7 +67,7 @@ export function OncallSheet({ title, children, close }: { title: string; childre
   </ModalDialog>;
 }
 
-function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?(): void }) {
+export function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?(): void }) {
   const tr = useT();
   const [snapshot, setSnapshot] = useState<GroupsSnapshot>();
   const [limit, setLimit] = useState(8);
@@ -139,7 +140,13 @@ function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?():
       {error && <p role="alert">{error}</p>}
       <div className="oc-actions">
         {edit.bound && <button type="button" className="btn-sm" disabled={saving} onClick={() => {
-          if (window.confirm(tr('oncallBoard.confirmRemove', { name: edit.name }))) void save(true);
+          void (async () => {
+            if (await confirm({
+              title: tr('oncallBoard.confirmRemoveTitle'),
+              message: tr('oncallBoard.confirmRemove', { name: edit.name }),
+              danger: true,
+            })) await save(true);
+          })();
         }}>{tr('oncallBoard.remove')}</button>}
         <button type="button" className="btn-sm btn-primary" disabled={saving || !edit.dir.trim()} onClick={() => void save(false)}>
           {tr(edit.bound ? 'oncallBoard.save' : 'oncallBoard.confirmBind')}

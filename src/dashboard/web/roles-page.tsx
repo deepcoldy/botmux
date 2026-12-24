@@ -621,7 +621,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     const botId = selectedBotId;
     if (!groupId || !botId || !selectedRole) return;
     const serial = selectSerial.current;
-    if (!await confirm({ title: '删除角色', message: tr('roles.confirmDelete'), danger: true })) return;
+    if (!await confirm({ title: tr('roles.deleteTitle'), message: tr('roles.confirmDelete'), danger: true })) return;
     if (!alive.current) return;
     setRoleDeleting(true);
     try {
@@ -868,7 +868,7 @@ export function RolesPage(props: { tab: RolesTab }) {
 
   async function handleDeleteProfileEntry(): Promise<void> {
     if (!selectedProfileId || !selectedProfileBotId) return;
-    if (!await confirm({ title: '删除配置项', message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
+    if (!await confirm({ title: tr('roles.deleteProfileEntryTitle'), message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
     setProfileDeleting(true);
     try {
       const deletedOk = await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
