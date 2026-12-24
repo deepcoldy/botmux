@@ -1,0 +1,264 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { parseSendInvocation } from '../src/cli/send-invocation.js';
+import { validateRelayRequest } from '../src/adapters/backend/sandbox.js';
+import { buildBotWorkerEnv } from '../src/core/env-policy.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const replyCaptureFixture = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
+
+function runCapturedSend(
+  args: string[],
+  session: Record<string, unknown>,
+  turnId = 'om_turn_cross',
+  botConfig: Record<string, unknown> = {},
+  extraEnv: NodeJS.ProcessEnv = {},
+) {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-cross-route-gate-'));
+  const dataDir = join(root, 'data');
+  try {
+    mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+    writeFileSync(
+      join(dataDir, '.botmux-cli-pids', String(process.pid)),
+      JSON.stringify({ sessionId: 'sid_capture', turnId }),
+    );
+    writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+      larkAppId: 'cli_test',
+      larkAppSecret: 'test-secret',
+      cliId: 'codex',
+      replyCardMode: 'legacy',
+      ...botConfig,
+    }]));
+    seedPersistedSessionRows(dataDir, 'cli_test', {
+      sid_capture: {
+        sessionId: 'sid_capture',
+        status: 'active',
+        cliId: 'codex',
+        larkAppId: 'cli_test',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        scope: 'thread',
+        chatType: 'group',
+        workingDir: root,
+        ...session,
+      },
+    });
+    const result = spawnSyncTsScript(replyCaptureFixture, ['send', ...args], {
+      cwd: join(__dirname, '..'),
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTS_CONFIG: join(root, 'bots.json'),
+        BOTMUX_SESSION_ID: 'sid_capture',
+        BOTMUX_TURN_ID: turnId,
+        BOTMUX_LARK_APP_ID: 'cli_test',
+        ...extraEnv,
+      },
+    });
+    const stdoutLines = String(result.stdout).split('\n').filter(Boolean);
+    const requests = stdoutLines
+      .filter(line => line.startsWith('CAPTURE_REPLY='))
+      .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+    const receiptLine = stdoutLines.find(line => line.startsWith('{'));
+    const receipt = receiptLine ? JSON.parse(receiptLine) as Record<string, unknown> : undefined;
+    return {
+      status: result.status,
+      stderr: String(result.stderr),
+      requests,
+      receipt,
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe('cross-thread / cross-chat route decision hard-gate', () => {
+  const sameChatOrigin = {
+    sourceChatId: 'oc_test',
+    followedChatId: 'oc_test',
+    followedRootMessageId: 'om_followed_report',
+  };
+  const crossChatOrigin = {
+    sourceChatId: 'oc_test',
+    followedChatId: 'oc_external_group',
+    followedRootMessageId: 'om_external_topic',
+  };
+
+  const sessionWithOrigin = (origin: typeof sameChatOrigin) => ({
+    ownerOpenId: 'ou_owner',
+    turnReplyContexts: {
+      om_turn_cross: {
+        target: { mode: 'thread', rootMessageId: 'om_root' },
+        crossChatOrigin: origin,
+        requesterOpenId: 'ou_requester',
+        requesterIsBot: false,
+      },
+    },
+    replyTargets: {
+      om_turn_cross: {
+        updatedAt: new Date().toISOString(),
+        crossChatOrigin: origin,
+        senderOpenId: 'ou_requester',
+        participants: [{ openId: 'ou_requester', isBot: false }],
+      },
+    },
+  });
+
+  it('refuses bare send on same-chat followed-thread turn so replies never silently leak back to the origin topic', () => {
+    const res = runCapturedSend(
+      ['--response-kind', 'final', '--no-mention', '上线时间梳理完毕'],
+      sessionWithOrigin(sameChatOrigin),
+    );
+    expect(res.status).toBe(2);
+    expect(res.requests).toEqual([]);
+    expect(res.stderr).toContain('--reply-origin');
+    expect(res.stderr).toContain('--into om_followed_report');
+    expect(res.stderr).toContain('--to-session');
+  }, 40_000);
+
+  it('routes --reply-origin into the same-chat followed topic with default requester mention and destination receipt', () => {
+    const res = runCapturedSend(
+      ['--reply-origin', '--response-kind', 'final', '上线时间梳理完毕'],
+      sessionWithOrigin(sameChatOrigin),
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests).toHaveLength(1);
+    expect(res.requests[0].path).toContain('/messages/om_followed_report/reply');
+    expect(res.requests[0].body.content).toContain('<at id=ou_requester></at>');
+    expect(res.stderr).toContain('发往来源话题 om_followed_report');
+    expect(res.receipt).toMatchObject({
+      success: true,
+      targetChatId: 'oc_test',
+      targetRootMessageId: 'om_followed_report',
+    });
+  }, 40_000);
+
+  it('routes --to-session back to the origin session topic when explicitly requested', () => {
+    const res = runCapturedSend(
+      ['--to-session', '--response-kind', 'final', '--no-mention', '同步到原定时任务话题'],
+      sessionWithOrigin(sameChatOrigin),
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests).toHaveLength(1);
+    expect(res.requests[0].path).toContain('/messages/om_root/reply');
+    expect(res.stderr).toContain('发往原会话话题 om_root');
+    expect(res.receipt).toMatchObject({
+      success: true,
+      targetChatId: 'oc_test',
+      targetRootMessageId: 'om_root',
+    });
+  }, 40_000);
+
+  it('blocks bare send on cross-chat follow-up and delivers --reply-origin to the followed chat topic', () => {
+    const blocked = runCapturedSend(
+      ['--response-kind', 'final', '--no-mention', '跨群结果'],
+      sessionWithOrigin(crossChatOrigin),
+    );
+    expect(blocked.status).toBe(2);
+    expect(blocked.requests).toEqual([]);
+    expect(blocked.stderr).toContain('--chat-id oc_external_group --into om_external_topic');
+
+    const sent = runCapturedSend(
+      ['--reply-origin', '--response-kind', 'final', '跨群结果'],
+      sessionWithOrigin(crossChatOrigin),
+      'om_turn_cross',
+      { replyFooterEnabled: false },
+    );
+    expect(sent.status, sent.stderr).toBe(0);
+    expect(sent.requests).toHaveLength(1);
+    expect(sent.requests[0].path).toContain('/messages/om_external_topic/reply');
+    expect(sent.requests[0].body.content).toContain('<at id=ou_requester></at>');
+    expect(sent.receipt).toMatchObject({
+      success: true,
+      targetChatId: 'oc_external_group',
+      targetRootMessageId: 'om_external_topic',
+    });
+  }, 40_000);
+
+  it('allows --reply-origin --response-kind final even when final feedback policy is enabled on the bot', () => {
+    const res = runCapturedSend(
+      ['--reply-origin', '--response-kind', 'final', '带反馈策略也能发回来源话题'],
+      sessionWithOrigin(sameChatOrigin),
+      'om_turn_cross',
+      { feedback: { enabled: true, audience: 'requester' }, replyFooterEnabled: false },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.requests).toHaveLength(1);
+    expect(res.requests[0].path).toContain('/messages/om_followed_report/reply');
+
+    // Ordinary non-followed `--into` + `--response-kind final` with feedback stays refused.
+    const ordinaryDetour = runCapturedSend(
+      ['--into', 'om_unrelated_topic', '--response-kind', 'final', '--no-mention', '绕道话题'],
+      {},
+      'om_ordinary_turn',
+      { feedback: { enabled: true, audience: 'everyone' } },
+    );
+    expect(ordinaryDetour.status).toBe(2);
+    expect(ordinaryDetour.requests).toEqual([]);
+  }, 40_000);
+
+  it('rejects --reply-origin on normal turns and honors BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false kill-switch', () => {
+    const misused = runCapturedSend(
+      ['--reply-origin', '--no-mention', '普通回合误用'],
+      {},
+      'om_ordinary_turn',
+    );
+    expect(misused.status).toBe(2);
+    expect(misused.requests).toEqual([]);
+
+    const bypassed = runCapturedSend(
+      ['--no-mention', '兼容旧默认行为'],
+      sessionWithOrigin(sameChatOrigin),
+      'om_turn_cross',
+      {},
+      { BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION: 'false' },
+    );
+    expect(bypassed.status, bypassed.stderr).toBe(0);
+    expect(bypassed.requests).toHaveLength(1);
+    expect(bypassed.requests[0].path).toContain('/messages/om_root/reply');
+  }, 40_000);
+
+  it('wires --reply-origin and --to-session through send-invocation, sandbox relay allowlist, and strict env policy', () => {
+    const parsed = parseSendInvocation(['--reply-origin', '--no-mention', 'hi']);
+    expect(parsed.arityErrors).toEqual([]);
+    expect(parsed.flags['--reply-origin']).toEqual([]);
+
+    const badInline = parseSendInvocation(['--reply-origin=1', '--no-mention', 'hi']);
+    expect(badInline.arityErrors).toHaveLength(1);
+
+    // --to-session is safe even without routing enabled; --reply-origin requires allowRouting.
+    expect(validateRelayRequest(
+      { contentFile: 'a.content', flags: ['--to-session', '--no-mention'] },
+      { allowRouting: false },
+    ).ok).toBe(true);
+    expect(validateRelayRequest(
+      { contentFile: 'a.content', flags: ['--reply-origin', '--no-mention'] },
+      { allowRouting: false },
+    ).ok).toBe(false);
+    expect(validateRelayRequest(
+      { contentFile: 'a.content', flags: ['--reply-origin', '--no-mention'] },
+      { allowRouting: true },
+    ).ok).toBe(true);
+    expect(validateRelayRequest(
+      { contentFile: 'a.content', flags: ['--reply-origin', '--reply-origin'] },
+      { allowRouting: true },
+    ).ok).toBe(false);
+
+    const env = buildBotWorkerEnv(
+      { BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION: 'false', UNRELATED: '1' },
+      { mode: 'strict' },
+    );
+    expect(env.BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION).toBe('false');
+    expect(env.UNRELATED).toBeUndefined();
+  });
+});

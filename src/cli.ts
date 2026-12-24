@@ -10052,6 +10052,8 @@ const SEND_HELP_BODY = [
   '       --top-level                     发顶层消息（不回复进当前话题）',
   '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
   '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
+  '       --reply-origin                  跨话题/跨群回源回合：回复回本轮来源话题（免手写 --chat-id/--into）',
+  '       --to-session                    跨话题/跨群回源回合：显式确认发回原会话自身',
   '       --follow-thread-at              跨群默认开启；同群发新顶层/其他话题时显式传此项，追踪其话题内 @本bot 回复回源会话',
   '       --no-follow-thread              关闭本次发送话题内的 @本bot 回复追踪回源会话',
   '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
@@ -12909,6 +12911,7 @@ import {
   shouldSuppressImplicitReplyTarget,
   shouldDropAfterTheFactTopicQuote,
   validateMentionDecision,
+  validateCrossThreadRouteDecision,
   classifyMentionIdentifiers,
   outsidersForMembership,
   mentionBackAmbiguity,
@@ -12983,7 +12986,7 @@ async function relaySend(
   // (device credential isolation, file sandbox OFF) keeps refusing them so a
   // bot without the file sandbox behaves exactly as before — its host watcher
   // rejects them as well, this is only the readable early error.
-  const routingFlags = ['--chat-id', '--into', '--top-level']
+  const routingFlags = ['--chat-id', '--into', '--top-level', '--reply-origin']
     .filter(flag => rest.some(token => token === flag || token.startsWith(`${flag}=`)));
   if (routingFlags.length > 0 && process.env.BOTMUX_SEND_RELAY_SCOPE === 'send') {
     console.error(JSON.stringify({
@@ -13139,7 +13142,7 @@ async function relaySend(
   // identity and the routing wish (must match the watcher's allowlist); path
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
-  const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
+  const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--reply-origin', '--to-session', '--follow-thread-at', '--no-follow-thread']);
   const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
@@ -14603,11 +14606,13 @@ async function cmdSend(
   // chat (e.g. a public release-notes group) while keeping its own thread
   // for streaming-card / progress UI.
   const sendTopLevel = rest.includes('--top-level');
-  const overrideChatId = argValue(rest, '--chat-id');
+  let overrideChatId = argValue(rest, '--chat-id');
   // --into <话题根id>: reply this send into a specific topic (a sub-bot's topic,
   // another thread, etc.) instead of the session's own location. Wins over the
   // auto/scope default; `dispatch` opens topics, `send --into` posts into them.
-  const sendInto = argValue(rest, '--into');
+  let sendInto = argValue(rest, '--into');
+  const replyOrigin = rest.includes('--reply-origin');
+  const toSession = rest.includes('--to-session');
   const followThreadAt = rest.includes('--follow-thread-at');
   const noFollowThread = rest.includes('--no-follow-thread');
   if (followThreadAt && noFollowThread) {
@@ -14817,7 +14822,7 @@ async function cmdSend(
     throw new Error('secretary_public_request_mismatch');
   }
   const secretaryRedirect = originSessionId !== sid || s.chatId !== originSession?.chatId || s.chatType !== 'p2p'
-    || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
+    || overrideChatId || sendInto || replyOrigin || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
   // 个人助理模式保持会话隔离、不启用秘书共用会话：绑定私聊里的原有跨群 send
   // 必须照旧放行，不能套用「秘书主会话禁止改投」。
   const secretaryAppIdForGuard = originSession?.larkAppId ?? s.larkAppId;
@@ -14850,7 +14855,7 @@ async function cmdSend(
   const privateOrigin = originSession?.chatType === 'p2p' && originSession.larkAppId
     ? privateIntakes.find(originSession.larkAppId, originSession.chatId, originSession.rootMessageId) : undefined;
   if ((privateOrigin && originSession?.sessionId !== s.sessionId)
-    || (privateOncallIntake && (sendInto || overrideChatId || explicitQuote || sendTopLevel))) {
+    || (privateOncallIntake && (sendInto || overrideChatId || explicitQuote || sendTopLevel || replyOrigin))) {
     console.error('仅私聊处理的 Oncall 咨询只能在对应的私聊话题里回复。');
     process.exit(2);
   }
@@ -14884,7 +14889,7 @@ async function cmdSend(
   const dutyPublish = dutyTurn && hasDutyPublishPermission(originTurnId)
     && originSession?.status === 'active' && originSessionId === sid
     && !privateReplyEnabled(s, currentTurnId) && responseKind === 'auxiliary'
-    && !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined && explicitReplyTo === undefined
+    && !sendTopLevel && !overrideChatId && !sendInto && !replyOrigin && explicitQuote === undefined && explicitReplyTo === undefined
     && !asVoice && !isSlashSend && !customCardRequested && !preview && !diff.requested
     && !attention.requested && !urgent.requested && mentionArgs.length === 0 && !mentionBack
     && images.length === 0 && files.length === 0 && videos.length === 0;
@@ -15073,6 +15078,7 @@ async function cmdSend(
       ...(sendTopLevel ? ['--top-level'] : []),
       ...(overrideChatId ? ['--chat-id'] : []),
       ...(sendInto ? ['--into'] : []),
+      ...(replyOrigin ? ['--reply-origin'] : []),
       ...(asVoice ? ['--voice'] : []),
       ...(customCardRequested ? ['--card-file/--card-json'] : []),
       ...(files.length > 0 ? ['--files'] : []),
@@ -15136,6 +15142,61 @@ async function cmdSend(
     }
     return scheduleSelfCleanup;
   };
+
+  // Cross-thread / cross-chat followed-thread route hard-gate: resolve
+  // `--reply-origin` and reject bare sends on followed-thread turns BEFORE
+  // sandbox route authorization, reply-target selection, or any provider I/O.
+  const peekFrozenDispatchCrossChatOrigin = (() => {
+    if (originSessionId !== sid || !originTurnId) return undefined;
+    const entries = (originSession?.codexAppDispatchLedger ?? []).filter(entry =>
+      entry.turnId === originTurnId
+      && (originDispatchAttempt === undefined || entry.dispatchAttempt === originDispatchAttempt));
+    return entries.length === 1 ? entries[0].crossChatOrigin : undefined;
+  })();
+  const routeGateCrossChatOrigin = currentTurnId && originSessionId === sid
+    ? crossChatOriginForSend({
+        replyContext: s.turnReplyContexts?.[currentTurnId],
+        replyTarget: s.replyTargets?.[currentTurnId],
+        frozenTurnDispatch: peekFrozenDispatchCrossChatOrigin
+          ? { crossChatOrigin: peekFrozenDispatchCrossChatOrigin }
+          : undefined,
+      })
+    : undefined;
+  const routeGateExempt = remoteRunnerOutbound
+    || dutyTurn
+    || secretaryRequest !== undefined
+    || !!vcMeetingManagedSendOrigin
+    || privateReplyEnabled(s, currentTurnId)
+    || !!scheduledResultTargets
+    || isSilentMessageListenerSession(s)
+    || s.chatId.startsWith('doc:')
+    || !!originSession?.chatId.startsWith('doc:')
+    || originSessionId !== sid;
+  const routeDecision = validateCrossThreadRouteDecision({
+    enabled: config.send.requireCrossThreadRouteDecision,
+    crossChatOrigin: routeGateCrossChatOrigin,
+    sessionChatId: s.chatId,
+    sessionRootMessageId: s.rootMessageId,
+    sessionScope: s.scope,
+    replyOrigin,
+    toSession,
+    sendTopLevel,
+    overrideChatId,
+    sendInto,
+    explicitQuote,
+    explicitReplyTo,
+    exempt: routeGateExempt,
+  });
+  if (!routeDecision.ok) {
+    console.error(`botmux send: ${routeDecision.error}`);
+    process.exit(2);
+  }
+  if (routeDecision.resolvedRoute) {
+    if (routeDecision.resolvedRoute.overrideChatId) {
+      overrideChatId = routeDecision.resolvedRoute.overrideChatId;
+    }
+    sendInto = routeDecision.resolvedRoute.sendInto;
+  }
 
   // Prefer the exact per-turn reply anchor; the latest single slot is only a
   // compatibility fallback for sessions persisted before replyTargets.
@@ -15306,7 +15367,7 @@ async function cmdSend(
       console.error('botmux send refused: --remote-runner-outbound requires --response-kind progress|auxiliary|final');
       process.exit(2);
     }
-    if (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined || noQuote
+    if (sendTopLevel || overrideChatId || sendInto || replyOrigin || explicitQuote !== undefined || noQuote
       || customCardRequested || asVoice || isSlashSend || asChoice || replyLayout
       || files.length > 0 || videos.length > 0 || videoCovers.length > 0
       || mentionDecisionCount !== 1
@@ -17598,6 +17659,13 @@ async function cmdSend(
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
+  // Replying back into a followed cross-thread / cross-chat origin topic is a
+  // legitimate final delivery for that turn. Feedback controls belong to the
+  // origin session's chat, so omit them instead of refusing `--response-kind final`.
+  if (feedbackPolicy && effectiveResponseKind === 'final' && replyingToFollowedThread
+    && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
+    feedbackPolicy = undefined;
+  }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
@@ -19585,7 +19653,12 @@ async function cmdSend(
       : '未@任何人')
       // 调用方常只看输出末尾几行：被话题规则去掉的 @ 要在这一行和 JSON 里都能看到。
       + (topicMentions.dropped.length ? ` ｜ 已去掉 ${topicMentions.dropped.length} 个真人 @（见 droppedMentions）` : '');
-    console.error(`✓ 已发送 ${messageId} ｜ ${primaryQuotedId ? `引用 ${primaryQuotedId}` : '未引用'} ｜ ${atSummary}`);
+    const targetRouteSummary = replyingToFollowedThread
+      ? ` ｜ 发往来源话题 ${sendTarget.mode === 'plain' ? targetChatId : sendTarget.rootMessageId}`
+      : currentTurnCrossChatOrigin && sendingToOriginSessionChat
+        ? ` ｜ 发往原会话${sendTarget.mode === 'plain' ? `群 ${targetChatId}` : `话题 ${sendTarget.rootMessageId}`}`
+        : '';
+    console.error(`✓ 已发送 ${messageId} ｜ ${primaryQuotedId ? `引用 ${primaryQuotedId}` : '未引用'} ｜ ${atSummary}${targetRouteSummary}`);
     // Sentinel guidance is surfaced HERE — in the send-success output the model
     // reads back — rather than only in the injected system prompt. A model only
     // gets completion guidance only after a final has actually been sent, so a
@@ -19686,6 +19759,14 @@ async function cmdSend(
       success: true,
       messageId,
       sessionId: sid,
+      targetChatId,
+      ...(publicOrigin?.topicId
+        ? { targetRootMessageId: publicOrigin.topicId }
+        : deferredTopicRootMessageIdForOutput
+          ? { targetRootMessageId: deferredTopicRootMessageIdForOutput }
+          : sendTarget.mode !== 'plain'
+            ? { targetRootMessageId: sendTarget.rootMessageId }
+            : {}),
       quotedMessageId: primaryQuotedId,
       mentioned: mentions.map(m => ({ open_id: m.open_id, name: m.name })),
       ...(droppedNotice ? { droppedMentions: { ids: topicMentions.dropped, reason: droppedNotice } } : {}),
