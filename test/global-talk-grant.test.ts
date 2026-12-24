@@ -426,6 +426,60 @@ describe('MemberAccessSection global talk grant workflow', () => {
       .find((c: any) => c.props.value === 'ou_u2');
     expect(bobCheckbox.props.checked).toBe(true);
   });
+
+  it('P2 slow global retry from Bot A cannot write back after switching to Bot B', async () => {
+    let resolveA: (value: unknown) => void = () => {};
+    const aPending = new Promise<unknown>(resolve => { resolveA = resolve; });
+    let aGlobalCalls = 0;
+
+    globalThis.fetch = vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target.includes('/members-display')) return jsonResponse(200, { members: MEMBERS });
+      if (target.includes('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+      if (target.includes('/grants/chat')) return jsonResponse(200, { ok: true, subjects: [] });
+      if (target.includes('/grants/global')) {
+        if (target.includes('/cli_b/')) return jsonResponse(200, { ok: true, items: [] });
+        aGlobalCalls += 1;
+        if (aGlobalCalls === 1) return jsonResponse(500, { ok: false, error: 'down' });
+        // 重试响应保持 pending，直到测试切换 Bot 后才放行。
+        await aPending;
+        return jsonResponse(200, { ok: true, items: [{ openId: 'ou_u1' }] });
+      }
+      return jsonResponse(404, { ok: false });
+    }) as any;
+
+    const chatA: GroupChat = { chatId: 'oc_a', memberBots: [{ larkAppId: 'cli_a', botName: 'A', inChat: true }] };
+    const botsA: GroupMemberBot[] = [{ larkAppId: 'cli_a', botName: 'A', inChat: true }];
+    const chatB: GroupChat = { chatId: 'oc_b', memberBots: [{ larkAppId: 'cli_b', botName: 'B', inChat: true }] };
+    const botsB: GroupMemberBot[] = [{ larkAppId: 'cli_b', botName: 'B', inChat: true }];
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(MemberAccessSection, { chat: chatA, members: botsA, tr }));
+    });
+    await settle();
+    expect(renderer.root.findAllByProps({ 'data-global-load-error': true })).toHaveLength(1);
+
+    // 发起 A 的慢重试。
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'global-retry' }).props.onClick();
+    });
+    await settle(3);
+
+    // 切换到 Bot B 并等其加载完成。
+    act(() => {
+      renderer.update(React.createElement(MemberAccessSection, { chat: chatB, members: botsB, tr }));
+    });
+    await settle(8);
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' })
+      .findAllByProps({ 'data-action': 'row-revoke-global' })).toHaveLength(0);
+
+    // A 的慢响应此时才返回；必须被代际防护丢弃，不能把 A 的 open_id 写到 B。
+    await act(async () => { resolveA(null); });
+    await settle(10);
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' })
+      .findAllByProps({ 'data-action': 'row-revoke-global' })).toHaveLength(0);
+  });
 });
 
 describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {

@@ -46,6 +46,9 @@ export function MemberAccessSection(props: {
   // 挂载即加载：群管理抽屉在「成员权限」页签首次打开时才挂载本组件，
   // 所以打开抽屉本身不会打 members-display / 黑名单 / readback 请求。
   const seqRef = useRef(0);
+  // global GET 的独立请求代际：手动重试 / partial 刷新与主加载共用，appId 切换或
+  // 卸载时递增，使旧 Bot 的慢响应不能回写到当前 Bot（app-scoped 身份边界）。
+  const globalSeqRef = useRef(0);
 
   useEffect(() => {
     if (!members.some(member => member.larkAppId === appId)) {
@@ -104,12 +107,18 @@ export function MemberAccessSection(props: {
         setLoadError(true);
       }
     }
-    return () => { seqRef.current++; };
+    return () => {
+      seqRef.current++;
+      globalSeqRef.current++;
+    };
   }, [appId, chat.chatId, loadAttempt]);
 
   async function retryGlobalGrants(): Promise<void> {
     if (!appId) return;
+    const generation = ++globalSeqRef.current;
     const result = await loadGlobalGranted(appId);
+    // 仅接受最新一代请求：期间发生了更新的重试、appId 切换或卸载都丢弃本响应。
+    if (generation !== globalSeqRef.current) return;
     if (result.ok) {
       setGlobalGranted(result.ids);
       setGlobalLoadError(null);
