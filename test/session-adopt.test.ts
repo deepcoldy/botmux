@@ -795,7 +795,7 @@ describe('Adopt card actions', () => {
   });
 
   describe('codex-app thread select', () => {
-    it.each(['before click', 'during lookup'])('rejects a named picker after a newer Codex App adoption (%s)', async timing => {
+    it.each(['before click', 'during lookup', 'waiting for the mutation gate'])('rejects a named picker after a newer Codex App adoption (%s)', async timing => {
       vi.mocked(getBot).mockReturnValue({
         config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex-app' },
         resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
@@ -819,7 +819,33 @@ describe('Adopt card actions', () => {
         return [old];
       });
 
-      await handleCardAction(event, deps, APP_ID);
+      if (timing === 'waiting for the mutation gate') {
+        const gate = await import('../src/core/bot-turn-mutation-gate.js');
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let entered!: () => void;
+        const ready = new Promise<void>(resolve => { entered = resolve; });
+        const peer = gate.withBotTurnMutation(APP_ID, async () => {
+          entered();
+          await held;
+          await adoptNewer();
+        });
+        await ready;
+
+        // Observe the real gate so the peer switches only after the card's post-list check.
+        const queued = vi.spyOn(gate, 'withBotTurnMutation');
+        const click = handleCardAction(event, deps, APP_ID);
+        try {
+          await vi.waitFor(() => expect(queued).toHaveBeenCalledWith(APP_ID, expect.any(Function)));
+          expect(listCodexAppThreads).toHaveBeenCalledTimes(1);
+        } finally {
+          queued.mockRestore();
+          release();
+          await Promise.all([peer, click]);
+        }
+      } else {
+        await handleCardAction(event, deps, APP_ID);
+      }
       await flush();
       expect(ds.session.cliSessionId).toBe('newer-thread');
       expect(forkWorker).toHaveBeenCalledTimes(1);
