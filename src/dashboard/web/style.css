@@ -33778,11 +33778,15 @@ body:has(.workbench-route-host) { min-width: 0; }
   }
   .agent-workbench-page .wb-session-row-actions > *,
   .agent-workbench-dock .wb-session-row-actions > * {
-    flex: 1;
-    width: 52px;
+    /* 中文两字标签恰好落在 52px 格内；英文等长标签（如 Terminal）比两个汉字宽，
+       固定 52px + padding 0 会让文字溢出并和相邻按钮相撞。格宽随内容增长，
+       52px 仍是下限，指尖目标不缩小。 */
+    flex: 0 0 auto;
+    width: auto;
     min-width: 52px;
     height: 56px;
-    padding: 0;
+    padding: 0 8px;
+    white-space: nowrap;
     border-radius: 0;
     font-size: 12px;
   }
