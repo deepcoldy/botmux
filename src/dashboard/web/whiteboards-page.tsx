@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { LoadingState, OverflowText } from './dashboard-components.js';
+import { copyText } from './clipboard.js';
+import { DropdownMenu, LoadingState, OverflowText } from './dashboard-components.js';
+import { previewMarkdownHtml } from './preview-markdown.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { toast } from './toast.js';
 
-interface WhiteboardRow {
+export interface WhiteboardRow {
   id: string;
   title: string;
   scope: string;
@@ -17,37 +19,80 @@ interface WhiteboardRow {
   logCount: number;
 }
 
+export interface WhiteboardFilterOptions {
+  query?: string;
+  scope?: string;
+  group?: string;
+}
+
+export type WhiteboardTranslator = (key: string, params?: Record<string, string | number>) => string;
+type BoardViewMode = 'preview' | 'raw';
+
 interface GroupRow { chatId?: string; name?: string }
 interface SelectedBoard { id: string; content: string; row?: WhiteboardRow }
-
 type GroupNameMap = Map<string, string>;
 
-function rel(ts: string): string {
+const FILTER_ALL = '__all__';
+const LOCAL_GROUP_KEY = '__local__';
+
+export function formatWhiteboardRelTime(ts: string, tr: WhiteboardTranslator, now = Date.now()): string {
   const t = Date.parse(ts);
   if (!t) return ts || '-';
-  const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
-  if (sec < 60) return `${sec}s ago`;
+  const sec = Math.max(0, Math.floor((now - t) / 1000));
+  if (sec < 60) return tr('whiteboard.relSeconds', { count: sec });
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
+  if (min < 60) return tr('whiteboard.relMinutes', { count: min });
   const h = Math.floor(min / 60);
-  if (h < 24) return `${h}h ago`;
-  return `${Math.floor(h / 24)}d ago`;
+  if (h < 24) return tr('whiteboard.relHours', { count: h });
+  return tr('whiteboard.relDays', { count: Math.floor(h / 24) });
 }
 
-function groupKey(r: WhiteboardRow): string {
-  return r.chatId?.trim() || '__local__';
+export function whiteboardGroupKey(r: Pick<WhiteboardRow, 'chatId'>): string {
+  return r.chatId?.trim() || LOCAL_GROUP_KEY;
 }
 
-function groupLabel(chatId: string, names: GroupNameMap): string {
-  if (chatId === '__local__') return '未绑定群 / 本地白板';
+export function whiteboardGroupLabel(chatId: string, names: GroupNameMap, localLabel: string): string {
+  if (chatId === LOCAL_GROUP_KEY) return localLabel;
   const name = names.get(chatId);
   return name && name !== chatId ? `${name} (${chatId})` : chatId;
 }
 
-function groupedRows(rows: WhiteboardRow[], names: GroupNameMap): Array<{ chatId: string; label: string; rows: WhiteboardRow[] }> {
+export function filterWhiteboards(
+  rows: readonly WhiteboardRow[],
+  names: GroupNameMap,
+  filters: WhiteboardFilterOptions,
+  localLabel: string,
+): WhiteboardRow[] {
+  const query = (filters.query ?? '').trim().toLowerCase();
+  const scope = filters.scope && filters.scope !== FILTER_ALL ? filters.scope : '';
+  const group = filters.group && filters.group !== FILTER_ALL ? filters.group : '';
+  return rows.filter(row => {
+    if (scope && row.scope !== scope) return false;
+    const gKey = whiteboardGroupKey(row);
+    if (group && gKey !== group) return false;
+    if (!query) return true;
+    const gLabel = whiteboardGroupLabel(gKey, names, localLabel);
+    const haystack = [
+      row.title,
+      row.id,
+      row.scope,
+      row.workingDir,
+      row.chatId,
+      row.preview,
+      gLabel,
+    ].filter(Boolean).join('\n').toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+function groupedRows(
+  rows: readonly WhiteboardRow[],
+  names: GroupNameMap,
+  localLabel: string,
+): Array<{ chatId: string; label: string; rows: WhiteboardRow[] }> {
   const map = new Map<string, WhiteboardRow[]>();
   for (const r of rows) {
-    const key = groupKey(r);
+    const key = whiteboardGroupKey(r);
     const list = map.get(key) ?? [];
     list.push(r);
     map.set(key, list);
@@ -55,7 +100,7 @@ function groupedRows(rows: WhiteboardRow[], names: GroupNameMap): Array<{ chatId
   return [...map.entries()]
     .map(([chatId, list]) => ({
       chatId,
-      label: groupLabel(chatId, names),
+      label: whiteboardGroupLabel(chatId, names, localLabel),
       rows: [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     }))
     .sort((a, b) => a.label.localeCompare(b.label));
@@ -88,9 +133,10 @@ async function loadGroupNames(res: Response | null): Promise<GroupNameMap> {
 function BoardItem(props: {
   row: WhiteboardRow;
   active: boolean;
+  tr: WhiteboardTranslator;
   onSelect(id: string): void;
 }) {
-  const r = props.row;
+  const { row: r, tr } = props;
   const title = r.title || r.id;
   return (
     <a
@@ -112,9 +158,9 @@ function BoardItem(props: {
       </div>
       <div className="wb-item-foot">
         <div className="wb-item-meta">
-          <span>{rel(r.updatedAt)}</span>
+          <span>{formatWhiteboardRelTime(r.updatedAt, tr)}</span>
           <span>·</span>
-          <span>log {r.logCount}</span>
+          <span>{tr('whiteboard.logCount', { count: r.logCount })}</span>
         </div>
         <span className="wb-scope" title={r.scope}>{r.scope}</span>
       </div>
@@ -135,42 +181,104 @@ function MetaCard(props: { label: string; value: string }) {
 function Detail(props: {
   selected?: SelectedBoard;
   groupNames: GroupNameMap;
+  viewMode: BoardViewMode;
+  tr: WhiteboardTranslator;
+  onViewMode(mode: BoardViewMode): void;
   onDelete(): void;
 }) {
-  const selected = props.selected;
-  if (!selected) return <p className="empty">选择左侧白板查看 meta 和 board.md。</p>;
+  const { selected, tr, viewMode } = props;
+  const renderedHtml = useMemo(
+    () => (selected?.content ? previewMarkdownHtml(selected.content) : ''),
+    [selected?.content],
+  );
+
+  if (!selected) return <p className="empty">{tr('whiteboard.selectPrompt')}</p>;
 
   const selectedRow = selected.row;
-  const selectedChat = selectedRow?.chatId ? groupLabel(selectedRow.chatId, props.groupNames) : '未绑定群 / 本地白板';
+  const localLabel = tr('whiteboard.localGroup');
+  const selectedChat = selectedRow?.chatId
+    ? whiteboardGroupLabel(selectedRow.chatId, props.groupNames, localLabel)
+    : localLabel;
   const selectedTitle = selectedRow?.title || selected.id;
+  const hasContent = selected.content.length > 0;
+
+  async function handleCopy(anchor: HTMLButtonElement): Promise<void> {
+    if (!selected?.content) return;
+    const ok = await copyText(selected.content, tr('whiteboard.copyPrompt'), anchor);
+    toast(tr(ok ? 'whiteboard.copySuccess' : 'whiteboard.copyFailed'), { kind: ok ? 'success' : 'error' });
+  }
+
   return (
     <>
       <div className="wb-detail-head">
         <div className="wb-detail-title">
-          <p className="eyebrow">WHITEBOARD</p>
+          <p className="eyebrow">{tr('whiteboard.eyebrow')}</p>
           <h2 title={selectedTitle}>{selectedTitle}</h2>
           <code title={selected.id}>{selected.id}</code>
         </div>
-        <button type="button" className="danger" data-delete-whiteboard onClick={props.onDelete}>删除白板</button>
+        <button type="button" className="danger" data-delete-whiteboard onClick={props.onDelete}>
+          {tr('whiteboard.delete')}
+        </button>
       </div>
       <div className="wb-meta-grid">
-        <MetaCard label="所属群" value={selectedChat} />
-        <MetaCard label="范围" value={selectedRow?.scope ?? '-'} />
-        <MetaCard label="最近更新" value={selectedRow?.updatedAt ? rel(selectedRow.updatedAt) : '-'} />
-        <MetaCard label="来源目录" value={selectedRow?.workingDir ?? '-'} />
+        <MetaCard label={tr('whiteboard.metaGroup')} value={selectedChat} />
+        <MetaCard label={tr('whiteboard.metaScope')} value={selectedRow?.scope ?? '-'} />
+        <MetaCard
+          label={tr('whiteboard.metaUpdated')}
+          value={selectedRow?.updatedAt ? formatWhiteboardRelTime(selectedRow.updatedAt, tr) : '-'}
+        />
+        <MetaCard label={tr('whiteboard.metaWorkingDir')} value={selectedRow?.workingDir ?? '-'} />
       </div>
       <details className="wb-admin-info">
-        <summary>管理信息 / 文件路径</summary>
+        <summary>{tr('whiteboard.adminInfo')}</summary>
         <code>{selectedRow?.path ?? ''}</code>
       </details>
       <section className="wb-board-panel">
         <div className="wb-board-panel-head">
           <strong>board.md</strong>
-          <span>只读预览</span>
+          <div className="wb-board-panel-actions">
+            <div className="wb-view-toggle" role="group" aria-label={tr('whiteboard.viewModeAria')}>
+              <button
+                type="button"
+                className={viewMode === 'preview' ? 'active' : undefined}
+                aria-pressed={viewMode === 'preview'}
+                data-wb-view="preview"
+                onClick={() => props.onViewMode('preview')}
+              >
+                {tr('whiteboard.viewPreview')}
+              </button>
+              <button
+                type="button"
+                className={viewMode === 'raw' ? 'active' : undefined}
+                aria-pressed={viewMode === 'raw'}
+                data-wb-view="raw"
+                onClick={() => props.onViewMode('raw')}
+              >
+                {tr('whiteboard.viewRaw')}
+              </button>
+            </div>
+            <button
+              type="button"
+              className="wb-copy-btn"
+              data-wb-copy
+              disabled={!hasContent}
+              onClick={ev => { void handleCopy(ev.currentTarget); }}
+            >
+              {tr('whiteboard.copyMarkdown')}
+            </button>
+          </div>
         </div>
-        <pre>
-          {selected.content || '（暂无内容）'}
-        </pre>
+        {!hasContent ? (
+          <pre className="wb-board-raw wb-board-empty">{tr('whiteboard.emptyContent')}</pre>
+        ) : viewMode === 'preview' ? (
+          <div
+            className="wb-markdown-body"
+            data-wb-markdown-preview
+            dangerouslySetInnerHTML={{ __html: renderedHtml }}
+          />
+        ) : (
+          <pre className="wb-board-raw" data-wb-markdown-raw>{selected.content}</pre>
+        )}
       </section>
     </>
   );
@@ -179,9 +287,11 @@ function Detail(props: {
 function DeleteModal(props: {
   selected: SelectedBoard;
   deleting: boolean;
+  tr: WhiteboardTranslator;
   onCancel(): void;
   onConfirm(): void;
 }) {
+  const { tr } = props;
   const title = props.selected.row?.title || props.selected.id;
   return (
     <div
@@ -193,16 +303,16 @@ function DeleteModal(props: {
         <div className="wb-delete-body">
           <div className="wb-delete-mark" aria-hidden="true">!</div>
           <div>
-            <h3 id="wb-delete-title">删除白板？</h3>
-            <p>
-              将删除 <strong>{title}</strong>（<code>{props.selected.id}</code>）的 board、log、meta，并清理默认绑定和会话引用。此操作不可恢复。
-            </p>
+            <h3 id="wb-delete-title">{tr('whiteboard.deleteTitle')}</h3>
+            <p>{tr('whiteboard.deleteConfirm', { title, id: props.selected.id })}</p>
           </div>
         </div>
         <div className="actions wb-delete-actions">
-          <button type="button" data-delete-cancel onClick={props.onCancel} disabled={props.deleting}>取消</button>
+          <button type="button" data-delete-cancel onClick={props.onCancel} disabled={props.deleting}>
+            {tr('whiteboard.deleteCancel')}
+          </button>
           <button type="button" className="danger" data-delete-confirm onClick={props.onConfirm} disabled={props.deleting}>
-            {props.deleting ? '删除中...' : '确认删除'}
+            {props.deleting ? tr('whiteboard.deleting') : tr('whiteboard.deleteConfirmBtn')}
           </button>
         </div>
       </div>
@@ -210,8 +320,10 @@ function DeleteModal(props: {
   );
 }
 
-function WhiteboardsPage() {
+export function WhiteboardsPage() {
   const tr = useT();
+  // tr 是模块级稳定函数，切换语言后引用不变；memo 必须显式依赖 locale 才会重算文案。
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const selectionSeqRef = useRef(0);
   const [enabled, setEnabled] = useState(false);
@@ -223,8 +335,49 @@ function WhiteboardsPage() {
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SelectedBoard | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [scopeFilter, setScopeFilter] = useState(FILTER_ALL);
+  const [groupFilter, setGroupFilter] = useState(FILTER_ALL);
+  const [viewMode, setViewMode] = useState<BoardViewMode>('preview');
 
-  const groups = useMemo(() => groupedRows(rows, groupNames), [rows, groupNames]);
+  const localGroupLabel = tr('whiteboard.localGroup');
+
+  const scopeOptions = useMemo(() => {
+    const scopes = [...new Set(rows.map(r => r.scope).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    return [
+      { value: FILTER_ALL, label: tr('whiteboard.allScopes') },
+      ...scopes.map(scope => ({ value: scope, label: scope })),
+    ];
+  }, [rows, tr, locale]);
+
+  const groupOptions = useMemo(() => {
+    const keys = [...new Set(rows.map(whiteboardGroupKey))];
+    const labeled = keys
+      .map(key => ({ value: key, label: whiteboardGroupLabel(key, groupNames, localGroupLabel) }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    return [
+      { value: FILTER_ALL, label: tr('whiteboard.allGroups') },
+      ...labeled,
+    ];
+  }, [rows, groupNames, localGroupLabel, tr]);
+
+  const filteredRows = useMemo(
+    () => filterWhiteboards(rows, groupNames, { query: searchQuery, scope: scopeFilter, group: groupFilter }, localGroupLabel),
+    [rows, groupNames, searchQuery, scopeFilter, groupFilter, localGroupLabel],
+  );
+
+  const groups = useMemo(
+    () => groupedRows(filteredRows, groupNames, localGroupLabel),
+    [filteredRows, groupNames, localGroupLabel],
+  );
+
+  const hasActiveFilter = searchQuery.trim().length > 0 || scopeFilter !== FILTER_ALL || groupFilter !== FILTER_ALL;
+
+  function resetFilters(): void {
+    setSearchQuery('');
+    setScopeFilter(FILTER_ALL);
+    setGroupFilter(FILTER_ALL);
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -292,13 +445,15 @@ function WhiteboardsPage() {
       }
       setDeleteTarget(null);
     } catch (err) {
-      if (mountedRef.current) toast(`删除失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+      if (mountedRef.current) {
+        toast(tr('whiteboard.deleteFailed', { error: err instanceof Error ? err.message : String(err) }), { kind: 'error' });
+      }
     } finally {
       if (mountedRef.current) setDeleting(false);
     }
   }
 
-  const disabledNotice = '白板能力当前关闭：不会自动创建/绑定白板，也不会注入到 agent prompt。历史白板仅在 dashboard 中只读可见，可在此清理。';
+  const disabledNotice = tr('whiteboard.disabledNotice');
   const heading = (showDisabledNotice = false) => (
     <div className="page-heading">
       <div>
@@ -314,11 +469,21 @@ function WhiteboardsPage() {
   );
 
   if (error) {
-    return <section className="page whiteboards-page">{heading()}<p className="hint-warn">加载白板失败：{error}</p></section>;
+    return (
+      <section className="page whiteboards-page">
+        {heading()}
+        <p className="hint-warn">{tr('whiteboard.loadFailed', { error })}</p>
+      </section>
+    );
   }
 
   if (loading) {
-    return <section className="page whiteboards-page" data-whiteboards-host>{heading()}<LoadingState label={tr('common.loading')} /></section>;
+    return (
+      <section className="page whiteboards-page" data-whiteboards-host>
+        {heading()}
+        <LoadingState label={tr('common.loading')} />
+      </section>
+    );
   }
 
   return (
@@ -327,8 +492,56 @@ function WhiteboardsPage() {
       <div className="wb-split">
         <section className="overview-block wb-list-block">
           <div className="wb-list-panel">
-            {groups.length === 0 ? (
-              <p className="empty wb-empty">暂无白板。打开能力后，每个群首次需要白板时才会创建默认白板。</p>
+            {rows.length > 0 ? (
+              <div className="wb-list-filters">
+                <input
+                  type="search"
+                  className="wb-search-input"
+                  data-wb-search
+                  value={searchQuery}
+                  placeholder={tr('whiteboard.searchPlaceholder')}
+                  aria-label={tr('whiteboard.searchAria')}
+                  onChange={ev => setSearchQuery(ev.currentTarget.value)}
+                />
+                <div className="wb-filter-row">
+                  <DropdownMenu<string>
+                    className="wb-filter-dropdown"
+                    ariaLabel={tr('whiteboard.filterScopeAria')}
+                    label={scopeOptions.find(o => o.value === scopeFilter)?.label ?? tr('whiteboard.allScopes')}
+                    value={scopeFilter}
+                    options={scopeOptions}
+                    onChange={setScopeFilter}
+                  />
+                  <DropdownMenu<string>
+                    className="wb-filter-dropdown"
+                    ariaLabel={tr('whiteboard.filterGroupAria')}
+                    label={groupOptions.find(o => o.value === groupFilter)?.label ?? tr('whiteboard.allGroups')}
+                    value={groupFilter}
+                    options={groupOptions}
+                    onChange={setGroupFilter}
+                    searchable
+                    searchPlaceholder={tr('whiteboard.searchGroupPlaceholder')}
+                  />
+                </div>
+                {hasActiveFilter ? (
+                  <div className="wb-filter-meta">
+                    <span>{tr('whiteboard.filterSummary', { shown: filteredRows.length, total: rows.length })}</span>
+                    <button type="button" className="wb-filter-reset" data-wb-reset-filters onClick={resetFilters}>
+                      {tr('whiteboard.resetFilters')}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            {rows.length === 0 ? (
+              <p className="empty wb-empty">{tr('whiteboard.emptyList')}</p>
+            ) : groups.length === 0 ? (
+              <div className="wb-empty-filtered">
+                <p className="empty wb-empty">{tr('whiteboard.filterEmpty')}</p>
+                <button type="button" className="wb-filter-reset" onClick={resetFilters}>
+                  {tr('whiteboard.resetFilters')}
+                </button>
+              </div>
             ) : groups.map(g => (
               <details className="wb-group" open key={g.chatId}>
                 <summary>
@@ -339,7 +552,13 @@ function WhiteboardsPage() {
                 </summary>
                 <div className="wb-group-items">
                   {g.rows.map(r => (
-                    <BoardItem key={r.id} row={r} active={(selection?.id ?? selected?.id) === r.id} onSelect={id => void selectBoard(id)} />
+                    <BoardItem
+                      key={r.id}
+                      row={r}
+                      active={(selection?.id ?? selected?.id) === r.id}
+                      tr={tr}
+                      onSelect={id => void selectBoard(id)}
+                    />
                   ))}
                 </div>
               </details>
@@ -353,7 +572,16 @@ function WhiteboardsPage() {
                 <p>{tr('whiteboard.detailUnreadable', { title: rows.find(row => row.id === selection.id)?.title || selection.id })}</p>
                 <button type="button" onClick={() => void selectBoard(selection.id)}>{tr('whiteboard.retryDetail')}</button>
               </div>
-            ) : <Detail selected={selected} groupNames={groupNames} onDelete={() => { if (selected) setDeleteTarget(selected); }} />}
+            ) : (
+              <Detail
+                selected={selected}
+                groupNames={groupNames}
+                viewMode={viewMode}
+                tr={tr}
+                onViewMode={setViewMode}
+                onDelete={() => { if (selected) setDeleteTarget(selected); }}
+              />
+            )}
           </div>
         </section>
       </div>
@@ -361,6 +589,7 @@ function WhiteboardsPage() {
         <DeleteModal
           selected={deleteTarget}
           deleting={deleting}
+          tr={tr}
           onCancel={() => setDeleteTarget(null)}
           onConfirm={() => void deleteBoard()}
         />
