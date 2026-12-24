@@ -350,9 +350,12 @@ function enumerateProjectCandidates(
     // Cannot enumerate project dirs -> uniqueness cannot be proven.
     return { paths: out, truncated: true };
   }
-  const dirs = entries.filter((entry) => entry.isDirectory());
-  const truncated = dirs.length > maxProjectDirs;
-  for (const entry of dirs.slice(0, maxProjectDirs)) {
+  // Include directory symlinks too: Dirent.isDirectory() is false for a symlink,
+  // and an alias discovered only via enumeration must reach the realpath/bound
+  // classification instead of being silently skipped.
+  const projectEntries = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink());
+  const truncated = projectEntries.length > maxProjectDirs;
+  for (const entry of projectEntries.slice(0, maxProjectDirs)) {
     const p = join(root, entry.name, nativeId, LOG_NAME);
     if (!seen.has(p)) { seen.add(p); out.push(p); }
   }

@@ -285,6 +285,22 @@ describe('DSH usage reader identity and location', () => {
     expect(scan.usage).toBeNull();
   });
 
+  it('includes a directory symlink discovered only by root enumeration and fails closed', () => {
+    // Kimi probe: the alias project dir is a symlink and is NOT supplied as a
+    // cwd seed. readdir Dirent.isDirectory() is false for symlinks, so it must
+    // still be enumerated and classified bound rather than skipped.
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-enumalias-')); paths.push(home);
+    writeSessionAt(home, '--real--', 'session-enumalias', sessionLog(row(1, 1, 11, 1), { id: 'session-enumalias', cwd: '/real' }));
+    symlinkSync(join(home, 'sessions', '--real--'), join(home, 'sessions', '--link--'));
+    const scan = collectDshUsageAtRoot(realpathSync(join(home, 'sessions')), 'session-enumalias', undefined, {
+      maxProjectDirs: 64, maxReadFiles: 64, maxTotalBytes: 256 * 1024 * 1024,
+    });
+    expect(scan.truncated).toBe(true);
+    expect(scan.usage).toBeNull();
+    // The public reader must likewise refuse rather than return the real copy.
+    expect(readDshUsage('session-enumalias', undefined, { DSH_HOME: home })).toBeNull();
+  });
+
   it('classifies realpath/open errno: absence is ignorable, permission denial is not', () => {
     // The inner realpath catch must only treat true absence codes as ignored;
     // EACCES/EPERM (and unknown I/O) must propagate as bound/fail-closed.
