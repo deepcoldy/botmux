@@ -62,15 +62,22 @@ function removeGlobalGrantTx(
 ): GlobalRemovalTxResult {
   const currentGlobal = tx.globalList();
   if (currentGlobal.includes(openId)) {
-    const candidate = {
+    const remainingGlobal = currentGlobal.filter(id => id !== openId);
+    // 锁内/事务提交快照（磁盘 + 授权库）：判定提交后的持久态不会 open。
+    const diskCandidate = {
       ...getBot(larkAppId).config,
       allowedUsers: entry.allowedUsers,
       allowedChatGroups: entry.allowedChatGroups,
       ownerOpenId: entry.ownerOpenId,
       p2pOpen: entry.p2pOpen,
-      globalGrants: currentGlobal.filter(id => id !== openId),
+      globalGrants: remainingGlobal,
     };
-    if (!botHasConfiguredAllowlist({ config: candidate })) {
+    // 本进程 live 快照：另一写者可能已把锚点落盘但尚未回放进内存。若只过磁盘判定，
+    // 本操作 replay 后 live 进程会短暂（甚至持续到 reload）处于空名单 open。两侧任一
+    // 会 open 都 fail-closed 拒绝；待对方内存同步后重试即可放行。
+    const liveCandidate = { ...getBot(larkAppId).config, globalGrants: remainingGlobal };
+    if (!botHasConfiguredAllowlist({ config: diskCandidate })
+      || !botHasConfiguredAllowlist({ config: liveCandidate })) {
       return { removed: false, changed: false, wouldOpenBot: true };
     }
   }

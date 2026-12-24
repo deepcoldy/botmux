@@ -58,6 +58,11 @@ export function MemberAccessSection(props: {
   // Independent generation for every global read/write+refresh operation. It
   // prevents an older bot's slow response from replacing the selected bot's rows.
   const globalSeqRef = useRef(0);
+  // Data-version for the grant/blocked slices loaded by loadAll. Any successful
+  // local write (chat grant, global grant/revoke, block/unblock) advances it so an
+  // in-flight full-retry snapshot fetched before the write cannot overwrite the
+  // newer local state (Kimi P2 review 6496302731 #3).
+  const dataVersionRef = useRef(0);
 
   useEffect(() => {
     if (!members.some(member => member.larkAppId === appId)) {
@@ -95,6 +100,10 @@ export function MemberAccessSection(props: {
     void loadAll(seq, appId);
 
     async function loadAll(seq: number, currentAppId: string): Promise<void> {
+      // 代际必须在任何 await 之前分配：否则 members/blocked 请求窗口内发起的写会先
+      // 推进 globalSeq，随后这里再自增会把较新的成功写响应误判为过期（Kimi P2 #2）。
+      const dataVersion = dataVersionRef.current;
+      const globalGeneration = ++globalSeqRef.current;
       try {
         const [memberList, blockedState] = await Promise.all([
           loadGroupMemberDisplays(currentAppId, chat.chatId),
@@ -102,15 +111,16 @@ export function MemberAccessSection(props: {
         ]);
         if (seq !== seqRef.current) return;
         setDisplays(memberList);
-        setBlocked(blockedState);
-        const globalGeneration = ++globalSeqRef.current;
+        // blocked 快照只在没有更新的写落地时才允许覆盖。
+        if (dataVersion === dataVersionRef.current) setBlocked(blockedState);
         const [active, activeGlobal] = await Promise.all([
           readbackGranted(currentAppId, chat.chatId, memberList),
           loadGlobalGranted(currentAppId),
         ]);
         if (seq !== seqRef.current) return;
-        setGranted(active);
-        if (globalGeneration === globalSeqRef.current) {
+        // granted/global 同样要过数据版本与 global 代际，防止预写快照回盖新写。
+        if (dataVersion === dataVersionRef.current && globalGeneration === globalSeqRef.current) {
+          setGranted(active);
           if (activeGlobal.status === 'ok') setGlobalGranted(activeGlobal.ids);
           setGlobalReadState(activeGlobal.status);
         }
@@ -199,6 +209,7 @@ export function MemberAccessSection(props: {
           const committed = globalGrantCommittedSubjects(body, new Set(ids));
           const subjectIds = committed.map(row => row.subjectOpenId);
           setGlobalGranted(cur => new Set([...cur, ...subjectIds]));
+          dataVersionRef.current++;
           setSelected(new Set());
           toast(tr('grantAdmin.grantGlobalOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
           return;
@@ -207,6 +218,7 @@ export function MemberAccessSection(props: {
         if (partial.length > 0) {
           const partialIds = partial.map(row => row.subjectOpenId);
           setGlobalGranted(cur => new Set([...cur, ...partialIds]));
+          dataVersionRef.current++;
           unselect(partialIds);
         }
         // Reconcile every uncertain failure in the background, not only explicit partial.
@@ -255,6 +267,7 @@ export function MemberAccessSection(props: {
       if (r.ok && body.ok) {
         const subjectIds = (body.subjects ?? []).map((s: any) => String(s.subjectOpenId));
         setGranted(cur => new Set([...cur, ...subjectIds]));
+        dataVersionRef.current++;
         setSelected(new Set());
         toast(tr('grantAdmin.grantOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
         return;
@@ -328,6 +341,7 @@ export function MemberAccessSection(props: {
           next.delete(openId);
           return next;
         });
+        dataVersionRef.current++;
         void refreshGlobalGrants(currentAppId);
         toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
       } else {
@@ -419,6 +433,7 @@ export function MemberAccessSection(props: {
     const body = await r.json().catch(() => ({}));
     if (r.ok && body.ok) {
       setBlocked({ raw: body.raw ?? [], resolved: body.resolved ?? [] });
+      dataVersionRef.current++;
       toast(block ? tr('blocked.rowBlockOk') : tr('blocked.rowUnblockOk'), { kind: 'success' });
     } else if (r.status === 409 || body.error === 'cannot_block_admin') {
       toast(tr('blocked.conflict'), { kind: 'warning' });

@@ -206,6 +206,28 @@ describe.each(['bots-json', 'sqlite'] as const)('last globalGrants anchor fail-c
     expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
   });
 
+  it('rejects when a disk-only admin anchor is not yet replayed into live memory', async () => {
+    // Kimi P2 (review 6496302731): disk is restricted by a concurrent writer's
+    // allowedUsers commit, but this process memory still has no anchor. Removing
+    // the last live global must not leave the LIVE process open.
+    setupConfig({ allowedUsers: [], globalGrants: ['ou_a'] });
+    await resetAndLoad(kind);
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+
+    // Simulate the other writer's disk commit before its memory replay.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'cli_probe', larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_admin'], globalGrants: ['ou_a'],
+    }], null, 2), 'utf-8');
+
+    const res = await grantStore.removeGlobalGrant('cli_probe', 'ou_a');
+    expect(res).toMatchObject({ ok: false, reason: 'would_open_bot' });
+    // Live gates must stay closed even though disk now carries the admin anchor.
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_a').allowed).toBe(true);
+  });
+
   it('expires a timed global grant normally when a resolved admin anchor remains', async () => {
     setupConfig({ allowedUsers: ['ou_admin'], globalGrants: [] });
     await resetAndLoad(kind);
