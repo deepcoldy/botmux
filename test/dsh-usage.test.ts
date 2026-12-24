@@ -1,9 +1,9 @@
-import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
+import { collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
 import { buildReplyCardFooter } from '../src/im/lark/md-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 
@@ -218,6 +218,40 @@ describe('DSH usage reader identity and location', () => {
     const base = mkdtempSync(join(tmpdir(), 'dsh-usage-rel-')); paths.push(base);
     writeSessionAt(join(base, '.dsh-rel'), '--proj--', id, sessionLog(row(1, 1, 8, 2), { cwd: '/proj' }));
     expect(readDshUsage(id, base, { DSH_HOME: '.dsh-rel' })).toMatchObject({ inputTokens: 8, outputTokens: 2 });
+  });
+
+  it('fails closed on a relative DSH_HOME when no absolute session cwd is available', () => {
+    // No cwd base means the runner's spawn-cwd resolution cannot be reproduced;
+    // it must not guess the daemon process cwd.
+    expect(readDshUsage(id, undefined, { DSH_HOME: 'dsh-home-without-base' })).toBeNull();
+    expect(readDshUsage(id, 'relative/cwd', { DSH_HOME: 'dsh-home' })).toBeNull();
+  });
+
+  it('still reads a single copy when DSH_HOME is absolute and cwd is absent', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-nocwd-')); paths.push(home);
+    writeSessionAt(home, '--proj--', id, sessionLog(row(1, 1, 6, 1), { cwd: '/proj' }));
+    expect(readDshUsage(id, undefined, { DSH_HOME: home })).toMatchObject({ inputTokens: 6 });
+  });
+
+  it('fails closed when the project-directory cap truncates enumeration', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-capdir-')); paths.push(home);
+    writeSessionAt(home, '--aaa--', 'session-cap', sessionLog(row(1, 1, 11, 1), { id: 'session-cap', cwd: '/aaa' }));
+    writeSessionAt(home, '--bbb--', 'session-cap', sessionLog(row(1, 1, 22, 2), { id: 'session-cap', cwd: '/bbb' }));
+    const scan = collectDshUsageAtRoot(realpathSync(join(home, 'sessions')), 'session-cap', undefined, { maxProjectDirs: 1, maxReadFiles: 64, maxTotalBytes: 256 * 1024 * 1024 });
+    expect(scan.truncated).toBe(true);
+    expect(scan.usage).toBeNull();
+  });
+
+  it('fails closed when the cumulative byte budget skips a later valid copy', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-usage-capbytes-')); paths.push(home);
+    const first = writeSessionAt(home, '--aaa--', 'session-bytecap', sessionLog(row(1, 1, 11, 1), { id: 'session-bytecap', cwd: '/aaa' }));
+    writeSessionAt(home, '--bbb--', 'session-bytecap', sessionLog(row(1, 1, 22, 2), { id: 'session-bytecap', cwd: '/bbb' }));
+    const firstSize = statSync(first).size;
+    const scan = collectDshUsageAtRoot(realpathSync(join(home, 'sessions')), 'session-bytecap', undefined, {
+      maxProjectDirs: 64, maxReadFiles: 64, maxTotalBytes: firstSize + 10,
+    });
+    expect(scan.truncated).toBe(true);
+    expect(scan.usage).toBeNull();
   });
 
   it('reads a log under a space-containing cwd using the escaped project key', () => {

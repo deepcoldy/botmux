@@ -221,19 +221,33 @@ function samePhysicalFile(a: string, b: string): boolean {
 
 type ScanResult =
   | { kind: 'valid'; fileKey: string; usage: DshSessionUsage | null; bytes: number }
-  | { kind: 'ignored'; bytes: number };
+  | { kind: 'ignored'; bytes: number }
+  | { kind: 'bound'; bytes: number };
+
+export interface DshScanLimits {
+  maxProjectDirs: number;
+  maxReadFiles: number;
+  maxTotalBytes: number;
+}
+const DEFAULT_SCAN_LIMITS: DshScanLimits = {
+  maxProjectDirs: MAX_PROJECT_DIRS,
+  maxReadFiles: MAX_READ_FILES,
+  maxTotalBytes: MAX_TOTAL_COMPRESSED_BYTES,
+};
 
 /**
  * Open and validate one candidate against the requested native id. A candidate
  * is `valid` only when its header binds the same id and its header cwd canonical
  * path resolves to this file (upstream assertStoredIdentity). Wrong/empty/torn
- * candidates are `ignored`, so they never mask a genuine candidate.
+ * candidates are `ignored`, so they never mask a genuine candidate. A real file
+ * skipped solely because of a work cap is `bound`: it could hide a duplicate.
  */
 function scanCandidate(
   root: string,
   expected: string,
   nativeId: string,
   readBudget: { files: number; bytes: number },
+  limits: DshScanLimits,
 ): ScanResult {
   let fd: number | undefined;
   try {
@@ -243,9 +257,10 @@ function scanCandidate(
     fd = openSync(expected, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size <= 0) return { kind: 'ignored', bytes: 0 };
-    if (!compressedSizeAllowed(st.size)) return { kind: 'ignored', bytes: st.size };
-    if (readBudget.files >= MAX_READ_FILES || readBudget.bytes + st.size > MAX_TOTAL_COMPRESSED_BYTES) {
-      return { kind: 'ignored', bytes: 0 }; // caller treats budget exhaustion as truncated
+    if (!compressedSizeAllowed(st.size)) return { kind: 'bound', bytes: st.size };
+    if (readBudget.files >= limits.maxReadFiles
+      || readBudget.bytes + st.size > limits.maxTotalBytes) {
+      return { kind: 'bound', bytes: st.size };
     }
     readBudget.files += 1;
     readBudget.bytes += st.size;
@@ -267,7 +282,7 @@ function scanCandidate(
     } catch {
       return { kind: 'ignored', bytes: st.size }; // torn / unsupported frame
     }
-    if (!decompressedSizeAllowed(data.length)) return { kind: 'ignored', bytes: st.size };
+    if (!decompressedSizeAllowed(data.length)) return { kind: 'bound', bytes: st.size };
 
     const text = data.toString('utf8');
     const header = readSessionHeader(text);
@@ -289,21 +304,77 @@ function scanCandidate(
 }
 
 /** Project directories under root, bounded; cwd-derived paths are added first. */
-function enumerateProjectCandidates(root: string, nativeId: string, seed: string[]): string[] {
+function enumerateProjectCandidates(
+  root: string,
+  nativeId: string,
+  seed: string[],
+  maxProjectDirs: number,
+): { paths: string[]; truncated: boolean } {
   const out = [...seed];
   const seen = new Set(out);
   let entries: import('node:fs').Dirent[];
   try {
     entries = readdirSync(root, { withFileTypes: true });
   } catch {
-    return out;
+    return { paths: out, truncated: false };
   }
-  for (const entry of entries.slice(0, MAX_PROJECT_DIRS)) {
-    if (!entry.isDirectory()) continue;
+  const dirs = entries.filter((entry) => entry.isDirectory());
+  const truncated = dirs.length > maxProjectDirs;
+  for (const entry of dirs.slice(0, maxProjectDirs)) {
     const p = join(root, entry.name, nativeId, LOG_NAME);
     if (!seen.has(p)) { seen.add(p); out.push(p); }
   }
-  return out;
+  return { paths: out, truncated };
+}
+
+export interface DshRootScan {
+  usage: DshSessionUsage | null;
+  /** True when a work cap prevented proving there is no second copy. */
+  truncated: boolean;
+}
+
+/**
+ * Collect and identity-check every candidate for `nativeId` under a resolved
+ * sessions root. Discovery mirrors upstream `findLog`; the caller owns the
+ * negative cache and home resolution. Limits are injectable for deterministic
+ * truncation tests.
+ */
+export function collectDshUsageAtRoot(
+  root: string,
+  nativeId: string,
+  cwd: string | undefined,
+  limits: DshScanLimits = DEFAULT_SCAN_LIMITS,
+): DshRootScan {
+  const seed: string[] = [];
+  if (cwd && isAbsolute(cwd)) {
+    const dirs = new Set([resolve(cwd)]);
+    try { dirs.add(realpathSync(cwd)); } catch { /* lexical dir may have moved */ }
+    for (const dir of dirs) seed.push(join(root, dshProjectKey(dir), nativeId, LOG_NAME));
+  }
+
+  const enumerated = enumerateProjectCandidates(root, nativeId, seed, limits.maxProjectDirs);
+  const candidates = enumerated.paths;
+  const budget = { files: 0, bytes: 0 };
+  const matches = new Map<string, DshSessionUsage | null>();
+  let truncated = enumerated.truncated;
+
+  for (const expected of candidates) {
+    if (budget.files >= limits.maxReadFiles || budget.bytes >= limits.maxTotalBytes) {
+      truncated = true; // could not inspect every copy; uniqueness cannot be guaranteed
+      break;
+    }
+    const result = scanCandidate(root, expected, nativeId, budget, limits);
+    if (result.kind === 'valid' && !matches.has(result.fileKey)) {
+      matches.set(result.fileKey, result.usage);
+    }
+    if (result.kind === 'bound') truncated = true;
+  }
+
+  // Fail closed on ambiguity or an incomplete bounded scan.
+  if (matches.size > 1) return { usage: null, truncated };
+  if (truncated) return { usage: null, truncated: true };
+  if (matches.size === 1) return { usage: [...matches.values()][0], truncated: false };
+  return { usage: null, truncated: false };
 }
 
 /**
@@ -320,10 +391,15 @@ export function readDshUsage(nativeId: string | undefined, cwd: string | undefin
   const rawHome = env.DSH_HOME?.trim();
   let home: string;
   if (rawHome) {
-    // dsh-runner resolves a relative DSH_HOME against its spawn cwd, which botmux
-    // sets to the session working dir; use that same base instead of the daemon cwd.
-    const base = cwd && isAbsolute(cwd) ? cwd : process.cwd();
-    home = isAbsolute(rawHome) ? rawHome : resolve(base, rawHome);
+    if (isAbsolute(rawHome)) {
+      home = rawHome;
+    } else {
+      // dsh-runner resolves a relative DSH_HOME against its spawn cwd, which
+      // botmux sets to the session working dir. Without an absolute cwd we
+      // cannot reproduce that base: fail closed instead of guessing daemon cwd.
+      if (!cwd || !isAbsolute(cwd)) return null;
+      home = resolve(cwd, rawHome);
+    }
   } else {
     home = join(env.HOME || homedir(), '.dsh');
   }
@@ -343,33 +419,10 @@ export function readDshUsage(nativeId: string | undefined, cwd: string | undefin
     negativeCache.delete(negKey);
   }
 
-  const seed: string[] = [];
-  if (cwd && isAbsolute(cwd)) {
-    const dirs = new Set([resolve(cwd)]);
-    try { dirs.add(realpathSync(cwd)); } catch { /* lexical dir may have moved */ }
-    for (const dir of dirs) seed.push(join(root, dshProjectKey(dir), nativeId, LOG_NAME));
-  }
+  const scan = collectDshUsageAtRoot(root, nativeId, cwd);
+  if (scan.truncated) return null;
 
-  const candidates = enumerateProjectCandidates(root, nativeId, seed);
-  const budget = { files: 0, bytes: 0 };
-  const matches = new Map<string, DshSessionUsage | null>();
-  let truncated = false;
-
-  for (const expected of candidates) {
-    if (budget.files >= MAX_READ_FILES || budget.bytes >= MAX_TOTAL_COMPRESSED_BYTES) {
-      truncated = true; // could not inspect every copy; uniqueness cannot be guaranteed
-      break;
-    }
-    const result = scanCandidate(root, expected, nativeId, budget);
-    if (result.kind === 'valid' && !matches.has(result.fileKey)) {
-      matches.set(result.fileKey, result.usage);
-    }
-  }
-
-  // Fail closed on ambiguity: more than one physical copy of the id, or a scan
-  // that hit a work cap and therefore could not prove uniqueness.
-  if (matches.size > 1 || truncated) return null;
-  if (matches.size === 1) return [...matches.values()][0];
+  if (scan.usage) return scan.usage;
 
   if (negativeCache.size >= 64) negativeCache.delete(negativeCache.keys().next().value!);
   negativeCache.set(negKey, Date.now() + NEGATIVE_TTL_MS);
