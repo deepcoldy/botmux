@@ -525,6 +525,8 @@ export const messages: Record<string, string> = {
   'cmd.grant.list_global_empty': '• Global talk grants: none',
   'cmd.grant.list_global_header': '• Global talk grants ({count}):',
   'cmd.grant.list_item': '  - {target} — {quota}, {expiry}',
+  'cmd.grant.list_source_dm': '[Source DM] {target}',
+  'cmd.grant.list_send_failed': '⚠️ The grant list was not fully delivered. Please try again later.',
   'cmd.grant.list_quota_remaining': '{remaining}/{limit} left',
   'cmd.grant.list_quota_unlimited': 'unlimited quota',
   'cmd.grant.list_expiry_permanent': 'permanent',

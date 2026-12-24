@@ -23,7 +23,10 @@ import {
   type GrantRequestPreparation,
 } from './grant-pending.js';
 import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup, chatQuotaKey, globalQuotaKey } from '../../services/grant-store.js';
-import { replyMessage, getUserProfile, findChatUserMember } from './client.js';
+import { replyMessage, getUserProfile, findChatUserMember, listChatUserMembers } from './client.js';
+import { getSessionGroup } from '../../services/session-groups-store.js';
+import { truncateUtf16WellFormed } from '../../utils/unicode.js';
+import { LARK_CARD_TEXT_FALLBACK_MAX_JSON_BYTES } from './card-text-fallback.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
 import { listObservedBots } from '../../services/observed-bots-store.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
@@ -163,24 +166,7 @@ function formatGrantRemainingTime(remainingMs: number, loc: Locale): string {
   return t('cmd.grant.list_expires_in', { duration: parts.join(' ') }, loc);
 }
 
-async function resolveGrantListDisplayName(
-  larkAppId: string,
-  chatId: string | undefined,
-  openId: string,
-  observedByOpenId: ReadonlyMap<string, string>,
-): Promise<string> {
-  const profile = await getUserProfile(larkAppId, openId).catch(() => null);
-  const profileName = normalizeGrantTargetName(profile?.name, openId);
-  if (profileName) return `${profileName} (${openId})`;
-  if (chatId) {
-    const member = await findChatUserMember(larkAppId, chatId, openId).catch(() => null);
-    const memberName = normalizeGrantTargetName(member?.name, openId);
-    if (memberName) return `${memberName} (${openId})`;
-  }
-  const observed = observedByOpenId.get(openId);
-  if (observed) return `${observed} (${openId})`;
-  return openId;
-}
+const GRANT_LIST_PROFILE_CONCURRENCY = 4;
 
 /** 汇总本 bot 在当前群及全局的生效中对话授权（过滤已过期条目），供 `@bot /grant list` 回复。 */
 export async function formatGrantListSummary(
@@ -194,7 +180,7 @@ export async function formatGrantListSummary(
   const quotaState = botConfig.quotaState ?? {};
   const expiryState = botConfig.grantExpiryState ?? {};
 
-  type ActiveGrantRow = { openId: string; quota?: { limit: number; used: number }; expiresAt?: number };
+  type ActiveGrantRow = { openId: string; quota?: { limit: number; used: number }; expiresAt?: number; sourceDm?: boolean };
   const collectActive = (ids: readonly string[], keyOf: (openId: string) => string): ActiveGrantRow[] => {
     const seen = new Set<string>();
     const rows: ActiveGrantRow[] = [];
@@ -209,9 +195,20 @@ export async function formatGrantListSummary(
     return rows;
   };
 
-  const activeChat = chatId
+  const directChat = chatId
     ? collectActive(botConfig.chatGrants?.[chatId] ?? [], openId => chatQuotaKey(chatId, openId))
     : [];
+  const sessionGroup = chatId ? getSessionGroup(chatId) : undefined;
+  const inheritsSourceGrant = sessionGroup?.originReason === 'chatGrant' || sessionGroup?.originReason === 'globalGrant';
+  const sourceChatId = inheritsSourceGrant ? sessionGroup?.originChatId : undefined;
+  const sourceOwnerOpenId = inheritsSourceGrant ? sessionGroup?.ownerOpenId : undefined;
+  // 会话群只继承群主本人在来源私聊的那一条授权；来源私聊里的其他授权人与本群无关。
+  const inheritedChat = sourceChatId && sourceOwnerOpenId
+    && botConfig.chatGrants?.[sourceChatId]?.includes(sourceOwnerOpenId)
+    ? collectActive([sourceOwnerOpenId], openId => chatQuotaKey(sourceChatId, openId))
+      .map(row => ({ ...row, sourceDm: true }))
+    : [];
+  const activeChat = [...directChat, ...inheritedChat];
   const activeGlobal = collectActive(botConfig.globalGrants ?? [], openId => globalQuotaKey(openId));
 
   const observedByOpenId = new Map<string, string>();
@@ -224,16 +221,49 @@ export async function formatGrantListSummary(
     } catch { /* best-effort observed name lookup */ }
   }
 
-  const allOpenIds = [...new Set([...activeChat.map(r => r.openId), ...activeGlobal.map(r => r.openId)])];
-  const resolvedNames = new Map<string, string>(
-    await Promise.all(allOpenIds.map(async openId => [
-      openId,
-      await resolveGrantListDisplayName(larkAppId, chatId, openId, observedByOpenId),
-    ] as const)),
+  // 当前群成员名单只翻页一次并复用；超过 2000 人或权限不足时按无名单降级，
+  // 绝不再对每个 open_id 分别调用 findChatUserMember 重扫同一个群。
+  const memberOpenIds = new Set<string>();
+  const memberNameByOpenId = new Map<string, string>();
+  if (chatId) {
+    try {
+      for (const member of await listChatUserMembers(larkAppId, chatId)) {
+        memberOpenIds.add(member.openId);
+        const name = normalizeGrantTargetName(member.name, member.openId);
+        if (name) memberNameByOpenId.set(member.openId, name);
+      }
+    } catch { /* best-effort shared roster lookup */ }
+  }
+
+  // 资料接口只补名册外的全局授权，使用无依赖的小并发池，避免一次清单造成请求洪峰。
+  const globalOutsideRoster = [...new Set(activeGlobal.map(row => row.openId))]
+    .filter(openId => !memberOpenIds.has(openId));
+  const profileNameByOpenId = new Map<string, string>();
+  let nextProfileIndex = 0;
+  const profileWorkers = Array.from(
+    { length: Math.min(GRANT_LIST_PROFILE_CONCURRENCY, globalOutsideRoster.length) },
+    async () => {
+      while (nextProfileIndex < globalOutsideRoster.length) {
+        const openId = globalOutsideRoster[nextProfileIndex++]!;
+        const profile = await getUserProfile(larkAppId, openId).catch(() => null);
+        const name = normalizeGrantTargetName(profile?.name, openId);
+        if (name) profileNameByOpenId.set(openId, name);
+      }
+    },
   );
+  await Promise.all(profileWorkers);
+
+  const allOpenIds = [...new Set([...activeChat.map(r => r.openId), ...activeGlobal.map(r => r.openId)])];
+  const resolvedNames = new Map<string, string>(allOpenIds.map(openId => {
+    const name = memberNameByOpenId.get(openId) ?? profileNameByOpenId.get(openId) ?? observedByOpenId.get(openId);
+    return [openId, name ? `${name} (${openId})` : openId];
+  }));
 
   const renderRow = (row: ActiveGrantRow): string => {
-    const target = resolvedNames.get(row.openId) ?? row.openId;
+    const resolvedTarget = resolvedNames.get(row.openId) ?? row.openId;
+    const target = row.sourceDm
+      ? t('cmd.grant.list_source_dm', { target: resolvedTarget }, loc)
+      : resolvedTarget;
     const quota = row.quota
       ? t('cmd.grant.list_quota_remaining', { remaining: Math.max(0, row.quota.limit - row.quota.used), limit: row.quota.limit }, loc)
       : t('cmd.grant.list_quota_unlimited', undefined, loc);
@@ -263,6 +293,50 @@ export async function formatGrantListSummary(
   }
 
   return lines.join('\n');
+}
+
+function grantListJsonBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify({ text }), 'utf8');
+}
+
+/** 按飞书 text 消息的真实 JSON 线格式预算分段；chunks.join('') 与原清单逐字一致。 */
+function splitGrantListSummary(
+  summary: string,
+  maxJsonBytes: number = LARK_CARD_TEXT_FALLBACK_MAX_JSON_BYTES,
+): string[] {
+  if (!summary) return [];
+  const lines = summary.split('\n');
+  const pieces = lines.map((line, index) => `${line}${index < lines.length - 1 ? '\n' : ''}`);
+  const chunks: string[] = [];
+  let current = '';
+  for (const initialPiece of pieces) {
+    let piece = initialPiece;
+    if (grantListJsonBytes(current + piece) <= maxJsonBytes) {
+      current += piece;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = '';
+    }
+    while (grantListJsonBytes(piece) > maxJsonBytes) {
+      let lo = 0;
+      let hi = piece.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const candidate = truncateUtf16WellFormed(piece, mid);
+        if (grantListJsonBytes(candidate) <= maxJsonBytes) lo = mid;
+        else hi = mid - 1;
+      }
+      const prefix = truncateUtf16WellFormed(piece, lo);
+      if (!prefix) throw new RangeError('maxJsonBytes must fit at least one character');
+      chunks.push(prefix);
+      piece = piece.slice(prefix.length);
+    }
+    current = piece;
+  }
+  if (current) chunks.push(current);
+  return chunks;
 }
 
 /**
@@ -386,8 +460,23 @@ export async function tryHandleGrantCommand(
     // `@bot /grant list`：查询本 bot 在当前群及全局的生效中对话授权（只读，不占 triggered 墓碑）。
     if (isGrant && rest.toLowerCase() === 'list') {
       const summary = await formatGrantListSummary(larkAppId, chatId, loc);
-      await replyMessage(larkAppId, messageId, summary)
-        .catch(err => logger.debug(`grant list reply failed: ${err}`));
+      const chunks = splitGrantListSummary(summary);
+      let deliveryFailed = false;
+      for (const chunk of chunks) {
+        try {
+          await replyMessage(larkAppId, messageId, chunk);
+        } catch (err) {
+          deliveryFailed = true;
+          logger.debug(`grant list reply failed: ${err}`);
+          break;
+        }
+      }
+      if (deliveryFailed) {
+        // 首选清单被拒（尤其 230025）时，至少让管理员看到一条脱敏失败回执；
+        // 回复通道本身也失败时只记录日志，不能循环重试放大故障。
+        await replyMessage(larkAppId, messageId, t('cmd.grant.list_send_failed', undefined, loc))
+          .catch(err => logger.warn(`grant list failure notice failed: ${err}`));
+      }
       return true;
     }
     if (!chatId) {

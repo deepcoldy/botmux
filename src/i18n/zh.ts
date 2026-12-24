@@ -527,6 +527,8 @@ export const messages: Record<string, string> = {
   'cmd.grant.list_global_empty': '• 全局对话授权：无',
   'cmd.grant.list_global_header': '• 全局对话授权（{count}）：',
   'cmd.grant.list_item': '  - {target} — {quota}，{expiry}',
+  'cmd.grant.list_source_dm': '[来源私聊] {target}',
+  'cmd.grant.list_send_failed': '⚠️ 授权清单未能完整发送，请稍后重试。',
   'cmd.grant.list_quota_remaining': '剩余 {remaining}/{limit} 条',
   'cmd.grant.list_quota_unlimited': '不限额度',
   'cmd.grant.list_expiry_permanent': '永久',
