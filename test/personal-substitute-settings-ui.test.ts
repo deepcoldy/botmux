@@ -111,6 +111,8 @@ describe('personal substitute settings projection', () => {
       chatScope: 'all',
       chats: [],
       ownerCommandChats: [],
+      ownerCommandEnabled: false,
+      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: [],
       allowExternal: false,
       targets: [],
@@ -197,6 +199,9 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'blocklist',
       chats: ['oc_allow'],
+      ownerCommandChats: [],
+      ownerCommandEnabled: false,
+      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: ['oc_block'],
       allowExternal: true,
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
@@ -691,6 +696,26 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('ownerRefresh');
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('refreshes a clean signature and protects a draft until explicit reload', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({ revision: 'a' }));
+    const refresh = async (revision: string) => {
+      await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: value({ revision, ownerSendSignature: revision }), disabled: false, saving: false,
+        onSave, onMigrationComplete: vi.fn(),
+      })));
+    };
+    const signature = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-signature' }).props;
+    await refresh('b');
+    expect(signature().value).toBe('b');
+    act(() => signature().onChange({ currentTarget: { value: 'draft' } }));
+    await refresh('c');
+    expect(signature().value).toBe('draft');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    act(() => renderer.root.findByProps({ 'data-action': 'reset-personal-substitute' }).props.onClick());
+    expect(signature().value).toBe('c');
   });
 
   it('opens an accessible advanced dialog, preserves one draft across close/reopen, and saves on the main panel', async () => {

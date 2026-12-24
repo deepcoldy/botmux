@@ -290,6 +290,7 @@ import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-av
 import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -1908,7 +1909,7 @@ interface ResolvedDashboardSettings {
     }>;
     targetDaemonOnline: boolean;
   };
-  personalSubstitute: Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+  personalSubstitute: { revision: string } & Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
     targetBotAppId: string | null;
     botOptions: Array<{
       larkAppId: string;
@@ -2740,6 +2741,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     personalSubstitute: {
       ...personalSubstitute,
+      revision: personalSubstituteRevision(personalSubstitute),
       enabled: personalSubstitute?.enabled === true,
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       enableGroup: personalSubstitute?.enableGroup !== false,
@@ -6549,7 +6551,7 @@ const server = createServer(async (req, res) => {
       if (!result.ok) {
         const body: Record<string, unknown> = { ok: false, error: result.error };
         if ('feishuLoginQr' in result && result.feishuLoginQr) body.feishuLoginQr = result.feishuLoginQr;
-        return jsonRes(res, 400, body);
+        return jsonRes(res, result.error === 'personalSubstitute_config_changed' ? 409 : 400, body);
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           && Object.hasOwn(parsed, 'larkOpenApiBaseUrls')) {
@@ -6590,6 +6592,7 @@ const server = createServer(async (req, res) => {
           });
         };
         const result = await migratePersonalSubstitute({
+          revision: record?.revision,
           targetBotAppId,
           ...(rawConfig !== undefined ? { config: rawConfig as PersonalSubstituteGlobalConfig } : {}),
         }, deps);
@@ -6617,6 +6620,7 @@ const server = createServer(async (req, res) => {
         });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
+        if (reason === 'personalSubstitute_config_changed') return jsonRes(res, 409, { ok: false, error: reason });
         const status = reason.startsWith('personalSubstitute_') || reason.startsWith('invalid_personalSubstitute') ? 400 : 500;
         return jsonRes(res, status, { ok: false, error: reason });
       }

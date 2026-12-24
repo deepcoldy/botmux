@@ -71,6 +71,37 @@ afterAll(async () => {
 });
 
 describe('AI Twin settings visual evidence', () => {
+  it('refreshes owner settings on focus without overwriting an edited signature', async () => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1100 } });
+    try {
+      await page.goto(origin + '/?scenario=platform-ready');
+      await forceAllContentVisible(page);
+      const signature = page.getByTestId('personal-substitute-signature');
+      await signature.waitFor();
+      const refresh = (revision: string) => page.evaluate(version => {
+        Object.assign((window as any).__personalSubstituteSettings, { revision: version, ownerSendSignature: version });
+        window.dispatchEvent(new Event('focus'));
+      }, revision);
+      await refresh('updated');
+      await expect.poll(() => signature.inputValue()).toBe('updated');
+      expect(await page.getByTestId('personal-substitute-ownerCommandChats').inputValue()).toBe('oc_demo_engineering');
+      expect(await page.getByTestId('personal-substitute-ownerCommandPrefixes').inputValue()).toContain('！！');
+      await signature.fill('draft');
+      await refresh('latest');
+      const card = page.locator('#settings-personal-substitute');
+      await card.locator('[role=alert]').first().waitFor();
+      expect(await signature.inputValue()).toBe('draft');
+      expect(await page.getByTestId('personal-substitute-save').isDisabled()).toBe(true);
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) await card.screenshot({ path: join(output, 'owner-conflict.png') });
+      await card.locator('[data-action=reset-personal-substitute]').click();
+      expect(await signature.inputValue()).toBe('latest');
+    } finally {
+      await page.close();
+    }
+  });
+
+
   it.each(['light', 'dark'] as const)('renders compact main controls and a scrollable advanced dialog in %s theme', async theme => {
     const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
     const errors: string[] = [];

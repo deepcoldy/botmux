@@ -117,7 +117,7 @@ function assertOwnerSendEnabled(
       }
       if (input.ownerPolicy.ownerCommand) {
         const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
-        if (personal.readOnlyTools === false || !personal.ownerCommandChats?.includes(input.chatId)
+        if (personal.readOnlyTools === false || personal.ownerCommandEnabled === false || !personal.ownerCommandChats?.includes(input.chatId)
             || targets.length !== 1 || !targets[0].openId || targets[0].appId
             || targets[0].openId !== input.ownerPolicy.personalOwner?.openId) {
           throw new SubstituteOwnerSendError('not_enabled');

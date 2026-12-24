@@ -29,6 +29,7 @@ import {
 import { config } from '../src/config.js';
 import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
 import { normalizeOpenApiBaseUrl } from '../src/im/lark/open-api-base-url.js';
+import { personalSubstituteRevision } from '../src/core/personal-substitute-revision.js';
 import {
   applySettingsWrite,
   resolveGroupCreationSettings,
@@ -1725,6 +1726,24 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(result.ok).toBe(true);
     expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', personalSubstitute);
     expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(personalSubstitute);
+  });
+
+  it('checks the editor revision again under the write lock and never persists it', async () => {
+    const original = { enabled: false, ownerCommandChats: ['oc_group'] };
+    const revision = personalSubstituteRevision(original);
+    const patch = { personalSubstitute: { revision, ownerCommandEnabled: false } };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect((await applySettingsWrite(patch, deps)).ok).toBe(true);
+    expect(deps.updateGlobalConfigBlock).toHaveReturnedWith({ ...original, ownerCommandEnabled: false });
+    let reads = 0;
+    const racing = makeDeps({ readGlobalConfig: () => ({
+      personalSubstitute: ++reads === 1 ? original : { ...original, ownerSendSignature: 'new' },
+    }) });
+    expect(await applySettingsWrite(patch, racing)).toEqual({ ok: false, error: 'personalSubstitute_config_changed' });
+    expect(racing.updateGlobalConfigBlock).not.toHaveReturned();
+    expect(await applySettingsWrite({ personalSubstitute: {
+      ownerSendSignature: 'old', triggerPrefixes: ['/ai'], dutyMode: { enabled: false },
+    } }, racing)).toEqual({ ok: false, error: 'personalSubstitute_config_changed' });
   });
 
   it('rejects prefix/command conflicts and invalid prompt controls without writing', async () => {

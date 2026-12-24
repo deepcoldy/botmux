@@ -6,6 +6,7 @@ import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.j
 export const PERSONAL_SUBSTITUTE_PROMPT_MAX = 4_000;
 export const PERSONAL_SUBSTITUTE_PREFIX_MAX = 32;
 export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
+export const DEFAULT_OWNER_COMMAND_PREFIXES = ['!', '！', '!!', '！！'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
 
@@ -37,6 +38,8 @@ export interface PersonalSubstituteGlobalConfig {
   chatScope?: 'all' | 'allowlist' | 'blocklist';
   chats?: string[];
   ownerCommandChats?: string[];
+  ownerCommandEnabled?: boolean;
+  ownerCommandPrefixes?: string[];
   excludedChats?: string[];
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
@@ -64,7 +67,7 @@ export interface PersonalSubstituteGlobalConfig {
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
-  'ownerCommandChats', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
+  'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
@@ -156,7 +159,7 @@ export function normalizePersonalSubstituteConfig(
     'enableGroup', 'enableDm', 'allowExternal', 'topicGroups',
     'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
-    'explicitPrefixBypassesPresencePause', 'readOnlyTools',
+    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'ownerCommandEnabled',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
   }
@@ -171,6 +174,10 @@ export function normalizePersonalSubstituteConfig(
   for (const key of ['trustedSenderOpenIds', 'ignoredSenderOpenIds'] as const) {
     read(key, normalizeStringList(input[key], { openIds: true }), value => { out[key] = value; });
   }
+  read('ownerCommandPrefixes', normalizeStringList(input.ownerCommandPrefixes), value => {
+    if (value.some(prefix => !/^[!！]{1,2}$/u.test(prefix))) fail('invalid_personalSubstitute_ownerCommandPrefixes');
+    out.ownerCommandPrefixes = value;
+  });
   read('targets', normalizeTargets(input.targets), value => { out.targets = value; });
   read('triggerPrefixes', normalizeStringList(input.triggerPrefixes, { maxItemLength: PERSONAL_SUBSTITUTE_PREFIX_MAX }),
     value => {

@@ -4,6 +4,7 @@ import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_OWNER_COMMAND_PREFIXES,
   DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -239,6 +240,14 @@ function denied(
 // Accept one or two full/half-width bangs. Reject longer runs even when spaced.
 const OWNER_COMMAND_PREFIX = /^[!！](?:\s*[!！])?(?!\s*[!！])/u;
 
+function acceptsOwnerPrefix(text: string, prefixes?: string[]): boolean {
+  const bang = text.trimStart().match(OWNER_COMMAND_PREFIX)?.[0].replace(/\s/g, '');
+  if (!bang) return false;
+  const allowed: readonly string[] = prefixes ?? DEFAULT_OWNER_COMMAND_PREFIXES;
+  // Mixed-width double bangs remain aliases when both variants are enabled.
+  return allowed.includes(bang) || (bang.length === 2 && allowed.includes('!!') && allowed.includes('！！'));
+}
+
 /** Only the sole platform owner can address their own read-only substitute
  * with a leading bang. Recheck the app-scoped sender and chat at admission. */
 export function matchesOwnerCommand(
@@ -247,10 +256,11 @@ export function matchesOwnerCommand(
 ): boolean {
   const config = mode?.personalSubstitute;
   return !!mode && config?.transport === 'platform' && config.readOnlyTools !== false
+    && config.ownerCommandEnabled !== false
     && config.ownerCommandChats?.includes(chatId) === true
     && senderType === 'user' && !!openId && mode.targets.length === 1
     && mode.targets[0].openId === openId && !mode.targets[0].appId
-    && OWNER_COMMAND_PREFIX.test(text.trimStart());
+    && acceptsOwnerPrefix(text, config.ownerCommandPrefixes);
 }
 
 /** Single runtime rule table shared by initial admission and the post-async
