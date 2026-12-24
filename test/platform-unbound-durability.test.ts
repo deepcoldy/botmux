@@ -4,7 +4,9 @@ import { readFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_GENERATION_PATH,
   PLATFORM_PENDING_REMOVALS_PATH,
+  PlatformPendingCleanupError,
   addPendingPlatformRemoval,
   addPendingPlatformRemovals,
   clearPlatformBinding,
@@ -32,7 +34,7 @@ const ID_B = { platformUrl: B, machineId: 'machine-b', machineToken: 'tok-b' } a
 
 function hardClean(): void {
   clearPlatformBinding();
-  for (const p of [PLATFORM_BINDING_PATH, PLATFORM_PENDING_REMOVALS_PATH]) {
+  for (const p of [PLATFORM_BINDING_PATH, PLATFORM_BINDING_GENERATION_PATH, PLATFORM_PENDING_REMOVALS_PATH]) {
     try { unlinkSync(p); } catch { /* absent */ }
   }
 }
@@ -130,7 +132,7 @@ describe('durable pending remote-unbound removals', () => {
     });
     sup1.reconcile();
     expect(starts1).toEqual([A]);
-    hooks1!.onUnbound({ ...ID_A });
+    hooks1!.onUnbound(readPlatformBindings()[0]!);
     expect(pendingIdentities()).toEqual([{ ...ID_A }]);
     expect(sup1.status()).toEqual([{ platformUrl: A, machineId: ID_A.machineId, running: false }]);
 
@@ -255,7 +257,7 @@ describe('durable pending remote-unbound removals', () => {
       },
     });
     sup.reconcile();
-    hooks.onUnbound(a);
+    hooks.onUnbound(readPlatformBindings().find(binding => binding.platformUrl === A)!);
     expect(readPlatformBindings().map(item => item.platformUrl)).toEqual([B]);
     expect(pendingIdentities().map(item => item.platformUrl).sort()).toEqual([A, B]);
 
@@ -279,13 +281,19 @@ describe('durable pending remote-unbound removals', () => {
     const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
     upsertPlatformBinding(oldA);
     upsertPlatformBinding(b);
+    const previous = readPlatformBindings();
     const newA = { ...oldA, machineToken: 'token-new-source' };
     upsertPlatformBinding(newA);
-    addPendingPlatformRemovals([oldA, b].map((binding, index) => ({
+    addPendingPlatformRemovals(previous.map((binding, index) => ({
       ...binding,
       removalId: `old-group-${index}`,
       groupId: 'old-group',
-      groupSource: { platformUrl: A, machineId: ID_A.machineId, machineToken: ID_A.machineToken },
+      groupSource: {
+        platformUrl: A,
+        machineId: ID_A.machineId,
+        machineToken: ID_A.machineToken,
+        bindingGeneration: previous[0]!.bindingGeneration,
+      },
     })));
     const remove = vi.fn((url: string, expected: { machineId: string; machineToken: string }) =>
       removePlatformBinding(url, expected));
@@ -324,7 +332,7 @@ describe('durable pending remote-unbound removals', () => {
       startTunnel: (_binding, supplied) => { hooks = supplied; return { stop: vi.fn() }; },
     });
     sup.reconcile();
-    hooks.onUnbound(oldA);
+    hooks.onUnbound(readPlatformBindings().find(binding => binding.platformUrl === A)!);
     expect(remove).toHaveBeenCalledTimes(1);
     expect(readPlatformBindings()).toHaveLength(2);
     expect(readPlatformBindings().find(item => item.platformUrl === A)?.machineToken).toBe('token-live-replacement');
@@ -337,11 +345,17 @@ describe('durable pending remote-unbound removals', () => {
     const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
     upsertPlatformBinding(oldA);
     upsertPlatformBinding(b);
-    addPendingPlatformRemovals([oldA, b].map((binding, index) => ({
+    const previous = readPlatformBindings();
+    addPendingPlatformRemovals(previous.map((binding, index) => ({
       ...binding,
       removalId: `mid-replay-group-${index}`,
       groupId: 'mid-replay-group',
-      groupSource: { platformUrl: A, machineId: ID_A.machineId, machineToken: ID_A.machineToken },
+      groupSource: {
+        platformUrl: A,
+        machineId: ID_A.machineId,
+        machineToken: ID_A.machineToken,
+        bindingGeneration: previous[0]!.bindingGeneration,
+      },
     })));
     const revoked: string[] = [];
     const sup = new PlatformTunnelSupervisor({
@@ -362,6 +376,178 @@ describe('durable pending remote-unbound removals', () => {
     expect(readPlatformBindings().find(item => item.platformUrl === B)?.machineToken).toBe(ID_B.machineToken);
     expect(readPendingPlatformRemovals()).toEqual([]);
     expect(revoked).toEqual([A]);
+  });
+
+  it('continues exact alias cleanup when another dashboard already deleted the source', () => {
+    const oldA = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(oldA);
+    upsertPlatformBinding(b);
+    let hooks!: { onUnbound: (binding: PlatformBinding) => void };
+    const revoked: string[] = [];
+    const remove = vi.fn((url: string, expected: { machineId: string; machineToken: string; groupSource?: { platformUrl: string; machineId: string; machineToken: string } }) => {
+      if (url === A) removePlatformBinding(A); // the other dashboard wins the source delete
+      return removePlatformBinding(url, expected);
+    });
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: remove,
+      pendingStore: pendingStore(),
+      onBindingRemoved: binding => { revoked.push(binding.platformUrl); },
+      log: () => {},
+      startTunnel: (_binding, supplied) => { hooks = supplied; return { stop: vi.fn() }; },
+    });
+    sup.reconcile();
+    hooks.onUnbound(readPlatformBindings().find(binding => binding.platformUrl === A)!);
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(readPlatformBindings()).toEqual([]);
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(revoked.sort()).toEqual([A, B]);
+  });
+
+  it('enriches a group pending row with the exact cleanup request ID and replays it', () => {
+    const oldA = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(oldA);
+    upsertPlatformBinding(b);
+    let hooks!: { onUnbound: (binding: PlatformBinding) => void };
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => {
+        if (url === A) {
+          removePlatformBinding(url, expected);
+          throw new Error('stop after source settlement');
+        }
+        throw new PlatformPendingCleanupError('request-123');
+      },
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: (_binding, supplied) => { hooks = supplied; return { stop: vi.fn() }; },
+    });
+    sup.reconcile();
+    hooks.onUnbound(readPlatformBindings().find(binding => binding.platformUrl === A)!);
+    const pendingB = readPendingPlatformRemovals().find(item => item.platformUrl === B);
+    expect(pendingB).toMatchObject({
+      requestMachineId: 'request-123',
+      groupSource: { platformUrl: A, machineId: ID_A.machineId, machineToken: ID_A.machineToken },
+    });
+    expect(pendingB?.removalId).toBe(`${pendingB?.groupId}-1`);
+
+    const restartedStarts: string[] = [];
+    const restarted = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => {
+        if (url === B) expect(expected.requestMachineId).toBe('request-123');
+        return removePlatformBinding(url, expected);
+      },
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: binding => { restartedStarts.push(binding.platformUrl); return { stop: vi.fn() }; },
+    });
+    restarted.reconcile();
+    expect(readPlatformBindings()).toEqual([]);
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(restartedStarts).toEqual([]);
+  });
+
+  it('does not delete a same-triple replacement when an old tunnel generation sends unbound', () => {
+    upsertPlatformBinding({ ...ID_A, companionOrigins: [B] });
+    upsertPlatformBinding({ ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] });
+    const previous = readPlatformBindings();
+    upsertPlatformBinding(previous[0]!);
+    upsertPlatformBinding(previous[1]!);
+    let hooks!: { onUnbound: (binding: PlatformBinding) => void };
+    const remove = vi.fn((url: string, expected: { machineId: string; machineToken: string; bindingGeneration?: number }) =>
+      removePlatformBinding(url, expected));
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: remove,
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: (_binding, supplied) => { hooks = supplied; return { stop: vi.fn() }; },
+    });
+    sup.reconcile();
+    hooks.onUnbound(previous[0]!);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(readPlatformBindings()).toHaveLength(2);
+    expect(readPlatformBindings().every((item, index) =>
+      item.bindingGeneration! > previous[index]!.bindingGeneration!)).toBe(true);
+    expect(readPendingPlatformRemovals()).toEqual([]);
+  });
+
+  it('cancels a durable alias group after a same-triple ABA rebind', () => {
+    upsertPlatformBinding({ ...ID_A, companionOrigins: [B] });
+    upsertPlatformBinding({ ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] });
+    const previous = readPlatformBindings();
+    addPendingPlatformRemovals(previous.map((binding, index) => ({
+      ...binding,
+      removalId: `same-triple-aba-${index}`,
+      groupId: 'same-triple-aba',
+      groupSource: {
+        platformUrl: A,
+        machineId: ID_A.machineId,
+        machineToken: ID_A.machineToken,
+        bindingGeneration: previous[0]!.bindingGeneration,
+      },
+    })));
+    upsertPlatformBinding(previous[0]!);
+    upsertPlatformBinding(previous[1]!);
+    const remove = vi.fn((url: string, expected: { machineId: string; machineToken: string; bindingGeneration?: number }) =>
+      removePlatformBinding(url, expected));
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: remove,
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: () => ({ stop: vi.fn() }),
+    });
+    sup.reconcile();
+    expect(remove).not.toHaveBeenCalled();
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(readPlatformBindings()).toHaveLength(2);
+    expect(readPlatformBindings().every((item, index) =>
+      item.bindingGeneration! > previous[index]!.bindingGeneration!)).toBe(true);
+  });
+
+  it('rejects a legacy generation-0 live unbound after a same-triple generation-1 rebind', () => {
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify(ID_A));
+    const previous = readPlatformBindings()[0]!;
+    upsertPlatformBinding(previous);
+    let hooks!: { onUnbound: (binding: PlatformBinding) => void };
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => removePlatformBinding(url, expected),
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: (_binding, supplied) => { hooks = supplied; return { stop: vi.fn() }; },
+    });
+    sup.reconcile();
+    hooks.onUnbound(previous);
+    expect(readPlatformBindings()[0]).toMatchObject({ machineToken: ID_A.machineToken, bindingGeneration: 1 });
+    expect(readPendingPlatformRemovals()).toEqual([]);
+  });
+
+  it('does not replay a legacy generation-0 pending delete onto a generation-1 replacement', () => {
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify(ID_A));
+    const previous = readPlatformBindings()[0]!;
+    addPendingPlatformRemoval({ ...previous, removalId: 'legacy-generation-aba' });
+    upsertPlatformBinding(previous);
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => removePlatformBinding(url, expected),
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: () => ({ stop: vi.fn() }),
+    });
+    sup.reconcile();
+    expect(readPlatformBindings()[0]).toMatchObject({ machineToken: ID_A.machineToken, bindingGeneration: 1 });
+    expect(readPendingPlatformRemovals()).toEqual([]);
   });
 
   it('merges two same-HOME supervisors and refreshes cross-process additions without lost cleanup', () => {
@@ -404,13 +590,13 @@ describe('durable pending remote-unbound removals', () => {
     expect(starts1).toEqual([A, B]);
     expect(starts2).toEqual([A, B]);
 
-    hooks1.get(A)!.onUnbound({ ...ID_A });
+    hooks1.get(A)!.onUnbound(readPlatformBindings().find(binding => binding.platformUrl === A)!);
     expect(pendingIdentities()).toEqual([ID_A]);
     sup2.reconcile(); // observes dashboard 1's new record and stops its A tunnel
     expect(stops2.get(A)).toHaveBeenCalledTimes(1);
     expect(stops2.get(B)).not.toHaveBeenCalled();
 
-    hooks2.get(B)!.onUnbound({ ...ID_B });
+    hooks2.get(B)!.onUnbound(readPlatformBindings().find(binding => binding.platformUrl === B)!);
     expect(pendingIdentities()).toEqual([ID_A, ID_B]); // the old [A] -> [B] lost update is gone
     failA1 = false;
     sup1.reconcile(); // exact A cleanup must retain B's pending record
@@ -447,7 +633,7 @@ describe('durable pending remote-unbound removals', () => {
           // dashboard 1 has finished its successful old-generation delete.
           upsertPlatformBinding({ ...ID, name: 'rebound-generation' });
           sup2.reconcile(); // name signature creates a genuinely new tunnel generation
-          hooks2!.onUnbound({ ...ID });
+          hooks2!.onUnbound(readPlatformBindings()[0]!);
           failSubsequentDelete = true;
         }
         return result;
@@ -460,7 +646,7 @@ describe('durable pending remote-unbound removals', () => {
     upsertPlatformBinding(ID);
     sup1.reconcile();
     sup2.reconcile();
-    hooks1!.onUnbound({ ...ID });
+    hooks1!.onUnbound(readPlatformBindings()[0]!);
 
     const pending = readPendingPlatformRemovals();
     expect(pending).toHaveLength(1);
@@ -468,7 +654,7 @@ describe('durable pending remote-unbound removals', () => {
     expect(readPlatformBindings()[0]?.name).toBe('rebound-generation');
     expect(sup1.status()).toEqual([{ platformUrl: A, machineId: ID.machineId, running: false }]);
     expect(resolvePlatformRequestBinding({
-      peer: { platformUrl: A, machineId: ID.machineId },
+      peer: { platformUrl: A, machineId: ID.machineId, bindingGeneration: readPlatformBindings()[0]!.bindingGeneration },
       bindings: readPlatformBindings(),
       pendingRemovals: pending,
       primary: readPlatformBindings()[0] ?? null,

@@ -1,16 +1,20 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
+import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 import {
   clearPlatformBinding,
   PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_GENERATION_PATH,
   PLATFORM_BINDING_REVISION_PATH,
   readPlatformBindingByUrl,
   readPlatformBindingRevision,
+  removePlatformBinding,
   setPlatformCompanionOrigins,
   setPlatformTeams,
   unbindPlatformAtomic,
   upsertPlatformBinding,
+  writePlatformBinding,
 } from '../src/platform/binding.js';
 import { cmdBind, type BindCommandDependencies } from '../src/platform/bind.js';
 import {
@@ -28,6 +32,7 @@ const MACHINE = 'machine-dual-origin';
 
 beforeEach(() => {
   clearPlatformBinding();
+  rmSync(PLATFORM_BINDING_GENERATION_PATH, { force: true });
   process.exitCode = 0;
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -35,6 +40,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearPlatformBinding();
+  rmSync(PLATFORM_BINDING_GENERATION_PATH, { force: true });
   process.exitCode = 0;
   vi.mocked(console.log).mockRestore();
   vi.mocked(console.error).mockRestore();
@@ -146,6 +152,91 @@ describe('platform origin pair parsing and durable companions', () => {
     expect(readPlatformBindingByUrl(WEB)?.teams).toEqual([{ teamId: 'team-shared', teamName: 'Shared Team' }]);
     expect(readPlatformBindingByUrl(THIRD)?.teams).toBeUndefined();
     expect(readPlatformBindingRevision()).toBe(revision + 1);
+  });
+
+  it('increments bindingGeneration on rebind but preserves it across metadata writes', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+      companionOrigins: [WEB],
+    });
+    const initial = readPlatformBindingByUrl(TUNNEL)!;
+    setPlatformCompanionOrigins([WEB], TUNNEL, {
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    setPlatformTeams([{ teamId: 'team-meta', teamName: 'Metadata Team' }], TUNNEL, {
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    const metadata = readPlatformBindingByUrl(TUNNEL)!;
+    expect(metadata.bindingGeneration).toBe(initial.bindingGeneration);
+    upsertPlatformBinding(metadata);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      machineToken: 'machine-token-canary',
+      bindingGeneration: initial.bindingGeneration! + 1,
+    });
+    expect(setPlatformCompanionOrigins([THIRD], TUNNEL, {
+      machineToken: 'machine-token-canary',
+      bindingGeneration: initial.bindingGeneration,
+    })).toEqual([]);
+    expect(setPlatformTeams([{ teamId: 'team-stale', teamName: 'Stale Team' }], TUNNEL, {
+      machineToken: 'machine-token-canary',
+      bindingGeneration: initial.bindingGeneration,
+    })).toEqual([]);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      companionOrigins: [WEB],
+      teams: [{ teamId: 'team-meta', teamName: 'Metadata Team' }],
+    });
+  });
+
+  it('does not reuse bindingGeneration after deleting the last binding', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    const first = readPlatformBindingByUrl(TUNNEL)!.bindingGeneration!;
+    removePlatformBinding(TUNNEL);
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    const second = readPlatformBindingByUrl(TUNNEL)!.bindingGeneration!;
+    expect(second).toBeGreaterThan(first);
+    removePlatformBinding(TUNNEL);
+    writePlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    expect(readPlatformBindingByUrl(TUNNEL)!.bindingGeneration!).toBeGreaterThan(second);
+  });
+
+  it('rejects legacy generation-0 companion and team writes after a generation-1 rebind', () => {
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    }));
+    const legacy = readPlatformBindingByUrl(TUNNEL)!;
+    upsertPlatformBinding(legacy);
+    expect(setPlatformCompanionOrigins([WEB], TUNNEL, {
+      machineToken: 'machine-token-canary',
+      bindingGeneration: legacy.bindingGeneration ?? 0,
+    })).toEqual([]);
+    expect(setPlatformTeams([{ teamId: 'team-legacy', teamName: 'Legacy Generation' }], TUNNEL, {
+      machineToken: 'machine-token-canary',
+      bindingGeneration: legacy.bindingGeneration ?? 0,
+    })).toEqual([]);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      bindingGeneration: 1,
+      machineToken: 'machine-token-canary',
+    });
+    expect(readPlatformBindingByUrl(TUNNEL)?.companionOrigins).toBeUndefined();
+    expect(readPlatformBindingByUrl(TUNNEL)?.teams).toBeUndefined();
   });
 
   it('keeps a single-origin binding free of companion fields and fails closed on invalid metadata', () => {

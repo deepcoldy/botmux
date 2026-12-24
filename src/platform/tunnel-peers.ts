@@ -21,6 +21,7 @@ interface BridgedPeerEntry {
   machineId?: string;
   platformUrl?: string;
   platformUrls?: readonly string[];
+  platformGenerations?: Readonly<Record<string, number>>;
 }
 
 const bridgedPorts = new Map<number, BridgedPeerEntry>();
@@ -30,7 +31,13 @@ const bridgedPorts = new Map<number, BridgedPeerEntry>();
  *  reused by a newer bridge, the old close must not unregister the new one. */
 export function registerPlatformTunnelBridge(
   localPort: number | undefined,
-  options?: { textFrames?: boolean; machineId?: string; platformUrl?: string; platformUrls?: readonly string[] },
+  options?: {
+    textFrames?: boolean;
+    machineId?: string;
+    platformUrl?: string;
+    platformUrls?: readonly string[];
+    platformGenerations?: Readonly<Record<string, number>>;
+  },
 ): () => void {
   if (typeof localPort !== 'number' || !Number.isInteger(localPort) || localPort <= 0) return () => {};
   const registration = Symbol('platform-tunnel-bridge');
@@ -42,6 +49,7 @@ export function registerPlatformTunnelBridge(
     machineId: options?.machineId,
     platformUrl: options?.platformUrl,
     ...(platformUrls.length > 1 ? { platformUrls } : {}),
+    ...(options?.platformGenerations ? { platformGenerations: { ...options.platformGenerations } } : {}),
   });
   return () => {
     if (bridgedPorts.get(localPort)?.registration === registration) bridgedPorts.delete(localPort);
@@ -61,15 +69,27 @@ export function isPlatformTunnelPeer(
 /** Binding identity carried by this specific platform bridge, when known. */
 export function platformTunnelIdentityForPeer(
   socket: { remoteAddress?: string | null; remotePort?: number | null } | undefined,
-): { machineId: string; platformUrl?: string; platformUrls?: readonly string[] } | null {
+): {
+  machineId: string;
+  platformUrl?: string;
+  platformUrls?: readonly string[];
+  bindingGeneration?: number;
+  platformGenerations?: Readonly<Record<string, number>>;
+} | null {
   if (!socket?.remoteAddress || !LOOPBACK.has(socket.remoteAddress)) return null;
   if (typeof socket.remotePort !== 'number') return null;
   const entry = bridgedPorts.get(socket.remotePort);
-  return entry?.machineId ? {
+  if (!entry?.machineId) return null;
+  const bindingGeneration = entry.platformUrl
+    ? entry.platformGenerations?.[entry.platformUrl]
+    : undefined;
+  return {
     machineId: entry.machineId,
     platformUrl: entry.platformUrl,
     ...(entry.platformUrls ? { platformUrls: [...entry.platformUrls] } : {}),
-  } : null;
+    ...(bindingGeneration !== undefined ? { bindingGeneration } : {}),
+    ...(entry.platformGenerations ? { platformGenerations: { ...entry.platformGenerations } } : {}),
+  };
 }
 
 /** True when `socket` is bridged over a platform tunnel negotiated for JSON text

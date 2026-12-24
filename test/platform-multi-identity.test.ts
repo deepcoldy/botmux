@@ -3,7 +3,7 @@ import {
   platformTunnelIdentityForPeer,
   registerPlatformTunnelBridge,
 } from '../src/platform/tunnel-peers.js';
-import { resolveDashboardIdentity } from '../src/dashboard/request-identity.js';
+import { resolveDashboardIdentity, resolvePlatformRequestBinding } from '../src/dashboard/request-identity.js';
 
 const A = 'https://platform-a.example.com';
 const B = 'https://staging.example.com';
@@ -34,6 +34,87 @@ describe('multi-platform request identity', () => {
       platformUrl: A,
       platformUrls: [A, B],
     });
+    forget();
+  });
+
+  it('resolves viewer authority from the actual stream origin within the represented set', () => {
+    const bindings = [
+      { platformUrl: A, machineId: 'shared-machine', machineToken: 'token-a' },
+      { platformUrl: B, machineId: 'shared-machine', machineToken: 'token-b' },
+    ];
+    const forget = registerPlatformTunnelBridge(32125, {
+      machineId: 'shared-machine',
+      platformUrl: B,
+      platformUrls: [A, B],
+    });
+    const peer = platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32125 });
+    expect(resolvePlatformRequestBinding({ peer, bindings, primary: bindings[0]!, pendingRemovals: [] })).toEqual({
+      binding: bindings[1], trusted: true,
+    });
+    expect(resolvePlatformRequestBinding({
+      peer,
+      bindings,
+      primary: bindings[0]!,
+      pendingRemovals: [{ platformUrl: B, machineId: 'shared-machine' }],
+    }).trusted).toBe(false);
+    forget();
+  });
+
+  it('binds viewer authority to per-origin generation and rejects unrepresented origins', () => {
+    const bindings = [
+      { platformUrl: A, machineId: 'shared-machine', machineToken: 'token-a', bindingGeneration: 1 },
+      { platformUrl: B, machineId: 'shared-machine', machineToken: 'token-b', bindingGeneration: 2 },
+      { platformUrl: 'https://unrepresented.example.com', machineId: 'shared-machine', machineToken: 'token-c', bindingGeneration: 2 },
+    ];
+    const forget = registerPlatformTunnelBridge(32126, {
+      machineId: 'shared-machine',
+      platformUrl: B,
+      platformUrls: [B, A],
+      platformGenerations: { [A]: 1, [B]: 2 },
+    });
+    const peer = platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32126 })!;
+    expect(peer).toMatchObject({ platformUrl: B, bindingGeneration: 2 });
+    expect(resolvePlatformRequestBinding({ peer, bindings, primary: bindings[0]!, pendingRemovals: [] })).toEqual({
+      binding: bindings[1], trusted: true,
+    });
+    expect(resolvePlatformRequestBinding({
+      peer,
+      bindings: [bindings[0]!, { ...bindings[1]!, bindingGeneration: 3 }, bindings[2]!],
+      primary: bindings[0]!,
+      pendingRemovals: [],
+    })).toEqual({ binding: null, trusted: false });
+    expect(resolvePlatformRequestBinding({
+      peer,
+      bindings,
+      primary: bindings[0]!,
+      pendingRemovals: [{ platformUrl: B, machineId: 'shared-machine', bindingGeneration: 1 }],
+    }).trusted).toBe(true);
+    expect(resolvePlatformRequestBinding({
+      peer,
+      bindings,
+      primary: bindings[0]!,
+      pendingRemovals: [{ platformUrl: B, machineId: 'shared-machine', bindingGeneration: 2 }],
+    }).trusted).toBe(false);
+    expect(resolvePlatformRequestBinding({
+      peer: { ...peer, platformUrl: 'https://unrepresented.example.com', platformGenerations: undefined },
+      bindings,
+      primary: bindings[0]!,
+      pendingRemovals: [],
+    })).toEqual({ binding: null, trusted: false });
+    forget();
+  });
+
+  it('rejects a legacy bridge after a same-triple generation-1 rebind', () => {
+    const forget = registerPlatformTunnelBridge(32127, {
+      machineId: 'shared-machine', platformUrl: A, platformUrls: [A, B],
+    });
+    const peer = platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32127 });
+    expect(resolvePlatformRequestBinding({
+      peer,
+      bindings: [{ platformUrl: A, machineId: 'shared-machine', machineToken: 'token-a', bindingGeneration: 1 }],
+      primary: null,
+      pendingRemovals: [],
+    })).toEqual({ binding: null, trusted: false });
     forget();
   });
 

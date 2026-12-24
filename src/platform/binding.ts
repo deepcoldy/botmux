@@ -21,6 +21,8 @@ export interface PlatformBinding {
   platformUrl: string;
   /** 本机稳定标识（在同一平台内重绑保持不变） */
   machineId: string;
+  /** 同 URL/machine/token 重绑也递增的持久 incarnation；旧记录缺省为 0。 */
+  bindingGeneration?: number;
   /** 用于 pending 条件清理的请求别名；重绑时保留仍可能未清理的旧代际。 */
   requestMachineId?: string;
   /** 隧道凭证（自包含签名，平台验签） */
@@ -67,6 +69,8 @@ export const PLATFORM_BINDING_PATH = join(homedir(), '.botmux', 'platform.json')
 export const PLATFORM_BINDING_REVISION_PATH = join(homedir(), '.botmux', 'platform-binding-revision');
 /** Metadata-only subset; separate so older versions can still parse the legacy numeric tombstone. */
 export const PLATFORM_BINDING_METADATA_REVISION_PATH = join(homedir(), '.botmux', 'platform-binding-metadata-revision');
+/** Global rebind incarnation; survives deletion of every binding row. */
+export const PLATFORM_BINDING_GENERATION_PATH = join(homedir(), '.botmux', 'platform-binding-generation');
 /**
  * Ceiling for platform.json. The v2 store keeps every platform plus per-platform
  * teams and a full v1 primary mirror, so it can legitimately exceed the 64 KiB
@@ -86,6 +90,8 @@ export interface PendingPlatformRemoval {
   platformUrl: string;
   machineId: string;
   machineToken: string;
+  /** Exact binding incarnation captured by the tunnel/pending operation. */
+  bindingGeneration?: number;
   /** 本次解绑操作开始时的请求侧 pending ID；缺失的旧记录绝不猜删新代际。 */
   requestMachineId?: string;
   /** Atomic alias-group intent. Every row carries the same ID and exact source generation. */
@@ -94,6 +100,7 @@ export interface PendingPlatformRemoval {
     platformUrl: string;
     machineId: string;
     machineToken: string;
+    bindingGeneration?: number;
   };
 }
 
@@ -180,6 +187,11 @@ function normalizeBinding(raw: unknown, mode: 'read' | 'write' = 'write'): Platf
     };
     if (typeof value.requestMachineId === 'string' && value.requestMachineId.trim()) {
       binding.requestMachineId = value.requestMachineId.trim();
+    }
+    if (value.bindingGeneration !== undefined) {
+      if (typeof value.bindingGeneration !== 'number' || !Number.isSafeInteger(value.bindingGeneration)
+        || value.bindingGeneration < 1) return null;
+      binding.bindingGeneration = value.bindingGeneration;
     }
     if (typeof value.name === 'string') binding.name = value.name;
     const teams = normalizeTeams(value.teams);
@@ -270,6 +282,18 @@ function writeMetadataRevision(nextRevision: number): void {
   writeSecureHostFileSync(PLATFORM_BINDING_METADATA_REVISION_PATH, `${nextRevision}\n`);
 }
 
+function nextBindingGeneration(state: PlatformBindingState): number {
+  const raw = readSecureHostFileSync(PLATFORM_BINDING_GENERATION_PATH);
+  const persisted = raw === null ? 0 : Number(raw.trim());
+  if (!Number.isSafeInteger(persisted) || persisted < 0) throw new Error('平台绑定 incarnation 代际文件损坏');
+  const rows = state.bindings.reduce((max, binding) => Math.max(max, binding.bindingGeneration ?? 0), 0);
+  return Math.max(persisted, rows) + 1;
+}
+
+function writeBindingGeneration(generation: number): void {
+  writeSecureHostFileSync(PLATFORM_BINDING_GENERATION_PATH, `${generation}\n`);
+}
+
 /**
  * Serialize a commit candidate and reject payloads above the read ceiling.
  * The check runs BEFORE the revision tombstone advances and before any leaf
@@ -320,6 +344,7 @@ function serializedState(state: PlatformBindingState): string {
     // v1 镜像：旧版本与未迁移调用方仍只读这些顶层字段。
     platformUrl: mirrored.platformUrl,
     machineId: mirrored.machineId,
+    ...(mirrored.bindingGeneration !== undefined ? { bindingGeneration: mirrored.bindingGeneration } : {}),
     machineToken: mirrored.machineToken,
     ...(mirrored.requestMachineId !== undefined ? { requestMachineId: mirrored.requestMachineId } : {}),
     ...(mirrored.name !== undefined ? { name: mirrored.name } : {}),
@@ -358,6 +383,7 @@ function hasOnlyMergeableBindingDrift(
     if (!previous
       || previous.machineId !== binding.machineId
       || previous.machineToken !== binding.machineToken
+      || (previous.bindingGeneration ?? 0) !== (binding.bindingGeneration ?? 0)
       || previous.requestMachineId !== binding.requestMachineId
       || previous.name !== binding.name
       || (companionAuthorityUrls.has(binding.platformUrl) && !sameCompanions(previous, binding))) {
@@ -444,6 +470,7 @@ export function writePlatformBinding(binding: PlatformBinding): void {
   if (!normalized) throw new Error('平台绑定字段无效');
   const previousState = readBindingState();
   const previous = primaryOf(previousState);
+  normalized.bindingGeneration = nextBindingGeneration(previousState);
   if (!sameIdentity(previous, normalized)) {
     // 先清旧平台默认基址，再提交新身份，消除跨平台缓存污染的中断窗口。
     clearPlatformClientDefaultsForRebind();
@@ -456,6 +483,7 @@ export function writePlatformBinding(binding: PlatformBinding): void {
     bindings: [normalized],
   });
   // 先推进旧平台代际墓碑，再提交新身份叶子，消除跨平台缓存污染的中断窗口。
+  writeBindingGeneration(normalized.bindingGeneration);
   writeRevision(nextRevision);
   writeSecureHostFileSync(PLATFORM_BINDING_PATH, data, PLATFORM_BINDING_MAX_BYTES);
 }
@@ -526,8 +554,10 @@ export function upsertPlatformBinding(
     }
     cleanupRequestIds.add(requestMachineId ?? normalized.machineId);
     if (opts.pendingMachineId) cleanupRequestIds.add(opts.pendingMachineId);
+    const bindingGeneration = nextBindingGeneration(state);
     const next: PlatformBinding = {
       ...normalized,
+      bindingGeneration,
       ...(requestMachineId !== undefined ? { requestMachineId } : {}),
       ...(normalized.name === undefined && existing?.name !== undefined ? { name: existing.name } : {}),
       ...(normalized.teams === undefined && existing?.teams !== undefined ? { teams: existing.teams } : {}),
@@ -542,6 +572,7 @@ export function upsertPlatformBinding(
     if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
     const nextRevision = state.revision + 1;
     const data = serializeCommit({ revision: nextRevision, metadataRevision: state.metadataRevision, primary, bindings });
+    writeBindingGeneration(bindingGeneration);
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return { primary, bindings };
@@ -622,7 +653,13 @@ export function removePlatformBinding(
     machineId?: string;
     machineToken?: string;
     requestMachineId?: string;
-    groupSource?: { platformUrl: string; machineId: string; machineToken: string };
+    bindingGeneration?: number;
+    groupSource?: {
+      platformUrl: string;
+      machineId: string;
+      machineToken: string;
+      bindingGeneration?: number;
+    };
   } = {},
 ): { removed: PlatformBinding[]; remaining: PlatformBinding[]; sourceReplaced?: boolean } {
   const normalized = platformUrl === undefined ? undefined : normalizePersistedPlatformUrl(platformUrl);
@@ -638,7 +675,8 @@ export function removePlatformBinding(
     if (expected.groupSource) {
       const source = state.bindings.find(binding => binding.platformUrl === expected.groupSource!.platformUrl);
       if (source && (source.machineId !== expected.groupSource.machineId
-        || source.machineToken !== expected.groupSource.machineToken)) {
+        || source.machineToken !== expected.groupSource.machineToken
+        || (source.bindingGeneration ?? 0) !== (expected.groupSource.bindingGeneration ?? 0))) {
         // The source was rebound after the group intent was queued. Check this
         // under the SAME binding leaf lock as the target delete so a mid-group
         // replacement cannot authorize deletion of the remaining siblings.
@@ -654,7 +692,9 @@ export function removePlatformBinding(
       : state.bindings.find(binding => binding.platformUrl === normalized);
     // A delayed frame from a replaced tunnel must not delete the new identity.
     if (candidate && ((expected.machineId !== undefined && candidate.machineId !== expected.machineId)
-      || (expected.machineToken !== undefined && candidate.machineToken !== expected.machineToken))) {
+      || (expected.machineToken !== undefined && candidate.machineToken !== expected.machineToken)
+      || (expected.bindingGeneration !== undefined
+        && (candidate.bindingGeneration ?? 0) !== expected.bindingGeneration))) {
       // A replacement identity is present: never touch its pending record.
       return { removed: [], remaining: state.bindings, cleanup: 'none' as const };
     }
@@ -842,7 +882,7 @@ export function publicReverseProxyBaseUrl(): string | null {
 export function setPlatformTeams(
   teams: PlatformTeam[],
   platformUrl?: string,
-  expected: { machineId?: string; machineToken?: string } = {},
+  expected: { machineId?: string; machineToken?: string; bindingGeneration?: number } = {},
 ): PlatformTeam[] {
   const normalized = platformUrl === undefined ? undefined : normalizePersistedPlatformUrl(platformUrl);
   const normalizedTeams = normalizeTeams(teams) ?? [];
@@ -852,7 +892,9 @@ export function setPlatformTeams(
     if (index < 0) return [];
     const current = state.bindings[index]!;
     if ((expected.machineId !== undefined && current.machineId !== expected.machineId)
-      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)) return [];
+      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)
+      || (expected.bindingGeneration !== undefined
+        && (current.bindingGeneration ?? 0) !== expected.bindingGeneration)) return [];
     const bindings = [...state.bindings];
     const representedUrls = new Set(state.bindings
       .filter(binding => binding.platformUrl === current.platformUrl || isReciprocalSameMachineAlias(current, binding))
@@ -880,7 +922,7 @@ export function setPlatformTeams(
 export function setPlatformCompanionOrigins(
   companionOrigins: readonly string[],
   platformUrl: string,
-  expected: { machineId?: string; machineToken?: string } = {},
+  expected: { machineId?: string; machineToken?: string; bindingGeneration?: number } = {},
 ): string[] {
   const normalized = normalizePersistedPlatformUrl(platformUrl);
   return withLockedBindingState((state, parent) => {
@@ -888,7 +930,9 @@ export function setPlatformCompanionOrigins(
     if (index < 0) return [];
     const current = state.bindings[index]!;
     if ((expected.machineId !== undefined && current.machineId !== expected.machineId)
-      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)) return [];
+      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)
+      || (expected.bindingGeneration !== undefined
+        && (current.bindingGeneration ?? 0) !== expected.bindingGeneration)) return [];
     const nextCompanions = normalizeCompanionOrigins(companionOrigins, current.platformUrl);
     const previousCompanions = current.companionOrigins ?? [];
     if (previousCompanions.length === nextCompanions.length
@@ -933,10 +977,14 @@ function normalizePendingRemoval(raw: unknown): PendingPlatformRemoval {
         ? record.requestMachineId.trim()
         : null;
     if (requestMachineId === null) throw new Error('平台待删除记录文件损坏');
+    if (record.bindingGeneration !== undefined
+      && (typeof record.bindingGeneration !== 'number' || !Number.isSafeInteger(record.bindingGeneration)
+        || record.bindingGeneration < 1)) throw new Error('平台待删除记录文件损坏');
     const identity = {
       platformUrl: normalizePersistedPlatformUrl(record.platformUrl),
       machineId: record.machineId.trim(),
       machineToken: record.machineToken,
+      ...(record.bindingGeneration !== undefined ? { bindingGeneration: record.bindingGeneration } : {}),
       ...(requestMachineId !== undefined ? { requestMachineId } : {}),
     };
     let group: Pick<PendingPlatformRemoval, 'groupId' | 'groupSource'> = {};
@@ -952,12 +1000,16 @@ function normalizePendingRemoval(raw: unknown): PendingPlatformRemoval {
         || typeof value.machineToken !== 'string' || !value.machineToken) {
         throw new Error('平台待删除记录文件损坏');
       }
+      if (value.bindingGeneration !== undefined
+        && (typeof value.bindingGeneration !== 'number' || !Number.isSafeInteger(value.bindingGeneration)
+          || value.bindingGeneration < 1)) throw new Error('平台待删除记录文件损坏');
       group = {
         groupId: record.groupId,
         groupSource: {
           platformUrl: normalizePersistedPlatformUrl(value.platformUrl),
           machineId: value.machineId.trim(),
           machineToken: value.machineToken,
+          ...(value.bindingGeneration !== undefined ? { bindingGeneration: value.bindingGeneration } : {}),
         },
       };
     }
@@ -988,11 +1040,13 @@ function samePendingIdentity(left: PendingPlatformRemoval, right: PendingPlatfor
   return left.platformUrl === right.platformUrl
     && left.machineId === right.machineId
     && left.machineToken === right.machineToken
+    && (left.bindingGeneration ?? 0) === (right.bindingGeneration ?? 0)
     && left.requestMachineId === right.requestMachineId
     && left.groupId === right.groupId
     && left.groupSource?.platformUrl === right.groupSource?.platformUrl
     && left.groupSource?.machineId === right.groupSource?.machineId
-    && left.groupSource?.machineToken === right.groupSource?.machineToken;
+    && left.groupSource?.machineToken === right.groupSource?.machineToken
+    && (left.groupSource?.bindingGeneration ?? 0) === (right.groupSource?.bindingGeneration ?? 0);
 }
 
 function parsePendingPlatformRemovals(raw: string | null): PendingPlatformRemoval[] {
@@ -1043,8 +1097,17 @@ export function addPendingPlatformRemovals(input: readonly PendingPlatformRemova
       const key = pendingRemovalKey(item);
       const existing = byKey.get(key);
       if (existing) {
-        if (!samePendingIdentity(existing, item)) throw new Error('平台待删除记录代际冲突');
-        continue;
+        if (samePendingIdentity(existing, item)) continue;
+        if (existing.requestMachineId === undefined && item.requestMachineId !== undefined
+          && samePendingIdentity({ ...existing, requestMachineId: item.requestMachineId }, item)) {
+          // A legacy delete may learn its exact pending request alias only from
+          // PlatformPendingCleanupError. Enrich that one field without changing
+          // the operation ID, group source, or any identity/credential field.
+          byKey.set(key, item);
+          added += 1;
+          continue;
+        }
+        throw new Error('平台待删除记录代际冲突');
       }
       // Validate every row before the single leaf write: no partial group can
       // become visible if a later row conflicts or serialization exceeds limits.

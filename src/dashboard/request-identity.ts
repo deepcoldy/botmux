@@ -237,10 +237,16 @@ export function isPlatformDashboardAuthSessionLiveForBindings(input: {
  * tests against the production decision instead of only by a 10k-line server.
  */
 export interface PlatformRequestBindingInput {
-  peer: { machineId: string; platformUrl?: string } | null;
+  peer: {
+    machineId: string;
+    platformUrl?: string;
+    platformUrls?: readonly string[];
+    bindingGeneration?: number;
+    platformGenerations?: Readonly<Record<string, number>>;
+  } | null;
   bindings: PlatformBinding[];
   /** Durable pending removals; null means the store exists but is untrusted. */
-  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string; bindingGeneration?: number }> | null;
   primary: PlatformBinding | null;
 }
 
@@ -255,15 +261,26 @@ export function resolvePlatformRequestBinding(
 ): PlatformRequestBindingResolution {
   const { peer, bindings, primary } = input;
   if (!peer) return { binding: primary, trusted: true };
+  const peerGeneration = peer.bindingGeneration ?? 0;
+  if (peer.platformUrl && peer.platformUrls && !peer.platformUrls.includes(peer.platformUrl)) {
+    return { binding: null, trusted: false };
+  }
+  if (peer.platformUrl && peer.platformGenerations
+    && (peer.platformGenerations[peer.platformUrl] ?? 0) !== peerGeneration) {
+    return { binding: null, trusted: false };
+  }
   const peerBinding = bindings.find(binding =>
     binding.machineId === peer.machineId
-    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl),
+    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl)
+    && (binding.bindingGeneration ?? 0) === peerGeneration,
   ) ?? null;
   if (!peerBinding) return { binding: null, trusted: false };
   if (input.pendingRemovals === null) return { binding: peerBinding, trusted: false };
   const revoked = (input.pendingRemovals ?? []).some(pending =>
     pending.machineId === peerBinding.machineId
-    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl),
+    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl)
+    && (pending.bindingGeneration === undefined
+      || pending.bindingGeneration === peerGeneration),
   );
   if (revoked) return { binding: peerBinding, trusted: false };
   return { binding: peerBinding, trusted: true };

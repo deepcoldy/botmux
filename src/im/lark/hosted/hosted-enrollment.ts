@@ -561,7 +561,8 @@ interface SamePlatformAliasProof {
 
 function sameBindingAuthority(left: PlatformBinding | null, right: PlatformBinding): boolean {
   if (!left || left.platformUrl !== right.platformUrl
-    || left.machineId !== right.machineId || left.machineToken !== right.machineToken) return false;
+    || left.machineId !== right.machineId || left.machineToken !== right.machineToken
+    || (left.bindingGeneration ?? 0) !== (right.bindingGeneration ?? 0)) return false;
   const leftCompanions = left.companionOrigins ?? [];
   const rightCompanions = right.companionOrigins ?? [];
   return leftCompanions.length === rightCompanions.length

@@ -51,7 +51,13 @@ export interface PlatformTunnelSupervisorOptions {
       machineId: string;
       machineToken: string;
       requestMachineId?: string;
-      groupSource?: { platformUrl: string; machineId: string; machineToken: string };
+      bindingGeneration?: number;
+      groupSource?: {
+        platformUrl: string;
+        machineId: string;
+        machineToken: string;
+        bindingGeneration?: number;
+      };
     },
   ) => { removed: PlatformBinding[]; remaining: PlatformBinding[]; sourceReplaced?: boolean };
   onBindingRemoved?: (binding: PlatformBinding) => void;
@@ -71,13 +77,16 @@ function pendingKey(item: PendingPlatformRemoval): string {
 }
 
 function bindingGenerationKey(binding: PlatformBinding): string {
-  return JSON.stringify([binding.platformUrl, binding.machineId, binding.machineToken]);
+  return JSON.stringify([
+    binding.platformUrl, binding.machineId, binding.machineToken, binding.bindingGeneration ?? 0,
+  ]);
 }
 
 function sameIdentity(item: PendingPlatformRemoval, source: PlatformBinding): boolean {
   return item.platformUrl === source.platformUrl
     && item.machineId === source.machineId
-    && item.machineToken === source.machineToken;
+    && item.machineToken === source.machineToken
+    && (item.bindingGeneration ?? 0) === (source.bindingGeneration ?? 0);
 }
 
 /**
@@ -124,6 +133,7 @@ export class PlatformTunnelSupervisor {
       platformUrl: source.platformUrl,
       machineId: source.machineId,
       machineToken: source.machineToken,
+      ...(source.bindingGeneration !== undefined ? { bindingGeneration: source.bindingGeneration } : {}),
       ...(requestMachineId !== undefined ? { requestMachineId } : {}),
     };
     try {
@@ -145,12 +155,14 @@ export class PlatformTunnelSupervisor {
       platformUrl: source.platformUrl,
       machineId: source.machineId,
       machineToken: source.machineToken,
+      ...(source.bindingGeneration !== undefined ? { bindingGeneration: source.bindingGeneration } : {}),
     };
     const items = sources.map((binding, index): PendingPlatformRemoval => ({
       removalId: `${groupId}-${index}`,
       platformUrl: binding.platformUrl,
       machineId: binding.machineId,
       machineToken: binding.machineToken,
+      ...(binding.bindingGeneration !== undefined ? { bindingGeneration: binding.bindingGeneration } : {}),
       ...(binding.requestMachineId !== undefined ? { requestMachineId: binding.requestMachineId } : {}),
       groupId,
       groupSource,
@@ -170,6 +182,23 @@ export class PlatformTunnelSupervisor {
       this.pendingStateTrusted = false;
       this.options.log?.('新增别名组待删除解绑记录失败，平台隧道保持关闭', error);
       return null;
+    }
+  }
+
+  private enrichPendingRequestId(groupId: string, target: PlatformBinding, requestMachineId?: string): void {
+    if (!requestMachineId) return;
+    const item = [...this.pendingRemovals.values()].find(candidate => candidate.groupId === groupId
+      && candidate.platformUrl === target.platformUrl);
+    if (!item || item.requestMachineId !== undefined) return;
+    const enriched = { ...item, requestMachineId };
+    try {
+      if (this.options.pendingStore?.addAll) this.options.pendingStore.addAll([enriched]);
+      else this.options.pendingStore?.add(enriched);
+      this.pendingRemovals.set(pendingKey(enriched), enriched);
+    } catch (error) {
+      this.pendingWriteFailed = true;
+      this.pendingStateTrusted = false;
+      this.options.log?.('补全别名组待删除请求 ID 失败，平台隧道保持关闭', error);
     }
   }
 
@@ -196,6 +225,7 @@ export class PlatformTunnelSupervisor {
     return this.options.signature?.(binding) ?? JSON.stringify({
       machineId: binding.machineId,
       machineToken: binding.machineToken,
+      bindingGeneration: binding.bindingGeneration ?? 0,
       name: binding.name,
     });
   }
@@ -206,7 +236,7 @@ export class PlatformTunnelSupervisor {
       // Membership changes must tear down stale alias identity keys and data
       // bridges even when the owner URL/machine/token itself is unchanged.
       represented: candidate.representedBindings.map(binding => [
-        binding.platformUrl, binding.machineId, binding.machineToken,
+        binding.platformUrl, binding.machineId, binding.machineToken, binding.bindingGeneration ?? 0,
       ]),
     });
   }
@@ -232,7 +262,8 @@ export class PlatformTunnelSupervisor {
     }
     for (const [platformUrl, previous] of this.knownBindings) {
       const next = current.get(platformUrl);
-      if (!next || next.machineId !== previous.machineId) this.revokeBinding(previous);
+      if (!next || next.machineId !== previous.machineId
+        || (next.bindingGeneration ?? 0) !== (previous.bindingGeneration ?? 0)) this.revokeBinding(previous);
     }
     this.knownBindings = current;
   }
@@ -309,7 +340,8 @@ export class PlatformTunnelSupervisor {
             const currentSource = pendingSourceBindings.find(binding =>
               binding.platformUrl === source.groupSource!.platformUrl);
             if (currentSource && (currentSource.machineId !== source.groupSource.machineId
-              || currentSource.machineToken !== source.groupSource.machineToken)) {
+              || currentSource.machineToken !== source.groupSource.machineToken
+              || (currentSource.bindingGeneration ?? 0) !== (source.groupSource.bindingGeneration ?? 0))) {
               // A human rebind replaced the source generation after this group
               // was durably queued. Cancel the old group instead of deleting
               // aliases through the replacement's current companion claims.
@@ -322,6 +354,7 @@ export class PlatformTunnelSupervisor {
               machineId: source.machineId,
               machineToken: source.machineToken,
               requestMachineId: source.requestMachineId,
+              bindingGeneration: source.bindingGeneration ?? 0,
               ...(source.groupSource ? { groupSource: source.groupSource } : {}),
             });
             if (result.sourceReplaced && source.groupId) {
@@ -389,7 +422,8 @@ export class PlatformTunnelSupervisor {
   private handleRemoteUnbound(source: PlatformBinding): void {
     const current = this.options.readBindings();
     const currentSource = current.find(binding => binding.platformUrl === source.platformUrl
-      && binding.machineId === source.machineId && binding.machineToken === source.machineToken);
+      && binding.machineId === source.machineId && binding.machineToken === source.machineToken
+      && (binding.bindingGeneration ?? 0) === (source.bindingGeneration ?? 0));
     // A stale frame may settle only its own exact (now absent) row; it must not
     // discover aliases through a replacement binding. A live machine-level
     // unbound, however, applies to every currently verified reciprocal alias.
@@ -418,17 +452,18 @@ export class PlatformTunnelSupervisor {
           machineId: target.machineId,
           machineToken: target.machineToken,
           requestMachineId: target.requestMachineId,
+          bindingGeneration: target.bindingGeneration ?? 0,
           ...(isGroup ? {
             groupSource: {
               platformUrl: source.platformUrl,
               machineId: source.machineId,
               machineToken: source.machineToken,
+              bindingGeneration: source.bindingGeneration ?? 0,
             },
           } : {}),
         });
         results.set(target.platformUrl, result);
-        if (isGroup && groupId && (result.sourceReplaced
-          || (target.platformUrl === source.platformUrl && result.removed.length === 0))) {
+        if (isGroup && groupId && result.sourceReplaced) {
           // A source replacement revokes the old group's authority immediately.
           // Do not continue into siblings; settle rows already deleted, then
           // cancel only this operation's intents.
@@ -454,7 +489,13 @@ export class PlatformTunnelSupervisor {
         }
       } catch (error) {
         this.options.log?.(`远端解绑落盘失败 ${target.platformUrl}`, error);
-        if (!isGroup) {
+        if (isGroup && groupId) {
+          this.enrichPendingRequestId(
+            groupId,
+            target,
+            error instanceof PlatformPendingCleanupError ? error.requestMachineId : undefined,
+          );
+        } else if (!isGroup) {
           this.addPending(
             target,
             error instanceof PlatformPendingCleanupError ? error.requestMachineId : target.requestMachineId,

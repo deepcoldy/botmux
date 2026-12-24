@@ -1,8 +1,16 @@
 import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { EventDispatcher } from '@larksuiteoapi/node-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
 import type { HostedTunnelStateSnapshot } from '../src/im/lark/hosted/tunnel-state.js';
+import {
+  startHostedLarkConnection,
+  updateHostedLarkTunnelState,
+  type HostedConnection,
+} from '../src/im/lark/transport/hosted-connection.js';
 import {
   clearPlatformBinding,
   readPlatformBindingByUrl,
@@ -10,6 +18,7 @@ import {
   type PlatformBinding,
 } from '../src/platform/binding.js';
 import { hostedLarkIdentityKeysFor, hostedTurnProofKeysFor } from '../src/platform/hosted-lark-identity.js';
+import { platformTunnelIdentityForPeer } from '../src/platform/tunnel-peers.js';
 import { PlatformOriginFailover } from '../src/platform/origin-failover.js';
 import {
   startPlatformTunnelClient,
@@ -36,6 +45,7 @@ class FakeSocket extends EventEmitter {
 }
 
 const handles: TunnelClientHandle[] = [];
+const hostedConnections: HostedConnection[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -45,6 +55,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const handle of handles.splice(0)) handle.stop();
+  for (const connection of hostedConnections.splice(0)) connection.close();
   clearPlatformBinding();
   vi.useRealTimers();
 });
@@ -54,16 +65,18 @@ function startTunnel(
   log = vi.fn(),
   representedBindings?: readonly PlatformBinding[],
   onRepresentedBindingsChanged?: () => void,
+  dashboardPort = 7891,
 ) {
   const states: HostedTunnelStateSnapshot[] = [];
   const options: TunnelClientOptions = {
-    binding: {
+    binding: representedBindings?.[0] ?? {
       platformUrl: TUNNEL,
       machineId: MACHINE,
       machineToken: 'machine-token-never-log',
+      bindingGeneration: readPlatformBindingByUrl(TUNNEL)?.bindingGeneration ?? 1,
       companionOrigins: [WEB],
     },
-    getDashboardPort: () => 7891,
+    getDashboardPort: () => dashboardPort,
     getDashboardToken: () => null,
     getVersion: () => '0.0.0-test',
     applyClientDefaults: false,
@@ -236,6 +249,77 @@ describe('platform tunnel companion failover', () => {
     ]);
   });
 
+  it('does not treat an expired DATA stream 404 as origin failure', async () => {
+    const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      probe,
+      log: () => {},
+    });
+    startTunnel(selector);
+    const control = FakeSocket.instances[0]!;
+    control.readyState = 1;
+    control.emit('open');
+    control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+    control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'expired-stream' }));
+    for (const socket of FakeSocket.instances.slice(-3)) {
+      socket.emit('unexpected-response', {}, { statusCode: 404 });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selector.activeOrigin()).toBe(TUNNEL);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('attributes a shared data bridge to the actual stream origin', async () => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address !== 'object') throw new Error('missing loopback port');
+    const owner: PlatformBinding = {
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'token-owner',
+      bindingGeneration: 1,
+      companionOrigins: [WEB],
+    };
+    const alias: PlatformBinding = {
+      platformUrl: WEB,
+      machineId: MACHINE,
+      machineToken: 'token-alias',
+      bindingGeneration: 2,
+      companionOrigins: [TUNNEL],
+    };
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe: async () => ({ ok: true, reason: 'verified' }),
+      log: () => {},
+    });
+    await selector.noteTransportFailure(TUNNEL, 'ECONNRESET');
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias], undefined, address.port);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'viewer-origin' }));
+      const data = FakeSocket.instances.at(-1)!;
+      data.readyState = 1;
+      data.emit('open');
+      const [socket] = await once(server, 'connection');
+      await vi.waitFor(() => expect(platformTunnelIdentityForPeer(socket)).not.toBeNull());
+      expect(platformTunnelIdentityForPeer(socket)).toEqual({
+        machineId: MACHINE,
+        platformUrl: WEB,
+        platformUrls: [WEB, TUNNEL],
+        bindingGeneration: 2,
+        platformGenerations: { [TUNNEL]: 1, [WEB]: 2 },
+      });
+    } finally {
+      handle.stop();
+      server.close();
+    }
+  });
+
   it('does not probe after the tunnel has stopped', async () => {
     const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
     const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
@@ -307,6 +391,70 @@ describe('platform tunnel companion failover', () => {
     expect(hostedTurnProofKeysFor({ machineId: MACHINE, platformUrl: WEB })).toEqual([]);
   });
 
+  it('shares one revision per snapshot round and preserves the precise data outage boundary', async () => {
+    vi.setSystemTime(1_000);
+    const owner: PlatformBinding = {
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'token-owner',
+      companionOrigins: [WEB],
+    };
+    const alias: PlatformBinding = {
+      platformUrl: WEB,
+      machineId: MACHINE,
+      machineToken: 'token-alias',
+      companionOrigins: [TUNNEL],
+    };
+    const { states } = startTunnel(
+      new PlatformOriginFailover(TUNNEL, [WEB], { log: () => {} }),
+      vi.fn(),
+      [owner, alias],
+    );
+    const lifecycle = { onReady: vi.fn(), onReconnecting: vi.fn(), onReconnected: vi.fn() };
+    const appId = 'cli_dual_snapshot_revision';
+    hostedConnections.push(startHostedLarkConnection({
+      appId,
+      platformUrl: TUNNEL,
+      eventDispatcher: new EventDispatcher({}),
+      lifecycle,
+      now: () => Date.now(),
+    }));
+    await Promise.resolve();
+
+    const control = FakeSocket.instances[0]!;
+    control.readyState = 1;
+    control.emit('open');
+    control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+    const connected = states.filter(state => state.state === 'connected');
+    expect(connected.map(state => state.revision)).toEqual([2, 2]);
+    expect(updateHostedLarkTunnelState(appId, connected[0]!)).toBe('applied');
+
+    const failCurrentWave = (): void => {
+      for (const socket of FakeSocket.instances.slice(-3)) {
+        socket.emit('unexpected-response', {}, { statusCode: 400 });
+      }
+    };
+    const openStream = (streamId: string): void => {
+      control.emit('message', JSON.stringify({ type: 'open-stream', streamId }));
+      failCurrentWave();
+    };
+    vi.setSystemTime(5_000);
+    openStream('data-outage-first');
+    await vi.advanceTimersByTimeAsync(150);
+    failCurrentWave();
+
+    vi.setSystemTime(305_000);
+    openStream('data-outage-second');
+    await vi.advanceTimersByTimeAsync(150);
+    failCurrentWave();
+
+    const dataOutage = states.filter(state => state.dataState === 'reconnecting');
+    expect(dataOutage.map(state => state.revision)).toEqual([3, 3]);
+    expect(dataOutage.map(state => state.dataOutageSince)).toEqual([5_150, 5_150]);
+    expect(updateHostedLarkTunnelState(appId, dataOutage[0]!)).toBe('applied');
+    expect(lifecycle.onReconnecting).toHaveBeenCalledExactlyOnceWith(5_150, 1_000);
+  });
+
   it('notifies represented membership changes immediately after an authenticated pair update', async () => {
     const owner: PlatformBinding = {
       platformUrl: TUNNEL,
@@ -321,11 +469,12 @@ describe('platform tunnel companion failover', () => {
       companionOrigins: [TUNNEL],
     };
     upsertPlatformBinding(owner);
+    const currentOwner = readPlatformBindingByUrl(TUNNEL)!;
     const onRepresentedBindingsChanged = vi.fn();
     startTunnel(
       new PlatformOriginFailover(TUNNEL, [WEB], { log: () => {} }),
       vi.fn(),
-      [owner, alias],
+      [currentOwner, alias],
       onRepresentedBindingsChanged,
     );
     const control = FakeSocket.instances[0]!;
