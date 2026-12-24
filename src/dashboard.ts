@@ -509,9 +509,12 @@ import {
   readPlatformBindings,
   readPlatformBindingByUrl,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
+  onPlatformBindingAuthScopeChange,
+  platformBindingAuthScopeOrigin,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
@@ -900,7 +903,7 @@ function dashboardRequestIdentity(
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
     platformMachineId: platformBinding?.machineId ?? null,
-    platformUrl: platformBinding?.platformUrl ?? null,
+    platformUrl: resolution.authScopePlatformUrl ?? platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
@@ -11042,12 +11045,15 @@ const platformTunnels = new PlatformTunnelSupervisor({
   pendingStore: {
     load: readPendingPlatformRemovals,
     add: addPendingPlatformRemoval,
+    addAll: addPendingPlatformRemovals,
     remove: removePendingPlatformRemoval,
   },
   onBindingRemoved: revokeRemovedPlatformBinding,
+  isPrimary: binding => readPlatformBinding()?.platformUrl === binding.platformUrl,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,
     machineToken: binding.machineToken,
+    bindingGeneration: binding.bindingGeneration ?? 0,
     name: binding.name,
     primary: readPlatformBinding()?.platformUrl === binding.platformUrl,
   }),
@@ -11070,6 +11076,8 @@ const platformTunnels = new PlatformTunnelSupervisor({
     let secondaryTeamSyncRev = '';
     const handle = startPlatformTunnelClient({
       binding,
+      representedBindings: hooks.representedBindings,
+      onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,
@@ -11090,6 +11098,11 @@ const platformTunnels = new PlatformTunnelSupervisor({
     return handle;
   },
   log: (message, error) => logger.warn(`[platform-tunnel] ${message}: ${error instanceof Error ? error.message : String(error ?? '')}`),
+});
+onPlatformBindingAuthScopeChange(({ previous, next }) => {
+  if (platformBindingAuthScopeOrigin(previous) !== platformBindingAuthScopeOrigin(next)) {
+    revokeRemovedPlatformBinding(previous);
+  }
 });
 onPlatformClientDefaultsChange(() => {
   void broadcastOpenApiTransportReload();
