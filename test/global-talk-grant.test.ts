@@ -29,8 +29,8 @@ function makeGrantFixture() {
   let now = 1_700_000_000_000;
   const deps: GlobalTalkGrantDeps = {
     now: () => now,
+    getOwnerOpenId: () => 'ou_owner',
     getReceiverBotOpenId: () => 'ou_self_bot',
-    hasDurableAnchor: () => true,
     addGlobalGrant: async (_appId, openId, quota, expiresAt) => {
       const created = !store.has(openId);
       store.set(openId, {
@@ -132,7 +132,7 @@ describe('global-talk-grant service', () => {
       receiverLarkAppId: 'cli_a',
       subjectOpenIds: ['ou_alice', 'ou_carol'],
     }, f.deps);
-    expect(readback.ok).toBe(true);
+    expect(readback).toMatchObject({ ok: true, grantsTalk: false });
     if (readback.ok) {
       expect(readback.subjects).toEqual([
         { subjectOpenId: 'ou_alice', globalGrantActive: false, changed: false, grantsTalk: false, grantsOperate: false },
@@ -211,6 +211,55 @@ describe('global-talk-grant service', () => {
     }, f.deps);
     expect(boundary.ok).toBe(true);
     expect(f.store.has('ou_alice')).toBe(true);
+  });
+
+  it('requires a resolved owner before creating a new global restriction anchor', async () => {
+    const f = makeGrantFixture();
+    const res = await applyGlobalTalkGrantRequest({
+      operation: 'grant', receiverLarkAppId: 'cli_a', subjectOpenIds: ['ou_alice'],
+    }, { ...f.deps, getOwnerOpenId: () => undefined });
+    expect(res).toMatchObject({ ok: false, status: 422, error: 'receiver_owner_missing' });
+    expect(f.store.size).toBe(0);
+  });
+
+  it('returns committed subjects in partial when a later write fails', async () => {
+    const f = makeGrantFixture();
+    const add = f.deps.addGlobalGrant;
+    const res = await applyGlobalTalkGrantRequest({
+      operation: 'grant', receiverLarkAppId: 'cli_a', subjectOpenIds: ['ou_alice', 'ou_fail', 'ou_unwritten'], quota: 3,
+    }, {
+      ...f.deps,
+      addGlobalGrant: async (app, id, quota, expiresAt) => id === 'ou_fail'
+        ? { ok: false, reason: 'injected_write_failure' }
+        : add(app, id, quota, expiresAt),
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      error: 'injected_write_failure',
+      partial: [{ subjectOpenId: 'ou_alice', globalGrantActive: true, quota: { limit: 3, used: 0 } }],
+    });
+    expect([...f.store.keys()]).toEqual(['ou_alice']);
+  });
+
+  it('converts a thrown later write into a structured partial failure', async () => {
+    const f = makeGrantFixture();
+    const add = f.deps.addGlobalGrant;
+    const res = await applyGlobalTalkGrantRequest({
+      operation: 'grant', receiverLarkAppId: 'cli_a', subjectOpenIds: ['ou_alice', 'ou_fail', 'ou_unwritten'], quota: 3,
+    }, {
+      ...f.deps,
+      addGlobalGrant: async (app, id, quota, expiresAt) => {
+        if (id === 'ou_fail') throw new Error('EISDIR injected by test');
+        return add(app, id, quota, expiresAt);
+      },
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      status: 500,
+      error: 'grant_write_failed',
+      partial: [{ subjectOpenId: 'ou_alice', globalGrantActive: true }],
+    });
+    expect([...f.store.keys()]).toEqual(['ou_alice']);
   });
 });
 
@@ -367,15 +416,15 @@ describe('MemberAccessSection global talk grant workflow', () => {
     });
     await settle();
 
-    expect(renderer.root.findAllByProps({ 'data-global-load-error': true })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-global-read-error': 'error' })).toHaveLength(1);
     // 故障时不把已有/未知全局授权伪装成空：重试入口存在。
-    expect(renderer.root.findAllByProps({ 'data-action': 'global-retry' })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-global-read-error': 'error' })).toHaveLength(1);
 
     await act(async () => {
-      renderer.root.findByProps({ 'data-action': 'global-retry' }).props.onClick();
+      renderer.root.findByProps({ 'data-global-read-error': 'error' }).findByType('button').props.onClick();
     });
     await settle();
-    expect(renderer.root.findAllByProps({ 'data-global-load-error': true })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-global-read-error': 'error' })).toHaveLength(0);
     expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' }).findAllByProps({ 'data-action': 'row-revoke-global' }))
       .toHaveLength(1);
   });
@@ -392,7 +441,7 @@ describe('MemberAccessSection global talk grant workflow', () => {
       if (target.endsWith('/grants/global') && method === 'GET') return jsonResponse(200, { ok: true, items: globalItems });
       if (target.endsWith('/grants/global') && method === 'POST' && body.operation === 'grant') {
         globalItems.push({ openId: 'ou_u1' });
-        return jsonResponse(500, { ok: false, error: 'partial', partial: [{ subjectOpenId: 'ou_u1' }] });
+        return jsonResponse(500, { ok: false, error: 'partial', partial: [{ subjectOpenId: 'ou_u1', globalGrantActive: true, grantsTalk: true }] });
       }
       return jsonResponse(404, { ok: false });
     }) as any;
@@ -418,7 +467,7 @@ describe('MemberAccessSection global talk grant workflow', () => {
     });
     await settle();
 
-    expect(toast).toHaveBeenCalledWith('globalGrants.partialSuccess', expect.objectContaining({ kind: 'warning' }));
+    expect(toast).toHaveBeenCalledWith('grantAdmin.grantGlobalPartial', expect.objectContaining({ kind: 'warning' }));
     // 成功的 ou_u1 出现全局撤销按钮；失败的 ou_u2 仍保持勾选。
     expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' }).findAllByProps({ 'data-action': 'row-revoke-global' }))
       .toHaveLength(1);
@@ -458,11 +507,11 @@ describe('MemberAccessSection global talk grant workflow', () => {
       renderer = TestRenderer.create(React.createElement(MemberAccessSection, { chat: chatA, members: botsA, tr }));
     });
     await settle();
-    expect(renderer.root.findAllByProps({ 'data-global-load-error': true })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-global-read-error': 'error' })).toHaveLength(1);
 
     // 发起 A 的慢重试。
     await act(async () => {
-      renderer.root.findByProps({ 'data-action': 'global-retry' }).props.onClick();
+      renderer.root.findByProps({ 'data-global-read-error': 'error' }).findByType('button').props.onClick();
     });
     await settle(3);
 
@@ -498,7 +547,7 @@ describe('MemberAccessSection global talk grant workflow', () => {
         return jsonResponse(200, { ok: true, items: [] });
       }
       if (target.endsWith('/grants/global') && method === 'POST' && body.operation === 'grant') {
-        return jsonResponse(200, { ok: true, subjects: [{ subjectOpenId: 'ou_u1' }] });
+        return jsonResponse(200, { ok: true, subjects: [{ subjectOpenId: 'ou_u1', globalGrantActive: true, grantsTalk: true }] });
       }
       return jsonResponse(404, { ok: false });
     }) as any;
@@ -552,7 +601,7 @@ describe('MemberAccessSection global talk grant workflow', () => {
         if (method === 'POST' && target.includes('/cli_a/') && body.operation === 'grant') {
           await aPost;
           // partial：第一主体已落库，但响应在切 Bot 后才放行。
-          return jsonResponse(500, { ok: false, partial: [{ subjectOpenId: 'ou_u1' }] });
+          return jsonResponse(500, { ok: false, partial: [{ subjectOpenId: 'ou_u1', globalGrantActive: true, grantsTalk: true }] });
         }
         return jsonResponse(200, { ok: true, items: [] });
       }
@@ -711,11 +760,11 @@ describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {
     await settle();
 
     // 首次 500：展示错误+重试，而不是「暂无授权」空名单。
-    expect(renderer.root.findAllByProps({ 'data-global-grants-load-error': true })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-global-grants-error': true })).toHaveLength(1);
     expect(renderer.root.findAllByProps({ className: 'empty' })).toHaveLength(0);
 
     await act(async () => {
-      renderer.root.findByProps({ 'data-action': 'global-grants-retry' }).props.onClick();
+      renderer.root.findByProps({ 'data-global-grants-error': true }).findByType('button').props.onClick();
     });
     await settle();
     expect(renderer.root.findAllByProps({ 'data-global-grant-entry': 'ou_recovered' })).toHaveLength(1);
@@ -733,7 +782,7 @@ describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {
       if (target.endsWith('/grants/global') && method === 'POST' && body.operation === 'grant') {
         // 第一主体已落库，第二主体失败：服务返回 partial。
         items = [{ openId: 'ou_ok' }];
-        return jsonResponse(500, { ok: false, error: 'partial', partial: [{ subjectOpenId: 'ou_ok' }] });
+        return jsonResponse(500, { ok: false, error: 'partial', partial: [{ subjectOpenId: 'ou_ok', globalGrantActive: true, grantsTalk: true }] });
       }
       return jsonResponse(404, { ok: false });
     }) as any;
@@ -754,7 +803,7 @@ describe('GlobalGrantsEditor (Bot Defaults Security tab)', () => {
     });
     await settle();
 
-    expect(toast).toHaveBeenCalledWith('globalGrants.partialSuccess', expect.objectContaining({ kind: 'warning' }));
+    expect(toast).toHaveBeenCalledWith('grantAdmin.grantGlobalPartial', expect.objectContaining({ kind: 'warning' }));
     expect(renderer.root.findAllByProps({ 'data-global-grant-entry': 'ou_ok' })).toHaveLength(1);
   });
 });

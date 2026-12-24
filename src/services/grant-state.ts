@@ -160,7 +160,7 @@ export interface GrantTx {
   /** 返回是否实际删除；该群最后一人删掉后整个群键一并删除。 */
   chatRemove(chatId: string, openId: string): boolean;
   globalHas(openId: string): boolean;
-  /** 当前 globalGrants 全量名单（锁/事务内权威快照）。 */
+  /** Read the current transactional membership snapshot (never a stale UI/cache copy). */
   globalList(): string[];
   globalAdd(openId: string): boolean;
   globalRemove(openId: string): boolean;
@@ -229,7 +229,7 @@ export function objectGrantTx(o: any): GrantTx {
       return true;
     },
     globalHas: openId => globalList().includes(openId),
-    globalList: () => globalList(),
+    globalList: () => [...globalList()],
     globalAdd: openId => {
       const cur = globalList();
       if (cur.includes(openId)) return false;

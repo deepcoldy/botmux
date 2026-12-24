@@ -17,7 +17,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 import * as registry from '../src/bot-registry.js';
 import * as grantStateStore from '../src/services/grant-state-store.js';
-import { removeGlobalGrant, sweepExpiredGrants } from '../src/services/grant-store.js';
+import * as grantStore from '../src/services/grant-store.js';
 import { applyGlobalTalkGrantRequest } from '../src/services/global-talk-grant.js';
 import { evaluateTalk, canOperate } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
@@ -41,6 +41,12 @@ async function resetAndLoad(kind: 'bots-json' | 'sqlite') {
   registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(c => registry.registerBot(c));
   if (kind === 'sqlite') await grantStateStore.initGrantStateForDaemon({ larkAppId: 'cli_probe', dataDir });
+}
+
+function readPersistedGrants(): any {
+  if (backend === 'bots-json') return JSON.parse(readFileSync(configPath, 'utf8'))[0];
+  const db = grantStateStore.SqliteGrantStateStore.open(dataDir);
+  try { return db.loadState('cli_probe'); } finally { db.close(); }
 }
 
 beforeEach(() => {
@@ -100,6 +106,121 @@ describe.each(['bots-json', 'sqlite'] as const)('last globalGrants anchor fail-c
     expect(evaluateTalk('cli_probe', 'oc_x', 'ou_b').allowed).toBe(true);
   });
 
+  it('rejects creating a new ownerless global grant before any write', async () => {
+    setupConfig({ allowedUsers: [] });
+    await resetAndLoad(kind);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(true);
+
+    const res = await applyGlobalTalkGrantRequest({
+      operation: 'grant', receiverLarkAppId: 'cli_probe', subjectOpenIds: ['ou_solo'], quota: 1,
+    });
+    expect(res).toMatchObject({ ok: false, status: 422, error: 'receiver_owner_missing' });
+    expect(readPersistedGrants().globalGrants).toBeUndefined();
+    // No talk-only write means no transient operate restriction either.
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(true);
+  });
+
+  it('every quota consumer retains an exhausted final anchor and denies later charges', async () => {
+    setupConfig({
+      allowedUsers: [], globalGrants: ['ou_solo'],
+      quotaState: { 'global:ou_solo': { limit: 1, used: 0 } },
+    });
+    await resetAndLoad(kind);
+    const consumers: Array<{ prefix: 'adm' | 'kick' | 'quota'; charge(id: string): Promise<{ allow: boolean }> }> = [
+      { prefix: 'adm', charge: receiptId => grantStore.consumeCollabAdmissionOnce({
+        larkAppId: 'cli_probe', receiptId, quotaKey: 'global:ou_solo', sourceOpenId: 'ou_solo', reason: 'globalGrant',
+      }) },
+      { prefix: 'kick', charge: receiptId => grantStore.consumeCollabKickoffOnce({
+        larkAppId: 'cli_probe', receiptId, quotaKey: 'global:ou_solo', sourceOpenId: 'ou_solo', reason: 'globalGrant',
+      }) },
+      { prefix: 'quota', charge: receiptId => grantStore.consumeDispatchLaunchQuotaOnce({
+        larkAppId: 'cli_probe', receiptId, quotaKey: 'global:ou_solo', sourceOpenId: 'ou_solo',
+      }) },
+    ];
+    for (const consumer of consumers) {
+      await grantStore.addGlobalGrant('cli_probe', 'ou_solo', 1); // reset the legacy fixture for this consumer
+      expect((await consumer.charge(`${consumer.prefix}_${'a'.repeat(consumer.prefix === 'quota' ? 32 : 64)}`)).allow).toBe(true);
+      expect(readPersistedGrants().globalGrants).toEqual(['ou_solo']);
+      expect(readPersistedGrants().quotaState['global:ou_solo']).toEqual({ limit: 1, used: 1 });
+      expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+      expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
+      // A different receipt is a new operation, not an idempotent replay: the cap still denies it.
+      expect((await consumer.charge(`${consumer.prefix}_${'b'.repeat(consumer.prefix === 'quota' ? 32 : 64)}`)).allow).toBe(false);
+      expect(readPersistedGrants().globalGrants).toEqual(['ou_solo']);
+    }
+  });
+
+  it('expiry cleanup retains an expired final anchor without opening strangers', async () => {
+    setupConfig({
+      allowedUsers: [], globalGrants: ['ou_solo'],
+      grantExpiryState: { 'global:ou_solo': { expiresAt: 4_000 } },
+    });
+    await resetAndLoad(kind);
+
+    // The retained record remains expired, so the grantee is still denied.
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_solo').allowed).toBe(false);
+    const direct = await grantStore.removeExpiredGrant('cli_probe', 'global', undefined, 'ou_solo', 4_000, 5_000);
+    expect(direct).toEqual({ ok: false, reason: 'would_open_bot' });
+    expect(await grantStore.sweepExpiredGrants('cli_probe', 5_000)).toBe(0);
+    expect(readPersistedGrants().globalGrants).toEqual(['ou_solo']);
+    expect(readPersistedGrants().grantExpiryState).toEqual({ 'global:ou_solo': { expiresAt: 4_000 } });
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
+
+    // The legacy expiredGrant adapter must not bypass the same anchor guard.
+    const charged = await grantStore.consumeQuota('cli_probe', 'global:ou_solo', 7, {
+      scope: 'global', openId: 'ou_solo', now: 5_000,
+    });
+    expect(charged).toMatchObject({ tracked: true, allow: false, exhausted: true });
+    expect(readPersistedGrants().globalGrants).toEqual(['ou_solo']);
+    expect(readPersistedGrants().grantExpiryState['global:ou_solo']).toEqual({ expiresAt: 4_000 });
+  });
+
+  it('legacy revokeGrant cannot remove the final global anchor through its direct transaction', async () => {
+    setupConfig({ allowedUsers: [], globalGrants: ['ou_solo'], chatGrants: { oc_x: ['ou_solo'] } });
+    await resetAndLoad(kind);
+    const res = await grantStore.revokeGrant('cli_probe', 'oc_x', 'ou_solo');
+    expect(res).toEqual({ ok: false, reason: 'would_open_bot' });
+    expect(readPersistedGrants().globalGrants).toEqual(['ou_solo']);
+    expect(readPersistedGrants().chatGrants).toEqual({ oc_x: ['ou_solo'] });
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
+  });
+
+  it('uses the locked entry for non-global anchors when memory is stale', async () => {
+    setupConfig({ allowedChatGroups: ['oc_anchor'], globalGrants: ['ou_solo'] });
+    await resetAndLoad(kind);
+    expect(getBot('cli_probe').config.allowedChatGroups).toEqual(['oc_anchor']);
+
+    // Another writer has removed the other anchor on disk, while this process
+    // has not replayed that change into its in-memory config yet.
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'cli_probe', larkAppSecret: 's', cliId: 'claude-code',
+      allowedChatGroups: [], globalGrants: ['ou_solo'],
+    }], null, 2), 'utf-8');
+
+    const res = await grantStore.removeGlobalGrant('cli_probe', 'ou_solo');
+    expect(res).toEqual({ ok: false, reason: 'would_open_bot' });
+    expect(readPersistedGrants().globalGrants).toEqual(['ou_solo']);
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
+  });
+
+  it('expires a timed global grant normally when a resolved admin anchor remains', async () => {
+    setupConfig({ allowedUsers: ['ou_admin'], globalGrants: [] });
+    await resetAndLoad(kind);
+    const grant = await applyGlobalTalkGrantRequest({
+      operation: 'grant', receiverLarkAppId: 'cli_probe', subjectOpenIds: ['ou_solo'], durationMs: 3_600_000,
+    });
+    expect(grant).toMatchObject({ ok: true });
+
+    expect(await grantStore.sweepExpiredGrants('cli_probe', Date.now() + 2 * 3_600_000)).toBeGreaterThanOrEqual(1);
+    expect(readPersistedGrants().globalGrants).toBeUndefined();
+    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
+    expect(canOperate('cli_probe', 'oc_x', 'ou_admin')).toBe(true);
+  });
+
   it('allows revoke when another restriction anchor (allowedUsers) remains', async () => {
     setupConfig({ allowedUsers: ['ou_admin'], globalGrants: ['ou_solo'] });
     await resetAndLoad(kind);
@@ -111,60 +232,6 @@ describe.each(['bots-json', 'sqlite'] as const)('last globalGrants anchor fail-c
     expect(getBot('cli_probe').config.globalGrants ?? []).toEqual([]);
     // 仍有 allowedUsers 锚点 → 不是 open；solo 已收回，陌生人不放行。
     expect(evaluateTalk('cli_probe', 'oc_x', 'ou_solo').allowed).toBe(false);
-    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
-    expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
-    expect(canOperate('cli_probe', 'oc_x', 'ou_admin')).toBe(true);
-  });
-
-  it('P2-1 guard reads one lock snapshot: a stale in-memory anchor cannot放行 the last removal', async () => {
-    setupConfig({ allowedChatGroups: ['oc_anchor'], globalGrants: ['ou_solo'] });
-    await resetAndLoad(kind);
-    expect(getBot('cli_probe').config.allowedChatGroups).toEqual(['oc_anchor']);
-
-    // 模拟并发写者已在磁盘删掉 chat-group 锚点、但本进程内存尚未回放的交错窗口。
-    writeFileSync(configPath, JSON.stringify([{
-      larkAppId: 'cli_probe', larkAppSecret: 's', cliId: 'claude-code',
-      allowedChatGroups: [], globalGrants: ['ou_solo'],
-    }], null, 2), 'utf-8');
-
-    const res = await removeGlobalGrant('cli_probe', 'ou_solo');
-    expect(res).toMatchObject({ ok: false, reason: 'would_open_bot' });
-
-    const onDisk = JSON.parse(readFileSync(configPath, 'utf8'))[0];
-    expect(onDisk.globalGrants).toEqual(['ou_solo']);
-    expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
-  });
-
-  it('P2-2 rejects creating a timed global grant as the sole anchor without a durable owner', async () => {
-    setupConfig({ allowedUsers: [], globalGrants: [] });
-    await resetAndLoad(kind);
-
-    const res = await applyGlobalTalkGrantRequest({
-      operation: 'grant',
-      receiverLarkAppId: 'cli_probe',
-      subjectOpenIds: ['ou_solo'],
-      durationMs: 3_600_000,
-    });
-    expect(res).toMatchObject({ ok: false, status: 409, error: 'anchor_required' });
-    expect(getBot('cli_probe').config.globalGrants ?? []).toEqual([]);
-  });
-
-  it('P2-2 a timed global grant with a durable admin anchor stays restricted after expiry sweep', async () => {
-    setupConfig({ allowedUsers: ['ou_admin'], globalGrants: [] });
-    await resetAndLoad(kind);
-
-    const grant = await applyGlobalTalkGrantRequest({
-      operation: 'grant',
-      receiverLarkAppId: 'cli_probe',
-      subjectOpenIds: ['ou_solo'],
-      durationMs: 3_600_000,
-    });
-    expect(grant).toMatchObject({ ok: true });
-
-    const swept = await sweepExpiredGrants('cli_probe', Date.now() + 2 * 3_600_000);
-    expect(swept).toBeGreaterThanOrEqual(1);
-
-    // 到期回收删掉 global 后，allowedUsers 锚点仍在 → 不回退 open。
     expect(evaluateTalk('cli_probe', 'oc_x', 'ou_stranger').allowed).toBe(false);
     expect(canOperate('cli_probe', 'oc_x', 'ou_stranger')).toBe(false);
     expect(canOperate('cli_probe', 'oc_x', 'ou_admin')).toBe(true);

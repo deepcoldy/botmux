@@ -5,6 +5,7 @@ import { listGlobalTalkGrants } from '../src/services/global-talk-grant.js';
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(),
   getBotOpenId: vi.fn(() => 'ou_bot_self'),
+  getOwnerOpenId: vi.fn(() => 'ou_owner'),
 }));
 
 const mockedGetBot = vi.mocked(getBot);

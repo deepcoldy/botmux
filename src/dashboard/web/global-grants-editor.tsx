@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { GRANT_DURATION_OPTIONS } from '../../services/grant-policy.js';
 import type { GlobalTalkGrantItem } from '../../services/global-talk-grant.js';
 import { sendJson } from './dashboard-api.js';
+import {
+  globalGrantCommittedSubjects,
+  globalGrantPartialSuccesses,
+  isGlobalGrantEndpointMissing,
+  mergeGlobalGrantPartial,
+  parseGlobalGrantItems,
+} from './global-grants-ui.js';
 import { toast } from './toast.js';
 
 type Tr = (key: string, values?: Record<string, string | number>) => string;
@@ -38,56 +45,72 @@ export function GlobalGrantsEditor(props: {
 }) {
   const { larkAppId, tr } = props;
   const [items, setItems] = useState<GlobalTalkGrantItem[] | null>(null);
-  // null = 无错误；'stale-daemon' = 旧 daemon 无此接口（按空名单兼容）；其它 = 可重试故障。
-  const [loadError, setLoadError] = useState<null | 'daemon' | 'failed'>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [quotaOption, setQuotaOption] = useState<string>('unlimited');
   const [durationOption, setDurationOption] = useState<string>('permanent');
   const [busy, setBusy] = useState(false);
   const [active, setActive] = useState(false);
   const seqRef = useRef(0);
+  const itemsAppIdRef = useRef(larkAppId);
+  const writeSeqRef = useRef(0);
+  const currentAppIdRef = useRef(larkAppId);
+  currentAppIdRef.current = larkAppId;
+
+  function writeIsCurrent(generation: number, appId: string): boolean {
+    return generation === writeSeqRef.current && appId === currentAppIdRef.current;
+  }
 
   async function refresh(seq: number): Promise<boolean> {
     try {
       const res = await sendJson('GET', `/api/bots/${encodeURIComponent(larkAppId)}/grants/global`);
       if (seq !== seqRef.current) return false;
-      if (res.ok && Array.isArray(res.body?.items)) {
-        setItems(res.body.items as GlobalTalkGrantItem[]);
+      const items = parseGlobalGrantItems(res.body);
+      if (res.ok && items !== undefined) {
+        setItems(items);
         setLoadError(null);
         return true;
       }
-      // 404 = 旧 daemon 没有该路由：兼容为空名单，不报错；其它状态保留未知态并给重试。
-      if (res.status === 404) {
-        setItems([]);
-        setLoadError('daemon');
-        return true;
-      }
-      setLoadError('failed');
-      toast(`${tr('globalGrants.loadFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
+      const unsupported = isGlobalGrantEndpointMissing(res.status, res.body);
+      const message = unsupported
+        ? tr('grantAdmin.globalDaemonTooOld')
+        : `${tr('globalGrants.loadFailed')}: ${res.body?.error ?? (res.ok ? 'invalid_response' : res.status)}`;
+      // Unknown is not empty: preserve the last known rows and their revoke UI.
+      setLoadError(message);
+      toast(message, { kind: unsupported ? 'warning' : 'error' });
       return false;
     } catch (err) {
       if (seq !== seqRef.current) return false;
-      setLoadError('failed');
-      toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+      const message = `Network error: ${err instanceof Error ? err.message : String(err)}`;
+      setLoadError(message);
+      toast(message, { kind: 'error' });
       return false;
     }
   }
 
-  function retryLoad(): void {
-    const seq = ++seqRef.current;
-    setItems(null);
-    setLoadError(null);
-    void refresh(seq);
-  }
-
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setBusy(false);
+      return;
+    }
+    if (itemsAppIdRef.current !== larkAppId) {
+      itemsAppIdRef.current = larkAppId;
+      setItems(null);
+      setBusy(false);
+    }
     const seq = ++seqRef.current;
-    setItems(null);
     setLoadError(null);
     void refresh(seq);
-    return () => { seqRef.current++; };
+    return () => {
+      seqRef.current++;
+      writeSeqRef.current++;
+    };
   }, [active, larkAppId]);
+
+  function retryLoad(): void {
+    setLoadError(null);
+    void refresh(++seqRef.current);
+  }
 
   async function submitGrant(): Promise<void> {
     if (busy) return;
@@ -98,64 +121,81 @@ export function GlobalGrantsEditor(props: {
       toast(tr('globalGrants.invalidOpenIds', { ids: invalid.slice(0, 3).join(', ') }), { kind: 'warning' });
       return;
     }
+    const writeGeneration = ++writeSeqRef.current;
+    const writeAppId = larkAppId;
     setBusy(true);
     try {
       const res = await sendJson(
         'POST',
-        `/api/bots/${encodeURIComponent(larkAppId)}/grants/global`,
+        `/api/bots/${encodeURIComponent(writeAppId)}/grants/global`,
         {
           operation: 'grant',
-          receiverLarkAppId: larkAppId,
+          receiverLarkAppId: writeAppId,
           subjectOpenIds: parts,
           quota: quotaOption,
           durationMs: durationOption,
         },
       );
-      const partial: string[] = !res.ok && Array.isArray(res.body?.partial)
-        ? res.body.partial.map((s: { subjectOpenId?: unknown }) => String(s.subjectOpenId ?? ''))
-        : [];
+      if (!writeIsCurrent(writeGeneration, writeAppId)) return;
       if (res.ok && res.body?.ok) {
+        const committed = globalGrantCommittedSubjects(res.body, new Set(parts));
+        if (committed.length > 0) setItems(cur => mergeGlobalGrantPartial(cur ?? [], committed));
         setDraft('');
-        const seq = ++seqRef.current;
-        await refresh(seq);
+        // Readback reconciles in the background; it must not hold busy or suppress feedback.
+        void refresh(++seqRef.current);
         toast(tr('grantAdmin.grantGlobalOk', { count: parts.length }), { kind: 'success' });
-      } else if (partial.length > 0) {
-        // 部分主体已持久化：清空输入并刷新权威名单，明确告知部分成功（避免管理员误以为全失败而重复授权）。
-        setDraft('');
-        const seq = ++seqRef.current;
-        await refresh(seq);
-        toast(tr('globalGrants.partialSuccess', { count: partial.length }), { kind: 'warning' });
-      } else if (res.body?.error === 'receiver_cannot_be_subject') {
-        toast(tr('grantAdmin.selfNotGrantable'), { kind: 'warning' });
-      } else if (res.body?.error === 'anchor_required') {
-        toast(tr('grantAdmin.anchorRequired'), { kind: 'warning' });
-      } else if (res.body?.error === 'would_open_bot') {
-        toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
       } else {
-        toast(`${tr('grantAdmin.grantFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
+        const partial = globalGrantPartialSuccesses(res.body, new Set(parts));
+        if (partial.length > 0) {
+          const succeeded = new Set(partial.map(row => row.subjectOpenId));
+          // Never offer an already-committed subject for a silent quota/expiry retry.
+          setDraft(cur => cur.split(/[,\s]+/).map(s => s.trim())
+            .filter(id => id && !succeeded.has(id)).join('\n'));
+          setItems(cur => mergeGlobalGrantPartial(cur ?? [], partial));
+        }
+        // Even without partial, the write may have committed before a thrown/network error.
+        void refresh(++seqRef.current);
+        if (partial.length > 0) {
+          toast(tr('grantAdmin.grantGlobalPartial', {
+            succeeded: partial.length,
+            remaining: parts.length - partial.length,
+          }), { kind: 'warning' });
+        } else if (res.body?.error === 'receiver_cannot_be_subject') {
+          toast(tr('grantAdmin.selfNotGrantable'), { kind: 'warning' });
+        } else if (res.body?.error === 'receiver_owner_missing') {
+          toast(tr('grantAdmin.receiverOwnerMissing'), { kind: 'warning' });
+        } else {
+          toast(`${tr('grantAdmin.grantFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
+        }
       }
     } catch (err) {
+      if (!writeIsCurrent(writeGeneration, writeAppId)) return;
+      void refresh(++seqRef.current);
       toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
     } finally {
-      setBusy(false);
+      if (writeIsCurrent(writeGeneration, writeAppId)) setBusy(false);
     }
   }
 
   async function revokeOne(openId: string): Promise<void> {
     if (busy) return;
+    const writeGeneration = ++writeSeqRef.current;
+    const writeAppId = larkAppId;
     setBusy(true);
     try {
       const res = await sendJson(
         'POST',
-        `/api/bots/${encodeURIComponent(larkAppId)}/grants/global`,
+        `/api/bots/${encodeURIComponent(writeAppId)}/grants/global`,
         {
           operation: 'revoke',
-          receiverLarkAppId: larkAppId,
+          receiverLarkAppId: writeAppId,
           subjectOpenIds: [openId],
         },
       );
+      if (!writeIsCurrent(writeGeneration, writeAppId)) return;
       if (res.ok && res.body?.ok) {
         setItems(cur => (cur ?? []).filter(item => item.openId !== openId));
+        void refresh(++seqRef.current);
         toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
       } else if (res.body?.error === 'would_open_bot') {
         toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
@@ -163,9 +203,11 @@ export function GlobalGrantsEditor(props: {
         toast(`${tr('grantAdmin.revokeGlobalFailed')}: ${res.body?.error ?? res.status}`, { kind: 'error' });
       }
     } catch (err) {
+      if (!writeIsCurrent(writeGeneration, writeAppId)) return;
+      void refresh(++seqRef.current);
       toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
     } finally {
-      setBusy(false);
+      if (writeIsCurrent(writeGeneration, writeAppId)) setBusy(false);
     }
   }
 
@@ -174,31 +216,17 @@ export function GlobalGrantsEditor(props: {
       <details data-global-grants-toggle onToggle={ev => setActive(ev.currentTarget.open)}>
         <summary><h3 className="bd-section-title">{tr('globalGrants.sectionTitle')}</h3></summary>
         <p><small>{tr('globalGrants.sectionHelp')}</small></p>
-        {active && items === null && loadError === 'failed' ? (
-          <div className="hint-warn" data-global-grants-load-error>
-            <p>{tr('globalGrants.loadFailed')}</p>
-            <button type="button" data-action="global-grants-retry" onClick={retryLoad}>
-              {tr('globalGrants.retry')}
-            </button>
-          </div>
-        ) : active && items === null ? (
+        {active && loadError ? (
+          <p className="hint-warn-inline" role="alert" data-global-grants-error>
+            {loadError}{' '}
+            <button type="button" disabled={busy} onClick={retryLoad}>{tr('grantAdmin.retryLoad')}</button>
+          </p>
+        ) : null}
+        {active && items === null && !loadError ? (
           <p className="empty">{tr('globalGrants.loading')}</p>
         ) : active && items !== null ? (
           <>
-            {loadError === 'failed' ? (
-              <p className="hint-warn" data-global-grants-stale-warning>
-                {tr('globalGrants.loadFailed')}
-                {' '}
-                <button type="button" className="btn-link" data-action="global-grants-retry" onClick={retryLoad}>
-                  {tr('globalGrants.retry')}
-                </button>
-              </p>
-            ) : null}
-            {items.length === 0 ? (
-              <p className="empty">
-                {loadError === 'daemon' ? tr('grantAdmin.globalDaemonTooOld') : tr('globalGrants.empty')}
-              </p>
-            ) : (
+            {items.length === 0 ? <p className="empty">{tr('globalGrants.empty')}</p> : (
               <ul className="bd-blocked-list" data-global-grants-list>
                 {items.map(item => (
                   <li key={item.openId} data-global-grant-entry={item.openId}>

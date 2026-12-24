@@ -80,13 +80,8 @@ type RevokeMutationResult =
 
 export interface GlobalTalkGrantDeps {
   now(): number;
+  getOwnerOpenId(larkAppId: string): string | undefined;
   getReceiverBotOpenId(larkAppId: string): string | undefined;
-  /**
-   * 是否存在「非 globalGrant」的持久限制态锚点（resolved owner / allowedUsers /
-   * allowedChatGroups / p2pOpen）。新写入的定时 globalGrant 不能成为唯一锚点，
-   * 否则它到期/额度耗尽被自动回收后 bot 会回退到空名单 open。
-   */
-  hasDurableAnchor(larkAppId: string): boolean;
   addGlobalGrant(
     larkAppId: string,
     openId: string,
@@ -102,19 +97,8 @@ export const MAX_GLOBAL_TALK_GRANT_SUBJECTS = 50;
 
 const defaultDeps: GlobalTalkGrantDeps = {
   now: () => Date.now(),
+  getOwnerOpenId,
   getReceiverBotOpenId: getBotOpenId,
-  hasDurableAnchor: (larkAppId) => {
-    try {
-      const config = getBot(larkAppId).config;
-      return (config.allowedUsers?.length ?? 0) > 0
-        || (config.allowedChatGroups?.length ?? 0) > 0
-        || !!config.ownerOpenId
-        || config.p2pOpen === true
-        || !!getOwnerOpenId(larkAppId);
-    } catch {
-      return false;
-    }
-  },
   addGlobalGrant,
   removeGlobalGrant,
   listActiveGlobalGrants: (larkAppId, now) => {
@@ -219,6 +203,11 @@ export async function applyGlobalTalkGrantRequest(
   let quota: number | undefined;
   let expiresAt: number | undefined;
   if (operation === 'grant') {
+    // A global grant is also a restriction anchor. Never let this entrypoint
+    // create an ownerless access-policy island that later expires into open mode.
+    if (!resolved.getOwnerOpenId(input.receiverLarkAppId)) {
+      return failure(422, 'receiver_owner_missing', 'Receiver bot has no resolved owner');
+    }
     if (input.quota !== undefined) {
       if (typeof input.quota !== 'number' || !Number.isSafeInteger(input.quota) || input.quota <= 0 || input.quota > MAX_GRANT_QUOTA) {
         return failure(400, 'invalid_quota', `quota must be an integer between 1 and ${MAX_GRANT_QUOTA}`);
@@ -238,16 +227,6 @@ export async function applyGlobalTalkGrantRequest(
         'receiver_cannot_be_subject',
         'A bot cannot grant global talk access to itself',
         { invalidSubjectOpenIds: [selfOpenId] },
-      );
-    }
-    // 新写入的 globalGrant 不能成为唯一锚点：它带有效期/额度，到期或耗尽被自动回收后
-    // 若没有其他持久锚点，bot 会回退空名单 open。要求先有 resolved owner 或其他
-    // 持久限制态（与 exact-chat grant 的 owner 前置同思路）。
-    if (!resolved.hasDurableAnchor(input.receiverLarkAppId)) {
-      return failure(
-        409,
-        'anchor_required',
-        'Add an owner/admin or another persistent access list before creating a global grant; otherwise it could reopen the bot when the grant expires',
       );
     }
   }
@@ -280,7 +259,7 @@ export async function applyGlobalTalkGrantRequest(
       permissionSource: 'globalGrant',
       talkOnly: true,
       receiverLarkAppId: input.receiverLarkAppId,
-      grantsTalk: subjects.some(subject => subject.grantsTalk),
+      grantsTalk: subjects.every(subject => subject.grantsTalk),
       grantsOperate: false,
       subjects,
     };
@@ -289,7 +268,16 @@ export async function applyGlobalTalkGrantRequest(
   const subjects: GlobalTalkGrantSubjectResult[] = [];
   for (const openId of subjectOpenIds) {
     if (operation === 'grant') {
-      const res = await resolved.addGlobalGrant(input.receiverLarkAppId, openId, quota, expiresAt);
+      let res: GrantMutationResult;
+      try {
+        res = await resolved.addGlobalGrant(input.receiverLarkAppId, openId, quota, expiresAt);
+      } catch (error) {
+        // Real stores may throw (EISDIR, SQLite trigger/abort) instead of returning
+        // a failure result. Do not erase already committed subjects in that case.
+        return failure(500, 'grant_write_failed', `Failed to grant global talk access to ${openId}: ${error instanceof Error ? error.message : String(error)}`, {
+          ...(subjects.length > 0 ? { partial: subjects } : {}),
+        });
+      }
       if (!res.ok) {
         const status = res.reason === 'bot_not_registered' ? 404 : 500;
         return failure(status, res.reason, `Failed to grant global talk access to ${openId}`, {
@@ -306,7 +294,14 @@ export async function applyGlobalTalkGrantRequest(
         ...(expiresAt !== undefined ? { expiresAt } : {}),
       });
     } else {
-      const res = await resolved.removeGlobalGrant(input.receiverLarkAppId, openId);
+      let res: RevokeMutationResult;
+      try {
+        res = await resolved.removeGlobalGrant(input.receiverLarkAppId, openId);
+      } catch (error) {
+        return failure(500, 'revoke_write_failed', `Failed to revoke global talk access for ${openId}: ${error instanceof Error ? error.message : String(error)}`, {
+          ...(subjects.length > 0 ? { partial: subjects } : {}),
+        });
+      }
       if (!res.ok) {
         const status = res.reason === 'bot_not_registered' ? 404
           : res.reason === 'would_open_bot' ? 409 : 500;
