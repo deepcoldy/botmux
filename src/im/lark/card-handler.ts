@@ -1,6 +1,7 @@
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
+import { takeNamedPicker } from '../../services/codex-named-adopt.js';
 import { approveBotMemoryProposal, BotMemoryError, getBotMemoryProposal, rejectBotMemoryProposal } from '../../services/bot-memory.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
@@ -7607,13 +7608,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const { isCodexExistingAppServerConfig } = await import('../../core/existing-app-server.js');
     if (botCfg.cliId !== 'codex-app' && !isCodexExistingAppServerConfig(botCfg.existingAppServer)) return;
 
+    const pickerId = action.value.picker_id;
+    const picker = pickerId && operatorOpenId ? takeNamedPicker(sourceSession, operatorOpenId, pickerId, selected.threadId) : undefined;
+    if (pickerId && (!picker || ds.session.existingAppServerEndpoint || ds.adoptedFrom)) {
+      return { toast: { type: 'warning', content: t('cmd.codex_app_adopt.expired', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
     const { listCodexAppThreads } = await import('../../services/codex-app-threads.js');
     let threads: Awaited<ReturnType<typeof listCodexAppThreads>>;
     try {
       threads = await listCodexAppThreads({
         codexBin: botCfg.cliPathOverride,
         cwd: getSessionWorkingDir(ds),
-        limit: 80,
+        ...(picker ? { projectCwd: picker.query.cwd, limit: 100 } : { limit: 80 }),
       });
     } catch (err: any) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
@@ -7628,6 +7635,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
     }
     const target = threads.find(t => t.threadId === selected.threadId);
+    if (picker && (picker.routeRevision !== (sourceSession.projectRouteRevision ?? 0)
+      || !target || target.cwd !== picker.query.cwd || target.name !== picker.titles.get(selected.threadId)
+      || ds.session.existingAppServerEndpoint || ds.adoptedFrom)) {
+      return { toast: { type: 'warning', content: t('cmd.codex_app_adopt.expired', undefined, localeForBot(ds.larkAppId)) } };
+    }
     if (!target) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: selected.threadId }, localeForBot(ds.larkAppId)));
       if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
@@ -7636,7 +7648,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     const { startCodexAppThreadSession } = await import('../../core/command-handler.js');
     try {
-      await startCodexAppThreadSession(target, ds, { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan }, larkAppId);
+      await startCodexAppThreadSession(target, ds, {
+        activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan,
+      }, larkAppId, picker?.routeRevision);
     } catch (err) {
       // Surface the capability rejection as an error toast instead of letting
       // the card-action ack boundary log-and-empty-ack the click.

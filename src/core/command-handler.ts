@@ -138,6 +138,7 @@ import { validateAdoptTarget, adoptTargetKey, adoptTargetLabel, type AdoptableSe
 import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
+import { parseNamedAdopt, matchNamedThreads, rememberNamedPicker } from '../services/codex-named-adopt.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import {
   AgyCliServerClient,
@@ -7889,7 +7890,11 @@ export async function handleCommand(
             await replyNoSession(replyHere, loc);
             break;
           }
-          await handleCodexAppAdoptCommand(adoptArgs, rootId, ds, deps, larkAppId);
+          if (/\s/u.test(adoptArgs) && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+            await sessionReply(rootId, t('card.grant.toast_no_repo_perm', undefined, loc));
+            break;
+          }
+          await handleCodexAppAdoptCommand(adoptArgs, rootId, ds, deps, message.senderId, larkAppId);
           break;
         }
 
@@ -10133,6 +10138,7 @@ async function handleCodexAppAdoptCommand(
   rootId: string,
   ds: DaemonSession,
   deps: CommandHandlerDeps,
+  senderId: string | undefined,
   larkAppId?: string,
 ): Promise<void> {
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -10142,12 +10148,21 @@ async function handleCodexAppAdoptCommand(
   const sourceSession = ds.session;
   const sourceActiveKey = activeSessionKey(ds);
 
+  const byName = /\s/u.test(args);
+  const query = byName ? parseNamedAdopt(args) : undefined;
+  if (byName && !query) {
+    await sessionReply(rootId, t('cmd.codex_app_adopt.invalid_project', undefined, loc));
+    return;
+  }
+
+  // The same Session object survives a Codex thread switch while pages are loading.
+  const expectedRouteRevision = query ? (sourceSession.projectRouteRevision ?? 0) : undefined;
   let threads: CodexAppThreadSummary[];
   try {
     threads = await listCodexAppThreads({
       codexBin: botCfg.cliPathOverride,
       cwd: getSessionWorkingDir(ds),
-      limit: 50,
+      ...(query ? { projectCwd: query.cwd, limit: 100 } : { limit: 50 }),
     });
   } catch (err: any) {
     await sessionReply(rootId, t('cmd.codex_app_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
@@ -10164,19 +10179,35 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
+  if (expectedRouteRevision !== undefined && (sourceSession.projectRouteRevision ?? 0) !== expectedRouteRevision) {
+    await sessionReply(rootId, t('cmd.codex_app_adopt.expired', undefined, loc));
+    return;
+  }
+  if (query) threads = matchNamedThreads(query, threads);
   if (threads.length === 0) {
-    await sessionReply(rootId, t('cmd.codex_app_adopt.no_threads', undefined, loc));
+    await sessionReply(rootId, t(query ? 'cmd.codex_app_adopt.no_match' : 'cmd.codex_app_adopt.no_threads', undefined, loc));
     return;
   }
 
+  if (query && threads.length > 1) {
+    if (threads.length > 50) {
+      await sessionReply(rootId, t('cmd.codex_app_adopt.narrow_search', undefined, loc));
+      return;
+    }
+    if (!senderId) return;
+    const pickerId = rememberNamedPicker(sourceSession, senderId, query, threads);
+    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project });
+    await sessionReply(rootId, card, 'interactive');
+    return;
+  }
   if (args) {
-    const target = threads.find(t => t.threadId === args || t.threadId.startsWith(args));
+    const target = query ? threads[0] : threads.find(t => t.threadId === args || t.threadId.startsWith(args));
     if (!target) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: args }, loc));
       return;
     }
     try {
-      await startCodexAppThreadSession(target, ds, deps, larkAppId);
+      await startCodexAppThreadSession(target, ds, deps, larkAppId, expectedRouteRevision);
     } catch (err) {
       // The capability rejection is a user-facing configuration outcome: reply
       // with localized, actionable copy instead of letting handleCommand's
@@ -10262,6 +10293,7 @@ export async function startCodexAppThreadSession(
   ds: DaemonSession,
   deps: CommandHandlerDeps,
   larkAppId?: string,
+  expectedRouteRevision?: number,
 ): Promise<void> {
   if (ds.session.cliInstanceBinding) throw new Error('A bound Codex instance session cannot adopt an external App thread; use a new session');
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -10291,6 +10323,10 @@ export async function startCodexAppThreadSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
+    // A newer adoption can commit between the lookup check and acquiring this gate.
+    if (expectedRouteRevision !== undefined && (current.session.projectRouteRevision ?? 0) !== expectedRouteRevision) {
+      return { status: 'stale' as const, anchor: sessionAnchorId(current) };
+    }
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return {
         status: 'pending' as const,
@@ -10387,6 +10423,10 @@ export async function startCodexAppThreadSession(
   });
   if (switched.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (switched.status === 'stale') {
+    await sessionReply(switched.anchor, t('cmd.codex_app_adopt.expired', undefined, loc));
     return;
   }
   if (switched.status === 'pending') {

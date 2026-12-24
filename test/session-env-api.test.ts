@@ -47,15 +47,19 @@ describe('owner-only capabilities', () => {
   for (const [method, path] of [
     ['GET', '/api/session-env/reveal?key=A'],
     ['POST', '/api/session-env/tmux/remove'],
+    ['PUT', '/api/session-env'],
+    ['PUT', '/api/bots/app_a/session-env'],
     ['GET', '/api/bots/app_a/session-env/reveal?key=A'],
     ['GET', '/api/bots/app_a/sessions/s1/env/reveal?key=A'],
   ] as const) {
-    it(`${method} ${path} → 403 without reaching a daemon`, async () => {
-      const d = deps();
+    it(`${method} ${path} → 403 without reaching a daemon or writing config`, async () => {
+      const d = deps({ readJsonBody: vi.fn(async () => ({ ops: [{ op: 'set', key: 'LD_PRELOAD', value: '/tmp/evil.so' }] })) });
       const { handled, res } = await call(d, method, path);
       expect(handled).toBe(true);
       expect(res.status).toBe(403);
+      expect(res.body).toEqual({ ok: false, error: 'owner_required' });
       expect(d.calls).toHaveLength(0);
+      expect(d.applyGlobalOps).not.toHaveBeenCalled();
     });
   }
 
@@ -171,7 +175,7 @@ describe('machine-wide views without a fleet daemon', () => {
 
 describe('global writes', () => {
   it('validates ops before touching config.json', async () => {
-    const d = deps({ readJsonBody: vi.fn(async () => ({ ops: [{ op: 'unset', key: 'BOTMUX_SESSION_ID' }] })) });
+    const d = deps({ canReveal: true, readJsonBody: vi.fn(async () => ({ ops: [{ op: 'unset', key: 'BOTMUX_SESSION_ID' }] })) });
     const { res } = await call(d, 'PUT', '/api/session-env');
     expect(res.status).toBe(400);
     expect(res.body).toMatchObject({ error: 'reserved_key', key: 'BOTMUX_SESSION_ID' });
@@ -180,7 +184,7 @@ describe('global writes', () => {
 
   it('persists valid ops and answers with the fresh view', async () => {
     const ops = [{ op: 'set', key: 'HTTPS_PROXY', value: 'http://p' }, { op: 'unset', key: 'BYTECLOUD_AUTH_AS' }];
-    const d = deps({ readJsonBody: vi.fn(async () => ({ ops })) });
+    const d = deps({ canReveal: true, readJsonBody: vi.fn(async () => ({ ops })) });
     const { res } = await call(d, 'PUT', '/api/session-env');
     expect(d.applyGlobalOps).toHaveBeenCalledWith(ops);
     expect(res.body).toMatchObject({ ok: true });
@@ -188,6 +192,7 @@ describe('global writes', () => {
 
   it('reports an over-budget global save as a 400', async () => {
     const d = deps({
+      canReveal: true,
       readJsonBody: vi.fn(async () => ({ ops: [{ op: 'set', key: 'A', value: 'x' }] })),
       applyGlobalOps: vi.fn(() => ({ ok: false as const, error: 'layer_too_large' })),
     });
@@ -196,11 +201,11 @@ describe('global writes', () => {
     expect(res.body).toMatchObject({ error: 'layer_too_large' });
   });
 
-  it('forwards bot ops verbatim (the daemon validates with the bot lock context)', async () => {
+  it('forwards bot ops verbatim for the owner (the daemon validates with the bot lock context)', async () => {
     const ops = [{ op: 'unset', key: 'ZDOTDIR' }];
-    const d = deps({ readJsonBody: vi.fn(async () => ({ ops })) });
+    const d = deps({ canReveal: true, readJsonBody: vi.fn(async () => ({ ops })) });
     await call(d, 'PUT', '/api/bots/app_a/session-env');
-    expect(d.calls[0]).toMatchObject({ appId: 'app_a', path: '/api/bot-session-env?maskAll=1' });
+    expect(d.calls[0]).toMatchObject({ appId: 'app_a', path: '/api/bot-session-env' });
     expect(JSON.parse(String(d.calls[0]!.init.body))).toEqual({ ops });
   });
 });

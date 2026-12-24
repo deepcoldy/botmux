@@ -586,6 +586,7 @@ import { locateLimiter } from './dashboard-locate.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from './session-owner-reminder.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../services/long-task-reminder-policy.js';
 import { updateLongTaskReminderConfig } from '../services/long-task-reminder-config-store.js';
+import { pickRiffEditableFields, RIFF_UI_EDITABLE_KEYS } from '../dashboard/host-owner-guards.js';
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
 import { buildPlatformDashboardLoginUrl } from './dashboard-url.js';
@@ -20292,12 +20293,18 @@ ipcRoute('DELETE', '/api/bot-trigger-user-auth/users/:openId', requireBoundBot(a
 /** riff 配置里 dashboard 可编辑的字段——PUT /bot-riff 只覆盖这些，其余保留。 */
 // injectStatusLines 已从 dashboard UI 移除（恒默认开启）——不在此集合中意味着
 // 存量 bots.json 值按「隐藏字段」原样保留。
-const RIFF_UI_EDITABLE_KEYS = new Set(['baseUrl', 'sandboxCluster', 'agent', 'model', 'reasoningEffort', 'jwtEnv', 'systemPrompt', 'setupCommands']);
 
-/** 发给浏览器前脱敏：明文 jwt / env（可能含各类密钥）绝不进 dashboard 响应。 */
+/** 发给浏览器前脱敏：明文 jwt / env、额外 HTTP headers 及宿主刷新命令、路径绝不进 dashboard 响应。 */
 function redactRiffForClient(riff: unknown): Record<string, unknown> | null {
   if (!riff || typeof riff !== 'object') return null;
-  const { jwt: _jwt, env: _env, ...safe } = riff as Record<string, unknown>;
+  const {
+    jwt: _jwt,
+    env: _env,
+    jwtRefreshCmd: _jwtRefreshCmd,
+    jwtHome: _jwtHome,
+    extraHeaders: _extraHeaders,
+    ...safe
+  } = riff as Record<string, unknown>;
   return safe;
 }
 
@@ -20307,23 +20314,24 @@ botConfigPutRoute<{ riff?: unknown }>('/api/bot-riff', 'riff', {
     if (!raw.trim()) return fieldOk(null);  // 清除（显式清空整份 riff 配置，含隐藏字段）
     const coerced = coerceConfigValue(spec, raw);
     if (!coerced.ok) return fieldInvalid(coerced.reason);
-    let value = coerced.value as Record<string, unknown>;
+    const incoming = coerced.value as Record<string, unknown>;
     // 合并保存：dashboard 只回写 UI 展示的字段；接口支持但 UI 未展示的字段
-    // （templateId / jwt / env / logLevel / repos…）必须原样保留，否则用户只改
-    // 一个 model 就会静默删掉认证等隐藏配置。
+    // （templateId / jwt / jwtRefreshCmd / jwtHome / env / logLevel / repos…）
+    // 既必须原样保留，也不允许通过 PUT /api/bot-riff 覆盖或注入。
     const prev = (getBot(cachedLarkAppId).config.riff ?? {}) as Record<string, unknown>;
     const preserved = Object.fromEntries(Object.entries(prev).filter(([k]) => !RIFF_UI_EDITABLE_KEYS.has(k)));
+    const editable = pickRiffEditableFields(incoming);
     // Older dashboard clients do not send sandboxCluster or agent. Preserve a valid
     // existing selection for them (and keep legacy hidden agent values untouched);
     // a brand-new config follows Riff's BOE / codex defaults. New clients always
     // submit the explicit dropdown values.
-    const sandboxCluster = value.sandboxCluster ?? prev.sandboxCluster ?? 'boe';
+    const sandboxCluster = editable.sandboxCluster ?? prev.sandboxCluster ?? 'boe';
     if (!isValidRiffSandboxCluster(sandboxCluster)) return fieldInvalid('invalid_sandbox_cluster');
-    if (value.agent !== undefined && !isValidRiffAgent(value.agent)) return fieldInvalid('invalid_agent');
-    const agent = value.agent !== undefined ? value.agent : prev.agent;
-    value = {
+    if (editable.agent !== undefined && !isValidRiffAgent(editable.agent)) return fieldInvalid('invalid_agent');
+    const agent = editable.agent !== undefined ? editable.agent : prev.agent;
+    const value: Record<string, unknown> = {
       ...preserved,
-      ...value,
+      ...editable,
       sandboxCluster,
       ...(agent !== undefined ? { agent } : {}),
     };

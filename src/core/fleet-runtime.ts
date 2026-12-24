@@ -19,6 +19,7 @@ import {
 import type { FleetBotSpec, FleetGroupResolution } from './fleet-supervisor.js';
 import { pidAlive } from './fleet-supervisor.js';
 import { resolveEntrySpawn } from './self-spawn.js';
+import { inspectRuntimeFiles, type RuntimeFileHealth } from './runtime-file-health.js';
 import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
@@ -673,6 +674,7 @@ export interface FleetStatus {
   supervisorVerification: FleetProcessInspection['status'];
   supervisorStartedAt: string;
   rows: FleetStatusRow[];
+  runtimeFiles?: RuntimeFileHealth;
 }
 
 /**
@@ -728,6 +730,7 @@ export function readFleetStatusSnapshot(
     const inspection = inspectSupervisorState(state, runtime, options);
     status.supervisorVerification = inspection.status;
     status.supervisorAlive = inspection.status === 'exact';
+    if (status.supervisorAlive && state.supervisorEntry) status.runtimeFiles = inspectRuntimeFiles(state.supervisorEntry);
   } else {
     status.supervisorVerification = 'stale';
     status.supervisorAlive = false;
