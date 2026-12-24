@@ -13884,6 +13884,106 @@ describe('handleCommand', () => {
       expect(replyArgs[1] as string).toContain('codex-app-thread-select');
     });
 
+    it.each([
+      ['搜索 (2) + filters', 'current'],
+      ['filters', 'current'],
+      ['搜索', 'picker'],
+      ['missing', 'none'],
+    ])('routes /adopt by project and title (%s) on an existing App Server', async (title, expected) => {
+      const endpoint = 'unix:///tmp/test-app-server.sock';
+      vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => id === CODEX_APP_ID
+        ? { botName: 'Codex Remote', config: { larkAppId: id, cliId: 'codex', workingDir: '/tmp', existingAppServer: { endpoint } } }
+        : defaultGetBot(id)) as any);
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex' }) });
+      const deps = makeDeps(ds);
+      const cwd = process.cwd();
+      vi.mocked(readFileSync).mockReturnValueOnce(JSON.stringify([{ name: 'demo', path: cwd }]));
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
+        { threadId: 'other-project', name: title, preview: '', cwd: '/not-the-same-project' },
+        { threadId: 'older', name: '搜索 (1)', preview: '', cwd },
+        { threadId: 'current', name: '搜索 (2) + filters', preview: '', cwd },
+      ]);
+      await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt demo ${title}`), deps, CODEX_APP_ID);
+      expect(listCodexAppThreads).toHaveBeenCalledWith(expect.objectContaining({ projectCwd: cwd }));
+      if (expected === 'current') {
+        expect(ds.session.cliSessionId).toBe(expected);
+        expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      } else {
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+        const reply = vi.mocked(deps.sessionReply).mock.calls[0];
+        expect(reply[2] === 'interactive').toBe(expected === 'picker');
+      }
+    });
+
+    it('rechecks a named adoption inside the mutation gate after a competing switch', async () => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex-app' as any }) });
+      const deps = makeDeps(ds);
+      const cwd = process.cwd();
+      const row = { threadId: 'queried-thread', name: 'Search', preview: '', cwd };
+      vi.mocked(readFileSync).mockReturnValueOnce(JSON.stringify([{ name: 'demo', path: cwd }]));
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([row]);
+
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let entered!: () => void;
+      const ready = new Promise<void>(resolve => { entered = resolve; });
+      const peer = withBotTurnMutation(CODEX_APP_ID, async () => {
+        entered();
+        await held;
+        await startCodexAppThreadSession({ ...row, threadId: 'newer-thread' }, ds, deps, CODEX_APP_ID);
+      });
+      await ready;
+      const pending = handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt demo Search'), deps, CODEX_APP_ID);
+      // Let the completed lookup drain its microtasks and queue behind the peer.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      release();
+      await Promise.all([peer, pending]);
+
+      expect(listCodexAppThreads).toHaveBeenCalledTimes(1);
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a newer Codex App adoption when a named lookup finishes late', async () => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex-app' as any }) });
+      const deps = makeDeps(ds);
+      const cwd = process.cwd();
+      vi.mocked(readFileSync).mockReturnValueOnce(JSON.stringify([{ name: 'demo', path: cwd }]));
+      const old = { threadId: 'queried-thread', name: 'Search', preview: '', cwd };
+      vi.mocked(listCodexAppThreads).mockImplementationOnce(async () => {
+        await startCodexAppThreadSession({ ...old, threadId: 'newer-thread' }, ds, deps, CODEX_APP_ID);
+        return [old];
+      });
+
+      await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt demo Search'), deps, CODEX_APP_ID);
+
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { reason: 'missing sender', senderId: undefined, allowed: true },
+      { reason: 'non-operator', senderId: 'ou_stranger', allowed: false },
+    ])('refuses an unauthorized named adoption before discovery ($reason)', async ({ senderId, allowed }) => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex-app' as any }) });
+      const deps = makeDeps(ds);
+      const mapping = JSON.stringify([{ name: 'demo', path: process.cwd() }]);
+      await vi.mocked(readFileSync).withImplementation(() => mapping, async () => {
+        await vi.mocked(canOperate).withImplementation(() => allowed, async () => {
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt demo 搜索', { senderId }), deps, CODEX_APP_ID);
+        });
+      });
+      expect(listCodexAppThreads).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+    });
+
     it('should resume a selected Codex App thread directly', async () => {
       mockCodexAppBot();
       vi.mocked(listCodexAppThreads).mockResolvedValueOnce([

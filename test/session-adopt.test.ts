@@ -206,6 +206,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { deleteMessage, getMessageDetail } from '../src/im/lark/client.js';
 import { getBot } from '../src/bot-registry.js';
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
+import { rememberNamedPicker } from '../src/services/codex-named-adopt.js';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -789,6 +790,96 @@ describe('Adopt card actions', () => {
   });
 
   describe('codex-app thread select', () => {
+    it.each(['before click', 'during lookup', 'waiting for the mutation gate'])('rejects a named picker after a newer Codex App adoption (%s)', async timing => {
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex-app' },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const sessions = new Map([[sessionKey(ROOT_ID, APP_ID), ds]]);
+      const deps = makeDeps(sessions);
+      const query = { project: 'demo', cwd: '/demo/workspace', title: 'search' };
+      const old = { threadId: 'old-thread', name: 'Search results', cwd: query.cwd, preview: '' };
+      const pickerId = rememberNamedPicker(ds.session, 'ou_user', query, [old]);
+      const event = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: old.threadId }));
+      Object.assign(event.action.value, { picker_id: pickerId });
+
+      const { startCodexAppThreadSession } = await import('../src/core/command-handler.js');
+      const adoptNewer = () => startCodexAppThreadSession(
+        { ...old, threadId: 'newer-thread' }, ds, { ...deps, getActiveCount: () => 0 }, APP_ID,
+      );
+      if (timing === 'before click') await adoptNewer();
+      vi.mocked(listCodexAppThreads).mockImplementation(async () => {
+        if (timing === 'during lookup') await adoptNewer();
+        return [old];
+      });
+
+      if (timing === 'waiting for the mutation gate') {
+        const gate = await import('../src/core/bot-turn-mutation-gate.js');
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let entered!: () => void;
+        const ready = new Promise<void>(resolve => { entered = resolve; });
+        const peer = gate.withBotTurnMutation(APP_ID, async () => {
+          entered();
+          await held;
+          await adoptNewer();
+        });
+        await ready;
+
+        // Observe the real gate so the peer switches only after the card's post-list check.
+        const queued = vi.spyOn(gate, 'withBotTurnMutation');
+        const click = handleCardAction(event, deps, APP_ID);
+        try {
+          await vi.waitFor(() => expect(queued).toHaveBeenCalledWith(APP_ID, expect.any(Function)));
+          expect(listCodexAppThreads).toHaveBeenCalledTimes(1);
+        } finally {
+          queued.mockRestore();
+          release();
+          await Promise.all([peer, click]);
+        }
+      } else {
+        await handleCardAction(event, deps, APP_ID);
+      }
+      await flush();
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+      if (timing === 'before click') expect(listCodexAppThreads).not.toHaveBeenCalled();
+    });
+
+    it.each(['valid', 'moved', 'renamed', 'wrong operator'])('revalidates a named candidate (%s)', async state => {
+      const endpoint = 'unix:///tmp/test-app-server.sock';
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex', existingAppServer: { endpoint } },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const deps = makeDeps(new Map([[sessionKey(ROOT_ID, APP_ID), ds]]));
+      const query = { project: 'demo', cwd: '/demo/workspace', title: '搜索' };
+      const row = { threadId: 'session-2', name: '搜索 (2)', cwd: query.cwd, preview: '' };
+      const pickerId = rememberNamedPicker(ds.session, 'ou_user', query, [row]);
+      const event = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: row.threadId }),
+        state === 'wrong operator' ? 'ou_other' : 'ou_user');
+      Object.assign(event.action.value, { picker_id: pickerId });
+      if (state !== 'wrong operator') {
+        vi.mocked(listCodexAppThreads).mockResolvedValueOnce([{
+          ...row, cwd: state === 'moved' ? '/other/workspace' : row.cwd, name: state === 'renamed' ? 'different' : row.name,
+        }]);
+      }
+      await handleCardAction(event, deps, APP_ID);
+      await flush();
+      if (state === 'valid') {
+        expect(listCodexAppThreads).toHaveBeenCalledWith(expect.objectContaining({ projectCwd: query.cwd }));
+        expect(ds.session.cliSessionId).toBe(row.threadId);
+        expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      } else {
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      }
+    });
+
     it('should resume selected Codex App thread without adopt metadata', async () => {
       vi.mocked(getBot).mockReturnValue({
         config: {
