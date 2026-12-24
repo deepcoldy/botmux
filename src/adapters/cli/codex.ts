@@ -23,6 +23,7 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
+import { sessionDeclaredInRollout } from '../../services/codex-session-rules.js';
 import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -232,6 +233,7 @@ function matchHistoryDelta(
   }
   const delta = buf.toString('utf8');
   const lines = delta.endsWith('\n') ? delta.split('\n') : delta.split('\n').slice(0, -1);
+  let unproven: HistoryMatch | undefined;
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line);
@@ -241,26 +243,30 @@ function matchHistoryDelta(
         // collision). Keep scanning — the owned line may be later in this delta
         // or arrive on a subsequent poll.
         if (acceptSid && !acceptSid(cliSessionId)) continue;
-        return { found: true, cliSessionId, ownershipProven: !!proveSid && proveSid(cliSessionId) };
+        if (proveSid?.(cliSessionId)) return { found: true, cliSessionId, ownershipProven: true };
+        unproven ??= { found: true, cliSessionId, ownershipProven: false };
       }
     } catch {
       // Ignore partial/non-JSON lines. A later poll will see the completed
       // history entry if Codex was still writing it.
     }
   }
-  return { found: false };
+  return unproven ?? { found: false };
 }
 
 async function waitForHistoryAppend(
   path: string, fromByte: number, expectedText: string, timeoutMs: number, acceptSid?: HistorySidFilter, proveSid?: HistorySidProof,
+  /** Proof arrives shortly after the line itself: keep polling for it. */
+  awaitProof = false,
 ): Promise<HistoryMatch> {
   const deadline = Date.now() + scaleMs(timeoutMs);
+  let match: HistoryMatch = { found: false };
   while (Date.now() < deadline) {
-    const match = matchHistoryDelta(path, fromByte, expectedText, acceptSid, proveSid);
-    if (match.found) return match;
+    match = matchHistoryDelta(path, fromByte, expectedText, acceptSid, proveSid);
+    if (match.found && (match.ownershipProven || !awaitProof)) return match;
     await delay(100);
   }
-  return { found: false };
+  return match;
 }
 
 function latestCodexSessionForBotmuxSession(botmuxSessionId: string, home?: string): string | undefined {
@@ -627,8 +633,11 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // post-baseByte history match unique without trusting a cwd/latest file
       // or relaxing the owned-fd filter. Keep adopt, zero-prompt and explicit
       // remote-thread input byte-for-byte unchanged (the worker opts in).
+      // A hooked input needs none: its hook leaves this session's id in the
+      // rollout, next to the input.
+      const hookedSessionId = context?.hookedSessionId;
       const initialOwned = cliPid ? findCodexRolloutSetByPid(cliPid) : undefined;
-      const correlated = context?.correlateTranscript === true && !!cliPid
+      const correlated = context?.correlateTranscript === true && !hookedSessionId && !!cliPid
         && !expectedRemoteSid && (!initialOwned || initialOwned.size === 0);
       if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
       context?.onInputPrepared?.(content);
@@ -639,18 +648,25 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           failureReason: 'Codex CLI generation changed before submission',
         };
       }
+      const declaredSession = (sid: string): string | undefined => {
+        const rollout = findCodexRolloutBySessionId(sid, { codexHome: dataHome() });
+        return rollout && sessionDeclaredInRollout(rollout);
+      };
       const acceptSid: HistorySidFilter | undefined = expectedRemoteSid
         ? (sid) => !!sid && sid.toLowerCase() === expectedRemoteSid.toLowerCase()
         : cliPid
           ? (sid) => {
             if (!sid) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
-            if (!owned || owned.size === 0) return true;
-            return owned.has(sid.toLowerCase());
+            if (owned?.size) return owned.has(sid.toLowerCase());
+            // Unmarked text says nothing about whose line this is, but a sibling
+            // that opened with the same words declares itself in its rollout.
+            return !hookedSessionId || (declaredSession(sid) ?? hookedSessionId) === hookedSessionId;
           }
           : undefined;
       // Positive ownership only: the explicit thread, an owned rollout fd,
-      // or this write's fresh correlation marker in the exact history match.
+      // this write's fresh correlation marker in the exact history match, or
+      // this session's own declarations in that match's rollout.
       // Uncorrelated empty/unavailable-set acceptances remain submit evidence
       // only, and never bind this pane to a sibling's conversation.
       const proveSid: HistorySidProof | undefined = expectedRemoteSid
@@ -660,7 +676,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
             if (!sid) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
             if (owned?.size) return owned.has(sid.toLowerCase());
-            return correlated && bindCodexSessionFromCorrelatedInput(pty, cliPid, sid);
+            return (correlated || (!!hookedSessionId && declaredSession(sid) === hookedSessionId))
+              && bindCodexSessionFromCorrelatedInput(pty, cliPid, sid);
           }
           : undefined;
 
@@ -672,7 +689,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
         } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
-      const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
+      const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid, !!hookedSessionId);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
       // In-band budget exhausted. Hand the worker a recheck closure: a
       // slow-startup Codex (or one whose first turn is delayed by a heavy

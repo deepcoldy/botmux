@@ -16,7 +16,7 @@
 **非目标**
 
 - 不动 P0 拦截器（#795）——与注入格式正交，继续兜底。
-- 不做 codex 的可见 developer-message 注入（codex 把 additionalContext 渲染成可见消息，与目标相悖，能力位直接关闭）。
+- Phase 1 不做 codex（当时它把 additionalContext 渲染成可见消息）。0.177.4 起已不可见，每轮上下文与首轮固定声明都已走 hook，见 §12。
 - 不动 `<user_message>` 骨架：`resumable-session-discovery.ts:104` 的主模式 `^<user_message>...</user_message>` 是 required capture，10 条发现正则里 6 条依赖它。
 - 不动 `<sender>` / `<mentions>`：`insight/prompt.ts:56-91` 的 `extractBotmuxPromptSource` 靠它们做发送者/提及人归因，且它们是短元数据不是认知噪音。**只移 reminder + whiteboard**，影响面最小。
 - adopt 会话不参与：adopt 走 `buildBridgeInputContent`（session-manager.ts:1244），本来就是纯文本无 envelope。
@@ -25,8 +25,8 @@
 
 | 层级 | 含义 | CLI |
 |---|---|---|
-| `invisible-hook` | UserPromptSubmit + additionalContext，注入为不可见 system-reminder | claude-code（已实测 stdin 协议，见 §8）；seed 等 claude fork 待 spike 验证 |
-| `visible-context` | 支持 hook 但渲染可见 | codex（openai/codex#16933 修复前）→ 不启用 |
+| `invisible-hook` | UserPromptSubmit + additionalContext，注入为不可见 system-reminder | claude-code（已实测 stdin 协议，见 §8）；codex ≥ 0.177.4（注入为 developer 消息，见 §12）；seed 等 claude fork 待 spike 验证 |
+| `visible-context` | 支持 hook 但渲染可见 | codex < 0.177.4（openai/codex#16933 修复前）→ 不启用 |
 | `none` | 无 hook 机制 | cursor / opencode / 其余 |
 
 在 `CliAdapter` 接口加能力位（沿用 `supportsReadIsolation` / `supportsTypeAhead` 既有模式，types.ts:370-392）：
@@ -106,7 +106,7 @@ Lark 消息 → daemon buildFollowUpCliInput（session-manager.ts:1198，唯一�
   - inline：`ptyText = buildFollowUpContent(...)`（现状函数不动）。
   - hook：`ptyText` = 去掉 reminder/whiteboard 两块的 join 结果；`hookEnvelope` = 这两块的 join。
 - `buildFollowUpCliInput`（session-manager.ts:1198-1229）调 `buildFollowUpParts`，hook 模式时写 sidecar，返回 `{content: ptyText}`（**返回类型不变，10 个调用点零改动**：daemon.ts:16345/18995/19133/19528/19618、doc-comment-prompt.ts:120,284、session-manager.ts:1398/2939、trigger-session.ts:687）。
-- 上限保护（`src/core/hook-envelope-budget.ts`）：`hookEnvelope` > 8000 字符，或 Codex 会话里 UTF-8 编码后 > 10,000 字节 → 该 turn 降级 inline（不写 sidecar）。Codex 按字节从中间截断单条 hook 输出且不报错，中文信封约 3.3k 字就会碰到，不能只看字符数。whiteboard 是唯一可能超限的块。
+- 上限保护（`src/core/hook-envelope-budget.ts`）：`hookEnvelope` 超过该 CLI 的上限 → 该 turn 降级 inline（不写 sidecar）。Codex 按 UTF-8 编码后 10,000 字节算（超出时它从中间截断单条 hook 输出且不报错，中文约 3.3k 字就会碰到），其余 CLI 按 8000 字符算。每轮上下文里 whiteboard 是唯一可能超限的块；Codex 首轮还要算上固定声明（§12）。
 
 ### 3.5 preflight（新 `hasInstalledPromptHook`，hook-installer.ts）
 
@@ -262,3 +262,22 @@ whiteboard 块本就是操作指南（陈述句式），基本平移。spike 对
 
 - [ ] A/B 指标（依赖 #795 合入）
 - [ ] seed/genius 等 fork 验证后开能力位
+
+## 12. Codex 首轮的固定声明
+
+Claude Code 的固定声明（routing / skill / identity / formatting / session_id）走 `--append-system-prompt`，首轮输入框只有用户原文。Codex 没有等价的、不影响用户自己配置的启动参数，这些声明原先只能随首轮文本进输入框。现在它们和首轮的每轮上下文一起走 `UserPromptSubmit` hook。
+
+**压缩后怎么补回。** Codex 压缩会话时保留用户消息、丢弃 hook 注入的 developer 消息，所以只在首轮注入一次不够。安装器给同一条命令再注册一个 `SessionStart`（matcher `compact`）：它只在手动或自动压缩时触发，早于压缩后的下一次模型请求；新开、`/new`、resume 都不触发。
+
+**规则存在哪里。** 不另存副本。Codex 把 hook 注入的内容原样写进 rollout（`response_item` / role `developer`），resume 后仍续写同一个文件，压缩 hook 从 stdin 的 `transcript_path` 倒着读出最近一份再输出。信封里声明排在最前、以 `<session_id>` 收尾，`src/services/codex-session-rules.ts` 按这个形状切出声明，不带上那一轮的发送者等上下文。
+
+**同一条记录还回答两个问题：**
+
+| 问题 | 原来靠什么 | 首轮不再有 XML 后 |
+|---|---|---|
+| 这个 rollout 是不是本会话的（fd 表不可读时） | 输入末尾追加的 `botmux_input_id` 标记 | rollout 里有本会话 `<session_id>` 的声明；带声明的首轮不再追加标记。声明属于别的会话时（两个会话用同一句话开场），那条历史不算本次提交 |
+| 可接管列表里哪些是 botmux 自己的会话 | 首条用户消息里的 XML | 紧随首条用户消息的几条 developer 记录里有没有声明（每个 hook 各写一条，用户自己的排在前面） |
+
+**什么时候仍然进输入框**（`newTopicHookEnvelope`）：没装 `SessionStart(compact)`（例如旧版本装的 hooks.json）、声明加本轮上下文超过 10,000 字节、没有正文可提交、以及 §3.4 原有的各种 inline 条件。`<botmux_credentials>` 始终留在输入框：hook 没跑成时信封会无声丢失，而它是凭证边界的唯一声明。
+
+**首轮 hook 没跑成时**，声明还留在那一轮的 sidecar 里；下一轮领取上下文时由 daemon 一并带上（放不下就再等一轮），带上后即删除；没送达之前不受 sidecar 的 24 小时和数量清理影响。hook 领走声明后 CLI 随即退出、同一条输入要重新键入时，worker 用这条输入上保留的信封重写 sidecar，新进程照样拿得到。

@@ -27,6 +27,7 @@ vi.mock('../src/services/prompt-context-store.js', () => ({
   claimPromptContextAmongTurnsCandidates: (...args: unknown[]) => claimMock(...args),
   claimPromptContextAmongTurns: (...args: unknown[]) => claimMock(...args),
   removePromptContextForTurn: vi.fn(),
+  withUndeliveredSessionRules: (_sessionId: string, claimed: { envelope: string }) => claimed.envelope,
 }));
 
 afterEach(async () => {

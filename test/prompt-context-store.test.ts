@@ -36,6 +36,8 @@ const {
   removePromptContextForTurn,
   rekeyPromptContext,
   rekeyPromptContextWithFallback,
+  sessionRulesEnvelopeForTurn,
+  withUndeliveredSessionRules,
 } = await import('../src/services/prompt-context-store.js');
 
 /** 测试辅助：模拟 hook 客户端——构造 raw + 一层 unwrapped 键候选，按 turnId
@@ -471,5 +473,54 @@ describe('prompt-context-store', () => {
     expect(claimPromptContext('sess-rebuild', 'turn-same', fingerprintPromptText(first))).toBeUndefined();
     expect(rekeyPromptContext('sess-rebuild', 'turn-same', second, `${second} tail`)).toBe(true);
     expect(claimByPrompt('sess-rebuild', 'turn-same', `${second} tail`)).toBe('NEW_ENV');
+  });
+});
+
+describe('首轮 hook 没跑成时的固定声明', () => {
+  const RULES = '<botmux_routing>规则</botmux_routing>\n\n<session_id>sess-1</session_id>';
+  const REMINDER = '<botmux_reminder>提醒</botmux_reminder>';
+  const claimNext = (turnId: string, fits: (envelope: string) => boolean = () => true) => {
+    writePromptContext('sess-1', turnId, `正文 ${turnId}`, REMINDER);
+    const claimed = claimPromptContextAmongTurnsCandidates('sess-1', [turnId], buildHookPromptKeyCandidates(`正文 ${turnId}`))!;
+    return withUndeliveredSessionRules('sess-1', claimed, fits);
+  };
+
+  it('由下一轮带上，只补一次，且不重放首轮自己的上下文', () => {
+    writePromptContext('sess-1', 'opening', '首轮', `${RULES}\n\n<sender name="A" />`);
+    expect(claimNext('turn-2')).toBe(`${RULES}\n\n${REMINDER}`);
+    expect(claimNext('turn-3')).toBe(REMINDER);
+  });
+
+  it('下一轮放不下就留给再下一轮', () => {
+    writePromptContext('sess-1', 'opening', '首轮', RULES);
+    expect(claimNext('turn-2', () => false)).toBe(REMINDER);
+    expect(claimNext('turn-3')).toBe(`${RULES}\n\n${REMINDER}`);
+  });
+
+  it('首轮正常送达后不留下任何可补的东西；其他轮和其他会话的 sidecar 不会被当成规则', () => {
+    writePromptContext('sess-1', 'opening', '首轮', RULES);
+    const opening = claimPromptContextAmongTurnsCandidates('sess-1', ['opening'], buildHookPromptKeyCandidates('首轮'))!;
+    expect(withUndeliveredSessionRules('sess-1', opening, () => true)).toBe(RULES);
+    writePromptContext('sess-1', 'queued', '排队中', '<botmux_reminder>另一轮</botmux_reminder>');
+    writePromptContext('sess-2', 'opening', '首轮', RULES.replace('sess-1', 'sess-2'));
+    expect(claimNext('turn-2')).toBe(REMINDER);
+  });
+
+  it('只有首轮的 sidecar 被认作带规则', () => {
+    writePromptContext('sess-1', 'opening', '首轮', RULES);
+    writePromptContext('sess-1', 'turn-2', '第二轮', REMINDER);
+    expect(sessionRulesEnvelopeForTurn('sess-1', 'opening', '首轮')).toBe(RULES);
+    expect(sessionRulesEnvelopeForTurn('sess-1', 'turn-2', '第二轮')).toBeUndefined();
+    expect(sessionRulesEnvelopeForTurn('sess-1', 'absent', '首轮')).toBeUndefined();
+  });
+
+  it('隔天才来的下一轮仍能补上；普通轮的过期上下文照常清理', () => {
+    writePromptContext('sess-1', 'opening', '首轮', RULES);
+    writePromptContext('sess-1', 'stale', '没提交的一轮', REMINDER);
+    const dir = join(tmpRoot, 'prompt-ctx', 'sess-1');
+    const twoDaysAgo = Date.now() / 1000 - 48 * 3600;
+    for (const file of readdirSync(dir)) utimesSync(join(dir, file), twoDaysAgo, twoDaysAgo);
+    expect(claimNext('turn-2')).toBe(`${RULES}\n\n${REMINDER}`);
+    expect(readdirSync(dir).filter(file => file.endsWith('.json'))).toEqual([]);
   });
 });

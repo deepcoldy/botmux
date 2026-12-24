@@ -112,8 +112,10 @@ vi.mock('../src/core/worker-pool.js', () => ({
 }));
 
 const preflightMock = vi.fn((..._args: unknown[]) => true);
+const sessionRulesHookMock = vi.fn(() => false);
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: (...args: unknown[]) => preflightMock(...args),
+  hasInstalledSessionRulesHookCached: () => sessionRulesHookMock(),
 }));
 
 const collectProtectedHttpEgressMock = vi.fn((..._args: unknown[]): unknown[] => []);
@@ -130,6 +132,7 @@ import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js'
 import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { invalidateCodexInvisiblePromptHookVersionCache } from '../src/adapters/cli/codex.js';
 import { bindPromptContextToWrittenText, claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { sessionRulesIn } from '../src/services/codex-session-rules.js';
 import { setResponseStyle, invalidateCustomizationCache } from '../src/services/customization-store.js';
 import { t } from '../src/i18n/index.js';
 
@@ -1413,6 +1416,61 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(codex.result.hookEnvelope).toBeUndefined();
     expect(codex.claimed).toBeUndefined();
     expect((codex.result.content.match(/<mention /g) ?? []).length).toBe(60);
+  });
+
+  describe('Codex 首轮的固定声明', () => {
+    const codexOpening = (turnId: string, mentions?: Array<{ name: string; openId: string }>, botConfig = {}, text = '帮我修个 bug') => {
+      getBotMock.mockReturnValue({ config: { larkAppId: LARK_APP_ID, larkAppSecret: 'secret', cliId: 'codex', ...botConfig } });
+      (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+      const result = buildNewTopicCliInput(
+        text, SESSION_ID, 'codex', '/opt/codex', undefined, mentions, undefined, undefined,
+        { name: 'Bot', openId: 'ou_bot' }, undefined, { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
+        openingOpts({ turnId, whiteboardId: undefined }),
+      );
+      return { content: result.content, envelope: claimByPrompt(SESSION_ID, turnId, result.content) };
+    };
+    beforeEach(() => { sessionRulesHookMock.mockReturnValue(true); });
+    afterEach(() => { sessionRulesHookMock.mockReturnValue(false); });
+
+    it('压缩后能补回时整体离开输入框：信封能取回完整声明，且排在本轮上下文之前', () => {
+      const { content, envelope } = codexOpening('turn-rules');
+      expect(content).toBe('帮我修个 bug');
+      expect(envelope).toContain('<sender ');
+      const rules = sessionRulesIn(envelope!, SESSION_ID)!;
+      expect(rules).toContain('<botmux_routing>');
+      expect(rules).toContain('<identity>');
+      expect(rules).toContain('<botmux_formatting>');
+      expect(rules).not.toContain('<sender ');
+      expect(Buffer.byteLength(envelope!)).toBeLessThanOrEqual(10_000);
+    });
+
+    it('凭证边界留在看得见的输入里：hook 没跑成时它不能一起消失', () => {
+      const { content, envelope } = codexOpening('turn-credentials', undefined, { triggerUserAuth: { enabled: true, tools: ['bytedcli'] } });
+      expect(content).toContain('<botmux_credentials>');
+      expect(envelope).not.toContain('<botmux_credentials>');
+    });
+
+    it('压缩后补不回来时声明照旧进输入框，本轮上下文仍走 hook', () => {
+      sessionRulesHookMock.mockReturnValue(false);
+      const { content, envelope } = codexOpening('turn-no-restore');
+      expect(content).toContain('<botmux_routing>');
+      expect(content).toContain(`<session_id>${SESSION_ID}</session_id>`);
+      expect(envelope).toContain('<sender ');
+      expect(sessionRulesIn(envelope!)).toBeUndefined();
+    });
+
+    it('没有正文可提交时声明留在输入框，不会提交一条空消息', () => {
+      expect(codexOpening('turn-empty', undefined, {}, '').content).toContain('<botmux_routing>');
+    });
+
+    it('加上声明就超限时只隐藏本轮上下文', () => {
+      const mentions = Array.from({ length: 80 }, (_, i) => ({ name: `member-${i}`, openId: `ou_${String(i).padStart(32, '0')}` }));
+      const { content, envelope } = codexOpening('turn-over-budget', mentions);
+      expect(content).toContain('<botmux_routing>');
+      expect(content).not.toContain('<mention ');
+      expect(envelope!.match(/<mention /g)).toHaveLength(80);
+      expect(sessionRulesIn(envelope!)).toBeUndefined();
+    });
   });
 
   it('已登记在 activeSessions 的全新 opening（worker: null、无历史/generation）：走 hook 模式并叠加冻结会话字段', () => {

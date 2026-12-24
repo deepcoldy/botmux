@@ -83,6 +83,8 @@ async function runUserPromptHook(opts: {
   entry?: string;
   promptId?: string;
   nativeWakePromptId?: string;
+  /** The whole stdin payload, for hook events other than UserPromptSubmit. */
+  payload?: Record<string, unknown>;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -125,7 +127,7 @@ async function runUserPromptHook(opts: {
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
       });
     });
-    child.stdin.end(JSON.stringify({ prompt: opts.prompt,
+    child.stdin.end(JSON.stringify(opts.payload ?? { prompt: opts.prompt,
       ...(opts.promptId ? { hook_event_name: 'UserPromptSubmit', prompt_id: opts.promptId } : {}),
     }));
   });
@@ -209,6 +211,40 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
 
     rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it.each(PROMPT_HOOK_ENTRIES)('repeats the fixed declarations after a Codex compaction without a daemon via $name', async ({ entry }) => {
+    const rules = '<botmux_routing>规则</botmux_routing>\n\n<session_id>e2e-compact</session_id>';
+    const transcript_path = join(rootDir, 'rollout.jsonl');
+    const run = (payload: Record<string, unknown>) => runUserPromptHook({
+      homeDir, dataDir, sessionId: 'e2e-compact', ipcPort: 1, prompt: '', entry, payload,
+    });
+    writeFileSync(transcript_path, JSON.stringify({ type: 'response_item', payload: {
+      type: 'message', role: 'developer', content: [{ type: 'input_text', text: `${rules}\n\n<sender name="A" />` }],
+    } }) + '\n');
+    const compact = { hook_event_name: 'SessionStart', source: 'compact' };
+    const restored = await run({ ...compact, transcript_path });
+    expect(restored.status, restored.stderr).toBe(0);
+    expect(JSON.parse(restored.stdout)).toEqual({
+      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rules },
+    });
+    // A conversation whose opening went inline has nothing to repeat.
+    writeFileSync(transcript_path, '');
+    expect(await run({ ...compact, transcript_path })).toMatchObject({ status: 0, stdout: '' });
+    expect(await run(compact)).toMatchObject({ status: 0, stdout: '' });
+  });
+
+  it('gives the next Codex turn the declarations of an opening whose hook never ran', async () => {
+    const sessionId = 'e2e-missed-opening';
+    const rules = `<botmux_routing>规则</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId, status: 'active', cliId: 'codex' }, managedTurnOrigin: { turnId: 'om_next', capability: CAPABILITY },
+    } as unknown as DaemonSession);
+    writePromptContext(sessionId, 'om_opening', '首轮', rules);
+    writePromptContext(sessionId, 'om_next', '继续', '<botmux_reminder>提醒</botmux_reminder>');
+    const hook = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: '继续' });
+    expect(JSON.parse(hook.stdout).hookSpecificOutput.additionalContext)
+      .toBe(`${rules}\n\n<botmux_reminder>提醒</botmux_reminder>`);
   });
 
   it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {

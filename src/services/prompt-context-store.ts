@@ -31,6 +31,7 @@ import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
+import { sessionRulesIn } from './codex-session-rules.js';
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
 const SIDECAR_MAX_FILES = 100;
@@ -250,6 +251,49 @@ function readPromptContextEnvelopeForTurn(sessionId: string, turnId: string, dat
   }
 }
 
+/** This turn's envelope if its hook is to deliver the session's fixed
+ *  declarations. `typedBefore` is what an earlier call returned for the same
+ *  input: the CLI it was typed into may have claimed the sidecar and died, and
+ *  the text going into its replacement no longer holds the declarations. */
+export function sessionRulesEnvelopeForTurn(
+  sessionId: string, turnId: string, text: string, typedBefore?: string,
+): string | undefined {
+  const envelope = readPromptContextEnvelopeForTurn(sessionId, turnId);
+  if (envelope !== undefined) return sessionRulesIn(envelope, sessionId) ? envelope : undefined;
+  return typedBefore && writePromptContext(sessionId, turnId, text, typedBefore) === 'written' ? typedBefore : undefined;
+}
+
+/** The fixed declarations a sidecar (always this session's own) still holds. */
+function sessionRulesInSidecar(file: string): string | undefined {
+  try {
+    return sessionRulesIn(String(JSON.parse(readFileSync(file, 'utf8'))?.envelope ?? ''));
+  } catch { return undefined; } // damaged or concurrently consumed
+}
+
+/** A sidecar still holding the fixed declarations while a later turn is being
+ *  claimed belongs to an opening whose hook never ran, and nothing repeats those
+ *  declarations. Move them in front of the claimed envelope if the CLI can take
+ *  both; otherwise leave them for the next turn. */
+export function withUndeliveredSessionRules(
+  sessionId: string,
+  claimed: ClaimedPromptContext,
+  fits: (envelope: string) => boolean,
+): string {
+  const { envelope } = claimed;
+  if (sessionRulesIn(envelope, sessionId)) return envelope;
+  try {
+    const dir = sessionDir(sessionId);
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith('.json')) continue;
+      const rules = sessionRulesInSidecar(join(dir, file));
+      if (!rules) continue;
+      const combined = `${rules}\n\n${envelope}`;
+      return fits(combined) ? popSidecar(join(dir, file), combined) ?? envelope : envelope;
+    }
+  } catch { /* the claimed envelope alone is still complete for its turn */ }
+  return envelope;
+}
+
 /**
  * Rekey after a post-build rewrite, with a lossless fallback for callers that
  * are about to send `nextPtyText`. On any read/write/ambiguity failure, consume
@@ -452,7 +496,8 @@ function pruneSidecars(dir: string, currentFile: string): void {
       const isCurrent = entry.full === currentFile;
       const expired = now - entry.mtime > SIDECAR_TTL_MS;
       const overLimit = kept >= SIDECAR_MAX_FILES;
-      if (!isCurrent && (expired || overLimit)) {
+      // Declarations nobody received yet wait for the next turn, however late.
+      if (!isCurrent && (expired || overLimit) && !sessionRulesInSidecar(entry.full)) {
         try { unlinkSync(entry.full); } catch { /* */ }
       } else {
         kept++;

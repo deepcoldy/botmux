@@ -74,6 +74,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: vi.fn(() => false),
+  hasInstalledSessionRulesHookCached: vi.fn(() => false),
 }));
 
 vi.mock('../src/core/protected-http-egress.js', () => ({

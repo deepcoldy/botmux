@@ -10,7 +10,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import * as pty from '../src/utils/pty.js';
+import { botmuxShellCommand } from '../src/adapters/hook-command.js';
+import { installHook } from '../src/adapters/hook-installer.js';
 import { hookEnvelopeFits } from '../src/core/hook-envelope-budget.js';
+import { sessionDeclaredInRollout } from '../src/services/codex-session-rules.js';
+import { findCodexRolloutBySessionId } from '../src/services/codex-transcript.js';
+import { discoverRolloutSessions } from '../src/services/resumable-session-discovery.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
 const HIDDEN = '<botmux_steward chat_id="oc_real_probe">hidden-only-steward-marker</botmux_steward>';
@@ -28,7 +33,8 @@ async function localProvider(): Promise<{ server: Server; port: number; bodies: 
   const bodies: any[] = [];
   const server = createServer(async (req, res) => {
     let raw = '';
-    for await (const chunk of req) raw += String(chunk);
+    req.setEncoding('utf8');
+    for await (const chunk of req) raw += chunk;
     if (req.url === '/v1/models') {
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ data: [{ id: 'hidden-context-test', object: 'model', owned_by: 'local-test' }] }));
@@ -270,6 +276,96 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
       rmSync(directory, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('an opening shows only the user text, reaches the model whole, and its declarations survive /compact', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-opening-'));
+    const codexHome = join(directory, '.codex');
+    const workspace = join(directory, 'workspace');
+    const dataDir = join(directory, '.botmux', 'sessions');
+    mkdirSync(codexHome); mkdirSync(workspace); mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(directory, '.botmux', '.dashboard-secret'), 'real-codex-opening-secret-0123456789abcdef', { mode: 0o600 });
+    const provider = await localProvider();
+    writeConfig(codexHome, workspace, provider.port);
+    installHook('codex', {
+      configPath: join(codexHome, 'hooks.json'), format: 'codex-hooks',
+      userPromptSubmitCommand: botmuxShellCommand(['user-prompt-hook']),
+    }, botmuxShellCommand(['hook', 'codex']));
+
+    const sessionId = 'real-codex-opening';
+    const rules = `<botmux_routing>\n${'固定规则。'.repeat(500)}\n</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
+    const envelope = `${rules}\n\n<sender name="Sender" />`;
+    // Stands in for the daemon: the opening's claim gets the envelope, later ones nothing.
+    let unclaimed: string | undefined = envelope;
+    const daemon = createServer((req, res) => {
+      req.resume();
+      if (!req.url?.endsWith('/prompt-ctx/claim')) { res.writeHead(404).end(); return; }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ ok: true, envelope: unclaimed }));
+      unclaimed = undefined;
+    });
+    await new Promise<void>(resolve => daemon.listen(0, '127.0.0.1', resolve));
+    const ipcPort = (daemon.address() as { port: number }).port;
+
+    let terminal: pty.IPty | undefined;
+    let exited = false;
+    let screen = '';
+    const requestFor = (text: string) => provider.bodies.find(body => {
+      const items = body?.input ?? [];
+      return messageText(items.filter((item: any) => item?.role === 'user')).includes(text) && messageText(items).includes('<botmux_routing>');
+    });
+    const copies = (body: any, text: string) => messageText(body?.input ?? []).split(text).length - 1;
+    const userText = (body: any) => messageText((body?.input ?? []).filter((item: any) => item?.role === 'user'));
+    try {
+      terminal = pty.spawn(codexBin!, [
+        '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '--no-alt-screen', '-C', workspace,
+      ], {
+        name: 'xterm-256color', cols: 140, rows: 40, cwd: workspace,
+        env: {
+          ...isolatedEnv(directory, codexHome),
+          SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, BOTMUX_DAEMON_IPC_PORT: String(ipcPort),
+        },
+      });
+      terminal.onData(data => { screen += data; });
+      terminal.onExit(() => { exited = true; });
+      await until(() => screen.includes('›') && screen.includes(']7501;state=idle:app=codex'), () => screen);
+
+      const type = async (text: string) => {
+        terminal!.write(text);
+        await new Promise(resolve => setTimeout(resolve, 400));
+        terminal!.write('\r');
+      };
+      await type(`\x1b[200~${RAW}\x1b[201~`);
+      await until(() => !!requestFor(RAW), () => screen);
+      expect(copies(requestFor(RAW), envelope)).toBe(1);
+      expect(userText(requestFor(RAW))).not.toContain('<botmux_');
+      const history = readFileSync(join(codexHome, 'history.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(history.map(entry => entry.text)).toEqual([RAW]);
+      expect(screen).not.toContain('botmux_');
+
+      const rollout = findCodexRolloutBySessionId(history[0].session_id, { codexHome })!;
+      expect(sessionDeclaredInRollout(rollout)).toBe(sessionId);
+      await until(() => readFileSync(rollout, 'utf8').includes('"task_complete"'), () => screen);
+      expect(await discoverRolloutSessions(join(codexHome, 'sessions'), 10)).toEqual([]);
+
+      await type('/compact');
+      await until(() => readFileSync(rollout, 'utf8').includes('"type":"compacted"'), () => screen);
+      await until(() => readFileSync(rollout, 'utf8').split('"task_complete"').length === 3, () => screen);
+      const next = 'Continue after the compaction.';
+      await type(`\x1b[200~${next}\x1b[201~`);
+      await until(() => !!requestFor(next), () => `requests=${JSON.stringify(provider.bodies.map(userText))}; screen=${screen}`);
+      expect(copies(requestFor(next), rules)).toBe(1);
+      expect(userText(requestFor(next))).not.toContain('<botmux_');
+    } finally {
+      if (terminal && !exited) {
+        terminal.kill();
+        await until(() => exited, () => 'PTY did not exit', 3_000);
+      }
+      daemon.closeAllConnections();
+      await new Promise<void>(resolve => daemon.close(() => resolve()));
+      await new Promise<void>(resolve => provider.server.close(() => resolve()));
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   it('app-server accepts turn/start additionalContext with the root-level trust flag', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-rpc-context-'));

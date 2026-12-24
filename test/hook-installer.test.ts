@@ -17,6 +17,7 @@ import {
   hasInstalledSessionReadyHook,
   hasInstalledPromptHook,
   hasInstalledPromptHookCached,
+  hasInstalledSessionRulesHookCached,
   invalidatePromptHookPreflightCache,
   installHook,
 } from '../src/adapters/hook-installer.js';
@@ -776,6 +777,47 @@ describe('installHook — codex-hooks', () => {
     expect(hasInstalledPromptHook({
       configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
     })).toBe(true);
+  });
+
+  it('压缩后补回规则的 hook 只在 compact 时触发，换 checkout 幂等替换，不动用户自己的 SessionStart', () => {
+    writeFileSync(configPath, JSON.stringify({ hooks: { SessionStart: [userGroup] } }));
+    const install = (command: string) => installHook('codex', {
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: command,
+    }, `${command} codex`);
+    install(promptCommand);
+    install('/opt/botmux/bin/botmux user-prompt-hook');
+    const installed = readFileSync(configPath, 'utf8');
+    const groups = JSON.parse(installed).hooks.SessionStart;
+    expect(groups).toHaveLength(2);
+    expect(groups).toContainEqual(userGroup);
+    expect(groups.find((group: any) => group.matcher === 'compact')?.hooks[0].command)
+      .toBe('/opt/botmux/bin/botmux user-prompt-hook');
+    install('/opt/botmux/bin/botmux user-prompt-hook');
+    expect(readFileSync(configPath, 'utf8')).toBe(installed);
+  });
+
+  it.each(['UserPromptSubmit', 'SessionStart'])('%s 不是数组时整个文件保持原样', eventName => {
+    const original = JSON.stringify({ hooks: { [eventName]: { broken: true } } });
+    writeFileSync(configPath, original);
+    installHook('codex', {
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
+    }, '/usr/bin/node /first/cli.js hook codex');
+    expect(readFileSync(configPath, 'utf8')).toBe(original);
+  });
+
+  it('只有装了压缩 hook 的配置才算能补回规则；旧版本装的配置仍可用于每轮注入', () => {
+    const hookInstall = { configPath, format: 'codex-hooks' as const, userPromptSubmitCommand: promptCommand };
+    installHook('codex', hookInstall, '/usr/bin/node /first/cli.js hook codex');
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(true);
+
+    const doc = JSON.parse(readFileSync(configPath, 'utf8'));
+    delete doc.hooks.SessionStart;
+    writeFileSync(configPath, JSON.stringify(doc));
+    expect(hasInstalledPromptHookCached(configPath)).toBe(true);
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
+
+    writeFileSync(configPath, JSON.stringify({ hooks: {} }));
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
   });
 
   it('损坏的 hooks.json 不被覆盖，preflight fail-closed', () => {

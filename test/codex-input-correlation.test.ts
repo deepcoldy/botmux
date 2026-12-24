@@ -180,6 +180,89 @@ describe('owned Codex input when rollout fds are unavailable', () => {
 });
 
 
+describe('a Codex opening whose declarations travel through the hook', () => {
+  const SESSION = 'test-session';
+  const rules = (session: string) => `<botmux_routing>规则</botmux_routing>\n\n<session_id>${session}</session_id>`;
+  function rollout(sid: string, declared?: string) {
+    const dir = join(home, 'sessions', '2026', '12', '24');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, `rollout-2026-12-24T10-00-00-${sid}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: sid } }) + '\n');
+    if (declared) appendFileSync(path, JSON.stringify({ type: 'response_item',
+      payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: rules(declared) }] } }) + '\n');
+    return path;
+  }
+  const submit = (target: PtyHandle) =>
+    createCodexAdapter().writeInput(target, '继续', { correlateTranscript: true, hookedSessionId: SESSION });
+
+  it('types the user text alone and binds the conversation that received this session\'s declarations', async () => {
+    const undeclaredYet = FOREIGN_SID.replace(/.$/, '9');
+    const target = pane(text => {
+      history(FOREIGN_SID, text); rollout(FOREIGN_SID, 'another-session');
+      history(undeclaredYet, text); rollout(undeclaredYet);
+      history(SID, text); rollout(SID, SESSION);
+    });
+    expect(await submit(target)).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    expect(target.text()).toBe('继续');
+    expect(codexTerminalSessionIsBound(target, SID)).toBe(true);
+    expect(codexTerminalSessionIsBound(target, FOREIGN_SID)).toBe(false);
+  });
+
+  it('waits for the hook, which finishes after the history line is written', async () => {
+    process.env.BOTMUX_TIME_SCALE = '1';
+    const target = pane(text => {
+      history(SID, text); rollout(SID);
+      setTimeout(() => rollout(SID, SESSION), 300);
+    });
+    expect(await submit(target)).toMatchObject({ cliSessionId: SID, ownershipProven: true });
+  });
+
+  it('does not take another session\'s identical opening for its own lost submit', async () => {
+    const target = pane(text => { history(FOREIGN_SID, text); rollout(FOREIGN_SID, 'another-session'); });
+    const result = await submit(target);
+    expect(result).toMatchObject({ submitted: false });
+    history(SID, '继续'); rollout(SID, SESSION);
+    expect(await result?.recheck?.()).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+  });
+
+  it('reports the submit without binding when its hook never left the declarations', async () => {
+    const target = pane(text => { history(SID, text); rollout(SID); });
+    expect(await submit(target)).toEqual({ submitted: true, unprovenCliSessionId: SID });
+    expect(codexTerminalSessionIsBound(target, SID)).toBe(false);
+  });
+
+  it('confirms the following turn, typed with the marker, in the conversation it declared', async () => {
+    rollout(SID, SESSION);
+    const target = pane(text => history(SID, text));
+    expect(await createCodexAdapter().writeInput(target, INPUT, { correlateTranscript: true }))
+      .toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+  });
+
+  /** The worker's own later check, for a hook slower than writeInput's wait. */
+  it.each([
+    ['this session', SESSION, true],
+    ['another session', 'another-session', false],
+    ['no session yet', undefined, false],
+  ] as const)('late: a candidate whose rollout declares %s', (_label, declared, binds) => {
+    const path = rollout(SID, declared);
+    const persistCliSessionId = vi.fn();
+    const codexBridgeAttach = vi.fn();
+    const settled = loadWorkerFunction<() => boolean>('maybeBindUnprovenCodexSession', {
+      sessionId: SESSION, log: vi.fn(), persistCliSessionId, codexBridgeAttach,
+      codexBridgeUnprovenSession: { sessionId: SID, turnId: 'om_opening', bridgeTurnId: 'om_opening' },
+      codexBridgeRolloutPath: undefined, codexBridgeQueue: { hasPendingTurn: () => true },
+      currentCodexObservedPid: () => 1234, findCodexRolloutSetByPid: owned,
+      codexHistorySidIsOwned: () => false, // sandboxed /proc: the fd table proves nothing
+      resolveFileBridgePath: () => path, codexHistoryMatchProvesConsumption: () => false,
+      syncFreshCodexNativeSessionTitle: async () => {}, codexRpcEngine: undefined,
+      codexBridgeUsesSplitLiveAttach: () => false,
+    })();
+    expect(settled).toBe(binds);
+    expect(persistCliSessionId.mock.calls).toEqual(binds ? [[SID]] : []);
+    expect(codexBridgeAttach.mock.calls).toEqual(binds ? [[path, 'fresh-empty']] : []);
+  });
+});
+
 describe('explicit Codex homes on the same host', () => {
   it('confirms each bot only from its own directory without changing the parent env', async () => {
     const otherHome = join(home, 'bot-b'); mkdirSync(otherHome);
@@ -227,14 +310,14 @@ describe('hidden prompt context of a Codex turn typed with the marker', () => {
       webTerminalSubmitGeneration: 0, rawInputWriteGeneration: 0,
       sampleAntigravityNativeLogInputSequence: () => undefined,
       currentCodexObservedPid: () => target.cliPid, inputBoxJudgeable: () => false,
-      codexBridgeNotifyCliSessionId: vi.fn(),
+      codexBridgeNotifyCliSessionId: vi.fn(), codexBridgeNoteUnprovenCliSessionId: vi.fn(),
       inflightInputs: { ...scope.inflightInputs, onTurnStarted: vi.fn() },
     });
     scope.noteCliInputWritten = loadWorkerFunction('noteCliInputWritten', scope);
     return {
       ledger,
-      async type(turnId: string, content: string, dispatchAttempt = 1) {
-        scope.pendingMessages.splice(0, scope.pendingMessages.length, { turnId, content, dispatchAttempt });
+      async type(turnId: string, content: string, dispatchAttempt = 1, item = { turnId, content, dispatchAttempt }) {
+        scope.pendingMessages.splice(0, scope.pendingMessages.length, item);
         scope.isPromptReady = true;
         await flush();
         return typed.at(-1)!;
@@ -262,6 +345,30 @@ describe('hidden prompt context of a Codex turn typed with the marker', () => {
         turn: { turnId: 'om_turn', dispatchAttempt: 1 },
       });
     });
+
+  it('an opening that carries the declarations is typed without a marker; the next turn has one again', async () => {
+    const opening = `<botmux_routing>规则</botmux_routing>\n\n<session_id>${SESSION}</session_id>\n\n${ENVELOPE}`;
+    writePromptContext(SESSION, 'om_opening', '帮我修个 bug', opening);
+    writePromptContext(SESSION, 'om_next', '继续', ENVELOPE);
+    const worker = codexWorker();
+    const typed = await worker.type('om_opening', '帮我修个 bug');
+    expect(typed).toBe('帮我修个 bug');
+    expect(submit(worker.ledger, typed, ['om_opening'])).toEqual({
+      context: { turnId: 'om_opening', envelope: opening }, turn: { turnId: 'om_opening', dispatchAttempt: 1 },
+    });
+    expect(await worker.type('om_next', '继续')).toContain('botmux_input_id');
+  });
+
+  it('an opening typed again after the CLI that claimed its declarations died brings them along', async () => {
+    const opening = `<botmux_routing>规则</botmux_routing>\n\n<session_id>${SESSION}</session_id>`;
+    writePromptContext(SESSION, 'om_opening', '帮我修个 bug', opening);
+    const worker = codexWorker();
+    const item = { turnId: 'om_opening', content: '帮我修个 bug', dispatchAttempt: 1 };
+    for (const _generation of ['first CLI', 'its replacement']) {
+      const typed = await worker.type(item.turnId, item.content, 1, item);
+      expect(submit(worker.ledger, typed, ['om_opening']).context).toEqual({ turnId: 'om_opening', envelope: opening });
+    }
+  });
 
   it('a turn typed again under a new marker is claimed by its latest text, as its latest attempt', async () => {
     writePromptContext(SESSION, 'om_turn', '继续', ENVELOPE);

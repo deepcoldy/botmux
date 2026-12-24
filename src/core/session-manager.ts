@@ -183,7 +183,7 @@ import { listRelatedTopicsByTag } from '../services/topic-search/query.js';
 import { normalizeTopicTagPath } from '../services/topic-search/index-store.js';
 import { readTopicSessions } from '../services/topic-search/sources.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
-import { hasInstalledPromptHookCached } from '../adapters/hook-installer.js';
+import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
 import { isSharedAdoptPersistedSession, isSharedAdoptSession } from './shared-adopt.js';
 import { readGroupCollaborationMode } from '../services/group-collaboration-mode-store.js';
@@ -1981,10 +1981,45 @@ export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' 
   | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
-/** Shared by the live sidecar path and its side-effect-free Dashboard preview. */
-export const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
+const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
   'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics',
 ]);
+
+/** Fixed declarations an inline-prompt CLI (Codex) reads once per conversation.
+ *  Claude-family CLIs get the same text through their system prompt, so these
+ *  blocks never exist for them. `credentials` is deliberately absent: a hook
+ *  that fails to run drops its envelope without an error, and that block is the
+ *  only statement of the credential boundary. */
+const SESSION_RULE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
+  'routing', 'skill', 'identity', 'formatting', 'sessionId',
+]);
+const NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES: ReadonlySet<NewTopicBlockKey> = new Set([
+  ...SESSION_RULE_KEYS, ...NEW_TOPIC_ENVELOPE_KEYS,
+]);
+
+/** Which opening blocks leave the composer, and the envelope that carries them.
+ *  Shared by the live sidecar path and its side-effect-free Dashboard preview.
+ *  The fixed declarations go along only when the CLI can get them back after a
+ *  compaction (`rulesRestorable`), the whole envelope still fits, and something
+ *  is left to submit. They lead the envelope, `<session_id>` last — the shape
+ *  sessionRulesIn() reads back. */
+export function newTopicHookEnvelope(
+  blocks: Array<{ key: NewTopicBlockKey; text: string }>,
+  cliId: string | undefined,
+  rulesRestorable: () => boolean,
+): { keys: ReadonlySet<NewTopicBlockKey>; envelope: string } {
+  const rules = blocks.filter(block => SESSION_RULE_KEYS.has(block.key));
+  if (rules.length > 0 && rulesRestorable()
+    && blocks.some(block => !NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES.has(block.key) && block.text.trim())) {
+    const envelope = buildHookEnvelope([
+      ...rules.filter(block => block.key !== 'sessionId'),
+      ...rules.filter(block => block.key === 'sessionId'),
+      ...blocks.filter(block => !SESSION_RULE_KEYS.has(block.key)),
+    ], NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, cliId);
+    if (hookEnvelopeFits(envelope, cliId)) return { keys: NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, envelope };
+  }
+  return { keys: NEW_TOPIC_ENVELOPE_KEYS, envelope: buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS, cliId) };
+}
 
 function buildCompactTraexRoutingHints(
   locale: Locale | undefined,
@@ -2329,17 +2364,11 @@ export function buildNewTopicBlocks(
     // (codex/opencode/…) would run with NO constraint at all — and since that is
     // this release's only protection, a missing block there is a silent hole.
     //
-    // Deliberately NOT added to ENVELOPE_KEYS. Today that choice is inert:
-    // hook mode requires `supportsInvisiblePromptHook`, which only claude-code
-    // has, and claude-code has `injectsSessionContext` — so this whole branch is
-    // skipped for it and a `credentials` block is never produced in hook mode
-    // (verified: claude-code's opening prompt carries no <botmux_credentials>;
-    // it gets the block via --append-system-prompt instead).
-    //
-    // Kept out of the envelope anyway, because the day another CLI becomes
-    // hook-capable this is the difference between the agent seeing the boundary
-    // and not. An envelope the CLI cannot read drops the block silently —
-    // nothing errors when a constraint is merely absent.
+    // Deliberately in neither envelope key set, so it stays in the visible text
+    // of a hook-mode Codex opening (claude-code never reaches this branch: it
+    // gets the block via --append-system-prompt). An envelope the CLI cannot
+    // read drops the block silently — nothing errors when a constraint is
+    // merely absent.
     const credentialBoundary = opts?.preview
       ? buildManagedLarkToolPromptBlocks(
         opts.preview.triggerUserAuth,
@@ -2505,9 +2534,8 @@ export function buildNewTopicCliInput(
   const mergedOpeningText = followUps && followUps.length > 0
     ? [userMessage, ...followUps].join('\n\n')
     : userMessage;
-  if (hookTurnId
-    && !startsWithCliComposerPrefix(mergedOpeningText)
-    && resolveEnvelopeInjectionMode({
+  const hookConfigPath = hookTurnId && !startsWithCliComposerPrefix(mergedOpeningText)
+    ? envelopeHookConfigPath({
       cliId,
       cliPathOverride,
       sessionBackendType: opts?.sessionBackendType,
@@ -2517,16 +2545,19 @@ export function buildNewTopicCliInput(
       opening: true,
       freshColdOpening: opts?.freshColdOpening,
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
-    }) === 'hook') {
+    }) : undefined;
+  if (hookTurnId && hookConfigPath) {
     const blocks = buildNewTopicBlocks(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
     );
+    const { keys: envelopeKeys, envelope: hookEnvelope } = newTopicHookEnvelope(
+      blocks, cliId, () => hasInstalledSessionRulesHookCached(hookConfigPath),
+    );
     const ptyText = blocks
-      .filter((b) => !NEW_TOPIC_ENVELOPE_KEYS.has(b.key))
+      .filter((b) => !envelopeKeys.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS, cliId);
     if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, cliId)) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
@@ -2548,7 +2579,7 @@ export function buildNewTopicCliInput(
       // A duplicate outstanding prompt or a failed sidecar write must never
       // send stripped text: fall through to the complete inline prompt below.
     }
-    // 首字节 `!`/`/`、同指纹并发轮或超限（>8k）→ 回退 inline，保留 `<user_message>` 外壳。
+    // 首字节 `!`/`/`、同指纹并发轮或超限 → 回退 inline，保留 `<user_message>` 外壳。
   }
   // 完整 inline 已含全部上下文；同一轮先前构建留下的 sidecar 会叠加注入一份旧的。
   if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
@@ -2935,7 +2966,7 @@ function buildFollowUpBlocksResult(
     //
     // No-transport 续轮（apiOnly bot / HTTP 虚拟会话）：换成不含 send/@/哨兵的极简
     // 提示（reminder_no_transport）。★ 这个判定必须落在 KEY 选择这一步、而非 inline
-    // 组装处：buildFollowUpCliInput 的 hook 模式（resolveEnvelopeInjectionMode==='hook'）
+    // 组装处：buildFollowUpCliInput 的 hook 模式（envelopeHookConfigPath 有值）
     // 同样调本函数、但把 reminder 走 per-turn sidecar；只在 inline 分支 gate 会让 hook
     // 模式的续轮 reminder 从 sidecar 漏出去。哨兵语义只在本轮内容的
     // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它）。
@@ -3406,23 +3437,25 @@ function codexRpcStructuredInputEnabled(cfg: EnvelopeInjectionCfg): boolean {
   return codexRpcEligible(probe);
 }
 
-function resolveEnvelopeInjectionMode(cfg?: EnvelopeInjectionCfg): 'hook' | 'inline' {
-  if (!cfg?.cliId || cfg.isAdoptMode === true || codexRpcStructuredInputEnabled(cfg)) return 'inline';
+/** The settings file whose installed hook carries this turn's envelope, or
+ *  undefined when the turn must be sent inline. */
+function envelopeHookConfigPath(cfg?: EnvelopeInjectionCfg): string | undefined {
+  if (!cfg?.cliId || cfg.isAdoptMode === true || codexRpcStructuredInputEnabled(cfg)) return undefined;
   const zeroInjection = zeroPromptInjectionForBot(cfg.larkAppId, cfg.cliId, cfg.promptInjection);
-  if (zeroInjection && !cfg.stewardOnly) return 'inline';
+  if (zeroInjection && !cfg.stewardOnly) return undefined;
   // 远端后端（riff 等）没有本地 Claude hook 进程，sidecar 写了没人读，
   // 必须用会话冻结（或 opening 计划）的 backendType。
   // 只有确知在本地跑 CLI 的后端才允许 hook 模式（白名单）。未来新增远端后端
   // 时默认 inline，不会静默丢 reminder（review hardening：黑名单会漏）。
   // fail-closed（review B3）：sessionBackendType 缺失（null/undefined）时强制 inline。
-  if (!cfg.sessionBackendType || !PROMPT_HOOK_LOCAL_BACKENDS.has(cfg.sessionBackendType)) return 'inline';
-  if (!cfg.larkAppId) return 'inline';
+  if (!cfg.sessionBackendType || !PROMPT_HOOK_LOCAL_BACKENDS.has(cfg.sessionBackendType)) return undefined;
+  if (!cfg.larkAppId) return undefined;
   let botConfig: BotConfig;
   try {
     botConfig = getBot(cfg.larkAppId).config;
-  } catch { return 'inline'; }
+  } catch { return undefined; }
   const plan = resolvePromptHookLaunchPlan(cfg, botConfig);
-  if (!plan) return 'inline';
+  if (!plan) return undefined;
   let adapter: CliAdapter;
   try {
     adapter = createCliAdapterSync(
@@ -3430,25 +3463,24 @@ function resolveEnvelopeInjectionMode(cfg?: EnvelopeInjectionCfg): 'hook' | 'inl
       cfg.cliPathOverride,
       plan.cliConfigDir ? { configDir: plan.cliConfigDir } : undefined,
     );
-  } catch { return 'inline'; }
-  if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return 'inline';
+  } catch { return undefined; }
+  if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return undefined;
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, cfg.larkAppId, cfg.sessionBackendType);
-  if (!effectivePath) return 'inline';
+  if (!effectivePath) return undefined;
   if (adapter.id === 'codex') {
-    if (plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion)) return 'inline';
+    if (plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion)) return undefined;
     // A botmux-owned plain TUI has no human available for Codex's "Press t to
     // trust" review. Without the process-level bypass, stripped input could
     // wedge behind that page; restricted/retained-review launches stay inline.
-    if (plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false) return 'inline';
+    if (plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false) return undefined;
     // Config and hook preflight MUST come from the same effective CODEX_HOME,
     // including oncall BOT_HOME redirects and the frozen launch profile.
     if (!codexPromptHookConfigEnabled(
       join(dirname(effectivePath), 'config.toml'),
       plan.launchConfig.codexProfile,
-    )) return 'inline';
+    )) return undefined;
   }
-  if (!hasInstalledPromptHookCached(effectivePath)) return 'inline';
-  return 'hook';
+  return hasInstalledPromptHookCached(effectivePath) ? effectivePath : undefined;
 }
 
 /**
@@ -3690,11 +3722,11 @@ function buildFollowUpCliInputUnmarked(
   const codexRpcStructured = codexRpcStructuredInputEnabled({ ...opts, sessionId });
   if (hookTurnId
     && !startsWithCliComposerPrefix(content)
-    && resolveEnvelopeInjectionMode({
+    && envelopeHookConfigPath({
       ...opts,
       sessionId,
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
-    }) === 'hook') {
+    })) {
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
     // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
     // 输入框与 transcript 仍只有用户正文。

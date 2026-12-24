@@ -8,7 +8,7 @@ import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './claude-nati
 
 // ─── botmux user-prompt-hook ─────────────────────────────────────────────────
 //
-// Claude 家族 UserPromptSubmit hook 客户端（#794 P1 方向 B）。按 stdin 里
+// Claude 家族与 Codex 的 UserPromptSubmit hook 客户端（#794 P1 方向 B）。按 stdin 里
 // `prompt` 的内容指纹，经 daemon IPC 向宿主 claim/pop 该轮的 per-turn envelope
 // （reminder/whiteboard），以 additionalContext 注入为该轮 system-reminder。
 //
@@ -35,7 +35,17 @@ export async function runUserPromptHook(): Promise<void> {
   let prompt: string | undefined;
   let nativeWakeTaskIds: string[] | undefined;
   try {
-    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0] | null;
+    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0]
+      & { hook_event_name?: unknown; transcript_path?: unknown } | null;
+    // Codex SessionStart(compact): the compaction just dropped the fixed
+    // declarations an earlier hook delivered. Repeat the copy its rollout keeps.
+    if (p?.hook_event_name === 'SessionStart') {
+      const { readCodexSessionRules } = await import('./codex-session-rules.js');
+      const rules = typeof p.transcript_path === 'string'
+        ? readCodexSessionRules(p.transcript_path) : undefined;
+      if (rules) return writeAdditionalContext('SessionStart', rules);
+      process.exit(0);
+    }
     if (typeof p?.prompt === 'string') {
       prompt = p.prompt;
       if (isClaudeNativeWakeHook(p, process.env[CLAUDE_NATIVE_WAKE_MARKER])) {
@@ -129,16 +139,7 @@ export async function runUserPromptHook(): Promise<void> {
     });
     if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;
     if (envelope && !nativeWakeTaskIds) {
-      const payload = JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: envelope },
-      });
-      // stdout.write 对 pipe 是异步的：直接 process.exit 可能截断（8k 远小于
-      // 64k pipe buffer，几乎不会中，但中了就是 reminder 丢失）。写完再退出，
-      // 并留 1s 兜底防 callback 不触发。
-      process.stdout.write(payload, () => process.exit(0));
-      const timer = setTimeout(() => process.exit(0), 1000);
-      if (typeof timer.unref === 'function') timer.unref();
-      return;
+      return writeAdditionalContext('UserPromptSubmit', envelope);
     }
   } catch { nativeWakeConfirmed = false; }
   if (nativeWakeTaskIds && !nativeWakeConfirmed) {
@@ -146,4 +147,13 @@ export async function runUserPromptHook(): Promise<void> {
     process.exit(2);
   }
   process.exit(0);
+}
+
+function writeAdditionalContext(hookEventName: 'UserPromptSubmit' | 'SessionStart', additionalContext: string): void {
+  // stdout.write 对 pipe 是异步的：直接 process.exit 可能截断（8k 远小于
+  // 64k pipe buffer，几乎不会中，但中了就是 reminder 丢失）。写完再退出，
+  // 并留 1s 兜底防 callback 不触发。
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext } }), () => process.exit(0));
+  const timer = setTimeout(() => process.exit(0), 1000);
+  if (typeof timer.unref === 'function') timer.unref();
 }
