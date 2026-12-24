@@ -240,6 +240,59 @@ describe('skills detail side drawer UI', () => {
     expect(root.findByProps({ 'data-skill-content-input': true }).props.value).toContain('# External Disk Change');
   });
 
+  it('confirms before reloading a dirty draft, keeps it on cancel, and reloads on confirm', async () => {
+    setupPage();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+    const root = renderer.root;
+
+    await act(async () => {
+      root.findByProps({ 'data-action': 'inspect-skill' }).props.onClick({ stopPropagation: () => {} });
+    });
+    await flush();
+    await act(async () => { root.findByProps({ 'data-action': 'skill-drawer-mode-edit' }).props.onClick(); });
+    await act(async () => {
+      root.findByProps({ 'data-skill-content-input': true }).props.onChange({
+        currentTarget: { value: '# UNSAVED DRAFT MARKER' },
+      });
+    });
+    expect(root.findAllByProps({ 'data-skill-dirty': true })).toHaveLength(1);
+
+    // Reload with unsaved edits must ask first and must not touch the draft.
+    await act(async () => {
+      root.findByProps({ 'data-action': 'skill-drawer-reload' }).props.onClick();
+    });
+    await flush();
+    const discardBanner = root.findAllByProps({ 'data-skill-discard-confirm': true });
+    expect(discardBanner).toHaveLength(1);
+    expect(discardBanner[0]!.props['data-skill-discard-intent']).toBe('reload');
+    expect(root.findByProps({ 'data-skill-content-input': true }).props.value)
+      .toContain('UNSAVED DRAFT MARKER');
+
+    // Cancelling keeps editing.
+    await act(async () => {
+      root.findByProps({ 'data-action': 'skill-drawer-keep-editing' }).props.onClick();
+    });
+    expect(root.findAllByProps({ 'data-skill-discard-confirm': true })).toHaveLength(0);
+    expect(root.findByProps({ 'data-skill-content-input': true }).props.value)
+      .toContain('UNSAVED DRAFT MARKER');
+
+    // Confirming the reload re-fetches and restores server content.
+    await act(async () => {
+      root.findByProps({ 'data-action': 'skill-drawer-reload' }).props.onClick();
+    });
+    await flush();
+    await act(async () => {
+      root.findByProps({ 'data-action': 'skill-drawer-confirm-discard' }).props.onClick();
+    });
+    await flush();
+    await flush();
+    const textarea = root.findByProps({ 'data-skill-content-input': true });
+    expect(textarea.props.value).not.toContain('UNSAVED DRAFT MARKER');
+    expect(textarea.props.value).toContain('Follow the checklist.');
+  });
+
   it('disables edit mode for read-only skills', async () => {
     setupPage({
       contentDoc: {

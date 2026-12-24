@@ -88,7 +88,9 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
     content: string;
     skill?: SkillRow;
   } | null>(null);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // A dirty draft must be confirmed before it is discarded by close or reload.
+  // The intent tells the shared confirm banner which action to run after confirm.
+  const [discardIntent, setDiscardIntent] = useState<'close' | 'reload' | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -104,7 +106,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
     setLoadError(null);
     setSaveError(null);
     setConflictDoc(null);
-    setConfirmDiscard(false);
+    setDiscardIntent(null);
     if (opts?.resetMode) setMode('preview');
     try {
       const body = await requestJson(`/api/skills/${encodeURIComponent(targetName)}/content`, {
@@ -146,7 +148,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
       setLoadError(null);
       setSaveError(null);
       setConflictDoc(null);
-      setConfirmDiscard(false);
+      setDiscardIntent(null);
       setMode('preview');
       return;
     }
@@ -171,11 +173,32 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
   const handleRequestClose = useCallback(() => {
     if (savingRef.current) return;
     if (isDirty) {
-      setConfirmDiscard(true);
+      setDiscardIntent('close');
       return;
     }
     props.onClose();
   }, [isDirty, props]);
+
+  // Re-fetching overwrites the draft, so a dirty draft needs the same confirm
+  // gate as closing; otherwise the edit is lost with no way to recover it.
+  const handleRequestReload = useCallback(() => {
+    if (!skillName || savingRef.current) return;
+    if (isDirty) {
+      setDiscardIntent('reload');
+      return;
+    }
+    void fetchContent(skillName);
+  }, [skillName, isDirty, fetchContent]);
+
+  const handleConfirmDiscard = useCallback(() => {
+    const intent = discardIntent;
+    setDiscardIntent(null);
+    if (intent === 'close') {
+      props.onClose();
+    } else if (intent === 'reload' && skillName) {
+      void fetchContent(skillName);
+    }
+  }, [discardIntent, skillName, fetchContent, props]);
 
   const handleSave = useCallback(async () => {
     if (!skillName || !doc || !canEdit || savingRef.current) return;
@@ -191,7 +214,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
     setSaving(true);
     setSaveError(null);
     setConflictDoc(null);
-    setConfirmDiscard(false);
+    setDiscardIntent(null);
     try {
       const body = await requestJson(`/api/skills/${encodeURIComponent(skillName)}/content`, {
         method: 'PUT',
@@ -304,9 +327,10 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
               <div className="skills-detail-drawer-head-actions">
                 <RefreshIconButton
                   label={tr('skills.drawerReload')}
+                  data-action="skill-drawer-reload"
                   busy={loading}
                   disabled={loading || saving}
-                  onClick={() => { if (skillName) void fetchContent(skillName); }}
+                  onClick={handleRequestReload}
                 />
                 <button
                   type="button"
@@ -349,24 +373,30 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
             ) : null}
           </header>
 
-          {confirmDiscard ? (
-            <div className="skills-detail-banner is-warn" data-skill-discard-confirm role="alert">
-              <span>{tr('skills.drawerDiscardConfirm')}</span>
+          {discardIntent ? (
+            <div
+              className="skills-detail-banner is-warn"
+              data-skill-discard-confirm
+              data-skill-discard-intent={discardIntent}
+              role="alert"
+            >
+              <span>{discardIntent === 'reload'
+                ? tr('skills.drawerDiscardReloadConfirm')
+                : tr('skills.drawerDiscardConfirm')}</span>
               <div className="skills-detail-banner-actions">
                 <button
                   type="button"
                   data-action="skill-drawer-keep-editing"
-                  onClick={() => setConfirmDiscard(false)}
+                  onClick={() => setDiscardIntent(null)}
                 >{tr('skills.drawerKeepEditing')}</button>
                 <button
                   type="button"
                   className="danger"
                   data-action="skill-drawer-confirm-discard"
-                  onClick={() => {
-                    setConfirmDiscard(false);
-                    props.onClose();
-                  }}
-                >{tr('skills.drawerDiscardAndClose')}</button>
+                  onClick={handleConfirmDiscard}
+                >{discardIntent === 'reload'
+                  ? tr('skills.drawerDiscardAndReload')
+                  : tr('skills.drawerDiscardAndClose')}</button>
               </div>
             </div>
           ) : null}
@@ -446,7 +476,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
                     onChange={event => {
                       setDraft(event.currentTarget.value);
                       if (saveError) setSaveError(null);
-                      if (confirmDiscard) setConfirmDiscard(false);
+                      if (discardIntent) setDiscardIntent(null);
                     }}
                     onKeyDown={event => {
                       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
@@ -484,7 +514,7 @@ export function SkillDetailDrawer(props: SkillDetailDrawerProps): React.JSX.Elem
                       setDraft(savedContent);
                       setSaveError(null);
                       setConflictDoc(null);
-                      setConfirmDiscard(false);
+                      setDiscardIntent(null);
                     }}
                   >{tr('skills.drawerRevert')}</button>
                   <button
