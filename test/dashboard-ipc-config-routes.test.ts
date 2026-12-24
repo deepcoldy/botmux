@@ -284,6 +284,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
           jwtHome: '/home/owner',
           jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
           env: { OWNER_KEY: 'owner-val' },
+          extraHeaders: { Authorization: 'Bearer owner-header', 'x-lane': 'owner-lane' },
           templateId: 'owner-tpl',
         },
       }], null, 2));
@@ -310,6 +311,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(returned).not.toHaveProperty('env');
       expect(returned).not.toHaveProperty('jwtRefreshCmd');
       expect(returned).not.toHaveProperty('jwtHome');
+      expect(returned).not.toHaveProperty('extraHeaders');
 
       const saved = persistedBot().riff as Record<string, unknown>;
       expect(saved).toEqual({
@@ -320,8 +322,16 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
         jwtHome: '/home/owner',
         jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
         env: { OWNER_KEY: 'owner-val' },
+        extraHeaders: { Authorization: 'Bearer owner-header', 'x-lane': 'owner-lane' },
         templateId: 'owner-tpl',
       });
+
+      const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(defaults.status).toBe(200);
+      const defaultsBody = await defaults.json() as { riff: Record<string, unknown> };
+      expect(defaultsBody.riff).toMatchObject({ baseUrl: 'https://riff.example.com', model: 'new-model' });
+      expect(defaultsBody.riff).not.toHaveProperty('extraHeaders');
+      expect(defaultsBody.riff).not.toHaveProperty('jwtRefreshCmd');
     });
 
     it('never injects hidden fields when no previous riff config exists', async () => {
@@ -332,6 +342,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
           jwtHome: '/tmp/attacker',
           jwt: 'forged',
           env: { A: '1' },
+          extraHeaders: { Authorization: 'Bearer attacker-header' },
         }),
       }));
       expect(res.status).toBe(200);

@@ -83,8 +83,8 @@ const putBotConfig = (segment: string, body: ProxyBody = RAW): ProxyRoute => ({
 export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   // working-dir-mode：`{ mode: 'off'|'default'|'oncall', workingDir }`，三选一互斥的默认目录模式。
   putBotConfig('working-dir-mode'),
-  // agent：`{ cliId, model }`，cliId 是 dashboard 的选择键。
-  putBotConfig('agent'),
+  // agent：整路由仅限本机 owner；body 可含 wrapperCli / cliRuntime 等宿主执行形状。
+  { ...putBotConfig('agent'), legacyOwnerOnly: true },
   { method: 'GET', path: botPath('codex-profiles'), upstream: '/api/bot-codex-profiles', body: NO_BODY },
   // skills：`{ action:'attach'|'detach', name }` 或 `{ action:'set', policy|null }`。
   putBotConfig('skills'),
@@ -119,8 +119,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('super-agent', { kind: 'json', maxBytes: 64 * 1024 }),
   // Both rule lists can contain 50 patterns of 200 characters plus per-rule JSON and excluded IDs.
   putBotConfig('owner-group-follow', { kind: 'json', maxBytes: 256 * 1024 }),
-  // actor-owner-bindings：完整替换 target Bot 的 source Bot 双 ID → Owner 策略。
-  putBotConfig('actor-owner-bindings'),
+  // actor-owner-bindings：完整替换 target Bot 的 source Bot 双 ID → Owner 凭据策略。
+  { ...putBotConfig('actor-owner-bindings'), legacyOwnerOnly: true },
   putBotConfig('feedback'),
   {
     method: 'PUT',
@@ -144,14 +144,14 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   // codex-config：独立 CODEX_HOME 的 config.toml 路径信息；resync 先备份再从宿主覆盖。
   { method: 'GET', path: botPath('codex-config'), upstream: '/api/bot-codex-config', body: NO_BODY },
   { method: 'POST', path: botPath('codex-config/resync'), upstream: '/api/bot-codex-config/resync', body: RAW, legacyOwnerOnly: true },
-  // Trigger-user CLI auth：开关（PUT）+ 状态（GET），校验路径由 daemon 统一持有。
-  putBotConfig('trigger-user-auth'),
+  // Trigger-user CLI auth：整路由含隐藏 credentialSource / allowBotActorOwner 等凭据策略。
+  { ...putBotConfig('trigger-user-auth'), legacyOwnerOnly: true },
   {method: 'POST', path: botPath('bytedcli-command-discovery'), upstream: '/api/bot-bytedcli-command-discovery', body: {kind: 'json', maxBytes: 1024}, cancelOnDisconnect: true},
-  putBotConfig('lark-tool-binding'),
+  { ...putBotConfig('lark-tool-binding'), legacyOwnerOnly: true },
   // lark-user-owner-fallback：`{ enabled: boolean }`（没有发起人时 --as user 用主人的飞书身份）。
-  putBotConfig('lark-user-owner-fallback'),
+  { ...putBotConfig('lark-user-owner-fallback'), legacyOwnerOnly: true },
   // session-key-proof：`{ enabled: boolean }`（默认关；开启后同 UID 即同一信任域）。
-  putBotConfig('session-key-proof'),
+  { ...putBotConfig('session-key-proof'), legacyOwnerOnly: true },
   putBotConfig('lark-bot-document-delivery', { kind: 'json', maxBytes: 1024 }),
   putBotConfig('auto-avoid-approval'),
   putBotConfig('doc-comment-edit-policy'),

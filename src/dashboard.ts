@@ -159,6 +159,7 @@ import { handleBotMemoryProxy } from './dashboard/bot-memory-proxy.js';
 import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
 import { handleSchedulePersonalRunAuthorizationProxy } from './dashboard/schedule-personal-run-authorization-api.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
+import { handleHostFilesystemListRoute } from './dashboard/host-filesystem-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
@@ -4265,7 +4266,8 @@ type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; replacemen
  * the unavailable daemon to proxy its own configuration. */
 async function configuredBotDefaultsRecoveryRows(
   onlineAppIds: ReadonlySet<string>,
-  snapshot?: { configs: readonly BotConfig[]; raw: any[] },
+  snapshot: { configs: readonly BotConfig[]; raw: any[] } | undefined,
+  audience: { hostOwner: boolean },
 ): Promise<any[]> {
   try {
     const configs = snapshot?.configs ?? loadBotConfigs();
@@ -4340,8 +4342,8 @@ async function configuredBotDefaultsRecoveryRows(
           blockedUsersConfigured: Boolean(bot.blockedUsers?.length),
           // 离线行也要带上磁盘里的保存值（如竖放排版、默认关的 larkToolBinding），
           // 否则 daemon 不在线时 Dashboard 会把已保存的非默认态显示回默认态。
-          ...sparseOverridesFromRawBotConfig(rawEntry),
-        });
+          ...sparseOverridesFromRawBotConfig(rawEntry, audience),
+        }, undefined, audience);
         return {
           ...payload,
           botIndex,
@@ -10008,17 +10010,18 @@ const server = createServer(async (req, res) => {
             },
           );
           if (!result.ok) {
-            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`), botIndex: d.botIndex };
+            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`, { hostOwner: legacyAuthed }), botIndex: d.botIndex };
           }
           const j = result.json;
-          return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j), botIndex: d.botIndex };
+          return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j, undefined, { hostOwner: legacyAuthed }), botIndex: d.botIndex };
         } catch (e: any) {
-          return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e)), botIndex: d.botIndex };
+          return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e), { hostOwner: legacyAuthed }), botIndex: d.botIndex };
         }
       }));
       const recoveryRows = await configuredBotDefaultsRecoveryRows(
         new Set(onlineBots.map(bot => bot.larkAppId)),
         rawConfigs ? { configs, raw: rawConfigs } : undefined,
+        { hostOwner: legacyAuthed },
       );
       const out = [...onlineOut, ...recoveryRows]
         .sort((a, b) => Number(a.botIndex ?? Number.MAX_SAFE_INTEGER) - Number(b.botIndex ?? Number.MAX_SAFE_INTEGER));
@@ -10162,11 +10165,7 @@ const server = createServer(async (req, res) => {
     // tree picker. Not bot-specific (the filesystem is shared with this host's
     // daemons — the dashboard process runs on the SAME machine), so serve it
     // locally instead of proxying. Returns immediate child directories only.
-    if (req.method === 'GET' && url.pathname === '/api/fs/list') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(listDirLocally(url.searchParams.get('path') ?? '')));
-      return;
-    }
+    if (handleHostFilesystemListRoute(req, res, url, { legacyOwner: legacyAuthed, listDir: listDirLocally })) return;
 
     // GET /api/dsh/profiles — list available DSH profiles under ~/.dsh/profiles/
     if (req.method === 'GET' && url.pathname === '/api/dsh/profiles') {

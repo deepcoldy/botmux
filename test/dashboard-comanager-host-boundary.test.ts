@@ -17,6 +17,8 @@ import {
   type SettingsWriteApplierDeps,
 } from '../src/dashboard/settings-write-applier.js';
 import { runProxyRoute } from './helpers/daemon-proxy-harness.js';
+import { handleHostFilesystemListRoute } from '../src/dashboard/host-filesystem-api.js';
+import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
 
 function makeSettingsDeps(): SettingsWriteApplierDeps {
   const storedGlobal: Record<string, unknown> = {};
@@ -50,6 +52,7 @@ function makeSettingsDeps(): SettingsWriteApplierDeps {
 describe('co-manager host-owner privilege boundary: daemon proxy routes', () => {
   const hostOwnerRoutes = [
     ['PUT', '/api/bots/cli_a/launch-shell', '{"launchShell":"/tmp/evil.sh"}'],
+    ['PUT', '/api/bots/cli_a/agent', '{"cliId":"codex","wrapperCli":"/tmp/pwn","cliRuntime":{"executable":"/tmp/node"}}'],
     ['PUT', '/api/bots/cli_a/env', '{"env":"{\\"LD_PRELOAD\\":\\"/tmp/evil.so\\"}"}'],
     ['PUT', '/api/bots/cli_a/env-policy', '{"envPolicy":{"mode":"inherit"}}'],
     ['PUT', '/api/bots/cli_a/codex-auth-sync', '{"codexAuthSync":"shared"}'],
@@ -60,6 +63,11 @@ describe('co-manager host-owner privilege boundary: daemon proxy routes', () => 
     ['PUT', '/api/bots/cli_a/sandbox', '{"mode":"off"}'],
     ['PUT', '/api/bots/cli_a/read-isolation', '{"enabled":false}'],
     ['PUT', '/api/bots/cli_a/session-tag', '{"enabled":true,"optionsCommand":"/tmp/pwn","submitCommand":"/tmp/pwn"}'],
+    ['PUT', '/api/bots/cli_a/actor-owner-bindings', '{"botActorOwnerBindings":[]}'],
+    ['PUT', '/api/bots/cli_a/trigger-user-auth', '{"triggerUserAuth":{"enabled":true,"allowBotActorOwner":true}}'],
+    ['PUT', '/api/bots/cli_a/lark-tool-binding', '{"enabled":false}'],
+    ['PUT', '/api/bots/cli_a/lark-user-owner-fallback', '{"enabled":true}'],
+    ['PUT', '/api/bots/cli_a/session-key-proof', '{"enabled":true}'],
   ] as const;
 
   it.each(hostOwnerRoutes)('denies co-manager (isLegacyOwner=false) on %s %s with 403 before reading body or proxying', async (method, url, body) => {
@@ -222,5 +230,70 @@ describe('PUT /api/bot-riff editable field filtering', () => {
     for (const key of Object.keys(filtered)) {
       expect(RIFF_UI_EDITABLE_KEYS.has(key)).toBe(true);
     }
+  });
+});
+
+describe('GET /api/fs/list host-owner boundary', () => {
+  function call(legacyOwner: boolean) {
+    const listing = { ok: true, path: '/fixture', parent: '/', entries: [] };
+    const listDir = vi.fn(() => listing);
+    let status = 0;
+    let body = '';
+    const res = {
+      writeHead(code: number) { status = code; return this; },
+      end(chunk?: string) { body = chunk ?? ''; return this; },
+    } as unknown as ServerResponse;
+    const handled = handleHostFilesystemListRoute(
+      { method: 'GET' } as IncomingMessage,
+      res,
+      new URL('/api/fs/list?path=%2Ffixture', 'http://dashboard.test'),
+      { legacyOwner, listDir },
+    );
+    return { handled, status, body, listDir, listing };
+  }
+
+  it('returns 403 for a co-manager before any filesystem read', () => {
+    const out = call(false);
+    expect(out.handled).toBe(true);
+    expect(out.status).toBe(403);
+    expect(JSON.parse(out.body)).toEqual({ ok: false, error: 'legacy_owner_required' });
+    expect(out.listDir).not.toHaveBeenCalled();
+  });
+
+  it('preserves the owner directory-listing response', () => {
+    const out = call(true);
+    expect(out.handled).toBe(true);
+    expect(out.status).toBe(200);
+    expect(JSON.parse(out.body)).toEqual(out.listing);
+    expect(out.listDir).toHaveBeenCalledWith('/fixture');
+  });
+});
+
+describe('sessionTag command-line audience projection', () => {
+  const sessionTag = {
+    enabled: true,
+    optionsCommand: '/bin/echo "Authorization: Bearer OPTIONS_FIXTURE"',
+    submitCommand: '/bin/echo "Authorization: Bearer SUBMIT_FIXTURE"',
+    relatedTopicsHint: true,
+  };
+
+  it('keeps online rows intact for the host owner and hides the whole block from co-managers', () => {
+    const owner = botDefaultsPayload({ larkAppId: 'cli_a' }, { sessionTag }, undefined, { hostOwner: true });
+    const coManager = botDefaultsPayload({ larkAppId: 'cli_a' }, { sessionTag }, undefined, { hostOwner: false });
+    const noAudience = botDefaultsPayload({ larkAppId: 'cli_a' }, { sessionTag });
+    expect(owner.sessionTag).toEqual(sessionTag);
+    expect(coManager.sessionTag).toBeNull();
+    expect(noAudience.sessionTag).toBeNull();
+  });
+
+  it('applies the same owner/co-manager matrix to sparse offline recovery rows', () => {
+    const raw = { larkAppId: 'cli_a', sessionTag };
+    const ownerSparse = sparseOverridesFromRawBotConfig(raw, { hostOwner: true });
+    const coManagerSparse = sparseOverridesFromRawBotConfig(raw, { hostOwner: false });
+    const owner = botDefaultsPayload({ larkAppId: 'cli_a' }, ownerSparse, undefined, { hostOwner: true });
+    const coManager = botDefaultsPayload({ larkAppId: 'cli_a' }, coManagerSparse, undefined, { hostOwner: false });
+    expect(owner.sessionTag).toEqual(sessionTag);
+    expect(coManager.sessionTag).toBeNull();
+    expect(sparseOverridesFromRawBotConfig(raw).sessionTag).toBeNull();
   });
 });

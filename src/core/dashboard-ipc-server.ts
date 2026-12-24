@@ -20166,7 +20166,7 @@ ipcRoute('DELETE', '/api/bot-trigger-user-auth/users/:openId', requireBoundBot(a
 // injectStatusLines 已从 dashboard UI 移除（恒默认开启）——不在此集合中意味着
 // 存量 bots.json 值按「隐藏字段」原样保留。
 
-/** 发给浏览器前脱敏：明文 jwt / env 及宿主刷新命令、路径绝不进 dashboard 响应。 */
+/** 发给浏览器前脱敏：明文 jwt / env、额外 HTTP headers 及宿主刷新命令、路径绝不进 dashboard 响应。 */
 function redactRiffForClient(riff: unknown): Record<string, unknown> | null {
   if (!riff || typeof riff !== 'object') return null;
   const {
@@ -20174,6 +20174,7 @@ function redactRiffForClient(riff: unknown): Record<string, unknown> | null {
     env: _env,
     jwtRefreshCmd: _jwtRefreshCmd,
     jwtHome: _jwtHome,
+    extraHeaders: _extraHeaders,
     ...safe
   } = riff as Record<string, unknown>;
   return safe;
