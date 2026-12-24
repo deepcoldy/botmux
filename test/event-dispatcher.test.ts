@@ -1700,6 +1700,131 @@ describe('im.message.receive_v1 — #6123 seed flush / root registration birth w
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
     expect(runtime.__testOnlySeedBirthSize()).toBe(0);
   });
+
+  it('tracks a stale pending seed flushed via the current message so a same-root reply waits for its registration', async () => {
+    config.daemon.forwardFollowupWaitMs = 1_000;
+    const state = setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'never',
+    });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    const seedId = 'msg-stale-birth-seed';
+    const chatId = 'chat-stale-birth';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发的原始需求上下文' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // The group switches to topic mode while the seed is still held.
+    (state.config as any).regularGroupMentionMode = 'topic';
+    const mentioned = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA 看一下' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_stale_birth',
+      messageId: 'msg-stale-birth-mention',
+      chatId,
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '同话题免 @ 补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_stale_birth',
+      messageId: 'msg-stale-birth-reply',
+      chatId,
+      chatType: 'group',
+    });
+    await capturedHandlers['im.message.receive_v1'](mentioned);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+    releaseRegistration();
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(reply, expect.objectContaining({
+      scope: 'thread',
+      anchor: seedId,
+    }));
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('scopes the stale-seed birth key to its anchor: a reply under a different root is not admitted by it', async () => {
+    config.daemon.forwardFollowupWaitMs = 1_000;
+    const state = setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    const seedId = 'msg-scope-seed';
+    const chatId = 'chat-scope';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+    const base = { senderOpenId: USER_OPEN_ID, chatId, chatType: 'group' as const };
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      ...base, content: JSON.stringify({ text: '转发的原始需求上下文' }), messageId: seedId,
+    }));
+    await drainAsync();
+    (state.config as any).regularGroupMentionMode = 'topic';
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      ...base,
+      content: JSON.stringify({ text: '@BotA 看一下' }),
+      rootId: seedId, parentId: seedId, threadId: 'omt_scope',
+      messageId: 'msg-scope-mention',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    }));
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    const otherReply = makeUserMessageEvent({
+      ...base,
+      content: JSON.stringify({ text: '另一个话题的免 @ 回复' }),
+      rootId: 'msg-scope-other-root', parentId: 'msg-scope-other-root', threadId: 'omt_scope_other',
+      messageId: 'msg-scope-other-reply',
+    });
+    void capturedHandlers['im.message.receive_v1'](otherReply);
+    await drainAsync();
+    releaseRegistration();
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalledWith(otherReply, expect.anything());
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
 });
 
 type TestMention = {

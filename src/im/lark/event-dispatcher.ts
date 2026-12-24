@@ -8607,8 +8607,13 @@ export function createLarkEventDispatcherRuntime(
   const seedBirthTails = new Map<string, Promise<void>>();
   const trackSeedBirth = (anchor: string, task: () => Promise<void>): Promise<void> => {
     const previous = seedBirthTails.get(anchor) ?? Promise.resolve();
-    const run = previous.then(task);
-    const tail = run.then(() => undefined, () => undefined);
+    return trackSeedBirthRun(anchor, previous.then(task));
+  };
+  // Track an already-started dispatch (appended synchronously to the canonical
+  // FIFO, so ordering vs. the current message is preserved) under its anchor.
+  const trackSeedBirthRun = (anchor: string, run: Promise<void>): Promise<void> => {
+    const previous = seedBirthTails.get(anchor) ?? Promise.resolve();
+    const tail = Promise.all([previous, run.then(() => undefined, () => undefined)]).then(() => undefined);
     seedBirthTails.set(anchor, tail);
     void tail.then(() => {
       if (seedBirthTails.get(anchor) === tail) seedBirthTails.delete(anchor);
@@ -11419,7 +11424,7 @@ export function createLarkEventDispatcherRuntime(
         stalePendingSeedDispatched = true;
         const enqueuePendingThenCurrent = () => {
           for (const pendingSeed of pendingSeedsToFlush) {
-            void dispatchHumanMessage(pendingSeed.payload)
+            void trackSeedBirthRun(pendingSeed.payload.ctx.anchor, dispatchHumanMessage(pendingSeed.payload))
               .then(() => removeForwardFollowup(larkAppId, pendingSeed.messageId))
               .catch(err => logger.warn(
                 `[forward-followup] failed to flush pending seed=${pendingSeed.messageId.substring(0, 12)}; `
