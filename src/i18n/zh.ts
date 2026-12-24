@@ -547,6 +547,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.would_open': '⚠️ 撤销失败：该用户是最后一个全局授权用户 / owner，撤销会让机器人对所有人开放，已阻止。',
   'cmd.revoke.failed': '⚠️ 撤销失败：{reason}',
   'cmd.revoke.scope_chat': '本群 ',
+  'cmd.revoke.scope_source_chat': '来源私聊 ',
   'cmd.revoke.scope_global': '全局',
   'cmd.revoke.scope_global_talk': '全局对话 ',
   'cmd.revoke.scope_none': '无',
@@ -554,6 +555,9 @@ export const messages: Record<string, string> = {
   'cmd.revoke.multi_ok': '✅ {name} —— 已撤销（范围：{scope}）',
   'cmd.revoke.multi_would_open': '⚠️ {name} —— 跳过：ta 是最后的全局授权用户 / owner，撤销会让机器人对所有人开放',
   'cmd.revoke.multi_failed': '⚠️ {name} —— 撤销失败：{reason}',
+  'cmd.revoke.source_failed': '⚠️ {name}：来源私聊授权撤销失败（{reason}），ta 在本会话群可能仍可发言；本次已撤销范围：{scope}。请重试，或到来源私聊处理。',
+  'cmd.revoke.multi_source_failed': '⚠️ {name} —— 来源私聊授权撤销失败（{reason}），可能仍可发言；已撤销范围：{scope}',
+  'cmd.revoke.reason_would_open': '最后一个全局授权用户 / owner，撤销会让机器人对所有人开放',
 
   // /invite（把群外 bot 拉进本群，owner 专用）
   'cmd.invite.owner_only': '⚠️ 仅 Bot 管理员可以使用 /invite。',
