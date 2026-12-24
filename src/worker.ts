@@ -48805,6 +48805,7 @@ function sendToPty(
     codexAppDispatchId?: string;
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     activeTurnSteer?: true;
     steerSenderOpenId?: string;
     queuedActivationToken?: string;

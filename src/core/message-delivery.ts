@@ -314,7 +314,7 @@ export function beginDelivery(ds: DaemonSession, message: Message, target: strin
     : undefined;
   view.pendingRowOwner.delete(turnId);
   const lane = view.lanes.get(target) ?? { parent: ds.captureIdentity?.turnId, nextOrdinal: 1, rows: [] };
-  const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable);
+  const serial = !!message.queueAfterActiveTurn || (isCodexAppCliId(cli) && !message.codexAppSteerable && !message.codexAppSubstituteKey);
   const preview = ds.chatType === 'p2p' && displayText
     ? Array.from(displayText.replace(/\s+/gu, ' ').trim()).slice(0, 20).join('') : undefined;
   const row: DeliveryRow = {

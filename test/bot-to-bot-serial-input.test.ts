@@ -299,6 +299,28 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     }
   });
 
+  it('keeps substitute steering scoped and respects session and group queues', () => {
+    seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
+    const session = ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } });
+    const facts = {
+      humanSender: true, isBotSenderType: false, isForeignBot: false, explicitBotSteer: false,
+      adopted: false, substituteTrigger: true, controlRewrite: false, messageListener: false,
+      vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
+    };
+    const trigger = { target: { openId: 'ou_target' } };
+    const policy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, trigger);
+    expect(policy().codexAppSubstituteKey).toBeTruthy();
+    expect(policy().codexAppSteerable).toBeUndefined();
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, { target: { name: 'Owner' } })).toEqual({});
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, messageListener: true }, trigger)).toEqual({});
+    session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
+    expect(policy()).toEqual({});
+    session.session.codexAppFollowUpMode = { mode: 'steer', revision: 2 };
+    session.chatId = GROUP_CHAT;
+    expect(policy()).toEqual({});
+  });
+
   it('queues ordinary human and relaxed peer-bot messages without taking away their future root authority', () => {
     seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
     const session = ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } });

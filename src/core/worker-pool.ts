@@ -25483,6 +25483,7 @@ function acceptCodexAppDispatch(
     queuedActivationToken?: string;
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     linkRefMode?: 'observe' | 'enabled';
   },
   turnId: string | undefined,
@@ -26494,9 +26495,9 @@ function capacityColdForkPayload(
   payload: string | CliTurnPayload,
   inputOptions: CapacityRequest['inputOptions'],
 ): string | CliTurnPayload {
-  const { codexAppSteerable, codexAppReceiveSteer } = codexAppSteerFields(inputOptions ?? {});
-  return codexAppSteerable || codexAppReceiveSteer
-    ? { ...(typeof payload === 'string' ? { content: payload } : payload), codexAppSteerable, codexAppReceiveSteer }
+  const policy = codexAppSteerFields(inputOptions ?? {});
+  return codexAppRootCanReceiveSteer(policy)
+    ? { ...(typeof payload === 'string' ? { content: payload } : payload), ...policy }
     : payload;
 }
 function collectLiveExecutionWorkers(appId: string): Array<{ sessionId: string; generation?: number; backgroundTasks?: number; pid?: number; procStart?: string }> {
@@ -27198,6 +27199,7 @@ function sendWorkerInputUnmetered(
      * serial runner may steer this turn into an active one. */
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     /** Explicit Remote Runner in-turn steer authorization. */
     activeTurnSteer?: true;
     /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */

@@ -76,11 +76,13 @@ export function normalizeRunnerLocalImages(localImages?: readonly string[]): str
   return normalized.length > 0 ? normalized : undefined;
 }
 
+type RunnerSteer = boolean | { upgradeSteerToken: string } | { receiveOnly: true } | { substituteKey: string };
+
 export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean | { upgradeSteerToken: string } | { receiveOnly: true },
+  codexAppSteerable?: RunnerSteer,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   localImages?: readonly string[],
@@ -96,9 +98,11 @@ export function encodeRunnerInput(
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
-    ...(typeof codexAppSteerable === 'object' && 'receiveOnly' in codexAppSteerable
-      ? { codexAppReceiveSteer: true as const }
-      : codexAppSteerable ? { codexAppSteerable: true as const } : {}),
+    ...(typeof codexAppSteerable === 'object' && 'substituteKey' in codexAppSteerable
+      ? { codexAppSubstituteKey: codexAppSteerable.substituteKey }
+      : typeof codexAppSteerable === 'object' && 'receiveOnly' in codexAppSteerable
+        ? { codexAppReceiveSteer: true as const }
+        : codexAppSteerable ? { codexAppSteerable: true as const } : {}),
     ...(trustedCaller ? { trustedCaller } : {}),
     ...(normalizedLocalImages ? { localImages: normalizedLocalImages } : {}),
   };
@@ -142,7 +146,7 @@ export async function writeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
   replyTurnId?: string,
-  codexAppSteerable?: boolean | { upgradeSteerToken: string } | { receiveOnly: true },
+  codexAppSteerable?: RunnerSteer,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
   maxLineBytes?: number,

@@ -1,3 +1,4 @@
+import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
@@ -4599,6 +4600,49 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       content: 'fake answer 1',
     });
     expect(result.output).not.toContain('forged marker output');
+  });
+
+  it.each([
+    ['same sender and target', 'alice', 'owner', true],
+    ['different sender', 'bob', 'owner', false],
+    ['different target', 'alice', 'other', false],
+    ['direct follow-up', 'alice', '', false],
+    ['direct opening', 'alice', 'owner', false, ''],
+  ] as const)('routes substitute turns with %s', async (_, sender, target, merge, rootTarget = 'owner') => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', merge ? 'steer' : 'delayed-first', control.bootstrap.path);
+    const send = (id: string, user: string, owner: string) => {
+      const policy = codexAppAdmissionPolicy({
+        humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
+        explicitBotSteer: false, substituteTrigger: !!owner, controlRewrite: false,
+        messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
+      }, user, owner ? { target: { openId: owner } } : undefined);
+      const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
+        policy.codexAppSubstituteKey ? { substituteKey: policy.codexAppSubstituteKey } : policy.codexAppSteerable);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${line}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('om_root', 'alice', rootTarget);
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('om_second', sender, target);
+      if (merge) send('om_third', sender, target);
+      await waitFor(harness, () => control.finals.length === (merge ? 3 : 2));
+      expect(readRequests(logPath).map(r => r.method).filter(m => m === 'turn/start' || m === 'turn/steer'))
+        .toEqual(merge ? ['turn/start', 'turn/steer', 'turn/steer'] : ['turn/start', 'turn/start']);
+      expect(control.finals.filter(f => f.content).map(f => f.turnId))
+        .toEqual(merge ? ['om_third'] : ['om_root', 'om_second']);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it.each(['om_follow_1', 'trg_owner_fixture'])('steers follow-up %s and a Lark reply into one native turn with ordered finals', async firstFollowUp => {

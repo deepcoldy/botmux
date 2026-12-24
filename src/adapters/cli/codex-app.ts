@@ -131,6 +131,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         undefined,
         context?.turnId,
         context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken }
+          : context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey }
           : context?.codexAppReceiveSteer ? { receiveOnly: true } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
@@ -147,6 +148,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         codexAppInput,
         context?.turnId,
         context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken }
+          : context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey }
           : context?.codexAppReceiveSteer ? { receiveOnly: true } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
