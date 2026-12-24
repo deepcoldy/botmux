@@ -374,9 +374,17 @@ export function upsertPlatformBinding(
     // For a legacy binding, learn the actual pending ID instead of guessing it
     // from the new request. If the leaf is unreadable, leave the alias unknown
     // so a later remove must re-capture rather than settling against the wrong ID.
-    const requestMachineId = existing?.requestMachineId
-      ?? legacyPending.requestMachineId
-      ?? (legacyPending.error !== undefined ? undefined : opts.pendingMachineId ?? normalized.requestMachineId);
+    const requestMachineId = existing?.machineId !== normalized.machineId
+      ? opts.pendingMachineId ?? normalized.requestMachineId
+      : existing?.requestMachineId
+        ?? legacyPending.requestMachineId
+        ?? (legacyPending.error !== undefined ? undefined : opts.pendingMachineId ?? normalized.requestMachineId);
+    // A genuinely rotated identity starts a new request generation; retaining
+    // the old alias would make a later remote-unbind cleanup target the retired
+    // ID instead of the request that produced this binding.
+    if (existing && existing.machineId !== normalized.machineId) {
+      cleanupRequestIds.add(existing.requestMachineId ?? existing.machineId);
+    }
     cleanupRequestIds.add(requestMachineId ?? normalized.machineId);
     if (opts.pendingMachineId) cleanupRequestIds.add(opts.pendingMachineId);
     const next: PlatformBinding = {
@@ -927,6 +935,71 @@ export function resolvePendingPlatformMachineId(
     const committed = state.bindings.find(binding => binding.platformUrl === normalized);
     if (committed?.machineId) return committed.machineId;
     return ensurePendingPlatformMachineId(normalized, generate);
+  });
+}
+
+/**
+ * Rotate one platform's request identity and invalidate every earlier approval.
+ * The committed binding stays intact until a later approval replaces it through
+ * upsertPlatformBinding. The returned revision is mandatory for that commit:
+ * advancing the durable tombstone here is what prevents an old session's late
+ * approval from overwriting the rotated identity or clearing its pending row.
+ *
+ * `expectedMachineId` describes the REQUEST pending ID, never the committed ID.
+ * After a process died between rotation and approval, a later ordinary bind can
+ * observe the committed retired ID again; `reuseDifferentPending` then adopts
+ * the already-rotated pending generation instead of minting or overwriting one.
+ * Explicit --fresh omits that option and always generates a different ID.
+ * Lock order remains binding -> pending everywhere.
+ */
+export function rotatePendingPlatformMachineId(
+  platformUrl: string,
+  generate?: () => string,
+  opts: {
+    expectedMachineId?: string;
+    expectedRevision?: number;
+    reuseDifferentPending?: boolean;
+  } = {},
+): { machineId: string; revision: number } {
+  const normalized = normalizePlatformUrl(platformUrl);
+  return withLockedBindingState(state => {
+    if (opts.expectedRevision !== undefined && state.revision !== opts.expectedRevision) {
+      throw new Error('平台绑定状态已在 URL 登录期间变化；本次未轮换机器 ID，请重新执行 bind');
+    }
+    const committed = state.bindings.find(binding => binding.platformUrl === normalized);
+    return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
+      const { entries } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
+      const pending = Object.prototype.hasOwnProperty.call(entries, normalized)
+        ? entries[normalized]
+        : undefined;
+      const adoptPending = opts.reuseDifferentPending === true && pending !== undefined
+        && pending !== opts.expectedMachineId;
+      let machineId: string;
+      if (adoptPending) {
+        machineId = pending;
+      } else {
+        if (opts.expectedMachineId !== undefined && pending !== undefined
+          && pending !== opts.expectedMachineId) {
+          throw new Error('平台待完成绑定的机器 ID 已变化；本次未覆盖新代际，请使用 --fresh 重试');
+        }
+        machineId = (generate ? generate() : randomBytes(8).toString('hex')).trim();
+        if (!machineId) throw new Error('生成的机器 ID 不能为空');
+        if (machineId === committed?.machineId || machineId === pending) {
+          throw new Error('新机器 ID 与旧 ID 相同，未发起轮换；请重新执行 bind');
+        }
+      }
+      const nextRevision = state.revision + 1;
+      // Write-ahead invalidation comes first. A crash before the pending write
+      // can require another bind, but can never let a pre-rotation approval land.
+      writeRevision(nextRevision);
+      if (!adoptPending) {
+        // One atomic value replacement retires the old pending generation and
+        // persists its successor before the retry request is sent.
+        entries[normalized] = machineId;
+        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+      }
+      return { machineId, revision: nextRevision };
+    }));
   });
 }
 

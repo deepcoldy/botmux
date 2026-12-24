@@ -199,6 +199,7 @@ describe('botmux bind --token-file & --token-stdin', () => {
       const out = vi.mocked(console.log).mock.calls.map(c => String(c[0])).join('\n');
       expect(out).toContain('--token-file');
       expect(out).toContain('--token-stdin');
+      expect(out).toContain('--fresh');
     }
     expect(serverA.requests).toHaveLength(0);
   });
