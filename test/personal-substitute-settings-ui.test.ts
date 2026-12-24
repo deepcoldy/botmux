@@ -1104,3 +1104,18 @@ describe('SettingsPage personal substitute integration', () => {
     expect(renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.checked).toBe(true);
   });
 });
+
+it('edits a saved overnight window and prevents ambiguous all-day saves', async () => {
+  const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+  const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
+  const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  expect(field('personal-hours-start').value).toBe('21:00');
+  const change = async (value: string) => act(async () => {
+    field('personal-hours-end').onChange({ currentTarget: { value } });
+  });
+  await change('21:00');
+  expect(field('personal-substitute-save').disabled).toBe(true);
+  await change('09:30');
+  await act(async () => field('personal-substitute-save').onClick());
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { ...activeHours, end: '09:30' } }));
+});

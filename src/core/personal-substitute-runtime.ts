@@ -189,6 +189,7 @@ export type PersonalSubstituteGateReason =
   | 'sender_ignored'
   | 'signed_owner_message'
   | 'mention_required'
+  | 'outside_active_hours'
   | 'prefix_required'
   | 'keyword_miss'
   | 'manual_pause'
@@ -297,6 +298,15 @@ export function evaluatePersonalSubstituteGate(
 
   const ownerCommand = input.chatType === 'group' && !input.targetMentioned
     && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
+  const hours = config.activeHours;
+  if (hours?.enabled && !ownerCommand) {
+    // Use the gate clock for both initial admission and queued work, independent of host TZ.
+    const local = new Date(input.now + 8 * 60 * 60 * 1000).toISOString().slice(11, 16);
+    const active = hours.start > hours.end
+      ? local >= hours.start || local < hours.end
+      : local >= hours.start && local < hours.end;
+    if (!active) return denied('outside_active_hours');
+  }
   const configuredPrefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
   const prefix = ownerCommand
     ? configuredPrefix ?? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }

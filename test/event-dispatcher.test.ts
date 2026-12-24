@@ -9730,6 +9730,34 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
+  it('personalSubstitute: suppresses a native bot signature before receipt without swallowing manual mentions', async () => {
+    setupBotState({ botOpenId: MY_OPEN_ID, cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', ownerSendSignature: '🤖 @{{bot}} 回复 · by {{model}}', ownerPresencePauseMinutes: 5,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const mentions = [{ key: '@_bot', name: 'Demo', id: { open_id: MY_OPEN_ID } }];
+    const send = async (id: string, signed: boolean) => {
+      const at = { tag: 'at', user_id: id, user_name: 'Demo' };
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_' + id + signed,
+        messageType: 'post', mentions,
+        content: JSON.stringify({ content: signed
+          ? [[{ tag: 'text', text: 'Answer' }], [{ tag: 'text', text: '🤖 ' }, at, { tag: 'text', text: ' 回复 · by GPT-6.3 Astra' }]]
+          : [[at, { tag: 'text', text: ' help' }]] }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    await send(MY_OPEN_ID, true);
+    await send('@_bot', true);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    await send(MY_OPEN_ID, false);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+  });
+
   it('personalSubstitute: accepts a scoped owner command without a mention and preserves real evidence', async () => {
     setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
     personalRuntimeFixture.global = {

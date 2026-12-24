@@ -282,6 +282,20 @@ describe('AI Twin dual-transport visual evidence', () => {
       expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
       if (!follow) expect(await page.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
       if (!authorized) expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(true);
+      if (scenario === 'platform-ready') {
+        const toggle = card.locator('[data-action="personal-substitute-hours"]');
+        const start = card.getByTestId('personal-hours-start');
+        const end = card.getByTestId('personal-hours-end');
+        expect(await start.count()).toBe(0);
+        await toggle.locator('xpath=..').click();
+        expect(await start.inputValue()).toBe('21:00');
+        expect(await end.inputValue()).toBe('10:00');
+        await end.fill('09:30');
+        await toggle.locator('xpath=..').click();
+        expect(await end.count()).toBe(0);
+        await toggle.locator('xpath=..').click();
+        expect(await end.inputValue()).toBe('09:30');
+      }
       if (scenario === 'platform-unauthorized') {
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').getAttribute('href'))
           .toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');

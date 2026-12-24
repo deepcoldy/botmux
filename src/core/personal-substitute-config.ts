@@ -28,6 +28,21 @@ export function personalSubstituteTransport(
   return config?.transport ?? 'plugin';
 }
 
+export interface PersonalSubstituteHours {
+  enabled: boolean;
+  /** Daily wall clock times in Beijing (UTC+8), end exclusive. */
+  start: string;
+  end: string;
+}
+
+export function validPersonalSubstituteHours(value: unknown): value is PersonalSubstituteHours {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { enabled, start, end } = value as Partial<PersonalSubstituteHours>;
+  const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  return typeof enabled === 'boolean' && typeof start === 'string' && clock.test(start)
+    && typeof end === 'string' && clock.test(end) && start !== end;
+}
+
 export interface PersonalSubstituteGlobalConfig {
   enabled: boolean;
   /** Owner-message transport. Missing is the legacy plugin bridge. */
@@ -55,6 +70,7 @@ export interface PersonalSubstituteGlobalConfig {
   trustedSenderOpenIds?: string[];
   ignoredSenderOpenIds?: string[];
   ignoreMentionsBetweenTargets?: boolean;
+  activeHours?: PersonalSubstituteHours;
   dutyMode?: PersonalSubstituteDutyMode;
   ownerPresencePauseMinutes?: number;
   explicitPrefixBypassesPresencePause?: boolean;
@@ -71,7 +87,7 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
-  'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
+  'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
   'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools',
 ] as const;
 
@@ -191,6 +207,8 @@ export function normalizePersonalSubstituteConfig(
     && input.ownerPresencePauseMinutes <= PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES
     ? input.ownerPresencePauseMinutes : undefined, value => { out.ownerPresencePauseMinutes = value; });
 
+  read('activeHours', validPersonalSubstituteHours(input.activeHours) ? input.activeHours : undefined,
+    ({ enabled, start, end }) => { out.activeHours = { enabled, start, end }; });
   read('dutyMode', input.dutyMode && typeof input.dutyMode === 'object' && !Array.isArray(input.dutyMode)
     ? input.dutyMode as Record<string, unknown> : undefined, value => {
       if (typeof value.enabled !== 'boolean') { fail('invalid_personalSubstitute_dutyMode'); return; }

@@ -14,6 +14,7 @@ import {
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
   parsePersonalSubstitutePrefixText,
   validatePersonalSubstituteCommandConflicts,
+  validPersonalSubstituteHours,
   type PersonalSubstituteGlobalConfig,
 } from '../../core/personal-substitute-config.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
@@ -37,8 +38,9 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode'
+  'targetBotAppId' | 'dutyMode' | 'activeHours'
 >> & {
+  activeHours?: PersonalSubstituteGlobalConfig['activeHours'];
   revision?: string;
   targetBotAppId: string | null;
   dutyMode: {
@@ -170,6 +172,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
       ? source.targetBotAppId.trim()
       : null,
     enableGroup: source.enableGroup !== false,
+    ...(validPersonalSubstituteHours(source.activeHours) ? { activeHours: source.activeHours } : {}),
     enableDm: source.enableDm !== false,
     chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
     chats: stringList(source.chats),
@@ -248,6 +251,7 @@ export function personalSubstituteConfigForSave(
     transport: value.transport,
     targetBotAppId: value.targetBotAppId,
     enableGroup: value.enableGroup,
+    ...(value.activeHours && { activeHours: value.activeHours }),
     enableDm: value.enableDm,
     chatScope: value.chatScope,
     chats: normalizedList(value.chats),
@@ -656,7 +660,9 @@ export function PersonalSubstituteSettingsEditor(props: {
   const ownerCommandsInvalid = candidate.ownerCommandPrefixes?.some(prefix => !/^[!！]{1,2}$/u.test(prefix))
     || (draft.transport === 'platform' && candidate.ownerCommandEnabled
       && (!candidate.ownerCommandChats?.length || !candidate.ownerCommandPrefixes?.length));
-  const validation = ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
+  const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
+  const invalidHours = !validPersonalSubstituteHours(hours);
+  const validation = invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'
     : !openIdsValid
       ? 'openIds'
@@ -1220,6 +1226,22 @@ export function PersonalSubstituteSettingsEditor(props: {
             <ToggleRow title={tr('settings.personalSubstituteEnableDm')} checked={draft.enableDm} disabled={controlsDisabled} dataAction="personal-substitute-enable-dm" onChange={enableDm => patch({ enableDm })} />
             <ToggleRow title={tr('settings.personalSubstituteAllowExternal')} help={tr('settings.personalSubstituteAllowExternalHelp')} checked={draft.allowExternal} disabled={controlsDisabled} dataAction="personal-substitute-allow-external" onChange={allowExternal => patch({ allowExternal })} />
           </div>
+          <ToggleRow title={tr('settings.personalHours')} checked={hours.enabled} disabled={controlsDisabled}
+            dataAction="personal-substitute-hours" onChange={enabled => patch({ activeHours: { ...hours, enabled } })} />
+          {(hours.enabled || invalidHours) && <>
+            <div className="personal-substitute-policy-grid">
+              {(['start', 'end'] as const).map(key => (
+                <label key={key} className="personal-substitute-field">
+                  {key === 'start' ? tr('settings.personalHoursStart')
+                    : hours.end && hours.end < hours.start ? tr('settings.personalHoursTomorrow') : tr('settings.personalHoursEnd')}
+                  <input type="time" data-testid={'personal-hours-' + key} disabled={controlsDisabled}
+                    value={hours[key]} onChange={event => patch({ activeHours: { ...hours, [key]: event.currentTarget.value } })} />
+                </label>
+              ))}
+            </div>
+            <p className="settings-help">{tr('settings.personalHoursHelp')}</p>
+            {invalidHours && <p role="alert" className="hint-warn-inline">{tr('settings.personalHoursInvalid')}</p>}
+          </>}
           {draft.transport === 'platform' && <>
             <ToggleRow title={tr('settings.ownerCommands')} help={tr('settings.ownerCommandsHelp')}
               checked={draft.ownerCommandEnabled} disabled={controlsDisabled} dataAction="personal-substitute-owner-commands"

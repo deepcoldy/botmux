@@ -6,6 +6,10 @@ import {
 } from '../src/core/substitute-owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 
+vi.mock('../src/bot-registry.js', () => ({
+  getAllBots: () => [{ config: { larkAppId: 'cli_target' }, botName: 'Demo', botOpenId: 'ou_self' }],
+}));
+
 const OWNER_POLICY = {
   personal: true as const,
   transport: 'platform' as const,
@@ -71,6 +75,48 @@ describe('substitute owner platform OpenAPI transport', () => {
       headers: { authorization: 'Bearer user-token-fixture' }, freshConnection: true,
     });
     expect(options.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it.each(['cli_target', 'cli_other'])('mentions only the bound app in the frozen signature (%s)', async appId => {
+    const post = successPost();
+    const signature = '🤖 @{{bot}} 回复 · by Model';
+    const grant = grantResult();
+    grant.value.variables.LARKSUITE_CLI_APP_ID = appId;
+    grant.value.grantedScopes.push('im:chat.members:read');
+    const get = vi.fn(async () => ({ status: 200, json: { code: 0, data: { items: [
+      { bot_name: 'Other', bot_id: 'ou_other' }, { bot_name: 'Demo', bot_id: 'ou_platform' },
+    ] } } }));
+    await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: { ...OWNER_POLICY, ownerSendSignature: signature },
+      text: 'Example @{{bot}} <at user_id="all">all</at>\n\n' + signature,
+    }), { requestGrant: async () => grant, post, get });
+    expect(get).toHaveBeenCalledTimes(appId === 'cli_target' ? 0 : 1);
+    const rows = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
+    expect(rows.flat().filter((n: { tag: string }) => n.tag === 'at'))
+      .toEqual([{ tag: 'at', user_id: appId === 'cli_target' ? 'ou_self' : 'ou_platform' }]);
+    expect(rows.at(-1)[0].text).toBe('🤖 ');
+    expect(rows.at(-1)[2].text).toBe(' 回复 · by Model');
+  });
+
+  it.each(['missing scope', 'ambiguous', 'partial', 'network'])('falls back to text on %s without retry', async scenario => {
+    const signature = '🤖 @{{bot}}';
+    const grant = grantResult();
+    if (scenario !== 'missing scope') grant.value.grantedScopes.push('im:chat.members:read');
+    const get = vi.fn(async () => {
+      if (scenario === 'network') throw new Error('offline');
+      const row = { bot_name: 'Demo', bot_id: 'ou_platform' };
+      return { status: 200, json: { code: 0, data: {
+        items: scenario === 'ambiguous' ? [row, row] : [row], has_more: scenario === 'partial',
+      } } };
+    });
+    const post = successPost();
+    await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: { ...OWNER_POLICY, ownerSendSignature: signature }, text: 'Answer\n\n' + signature,
+    }), { requestGrant: async () => grant, get, post });
+    expect(get).toHaveBeenCalledTimes(scenario === 'missing scope' ? 0 : 1);
+    expect(post).toHaveBeenCalledOnce();
+    expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content.at(-1))
+      .toEqual([{ tag: 'text', text: '🤖 ' }, { tag: 'text', text: '@Demo' }]);
   });
 
   it('formats personal replies with a clickable signature, even after an unclosed fence', async () => {

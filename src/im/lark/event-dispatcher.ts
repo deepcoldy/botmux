@@ -2913,6 +2913,38 @@ function substituteTargetMatchesMention(target: {
 // 在话题外回复）。这类消息一律不触发替身，避免转发误触发。
 const SUBSTITUTE_TRIGGER_MESSAGE_TYPES = new Set(['text', 'post']);
 
+// A native signature @ also addresses the ordinary Bot. The receive event
+// can beat the send receipt, so reconstruct the signed suffix before routing.
+function isPersonalPostEcho(larkAppId: string, message: any, sender: any): boolean {
+  if (message.message_type !== 'post' || sender?.sender_type !== 'user') return false;
+  const mode = resolveEffectiveSubstituteMode(larkAppId);
+  if (!mode?.personalSubstitute?.ownerSendSignature?.includes('@{{bot}}')) return false;
+  const identity = {
+    openId: sender.sender_id?.open_id, unionId: sender.sender_id?.union_id,
+    userId: sender.sender_id?.user_id, senderType: sender.sender_type,
+  };
+  if (!isPersonalSubstituteOwnerSender(mode, identity)) return false;
+  if (isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id)) return true;
+  const self = getBot(larkAppId).botOpenId;
+  try {
+    const body = resolvePostBody(JSON.parse(message.content));
+    let mentioned = false;
+    for (const row of body.content) {
+      if (!Array.isArray(row)) continue;
+      for (const [i, node] of row.entries()) {
+        if (node?.tag !== 'at') continue;
+        const id = node.user_id;
+        const isSelf = id === larkAppId || (self && (id === self || message.mentions?.some(
+          (m: any) => m.key === id && mentionOpenId(m) === self)));
+        if (!isSelf) continue;
+        mentioned = true;
+        row[i] = { tag: 'text', text: '@{{bot}}' };
+      }
+    }
+    return mentioned && isSignedPersonalSubstituteMessage(mode, identity, extractPostListenerText(body));
+  } catch { return false; }
+}
+
 function observePersonalSubstituteOwnerMessage(larkAppId: string, data: any): void {
   const mode = resolveEffectiveSubstituteMode(larkAppId);
   if (!mode?.personalSubstitute || (mode.personalSubstitute.ownerPresencePauseMinutes ?? 0) <= 0) return;
@@ -9005,6 +9037,7 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
+      if (chatType === 'group' && isPersonalPostEcho(larkAppId, message, sender)) return;
       const visibleThreadReply = larkThreadReply(message);
       if (visibleThreadReply) {
         rememberVisibleThreadMessage(larkAppId, visibleThreadReply.rootMessageId, messageId);

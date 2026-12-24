@@ -1,3 +1,4 @@
+import { resolveSignatureBot } from './substitute-signature-bot.js';
 import { substituteOwnerMessage } from './substitute-owner-post.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
@@ -7,7 +8,7 @@ import {
   withHardTimeout,
   type CredentialGrantResult,
 } from '../platform/credential-grant-client.js';
-import { postJson } from '../platform/platform-http.js';
+import { getJson, postJson } from '../platform/platform-http.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
@@ -40,6 +41,7 @@ export interface OwnerPlatformSendInput {
 
 export interface OwnerPlatformSendDeps {
   requestGrant: typeof requestCredentialGrant;
+  get?: typeof getJson;
   post: typeof postJson;
   resolveUnionId(larkAppId: string, openId: string, signal?: AbortSignal): Promise<string | null>;
 }
@@ -145,8 +147,12 @@ export async function sendOwnerTextViaPlatform(
   const url = replying
     ? `${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId!)}/reply`
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
+  const signature = input.personalPost?.signature;
+  const mention = signature?.includes('@{{bot}}')
+    ? await resolveSignatureBot(input.bot.larkAppId, input.target.chatId, origin, grant.value, input.signal, overrides.get)
+    : undefined;
   const message = input.personalPost
-    ? substituteOwnerMessage(input.text, input.personalPost.signature)
+    ? substituteOwnerMessage(input.text, signature, mention)
     : { msg_type: 'text', content: JSON.stringify({ text: input.text }) };
   const body = replying
     ? {

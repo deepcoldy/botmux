@@ -1707,6 +1707,21 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 });
 
 describe('applySettingsWrite — personalSubstitute', () => {
+  it('requires an explicit switch to remove the daily restriction and keeps it on unrelated edits', async () => {
+    const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+    const original = { enabled: false, activeHours };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    for (const bad of [null, { start: '20:00' }]) {
+      expect((await applySettingsWrite({ personalSubstitute: { activeHours: bad } }, deps)).ok).toBe(false);
+    }
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { enableDm: false } }, deps)).ok).toBe(true);
+    expect(deps.updateGlobalConfigBlock).toHaveReturnedWith({ ...original, enableDm: false });
+    const disabled = { ...activeHours, enabled: false };
+    expect((await applySettingsWrite({ personalSubstitute: { activeHours: disabled } }, deps)).ok).toBe(true);
+    expect(deps.updateGlobalConfigBlock).toHaveReturnedWith({ ...original, activeHours: disabled });
+  });
+
   it('validates and persists the full machine-wide policy', async () => {
     const deps = makeDeps();
     const personalSubstitute = {

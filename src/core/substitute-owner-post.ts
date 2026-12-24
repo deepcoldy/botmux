@@ -57,7 +57,24 @@ export function signaturePostForms(template: string): Set<string> {
   return forms;
 }
 
-export function substituteOwnerMessage(text: string, signature?: string) {
+// Only the owner's configured signature can mention the sending app. Never
+// interpret model content, arbitrary IDs or the all-members target as mentions.
+function signatureRows(signature: string, bot?: { openId?: string; name?: string }) {
+  const botOpenId = bot?.openId;
+  type Part = Node | { tag: 'at'; user_id: string };
+  return paragraphs(signature).map(row => row.flatMap((node): Part[] => {
+    if (node.tag !== 'text' || !node.text.includes('@{{bot}}')) return [node];
+    const parts: Part[] = [];
+    for (const [i, text] of node.text.split('@{{bot}}').entries()) {
+      if (i) parts.push(botOpenId && /^ou_[a-zA-Z0-9_]+$/.test(botOpenId)
+        ? { tag: 'at', user_id: botOpenId } : { tag: 'text', text: '@' + (bot?.name || 'bot') });
+      if (text) parts.push({ ...node, text });
+    }
+    return parts;
+  }));
+}
+
+export function substituteOwnerMessage(text: string, signature?: string, bot?: { openId?: string; name?: string }) {
   const fallback = { msg_type: 'text', content: JSON.stringify({ text }) };
   // Bound formatting overhead before the provider request. Never replay a
   // failed post as text: an ambiguous response may already have delivered it.
@@ -66,7 +83,7 @@ export function substituteOwnerMessage(text: string, signature?: string) {
   const body = text.trimEnd();
   // Parse the frozen signature separately, even after an unclosed code fence.
   const rows = suffix && body.endsWith(`\n${suffix}`)
-    ? [...paragraphs(body.slice(0, -suffix.length - 1)), ...paragraphs(suffix)]
+    ? [...paragraphs(body.slice(0, -suffix.length - 1)), ...signatureRows(suffix, bot)]
     : paragraphs(body);
   const content = JSON.stringify({ zh_cn: { content: rows } });
   return rows.length && Buffer.byteLength(content) <= 120_000 ? { msg_type: 'post', content } : fallback;

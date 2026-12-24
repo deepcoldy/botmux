@@ -1091,6 +1091,8 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
     const { revision, ...incoming } = raw as Record<string, unknown>;
+    // Deleting a window silently opens automatic replies all day. Require an explicit switch.
+    if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
     // still dropped by strict normalization; unknown keys already on disk survive.

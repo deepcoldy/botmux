@@ -258,3 +258,39 @@ it('limits owner commands to the configured human and chat even during presence 
     { text: '！！' }, { text: '!' }, { text: '! ! ' }, { text: '!!!test' }, { text: '！ ! ！test' }, { text: 'ordinary' }, { mode: mode({ transport: 'platform' }) },
   ]) expect(gate({ ...input, ...override }).ok).toBe(false);
 });
+
+describe('daily personal auto-reply window (Beijing time)', () => {
+  const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+  const at = (utc: string) => Date.parse('2026-12-20T' + utc + 'Z');
+
+  it.each(['group', 'p2p'] as const)('handles overnight and daytime boundaries for %s', chatType => {
+    const check = (utc: string, hours = activeHours) =>
+      gate({ chatType, now: at(utc), mode: mode({ activeHours: hours }) }).ok;
+    expect(check('12:59:59')).toBe(false);
+    expect(check('13:00:00')).toBe(true);
+    expect(check('16:00:00')).toBe(true);
+    expect(check('01:59:59')).toBe(true);
+    expect(check('02:00:00')).toBe(false);
+    const day = { ...activeHours, start: '09:30', end: '17:15' };
+    expect(check('01:29:59', day)).toBe(false);
+    expect(check('01:30:00', day)).toBe(true);
+    expect(check('09:15:00', day)).toBe(false);
+    expect(check('11:00:00', { ...activeHours, enabled: false })).toBe(true);
+  });
+
+  it('keeps manual commands available without widening automatic access', () => {
+    const current = mode({
+      activeHours, transport: 'platform', ownerCommandChats: ['oc_group'],
+      chatScope: 'allowlist', chats: ['oc_group'], trustedSenderOpenIds: ['ou_sender'],
+      dutyMode: { enabled: true, allowMentionWithoutPrefix: true },
+    });
+    expect(gate({ mode: current }).reason).toBe('outside_active_hours');
+    expect(gate({ mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
+      targetMentioned: false, text: '！总结' }).ok).toBe(true);
+    const night = { mode: current, now: at('14:00:00') };
+    expect(gate({ ...night, manualPaused: true }).reason).toBe('manual_pause');
+    expect(gate({ ...night, chatId: 'oc_other' }).reason).toBe('chat_not_allowed');
+    expect(gate({ ...night, targetMentioned: false }).reason).toBe('mention_required');
+    expect(gate({ ...night, chatType: 'p2p', mode: mode({ activeHours, enableDm: false }) }).reason).toBe('scene_disabled');
+  });
+});
