@@ -176,6 +176,8 @@ describe('formatDashboardActionError', () => {
 describe('source guardrails for shell i18n and friendly action errors', () => {
   const readWeb = (file: string) => readFileSync(new URL(`../src/dashboard/web/${file}`, import.meta.url), 'utf8');
 
+  // 源码结构护栏(K4)：本用例守的是「这些调用点必须走 i18n/错误格式化接线」的机器可校验一致性；
+  // 行为测试只能覆盖纯函数本身，无法证明 sessions/terminal/groups/app 的调用点没有回退成硬编码文案。
   it('removes hardcoded English/raw toast errors from sessions, terminal, groups, and shell', () => {
     const sessionsSrc = readWeb('sessions-page.tsx');
     expect(sessionsSrc).not.toContain('Locate failed:');
