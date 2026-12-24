@@ -566,3 +566,70 @@ describe('requestGrantForAskClicker — grantRequestToOwnerDm', () => {
     expect(checkNonce('cli_ask', 'oc_chat', 'ou_pm', newerNonce)).toBe(true);
   });
 });
+
+describe('requestGrantForAskClicker — ask.chatType routing (p2p vs group)', () => {
+  it('p2p ask 直接按 p2p 路由 → dm_p2p 卡，不查群名、不经群成员列表', async () => {
+    const deliverCard = vi.fn(async () => {});
+    const deliverCardToOwnerDm = vi.fn(async () => {});
+    const resolveGrantRequestRoute = vi.fn(async () => ({ approver: 'ou_owner', delivery: 'dm' as const }));
+    const getChatName = vi.fn(async () => '不应被查询');
+
+    expect(requestGrantForAskClicker({ ...ASK, chatId: 'oc_p2p', chatType: 'p2p' }, 'ou_pm', okDeps({
+      getBotConfig: () => ({ grantRequestToOwnerDm: true }),
+      resolveGrantRequestRoute,
+      deliverCard,
+      deliverCardToOwnerDm,
+      getChatName,
+    }))).toBe('sent');
+
+    await vi.waitFor(() => expect(deliverCardToOwnerDm).toHaveBeenCalledTimes(1));
+    expect(resolveGrantRequestRoute).toHaveBeenCalledWith('cli_ask', 'oc_p2p', 'p2p');
+    expect(getChatName).not.toHaveBeenCalled();
+    expect(deliverCard).not.toHaveBeenCalled();
+    const cardJson = (deliverCardToOwnerDm.mock.calls[0] as unknown[])[2] as string;
+    expect(cardJson).toContain('"delivery":"dm_p2p"');
+    expect(cardJson).not.toContain('dm_group');
+  });
+
+  it('chatType 缺省（旧快照）按 group 处理 → dm_group 并查群名', async () => {
+    const deliverCardToOwnerDm = vi.fn(async () => {});
+    const resolveGrantRequestRoute = vi.fn(async () => ({ approver: 'ou_owner', delivery: 'dm' as const }));
+    const getChatName = vi.fn(async () => '群名');
+
+    expect(requestGrantForAskClicker(ASK, 'ou_pm', okDeps({
+      getBotConfig: () => ({ grantRequestToOwnerDm: true }),
+      resolveGrantRequestRoute,
+      deliverCardToOwnerDm,
+      getChatName,
+    }))).toBe('sent');
+
+    await vi.waitFor(() => expect(deliverCardToOwnerDm).toHaveBeenCalledTimes(1));
+    expect(resolveGrantRequestRoute).toHaveBeenCalledWith('cli_ask', 'oc_chat', 'group');
+    expect(getChatName).toHaveBeenCalledTimes(1);
+    const cardJson = (deliverCardToOwnerDm.mock.calls[0] as unknown[])[2] as string;
+    expect(cardJson).toContain('"delivery":"dm_group"');
+  });
+
+  it('陈旧 nonce 分支释放的是第 20 个名额：释放后另一申请人立即能预约（咬 release 变异）', async () => {
+    // 先占满 19 个，使在途 ask 请求的预留恰好是窗口内第 20 个。
+    for (let i = 0; i < OWNER_DM_MAX_PER_WINDOW - 1; i++) {
+      expect(tryReserveOwnerDmSlot('cli_ask', 'ou_owner')).toBe(true);
+    }
+    let releaseChatName!: (name: string | null) => void;
+    const deliverCardToOwnerDm = vi.fn(async () => {});
+    expect(requestGrantForAskClicker(ASK, 'ou_pm', okDeps({
+      getBotConfig: () => ({ grantRequestToOwnerDm: true }),
+      resolveGrantRequestRoute: async () => ({ approver: 'ou_owner', delivery: 'dm' }),
+      deliverCardToOwnerDm,
+      getChatName: () => new Promise<string | null>(resolve => { releaseChatName = resolve; }),
+    }))).toBe('sent');
+    await vi.waitFor(() => expect(releaseChatName).toBeDefined());
+    const newerNonce = openPending('cli_ask', 'oc_chat', 'ou_pm');
+    releaseChatName('群');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deliverCardToOwnerDm).not.toHaveBeenCalled();
+    expect(checkNonce('cli_ask', 'oc_chat', 'ou_pm', newerNonce)).toBe(true);
+    // 若陈旧分支漏调 release，窗口仍为 20，下一个预约被拒；正确释放后应成功。
+    expect(tryReserveOwnerDmSlot('cli_ask', 'ou_owner')).toBe(true);
+  });
+});

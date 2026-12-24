@@ -17916,15 +17916,22 @@ describe('command guards — no-session / transfer-in-progress replies', () => {
 
 describe('case-insensitive slash command prefix stripping (mobile auto-capitalization)', () => {
   it('/Cd strips capitalized prefix identically to /cd', async () => {
-    const ds1 = makeDaemonSession();
-    const deps1 = makeDeps(ds1);
-    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/Cd'), deps1, LARK_APP_ID);
-    expect((deps1.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]).toContain('用法');
+    // 无参数：大写与小写必须走到同一个 usage 分支（比较行为而非文案）。
+    const depsLowerUsage = makeDeps(makeDaemonSession());
+    const depsUpperUsage = makeDeps(makeDaemonSession());
+    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd'), depsLowerUsage, LARK_APP_ID);
+    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/Cd'), depsUpperUsage, LARK_APP_ID);
+    expect((depsUpperUsage.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsLowerUsage.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
 
+    // 带路径：existsSync 命中但无活跃 worker 时，大写与小写回复一致。
     vi.mocked(existsSync).mockReturnValue(true);
-    const deps2 = makeDeps();
-    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/CD /home/testuser/other'), deps2, LARK_APP_ID);
-    expect((deps2.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]).toContain('没有活跃的会话');
+    const depsLowerPath = makeDeps(makeDaemonSession());
+    const depsUpperPath = makeDeps(makeDaemonSession());
+    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /home/testuser/other'), depsLowerPath, LARK_APP_ID);
+    await handleCommand('/cd', ROOT_ID, makeLarkMessage('/CD /home/testuser/other'), depsUpperPath, LARK_APP_ID);
+    expect((depsUpperPath.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsLowerPath.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
   });
 
   it('/Repo strips capitalized prefix identically to /repo', async () => {
@@ -17938,9 +17945,13 @@ describe('case-insensitive slash command prefix stripping (mobile auto-capitaliz
     await handleCommand('/repo', ROOT_ID, makeLarkMessage('/Repo 2'), deps, LARK_APP_ID);
     expect(ds.workingDir).toBe('/home/testuser/project-b');
 
-    const depsBare = makeDeps(makeDaemonSession());
-    await handleCommand('/repo', ROOT_ID, makeLarkMessage('/REPO 1'), depsBare, LARK_APP_ID);
-    expect((depsBare.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]).toContain('请先执行 /repo');
+    // 无扫描缓存的裸序号：大写与小写走到同一提示分支（比较行为而非文案）。
+    const depsBareLower = makeDeps(makeDaemonSession());
+    const depsBareUpper = makeDeps(makeDaemonSession());
+    await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo 1'), depsBareLower, LARK_APP_ID);
+    await handleCommand('/repo', ROOT_ID, makeLarkMessage('/REPO 1'), depsBareUpper, LARK_APP_ID);
+    expect((depsBareUpper.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toEqual((depsBareLower.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]);
   });
 
   it('/Schedule strips capitalized prefix identically to /schedule', async () => {

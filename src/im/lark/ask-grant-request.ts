@@ -66,6 +66,9 @@ export interface AskGrantRequestTarget {
   cardMessageId?: string;
   /** thread-scope 时为话题根 `om_`；chat-scope 时为 null。决定是否 reply_in_thread。 */
   rootMessageId: string | null;
+  /** 来源会话类型。p2p 的 ask 授权过期后再次点击仍可达本路径，必须按 p2p 直投 owner DM
+   *  （dm_p2p），不能走群成员查询——查询失败会回落成发回申请人私聊的不可操作死卡。 */
+  chatType?: 'group' | 'p2p';
 }
 
 export interface AskGrantRequestDeps {
@@ -166,6 +169,8 @@ export function requestGrantForAskClicker(
     }
 
     const forwardToOwnerDm = botConfig.grantRequestToOwnerDm === true;
+    // 旧快照可能没有 chatType，缺省按群聊处理（与本功能上线前的行为一致）。
+    const chatType: 'group' | 'p2p' = ask.chatType === 'p2p' ? 'p2p' : 'group';
 
     // 取名字 + 发卡都不在 ACK 路径上：失败只回滚 pending，不影响本次 toast。
     void (async () => {
@@ -174,7 +179,7 @@ export function requestGrantForAskClicker(
         const [name, route] = await Promise.all([
           resolveName(larkAppId, chatId, clickerOpenId),
           forwardToOwnerDm
-            ? routeResolver(larkAppId, chatId, 'group').catch(() => undefined)
+            ? routeResolver(larkAppId, chatId, chatType).catch(() => undefined)
             : approverResolver(larkAppId, chatId)
               .then(approver => (approver ? { approver, delivery: 'in_chat' as const } : undefined))
               .catch(() => undefined),
@@ -197,7 +202,11 @@ export function requestGrantForAskClicker(
             return;
           }
           reservedOwnerDm = { approver, reservedAt };
-          const chatName = (await chatNameOf(larkAppId, chatId).catch(() => null)) ?? `${chatId.slice(0, 10)}…`;
+          // p2p 来源用 dm_p2p 文案且不需要群名；只有群转投才查群名（查不到用 chatId 缩略占位）。
+          const dmDelivery: 'dm_p2p' | 'dm_group' = chatType === 'p2p' ? 'dm_p2p' : 'dm_group';
+          const chatName = chatType === 'p2p'
+            ? undefined
+            : ((await chatNameOf(larkAppId, chatId).catch(() => null)) ?? `${chatId.slice(0, 10)}…`);
           if (preparation && !checkNonce(larkAppId, chatId, clickerOpenId, nonce)) {
             releaseOwnerDmSlot(larkAppId, approver, reservedAt);
             reservedOwnerDm = undefined;
@@ -212,14 +221,14 @@ export function requestGrantForAskClicker(
               mode: 'request',
               quota,
               durationMs,
-              delivery: 'dm_group',
-              chatName,
+              delivery: dmDelivery,
+              ...(chatName ? { chatName } : {}),
             },
             localeForBot(larkAppId),
           );
           await deliverToOwnerDm(larkAppId, approver, cardJson);
           reservedOwnerDm = undefined;
-          logger.info(`[grant:${larkAppId}] ask request card forwarded to approver DM (dm_group) for ${clickerOpenId.substring(0, 12)} in ${chatId.substring(0, 12)}`);
+          logger.info(`[grant:${larkAppId}] ask request card forwarded to approver DM (${dmDelivery}) for ${clickerOpenId.substring(0, 12)} in ${chatId.substring(0, 12)}`);
         } else {
           const cardJson = buildGrantCard(
             {

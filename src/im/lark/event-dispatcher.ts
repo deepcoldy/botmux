@@ -4082,6 +4082,11 @@ export async function maybeSendGrantRequestCard(
       logger.info(`[grant:${larkAppId}] holding message ${String(message?.message_id ?? '?').substring(0, 12)} from ${requesterOpenId.substring(0, 12)} in ${chatId.substring(0, 12)} until the request card is handled`);
       return 'held';
     }
+    if (held === 'updated') {
+      // pending 期间该消息被编辑：已在原位置替换为最新正文，仍按挂起重放处理，不另发提示。
+      logger.info(`[grant:${larkAppId}] updated held message ${String(message?.message_id ?? '?').substring(0, 12)} from ${requesterOpenId.substring(0, 12)} in ${chatId.substring(0, 12)}`);
+      return 'held';
+    }
     if (held === 'duplicate') {
       return 'held';
     }

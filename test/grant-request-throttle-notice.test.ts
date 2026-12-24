@@ -309,6 +309,26 @@ describe('maybeSendGrantRequestCard — bot sender while the request is throttle
     expect((claim.heldMessages ?? []).map(m => m.message.message_id)).toEqual(['om_h2', 'om_h3']);
   });
 
+  it('an edited held message re-entering the gate is replaced in place and stays silent (no throttle notice)', async () => {
+    registerRestrictedBot();
+    const eventWith = (id: string, text: string) => ({
+      message: { message_id: id, chat_id: GROUP, chat_type: 'group', content: `{"text":"${text}"}` },
+      sender: { sender_id: { open_id: REQUESTER }, sender_type: 'user' },
+    });
+
+    const first = await maybeSendGrantRequestCard(APP, groupMsg('om_e1'), GROUP, REQUESTER, eventWith('om_e1', 'before edit'), asHuman);
+    expect(first).toBe('card_sent');
+    // 编辑后的同一消息经 updated_v1 回读重入：判定为 updated 并按 held 收口，不发提示。
+    const edited = await maybeSendGrantRequestCard(APP, groupMsg('om_e1'), GROUP, REQUESTER, eventWith('om_e1', 'after edit'), asHuman);
+    expect(edited).toBe('held');
+    expect(replies()).toHaveLength(1);
+
+    const nonce = String(replies()[0]![2]).match(/nonce[^0-9a-z]{1,12}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/)?.[1];
+    const claim = claimPendingGrant(APP, GROUP, [REQUESTER], nonce ?? '');
+    expect(claim.ok).toBe(true);
+    if (claim.ok) expect(claim.messageData.message.content).toContain('after edit');
+  });
+
   it('human follow-up on an owner /grant card or DM-forwarded request is held; falls back to notice only when full or denied', async () => {
     registerRestrictedBot();
     const humanEvent = (id: string) => ({
