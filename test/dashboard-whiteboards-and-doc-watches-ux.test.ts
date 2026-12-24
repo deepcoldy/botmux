@@ -16,10 +16,12 @@ import {
   docWatchModeOptions,
 } from '../src/dashboard/web/doc-watches-page.js';
 import {
+  buildWatchModeOptions,
   filterDocWatches,
   isAttentionDocWatch,
   outcomeMeta,
   relTime as docWatchRelTime,
+  watchModeErrorMessage,
   type DocWatchRow,
 } from '../src/dashboard/web/doc-watches.js';
 
@@ -329,6 +331,34 @@ describe('doc-watches helpers & UX', () => {
     expect(filterDocWatches(watches, { query: 'notes bot' }, resolveBotName).map(w => w.fileToken)).toEqual([
       'doc_err_000000002',
     ]);
+  });
+
+  it('builds per-row mode options with capability-based disabling', () => {
+    const zhTr = createDashboardTranslator('zh');
+    // 正常 watch-comment 且有 owner：三模式全可选。
+    const healthy = buildWatchModeOptions(zhTr, { managedBy: 'watch-comment', ownerOpenId: 'ou_owner' });
+    expect(healthy.map(o => [o.value, Boolean(o.disabled)])).toEqual([
+      ['mention-only', false], ['owner-mention', false], ['all', false],
+    ]);
+    // 缺 owner：仅 owner-mention 禁用并给原因。
+    const ownerless = buildWatchModeOptions(zhTr, { managedBy: 'watch-comment' });
+    const ownerOpt = ownerless.find(o => o.value === 'owner-mention')!;
+    expect(ownerOpt.disabled).toBe(true);
+    expect(ownerOpt.hint).toContain('负责人');
+    expect(ownerless.find(o => o.value === 'all')!.disabled).toBe(false);
+    // 旧式订阅：轮询两模式都禁用。
+    const legacy = buildWatchModeOptions(zhTr, { managedBy: 'subscribe-lark-doc', ownerOpenId: 'ou_owner' });
+    expect(legacy.find(o => o.value === 'owner-mention')!.disabled).toBe(true);
+    expect(legacy.find(o => o.value === 'all')!.disabled).toBe(true);
+    expect(legacy.find(o => o.value === 'mention-only')!.disabled).toBeFalsy();
+  });
+
+  it('localizes backend mode-gate error codes', () => {
+    const enTr = createDashboardTranslator('en');
+    expect(watchModeErrorMessage('owner_required', enTr)).toContain('owner');
+    expect(watchModeErrorMessage('legacy_polling_unsupported', enTr)).toContain('Legacy');
+    expect(watchModeErrorMessage('HTTP 500', enTr)).toBe('HTTP 500');
+    expect(watchModeErrorMessage(undefined, enTr)).toBe('');
   });
 
   describe('DocWatchesPage React interactions', () => {

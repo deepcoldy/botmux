@@ -9,12 +9,14 @@ import {
   deleteDocWatch,
   docWatchUrl,
   filterDocWatches,
+  buildWatchModeOptions,
   isAttentionDocWatch,
   isPollingMode,
   loadDocWatchResults,
   outcomeMeta,
   relTime,
   setDocWatchMode,
+  watchModeErrorMessage,
   type DocWatchBotResult,
   type DocWatchMode,
   type DocWatchRow,
@@ -54,12 +56,13 @@ function WatchCard(props: {
   row: DocWatchRow;
   botName: string;
   busy: boolean;
-  modeOptions: Array<{ value: DocWatchMode; label: string }>;
   tr: DocWatchTranslator;
   onMode: (mode: DocWatchMode) => void;
   onDelete: () => void;
 }) {
-  const { row, tr, modeOptions } = props;
+  const { row, tr } = props;
+  // 每行按自己的 owner / managedBy 能力禁用不可用模式（后端 PUT 同步硬拒）。
+  const modeOptions = buildWatchModeOptions(tr, row);
   const href = docWatchUrl(row);
   const title = row.docTitle?.trim() || row.fileToken;
   const boundToRealChat = !!row.sessionAnchor && !isDocNativeAnchor(row);
@@ -115,7 +118,9 @@ function WatchCard(props: {
         <span title={tr('docWatches.dispatchCountTitle')}>
           {tr('docWatches.dispatchCount', { count: row.dispatchCount ?? 0 })}
         </span>
-        {isPollingMode(row.commentTriggerMode) ? (
+        {/* 轮询徽标只对 poller 真正会选的 watch-comment 行有意义；旧式订阅切到轮询
+            模式也不会被 poller 处理，不能显示「待建基线」误导操作者。 */}
+        {isPollingMode(row.commentTriggerMode) && row.managedBy === 'watch-comment' ? (
           <span
             className={row.pollBaselineReady === true ? '' : 'dw-warn'}
             title={row.pollBaselineReady === true
@@ -329,7 +334,7 @@ export function DocWatchesPage() {
     if (!mountedRef.current) return;
     setBusyToken(null);
     if (!r.ok) {
-      toast(tr('docWatches.modeSwitchFailed', { error: r.error ?? '' }), { kind: 'error' });
+      toast(tr('docWatches.modeSwitchFailed', { error: watchModeErrorMessage(r.error, tr) }), { kind: 'error' });
       return;
     }
     toast(isPollingMode(mode)
@@ -370,7 +375,7 @@ export function DocWatchesPage() {
     if (!mountedRef.current) return;
     setAdding(false);
     if (!r.ok) {
-      toast(tr('docWatches.addFailed', { error: r.message || r.error || '' }), { kind: 'error' });
+      toast(tr('docWatches.addFailed', { error: watchModeErrorMessage(r.error || r.message || '', tr) }), { kind: 'error' });
       return;
     }
     toast(r.keptBinding ? tr('docWatches.addedKeptBinding') : tr('docWatches.added'));
@@ -514,7 +519,6 @@ export function DocWatchesPage() {
                 row={row}
                 botName={botName(row.larkAppId ?? '')}
                 busy={loading || !!error || busyToken === row.fileToken}
-                modeOptions={modeOptions}
                 tr={tr}
                 onMode={mode => { void changeMode(row, mode); }}
                 onDelete={() => { void removeWatch(row); }}

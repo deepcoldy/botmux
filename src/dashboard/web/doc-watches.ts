@@ -66,6 +66,49 @@ export function isAttentionDocWatch(row: Pick<DocWatchRow, 'lastOutcome'>): bool
   return kind === 'error' || kind === 'warn';
 }
 
+export interface WatchModeOption {
+  value: DocWatchMode;
+  label: string;
+  disabled?: boolean;
+  hint?: string;
+}
+
+/**
+ * 卡片上的触发模式选项要按该行的真实链路能力禁用：
+ * - owner-mention 依赖持久化的负责人 open_id，缺了替身判定恒 false；
+ * - all/owner-mention 靠 daemon poller，而 poller 只选 watch-comment 行，
+ *   旧式 subscribe-lark-doc 行切过去会静默漏评论（后端 PUT 同样拒绝）。
+ */
+export function buildWatchModeOptions(
+  tr: DocWatchTranslator,
+  row: Pick<DocWatchRow, 'managedBy' | 'ownerOpenId'>,
+): WatchModeOption[] {
+  const legacy = !!row.managedBy && row.managedBy !== 'watch-comment';
+  const ownerMissing = !row.ownerOpenId;
+  return [
+    { value: 'mention-only', label: tr('docWatches.modeMentionOnly') },
+    {
+      value: 'owner-mention',
+      label: tr('docWatches.modeOwnerMention'),
+      disabled: legacy || ownerMissing,
+      hint: legacy ? tr('docWatches.optionLegacyHint') : ownerMissing ? tr('docWatches.optionOwnerMissingHint') : undefined,
+    },
+    {
+      value: 'all',
+      label: tr('docWatches.modeAll'),
+      disabled: legacy,
+      hint: legacy ? tr('docWatches.optionLegacyHint') : undefined,
+    },
+  ];
+}
+
+/** 把后端稳定错误码翻译成界面文案；未知码原样返回。 */
+export function watchModeErrorMessage(error: string | undefined, tr: DocWatchTranslator): string {
+  if (error === 'owner_required') return tr('docWatches.errorOwnerRequired');
+  if (error === 'legacy_polling_unsupported') return tr('docWatches.errorLegacyPolling');
+  return error ?? '';
+}
+
 /** 按关键词、机器人和「仅看异常」开关筛选文档监听列表。 */
 export function filterDocWatches(
   rows: readonly DocWatchRow[],
