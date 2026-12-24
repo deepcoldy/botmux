@@ -1639,6 +1639,67 @@ describe('im.message.receive_v1 — #6123 seed flush / root registration birth w
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
     expect(runtime.__testOnlySeedBirthSize()).toBe(0);
   });
+
+  it('bounds the birth wait at 5s: a reply is dropped even if registration lands at 6s', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-timeout-late-seed';
+    const chatId = 'chat-birth-timeout-late';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        // Registration only completes after the 5s birth-recheck bound.
+        setTimeout(() => {
+          ownedRoots.add(seedId);
+          releaseRegistration();
+        }, 6_000);
+        await registrationBlocked;
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_timeout_late',
+      messageId: 'msg-birth-timeout-late-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    // Past the 5s bound but before the 6s registration: the reply has settled
+    // with the pre-existing drop semantics rather than blocking the chat lane.
+    await vi.advanceTimersByTimeAsync(5_050);
+    await drainAsync(10);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The late registration must not retroactively admit the already-dropped
+    // reply, and the settled birth marker still releases.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await drainAsync(20);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
 });
 
 type TestMention = {
