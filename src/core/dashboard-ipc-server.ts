@@ -15906,9 +15906,11 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
   if (!docRef) return jsonRes(res, 400, { ok: false, error: 'doc_ref_required' });
   const mode: CommentTriggerMode = body?.commentTriggerMode === 'all'
     ? 'all'
-    : body?.commentTriggerMode === 'mention-only'
-      ? 'mention-only'
-      : (getBot(cachedLarkAppId).config.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
+    : body?.commentTriggerMode === 'owner-mention'
+      ? 'owner-mention'
+      : body?.commentTriggerMode === 'mention-only'
+        ? 'mention-only'
+        : (getBot(cachedLarkAppId).config.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
 
   // workingDir 走与 /cd、/watch-comment --dir 同一个校验器；刻意不开 autoCreate，
   // 贴错的路径不该被静默 mkdir 成空目录掩盖掉。

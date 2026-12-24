@@ -277,6 +277,21 @@ describe('POST /api/doc-watches（登记）', () => {
     expect(getDocSubscription(dir, APP, TOKEN)?.commentTriggerMode).toBe('all');
   });
 
+  it('POST 支持直接登记 owner-mention 替身模式并初始化轮询基线状态', async () => {
+    const base = await server();
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    vi.spyOn(docComment, 'fetchDocTitle').mockResolvedValue('替身文档');
+    const r = await fetch(`${base}/api/doc-watches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ docRef: TOKEN, commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(200);
+    const after = getDocSubscription(dir, APP, TOKEN)!;
+    expect(after.commentTriggerMode).toBe('owner-mention');
+    expect(after.pollBaselineReady).toBe(false);
+  });
+
   it('抓不到标题（fetchDocTitle 按契约 resolve undefined、绝不抛）不阻断登记', async () => {
     const base = await server();
     vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
