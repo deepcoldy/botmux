@@ -227,8 +227,8 @@ export function rekeyPromptContext(
 /** Key this turn's sidecar by the text about to be typed, whatever it is keyed by
  *  now: an earlier write of the same turn may have bound it to a different one.
  *  No-op without a sidecar; on failure the old key stays. `typed` tells the claim
- *  that this turn's own submit matches exactly, so text already claimed once and
- *  sharing only the opening is a recalled older message, not this turn. */
+ *  that this turn's own submit matches exactly: text sharing only the opening is
+ *  another message (a recalled one, or this turn's superseded attempt). */
 export function bindPromptContextToWrittenText(
   sessionId: string, turnId: string, writtenText: string, dataDir?: string,
 ): boolean {
@@ -386,7 +386,7 @@ export function claimPromptContextAmongTurnsCandidates(
               && candidateTurnSet.has(parsed.turnId)
               && typeof parsed?.prefix === 'string'
               && parsed.prefix === candidate.prefix
-              && !(parsed.typed && rawAlreadySpent)
+              && !parsed.typed
               ? { full, turnId: parsed.turnId as string, envelope: parsed.envelope as string }
               : undefined;
           } catch { return undefined; }

@@ -274,15 +274,31 @@ describe('hidden prompt context of a Codex turn typed with the marker', () => {
     });
   });
 
-  it('recalling an earlier message does not take the context of a later one with the same words', async () => {
+  it('a submit of a superseded attempt arriving late leaves the context to the latest one', async () => {
+    writePromptContext(SESSION, 'om_turn', '继续', ENVELOPE);
     const worker = codexWorker();
-    writePromptContext(SESSION, 'om_first', '继续', '<botmux_reminder>第一条</botmux_reminder>');
+    const superseded = await worker.type('om_turn', '继续', 1);
+    const latest = await worker.type('om_turn', '继续', 2);
+    expect(submit(worker.ledger, superseded, ['om_turn']).context).toBeUndefined();
+    expect(submit(worker.ledger, latest, ['om_turn'])).toEqual({
+      context: { turnId: 'om_turn', envelope: ENVELOPE },
+      turn: { turnId: 'om_turn', dispatchAttempt: 2 },
+    });
+  });
+
+  it.each([
+    ['as it was', '<botmux_reminder>第一条</botmux_reminder>', ''],
+    ['with words added', '<botmux_reminder>第一条</botmux_reminder>', '\n人工补充'],
+    ['that never had any context', undefined, ''],
+  ])('recalling an earlier message %s does not take the context of a later one with the same words', async (_label, context, added) => {
+    const worker = codexWorker();
+    if (context) writePromptContext(SESSION, 'om_first', '继续', context);
     const first = await worker.type('om_first', '继续');
     expect(submit(worker.ledger, first, ['om_first']).turn).toMatchObject({ turnId: 'om_first' });
 
     writePromptContext(SESSION, 'om_second', '继续', ENVELOPE);
     const second = await worker.type('om_second', '继续');
-    expect(submit(worker.ledger, first, ['om_first', 'om_second'])).toEqual({ context: undefined, turn: undefined });
+    expect(submit(worker.ledger, first + added, ['om_first', 'om_second'])).toEqual({ context: undefined, turn: undefined });
     expect(submit(worker.ledger, second, ['om_first', 'om_second'])).toMatchObject({
       context: { turnId: 'om_second', envelope: ENVELOPE }, turn: { turnId: 'om_second' },
     });

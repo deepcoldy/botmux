@@ -2546,12 +2546,12 @@ export function buildNewTopicCliInput(
         );
       }
       // A duplicate outstanding prompt or a failed sidecar write must never
-      // send stripped text: remove only this turn's stale file and fall through
-      // to the complete inline prompt below.
-      removePromptContextForTurn(sessionId, hookTurnId);
+      // send stripped text: fall through to the complete inline prompt below.
     }
     // 首字节 `!`/`/`、同指纹并发轮或超限（>8k）→ 回退 inline，保留 `<user_message>` 外壳。
   }
+  // 完整 inline 已含全部上下文；同一轮先前构建留下的 sidecar 会叠加注入一份旧的。
+  if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
   const content = buildNewTopicPrompt(
     userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
     availableBots, followUps, botIdentity, locale, sender, opts,
@@ -3719,10 +3719,11 @@ function buildFollowUpCliInputUnmarked(
           opts,
         );
       }
-      removePromptContextForTurn(sessionId, hookTurnId);
     }
     // 首字节 `!`/`/`、同指纹并发轮、写盘失败或超限（>8k）→ 回退完整 inline。
   }
+  // 同 buildNewTopicCliInput：不让本轮先前构建的 sidecar 叠加到完整 inline 上。
+  if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
   const legacyResult = buildFollowUpContentResult(content, sessionId, opts);
   const legacyContent = legacyResult.content;
   if ((opts?.cliId !== 'codex-app' && !codexRpcStructured) || opts.isAdoptMode) {

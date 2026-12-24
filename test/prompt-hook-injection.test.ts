@@ -129,7 +129,7 @@ import { plannedOpeningBackendType } from '../src/core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js';
 import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { invalidateCodexInvisiblePromptHookVersionCache } from '../src/adapters/cli/codex.js';
-import { claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { bindPromptContextToWrittenText, claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 import { setResponseStyle, invalidateCustomizationCache } from '../src/services/customization-store.js';
 import { t } from '../src/i18n/index.js';
 
@@ -559,6 +559,33 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     expect(codex.claimed).toBeUndefined();
     expect(codex.result.content).toContain('<botmux_reminder>');
     expect((codex.result.content.match(/<mention /g) ?? []).length).toBe(60);
+  });
+
+  it.each(['首轮', '续轮'])('%s同一轮先走 hook、重建后超限改走 inline：第一次的信封不会再注入', kind => {
+    enableSteward('codex');
+    (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+    const turnId = `turn-rebuilt-${kind}`;
+    const build = (mentionCount: number) => {
+      const mentions = Array.from({ length: mentionCount }, (_, i) => ({
+        name: `${'协作成员'.repeat(9)}${i}`, openId: `ou_${String(i).padStart(32, '0')}`,
+      }));
+      return kind === '首轮'
+        ? buildNewTopicCliInput(
+          '帮我修个 bug', SESSION_ID, 'codex', '/opt/codex', undefined, mentions, undefined, undefined,
+          { name: 'Bot', openId: 'ou_bot' }, undefined, { openId: 'ou_sender', type: 'user', name: 'Sender' },
+          { larkAppId: LARK_APP_ID, chatId: 'oc_steward', turnId, sessionBackendType: 'tmux' as const },
+        )
+        : buildFollowUpCliInput('帮我修个 bug', SESSION_ID, followUpOpts({
+          cliId: 'codex', cliPathOverride: '/opt/codex', chatId: 'oc_steward', turnId, mentions,
+        }));
+    };
+    expect(build(1).hookEnvelope).toContain('<sender');
+    const rebuilt = build(60);
+    expect(rebuilt.hookEnvelope).toBeUndefined();
+    // What the worker types, and re-keys this turn's sidecar to if it still has one.
+    const typed = `${rebuilt.content}\n\n<botmux_routing>\nbotmux_input_id: 1\n</botmux_routing>`;
+    expect(bindPromptContextToWrittenText(SESSION_ID, turnId, typed)).toBe(false);
+    expect(claimByPrompt(SESSION_ID, turnId, typed)).toBeUndefined();
   });
 
   it.each([
