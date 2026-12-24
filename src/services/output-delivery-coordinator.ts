@@ -18,6 +18,9 @@ export interface OutputDeliveryControl {
    * outer ledger so its FinalPublicationUnknownError fence stays intact. */
   noSideEffectError?: unknown;
   rejectedReason?: string;
+  /** Ephemeral per-dispatch marker: a durable owner failure still needs its
+   * auxiliary notice, so the outer journal must remain recoverable. */
+  ownerSendFailureNoticePending?: boolean;
   recordOwnerSendFailure?(code: string): boolean;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
   readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;

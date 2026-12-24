@@ -287,9 +287,10 @@ export function evaluatePersonalSubstituteGate(
 
   const ownerCommand = input.chatType === 'group' && !input.targetMentioned
     && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
+  const configuredPrefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
   const prefix = ownerCommand
-    ? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }
-    : matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
+    ? configuredPrefix ?? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }
+    : configuredPrefix;
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned && !ownerCommand) {

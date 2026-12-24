@@ -35437,7 +35437,29 @@ function setupWorkerHandlers(
       },
     });
   };
-  if (journal) universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: runOutput });
+  if (journal) {
+    universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: runOutput });
+  } else {
+    const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    const directCoordinator = new OutputDeliveryCoordinator(directJournal);
+    // Direct/V1 already owns its ordinary delivery lifecycle. The 5s pump only
+    // adopts an owner failure whose terminal marker is already durable; it can
+    // replay the auxiliary notice (and native FIFO settlement), never a fresh
+    // unanswered output. Keep the same worker/session authority as V2.
+    universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: async record => {
+      if (!record.ownerSendFailure || record.sink.kind !== 'im') return;
+      await directCoordinator.deliver(record, {
+        owns: () => ownsWorkerSession() && !isSessionTransferring(ds),
+        process: async (record, control) => {
+          if (record.sink.kind !== 'im') return undefined;
+          assertFrozenImDeliveryAllowed(ds, record.sink);
+          return processFinalOutput(record.output, control);
+        },
+        settled: () => {},
+        error: error => logger.warn(`[${t}] Direct owner-failure recovery remains durable: ${String(error)}`),
+      });
+    } });
+  }
 
   const traexModelReadContext = (requestedCliBin?: string): {
     cliBin: string;
@@ -47340,6 +47362,34 @@ function deliverFinalOutputWithShutdownDrain(
  * provider message ID; keep that distinct from an unconfirmed delivery. */
 const DIRECT_FINAL_SUPPRESSED = 'output_delivery_suppressed';
 
+/** A withdrawn frozen target cannot accept this fixed auxiliary notice on any
+ * later pump. Other failures remain recoverable and use the same notice UUID. */
+function isPermanentSubstituteOwnerNoticeError(error: unknown): boolean {
+  return error instanceof MessageWithdrawnError;
+}
+
+/** The owner answer and this auxiliary Bot notice have independent idempotency
+ * keys. Replaying this notice must never re-run the owner-authored answer. */
+async function sendSubstituteOwnerFailureNotice(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+  code: string,
+  target: FrozenSessionReplyTarget | undefined,
+  reply: WorkerPoolCallbacks['sessionReply'],
+): Promise<void> {
+  const noticeUuid = `so_${createHash('sha256')
+    .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
+    .digest('hex').slice(0, 47)}`;
+  await reply(sessionAnchorId(ds),
+    tr('worker.substitute_owner_send_failed', { code }, localeForBot(ds.larkAppId)),
+    'text', ds.larkAppId, msg.replyTurnId ?? msg.turnId, {
+      uuid: noticeUuid,
+      responseKind: 'auxiliary',
+      sourceSessionId: ds.session.sessionId,
+      ...(target ? { replyTarget: target } : {}),
+    });
+}
+
 /** Acquire publication before the reply-card lock. Explicit CLI finals and
  * all automatic IM final producers therefore share one publication authority. */
 async function deliverFinalOutputWithOutputControl(
@@ -47391,7 +47441,18 @@ async function deliverFinalOutputWithOutputControl(
   };
   if (control.record.sink.kind !== 'im') return dispatch();
   const ownerFailure: OutputReceipt = { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
-  if (control.record.ownerSendFailure) return ownerFailure;
+  if (control.record.ownerSendFailure) {
+    const code = control.record.ownerSendFailure;
+    if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${code}`, msg.turnId)) publishAttentionPatch(ds);
+    try {
+      await sendSubstituteOwnerFailureNotice(ds, msg, code, target, requireCallbacks().sessionReply);
+    } catch (error) {
+      if (isPermanentSubstituteOwnerNoticeError(error)) return ownerFailure;
+      logger.warn(`[${t}] Owner-send failure notice recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+    return ownerFailure;
+  }
   const internalBridgeFinal = isInternalBridgeFinal(control.record.sink, msg);
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
@@ -47434,7 +47495,9 @@ async function deliverFinalOutputWithOutputControl(
       throw error;
     }).finally(() => ledger.close());
   if (!publication) {
-    if (control.record.ownerSendFailure) return ownerFailure;
+    if (control.record.ownerSendFailure) {
+      return control.ownerSendFailureNoticePending ? undefined : ownerFailure;
+    }
     return { status: 'suppressed', owner: control.rejectedReason ? `rejected:${control.rejectedReason}` : 'rejected:message_withdrawn' };
   }
   if (!receipt && options?.reconcileKnownFinal && publication.replayed) {
@@ -50273,7 +50336,7 @@ function deliverFinalOutput(
         return;
       }
       const next = attempt + 1;
-      if (err instanceof SubstituteOwnerSendError || next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
+      if (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
         if (err instanceof SubstituteOwnerSendError) {
           if (outputControl?.recordOwnerSendFailure) {
             try {
@@ -50291,23 +50354,20 @@ function deliverFinalOutput(
           emitSessionLifecycleHook(ds, 'session.requires_attention', {
             reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
           });
-          const noticeUuid = `so_${createHash('sha256')
-            .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
-            .digest('hex').slice(0, 47)}`;
           try {
-            await cb.sessionReply(sessionAnchorId(ds),
-              tr('worker.substitute_owner_send_failed', { code: err.code }, localeForBot(ds.larkAppId)),
-              'text', ds.larkAppId, msg.replyTurnId ?? msg.turnId, {
-                uuid: noticeUuid,
-                responseKind: 'auxiliary',
-                sourceSessionId: ds.session.sessionId,
-                ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}),
-              });
+            await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
           } catch (noticeError) {
+            // The durable owner failure is already recorded, but its only
+            // user-facing explanation is not. Keep the output recoverable so
+            // the next pump retries just this notice with the same UUID.
+            if (outputControl && !isPermanentSubstituteOwnerNoticeError(noticeError)) {
+              outputControl.ownerSendFailureNoticePending = true;
+            }
             logger.warn(`[${t}] Owner-send failure notice failed: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
           }
           // This callback reports provider success only. The outer journal
-          // settles the failure as suppressed, retaining the original output.
+          // settles after the auxiliary notice succeeds, or when its frozen
+          // target is permanently withdrawn; transient failures stay recoverable.
           onComplete?.(false);
           return;
         }

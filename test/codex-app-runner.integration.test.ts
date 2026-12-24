@@ -763,6 +763,7 @@ async function exerciseRunner(opts: {
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
+  serviceTier?: 'priority';
 }): Promise<RunResult> {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-'));
   const fakeCodex = join(dir, 'fake-codex');
@@ -793,7 +794,7 @@ async function exerciseRunner(opts: {
   };
   const harness = startRunner(
     fakeCodex, dir, logPath, opts.version, opts.behavior ?? 'success', control.bootstrap.path,
-    opts.isolated ? { extraArgs: ['--isolated-substitute'] } : opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
+    opts.isolated ? { extraArgs: ['--isolated-substitute', ...(opts.serviceTier ? ['--service-tier', opts.serviceTier] : [])] } : opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
       : opts.behavior?.startsWith('lost-terminal') ? { env: { BOTMUX_TEST_STALL_MS: '200' } } : {},
   );
 
@@ -846,15 +847,16 @@ async function exerciseRunner(opts: {
 it('isolates Codex App substitutes and preserves signed final routing', async () => {
   const args = createCodexAppAdapter('codex').buildArgs({
     sessionId: SESSION_ID, substituteReadOnly: true, resume: true, resumeSessionId: 'existing',
-    model: 'test-model', reasoningEffort: 'medium',
+    model: 'test-model', reasoningEffort: 'medium', serviceTier: 'priority',
   });
   expect(args).toContain('--isolated-substitute');
   expect(args).not.toContain('--thread-id');
   expect(args).toContain('test-model');
-  const { requests, final } = await exerciseRunner({ version: '0.180.0', isolated: true });
+  expect(args.slice(args.indexOf('--service-tier'), args.indexOf('--service-tier') + 2)).toEqual(['--service-tier', 'priority']);
+  const { requests, final } = await exerciseRunner({ version: '0.180.0', isolated: true, serviceTier: 'priority' });
   expect(requests.find(r => r.method === 'thread/start')?.params).toMatchObject({
     isolatedDynamicTools: true, ephemeral: true, dynamicTools: [], environments: [],
-    sandbox: 'read-only', approvalPolicy: 'never',
+    sandbox: 'read-only', approvalPolicy: 'never', serviceTier: 'priority',
     baseInstructions: expect.any(String), developerInstructions: expect.any(String),
   });
   const turn = requests.find(r => r.method === 'turn/start')!.params;

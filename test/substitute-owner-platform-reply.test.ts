@@ -7,6 +7,7 @@ import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gat
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
 
 const BOT = {
   larkAppId: 'cli_target', larkAppSecret: 'unused',
@@ -201,3 +202,27 @@ it.each([{ ownerCommandChats: [] }, { excludedChats: ['oc_group'] }, { enableGro
     expect(deps.post).not.toHaveBeenCalled();
   },
 );
+
+it('revokes a platform owner command when per-chat substitute is disabled during grant', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-chat-toggle-'));
+  vi.stubEnv('SESSION_DATA_DIR', directory);
+  const deps = platformDeps();
+  const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  expect(isSubstituteEnabledForChat('cli_target', 'oc_group')).toBe(true);
+  deps.requestGrant.mockImplementation(async () => {
+    setSubstituteEnabledForChat('cli_target', 'oc_group', false);
+    return grant();
+  });
+  try {
+    await expect(sendSubstituteOwnerFinal({
+      ...BASE, global, platform: deps, readLiveGlobal: () => global,
+      ownerPolicy: { ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    expect(deps.post).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

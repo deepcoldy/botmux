@@ -69,6 +69,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         pushOpt(args, '--cwd', workingDir);
         pushOpt(args, '--model', model);
         pushOpt(args, '--reasoning-effort', reasoningEffort);
+        pushOpt(args, '--service-tier', serviceTier);
         return args;
       }
       if (resume && resumeSessionId) args.push('--thread-id', resumeSessionId);

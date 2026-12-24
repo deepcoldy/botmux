@@ -241,6 +241,12 @@ it('limits owner commands to the configured human and chat even during presence 
     expect(gate({ ...input, text, sender: { openId: 'ou_other', senderType: 'user' } }).ok).toBe(false);
   }
   expect(gate({ ...input, text: '! hello' })).toMatchObject({ ok: true, promptText: 'hello' });
+  const relaxed = mode({
+    transport: 'platform', ownerCommandChats: ['oc_group'], readOnlyTools: true,
+    groupRequirePrefix: false, requireMention: false,
+  });
+  expect(gate({ ...input, mode: relaxed, text: '!ai 总结讨论' }))
+    .toMatchObject({ ok: true, promptText: '总结讨论', explicitPrefix: true });
   for (const override of [
     { sender: { openId: 'ou_other', senderType: 'user' } },
     { sender: { openId: 'ou_owner', senderType: 'app' } },

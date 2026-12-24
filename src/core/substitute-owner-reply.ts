@@ -12,6 +12,7 @@ import type { OutputProviderEffectHooks } from '../services/output-delivery-jour
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
 import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
+import { isSubstituteEnabledForChat } from '../services/substitute-chat-toggle-store.js';
 import {
   sendSubstituteOwnerPlatform,
   type SubstituteOwnerPlatformSendDeps,
@@ -98,6 +99,11 @@ function assertOwnerSendEnabled(
   if (input.ownerPolicy?.personal === true) {
     if (personal?.enabled !== true || !personal.targetBotAppId
         || personal.targetBotAppId !== input.bot.larkAppId) {
+      throw new SubstituteOwnerSendError('not_enabled');
+    }
+    // The per-chat /substitute switch is a personal-mode gate for both
+    // transports. This assertion runs initially, before grant and before send.
+    if (!isSubstituteEnabledForChat(input.bot.larkAppId, input.chatId)) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
     if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {

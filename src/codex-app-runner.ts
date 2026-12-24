@@ -2353,6 +2353,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       isolatedDynamicTools: true, ephemeral: true, environments: [], dynamicTools: [],
       sandbox: 'read-only', approvalPolicy: 'never',
       ...(args.model?.trim() ? { model: args.model.trim() } : {}),
+      ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
       baseInstructions: 'You are a read-only AI assistant. Answer only from the supplied conversation.',
       developerInstructions: 'Return the final reply as text in the language of the question. Botmux handles delivery and signature. Do not attempt actions or claim to have checked external data.',
     }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
