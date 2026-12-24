@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { confirm } from './confirm-modal.js';
 import { LoadingState, OverflowText } from './dashboard-components.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
@@ -136,7 +135,6 @@ function MetaCard(props: { label: string; value: string }) {
 function Detail(props: {
   selected?: SelectedBoard;
   groupNames: GroupNameMap;
-  deleting: boolean;
   onDelete(): void;
 }) {
   const selected = props.selected;
@@ -153,7 +151,7 @@ function Detail(props: {
           <h2 title={selectedTitle}>{selectedTitle}</h2>
           <code title={selected.id}>{selected.id}</code>
         </div>
-        <button type="button" className="danger" data-delete-whiteboard disabled={props.deleting} onClick={props.onDelete}>删除白板</button>
+        <button type="button" className="danger" data-delete-whiteboard onClick={props.onDelete}>删除白板</button>
       </div>
       <div className="wb-meta-grid">
         <MetaCard label="所属群" value={selectedChat} />
@@ -178,7 +176,41 @@ function Detail(props: {
   );
 }
 
-export function WhiteboardsPage() {
+function DeleteModal(props: {
+  selected: SelectedBoard;
+  deleting: boolean;
+  onCancel(): void;
+  onConfirm(): void;
+}) {
+  const title = props.selected.row?.title || props.selected.id;
+  return (
+    <div
+      className="wb-delete-backdrop"
+      data-delete-modal
+      onClick={ev => { if (ev.target === ev.currentTarget) props.onCancel(); }}
+    >
+      <div className="wb-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="wb-delete-title">
+        <div className="wb-delete-body">
+          <div className="wb-delete-mark" aria-hidden="true">!</div>
+          <div>
+            <h3 id="wb-delete-title">删除白板？</h3>
+            <p>
+              将删除 <strong>{title}</strong>（<code>{props.selected.id}</code>）的 board、log、meta，并清理默认绑定和会话引用。此操作不可恢复。
+            </p>
+          </div>
+        </div>
+        <div className="actions wb-delete-actions">
+          <button type="button" data-delete-cancel onClick={props.onCancel} disabled={props.deleting}>取消</button>
+          <button type="button" className="danger" data-delete-confirm onClick={props.onConfirm} disabled={props.deleting}>
+            {props.deleting ? '删除中...' : '确认删除'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WhiteboardsPage() {
   const tr = useT();
   const mountedRef = useRef(false);
   const selectionSeqRef = useRef(0);
@@ -189,6 +221,7 @@ export function WhiteboardsPage() {
   const [selection, setSelection] = useState<{ id: string; loading: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SelectedBoard | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const groups = useMemo(() => groupedRows(rows, groupNames), [rows, groupNames]);
@@ -244,33 +277,22 @@ export function WhiteboardsPage() {
     }
   }
 
-  async function deleteBoard(target: SelectedBoard): Promise<void> {
-    if (deleting) return;
-    const title = target.row?.title || target.id;
-    const ok = await confirm({
-      title: tr('whiteboard.deleteTitle'),
-      message: tr('whiteboard.deleteConfirm', { title, id: target.id }),
-      danger: true,
-      confirmLabel: tr('whiteboard.deleteConfirmLabel'),
-    });
-    if (!ok || !mountedRef.current) return;
+  async function deleteBoard(): Promise<void> {
+    if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const r = await fetch(`/api/whiteboards/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
+      const r = await fetch(`/api/whiteboards/${encodeURIComponent(deleteTarget.id)}`, { method: 'DELETE' });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) throw new Error(body?.error ?? `HTTP ${r.status}`);
       if (!mountedRef.current) return;
-      setRows(cur => cur.filter(row => row.id !== target.id));
-      setSelected(cur => {
-        if (cur?.id === target.id) {
-          window.history.replaceState(null, '', '#/whiteboards');
-          return undefined;
-        }
-        return cur;
-      });
-      toast(tr('whiteboard.deleted', { title }), { kind: 'success' });
+      setRows(cur => cur.filter(r => r.id !== deleteTarget.id));
+      if (selected?.id === deleteTarget.id) {
+        setSelected(undefined);
+        window.history.replaceState(null, '', '#/whiteboards');
+      }
+      setDeleteTarget(null);
     } catch (err) {
-      if (mountedRef.current) toast(tr('whiteboard.deleteFailed', { error: err instanceof Error ? err.message : String(err) }), { kind: 'error' });
+      if (mountedRef.current) toast(`删除失败：${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
     } finally {
       if (mountedRef.current) setDeleting(false);
     }
@@ -331,10 +353,18 @@ export function WhiteboardsPage() {
                 <p>{tr('whiteboard.detailUnreadable', { title: rows.find(row => row.id === selection.id)?.title || selection.id })}</p>
                 <button type="button" onClick={() => void selectBoard(selection.id)}>{tr('whiteboard.retryDetail')}</button>
               </div>
-            ) : <Detail selected={selected} groupNames={groupNames} deleting={deleting} onDelete={() => { if (selected) void deleteBoard(selected); }} />}
+            ) : <Detail selected={selected} groupNames={groupNames} onDelete={() => { if (selected) setDeleteTarget(selected); }} />}
           </div>
         </section>
       </div>
+      {deleteTarget ? (
+        <DeleteModal
+          selected={deleteTarget}
+          deleting={deleting}
+          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => void deleteBoard()}
+        />
+      ) : null}
     </section>
   );
 }

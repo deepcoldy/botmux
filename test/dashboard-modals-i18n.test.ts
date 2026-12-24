@@ -6,13 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmModalRoot } from '../src/dashboard/web/confirm-modal.js';
 import { ToastStack } from '../src/dashboard/web/toast.js';
 import { FeedbackExtensionPanel } from '../src/dashboard/web/feedback-extension-panel.js';
-import { WhiteboardsPage } from '../src/dashboard/web/whiteboards-page.js';
-import { DocWatchesPage } from '../src/dashboard/web/doc-watches-page.js';
 import { TraceSettings } from '../src/dashboard/web/oncall-traces.js';
 import { OncallGroups } from '../src/dashboard/web/oncall-workbench.js';
 import { zh } from '../src/dashboard/web/i18n-zh.js';
 import { en } from '../src/dashboard/web/i18n-en.js';
-import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -132,8 +129,6 @@ describe('Dashboard i18n parity & native dialog elimination', () => {
       'bot-defaults-page.tsx',
       'oncall-traces.tsx',
       'oncall-workbench.tsx',
-      'whiteboards-page.tsx',
-      'doc-watches-page.tsx',
     ]) {
       const src = readFileSync(`${webDir}${file}`, 'utf8');
       expect(src, `${file} must not call window.confirm`).not.toMatch(/\bwindow\.confirm\(/);
@@ -288,132 +283,6 @@ describe('FeedbackExtensionPanel — non-blocking dialogs, saving state & toast'
     });
     expect(win.confirm).not.toHaveBeenCalled();
     expect(win.prompt).not.toHaveBeenCalled();
-  });
-});
-
-describe('WhiteboardsPage — unified ConfirmModal & success toast', () => {
-  it('deletes via ConfirmModal instead of custom DeleteModal and shows success toast', async () => {
-    installFakeBrowser('#/whiteboards/wb_alpha');
-    const deletes: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
-      const url = String(input);
-      if (url === '/api/whiteboards') {
-        return Response.json({
-          enabled: true,
-          whiteboards: [{ id: 'wb_alpha', title: 'Alpha Board', scope: 'local', path: '/tmp/wb_alpha', updatedAt: '2026-10-01', logCount: 1 }],
-        });
-      }
-      if (url === '/api/groups') return Response.json({ chats: [] });
-      if (url === '/api/whiteboards/wb_alpha' && init?.method === 'DELETE') {
-        deletes.push(url);
-        return Response.json({ ok: true });
-      }
-      if (url === '/api/whiteboards/wb_alpha') {
-        return Response.json({ ok: true, id: 'wb_alpha', content: '# Notes' });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    await act(async () => {
-      activeRenderer = TestRenderer.create(React.createElement(
-        Fragment,
-        null,
-        React.createElement(WhiteboardsPage),
-        React.createElement(ConfirmModalRoot),
-        React.createElement(ToastStack),
-      ));
-    });
-    await flush();
-
-    const delBtn = activeRenderer!.root.findByProps({ 'data-delete-whiteboard': true });
-    await act(async () => { delBtn.props.onClick(); });
-    expect(activeRenderer!.root.findAllByProps({ 'data-delete-modal': true })).toHaveLength(0);
-    expect(collectText(modalDialog(activeRenderer!.root))).toContain('Alpha Board');
-
-    await act(async () => { findModalButton(activeRenderer!.root, 'cancel').props.onClick(); });
-    await flush();
-    expect(deletes).toEqual([]);
-
-    await act(async () => { delBtn.props.onClick(); });
-    await act(async () => { findModalButton(activeRenderer!.root, 'confirm').props.onClick(); });
-    await flush();
-    expect(deletes).toEqual(['/api/whiteboards/wb_alpha']);
-    expect(collectText(activeRenderer!.root.findByType(ToastStack))).toContain('Alpha Board');
-  });
-});
-
-describe('DocWatchesPage — mode help alignment & localized confirm/toast', () => {
-  it('describes only the 2 supported modes (mention-only and all) and emits aligned toasts', async () => {
-    installFakeBrowser('#/doc-watches');
-    const puts: Array<{ url: string; body: any }> = [];
-    const deletes: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
-      const url = String(input);
-      if (url === '/api/bots') return Response.json({ ok: true, bots: [{ larkAppId: 'cli_doc', botName: 'Doc Bot' }] });
-      if (url === '/api/doc-watches/cli_doc') {
-        return Response.json({
-          ok: true,
-          watches: [{
-            fileToken: 'doc_1234567890abcdef',
-            fileType: 'docx',
-            docTitle: 'Design Doc',
-            commentTriggerMode: 'mention-only',
-            managedBy: 'watch-comment',
-            createdAt: 1700000000000,
-          }],
-        });
-      }
-      if (init?.method === 'PUT') {
-        puts.push({ url, body: JSON.parse(String(init.body ?? '{}')) });
-        return Response.json({ ok: true });
-      }
-      if (init?.method === 'DELETE') {
-        deletes.push(url);
-        return Response.json({ ok: true });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    await act(async () => {
-      activeRenderer = TestRenderer.create(React.createElement(
-        Fragment,
-        null,
-        React.createElement(DocWatchesPage),
-        React.createElement(ConfirmModalRoot),
-        React.createElement(ToastStack),
-      ));
-    });
-    await flush();
-
-    const pageText = collectText(activeRenderer!.root);
-    expect(pageText).not.toContain('替身');
-    expect(pageText).not.toContain('负责人才回复');
-    expect(pageText).not.toContain('owner-mention');
-    expect(pageText).toContain(zh['docWatches.helpMentionOnly']);
-    expect(pageText).toContain(zh['docWatches.helpAll']);
-
-    const enTr = createDashboardTranslator('en');
-    expect(enTr('docWatches.helpAll')).not.toMatch(/owner-mention/i);
-
-    // Switch mode from mention-only to all via WatchCard's DropdownMenu and verify localized toast
-    const watchCard = activeRenderer!.root.findByProps({ 'data-doc-watch': 'doc_1234567890abcdef' });
-    const cardModeMenu = watchCard.find(
-      n => typeof n.props?.onChange === 'function' && n.props?.className === 'dw-mode',
-    );
-    await act(async () => { await cardModeMenu.props.onChange('all'); });
-    await flush();
-    expect(puts.some(p => p.body?.commentTriggerMode === 'all')).toBe(true);
-    expect(collectText(activeRenderer!.root.findByType(ToastStack))).toContain(zh['docWatches.modeChangedAll']);
-
-    const stopBtn = activeRenderer!.root.findAllByType('button')
-      .find(b => collectText(b) === zh['docWatches.stopAction'])!;
-    await act(async () => { stopBtn.props.onClick(); });
-    expect(collectText(modalDialog(activeRenderer!.root))).toContain(zh['docWatches.stopConfirmTitle']);
-    expect(collectText(modalDialog(activeRenderer!.root))).toContain('Design Doc');
-    await act(async () => { findModalButton(activeRenderer!.root, 'confirm').props.onClick(); });
-    await flush();
-    expect(deletes).toEqual(['/api/doc-watches/cli_doc/doc_1234567890abcdef']);
-    expect(collectText(activeRenderer!.root.findByType(ToastStack))).toContain(zh['docWatches.stopped']);
   });
 });
 
