@@ -68,6 +68,7 @@ import {
 } from './client-shell.js';
 import { dashboardLoginHref } from './auth-login.js';
 import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
+import { AuthExpiredOverlay, buildAuthRequiredPageHtml, readOnlyToastText } from './shell-auth-ui.js';
 import { ToastStack, toast } from './toast.js';
 import { createHashChangeHandler, navigateToHash, shouldForceSameRouteRemount } from './leave-guard.js';
 import { isPageErrorActive } from './page-error-state.js';
@@ -563,51 +564,6 @@ function CommandPaletteTrigger(props: { onOpen(): void }): React.JSX.Element {
       <span className="topbar-search-text">{t('palette.triggerPlaceholder')}</span>
       <kbd className="topbar-search-kbd" aria-hidden="true">{shortcut}</kbd>
     </button>
-  );
-}
-
-function AuthExpiredOverlay(props: {
-  open: boolean;
-  loginUrl?: string;
-  onClose(): void;
-}): React.JSX.Element | null {
-  if (!props.open) return null;
-  const canLogin = !!props.loginUrl;
-  return (
-    <div
-      id="auth-expired-overlay"
-      className="auth-expired-overlay"
-      role="presentation"
-      onClick={event => { if (event.target === event.currentTarget) props.onClose(); }}
-    >
-      <div className="auth-expired-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-expired-title">
-        <h2 id="auth-expired-title">{canLogin ? '登录 Dashboard' : '访问链接已失效'}</h2>
-        <p>{canLogin
-          ? '当前浏览器尚未登录。点击后将通过 Botmux 平台校验机器 owner 权限，并返回当前页面；无权限账号仍会被拒绝。'
-          : '当前链接/访问已失效，请使用最新授权链接重新进入（运行 botmux dashboard 获取）。'}</p>
-        <div className="auth-expired-actions">
-          {props.loginUrl ? (
-            <a
-              id="dashboard-one-click-login"
-              className="auth-login-link primary"
-              href={props.loginUrl}
-              target="_top"
-              rel="noopener"
-            >
-              一键登录
-            </a>
-          ) : null}
-          <button
-            id="auth-expired-dismiss"
-            type="button"
-            className={canLogin ? 'secondary' : 'primary'}
-            onClick={props.onClose}
-          >
-            {canLogin ? '暂不登录' : '知道了'}
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }
 
@@ -1755,7 +1711,7 @@ export function showReadOnlyToast(): void {
       'border-radius:var(--radius-lg);font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.25)';
     document.body.appendChild(el);
   }
-  el.textContent = '当前是只读访问，此操作需要授权链接（运行 botmux dashboard 获取）';
+  el.textContent = readOnlyToastText(t);
   el.style.display = 'block';
   if (roToastTimer) window.clearTimeout(roToastTimer);
   roToastTimer = window.setTimeout(() => { el!.style.display = 'none'; }, 4000);
@@ -1933,17 +1889,7 @@ function renderVersionStatus(): void {
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
-  host.innerHTML =
-    '<section class="auth-required" style="max-width:520px;margin:64px auto;text-align:center;' +
-    'background:var(--surface);color:var(--fg);border:1px solid var(--border);border-radius:var(--radius-lg);' +
-    'padding:40px 36px;box-shadow:0 8px 28px rgba(0,0,0,.12)">' +
-    '<h2 style="margin:0 0 12px;font-size:20px;color:var(--fg)">此页需要授权链接</h2>' +
-    '<p style="margin:0 0 24px;line-height:1.7;color:var(--muted);font-size:14px">' +
-    '你当前是只读访问，管理页（群角色 / Profiles / Bot 配置 / 团队 / Webhook）需要授权链接。' +
-    '运行 <code>botmux dashboard</code> 获取最新链接后即可管理。</p>' +
-    '<a href="#/" style="display:inline-block;padding:8px 22px;background:var(--accent-fill);' +
-    'color:var(--on-accent);border-radius:var(--radius-lg);text-decoration:none;font-size:14px">返回总览</a>' +
-    '</section>';
+  host.innerHTML = buildAuthRequiredPageHtml(t);
 }
 
 function consumeRevertDirectDeepLink(): void {
