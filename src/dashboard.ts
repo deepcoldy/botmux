@@ -429,10 +429,14 @@ import {
   buildSkillInstallAuditSummary,
   installLocalSkillCopiesAsync,
   installLocalSkillLinks,
+  MAX_SKILL_CONTENT_BYTES,
+  MAX_SKILL_CONTENT_REQUEST_BYTES,
+  readInstalledSkillContent,
   readSkillRegistry,
   recoverLocalSkillCopyTransactions,
   removeInstalledSkill,
   removeInstalledSkills,
+  saveInstalledSkillContent,
   sweepStoreTrash,
   updateInstalledSkillAsync,
 } from './services/skill-registry-store.js';
@@ -7562,6 +7566,78 @@ const server = createServer(async (req, res) => {
       const job = skillJobs.get(decodeURIComponent(mSkillJob[1]));
       if (!job) return jsonRes(res, 404, { ok: false, error: 'job_not_found' });
       return jsonRes(res, 200, { ok: true, job: publicSkillJob(job) });
+    }
+
+    let mSkillContent: RegExpMatchArray | null;
+    if ((req.method === 'GET' || req.method === 'PUT')
+      && (mSkillContent = url.pathname.match(/^\/api\/skills\/([^/]+)\/content$/))) {
+      let name: string;
+      try {
+        name = decodeURIComponent(mSkillContent[1]);
+      } catch {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_skill_name' });
+      }
+      if (req.method === 'GET') {
+        const result = readInstalledSkillContent(name);
+        if (!result.ok) {
+          const status = result.error === 'skill_not_installed'
+            || result.error === 'skill_root_missing'
+            || result.error === 'skill_entrypoint_missing'
+            ? 404
+            : result.error === 'skill_content_too_large'
+              ? 413
+              : result.error === 'skill_entrypoint_outside_root'
+                ? 403
+                : 400;
+          return jsonRes(res, status, result);
+        }
+        return jsonRes(res, 200, {
+          ...result,
+          skill: sanitizeSkillForDashboard(result.skill),
+        });
+      }
+
+      let parsed: unknown;
+      try {
+        // Envelope cap accounts for JSON escaping overhead above the decoded
+        // 256 KiB content limit (see MAX_SKILL_CONTENT_REQUEST_BYTES).
+        parsed = await readJsonBody(req, MAX_SKILL_CONTENT_REQUEST_BYTES);
+      } catch (err) {
+        if (err instanceof DashboardJsonBodyTooLargeError) {
+          return jsonRes(res, 413, { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES });
+        }
+        return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+      }
+      const body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+      const result = saveInstalledSkillContent(name, {
+        content: body.content,
+        expectedRevision: body.expectedRevision,
+      });
+      if (!result.ok) {
+        const status = result.error === 'skill_not_installed'
+          || result.error === 'skill_root_missing'
+          || result.error === 'skill_entrypoint_missing'
+          ? 404
+          : result.error === 'skill_content_conflict'
+            ? 409
+            : result.error === 'skill_content_too_large'
+              ? 413
+              : result.error === 'bundled_read_only'
+                || result.error === 'file_not_writable'
+                || result.error === 'skill_entrypoint_outside_root'
+                ? 403
+                : 400;
+        return jsonRes(res, status, {
+          ...result,
+          ...(result.skill ? { skill: sanitizeSkillForDashboard(result.skill) } : {}),
+        });
+      }
+      return jsonRes(res, 200, {
+        ...result,
+        skill: sanitizeSkillForDashboard(result.skill),
+      });
     }
 
     let mSkillUpdate: RegExpMatchArray | null;
