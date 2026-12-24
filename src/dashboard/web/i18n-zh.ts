@@ -5079,7 +5079,7 @@ export const zh = {
   'botDefaults.wecom.replyDeliveryHelp': '默认关闭：模型自己执行 botmux send，把进度和最终答复发到企业微信（本轮有流式卡片时写进卡片，没有时单独发一条），与飞书相同。开启后由网关把本轮最后的回答自动发回企业微信，模型直接作答即可。',
   'botDefaults.wecom.replyDeliveryNote': '开启后，模型直接回答即可，网关会自动把本轮最终回复发回企业微信；关闭后由模型自行调用发送命令回复。保存后对下一条消息即生效，无需重启连接。当前默认：{defaultMode}。',
   'botDefaults.replyDeliverySaveUnsupported': '当前 CLI 和沙盒组合无法从会话记录自动转发最终回复。请关闭「自动转发最终回复」，或改用支持该功能的 CLI 或沙盒模式后重试。',
-  'botDefaults.replyDeliveryUnsupported': '当前 CLI 或沙盒下读不到会话记录，无法开启自动转发最终回复；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、opencode、opencode2，scratch 沙盒下只支持 claude-code、atomcode、codex、traex、qodercli；oncall 下 hermes 因 state.db 未挂载到宿主而回落 send。',
+  'botDefaults.replyDeliveryUnsupported': '当前 CLI 或沙盒下读不到会话记录，无法开启自动转发最终回复；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、onlyloops、opencode、opencode2，scratch 沙盒下只支持 claude-code、atomcode、codex、traex、qodercli、onlyloops；oncall 下 hermes 因 state.db 未挂载到宿主而回落 send。',
   'botDefaults.senderTag': '发言人标签',
   'botDefaults.senderTagHideEmail': '隐藏邮箱信息',
   'botDefaults.senderTagHideEmailHelp': '默认关闭。开启后只省略 <sender> 的 email，保留姓名和 ID，不影响鉴权或 --mention-back。偏好独立保存，关闭再开启发言人标签也会保留。下一次新构造的输入生效；不清理已排队的输入、历史或正文中的邮箱。',

@@ -101,6 +101,7 @@ export interface OnlyLoopsAcpSessionOptions {
   forkFromSessionId?: string;
   model?: string;
   reasoningEffort?: string;
+  appendSystemPrompt?: string;
   mcpConfig?: string;
   mcpOAuthTokens?: string;
   mcpServers?: OnlyLoopsMcpServersInput;
@@ -598,6 +599,7 @@ class AcpConnection {
   setTitleSupported = false;
   setModelSupported = false;
   setConfigOptionSupported = false;
+  appendSystemPromptSupported = false;
   sessionId?: string;
   /** Latest native model selection, including an explicit `auto`. */
   observedModel?: string;
@@ -859,6 +861,8 @@ class AcpConnection {
 export class OnlyLoopsAcpSession {
   private readonly opts: OnlyLoopsAcpSessionOptions;
   private readonly mcpServers: OnlyLoopsAcpMcpServer[];
+  private readonly appendSystemPrompt?: string;
+  private needsInlineSystemPromptFallback = false;
   private nativeSessionId?: string;
   private pendingForkFromSessionId?: string;
   private desiredModel?: string;
@@ -874,6 +878,7 @@ export class OnlyLoopsAcpSession {
 
   constructor(opts: OnlyLoopsAcpSessionOptions) {
     this.opts = opts;
+    this.appendSystemPrompt = opts.appendSystemPrompt?.trim() || undefined;
     this.nativeSessionId = opts.nativeSessionId?.trim() || undefined;
     this.pendingForkFromSessionId = this.nativeSessionId ? undefined : opts.forkFromSessionId?.trim() || undefined;
     const rawModel = opts.model?.trim();
@@ -993,14 +998,26 @@ export class OnlyLoopsAcpSession {
       conn.setConfigOptionSupported = isObject(initialized.agentCapabilities)
         && isObject(initialized.agentCapabilities._meta)
         && initialized.agentCapabilities._meta.setConfigOption === true;
+      conn.appendSystemPromptSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities._meta)
+        && initialized.agentCapabilities._meta.appendSystemPrompt === true;
       if (!conn.steerSupported) conn.rejectBufferedSteers(turn);
 
       const forkSourceId = !this.nativeSessionId ? this.pendingForkFromSessionId : undefined;
       const method = forkSourceId ? 'session/fork' : this.nativeSessionId ? 'session/load' : 'session/new';
+      const sessionMeta = this.appendSystemPrompt && conn.appendSystemPromptSupported
+        ? { appendSystemPrompt: this.appendSystemPrompt }
+        : undefined;
+      if (this.appendSystemPrompt && !conn.appendSystemPromptSupported && method === 'session/new') {
+        this.needsInlineSystemPromptFallback = true;
+      } else if (conn.appendSystemPromptSupported) {
+        this.needsInlineSystemPromptFallback = false;
+      }
       const control = await conn.rpc(method, {
         cwd: this.opts.cwd,
         mcpServers: this.mcpServers,
         ...(forkSourceId ? { sessionId: forkSourceId } : this.nativeSessionId ? { sessionId: this.nativeSessionId } : {}),
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
       });
       const sessionId = forkSourceId
         ? (typeof control.sessionId === 'string' && control.sessionId !== forkSourceId ? control.sessionId : undefined)
@@ -1115,9 +1132,12 @@ export class OnlyLoopsAcpSession {
       callbacks.onSession?.(sid);
 
       turn.prompting = true;
+      const effectiveContent = this.needsInlineSystemPromptFallback && this.appendSystemPrompt
+        ? `${this.appendSystemPrompt}\n\n${content}`
+        : content;
       const promptPromise = conn.rpc('session/prompt', {
         sessionId: sid,
-        prompt: buildPromptBlocks(content, images, conn.imageSupported),
+        prompt: buildPromptBlocks(effectiveContent, images, conn.imageSupported),
       }, false);
       conn.flushBufferedSteers(turn);
 
@@ -1125,6 +1145,7 @@ export class OnlyLoopsAcpSession {
       if (result.stopReason !== 'end_turn') {
         throw new Error(`OnlyLoops ACP turn stopped: ${String(result.stopReason)}`);
       }
+      this.needsInlineSystemPromptFallback = false;
       const usage = extractOnlyLoopsUsage(result);
       return { content: turn.content, ...(usage ? { usage } : {}) };
     } catch (error) {
