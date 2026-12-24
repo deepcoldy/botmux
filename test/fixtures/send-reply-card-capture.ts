@@ -117,7 +117,10 @@ let providerFileUploadSequence = 0;
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
     const refusedPatch = method === 'PATCH' && Number(process.env.BOTMUX_TEST_REFUSE_PATCH_CODE);
+    const oversize = process.env.BOTMUX_TEST_CARD_SIZE_LIMIT === '1' && body.msg_type === 'interactive'
+      && Buffer.byteLength(String(body.content)) > 30_000;
     data = refusedPatch ? { code: refusedPatch, msg: 'patch refused by test' }
+      : oversize ? { code: 230025, msg: 'message content too long' }
       : { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
       ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
   } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {

@@ -18018,6 +18018,8 @@ async function cmdSend(
     || !!(originTurnId ?? currentTurnId)
     || crossChatFollowThread !== undefined;
   let unifiedReplyUsed = false;
+  /** The final is only visible as the reply card's Markdown attachment. */
+  let answerIsAttachment = false;
   let replyCardDeliveredTarget: ReturnType<typeof resolveSendTarget> | undefined;
 
   // Quote chain (普通群): the primary message replies to the turn's target so
@@ -19166,10 +19168,18 @@ async function cmdSend(
             const { isLarkCardContentRejectionForTextFallback } = await import('./im/lark/card-text-fallback.js');
             if (effectiveResponseKind !== 'final' || !replyRecord.messageId
               || getBot(appId).config.replyCardFinalAsNewMessageAfterMs === undefined
-              || !(error instanceof MessageUpdateExpiredError || isLarkCardContentRejectionForTextFallback(error))
-              || !(await replyStore.noteRejectedFinalDeliveredExternally(replyKey, targetChatId, { delivered: false, source: 'explicit' })).updated) throw error;
+              || !(error instanceof MessageUpdateExpiredError || isLarkCardContentRejectionForTextFallback(error))) throw error;
+            const released = await replyStore.noteRejectedFinalDeliveredExternally(replyKey, targetChatId,
+              { delivered: false, source: 'explicit', apart: true });
+            if (!released.updated) throw error;
             refusedByCard = true;
             replyCardDeliveredTarget = createdReplyTarget;
+            // Too big for a card: the attachment already carries the whole answer.
+            if (released.attachmentMessageId) {
+              answerIsAttachment = true;
+              feedbackBaseCard = undefined;
+              return released.attachmentMessageId;
+            }
             return dispatchPrimaryUnlocked(standaloneCard, 'interactive', undefined,
               completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid);
           }
@@ -19184,7 +19194,7 @@ async function cmdSend(
             undeliveredProgressHint = '进度已记录到本轮：执行过程由原生思考区展示，进度会随最终答复卡一并归档。中间进度继续按默认方式发送即可；完成后再用 botmux send --response-kind final 发送完整答复。';
           }
           return delivered.messageId ?? '';
-        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', !refusedByCard), legacyTurnRequestIdentity);
+        }, sentAtMs, () => primaryMarkerMetadata(text, answerIsAttachment ? 'non_patchable' : 'standard_reply_card', !refusedByCard), legacyTurnRequestIdentity);
         if (replyDelivery.replayed) {
           turnPrimaryReplayed = true;
           turnPrimaryReplayedSentAtMs ??= replyDelivery.sentAtMs;
@@ -19462,7 +19472,7 @@ async function cmdSend(
             sentAtMs,
             messageId,
             text,
-            (!customCard || customFinal) && !pureFileSend && !pureVideoSend
+            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && !answerIsAttachment
               ? 'standard_reply_card'
               : 'non_patchable',
             { attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) },

@@ -347,7 +347,7 @@ export class TurnReplyCardStore {
     if (afterMs === undefined) return false;
     const askedAtMs = [this.read(key), this.read({ ...key, dispatchAttempt: undefined })]
       .flatMap(record => record ? [record.createdAtMs] : []);
-    return askedAtMs.length > 0 && Date.now() - Math.min(...askedAtMs) >= afterMs;
+    return askedAtMs.length > 0 && Math.max(0, Date.now() - Math.min(...askedAtMs)) >= afterMs;
   }
 
   private write(key: TurnReplyCardKey, record: TurnReplyCardRecord): void {
@@ -465,8 +465,10 @@ export class TurnReplyCardStore {
   async noteRejectedFinalDeliveredExternally(
     key: TurnReplyCardKey,
     chatId: string,
-    options: { delivered?: boolean; /** Whose answer was refused. */ source?: 'explicit' | 'bridge' } = {},
-  ): Promise<{ updated: boolean; hadMessageId: boolean; terminal: boolean }> {
+    options: { delivered?: boolean; /** Whose answer was refused. */ source?: 'explicit' | 'bridge';
+      /** The caller sends this answer apart. An attachment already carrying it is handed
+       * over, so that no later answer of this turn is taken for the attached one. */ apart?: boolean } = {},
+  ): Promise<{ updated: boolean; hadMessageId: boolean; terminal: boolean; attachmentMessageId?: string }> {
     if (!this.read(key)) return { updated: false, hadMessageId: false, terminal: false };
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
@@ -483,6 +485,11 @@ export class TurnReplyCardStore {
       delete record.feedback;
       delete record.senderPluginId;
       delete record.pendingPatch;
+      const attachmentMessageId = options.apart ? record.overflowMessageId : undefined;
+      if (options.apart) {
+        record.answerApart = true;
+        delete record.overflowMessageId;
+      }
       const delivered = options.delivered !== false;
       if (delivered) record.externalFinal = true;
       const hadMessageId = !!record.messageId;
@@ -496,7 +503,7 @@ export class TurnReplyCardStore {
       }
       record.updatedAtMs = Date.now();
       this.write(key, record);
-      return { updated: true, hadMessageId, terminal: replyCardIsTerminal(record) };
+      return { updated: true, hadMessageId, terminal: replyCardIsTerminal(record), attachmentMessageId };
     }, { maxWaitMs: 8_000 });
   }
 

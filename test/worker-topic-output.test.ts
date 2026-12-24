@@ -1122,6 +1122,36 @@ describe('worker final-output topic transport', () => {
         expect(mocks.reply).toHaveBeenCalledOnce();
       }, 30_000);
 
+      it('leaves only the attachment when an oversize answer meets a card past its edit window', async () => {
+        await showCard(false);
+        configure();
+        mocks.upload.mockReset().mockResolvedValue({ file_key: 'file_answer' });
+        mocks.patch.mockResolvedValue({ code: 230031, msg: 'message is expired for update' });
+        expect(await new Promise(resolve => deliverFinalOutput(ds, {
+          type: 'final_output', turnId: turn, content: '长'.repeat(20_000), lastUuid: 'output-long',
+        }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target))).toEqual({ owned: true, messageId: 'om_sent' });
+        expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['file']);
+        expect(ds.turnTerminalCarriers!.get(turn)).toMatchObject({ messageId: 'om_sent', kind: 'non_patchable' });
+        expect(store().read(key())).toMatchObject({ externalFinal: true, externalFinalMessageId: 'om_sent' });
+        expect(store().read(key())?.overflowMessageId).toBeUndefined();
+      }, 30_000);
+
+      it('does not take an earlier answer\'s attachment for this one', async () => {
+        await showCard(false);
+        configure();
+        const path = join(store().directory, `${store().id(key())}.json`);
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), finalText: 'an earlier, longer answer', overflowMessageId: 'om_earlier_file' }));
+        mocks.patch.mockResolvedValue({ code: 230031, msg: 'message is expired for update' });
+        expect((await final(target)).messageId).toBe('om_sent');
+        expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['interactive']);
+      }, 30_000);
+
+      it('is not confused by a clock that moved back', async () => {
+        await showCard(true);
+        askedAgo(-60_000);
+        expect((await final(target)).messageId).toBe('om_sent');
+      });
+
       it('falls back to one plain-text message when the card content is refused', async () => {
         await showCard(false);
         configure();
@@ -1143,6 +1173,38 @@ describe('worker final-output topic transport', () => {
         askedAgo(0);
         expect(store().answerOverdue(retry, waitMs)).toBe(false);
       });
+    });
+
+    it('still explains a failure that follows an answer sent apart', async () => {
+      await showCard(true);
+      await final(target);
+      await update({ kind: 'terminal', phase: 'failed', notice: 'The model stopped unexpectedly' });
+      const elements = JSON.parse(store().read(key())!.lastCard!).body.elements as any[];
+      expect(elements.find(e => e.element_id === 'botmux_turn_progress_0')?.content).toContain('The model stopped unexpectedly');
+    });
+
+    it('reuses an answer sent apart after the option is removed', async () => {
+      await showCard(true);
+      expect((await final(target)).messageId).toBe('om_sent');
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified' });
+      ds.lastBridgeEmittedUuid = undefined;
+      expect(await final(target)).toEqual({ owned: true, messageId: 'om_sent' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      expect(store().read(key())?.finalCard).toBeUndefined();
+    });
+
+    it('does not send another message when it cannot tell which one carries the answer', async () => {
+      await showCard(true);
+      await store().noteExternalFinal(key(), ds.chatId, true);
+      const path = join(store().directory, `${store().id(key())}.json`);
+      const { messageId: _shown, ...record } = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...record, pendingCreate: { content: record.lastCard, atMs: Date.now() } }));
+      const ledger = vi.spyOn(TurnSendLedger.prototype, 'readFinalForAttempt').mockImplementation(() => { throw new Error('ledger unreadable'); });
+      try {
+        await final(target);
+        // Only the unconfirmed card itself is retried, under its original idempotency key.
+        expect(mocks.reply.mock.calls.map(call => call[0].data.uuid)).toEqual([`brc_${store().id(key())}`]);
+      } finally { ledger.mockRestore(); }
     });
 
     it('keeps a failure notice on the card', async () => {

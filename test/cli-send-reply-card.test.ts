@@ -623,10 +623,13 @@ describe('real CLI send into a running reply card', () => {
   it.each([
     { after: 3_600_000, refused: 230031 },
     { after: 3_600_000, refused: 230099 },
+    // Too big for a card: only its attachment goes out.
+    { after: 3_600_000, refused: 230031, answer: '长'.repeat(20_000) },
+    { after: 3_600_000, refused: 230099, answer: '长'.repeat(20_000) },
     // Not a verdict on this card: the send still fails, and may be retried.
     { after: 3_600_000, refused: 230002 },
     { after: undefined, refused: 230031 },
-  ])('sends the final apart when Feishu refuses its card update for good ($after/$refused)', async ({ after, refused }) => {
+  ])('sends the final apart when Feishu refuses its card update for good ($after/$refused)', async ({ after, refused, answer }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-final-refused-'));
     const dataDir = join(root, 'data');
     try {
@@ -645,32 +648,40 @@ describe('real CLI send into a running reply card', () => {
         beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
         render: record => buildTurnReplyCard(record, presentation),
       });
-      const send = () => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+      if (!answer) {
+        // An attachment left by an earlier, different answer of this turn is not this one.
+        writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify({
+          ...store.read(key), finalText: 'an earlier, longer answer', overflowMessageId: 'om_earlier_file' }));
+      }
+      const send = (text = 'The answer') => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', text], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
-          BOTMUX_TEST_REFUSE_PATCH_CODE: String(refused) },
+          BOTMUX_TEST_REFUSE_PATCH_CODE: String(refused), BOTMUX_TEST_DISTINCT_MESSAGE_IDS: '1', BOTMUX_TEST_CARD_SIZE_LIMIT: '1' },
         timeout: 60_000,
       });
       const messages = (result: Awaited<ReturnType<typeof send>>) => String(result.stdout).split('\n')
-        .filter(line => line.startsWith('CAPTURE_REPLY=')).map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)).method);
-      const result = await send();
+        .filter(line => line.startsWith('CAPTURE_REPLY=')).map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)))
+        .map(({ method, body }) => body.msg_type ? `${method} ${body.msg_type}` : method);
+      const result = await send(answer);
       if (after === undefined || refused === 230002) {
         expect(result.status).toBe(1);
-        expect(messages(result)).not.toContain('POST');
+        expect(messages(result)).toEqual(['PATCH']);
         return;
       }
       expect(result.status, String(result.stderr)).toBe(0);
-      expect(messages(result)).toEqual(['PATCH', 'POST']);
+      expect(messages(result)).toEqual(answer ? ['POST file', 'PATCH'] : ['PATCH', 'POST interactive']);
+      if (answer) expect(String(result.stdout)).toContain('"messageId":"om_sent_1"');
       const record = store.read(key)!;
+      expect(record.overflowMessageId).toBeUndefined();
       expect(record).toMatchObject({ messageId: 'om_shown', externalFinal: true });
       expect(record.finalCard).toBeUndefined();
       // The same send again reuses the message that went out.
-      const again = await send();
+      const again = await send(answer);
       expect(again.status, String(again.stderr)).toBe(0);
       expect(messages(again)).toEqual([]);
     } finally { rmSync(root, { recursive: true, force: true }); }
-  }, 150_000);
+  }, 200_000);
 
   it('sends a Claude answer card with only the steps of its own turn', async () => {
     const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));

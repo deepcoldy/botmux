@@ -49695,12 +49695,12 @@ function deliverFinalOutput(
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
             ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
       const { replyCardFinalAsNewMessageAfterMs } = getBot(ds.larkAppId).config;
-      const answerMayGoApart = replyCardFinalAsNewMessageAfterMs !== undefined
-        && !managedReceiver && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
+      const answerOnReplyCard = !managedReceiver && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
         && replyCardModeFor(ds, msg.turnId) !== 'legacy';
       let answerApart = false;
       let answeredMessageId: string | undefined;
-      if (answerMayGoApart) {
+      // Without the option this only recognises an answer sent apart before it was removed.
+      if (answerOnReplyCard && (replyCardFinalAsNewMessageAfterMs !== undefined || !durableDelivery)) {
         try {
           const store = new TurnReplyCardStore(config.session.dataDir);
           const key = replyCardKey(ds, msg.turnId, msg.dispatchAttempt);
@@ -49721,7 +49721,9 @@ function deliverFinalOutput(
             answeredMessageId = priorMessageId;
           } else answerApart = replyCardAnswerGoesApart(overdue, record, cardJson);
         } catch (error) {
-          // The answer may be out already; if not, the card update below reports this itself.
+          // The answer may be out already: do not risk a second message. If it is not,
+          // the card update below delivers it or reports this itself.
+          answerApart = false;
           logger.warn(`[${t}] reply-card record: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -49831,12 +49833,15 @@ function deliverFinalOutput(
                 ...(resultBinding ? { onPublication: publication => { finalPublication = publication; } } : {}) })
               .catch(async error => {
                 // A card past Feishu's edit window refuses every later PATCH: send the answer apart.
-                if (!answerMayGoApart || !(error instanceof MessageUpdateExpiredError)) throw error;
+                if (!answerOnReplyCard || replyCardFinalAsNewMessageAfterMs === undefined || !(error instanceof MessageUpdateExpiredError)) throw error;
                 const released = await new TurnReplyCardStore(config.session.dataDir)
-                  .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: false });
+                  .noteRejectedFinalDeliveredExternally(replyCardKey(ds, msg.turnId, msg.dispatchAttempt), ds.chatId, { delivered: false, apart: true });
                 if (!released.updated) throw error;
                 finalPublication = undefined;
                 answerApart = true;
+                // Too big for a card: the attachment already carries the whole answer.
+                answeredMessageId = released.attachmentMessageId;
+                if (answeredMessageId) sendReplyFile = true;
                 return undefined;
               })
             : undefined;

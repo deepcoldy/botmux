@@ -1330,6 +1330,21 @@ describe('one reply card per turn', () => {
     }
   });
 
+  it('hands a refused answer\'s attachment over, so a later answer repeating earlier progress is not taken for it', async () => {
+    let refuse = true;
+    const refusing = { ...io, sendOverflow: async () => 'om_attachment', patch: async () => { if (refuse) throw new Error('refused'); } };
+    await store.update(key, { kind: 'progress', text: 'short' }, { ...refusing, patch: async () => {} });
+    const long = '长'.repeat(20_000);
+    const card = (text: string) => JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: text }] } });
+    await expect(store.update(key, { kind: 'final', text: long, card: card(long), source: 'explicit' }, refusing)).rejects.toThrow('refused');
+    expect(await store.noteRejectedFinalDeliveredExternally(key, input.chatId, { delivered: false, source: 'explicit', apart: true }))
+      .toMatchObject({ updated: true, attachmentMessageId: 'om_attachment' });
+    refuse = false;
+    await store.update(key, { kind: 'final', text: 'short', card: card('short'), source: 'explicit' }, refusing);
+    expect(store.read(key)).toMatchObject({ finalDelivered: true, finalText: 'short' });
+    expect(store.read(key)?.overflowMessageId).toBeUndefined();
+  });
+
   it('does not set a refresh flag when externalFinal is marked before the terminal settles', async () => {
     await store.update(key, { kind: 'start' }, io);
     await store.noteExternalFinal(key, input.chatId);
