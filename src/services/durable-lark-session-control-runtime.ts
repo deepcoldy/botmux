@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
+import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualForRow } from '../core/legacy-tmates.js';
 import type { DaemonSession } from '../core/types.js';
 import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
 import {
-  busyCloseCancelRequested,
   closeBusyAlreadyConfirmed,
   type SessionCloseBusyState,
 } from '../core/session-close-busy.js';
+import { busyCloseRefreshToast } from '../im/lark/close-busy-confirm.js';
 import type { Session } from '../types.js';
 import {
   DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
@@ -19,6 +20,7 @@ import {
 } from './durable-coordination.js';
 import {
   durableLarkOutboxMessage,
+  isDiscardedLarkOutboxReceipt,
   parseDurableLarkOutboxRecord,
   type DurableLarkOutboxFallbackTarget,
 } from './durable-lark-outbox.js';
@@ -66,6 +68,7 @@ const TERMINAL_RESUME_REFUSALS = new Set([
   'anchor_occupied',
   'resume_start_failed',
   'workspace_retired',
+  'legacy_tmates_retirement',
   'deferred_unmaterialized',
   'adopt_unsupported',
   'not_found',
@@ -96,6 +99,11 @@ const PRESENTATION_CONTROL_MAX_ATTEMPTS = 8;
  */
 export const AMBIGUOUS_CLOSE_SETTLEMENT_HORIZON_MS = 5 * 60_000;
 
+// Leave headroom inside Lark's synchronous card callback budget. A timeout only
+// keeps the pre-existing pending-card ACK; the durable card update continues.
+const BUSY_CLOSE_TOAST_ACK_WAIT_MS = 1_000;
+const BUSY_CLOSE_TOAST_POLL_MS = 20;
+
 export interface DurableLarkSessionControlRuntimeOptions {
   larkAppId: string;
   privateCard: boolean;
@@ -125,7 +133,9 @@ export interface DurableLarkSessionControlRuntimeOptions {
   /** Process-level proof that the admitted provider worker is still usable. */
   isResumeReady?(session: DaemonSession): boolean;
   buildClosedCard(session: DaemonSession | Session): string | Promise<string>;
-  buildActiveCard(session: DaemonSession): string;
+  /** Render the live status card. A guarded close supplies its exact busy
+   *  snapshot so even non-visible queued work gets native confirmation. */
+  buildActiveCard(session: DaemonSession, closeBusy?: SessionCloseBusyState): string;
   /** Hold the bot-turn mutation lease while re-reading the CURRENT session and
    *  invoking the supplied effect. The effect contains BOTH the close effect
    *  fence and closeSession, so no admission can cross the final busy check.
@@ -134,11 +144,11 @@ export interface DurableLarkSessionControlRuntimeOptions {
     sessionId: string,
     effect: () => Promise<void>,
   ): Promise<SessionCloseBusyState | undefined>;
-  /** Render the second step on the SAME canonical card so its confirm/cancel
-   *  callbacks pass the ordinary durable lifecycle authority fence. */
-  buildBusyCloseCard?(session: Session, busy: SessionCloseBusyState, rootId: string): string;
   buildPendingCard?(action: 'close' | 'resume', session: Session): string;
   closeResidualText(residual: { reason?: string; taskId?: string }): string;
+  /** Route legacy retirement through its single delivery/ack owner instead of
+   * also enqueueing an unacked generic durable-control notice. */
+  reconcileLegacyTMatesRetirement?(sessionId: string): void;
   closeRefusedText(error: string, taskId?: string): string;
   resumeRefusedText(error: string, activeSessionId?: string, sessionId?: string): string;
   resumeReadinessPollMs?: number;
@@ -154,6 +164,9 @@ export interface DurableLarkSessionControlRuntime {
   ownedPartitionKeys(): string[];
   authorizeBeforeAck(data: unknown): Promise<boolean>;
   pendingCardBeforeAck(data: unknown): Promise<Record<string, unknown> | undefined>;
+  /** Wait briefly for a busy close result so the original callback can return
+   *  a real Lark toast. The card itself remains owned by the durable outbox. */
+  busyCloseToastBeforeAck(operationId: string, waitMs?: number): Promise<string | undefined>;
   resolve: DurableSessionControlDispatchOptions['resolve'];
 }
 
@@ -431,6 +444,54 @@ export function createDurableLarkSessionControlRuntime(
     return card;
   };
 
+  const busyCloseToastBeforeAck = async (
+    operationId: string,
+    waitMs: number = BUSY_CLOSE_TOAST_ACK_WAIT_MS,
+  ): Promise<string | undefined> => {
+    const budget = Math.max(0, Math.min(BUSY_CLOSE_TOAST_ACK_WAIT_MS, waitMs));
+    if (budget <= 0) return undefined;
+    const deadline = Date.now() + budget;
+    const readTimeout = Symbol('busy-close-read-timeout');
+    const boundedRead = async <T>(read: () => Promise<T>): Promise<T | typeof readTimeout> => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return readTimeout;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          read(),
+          new Promise<typeof readTimeout>(resolve => {
+            timer = setTimeout(() => resolve(readTimeout), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const cardOutboxMessageId = `control_update_${createHash('sha256').update(operationId, 'utf8').digest('hex')}`;
+    for (;;) {
+      const operation = await boundedRead(() => options.store.readControlOperation(operationId));
+      if (operation === readTimeout) return undefined;
+      const operationResult = record(operation?.result);
+      if (operation?.state === 'completed') {
+        if (operationResult?.busyConfirmationRequired !== true
+            || typeof operationResult.busyCloseToast !== 'string') return undefined;
+        // A terminal row is not proof of a visible PATCH: deterministic
+        // refusals settle as discarded, and abandoned rows have no Lark receipt.
+        const cardOutbox = await boundedRead(() => options.store.readOutbox(cardOutboxMessageId));
+        if (cardOutbox === readTimeout) return undefined;
+        const receipt = record(cardOutbox?.receipt);
+        if (cardOutbox?.state === 'delivered'
+            && receipt?.provider === 'lark'
+            && !isDiscardedLarkOutboxReceipt(receipt)) return operationResult.busyCloseToast;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return undefined;
+      await new Promise<void>(resolve => {
+        setTimeout(resolve, Math.min(BUSY_CLOSE_TOAST_POLL_MS, remaining));
+      });
+    }
+  };
+
   const resolve: DurableSessionControlDispatchOptions['resolve'] = async (control, context) => {
     const source = control.source ?? 'lark-card';
     const trustedHost = source === 'trusted-host';
@@ -672,6 +733,11 @@ export function createDurableLarkSessionControlRuntime(
     // restore the Resume button together with the canonical closed commit.
     let resumeRollbackCard: string | undefined;
 
+    const hasReconciledLegacyTMatesRetirement = (): boolean => {
+      if (!options.reconcileLegacyTMatesRetirement) return false;
+      const current = options.getPersistedSession(control.sessionId) ?? session;
+      return legacyTMatesResidualForRow(current) !== undefined;
+    };
     const result = (
       status: 'closed' | 'active',
       cardJson?: string,
@@ -687,6 +753,7 @@ export function createDurableLarkSessionControlRuntime(
       ...(source === 'lark-command' && control.action === 'close' && status === 'closed'
         && !options.privateCard && session.chatType !== 'p2p' && session.scope !== 'chat'
         && control.rootId === session.rootMessageId && control.rootId.startsWith('om_')
+        && !hasReconciledLegacyTMatesRetirement()
         ? { noticeText: t('card.status.session_closed', undefined, localeForBot(options.larkAppId)) }
         : {}),
       ...extra,
@@ -833,20 +900,22 @@ export function createDurableLarkSessionControlRuntime(
           if (signal.aborted) {
             return { kind: 'not_applied', error: 'control claim aborted before effect' };
           }
-          if (control.action === 'close' && source === 'lark-card' && busyCloseCancelRequested(value)) {
+          // Never reinterpret cancellation on an already-sent historical card
+          // as a close after the session becomes idle. No new card emits this.
+          if (control.action === 'close' && source === 'lark-card' && value?.busy_close_cancel === '1') {
             const current = options.findActiveSession(control.sessionId);
             if (current) {
               return {
                 kind: 'completed',
                 result: result('active', options.buildActiveCard(current), {
                   applied: false,
-                  busyCloseCancelled: true,
+                  legacyBusyCloseCancelled: true,
                 }),
               };
             }
             const already = observed();
             if (already) return { kind: 'completed', result: already.result };
-            return { kind: 'not_applied', error: 'busy-close cancellation target left this replica' };
+            return { kind: 'not_applied', error: 'legacy busy-close cancellation target left this replica' };
           }
           await ensureLifecycleCards();
           if (signal.aborted) return { kind: 'not_applied', error: 'control claim aborted before effect' };
@@ -940,6 +1009,14 @@ export function createDurableLarkSessionControlRuntime(
                 const residual = closed.outcome === 'closed_with_residual'
                   ? closed.residual
                   : undefined;
+                const legacyTMatesRetirement = residual?.reason === LEGACY_TMATES_RESIDUAL_REASON
+                  && options.reconcileLegacyTMatesRetirement !== undefined;
+                if (legacyTMatesRetirement) {
+                  // The legacy pump owns delivery + versioned acknowledgement.
+                  // Enqueueing the same warning as generic durable noticeText would
+                  // create a second, unacked delivery owner and replay it at boot.
+                  options.reconcileLegacyTMatesRetirement!(control.sessionId);
+                }
                 return {
                   kind: 'completed' as const,
                   result: result(
@@ -950,7 +1027,9 @@ export function createDurableLarkSessionControlRuntime(
                       ...(residual
                         ? {
                             residual: residual as DurableJson,
-                            noticeText: options.closeResidualText(residual),
+                            ...(!legacyTMatesRetirement
+                              ? { noticeText: options.closeResidualText(residual) }
+                              : {}),
                           }
                         : {}),
                     },
@@ -979,14 +1058,18 @@ export function createDurableLarkSessionControlRuntime(
                 outcome = await performClose();
               });
               if (busy) {
-                if (!options.buildBusyCloseCard) {
-                  throw new Error('busy-close confirmation card builder is unavailable');
+                const current = options.findActiveSession(control.sessionId);
+                if (!current) {
+                  const after = observed();
+                  if (after) return { kind: 'completed' as const, result: after.result };
+                  return { kind: 'not_applied' as const, error: 'busy close target left this replica' };
                 }
                 return {
                   kind: 'completed',
-                  result: result('active', options.buildBusyCloseCard(session, busy, control.rootId), {
+                  result: result('active', options.buildActiveCard(current, busy), {
                     applied: false,
                     busyConfirmationRequired: true,
+                    busyCloseToast: busyCloseRefreshToast(busy, localeForBot(options.larkAppId)),
                   }),
                 };
               }
@@ -1200,7 +1283,8 @@ export function createDurableLarkSessionControlRuntime(
                   || (parsed.applied !== false
                     && parsed.displayMode !== 'hidden' && parsed.displayMode !== 'screenshot')))
               || (parsed.cardJson !== undefined && typeof parsed.cardJson !== 'string')
-              || (parsed.noticeText !== undefined && typeof parsed.noticeText !== 'string')) {
+              || (parsed.noticeText !== undefined && typeof parsed.noticeText !== 'string')
+              || (parsed.busyCloseToast !== undefined && typeof parsed.busyCloseToast !== 'string')) {
             throw new Error('durable lifecycle control result is invalid');
           }
           // A bounded close refusal (`status:'active', applied:false`, e.g. the
@@ -1469,6 +1553,7 @@ export function createDurableLarkSessionControlRuntime(
     ownedPartitionKeys,
     authorizeBeforeAck,
     pendingCardBeforeAck,
+    busyCloseToastBeforeAck,
     resolve,
   };
 }

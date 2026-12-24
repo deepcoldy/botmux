@@ -72,6 +72,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `seed` | Seed (Claude Code fork) | `seed` | local process | ✅ |
 | `relay` | Relay (new release of Seed) | `relay` | local process | ✅ |
 | `dsh` | DeepSeek Harness (see [below](#deepseek-harness-dsh)) | `dsh` | local process (SDK JSON-RPC) | ✅ |
+| `dsh-web` | DeepSeek Harness Web (see [below](#deepseek-harness-web-dsh-web)) | DSH Web Host | Official API Gateway (shared session) | ✅ |
 | `mir` | Mir CLI (local mircli, see [below](#mir-cli-and-the-mcp-bridge)) | `mircli` | local process | |
 | `mira` | Mira App | none | API / remote | |
 | `riff` | riff | none | cloud agent (API) | |
@@ -433,6 +434,12 @@ To add community plugins or switch model providers, edit that profile's `cordis.
 - If the first process exits before submitting its first prompt, a retry can start the conversation under its original derived ID. Botmux requires a local marker proving no prompt was attempted and an exact SDK “not found” response. Existing histories that are missing, corrupt, or occupied, and SDKs that lack recovery support, fail explicitly. Older histories with unrecorded random IDs need a new Topic. Keep the native records for reference.
 - For the full-screen TUI instead of the runner: keep `cliId: "dsh"` and set `dshRuntime: "tui"` (also switchable in the Dashboard). It then launches the `dsh-tui` command; the model comes from the TUI's own config and `/model`, and the TUI's state lives in `~/.dsh-tui`.
 - When the model calls `ask_user_question`, a Lark question card pops up. In TUI mode Lark is tried first, and questions a card can't represent fall back to the native TUI. To turn the bridge off, set `BOTMUX_DSH_ASK_BRIDGE=0` and restart the session.
+
+### DeepSeek Harness Web (dsh-web)
+
+Select **DeepSeek Harness Web** (`cliId: "dsh-web"`) to connect BotMux and the browser to the same DSH Web Host. **Take over terminal** opens the current session in the native DSH Web UI, where you can continue the conversation. Lark replies follow the turns submitted by BotMux.
+
+Set `BOTMUX_DSH_WEB_URL` and `BOTMUX_DSH_WEB_TOKEN_FILE` for the BotMux daemon. BotMux submits prompts and follows events through the official DSH Gateway. Install the [navigation plugin](https://github.com/deepcoldy/botmux/tree/master/examples/dsh-web) for the takeover link and sign in to DSH Web. The Host supplies the model, tools, and credentials and must be able to access the session working directory. BotMux worker file sandboxing and read isolation are unavailable with this runtime.
 
 ### Mir CLI and the MCP Bridge
 

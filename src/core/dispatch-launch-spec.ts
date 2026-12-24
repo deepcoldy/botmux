@@ -36,12 +36,21 @@ export async function resolveDispatchLaunchSpec(input: {
   const requestedEffort = effort as CodexReasoningEffort | undefined;
   // Pi applies the bot default when a conversation starts, without freezing
   // that default as part of the dispatch receipt.
-  const effectiveEffort = requestedEffort ?? (input.target.cliId === 'pi' ? undefined : input.target.reasoningEffort);
+  let effectiveEffort = requestedEffort ?? (input.target.cliId === 'pi' ? undefined : input.target.reasoningEffort);
   // The target's own saved pair passed config load; judge it by the same keep-rule.
   const inheritedPair = !requestedEffort && effectiveModel === input.target.model?.trim();
   if (effectiveEffort && input.target.cliId !== 'traex'
       && !cliLaunchAcceptsReasoningEffort(input.target.cliId, effectiveModel, effectiveEffort, inheritedPair)) {
-    return { ok: false, error: `模型 ${effectiveModel} 不支持 reasoning effort ${effectiveEffort}。` };
+    // An *inherited* Antigravity level is reconciled at launch: tier/orchestrator
+    // ids encode the tier in the model id and the static table refutes out-of-table
+    // levels, so omit the inherited value for this override instead of rejecting
+    // the model choice. An explicitly requested incompatible effort still fails
+    // closed below.
+    if (!requestedEffort && input.target.cliId === 'antigravity') {
+      effectiveEffort = undefined;
+    } else {
+      return { ok: false, error: `模型 ${effectiveModel} 不支持 reasoning effort ${effectiveEffort}。` };
+    }
   }
   return {
     ok: true,

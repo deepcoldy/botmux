@@ -174,6 +174,73 @@ afterAll(() => {
   rmSync(tempRoot, { recursive: true, force: true });
 });
 
+describe('unified secretary daemon delivery', () => {
+  it('opens one private worker for an owner group, DM and native topic, preserving their turn addresses', async () => {
+    const { daemon, registry, types } = modules;
+    const { enableBinding } = await import('../src/secretary-v2/bindings.js');
+    const { secretaryInput, SecretaryRequests } = await import('../src/secretary-v2/unified.js');
+    const { secretaryInboundFor, resolveSecretaryTurnToken, __resetSecretaryV2HostCachesForTest } = await import('../src/secretary-v2/host.js');
+    const { createSecretaryV2Deps, secretaryFactsForLiveTurn } = await import('../src/secretary-v2/daemon-wiring.js');
+    const { resolveTurnScope } = await import('../src/secretary-v2/permissions.js');
+    const { config } = await import('../src/config.js');
+    const appId = 'cli_unified_secretary';
+    const binding = enableBinding(config.session.dataDir, { secretaryAppId: appId, ownerOpenId: 'ou_owner',
+      ownerUnionId: 'on_owner', dmChatId: 'oc_secretary_private' });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner'], defaultWorkingDir: tempDir('secretary-cold-start') });
+    const send = vi.fn();
+    mocks.forkWorker.mockImplementation((session: any) => { session.worker = { killed: false, send }; });
+    const turns = [];
+    const requests = new SecretaryRequests(config.session.dataDir, binding);
+    for (const [chatId, messageId] of [['oc_group_a', 'om_first'], [binding.dmChatId, 'om_private'], ['oc_group_b', 'om_followup']]) {
+      const chatType = chatId === binding.dmChatId ? 'p2p' : 'group';
+      const topic = messageId === 'om_followup';
+      const turn = secretaryInput(binding, {
+        sender: { sender_type: 'user', sender_id: { open_id: binding.ownerOpenId, union_id: binding.ownerUnionId } },
+        message: { chat_id: chatId, chat_type: chatType, message_id: messageId, message_type: 'text',
+          content: JSON.stringify({ text: `进度 ${messageId}` }), create_time: String(Date.now()),
+          ...(topic ? { thread_id: 'omt_group_b', root_id: 'om_root_b' } : {}) },
+      }, { chatId, messageId, chatType, scope: topic ? 'thread' : 'chat', anchor: topic ? 'om_root_b' : chatId, larkAppId: appId }, true)!;
+      if (turn.group) requests.open(turn.origin);
+      await daemon.__testOnly_handleThreadReply(turn.projected, turn.target);
+      expect(turn.target.ingressAdmission?.admitted).toBe(true);
+      turns.push(turn);
+    }
+    const session = daemon.__testOnly_activeSessions.get(types.sessionKey(binding.dmChatId, appId))!;
+    expect(daemon.__testOnly_activeSessions.size).toBe(1);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(session.chatType).toBe('p2p');
+    __resetSecretaryV2HostCachesForTest();
+    const scopes = [];
+    for (const turn of turns) {
+      expect(session.session.turnReplyContexts?.[turn.target.messageId]?.target).toEqual({ mode: 'plain', chatId: binding.dmChatId });
+      const turnId = turn.target.messageId;
+      const record = secretaryInboundFor(appId, turnId)!;
+      expect(record.chatId).toBe(turn.origin.chatId);
+      expect(record.topicId).toBe(turn.origin.topicId);
+      if (turn.group) {
+        expect(requests.matchesSource(turnId, record)).toBe(true);
+        expect(requests.matchesSource(turnId, { ...record, chatId: binding.dmChatId })).toBe(false);
+        expect(requests.matchesSource(turnId, { ...record, topicId: 'om_wrong' })).toBe(false);
+      }
+      const facts = secretaryFactsForLiveTurn({ larkAppId: appId, sessionId: session.session.sessionId,
+        chatId: session.chatId, workerGeneration: 1, rootDmChatId: binding.dmChatId, origin: { turnId },
+        crossChatFollowedChatId: id => requests.matchesSource(id, record) ? record.chatId : undefined });
+      const resolved = await resolveSecretaryTurnToken({ ...createSecretaryV2Deps(appId, config.session.dataDir),
+        isBotInChat: async () => true, isUserInChat: async () => true, canOperate: () => true,
+        topicRoot: async () => ({ chatId: 'oc_group_b', threadId: 'omt_group_b' }) }, facts!);
+      expect(resolved, turnId).not.toBeNull();
+      scopes.push(resolveTurnScope(resolved!.token, binding.dmChatId));
+    }
+    expect(scopes).toEqual(['group_main', 'root_dm', 'exact_topic']);
+    const messages = send.mock.calls.map(call => call[0]).filter(message => message.type === 'message');
+    expect(messages.map(message => message.turnId)).toEqual(turns.slice(1).map(turn => turn.target.messageId));
+    expect(messages[1].content).toContain('om_root_b');
+    expect(messages[1].content).not.toContain('进度 om_private');
+    expect(messages.every(message => message.queueAfterActiveTurn)).toBe(true);
+  });
+});
+
 describe('handleBotAdded — 默认入群任务', () => {
   it.each(['http_async_fixture', 'http_wait_fixture', 'headless_hl_fixture'])('keeps %s replies withheld even with a scheduled recipient route', async chatId => {
     const { daemon, registry, types } = modules;

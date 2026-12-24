@@ -24,6 +24,20 @@ export function isDashboardRouteCurrent(state: DashboardRouteState, seq: number)
   return seq === state.seq;
 }
 
+/** Retry only the module/load phase once. Renderers and stale route sequences
+ * are never retried; the caller retains its existing stale-chunk/error policy. */
+export async function loadDashboardRouteWithRetry<T>(
+  load: () => T | Promise<T>,
+  isCurrent: () => boolean = () => true,
+): Promise<T> {
+  try {
+    return await load();
+  } catch (error) {
+    if (!isCurrent()) throw error;
+    return load();
+  }
+}
+
 export async function loadAndRenderDashboardRoute(
   state: DashboardRouteState,
   seq: number,
@@ -31,7 +45,10 @@ export async function loadAndRenderDashboardRoute(
   load: () => DashboardRouteLoadResult,
   options: { rerenderOnUiChange?: boolean } = {},
 ): Promise<boolean> {
-  const render = await load();
+  const render = await loadDashboardRouteWithRetry(
+    load,
+    () => isDashboardRouteCurrent(state, seq),
+  );
   if (!isDashboardRouteCurrent(state, seq)) return false;
   const dispose = render(root);
   if (!isDashboardRouteCurrent(state, seq)) {

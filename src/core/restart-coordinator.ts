@@ -13,8 +13,9 @@ import type { ControlOperation } from '../services/session-contract.js';
  *  - `dashboard`       — dashboard restart button (operator).
  *  - `cwd_move`        — role-switch working-directory move (respawn in new cwd).
  *  - `account_rotation` — automatic Antigravity account rotation after quota limit.
+ *  - `eligibility_recovery` — automatic Antigravity single-session restart after sticky Eligibility Check failure.
  */
-export type RestartSource = 'slash' | 'card' | 'cli_crash' | 'dashboard' | 'cwd_move' | 'account_rotation';
+export type RestartSource = 'slash' | 'card' | 'cli_crash' | 'dashboard' | 'cwd_move' | 'account_rotation' | 'eligibility_recovery';
 export type RestartTerminalStatus = 'succeeded' | 'failed' | 'timed_out';
 /**
  * `cancelled`: the attempt was dropped without a result because the session's

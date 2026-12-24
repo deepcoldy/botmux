@@ -7,6 +7,8 @@
  * documented in one place.
  */
 
+import { isReservedPerBotEnvKey, LEGACY_TMATES_PROFILE_ENV_KEY } from '../../core/per-bot-env.js';
+
 /**
  * USER-CONFIGURABLE mojo settings — the `bots[].mojo` block in bots.json,
  * `/config set mojo` and the dashboard.
@@ -456,6 +458,9 @@ export function buildEffectiveMojoConfig(
     // IS a genuine two-source merge — `mojo.env` has no top-level equivalent.
     if (generic.env || merged.env) {
         merged.env = { ...(generic.env ?? {}), ...(merged.env ?? {}) };
+        // Backend env is raw user configuration and merges above the normalized
+        // per-bot layer; apply the removed-profile fence to the effective result.
+        delete merged.env[LEGACY_TMATES_PROFILE_ENV_KEY];
     }
 
     if (generic.resumeCliSessionId !== undefined) {
@@ -929,13 +934,10 @@ function httpUrl(v: unknown): string | undefined {
 }
 
 /**
- * Same reserved-key rule the top-level `env` uses. Imported rather than
- * duplicated: per-bot-env.ts is itself a dependency-free leaf, so this keeps
- * mojo-types cheap for the many tests that pull it in.
+ * Same reserved-key rule the top-level `env` uses. `per-bot-env.ts` is itself a
+ * dependency-free leaf, so this keeps mojo-types cheap for the many tests that
+ * pull it in.
  */
-import { isReservedPerBotEnvKey } from '../../core/per-bot-env.js';
-
-/** Same rule the top-level `env` uses — see per-bot-env.ts. */
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function stringMap(v: unknown): string | undefined {

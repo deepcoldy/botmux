@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path';
 import { stat } from 'node:fs/promises';
 import { config } from '../src/config.js';
 import { getBot } from '../src/bot-registry.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, sweepInterruptedReplyCards, settleTurnReplyCardTerminal } from '../src/core/turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, repaintAnsweredReplyCard, sweepInterruptedReplyCards, settleTurnReplyCardTerminal } from '../src/core/turn-reply-card.js';
 import { updateMessage } from '../src/im/lark/client.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -231,6 +231,51 @@ describe('reply-card recovery under partial writes and overlapping writers', () 
   const patchesAfter=patches;
   await sweepInterruptedReplyCards(key.larkAppId);
   expect(patches).toBe(patchesAfter);
+ });
+ it('corrects a settled card as soon as its late answer is reported, without waiting for a restart',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await store.update(key,{kind:'terminal',phase:'completed',silent:true,durationMs:123},io);
+  expect(store.read(key)!.lastCard).toContain('silent_superseded');
+  const before=patches;
+  // Nothing was marked: an unproven report must not make the card look answered.
+  await drain(repaintAnsweredReplyCard(ds,{turnId:key.turnId},()=>true));
+  expect(patches).toBe(before);
+  expect(await store.noteExternalFinal(key,input.chatId)).toBe(true);
+  await drain(repaintAnsweredReplyCard(ds,{turnId:key.turnId},()=>true));
+  expect(patches).toBe(before+1);
+  expect(remote).not.toContain('silent_superseded');
+  expect(store.read(key)).toMatchObject({phase:'completed',durationMs:123,externalFinal:true,messageId:'om_existing'});
+  expect(store.read(key)?.publishPending).toBeUndefined();
+  // A repeated report has nothing left to publish.
+  await drain(repaintAnsweredReplyCard(ds,{turnId:key.turnId},()=>true));
+  expect(patches).toBe(before+1);
+ });
+ it('an unpublished terminal without any answer is not turned into an answered card',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  io.patch=async()=>{throw Error('PATCH unavailable')};
+  await expect(store.update(key,{kind:'terminal',phase:'completed',silent:true},io)).rejects.toThrow('PATCH unavailable');
+  expect(store.read(key)?.publishPending).toBe(true);
+  await drain(repaintAnsweredReplyCard(ds,{turnId:key.turnId},()=>true));
+  expect(store.read(key)?.externalFinal).toBeUndefined();
+  expect(patches).toBe(0);
+ });
+ it('a late answer leaves a stopped turn stopped and a running turn alone',async()=>{
+  const ds:any={larkAppId:key.larkAppId,chatId:input.chatId,chatType:'group',rootMessageId:input.rootId,
+    session:{sessionId:key.sessionId,status:'active',rootMessageId:input.rootId}};
+  await store.noteExternalFinal(key,input.chatId);
+  const before=patches;
+  await drain(repaintAnsweredReplyCard(ds,{turnId:key.turnId},()=>true));
+  expect(patches).toBe(before);
+  expect(store.read(key)?.phase).toBe('working');
+  const stopped={...key,turnId:'om_stopped'};
+  await store.prepare(stopped,input); await store.update(stopped,{kind:'start'},io);
+  await store.update(stopped,{kind:'terminal',phase:'cancelled'},io);
+  await store.noteExternalFinal(stopped,input.chatId);
+  await drain(repaintAnsweredReplyCard(ds,{turnId:stopped.turnId},()=>true));
+  expect(store.read(stopped)?.phase).toBe('cancelled');
+  expect(store.read(stopped)?.publishPending).toBeUndefined();
  });
  it('masks a content-audit-rejected recovery PATCH instead of leaving the card unsettled',async()=>{
   // The final (with an email) is already in the card; the terminal PATCH is left

@@ -490,6 +490,8 @@ Details in [File sandbox](/en/sandbox).
 | `codexAuthSync` | Codex login policy: `shared` (default) uses the global login; `isolated` always uses this bot's own `CODEX_HOME` and never reads or copies global credentials |
 | `triggerUserAuth` | Off by default. When on, tools such as `lark-cli` in the session run with the authorization of the person who sent the message; people who haven't authorized get an authorization link |
 | `larkToolBinding` | On by default: `lark-cli` in the session uses the current bot's app identity, and `--as user` / `--profile` can switch. `false` injects no bot credentials at all |
+| `docCommentEditPolicy` | Who can trigger direct document edits by mentioning the bot in a Feishu document comment: `owner` (default), `allowed-users`, `doc-editors` (verifies Feishu edit permission, fail-closed), or `always`. Takes effect immediately |
+| `docCommentNotifyOwner` | On by default: DM the bot owner whenever someone else mentions the bot in a document comment (refuses if the DM fails). Set `false` to skip owner notifications and reply directly. Takes effect immediately |
 
 > The ZMX backend can't enforce the file sandbox; sandboxed combinations are refused at startup. See [ZMX backend](/en/zmx).
 
@@ -629,11 +631,13 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
 | `replyFooterConsole` | on | Platform console entry in the footer; appears only with remote access on, a bound central platform, and the brand signature shown. Turning it off does not affect remote terminal access |
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
-| `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
+| `replyFooterUsage` | on | Usage in the footer; shows with `usageDisplay: "footer"` (or alongside `costDisplay` / `replyFooterTokens` / `replyFooterTemplate`) |
+| `replyFooterTokens` | off | Show session-cumulative token usage (`Total ↑… ↓…`) and cache hit rate (`Cache hit …%`) in reply footers; independent of `usageDisplay` without leaking context or quota metrics, still governed by `replyFooterEnabled` / `replyFooterUsage` |
+| `replyFooterTemplate` | unset (default layout) | Custom reply footer template (≤256 chars) supporting `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{inputTokens}`, `{outputTokens}`, `{cacheHit}`, `{cacheHitPct}`, `{context}`, `{quota}`, `{credits}`, `{extension}`, `{waiting}`, `{duration}`, `{timing}`, `{usage}`, `{session}`, `{brand}`, `{console}`, and `{extra}` (from `botmux send --footer-extra`); empty segments and empty brackets collapse automatically, and recipients always stay last |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterSession` | off | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
-| `replyFooterCompact` | off | Compact footer: shorter branding and durations, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
+| `replyFooterCompact` | off | Compact footer: shorter branding, durations and reasoning effort (medium → med, minimal → min), waits use the ⏳ symbol, the session name or short session ID (with `replyFooterSession` on) comes first, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |
 
 - Turning the master switch off doesn't clear the individual settings; turning it back on restores them. If every part is off or empty, the footer and divider are left out entirely.

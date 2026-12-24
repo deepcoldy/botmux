@@ -103,7 +103,7 @@ describe('direct platform authorization card', () => {
       ds, openId: 'ou_alice', turnId: TURN, requestId: 'cr_direct', autoContinue: true,
     });
 
-    await registration.completeCard();
+    await registration.completeCard('submitted');
     expect(update).not.toHaveBeenCalled(); // legacy ephemeral cards cannot PATCH
     const completed = JSON.parse(ephemeral.mock.calls[1]![3] as string);
     expect(completed.header.template).toBe('green');
@@ -119,7 +119,7 @@ describe('direct platform authorization card', () => {
     expect(directMessage).toHaveBeenCalledOnce();
     expect(ephemeral).not.toHaveBeenCalled();
     expect(directMessage.mock.calls[0]![3]).toBe('interactive');
-    await registration.completeCard();
+    await registration.completeCard('submitted');
     expect(update).toHaveBeenCalledOnce();
     expect(update.mock.calls[0]![1]).toBe('om_private');
     expect(JSON.parse(update.mock.calls[0]![2] as string).header.template).toBe('green');
@@ -130,6 +130,9 @@ describe('direct platform authorization card', () => {
     const card = JSON.parse(ephemeral.mock.calls[0]![3] as string);
     expect(JSON.stringify(card)).toContain('任务已创建');
     expect(registration.autoContinue).toBe(false);
+    await registration.completeCard('manual');
+    expect(JSON.parse(ephemeral.mock.calls[1]![3] as string).elements[0].text.content)
+      .toBe(t('card.platform_authorization.done_schedule'));
   });
 
   it('returns no callback for hosted Bots, preserving their existing card route', () => {
@@ -372,7 +375,7 @@ describe('direct platform authorization card', () => {
     const deliver = delivery({ boundLarkOnDemand: true });
     const lark = { ...request, tools: ['lark-cli'] as const };
     await deliver(lark);
-    await registration.completeCard();
+    await registration.completeCard('submitted');
     continuation.register.mockReturnValueOnce(false);
     await deliver({ ...lark, requestId: 'cr_rejected' });
     const beforeDone = ephemeral.mock.calls[1][4].beforeWrite;
@@ -382,6 +385,152 @@ describe('direct platform authorization card', () => {
     bumpCliAuthEpoch('on_sender');
     expect(beforeDone).toThrow();
     expect(beforeRejected).toThrow();
+  });
+
+  for (const chatType of ['p2p', 'group'] as const) {
+    it(`keeps the attended result when a manual duplicate writes first in ${chatType}`, async () => {
+      ds.chatType = chatType;
+      const { controller, continueAfter, getStatus } = realContinuation();
+      vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+      vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+      let release!: (id: string) => void;
+      const pending = new Promise<string>(resolve => { release = resolve; });
+      if (chatType === 'p2p') directMessage.mockReturnValueOnce(pending);
+      else ephemeral.mockReturnValueOnce(pending);
+      const options = { continuation: controller, getStatus };
+      const attended = delivery(options)(request);
+      await delivery({ ...options, continuationTurnId: undefined })(request);
+      release('om_attended');
+      await attended;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(continueAfter).toHaveBeenCalledOnce();
+      const card = chatType === 'p2p' ? update.mock.calls[0][2] : ephemeral.mock.calls[2][3];
+      expect(JSON.parse(card as string).elements[0].text.content).toBe(t('card.platform_authorization.done_body'));
+    });
+
+    it.each(['session_changed', 'wait_superseded', 'dispatch_unknown', 'submitted'])(
+      `reflects %s in the ${chatType} completion card only after dispatch`, async outcome => {
+        ds.chatType = chatType;
+        const { controller, continueAfter, getStatus } = realContinuation();
+        vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+        vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+        let settle!: (value: string) => void;
+        continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+        const completions = () => chatType === 'p2p'
+          ? update.mock.calls.map(call => call[2])
+          : ephemeral.mock.calls.slice(1).map(call => call[3]);
+
+        await delivery({ continuation: controller, getStatus })(request);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(continueAfter).toHaveBeenCalledOnce();
+        expect(completions()).toHaveLength(0);
+        settle(outcome);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(completions()).toHaveLength(1);
+        const body = JSON.parse(completions()[0] as string).elements[0].text.content;
+        expect(body).toBe(t(outcome === 'submitted'
+          ? 'card.platform_authorization.done_body' : 'card.platform_authorization.done_unconfirmed'));
+        expect(controller.size()).toBe(0);
+      },
+    );
+  }
+
+  it('does not write the stale completion PATCH after human intervention during p2p dispatch', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    ds.lastHumanMessageAt = 103_000;
+    settle('wait_superseded');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(update).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('keeps the check-first wording when the p2p completion PATCH fails for an uncertain result', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    update.mockRejectedValueOnce(new Error('card withdrawn'));
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('dispatch_unknown');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fallback = directMessage.mock.calls.find(call => call[3] === 'text');
+    expect(fallback).toBeTruthy();
+    expect(fallback![2]).toBe(t('card.platform_authorization.done_unconfirmed'));
+  });
+
+  it('re-checks human/turn identity in the completion write fence for uncertain results', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('dispatch_unknown');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fence = update.mock.calls[0]![3].beforeWrite as () => void;
+    expect(() => fence()).not.toThrow();
+    // A human turn lands after the controller's liveness check but before write.
+    ds.lastHumanMessageAt = 103_000;
+    expect(() => fence()).toThrow();
+  });
+
+  it('keeps the weaker fence for a confirmed submitted completion despite later human input', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('submitted');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fence = update.mock.calls[0]![3].beforeWrite as () => void;
+    ds.lastHumanMessageAt = 103_000;
+    expect(() => fence()).not.toThrow();
+  });
+
+  it('applies the strict fence to the p2p PATCH-failure text fallback too', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    update.mockRejectedValueOnce(new Error('card withdrawn'));
+    let settle!: (value: string) => void;
+    continueAfter.mockReturnValueOnce(new Promise<string>(resolve => { settle = resolve; }));
+
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    settle('dispatch_unknown');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fallback = directMessage.mock.calls.find(call => call[3] === 'text');
+    expect(fallback).toBeTruthy();
+    const fence = fallback![6].beforeWrite as () => void;
+    expect(() => fence()).not.toThrow();
+    ds.lastCliInputTurnId = 'om_a_new_turn';
+    expect(() => fence()).toThrow();
   });
 
   it('disabling triggerUserAuth while waiting revokes the authorization wait', async () => {

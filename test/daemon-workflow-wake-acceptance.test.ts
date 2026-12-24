@@ -43,6 +43,8 @@ function harness() {
     setActiveInteractiveTurn: () => {},
     confirmNativeGroupContextInput: () => {},
     getBot: () => ({ config: { cliId: 'claude-code' } }),
+    // 秘书进度旁路与 workflow wake 无关，切片回调新增调用后打桩。
+    noteSecretaryProgress: () => {},
   };
   const ds = { larkAppId: 'app_main', chatId: 'oc_main', session: { sessionId: 'sess-main', workerGeneration: 2, cliSessionId: 'native-1' } };
   return {

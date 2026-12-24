@@ -3,13 +3,52 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const hostMocks = vi.hoisted(() => ({
+  sendMessage: undefined as undefined | ((...args: any[]) => any),
+  replyMessage: undefined as undefined | ((...args: any[]) => any),
+  tempDataDir: undefined as string | undefined,
+}));
+
+// Bun supports hoisted file-level mocks but not per-case doMock/doUnmock. These
+// delegates retain the original per-case replacement boundary: each case arms
+// only the function it expects, and the shared afterEach disarms it again.
+vi.mock('../src/im/lark/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/im/lark/client.js')>();
+  return {
+    ...actual,
+    sendMessage: ((...args: any[]) => hostMocks.sendMessage!(...args)) as typeof actual.sendMessage,
+    replyMessage: ((...args: any[]) => hostMocks.replyMessage!(...args)) as typeof actual.replyMessage,
+  };
+});
+vi.mock('../src/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/config.js')>();
+  return {
+    ...actual,
+    config: {
+      ...actual.config,
+      session: {
+        ...actual.config.session,
+        get dataDir() {
+          return hostMocks.tempDataDir ?? actual.config.session.dataDir;
+        },
+      },
+    },
+  };
+});
+vi.mock('../src/utils/logger.js', () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+afterEach(() => {
+  hostMocks.sendMessage = undefined;
+  hostMocks.replyMessage = undefined;
+  hostMocks.tempDataDir = undefined;
+  vi.resetModules();
+});
+
 // ─── feishu-send + feishu-reply: canonicalInput shape ──────────────────────
 
 describe('feishuSendExecutor.canonicalInput', () => {
-  afterEach(() => {
-    vi.doUnmock('../src/im/lark/client.js');
-    vi.resetModules();
-  });
 
   it('covers receive_id + msg_type + content + larkAppId (spike §1.5)', async () => {
     const { feishuSendExecutor } = await import(
@@ -67,10 +106,7 @@ describe('feishuSendExecutor.canonicalInput', () => {
   it('invoke forwards the runtime idempotencyKey to sendMessage uuid', async () => {
     vi.resetModules();
     const sendMessage = vi.fn(async () => 'om_sent_1');
-    vi.doMock('../src/im/lark/client.js', () => ({
-      sendMessage,
-      MessageWithdrawnError: class MessageWithdrawnError extends Error {},
-    }));
+    hostMocks.sendMessage = sendMessage;
     const { feishuSendExecutor } = await import(
       '../src/workflows/hostExecutors/feishu-send.js'
     );
@@ -94,10 +130,7 @@ describe('feishuSendExecutor.canonicalInput', () => {
   it('reconciler idempotentSubmit reuses the same Feishu uuid', async () => {
     vi.resetModules();
     const sendMessage = vi.fn(async () => 'om_replayed');
-    vi.doMock('../src/im/lark/client.js', () => ({
-      sendMessage,
-      MessageWithdrawnError: class MessageWithdrawnError extends Error {},
-    }));
+    hostMocks.sendMessage = sendMessage;
     const { feishuSendReconciler } = await import(
       '../src/workflows/hostExecutors/feishu-send.js'
     );
@@ -124,10 +157,7 @@ describe('feishuSendExecutor.canonicalInput', () => {
       const err = Object.assign(new Error('rate limited'), { response: { status: 429 } });
       throw err;
     });
-    vi.doMock('../src/im/lark/client.js', () => ({
-      sendMessage,
-      MessageWithdrawnError: class MessageWithdrawnError extends Error {},
-    }));
+    hostMocks.sendMessage = sendMessage;
     const { feishuSendReconciler } = await import(
       '../src/workflows/hostExecutors/feishu-send.js'
     );
@@ -162,10 +192,6 @@ describe('default hostExecutor registry', () => {
 });
 
 describe('feishuReplyExecutor.canonicalInput', () => {
-  afterEach(() => {
-    vi.doUnmock('../src/im/lark/client.js');
-    vi.resetModules();
-  });
 
   it('pins root_message_id (spike test 3c: parent ignored by Feishu uuid)', async () => {
     const { feishuReplyExecutor } = await import(
@@ -234,11 +260,8 @@ describe('feishuReplyExecutor.canonicalInput', () => {
   it('invoke forwards the runtime idempotencyKey to replyMessage uuid', async () => {
     vi.resetModules();
     const replyMessage = vi.fn(async () => 'om_reply_1');
-    vi.doMock('../src/im/lark/client.js', () => ({
-      sendMessage: vi.fn(),
-      replyMessage,
-      MessageWithdrawnError: class MessageWithdrawnError extends Error {},
-    }));
+    hostMocks.sendMessage = vi.fn();
+    hostMocks.replyMessage = replyMessage;
     const { feishuReplyExecutor } = await import(
       '../src/workflows/hostExecutors/feishu-reply.js'
     );
@@ -271,11 +294,8 @@ describe('feishuReplyExecutor.canonicalInput', () => {
     vi.resetModules();
     const replyMessage = vi.fn(async () => 'om_replied');
     const sendMessage = vi.fn(async () => 'om_sent');
-    vi.doMock('../src/im/lark/client.js', () => ({
-      sendMessage,
-      replyMessage,
-      MessageWithdrawnError: class MessageWithdrawnError extends Error {},
-    }));
+    hostMocks.sendMessage = sendMessage;
+    hostMocks.replyMessage = replyMessage;
     const { feishuImReconciler } = await import(
       '../src/workflows/hostExecutors/feishu-im.js'
     );
@@ -309,11 +329,8 @@ describe('feishuReplyExecutor.canonicalInput', () => {
     vi.resetModules();
     const replyMessage = vi.fn(async () => 'om_replied');
     const sendMessage = vi.fn(async () => 'om_sent');
-    vi.doMock('../src/im/lark/client.js', () => ({
-      sendMessage,
-      replyMessage,
-      MessageWithdrawnError: class MessageWithdrawnError extends Error {},
-    }));
+    hostMocks.sendMessage = sendMessage;
+    hostMocks.replyMessage = replyMessage;
     const { feishuImReconciler } = await import(
       '../src/workflows/hostExecutors/feishu-im.js'
     );
@@ -358,18 +375,7 @@ describe('botmuxScheduleExecutor invoke()', () => {
     // We need to mock config + logger BEFORE importing botmux-schedule
     // because it transitively imports schedule-store.
     vi.resetModules();
-    vi.doMock('../src/config.js', () => ({
-      config: {
-        session: {
-          get dataDir() {
-            return tempDataDir;
-          },
-        },
-      },
-    }));
-    vi.doMock('../src/utils/logger.js', () => ({
-      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    }));
+    hostMocks.tempDataDir = tempDataDir;
 
     const { botmuxScheduleExecutor } = await import(
       '../src/workflows/hostExecutors/botmux-schedule.js'
@@ -398,12 +404,7 @@ describe('botmuxScheduleExecutor invoke()', () => {
 
   it('re-invoke with same input idempotent (returns same taskId)', async () => {
     vi.resetModules();
-    vi.doMock('../src/config.js', () => ({
-      config: { session: { get dataDir() { return tempDataDir; } } },
-    }));
-    vi.doMock('../src/utils/logger.js', () => ({
-      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    }));
+    hostMocks.tempDataDir = tempDataDir;
 
     const { botmuxScheduleExecutor } = await import(
       '../src/workflows/hostExecutors/botmux-schedule.js'
@@ -428,12 +429,7 @@ describe('botmuxScheduleExecutor invoke()', () => {
 
   it('classifies IdempotencyConflictError as fatal/IdempotencyConflict', async () => {
     vi.resetModules();
-    vi.doMock('../src/config.js', () => ({
-      config: { session: { get dataDir() { return tempDataDir; } } },
-    }));
-    vi.doMock('../src/utils/logger.js', () => ({
-      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    }));
+    hostMocks.tempDataDir = tempDataDir;
     const { botmuxScheduleExecutor } = await import(
       '../src/workflows/hostExecutors/botmux-schedule.js'
     );
@@ -452,12 +448,7 @@ describe('botmuxScheduleExecutor invoke()', () => {
 
   it('reconciler readOnlyLookup returns task externalRefs by idempotency key', async () => {
     vi.resetModules();
-    vi.doMock('../src/config.js', () => ({
-      config: { session: { get dataDir() { return tempDataDir; } } },
-    }));
-    vi.doMock('../src/utils/logger.js', () => ({
-      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    }));
+    hostMocks.tempDataDir = tempDataDir;
 
     const { botmuxScheduleExecutor, botmuxScheduleReconciler } = await import(
       '../src/workflows/hostExecutors/botmux-schedule.js'
@@ -497,12 +488,7 @@ describe('botmuxScheduleExecutor invoke()', () => {
 
   it('freezes relative time once, rejects non-runnable shapes, and detects stale approval', async () => {
     vi.resetModules();
-    vi.doMock('../src/config.js', () => ({
-      config: { session: { get dataDir() { return tempDataDir; } } },
-    }));
-    vi.doMock('../src/utils/logger.js', () => ({
-      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-    }));
+    hostMocks.tempDataDir = tempDataDir;
     const { botmuxScheduleExecutor, parseScheduleInput } = await import(
       '../src/workflows/hostExecutors/botmux-schedule.js'
     );

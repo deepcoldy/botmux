@@ -67,6 +67,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  clearLegacyTMatesRetirementNotice: vi.fn(),
   updateSession: vi.fn(),
   createSession: vi.fn(),
   getSession: vi.fn(),
@@ -187,12 +188,12 @@ import { handleCardAction, runAutoWorktreeCommit, type CardHandlerDeps } from '.
 import { forkWorker, killWorker, teardownAuthoritativePersistentBackingBeforeClose, deliverEphemeralOrReply, deliverWriteLinkCard, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, freezeSessionSandboxDecision } from '../src/core/worker-pool.js';
 import { buildNewTopicCliInput, getAvailableBots, getSessionWorkingDir } from '../src/core/session-manager.js';
 import { getBot } from '../src/bot-registry.js';
-import { createSession, closeSession, updateSession } from '../src/services/session-store.js';
+import { createSession, closeSession, updateSession, clearLegacyTMatesRetirementNotice } from '../src/services/session-store.js';
 import { createRepoWorktree, pushWorktreeBranch, removeRepoWorktree, restoreDeletedWorktree } from '../src/services/git-worktree.js';
 import { maybeCreateDefaultWorktree, AutoWorktreeFailClosedError } from '../src/services/default-worktree.js';
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { applyConfigField } from '../src/services/bot-config-store.js';
-import { deleteMessage } from '../src/im/lark/client.js';
+import { deleteMessage, sendUserMessage } from '../src/im/lark/client.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { sessionKey } from '../src/core/types.js';
@@ -405,6 +406,28 @@ describe('repo select card — plain switch', () => {
     expect(said).toContain('未创建新会话');
     expect(said).not.toContain('undefined');
     expect(said).not.toMatch(/远端会话.*未.*取消/);
+  });
+
+  it('acks a legacy repo-switch warning through owner DM when the topic reply is suppressed', async () => {
+    const ds = makeDs({ pendingRepo: false, workingDir: '/repos/alpha', worker: null });
+    ds.session.ownerOpenId = 'ou_session_owner';
+    const { deps, sessionReply } = makeDeps(ds);
+    sessionReply.mockResolvedValue('');
+    vi.mocked(sendUserMessage).mockResolvedValue('om_owner_dm');
+    vi.mocked(closeWorkerPoolSession).mockResolvedValueOnce({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+      alreadyClosed: false,
+      known: true,
+    } as never);
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
+
+    expect(createSession).not.toHaveBeenCalled();
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(sendUserMessage).toHaveBeenCalledWith(APP_ID, 'ou_session_owner', expect.any(String), 'text');
+    expect(clearLegacyTMatesRetirementNotice).toHaveBeenCalledWith(ds.session.sessionId, { remoteTaskIds: ['123456'] });
   });
 
   it('rejects a callback from any card id other than the currently published picker', async () => {
@@ -3048,7 +3071,9 @@ describe('repo select card — working-directory recovery', () => {
 
       await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
 
-      expect(repliedText(sessionReply)).toContain('待提交');
+      expect(repliedText(sessionReply)).toContain('排队中的待办消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
       expect(killWorker).not.toHaveBeenCalled();
       expect(ds.pendingRepo).toBe(false);
@@ -3061,20 +3086,73 @@ describe('repo select card — working-directory recovery', () => {
 
       await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
 
-      expect(repliedText(sessionReply)).toContain('待提交');
+      expect(repliedText(sessionReply)).toContain('排队中的待办消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
     });
 
-    it('an ordinary repo card (not the recovery card) keeps the old refusal', async () => {
+    it('an ordinary repo card (not the recovery card) keeps the owner-specific refusal', async () => {
       const ds = makeRefusedOpeningDs();
       ds.workingDirRecovery = undefined;
       const { deps, sessionReply } = makeDeps(ds);
 
       await handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
 
-      expect(repliedText(sessionReply)).toContain('待提交');
+      expect(repliedText(sessionReply)).toContain('仓库选择');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.pendingRepo).toBe(false);
+    });
+
+    it('reports the post-gate blocking owner when a card repo switch loses the mutation gate race', async () => {
+      const ds = makeDs({
+        pendingRepo: false,
+        workingDir: '/repos/alpha',
+        repoCardMessageId: 'om_card',
+      });
+      const { deps, sessionReply } = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      const holder = withBotTurnMutation(APP_ID, async () => {
+        await gateHeld;
+        ds.session.principalLaneQueuedTurns = [{ turnId: 'om_raced_turn' } as any];
+      });
+
+      const pending = handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
+      await Promise.resolve();
+      releaseGate();
+      await Promise.all([holder, pending]);
+
+      expect(repliedText(sessionReply)).toContain('排队中的消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.workingDir).toBe('/repos/alpha');
+    });
+
+    it('reports the post-gate blocking owner when a recovery card move loses the mutation gate race', async () => {
+      const ds = makeRecoveryDs();
+      const { deps, sessionReply } = makeDeps(ds);
+      let releaseGate!: () => void;
+      const gateHeld = new Promise<void>(resolve => { releaseGate = resolve; });
+      const holder = withBotTurnMutation(APP_ID, async () => {
+        await gateHeld;
+        ds.session.principalLaneQueuedTurns = [{ turnId: 'om_recovery_raced' } as any];
+      });
+
+      const pending = handleCardAction(makeSelectEvent('repo_switch', '/repos/beta'), deps, APP_ID);
+      await Promise.resolve();
+      releaseGate();
+      await Promise.all([holder, pending]);
+
+      expect(repliedText(sessionReply)).toContain('排队中的消息');
+      expect(repliedText(sessionReply)).toContain('暂不能切换仓库');
+      expect(repliedText(sessionReply)).not.toContain('Codex App');
+      expect(killWorker).not.toHaveBeenCalled();
+      expect(ds.workingDir).toBe(GONE);
+      expect(ds.workingDirRecovery?.path).toBe(GONE);
     });
   });
 

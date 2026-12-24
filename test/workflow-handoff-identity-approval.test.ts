@@ -34,6 +34,7 @@ import {
   globalConfigPath,
   mergeGlobalConfig,
   readGlobalConfig,
+  updateGlobalConfigBlock,
   workflowHandoffIdentityEnabled,
 } from '../src/global-config.js';
 import { applySettingsWrite, type SettingsWriteApplierDeps } from '../src/dashboard/settings-write-applier.js';
@@ -314,7 +315,7 @@ describe('Dashboard switch workflow.handoffIdentity', () => {
     dirs.push(home);
     vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(home, 'config.json'));
   });
-  const deps = () => ({ readGlobalConfig, mergeGlobalConfig, resolveDashboardSettings: () => ({}) as any }) as unknown as SettingsWriteApplierDeps;
+  const deps = () => ({ readGlobalConfig, mergeGlobalConfig, updateGlobalConfigBlock, resolveDashboardSettings: () => ({}) as any }) as unknown as SettingsWriteApplierDeps;
   const onDisk = () => (existsSync(globalConfigPath()) ? JSON.parse(readFileSync(globalConfigPath(), 'utf-8')) : {});
 
   it('defaults off; only true is stored, off removes the key; siblings are untouched', async () => {

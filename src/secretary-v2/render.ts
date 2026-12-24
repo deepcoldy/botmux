@@ -17,7 +17,7 @@ const MAX_ARCHIVED_CHILD_SUMMARIES = 10;
 
 // Every host delimiter, opening or closing, with any spacing/case/attributes.
 // An unterminated head (`<secretary_rules` …) is neutralized too.
-const SECRETARY_TAG = /<\s*\/?\s*(secretary_(?:board|data|rules))(?![\w-])(?:[^<>]{0,64}>)?/gi;
+const SECRETARY_TAG = /<\s*\/?\s*(secretary_(?:board|data|rules|inbox))(?![\w-])(?:[^<>]{0,64}>)?/gi;
 const LINE_BREAKS = /[\r\n\v\f\u0085\u2028\u2029]+/g;
 
 /** Neutralize host delimiter tags so untrusted text cannot open/close a block. */

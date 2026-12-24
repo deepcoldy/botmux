@@ -33,7 +33,7 @@ import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import * as store from '../src/services/session-store.js';
 import {
-  forkWorker, forkAdoptWorker, initWorkerPool, setActiveSessionsRegistry,
+  forkWorker, forkAdoptWorker, initWorkerPool, setActiveSessionsRegistry, sendWorkerInput,
   drainExecutionCapacityQueue, resumeExecutionCapacityQueue,
   __testOnly_executionCapacityRuntimeMetadata,
 } from '../src/core/worker-pool.js';
@@ -207,6 +207,36 @@ describe('native caller permission at the real SQL and native init boundary', ()
 });
 
 describe('continuation recovery at the real native init boundary', () => {
+  it.each([false, true])('preserves receive-only policy at cold native init (persisted wait %s)', async queued => {
+    const ds = make('receive-only-cold-input', false);
+    ds.session.cliId = 'codex-app';
+    store.updateSession(ds.session);
+    ds.session.executionCapacity = { phase: 'idle', initiator: ds.session.creatorOpenId!, pendingInputs: 0 };
+    if (queued) {
+      expect(forkWorker(make('capacity-holder', false), 'hold slot', 'om_holder')).toBe(true);
+      await microtasks();
+    }
+
+    expect(sendWorkerInput(ds, 'queued root', 'om_receive_only', { codexAppReceiveSteer: true })).toBe(true);
+    if (queued) {
+      expect(snapshot(ds).pending[0].inputOptions?.codexAppReceiveSteer).toBe(true);
+      store.init(APP);
+      attachPool();
+      expect(__testOnly_executionCapacityRuntimeMetadata().waiterOptionIds).toEqual([]);
+      resumeExecutionCapacityQueue();
+      getBot(APP).config.executionConcurrency = { enabled: true, totalPerBot: 2, defaultPerInitiator: 2, maxWaitMs: 600000 };
+      drainExecutionCapacityQueue();
+    }
+    await microtasks();
+    const worker = ds.worker as ExternalWorker | null;
+    expect(worker).not.toBeNull();
+    worker!.emit('message', { type: 'worker_ipc_ready' });
+    await microtasks();
+    const init = worker!.messages.find(message => message.type === 'init');
+    expect(init).toMatchObject({ type: 'init', turnId: 'om_receive_only', codexAppReceiveSteer: true });
+    expect(init.codexAppSteerable).toBeUndefined();
+  });
+
   it('passes the current source-turn registry to the successor worker', async () => {
     const ds = make('continuation-restore', false);
     beginReplyTargetTurn(ds, undefined, 'om_continuation_source', '2026-12-15T00:00:00.000Z', {

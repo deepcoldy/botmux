@@ -18,6 +18,7 @@ import { loadJson, type LoadFailure } from './load-failure.js';
 import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
 import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
 import { hasManualSessionTitle } from '../../core/session-title-content.js';
+import { legacyTMatesResidualClause } from '../../core/legacy-tmates.js';
 
 export { sessionDisplayTitle };
 
@@ -56,6 +57,7 @@ export function sessionSupportReason(row: Record<string, any>, translate: typeof
 
 export function resumeErrorMessage(reason: unknown, translate: typeof t = t): string {
   if (reason === 'workspace_retired') return translate('sessions.resumeWorkspaceRetired');
+  if (reason === 'legacy_tmates_retirement') return legacyTMatesResidualClause();
   return `${translate('sessions.resumeFailed')}: ${reason}`;
 }
 
@@ -373,7 +375,7 @@ export interface SessionRowFilters {
 export function filterSessionRows<T extends Record<string, any>>(
   rows: readonly T[],
   filters: SessionRowFilters,
-  options: { keepClosed: boolean },
+  options: { keepClosed: boolean; contentMatches?: { has(sessionId: string): boolean } },
 ): T[] {
   const q = filters.q.trim().toLowerCase();
   const scope = resolveSessionScope(filters.scope, options.keepClosed);
@@ -387,7 +389,7 @@ export function filterSessionRows<T extends Record<string, any>>(
     else if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
     if (filters.bot && providerBotKey(s) !== filters.bot) return false;
     if (filters.chat && String(s.chatId ?? '') !== filters.chat) return false;
-    if (q && !sessionSearchText(s).includes(q)) return false;
+    if (q && !sessionSearchText(s).includes(q) && !options.contentMatches?.has(String(s.sessionId))) return false;
     return true;
   });
 }
@@ -450,20 +452,26 @@ export function lockActionLabel(s: any): string {
 
 // Mint + open the writable web terminal for `s`. The tab is opened synchronously
 // inside the click gesture so popup blockers do not reject the delayed URL.
-export async function openWriteLink(s: any, btn?: HTMLButtonElement): Promise<void> {
+export function openWriteLink(s: any, btn?: HTMLButtonElement): Promise<void> {
+  return openSessionWebLink(() => fetch(`/api/sessions/${encodeURIComponent(s.sessionId)}/write-link?target=preferred`), btn);
+}
+
+export async function openSessionWebLink(request: () => Promise<Response>, btn?: HTMLButtonElement): Promise<void> {
   const tab = window.open('about:blank', '_blank');
   if (tab) tab.opener = null;
   if (btn) btn.disabled = true;
   try {
-    const r = await fetch(`/api/sessions/${encodeURIComponent(s.sessionId)}/write-link`);
+    const r = await request();
     const body = await r.json().catch(() => ({}));
     if (!r.ok || body?.ok === false || !body?.url) {
       tab?.close();
       if (r.status !== 401) toast(`${t('sessions.writeLinkFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
       return;
     }
-    if (tab) tab.location.href = body.url;
-    else window.open(body.url, '_blank', 'noopener');
+    const url = new URL(body.url, window.location.href);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('invalid session link');
+    if (tab) tab.location.href = url.href;
+    else window.open(url.href, '_blank', 'noopener');
   } catch (e) {
     tab?.close();
     toast(`${t('sessions.writeLinkFail')}: ${e}`, { kind: 'error' });

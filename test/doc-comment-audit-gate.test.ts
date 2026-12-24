@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * 审计硬门的行为测试。
@@ -16,6 +16,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   sendUserMessage: vi.fn(),
   getOwnerOpenId: vi.fn(),
+  getBot: vi.fn(),
   rollback: vi.fn(),
 }));
 
@@ -27,6 +28,7 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
 vi.mock('../src/bot-registry.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getOwnerOpenId: mocks.getOwnerOpenId,
+  getBot: mocks.getBot,
 }));
 
 vi.mock('../src/utils/logger.js', () => ({
@@ -46,12 +48,16 @@ describe('passesDocCommentAuditGate', () => {
     kind?: 'reply' | 'dropped-signal',
   ) => Promise<boolean>;
 
-  beforeEach(async () => {
-    mocks.sendUserMessage.mockReset().mockResolvedValue(undefined);
-    mocks.getOwnerOpenId.mockReset().mockReturnValue(OWNER);
-    mocks.rollback.mockReset();
+  beforeAll(async () => {
     ({ __testOnly_passesDocCommentAuditGate: gate } =
       await import('../src/im/lark/event-dispatcher.js'));
+  }, 60_000);
+
+  beforeEach(() => {
+    mocks.sendUserMessage.mockReset().mockResolvedValue(undefined);
+    mocks.getOwnerOpenId.mockReset().mockReturnValue(OWNER);
+    mocks.getBot.mockReset().mockReturnValue({ config: {} });
+    mocks.rollback.mockReset();
   });
 
   it('owner 本人触发：放行，且不打扰自己、不回滚', async () => {
@@ -122,5 +128,20 @@ describe('passesDocCommentAuditGate', () => {
     await gate('app-test', FILE_TOKEN, 'ou_stranger', '正文', mocks.rollback, 'reply');
     const [, , notifyText] = mocks.sendUserMessage.mock.calls[0];
     expect(notifyText).toContain('已触发回复');
+  });
+
+  it('docCommentNotifyOwner=false 时跳过私信通知直接放行（也不因无 owner 拒绝）', async () => {
+    mocks.getBot.mockReturnValue({ config: { docCommentNotifyOwner: false } });
+    mocks.getOwnerOpenId.mockReturnValue(undefined);
+    await expect(gate('app-test', FILE_TOKEN, 'ou_stranger', '正文', mocks.rollback)).resolves.toBe(true);
+    expect(mocks.sendUserMessage).not.toHaveBeenCalled();
+    expect(mocks.rollback).not.toHaveBeenCalled();
+  });
+
+  it('docCommentNotifyOwner=true 时仍保持原审计门行为', async () => {
+    mocks.getBot.mockReturnValue({ config: { docCommentNotifyOwner: true } });
+    mocks.sendUserMessage.mockRejectedValue(new Error('DM failed'));
+    await expect(gate('app-test', FILE_TOKEN, 'ou_stranger', '正文', mocks.rollback)).resolves.toBe(false);
+    expect(mocks.rollback).toHaveBeenCalledTimes(1);
   });
 });

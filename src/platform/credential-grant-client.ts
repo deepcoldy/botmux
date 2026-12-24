@@ -37,6 +37,9 @@ export interface CredentialGrantRequest {
   appId: string;
   sessionId: string;
   turnId?: string;
+  /** Exact incremental scopes this turn needs. Lark only; never silently
+   * substituted by the platform's default OAuth bucket. */
+  requiredScopes?: readonly string[];
   /** Exact hosted platform origin; never inferred from the primary binding. */
   platformUrl?: string;
   /** bytedcli only. Defaults to all supported partitions. */
@@ -325,6 +328,11 @@ async function requestCredentialGrantInner(
   if (!GRANT_VARIABLE_KEYS[req.tool]) {
     return { ok: false, reason: 'client', status: 0, error: 'unsupported_tool' };
   }
+  const requiredScopes = req.requiredScopes === undefined ? undefined : [...new Set(req.requiredScopes)];
+  if (requiredScopes && (req.tool !== 'lark-cli' || requiredScopes.length === 0 || requiredScopes.length > 32
+      || requiredScopes.some(scope => !/^[A-Za-z0-9_.:-]{1,256}$/.test(scope)))) {
+    return { ok: false, reason: 'client', status: 0, error: 'invalid_required_scopes' };
+  }
   const http = opts.http ?? { post: postJson };
   const url = `${binding.platformUrl.replace(/\/+$/, '')}${CREDENTIAL_GRANT_PATH}`;
   const body: Record<string, unknown> = {
@@ -337,6 +345,7 @@ async function requestCredentialGrantInner(
     // A platform that predates machine consent ignores the field and keeps
     // answering `not_teammate` for a sender outside the owner's teams.
     machineConsent: true,
+    ...(requiredScopes ? { requiredScopes } : {}),
     // A platform that predates regional tokens ignores the field (it reads
     // only the fields it knows) and answers with the default token alone.
     ...(req.tool === 'bytedcli' ? { [CLOUD_JWT_REGIONS_FIELD]: req.cloudJwtRegions ?? BYTEDCLI_GRANT_REGIONS } : {}),
@@ -392,6 +401,15 @@ async function requestCredentialGrantInner(
   if(req.tool==='lark-cli'&&rec.grantedScopes!==undefined){
     if(!Array.isArray(rec.grantedScopes)||rec.grantedScopes.length>1024||rec.grantedScopes.some(s=>typeof s!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(s)))return{ok:false,reason:'invalid_response',error:'invalid grantedScopes'};
     grantedScopes=[...new Set(rec.grantedScopes as string[])].sort();
+  }
+  if (requiredScopes && (!grantedScopes || requiredScopes.some(scope => !grantedScopes!.includes(scope)))) {
+    const authorizeUrl = sameOriginUrl(binding.platformUrl, rec.authorizeUrl);
+    return {
+      ok: false,
+      reason: 'not_authorized',
+      error: 'required_scopes_not_granted',
+      ...(authorizeUrl ? { authorizeUrl } : {}),
+    };
   }
   const cloudJwtRegions = req.tool === 'bytedcli' ? pickRegions(rec[CLOUD_JWT_REGIONS_FIELD]) : undefined;
   const cloudJwtRegionStates = req.tool === 'bytedcli' ? pickRegionStates(rec.cloudJwtRegionStates) : undefined;
