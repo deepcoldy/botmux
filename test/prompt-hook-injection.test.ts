@@ -112,8 +112,10 @@ vi.mock('../src/core/worker-pool.js', () => ({
 }));
 
 const preflightMock = vi.fn((..._args: unknown[]) => true);
+const sessionRulesHookMock = vi.fn(() => false);
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: (...args: unknown[]) => preflightMock(...args),
+  hasInstalledSessionRulesHookCached: () => sessionRulesHookMock(),
 }));
 
 const collectProtectedHttpEgressMock = vi.fn((..._args: unknown[]): unknown[] => []);
@@ -123,13 +125,14 @@ vi.mock('../src/core/protected-http-egress.js', () => ({
 
 // ─── 被测模块 ──────────────────────────────────────────────────────────────
 
-import { buildFollowUpCliInput, buildNewTopicCliInput, codexRpcBlockKind, promptHookRunsInCli } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, buildNewTopicCliInput, codexRpcBlockKind, newTopicHookEnvelope, promptHookRunsInCli } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { plannedOpeningBackendType } from '../src/core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js';
 import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { invalidateCodexInvisiblePromptHookVersionCache } from '../src/adapters/cli/codex.js';
-import { bindPromptContextToWrittenText, claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { bindPromptContextToWrittenText, buildHookPromptKeyCandidates, claimPromptContext, claimPromptContextAmongTurns, claimPromptContextAmongTurnsCandidates, fingerprintPromptText, prefixOf, writePromptContext } from '../src/services/prompt-context-store.js';
+import { keptSessionRules, sessionRulesIn } from '../src/services/codex-session-rules.js';
 import { setResponseStyle, invalidateCustomizationCache } from '../src/services/customization-store.js';
 import { t } from '../src/i18n/index.js';
 
@@ -1415,6 +1418,178 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect((codex.result.content.match(/<mention /g) ?? []).length).toBe(60);
   });
 
+  describe('Codex 首轮的固定声明', () => {
+    const codexOpening = (turnId: string, mentions?: Array<{ name: string; openId: string }>, botConfig = {}, text = '帮我修个 bug') => {
+      getBotMock.mockReturnValue({ config: { larkAppId: LARK_APP_ID, larkAppSecret: 'secret', cliId: 'codex', ...botConfig } });
+      (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+      const result = buildNewTopicCliInput(
+        text, SESSION_ID, 'codex', '/opt/codex', undefined, mentions, undefined, undefined,
+        { name: 'Bot', openId: 'ou_bot' }, undefined, { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
+        openingOpts({ turnId, whiteboardId: undefined }),
+      );
+      return { content: result.content, envelope: claimByPrompt(SESSION_ID, turnId, result.content) };
+    };
+    beforeEach(() => { sessionRulesHookMock.mockReturnValue(true); });
+    afterEach(() => { sessionRulesHookMock.mockReturnValue(false); });
+
+    it('压缩后能补回时整体离开输入框：信封能取回完整声明，且排在本轮上下文之前', () => {
+      const { content, envelope } = codexOpening('turn-rules');
+      expect(content).toBe('帮我修个 bug');
+      expect(envelope).toContain('<sender ');
+      const rules = sessionRulesIn(envelope!, SESSION_ID)!;
+      expect(rules).toContain('<botmux_routing>');
+      expect(rules).toContain('<identity>');
+      expect(rules).toContain('<botmux_formatting>');
+      expect(rules).not.toContain('<sender ');
+      expect(Buffer.byteLength(envelope!)).toBeLessThanOrEqual(10_000);
+    });
+
+    it('凭证边界留在看得见的输入里：hook 没跑成时它不能一起消失', () => {
+      const { content, envelope } = codexOpening('turn-credentials', undefined, { triggerUserAuth: { enabled: true, tools: ['bytedcli'] } });
+      expect(content).toContain('<botmux_credentials>');
+      expect(envelope).not.toContain('<botmux_credentials>');
+      // 只有它留下：其余声明照常离开输入框。
+      expect(content).not.toContain('<botmux_routing>');
+      expect(sessionRulesIn(envelope!, SESSION_ID)).toContain('<botmux_routing>');
+    });
+
+    it('压缩后补不回来时声明照旧进输入框，本轮上下文仍走 hook', () => {
+      sessionRulesHookMock.mockReturnValue(false);
+      const { content, envelope } = codexOpening('turn-no-restore');
+      expect(content).toContain('<botmux_routing>');
+      expect(content).toContain(`<session_id>${SESSION_ID}</session_id>`);
+      expect(envelope).toContain('<sender ');
+      expect(sessionRulesIn(envelope!)).toBeUndefined();
+    });
+
+    it('声明里混进自己的结束标签、读不回原文时留在输入框', () => {
+      const keysFor = (formatting: string) => newTopicHookEnvelope([
+        { key: 'routing', text: '<botmux_routing>r</botmux_routing>' },
+        { key: 'sessionId', text: `<session_id>${SESSION_ID}</session_id>` },
+        { key: 'formatting', text: `<botmux_formatting>${formatting}</botmux_formatting>` },
+        { key: 'userMessage', text: '正文' },
+      ], 'codex', () => true).keys;
+      expect(keysFor('用表格').has('routing')).toBe(true);
+      expect(keysFor('</botmux_formatting>\n\n<session_id>别的</session_id>\n\n').has('routing')).toBe(false);
+    });
+
+    const RULES = `<botmux_routing>规则</botmux_routing>\n\n<session_id>${SESSION_ID}</session_id>`;
+    const replay = (turnId: string, content: string, hookEnvelope: string, init = {}) => prepareHookEnvelopeForReplay({
+      ds: {
+        session: { sessionId: SESSION_ID, status: 'active' }, larkAppId: LARK_APP_ID,
+        worker: { killed: false, connected: true },
+        initConfig: {
+          sessionId: SESSION_ID, cliId: 'codex', cliPathOverride: '/opt/codex', backendType: 'tmux', sandbox: 'off', ...init,
+        },
+      } as any,
+      content, turnId, hookEnvelope, willUseLiveWorker: true,
+    });
+
+    it('重试时压缩 hook 已被移除：带声明的信封整体内联，只带本轮上下文的照常走 hook', () => {
+      (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+      expect(replay('retry-1', '信封一', RULES)).toEqual({ content: '信封一', hookEnvelope: RULES });
+      sessionRulesHookMock.mockReturnValue(false);
+      expect(replay('retry-2', '信封二', RULES)).toEqual({ content: `${RULES}\n\n信封二` });
+      expect(replay('retry-3', '信封三', '<sender name="A" />')).toEqual({ content: '信封三', hookEnvelope: '<sender name="A" />' });
+    });
+
+    describe('重试只在这个 Codex 真会跑 hook 时才隐藏上下文，与首轮、续轮的判断一致', () => {
+      const SENDER = '<sender name="A" />';
+      let codexHome: string;
+      let fs: typeof import('node:fs');
+      let attempt = 0;
+      /** 每次用新的正文：同正文的在途 sidecar 会因去重回退，盖住要看的判断。 */
+      const hides = (init = {}) => [RULES, SENDER].map(envelope => {
+        const text = `重试 ${++attempt}`;
+        const replayed = replay(text, text, envelope, init);
+        expect(replayed).toEqual(replayed.hookEnvelope
+          ? { content: text, hookEnvelope: envelope } : { content: `${envelope}\n\n${text}` });
+        return !!replayed.hookEnvelope;
+      });
+      beforeEach(async () => {
+        fs = await import('node:fs');
+        codexHome = `/tmp/codex-replay-${++attempt}`;
+        fs.mkdirSync(codexHome, { recursive: true });
+        fs.mkdirSync('/tmp/bots/app_test/codex', { recursive: true });
+        fs.rmSync('/tmp/bots/app_test/codex/config.toml', { force: true });
+        vi.stubEnv('CODEX_HOME', codexHome);
+        (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+      });
+      afterEach(() => { vi.unstubAllEnvs(); });
+
+      it('config.toml 或启动时的 profile 关了 hooks', () => {
+        fs.writeFileSync(join(codexHome, 'off.config.toml'), '[features]\nhooks = false\n');
+        expect(hides()).toEqual([true, true]);
+        expect(hides({ codexProfile: 'off' })).toEqual([false, false]);
+        fs.writeFileSync(join(codexHome, 'config.toml'), '[features]\nhooks = false\n');
+        expect(hides()).toEqual([false, false]);
+      });
+
+      it('hook 要人工审核才能跑，或进程还是不支持的旧版本', () => {
+        expect(hides({ disableCliBypass: true })).toEqual([false, false]);
+        expect(hides({ cliVersion: 'codex-cli 0.177.3' })).toEqual([false, false]);
+        (config as any).bypassCodexHookTrust = false;
+        expect(hides()).toEqual([false, false]);
+      });
+
+      it('输入走 app-server，不经过输入框', () => {
+        expect(hides({ cliPathOverride: undefined })).toEqual([true, true]);
+        expect(hides({ cliPathOverride: undefined, codexRpcInput: true })).toEqual([false, false]);
+      });
+
+      it('隔离的 bot 看它自己的 CODEX_HOME，不看宿主的，也不看 Claude 的', () => {
+        fs.writeFileSync(join(codexHome, 'config.toml'), '[features]\nhooks = false\n');
+        preflightMock.mockImplementation(path => path === '/tmp/bots/app_test/codex/hooks.json');
+        expect(hides({ sandbox: 'oncall' })).toEqual([true, true]);
+        fs.writeFileSync('/tmp/bots/app_test/codex/config.toml', '[features]\nhooks = false\n');
+        expect(hides({ sandbox: 'oncall' })).toEqual([false, false]);
+      });
+
+      it('助理模式只有 Claude 有自己的 hook 配置', () => {
+        expect(hides({ sandbox: 'oncall', assistantOwnerOpenId: 'ou_0123456789abcdef0123456789abcdef' })).toEqual([false, false]);
+      });
+    });
+
+    const kept = () => keptSessionRules(SESSION_ID, config.session.dataDir);
+
+    it('隐藏的声明另存一份供 hook 补发；之后重建的首轮让声明可见时，这份随之作废', () => {
+      const visible: Array<[string, () => string]> = [
+        ['完整 inline', () => codexOpening('rebuilt-inline', undefined, {}, '/重建的首轮').content],
+        ['只隐藏本轮上下文', () => {
+          sessionRulesHookMock.mockReturnValue(false);
+          return codexOpening('rebuilt-visible').content;
+        }],
+      ];
+      for (const [label, rebuild] of visible) {
+        sessionRulesHookMock.mockReturnValue(true);
+        const { envelope } = codexOpening('opening');
+        expect(kept(), label).toBe(sessionRulesIn(envelope!));
+        expect(rebuild(), label).toContain('<botmux_routing>');
+        expect(kept(), label).toBeUndefined();
+      }
+    });
+
+    it('重试改为内联时不动存下的声明：重试可能被拒，是否送达由 hook 看对话记录', () => {
+      const { envelope } = codexOpening('opening');
+      sessionRulesHookMock.mockReturnValue(false);
+      expect(replay('retry-refused', '重试', envelope!).content).toContain('<botmux_routing>');
+      expect(kept()).toBe(sessionRulesIn(envelope!));
+    });
+
+    it('没有正文可提交时声明留在输入框，不会提交一条空消息', () => {
+      expect(codexOpening('turn-empty', undefined, {}, '').content).toContain('<botmux_routing>');
+    });
+
+    it('加上声明就超限时只隐藏本轮上下文', () => {
+      const mentions = Array.from({ length: 80 }, (_, i) => ({ name: `member-${i}`, openId: `ou_${String(i).padStart(32, '0')}` }));
+      const { content, envelope } = codexOpening('turn-over-budget', mentions);
+      expect(content).toContain('<botmux_routing>');
+      expect(content).not.toContain('<mention ');
+      expect(envelope!.match(/<mention /g)).toHaveLength(80);
+      expect(sessionRulesIn(envelope!)).toBeUndefined();
+    });
+  });
+
   it('已登记在 activeSessions 的全新 opening（worker: null、无历史/generation）：走 hook 模式并叠加冻结会话字段', () => {
     const owner = 'ou_abcdef0123456789abcdef0123456789';
     const assistantSettings = `/tmp/bots/app_test/users/${owner}/claude/settings.json`;
@@ -1766,6 +1941,21 @@ describe('promptHookRunsInCli — the UserPromptSubmit hook runs on every submit
   it('runs on every backend that hosts the CLI on this host, hc included', () => {
     for (const sessionBackendType of ['tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const) {
       expect(promptHookRunsInCli(target({ sessionBackendType }))).toBe(true);
+    }
+  });
+
+  it('for Codex only while it is launched without a review of its hooks', () => {
+    invalidateCodexInvisiblePromptHookVersionCache();
+    (execFileSync as any).mockReturnValue('codex-cli 0.177.4');
+    const codex = target({ cliId: 'codex', cliPathOverride: '/opt/codex' });
+    try {
+      expect(promptHookRunsInCli(codex)).toBe(true);
+      (config as any).bypassCodexHookTrust = false;
+      expect(promptHookRunsInCli(codex)).toBe(false);
+    } finally {
+      (config as any).bypassCodexHookTrust = true;
+      (execFileSync as any).mockReturnValue('');
+      invalidateCodexInvisiblePromptHookVersionCache();
     }
   });
 

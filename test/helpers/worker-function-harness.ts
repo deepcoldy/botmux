@@ -244,7 +244,8 @@ import { sanitizeClaudeInput, findOpenClaudeTranscriptPaths } from '../../src/ad
 import { normaliseForFingerprint, findJsonlsContainingFingerprintAcrossProjects } from '../../src/services/claude-transcript.js';
 import { compareClaudeTranscriptActivity, sameClaudeTranscriptFile } from '../../src/services/claude-transcript-activity.js';
 import { sessionIdFromJsonlPath } from '../../src/services/bridge-rotation-policy.js';
-import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
+import { removePromptContextForTurn, rekeyPromptContextWithFallback, sessionRulesEnvelopeForTurn, writePromptContext } from '../../src/services/prompt-context-store.js';
+import { sessionDeclaredInRollout } from '../../src/services/codex-session-rules.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
@@ -1086,6 +1087,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'normaliseForFingerprint') return normaliseForFingerprint;
     if (key === 'rekeyPromptContextWithFallback') return rekeyPromptContextWithFallback;
     if (key === 'removePromptContextForTurn') return removePromptContextForTurn;
+    if (key === 'sessionRulesEnvelopeForTurn') return scope.sessionRulesEnvelopeForTurn ?? sessionRulesEnvelopeForTurn;
+    if (key === 'sessionDeclaredInRollout') return sessionDeclaredInRollout;
     if (key === 'writePromptContext') return writePromptContext;
     if (key === 'antigravityScheduledFrontierFromState') return antigravityScheduledFrontierFromState;
     if (key === 'antigravityStateFromScheduledFrontier') return antigravityStateFromScheduledFrontier;

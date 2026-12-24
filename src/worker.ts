@@ -26,7 +26,7 @@ import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
-import { bindPromptContextToWrittenText, fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
+import { bindPromptContextToWrittenText, fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback, sessionRulesEnvelopeForTurn } from './services/prompt-context-store.js';
 import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
@@ -409,6 +409,7 @@ import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordScheduledProtectedHandoffUnknown } from './core/scheduled-send.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs, type ArgvSubmissionProbeState } from './core/argv-first-turn-gate.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
+import { publishObservedTurnNativeAnchor } from './core/turn-native-anchor.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
 import { detachIdleRemoteRunnerForTransfer } from './core/transfer-runner-detach.js';
@@ -660,6 +661,7 @@ import { WebTerminalInputController, WebTerminalInputWireState } from './core/we
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
 import { codexNativeComposerState, refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
+import { sessionDeclaredInRollout } from './services/codex-session-rules.js';
 import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
 import { refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked } from './services/traex-terminal-session.js';
 import { splitTraexAdoptEvents } from './services/traex-transcript.js';
@@ -3124,7 +3126,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
-    || msg.type === 'turn_input_superseded' || msg.type === 'antigravity_eligibility_recovery'
+    || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
+    || msg.type === 'antigravity_eligibility_recovery'
     || msg.type === 'antigravity_eligibility_recovery_cancel') {
     delete context.scope.execution;
     delete context.scope.runtime;
@@ -6095,6 +6098,7 @@ function observeAuthoritativeStructuredTurnStart(
     exactUserInputMatch?: boolean;
     sourceSessionId?: string;
     sourceTurnId?: string;
+    nativeTurnId?: string;
     isLocal?: boolean;
     restoredFromJournal?: boolean;
   },
@@ -6119,11 +6123,13 @@ function observeAuthoritativeStructuredTurnStart(
       cancelAntigravityEligibilityRecoveryForEvidence(turn.turnId, 'start');
     }
   }
+  const sameStructuredSession = !turn.sourceSessionId
+    || !inputDeliveryObservedCliSessionId
+    || turn.sourceSessionId === inputDeliveryObservedCliSessionId;
+  let nativeConsumedAcknowledged = false;
   if (evidence?.exactUserInputMatch === true
     && isAuthoritativeStructuredTranscriptTurn(turn)
-    && (!turn.sourceSessionId
-      || !inputDeliveryObservedCliSessionId
-      || turn.sourceSessionId === inputDeliveryObservedCliSessionId)) {
+    && sameStructuredSession) {
     const cliSessionId = turn.sourceSessionId;
     if (cliSessionId && typeof confirmPendingArgvOpeningPromptCatalog === 'function') {
       try {
@@ -6159,6 +6165,7 @@ function observeAuthoritativeStructuredTurnStart(
       && (currentBotmuxTurnId !== turn.turnId || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
       && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
       acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
+      nativeConsumedAcknowledged = true;
     }
     const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
       && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
@@ -6168,9 +6175,48 @@ function observeAuthoritativeStructuredTurnStart(
       && antigravityBridgeReceiptBindingIsAuthoritative()
       && belongsToBoundAntigravityTranscript) {
       const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
-      if (nativeSessionId) acknowledgeNativeInputConsumed(
-        turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
-      );
+      if (nativeSessionId) {
+        acknowledgeNativeInputConsumed(
+          turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
+        );
+        nativeConsumedAcknowledged = true;
+      }
+    }
+  }
+  // Persist and propagate the mid-turn native turn anchor for Pi and ordinary
+  // Codex turns without invoking `acknowledgeNativeInputConsumed` (which owns
+  // replay, activation, and absorption state-machine transitions).
+  if (!nativeConsumedAcknowledged
+    && evidence?.exactUserInputMatch === true
+    && sameStructuredSession
+    && turn.started === true
+    && turn.provisionalTaskStartedAtMs === undefined
+    && !turn.isLocal
+    && !lastInitConfig?.adoptMode
+    && (lastInitConfig?.cliId === 'pi' || lastInitConfig?.cliId === 'codex')
+    && (typeof codexRpcEngine === 'undefined' || !codexRpcEngine)
+    && !lastInitConfig?.existingAppServerEndpoint
+    && (typeof currentBotmuxTurnId === 'undefined'
+      || currentBotmuxTurnId !== turn.turnId
+      || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
+    && (typeof nativeSessionForkPending !== 'function' || !nativeSessionForkPending())
+    && (typeof turnTerminalEmitted !== 'function' || !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt))
+    && typeof publishObservedTurnNativeAnchor === 'function'
+    && typeof updateSessionTurnNativeAnchor === 'function'
+    && typeof send === 'function') {
+    const observedNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
+    if (observedNativeTurnId) {
+      publishObservedTurnNativeAnchor({
+        dataDir: process.env.SESSION_DATA_DIR,
+        sessionId,
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+        nativeSessionId: turn.sourceSessionId ?? inputDeliveryObservedCliSessionId,
+        nativeTurnId: observedNativeTurnId,
+        updateAnchor: updateSessionTurnNativeAnchor,
+        sendAnchor: frame => send(frame),
+        onError: () => log('Failed to record structured native turn anchor'),
+      });
     }
   }
 }
@@ -25750,22 +25796,45 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       };
       try {
         const mergedTurnMeta = mergedTurnMetaFor(turn);
-        emitTurnTerminal(
-          turn.turnId,
-          terminalStatus,
-          terminalErrorCode,
-          turn.dispatchAttempt,
-          hasDeliveredFinal
-            ? 'explicit_final_delivered'
-            : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-          hasDeliveredFinal ? undefined : outcome.retryable,
-          undefined,
-          hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
-          undefined,
-          Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
-          undefined,
-          mergedTurnMeta,
-        );
+        const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
+        if (claudeNativeTurnId) {
+          emitTurnTerminal(
+            turn.turnId,
+            terminalStatus,
+            terminalErrorCode,
+            turn.dispatchAttempt,
+            hasDeliveredFinal
+              ? 'explicit_final_delivered'
+              : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+            hasDeliveredFinal ? undefined : outcome.retryable,
+            undefined,
+            hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
+            undefined,
+            Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
+            undefined,
+            mergedTurnMeta,
+            undefined,
+            true,
+            claudeNativeTurnId,
+          );
+        } else {
+          emitTurnTerminal(
+            turn.turnId,
+            terminalStatus,
+            terminalErrorCode,
+            turn.dispatchAttempt,
+            hasDeliveredFinal
+              ? 'explicit_final_delivered'
+              : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+            hasDeliveredFinal ? undefined : outcome.retryable,
+            undefined,
+            hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
+            undefined,
+            Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
+            undefined,
+            mergedTurnMeta,
+          );
+        }
       } catch (error) {
         // The bridge loop restores the queue for a same-turn retry. Direct send
         // failures release their exact claim inside emitTurnTerminal; this outer
@@ -25837,7 +25906,26 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
     try {
       const mergedTurnMeta = mergedTurnMetaFor(turn);
-      if (mergedTurnMeta) {
+      const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
+      if (claudeNativeTurnId) {
+        emitTurnTerminal(
+          turn.turnId,
+          outcome?.status ?? 'completed',
+          undefined,
+          turn.dispatchAttempt,
+          outputDisposition,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          mergedTurnMeta,
+          undefined,
+          true,
+          claudeNativeTurnId,
+        );
+      } else if (mergedTurnMeta) {
         emitTurnTerminal(
           turn.turnId,
           outcome?.status ?? 'completed',
@@ -28660,10 +28748,12 @@ function maybeBindUnprovenCodexSession(): boolean {
     return true;
   }
   const pid = currentCodexObservedPid();
-  if (!pid || !codexHistorySidIsOwned(pending.sessionId, findCodexRolloutSetByPid(pid))) return false;
+  const held = !!pid && codexHistorySidIsOwned(pending.sessionId, findCodexRolloutSetByPid(pid));
   const path = resolveFileBridgePath('codex', { sessionId: pending.sessionId });
-  if (!path) return false;
-  log(`Codex rollout ownership proven late: pid ${pid} holds session ${pending.sessionId}`);
+  // Where the fd table is unreadable, our own declarations in the rollout say
+  // the same: the hook that puts them there can finish after writeInput's wait.
+  if (!path || !(held || sessionDeclaredInRollout(path) === sessionId)) return false;
+  log(`Codex rollout ownership proven late: ${held ? `pid ${pid} holds` : 'our hook context is in'} session ${pending.sessionId}`);
   persistCliSessionId(pending.sessionId);
   // Now the exact owned history match writeInput would have reported.
   if (codexHistoryMatchProvesConsumption()) {
@@ -31021,7 +31111,15 @@ function finalizeRpcTurnTerminal(
         : terminal.status === 'aborted' ? 'rpc_turn_aborted'
           : terminal.status === 'failed' ? 'rpc_turn_failed'
             : undefined);
-  emitTurnTerminal(identity.turnId, status, errorCode, identity.dispatchAttempt);
+  if (terminal.nativeTurnId) {
+    emitTurnTerminal(
+      identity.turnId, status, errorCode, identity.dispatchAttempt,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true,
+      terminal.nativeTurnId,
+    );
+  } else {
+    emitTurnTerminal(identity.turnId, status, errorCode, identity.dispatchAttempt);
+  }
   log(
     `Codex RPC terminal ${terminal.status}: native=${terminal.nativeTurnId.slice(0, 12)} `
     + `turn=${identity.turnId.slice(0, 12)} attempt=${identity.dispatchAttempt ?? '-'}`,
@@ -32620,6 +32718,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         ? { dispatchAttempt: turn.dispatchAttempt }
         : {}),
     });
+    const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
     const merged = mergedGatewayTurns.get(turn);
     if (merged) {
       const status = turn.terminalStatus ?? 'completed';
@@ -32629,9 +32728,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Publish the answer once on the surviving trigger. The gateway receives
       // the other triggers' host link before their completion becomes visible.
       // A failed execution must fail every member, even after a partial send.
-      emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
-        undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-        { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+      if (structuredNativeTurnId) {
+        emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
+          undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
+          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) },
+          undefined, true, structuredNativeTurnId);
+      } else {
+        emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
+          undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
+          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+      }
       for (const member of merged.members) {
         emitTurnTerminal(member, status, turn.terminalErrorCode, undefined,
           disposition === 'boundary_unobserved' ? disposition : undefined,
@@ -32649,13 +32755,25 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     if (foldedHostFinalDeliveredTurns.has(turn)) {
       log(`Settled superseded Antigravity host turn ${turn.turnId.substring(0, 8)} as completed via exact delivered final receipt`);
-      emitTurnTerminal(
-        turn.turnId,
-        'completed',
-        undefined,
-        turn.dispatchAttempt,
-        'explicit_final_delivered',
-      );
+      if (structuredNativeTurnId) {
+        emitTurnTerminal(
+          turn.turnId,
+          'completed',
+          undefined,
+          turn.dispatchAttempt,
+          'explicit_final_delivered',
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true,
+          structuredNativeTurnId,
+        );
+      } else {
+        emitTurnTerminal(
+          turn.turnId,
+          'completed',
+          undefined,
+          turn.dispatchAttempt,
+          'explicit_final_delivered',
+        );
+      }
       continue;
     }
     if (
@@ -32664,11 +32782,21 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       && (turn.terminalErrorSummary || turn.terminalRetryable !== undefined)
     ) {
       // The provider's sanitized error summary and retryability.
-      emitTurnTerminal(
-        turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
-        nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-        turn.terminalRetryable, undefined, turn.terminalErrorSummary,
-      );
+      if (structuredNativeTurnId) {
+        emitTurnTerminal(
+          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+          undefined, undefined, undefined, undefined, undefined, true,
+          structuredNativeTurnId,
+        );
+      } else {
+        emitTurnTerminal(
+          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+        );
+      }
       continue;
     }
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
@@ -32681,7 +32809,25 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const terminalErrorCode = erroredSupersededHostTurns.has(turn)
       ? 'structured_turn_aborted'
       : turn.terminalErrorCode;
-    if (supersededFinalMeta) {
+    if (structuredNativeTurnId) {
+      emitTurnTerminal(
+        turn.turnId,
+        turn.terminalStatus ?? 'completed',
+        terminalErrorCode,
+        turn.dispatchAttempt,
+        outputDisposition,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        supersededFinalMeta,
+        undefined,
+        true,
+        structuredNativeTurnId,
+      );
+    } else if (supersededFinalMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
@@ -47538,6 +47684,11 @@ async function flushPending(): Promise<void> {
           recoveryFailureReason = transaction.recoveryFailureReason;
         } else {
           submissionBackend = writeBackend;
+          const marksCodexInput = lastInitConfig?.cliId === 'codex'
+            && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none';
+          const sessionRulesEnvelope = marksCodexInput && item.turnId
+            ? sessionRulesEnvelopeForTurn(sessionId, item.turnId, item.content, item.sessionRulesEnvelope) : undefined;
+          if (sessionRulesEnvelope) item.sessionRulesEnvelope = sessionRulesEnvelope;
           const nativeGuard: SubmitGuard | undefined = lastInitConfig?.cliId === 'traex'
             ? traexQuestionSubmitGuard(item)
             : lastInitConfig?.cliId === 'doubao' ? {
@@ -47687,9 +47838,8 @@ async function flushPending(): Promise<void> {
                 } } : {}),
                 onInputPrepared: content => { submittedText = preparedText = content; },
                 ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
-                ...(lastInitConfig?.cliId === 'codex'
-                  && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
-                  ? { correlateTranscript: true as const } : {}),
+                ...(sessionRulesEnvelope ? { hookedSessionId: sessionId }
+                  : marksCodexInput ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
@@ -66333,6 +66483,8 @@ function emitTurnTerminal(
   /** Structured drain retries own their failed publication. Fatal startup
    * reconciliation instead retains the commit-unknown claim for worker exit. */
   releaseClaimOnSendFailure = true,
+  /** Opaque native CLI turn identifier carried for turn-terminal backfill. */
+  nativeTurnId?: string,
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
@@ -66345,7 +66497,7 @@ function emitTurnTerminal(
     const resume = () => emitTurnTerminal(
       turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,
       errorDetail, continuationFailure, providerTiming, composerRefusal, mergedTurnMeta, remoteMeta,
-      releaseClaimOnSendFailure,
+      releaseClaimOnSendFailure, nativeTurnId,
     );
     if (status === 'completed' && protectedMcpTurnLifetime.deferTerminal(turnId, dispatchAttempt,
       workerSessionEventScope ? workerSessionEventScope.bind(resume) : resume)) return;
@@ -66426,12 +66578,20 @@ function emitTurnTerminal(
     ? directSubmitBindingTracker.takeForTerminal(turnId)
     : undefined;
   if (directSubmitId && directSubmitId === activeNativeWakeEpisodeId) activeNativeWakeEpisodeId = undefined;
-  const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal ?? {
+  const normalizedNativeTurnId = typeof nativeTurnId === 'string' && nativeTurnId.trim()
+    ? nativeTurnId.trim()
+    : undefined;
+  const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal
+    ? (normalizedNativeTurnId && !retryTerminal.nativeTurnId
+      ? { ...retryTerminal, nativeTurnId: normalizedNativeTurnId }
+      : retryTerminal)
+    : {
     type: 'turn_terminal',
     sessionId,
     turnId,
     status,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    ...(normalizedNativeTurnId ? { nativeTurnId: normalizedNativeTurnId } : {}),
     ...(directSubmitId ? { directSubmitId } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(errorCode === 'turn_inactivity_timeout'

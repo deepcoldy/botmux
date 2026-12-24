@@ -40,6 +40,7 @@ const ALLOWED_FLAGS = new Set([
   '--mcp-config',
   '--mcp-oauth-tokens',
   '--mcp-servers-json',
+  '--append-system-prompt',
 ]);
 
 const output = new RunnerControlWriter();
@@ -309,6 +310,7 @@ const session = new OnlyLoopsAcpSession({
   forkFromSessionId,
   model: values.get('--model'),
   reasoningEffort,
+  appendSystemPrompt: values.get('--append-system-prompt'),
   mcpConfig,
   mcpOAuthTokens,
   mcpServers,

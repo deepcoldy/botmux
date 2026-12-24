@@ -1,8 +1,9 @@
 import './helpers/require-fenced-data-dir.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash, sign } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { clearPlatformBinding, readPlatformBindings, removePlatformBinding, upsertPlatformBinding } from '../src/platform/binding.js';
 import {
   handleLocalHostedEnrollmentRoute,
   handlePlatformHostedEnrollmentRoute,
@@ -27,6 +28,8 @@ import {
 } from './helpers/hosted-lark-delivery.js';
 
 const PLATFORM_URL = 'https://platform.example.com';
+const ALIAS_URL = 'https://alias.example.com';
+const THIRD_URL = 'https://third.example.com';
 const MACHINE_ID = 'machine_enrollment_route';
 const NOW_SECONDS = Math.floor(HOSTED_TEST_NOW.getTime() / 1000);
 
@@ -79,16 +82,32 @@ interface FakeResponse {
 }
 
 const cleanups: Array<() => void> = [];
+beforeEach(() => clearPlatformBinding());
 afterEach(() => {
+  clearPlatformBinding();
   while (cleanups.length) cleanups.pop()!();
 });
 
-function installPeer(identity: HostedTestIdentity, platformUrl = PLATFORM_URL): number {
+function installPeer(identity: HostedTestIdentity, platformUrl = PLATFORM_URL, platformUrls?: readonly string[]): number {
   const connection = {};
   registerHostedLarkIdentityKey(connection, { machineId: MACHINE_ID, platformUrl }, identity.publicKey);
   cleanups.push(() => clearHostedLarkIdentityKey(connection));
+  const origins = platformUrls ?? [platformUrl];
+  for (const origin of origins) upsertPlatformBinding({
+    platformUrl: origin,
+    machineId: MACHINE_ID,
+    machineToken: `token-${origin}`,
+  });
+  const platformGenerations = Object.fromEntries(
+    readPlatformBindings().map(binding => [binding.platformUrl, binding.bindingGeneration ?? 0]),
+  );
   const port = 30_000 + Math.floor(Math.random() * 20_000);
-  cleanups.push(registerPlatformTunnelBridge(port, { machineId: MACHINE_ID, platformUrl }));
+  cleanups.push(registerPlatformTunnelBridge(port, {
+    machineId: MACHINE_ID,
+    platformUrl: platformUrls?.[0] ?? platformUrl,
+    platformUrls,
+    platformGenerations,
+  }));
   return port;
 }
 
@@ -137,6 +156,51 @@ describe('hosted enrollment route authentication', () => {
     expect(response.status).toBe(200);
     expect(JSON.parse(response.body)).toMatchObject({ ok: true, transportMode: 'hosted', restarted: true });
     expect(apply).toHaveBeenCalledWith(value);
+  });
+
+  it('accepts an authenticated alias while rejecting a request-only third origin', async () => {
+    const identity = hostedTestIdentity();
+    // The physical bridge is owned by PLATFORM_URL, while the migrated bot and
+    // its registered identity key now live on ALIAS_URL.
+    const peerPort = installPeer(identity, ALIAS_URL, [PLATFORM_URL, ALIAS_URL]);
+    const value = request({ platformUrl: ALIAS_URL });
+    const body = Buffer.from(JSON.stringify(value));
+    const token = issueAssertion(identity, body, value);
+    const apply = vi.fn(async (_request: HostedBotEnrollmentRequest) => ({
+      ok: true as const, appId: value.appId, hostedBotId: value.hostedBotId,
+      transportMode: 'hosted' as const, restarted: true,
+    }));
+    const handler = (req: IncomingMessage, res: ServerResponse, url: URL) =>
+      handlePlatformHostedEnrollmentRoute(req, res, url, { apply, now: () => HOSTED_TEST_NOW });
+    expect((await call(handler, body, { token, peerPort })).response.status).toBe(200);
+    expect(apply).toHaveBeenCalledWith(value);
+
+    const third = request({ platformUrl: THIRD_URL });
+    const thirdBody = Buffer.from(JSON.stringify(third));
+    const thirdToken = issueAssertion(identity, thirdBody, third);
+    expect((await call(handler, thirdBody, { token: thirdToken, peerPort })).response.status).toBe(403);
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a deleted or rebound alias even while its owner tunnel and keys survive', async () => {
+    const identity = hostedTestIdentity();
+    const peerPort = installPeer(identity, ALIAS_URL, [PLATFORM_URL, ALIAS_URL]);
+    const value = request({ platformUrl: ALIAS_URL });
+    const body = Buffer.from(JSON.stringify(value));
+    const token = issueAssertion(identity, body, value);
+    const apply = vi.fn();
+    const handler = (req: IncomingMessage, res: ServerResponse, url: URL) =>
+      handlePlatformHostedEnrollmentRoute(req, res, url, { apply, now: () => HOSTED_TEST_NOW });
+
+    removePlatformBinding(ALIAS_URL);
+    expect((await call(handler, body, { token, peerPort })).response.status).toBe(403);
+    upsertPlatformBinding({
+      platformUrl: ALIAS_URL,
+      machineId: MACHINE_ID,
+      machineToken: `token-${ALIAS_URL}`,
+    });
+    expect((await call(handler, body, { token, peerPort })).response.status).toBe(403);
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it('rejects body tampering, another platform, wrong audience, and a foreign key', async () => {

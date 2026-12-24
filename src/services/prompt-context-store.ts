@@ -31,6 +31,7 @@ import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
+import { sessionRulesIn } from './codex-session-rules.js';
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
 const SIDECAR_MAX_FILES = 100;
@@ -248,6 +249,18 @@ function readPromptContextEnvelopeForTurn(sessionId: string, turnId: string, dat
   } catch {
     return undefined;
   }
+}
+
+/** This turn's envelope if its hook is to deliver the session's fixed
+ *  declarations. `typedBefore` is what an earlier call returned for the same
+ *  input: the CLI it was typed into may have claimed the sidecar and died, and
+ *  the text going into its replacement no longer holds the declarations. */
+export function sessionRulesEnvelopeForTurn(
+  sessionId: string, turnId: string, text: string, typedBefore?: string,
+): string | undefined {
+  const envelope = readPromptContextEnvelopeForTurn(sessionId, turnId);
+  if (envelope !== undefined) return sessionRulesIn(envelope, sessionId) ? envelope : undefined;
+  return typedBefore && writePromptContext(sessionId, turnId, text, typedBefore) === 'written' ? typedBefore : undefined;
 }
 
 /**
