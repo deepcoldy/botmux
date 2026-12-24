@@ -1,17 +1,22 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeRuntimeBuildId } from '../src/utils/runtime-build-id.js';
 import { isPersistentRuntime, stagePersistentRuntime } from '../src/core/persistent-runtime.js';
 import { runFromPersistentRuntime } from '../src/cli/deployment-command.js';
+import { RUNTIME_ENTRY_SCRIPTS } from '../src/core/self-spawn.js';
+import { resolveLocalDevCheckoutDir } from '../src/utils/local-dev-update.js';
+import { botmuxVersionAt } from '../src/utils/install-info.js';
+import { resolveCurrentVersionAt } from '../src/utils/install-diagnostics.js';
 import { guardPersistentDeployment } from '../src/core/persistent-runtime.js';
 import { verifyDeploymentValidation } from '../src/core/deployment-validation.js';
 import { spawnSyncTsEval, spawnSyncTsScript } from './helpers/ts-runner.js';
 
 const directories: string[] = [];
-afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 
 function fixture() {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'persistent-runtime-'))); directories.push(home);
@@ -21,6 +26,11 @@ function fixture() {
   writeFileSync(join(sourceRoot, 'dependencies/answer/package.json'), JSON.stringify({ name: 'answer', type: 'module', exports: './index.js' }));
   writeFileSync(join(sourceRoot, 'dependencies/answer/index.js'), 'export default 42;');
   symlinkSync(join(sourceRoot, 'dependencies'), join(sourceRoot, 'node_modules'), 'dir');
+  for (const script of RUNTIME_ENTRY_SCRIPTS) {
+    const path = join(sourceRoot, 'dist', script);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'export {};');
+  }
   const entries = ['cli', 'index-supervisor', 'index-daemon', 'worker', 'worker-ipc-preload'].map(name => {
     writeFileSync(join(sourceRoot, 'src', name + '.ts'), 'export {};');
     const content = name === 'worker' ? 'import answer from "answer"; console.log(answer);' : 'export {};';
@@ -63,6 +73,46 @@ describe('persistent runtime deployment', () => {
     expect(readFileSync(join(alias, 'answer', 'index.js'), 'utf8')).toBe('export default 42;');
   });
 
+  it('falls back to cpSync with intact dependency contents when the Linux fast copy is unavailable', () => {
+    const f = fixture();
+    const emptyPath = join(f.home, 'empty-path'); mkdirSync(emptyPath);
+    vi.stubEnv('PATH', emptyPath);
+    const staged = stagePersistentRuntime(f);
+    expect(readFileSync(join(staged.root, 'node_modules/answer/index.js'), 'utf8')).toBe('export default 42;');
+  });
+
+  it('resolves a validated release back to its source for updates, without using a deleted source', () => {
+    const f = fixture();
+    mkdirSync(join(f.sourceRoot, '.git'));
+    const staged = stagePersistentRuntime(f);
+    const wrapper = join(f.home, 'botmux');
+    writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${join(staged.root, 'dist', 'cli.js')}" "$@"\n`);
+    expect(resolveLocalDevCheckoutDir({ wrapperPath: wrapper, installRoot: staged.root })).toBe(f.sourceRoot);
+    rmSync(f.sourceRoot, { recursive: true });
+    expect(resolveLocalDevCheckoutDir({ wrapperPath: wrapper, installRoot: staged.root })).toBe(staged.root);
+  });
+
+  it('tracks source Git versions while available and retains the staging version after source deletion', () => {
+    const f = fixture();
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: f.sourceRoot, stdio: 'ignore' });
+    git('init', '--quiet');
+    git('config', 'user.email', 'fixture@example.invalid');
+    git('config', 'user.name', 'Fixture');
+    git('add', 'package.json');
+    git('commit', '--quiet', '-m', 'fixture\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>');
+    git('tag', 'v3.87.0');
+    const staged = stagePersistentRuntime(f);
+    expect(resolveCurrentVersionAt(staged.root)).toBe('3.87.0');
+    expect(botmuxVersionAt(staged.root)).toBe('3.87.0');
+    git('commit', '--allow-empty', '--quiet', '-m', 'next fixture\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>');
+    git('tag', 'v3.88.0');
+    // The loose-tag fingerprint, not a sleep/TTL expiry, must invalidate this.
+    expect(resolveCurrentVersionAt(staged.root)).toBe('3.88.0');
+    rmSync(f.sourceRoot, { recursive: true });
+    expect(resolveCurrentVersionAt(staged.root)).toBe('3.87.0');
+    expect(botmuxVersionAt(staged.root)).toBe('3.87.0');
+  });
+
   it.each(['relative', 'absolute'])('preserves %s dependency bin links so package executables resolve their sibling modules', kind => {
     const f = fixture();
     mkdirSync(join(f.sourceRoot, 'dependencies/.bin'));
@@ -85,6 +135,17 @@ describe('persistent runtime deployment', () => {
     const result = spawnSyncTsScript(join(staged.root, 'node_modules/external-package/cli.js'), [], { encoding: 'utf8' });
     expect(result.status).toBe(0); expect(result.stdout.trim()).toBe('42');
   });
+  it('materializes an external dependency symlink that targets a regular file', () => {
+    const f = fixture(); const external = join(f.home, 'external-tool.js');
+    writeFileSync(external, 'console.log(42);');
+    symlinkSync(external, join(f.sourceRoot, 'dependencies/external-tool.js'));
+    const staged = stagePersistentRuntime(f);
+    rmSync(f.sourceRoot, { recursive: true }); rmSync(external);
+    const result = spawnSyncTsScript(join(staged.root, 'node_modules/external-tool.js'), [], { encoding: 'utf8' });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('42');
+  });
+
   it('keeps bin links pointing to the copied external workspace package', () => {
     const f = fixture(); const external = join(f.home, 'external-package');
     mkdirSync(external); writeFileSync(join(external, 'answer.js'), 'export default 42;');

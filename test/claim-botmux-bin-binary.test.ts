@@ -38,11 +38,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, statSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { botmuxWrapperFiles } from '../src/core/botmux-wrapper.js';
 import { globalInstallUpdateLockTargetIn } from '../src/core/global-install-lock.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { spawnSyncTsScript, spawnTsScript } from './helpers/ts-runner.js';
+import { RUNTIME_ENTRY_SCRIPTS } from '../src/core/self-spawn.js';
+import { computeRuntimeBuildId } from '../src/utils/runtime-build-id.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SCRIPT = join(REPO_ROOT, 'scripts', 'claim-botmux-bin.mjs');
@@ -249,6 +251,38 @@ describe('claim-botmux-bin --binary — global botmux points at the compiled bin
       if (child && child.exitCode === null) child.kill();
     }
   }, 45_000);
+
+  // 非文本断言：复制生产脚本仅注入真实 OS 信号触发点，验证 wrapper 副作用边界。
+  it('does not write the wrapper when an OS SIGTERM was queued during source staging', () => {
+    const home = scratchHome(), sourceRoot = join(home, 'development');
+    for (const path of ['src', 'dist', 'scripts', 'dependencies']) mkdirSync(join(sourceRoot, path), { recursive: true });
+    writeFileSync(join(sourceRoot, 'package.json'), JSON.stringify({ name: 'botmux', version: '1.2.3', type: 'module' }));
+    symlinkSync(join(sourceRoot, 'dependencies'), join(sourceRoot, 'node_modules'), 'dir');
+    for (const script of RUNTIME_ENTRY_SCRIPTS) {
+      const path = join(sourceRoot, 'dist', script); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, 'export {};');
+    }
+    const entries = ['cli', 'index-supervisor', 'index-daemon', 'worker', 'worker-ipc-preload'].map(name => {
+      writeFileSync(join(sourceRoot, 'src', name + '.ts'), 'export {};');
+      const path = join(sourceRoot, 'dist', name + '.js'); writeFileSync(path, 'export {};');
+      return { path: name + '.js', content: 'export {};' };
+    });
+    writeFileSync(join(sourceRoot, 'dist/.runtime-build-id'), computeRuntimeBuildId(entries));
+    const srcUrl = pathToFileURL(join(REPO_ROOT, 'src')).href;
+    let claim = readFileSync(SCRIPT, 'utf8');
+    claim = claim.replaceAll("'../src/", `'${srcUrl}/`);
+    claim = claim.replace('const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));', 'const repoRoot = process.env.FIXTURE_ROOT;');
+    claim = claim.replace('stagePersistentRuntime({ sourceRoot: repoRoot })', `stagePersistentRuntime({ sourceRoot: repoRoot, afterCopy: () => {
+      if (!globalThis.__signalSent) { globalThis.__signalSent = true; process.kill(process.pid, 'SIGTERM'); }
+    } })`);
+    const probeScript = join(home, 'claim-signal.mjs'); writeFileSync(probeScript, claim);
+    const result = spawnSyncTsScript(probeScript, [], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30_000,
+      env: { ...process.env, HOME: home, FIXTURE_ROOT: sourceRoot, SESSION_DATA_DIR: join(home, 'data'), BOTMUX_INTERPRETER: process.execPath, BOTMUX_NO_CLAIM: '' },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, wrapperExists: existsSync(join(home, '.botmux', 'bin', 'botmux')) })).toBe(143);
+    expect(existsSync(join(home, '.botmux', 'bin', 'botmux'))).toBe(false);
+  }, 35_000);
 
   it('BOTMUX_NO_CLAIM still short-circuits in --binary mode', () => {
     const home = scratchHome();

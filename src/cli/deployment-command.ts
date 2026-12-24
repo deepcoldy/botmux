@@ -8,11 +8,18 @@ import { assertPersistentRuntime, guardPersistentDeployment, isPersistentRuntime
 
 /** Re-exec before validation and before touching the live fleet. The child
  * validates the generation that its supervisor will actually execute. */
-export async function runFromPersistentRuntime(cliPath: string, args: readonly string[], options: { claimEpoch?: number } = {}): Promise<number | null> {
+export async function runFromPersistentRuntime(cliPath: string, args: readonly string[], options: {
+  claimEpoch?: number;
+  afterCopy?: (source: string) => void;
+} = {}): Promise<number | null> {
   if (isStandaloneBinary()) return null;
   const sourceRoot = dirname(dirname(cliPath));
   if (isPersistentRuntime(sourceRoot)) { assertPersistentRuntime(sourceRoot); return null; }
-  const { root } = stagePersistentRuntime({ sourceRoot });
+  const { root } = stagePersistentRuntime({ sourceRoot, afterCopy: options.afterCopy });
+  // Native synchronous copies queue OS signals until the event loop resumes.
+  // Yield before spawning so a queued cancellation terminates this command
+  // instead of leaving a re-exec'd child running after the parent exits.
+  await new Promise<void>(resolve => setImmediate(resolve));
   const command = resolveCliSpawn(join(root, 'dist/cli.js'), [...args]);
   return new Promise((resolve, reject) => {
     const env = { ...process.env };

@@ -188,6 +188,10 @@ if (useBinary) {
   content = `#!/bin/sh\nexec "${target}" "$@"\n`;
 } else {
   candidateRoot = stagePersistentRuntime({ sourceRoot: repoRoot }).root;
+  // A native synchronous copy can queue SIGINT/SIGTERM until it returns. Give
+  // those signals a check phase before interpreter probes, validation or wrapper
+  // writes; microtask-only validation is not enough to flush the queued signal.
+  await new Promise(resolve => setImmediate(resolve));
   target = join(candidateRoot, 'dist', 'cli.js');
   const interpreter = resolveCapableInterpreter();
   candidateCommand = [interpreter, target];

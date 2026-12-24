@@ -5149,7 +5149,7 @@ async function cmdStatus(): Promise<void> {
   }
   console.log(formatSupervisorStatusHeader(status));
   if (status.runtimeFiles?.status === 'missing') {
-    console.error('❌ 运行文件缺失，现有进程存活但新会话无法启动：' + status.runtimeFiles.paths.join(', '));
+    console.error('❌ 运行入口文件缺失，受管进程可能无法启动：' + status.runtimeFiles.paths.join(', '));
   }
   if (status.rows.length === 0) {
     console.log('  （无已配置机器人）');

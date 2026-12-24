@@ -132,8 +132,8 @@ async function main(): Promise<void> {
   let shuttingDown = false;
   const runtimeEntry = isStandaloneBinary() ? process.execPath : process.argv[1];
   const reportRuntimeFiles = (health: ReturnType<typeof inspectRuntimeFiles>) => {
-    if (health.status === 'missing') logger.error('[supervisor] 运行文件缺失，新会话无法启动：' + health.paths.join(', '));
-    else logger.info('[supervisor] 运行文件已恢复');
+    if (health.status === 'missing') logger.error('[supervisor] 运行入口文件缺失，受管进程可能无法启动：' + health.paths.join(', '));
+    else logger.info('[supervisor] 运行入口文件已恢复');
   };
   const initialRuntimeFiles = inspectRuntimeFiles(runtimeEntry);
   if (initialRuntimeFiles.status === 'missing') reportRuntimeFiles(initialRuntimeFiles);
