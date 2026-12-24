@@ -47,6 +47,13 @@ const distributionSchema = z.discriminatedUnion('type', [
     assetPattern: assetPattern.optional(),
   }),
 ]);
+const localeKey = z.string().regex(/^[a-z]{2}(?:-[A-Za-z0-9]{2,8})?$/);
+const localizedEntrySchema = z.object({
+  displayName: z.string().min(1).max(120).optional(),
+  description: z.string().max(1000).optional(),
+}).strict();
+const entryI18nSchema = z.record(localeKey, localizedEntrySchema)
+  .refine(value => Object.keys(value).length <= 16, { message: 'too_many_locales' });
 const entrySchema = z.object({
   id: pluginId, package: packageName, displayName: z.string().min(1).max(120),
   description: z.string().max(1000), repo: httpsUrl, docs: httpsUrl.optional(),
@@ -54,7 +61,9 @@ const entrySchema = z.object({
   compatibility: z.object({ botmux: z.string().max(100) }),
   official: z.boolean().optional(),
   distribution: distributionSchema.optional(),
+  i18n: entryI18nSchema.optional(),
 });
+export type PluginMarketLocalizedText = z.infer<typeof localizedEntrySchema>;
 export type PluginMarketDistribution = z.infer<typeof distributionSchema>;
 export type PluginMarketEntry = z.infer<typeof entrySchema>;
 export type PluginInstallSourceType = 'npm' | 'github-release';
