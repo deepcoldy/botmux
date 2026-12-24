@@ -2991,6 +2991,9 @@ export interface PendingRepoSetup {
   mentions?: LarkMention[];
   inlineMention?: true;
   substituteTrigger?: SubstituteTrigger;
+  /** Frozen scoped substitute-steer grant for the opening turn; survives a
+   *  daemon restart while the repo-selection setup is still pending. */
+  codexAppSubstituteKey?: string;
   sender?: { openId: string; type: 'user' | 'bot'; name?: string };
 }
 

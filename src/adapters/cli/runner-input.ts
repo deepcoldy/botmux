@@ -76,7 +76,10 @@ export function normalizeRunnerLocalImages(localImages?: readonly string[]): str
   return normalized.length > 0 ? normalized : undefined;
 }
 
-type RunnerSteer = boolean | { upgradeSteerToken: string } | { receiveOnly: true } | { substituteKey: string };
+type RunnerSteer = boolean
+  | { upgradeSteerToken: string; substituteKey?: string }
+  | { receiveOnly: true }
+  | { substituteKey: string };
 
 export function encodeRunnerInput(
   content: string,

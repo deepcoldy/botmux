@@ -80,7 +80,9 @@ export function codexAppAdmissionPolicy(
   if (!facts.substituteTrigger) return computeCodexAppSteerable(facts) ? { codexAppSteerable: true } : {};
   if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
   const target = trigger.target;
-  if (!target.openId && !target.unionId && !target.userId) return {};
+  // App-only targets are legal substitute targets (bot/app identities carry no
+  // human open_id/union_id/user_id); appId is part of the scoped key below.
+  if (!target.appId && !target.openId && !target.unionId && !target.userId) return {};
   return { codexAppSubstituteKey: JSON.stringify([sender, target.appId, target.openId, target.unionId, target.userId]) };
 }
 

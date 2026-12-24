@@ -59,6 +59,17 @@ describe('Codex App runner input protocol', () => {
     expect(dutySteerBatch(root, [a, b], 'om_b')).toEqual([a]);
   });
 
+  it('forwards the scoped key on an upgrade-steer frame so the runner keeps strict matching', () => {
+    const encoded = encodeRunnerInput('follow', undefined, 'om_follow', {
+      upgradeSteerToken: 'a'.repeat(64),
+      substituteKey: 'pair',
+    });
+    const payload = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    expect(payload.type).toBe('upgrade_steer');
+    expect(payload.upgradeSteerToken).toBe('a'.repeat(64));
+    expect(payload.codexAppSubstituteKey).toBe('pair');
+  });
+
   it('keeps legacy envelopes without correlation or a sidecar valid', () => {
     expect(decodeCodexAppRunnerInput(encodedLine({
       type: 'message',

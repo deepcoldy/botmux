@@ -44702,7 +44702,7 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || codexAppControlFatal || codexAppControlStopping || codexAppCompletionAwaitingFinal
       || !codexAppTurnLiveness.hasActiveTurn() || cap.socket !== codexAppControlActiveSocket || cap.socket.destroyed
       || !next.turnId?.startsWith('om_') || next.turnId === cap.turnId || !next.codexAppDispatchId
-      || !next.codexAppSteerable || next.queueAfterActiveTurn || next.dispatchAttempt !== undefined
+      || (!next.codexAppSteerable && !next.codexAppSubstituteKey) || next.queueAfterActiveTurn || next.dispatchAttempt !== undefined
       || next.scheduledRun || next.durablePrimaryInbox || next.vcMeetingImTurnOrigin || activeTurnBlocks(next)) return;
   const connection = codexAppControlConnections.get(cap.socket);
   if (!connection?.authenticated || connection.challenge !== cap.challenge) return;
@@ -44719,6 +44719,10 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
       || typeof entry.requesterOpenId !== 'string' || !entry.requesterOpenId.startsWith('ou_')
       || entry.requesterOpenId !== caller.requestUserOpenId) return;
+  // The recovered root keeps its scoped substitute key on the durable entry
+  // even though the reservation projects it to the generic steerable bit. The
+  // upgrade token must only release a follow-up from the same sender+target.
+  if (entry.codexAppSubstituteKey !== next.codexAppSubstituteKey) return;
   return cap.token;
 }
 

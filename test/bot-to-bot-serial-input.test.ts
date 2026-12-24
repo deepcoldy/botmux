@@ -315,6 +315,15 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     expect(policy().codexAppSteerable).toBeUndefined();
     expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, { target: { name: 'Owner' } })).toEqual({});
+    // App-only (bot/app) substitute targets carry a stable appId and must merge too.
+    const appTrigger = { target: { appId: 'cli_target_app' } };
+    const appPolicy = resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, appTrigger);
+    expect(appPolicy.codexAppSubstituteKey).toBe(JSON.stringify(['ou_b2b_owner', 'cli_target_app', null, null, null]));
+    expect(resolveThreadReplyCodexAppSteerPolicy(
+      session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, appTrigger,
+    )).toEqual({});
+    // Different target identities produce distinct scoped keys.
+    expect(appPolicy.codexAppSubstituteKey).not.toBe(policy().codexAppSubstituteKey);
     expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, messageListener: true }, trigger)).toEqual({});
     session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
     expect(policy()).toEqual({});
