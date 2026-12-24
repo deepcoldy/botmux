@@ -10,17 +10,18 @@ import {
   normalizePlatformUrl,
   normalizePersistedPlatformUrl,
   readPlatformBinding,
-  readPlatformBindingByUrl,
   readPlatformBindingSnapshot,
+  readRetiredPlatformMachineIds,
   rotatePendingPlatformMachineId,
   setPrimaryPlatformBinding,
   upsertPlatformBinding,
+  withCurrentPrimaryPlatformBinding,
   type PlatformBinding,
 } from './binding.js';
 import { postJson, type PostJsonOptions, type PostJsonResult } from './platform-http.js';
 import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.js';
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
-import { readGlobalConfig, mergeGlobalConfig } from '../global-config.js';
+import { readGlobalConfig, mergeGlobalConfig, updateGlobalConfig, type GlobalConfig } from '../global-config.js';
 import { isManagedAgentHostCommandContext } from './host-command-context.js';
 import { platformMachineBaseUrlForBinding } from './machine-url.js';
 import type { repairOpenPlatformRedirects } from '../setup/open-platform-redirect-repair.js';
@@ -40,6 +41,7 @@ export interface BindCommandDependencies {
   callDashboard?: typeof callDashboard;
   readGlobalConfig?: typeof readGlobalConfig;
   mergeGlobalConfig?: typeof mergeGlobalConfig;
+  updateGlobalConfig?: typeof updateGlobalConfig;
   repairOpenPlatformRedirects?: typeof repairOpenPlatformRedirects;
   stdin?: NodeJS.ReadableStream;
 }
@@ -364,7 +366,7 @@ function warnHardRebindFailure(result: DashboardResult, committedAction: string)
       `⚠️ ${committedAction}，但运行中的后台服务版本较旧或认证未刷新${status ? `（HTTP ${status}）` : ''}；请执行 botmux restart 立即生效。`,
     );
   } else {
-    const detail = result.ok ? '' : sanitizeRebindDetail(result.detail || result.reason);
+    const detail = result.ok ? '' : result.detail || result.reason;
     console.error(`⚠️ ${committedAction}，但运行中的隧道未确认刷新（${detail}）；请执行 botmux restart 后重试，或检查 dashboard 状态。`);
   }
   process.exitCode = 1;
@@ -415,34 +417,54 @@ async function finishSuccessfulBinding(
   deps: BindCommandDependencies,
   expectedRevision?: number,
   pendingMachineId?: string,
+  expectedBinding?: PlatformBinding | null,
 ): Promise<void> {
-  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId });
+  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId, expectedBinding });
   const isPrimary = saved.primary === binding.platformUrl;
-  const primaryBinding = saved.bindings.find(candidate => candidate.platformUrl === saved.primary) ?? binding;
   const patch: { remoteAccess?: boolean; oauthRedirectBase?: string; oauthRedirectBaseSource?: 'platform_auto' } = {};
   let configUpdated = true;
   try {
-    const current = (deps.readGlobalConfig ?? readGlobalConfig)();
-    // 只有用户从未显式设置过时，首次/后续绑定才把 remoteAccess 落为 true。
-    // 这是显式化写值；运行时判据 isRemoteAccessEnabled() 本身已是
-    // 「已绑定且未显式 false ⇒ 开」，所以缺这个键的旧机器也会默认走平台链接。
-    // 显式 false 永远保留（重绑不覆盖），OAuth 自动派生也遵循同一条边界。
-    if (current.remoteAccess === undefined) patch.remoteAccess = true;
-    // OAuth follows the same opt-in boundary. An explicit null is a durable
-    // loopback choice, not a missing value; a manual origin always wins.
-    const initializeAutomaticOAuth = current.oauthRedirectBase === undefined && current.remoteAccess !== false;
-    const refreshAutomaticOAuth = current.oauthRedirectBaseSource === 'platform_auto'
-      && typeof current.oauthRedirectBase === 'string';
-    if (initializeAutomaticOAuth || refreshAutomaticOAuth) {
-      const nextBase = machineRemoteUrl(primaryBinding);
-      // Secondary rebinds commonly leave the primary callback unchanged. Avoid a
-      // pointless config rewrite and its failure window in that case.
-      if (current.oauthRedirectBase !== nextBase || current.oauthRedirectBaseSource !== 'platform_auto') {
-        patch.oauthRedirectBase = nextBase;
-        patch.oauthRedirectBaseSource = 'platform_auto';
+    const derivePatch = (current: GlobalConfig, primaryBinding: PlatformBinding | null): typeof patch => {
+      const next: typeof patch = {};
+      if (!primaryBinding) return next;
+      // 只有用户从未显式设置过时，首次/后续绑定才把 remoteAccess 落为 true。
+      // 显式 false、loopback 与手工 OAuth 永远优先。
+      if (current.remoteAccess === undefined) next.remoteAccess = true;
+      const initializeAutomaticOAuth = current.oauthRedirectBase === undefined && current.remoteAccess !== false;
+      const refreshAutomaticOAuth = current.oauthRedirectBaseSource === 'platform_auto'
+        && typeof current.oauthRedirectBase === 'string';
+      if (initializeAutomaticOAuth || refreshAutomaticOAuth) {
+        const nextBase = machineRemoteUrl(primaryBinding);
+        // Secondary rebinds commonly leave the primary callback unchanged. Avoid a
+        // pointless config rewrite and its failure window in that case.
+        if (current.oauthRedirectBase !== nextBase || current.oauthRedirectBaseSource !== 'platform_auto') {
+          next.oauthRedirectBase = nextBase;
+          next.oauthRedirectBaseSource = 'platform_auto';
+        }
       }
+      return next;
+    };
+    const lockedUpdate = deps.updateGlobalConfig
+      ?? (deps.readGlobalConfig === undefined && deps.mergeGlobalConfig === undefined ? updateGlobalConfig : undefined);
+    if (lockedUpdate) {
+      withCurrentPrimaryPlatformBinding(primaryBinding => {
+        lockedUpdate(current => {
+          const next = derivePatch(current, primaryBinding);
+          Object.assign(patch, next);
+          return next;
+        });
+      });
+    } else {
+      const current = (deps.readGlobalConfig ?? readGlobalConfig)();
+      withCurrentPrimaryPlatformBinding(primaryBinding => {
+        // Another bind may have committed since our upsert returned. Pin and use
+        // the latest primary so this older completion cannot restore its own
+        // stale machine callback after the newer generation has already won.
+        const next = derivePatch(current, primaryBinding);
+        Object.assign(patch, next);
+        if (Object.keys(next).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(next);
+      });
     }
-    if (Object.keys(patch).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(patch);
   } catch (error) {
     configUpdated = false;
     warnCommittedConfigFailure('本地绑定已写入', error);
@@ -503,7 +525,8 @@ async function bindWithCredential(
     platformUrl = normalizePlatformUrl(platformOverride || deps.env?.BOTMUX_PLATFORM_URL || process.env.BOTMUX_PLATFORM_URL || '');
     code = credential;
   }
-  const existing = readPlatformBindingByUrl(platformUrl);
+  const snapshot = readPlatformBindingSnapshot();
+  const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
   const machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
   const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
   const response = await postWithIpFamilyFallback(
@@ -524,7 +547,7 @@ async function bindWithCredential(
     machineId: existing?.machineId || body.machineId || machineId,
     machineToken: body.machineToken,
     name,
-  }, makePrimary, deps, undefined, machineId);
+  }, makePrimary, deps, snapshot.revision, machineId, existing);
 }
 
 function isMachineRetiredResponse(response: PostJsonResult): boolean {
@@ -555,6 +578,7 @@ async function bindWithUrlLogin(
   }
   let rotatedIdentity = fresh;
   let automaticRotationUsed = false;
+  const retiredRequestMachineIds = new Set(readRetiredPlatformMachineIds(platformUrl));
   const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
   const post = deps.postJson ?? postJson;
   const controller = new AbortController();
@@ -565,14 +589,23 @@ async function bindWithUrlLogin(
   };
   const rotateRetiredMachineId = (): void => {
     if (automaticRotationUsed) {
+      retiredRequestMachineIds.add(machineId);
+      rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
+        expectedMachineId: machineId,
+        expectedRevision: bindingRevision,
+        retiredMachineId: machineId,
+        recordRetiredOnly: true,
+      });
       throw new BindFailure(
         `新机器 ID 仍被平台判定为已停用（machine_retired），已停止自动重试。请稍后执行 botmux bind ${platformUrl} --fresh；若仍失败，请联系平台管理员检查机器停用记录。`,
       );
     }
+    retiredRequestMachineIds.add(machineId);
     const rotation = rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
       expectedMachineId: machineId,
       expectedRevision: bindingRevision,
       reuseDifferentPending: true,
+      retiredMachineId: machineId,
     });
     machineId = rotation.machineId;
     bindingRevision = rotation.revision;
@@ -595,6 +628,8 @@ async function bindWithUrlLogin(
         if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
         throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}`);
       }
+      // A late HTTP completion after SIGINT must not rotate durable state.
+      if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
       if (isMachineRetiredResponse(created)) {
         rotateRetiredMachineId();
         continue;
@@ -680,8 +715,14 @@ async function bindWithUrlLogin(
         if (body.status === 'pending') continue;
         if (body.status !== 'approved') throw new BindFailure('平台返回了未知的 URL 登录状态，未写入绑定。');
         if (!body.machineToken) throw new BindFailure('平台已批准登录，但响应缺少 machineToken，未写入绑定。');
-        const approvedMachineId = body.machineId || machineId;
-        if (rotatedIdentity && existing && approvedMachineId === existing.machineId && approvedMachineId !== machineId) {
+        if (body.machineId !== undefined && (typeof body.machineId !== 'string' || !body.machineId.trim())) {
+          throw new BindFailure('平台已批准登录，但响应包含无效的 machineId，未写入绑定。');
+        }
+        const approvedMachineId = body.machineId === undefined ? machineId : body.machineId.trim();
+        const echoedRetiredRequest = retiredRequestMachineIds.has(approvedMachineId);
+        const echoedReplacedCommitted = rotatedIdentity && existing !== null
+          && (approvedMachineId === existing.machineId || approvedMachineId === existing.requestMachineId);
+        if (approvedMachineId !== machineId && (echoedRetiredRequest || echoedReplacedCommitted)) {
           throw new BindFailure(`平台在新机器 ID 获批后仍返回已停用的旧机器 ID，未写入绑定；请执行 botmux bind ${platformUrl} --fresh 重试。`);
         }
         await finishSuccessfulBinding({

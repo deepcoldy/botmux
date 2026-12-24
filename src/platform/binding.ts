@@ -38,7 +38,7 @@ export interface PlatformTeam {
 }
 
 interface PlatformBindingState {
-  /** Monotonic local mutation marker used to reject late device-auth completions. */
+  /** Monotonic identity/pending generation; primary/team metadata writes do not advance it. */
   revision: number;
   primary: string | null;
   bindings: PlatformBinding[];
@@ -285,8 +285,11 @@ function withLockedBindingState<T>(
     } catch (error) {
       // Match the legacy write behaviour: malformed JSON can be repaired by a
       // fresh bind, while unsafe host-file shapes have already thrown above.
-      if (error instanceof SyntaxError) state = { revision: 0, primary: null, bindings: [] };
-      else throw error;
+      if (error instanceof SyntaxError) {
+        // Repair malformed JSON without ever lowering the independent durable
+        // tombstone: an older approval may still be waiting on that generation.
+        state = withPersistedRevision({ revision: 0, primary: null, bindings: [] });
+      } else throw error;
     }
     return mutate(state, parent);
   }) as NonThenable<T>);
@@ -326,6 +329,19 @@ export function readPlatformBindingSnapshot(): {
   }));
 }
 
+/**
+ * Pin the latest primary identity while running a synchronous post-commit side
+ * effect. A bind that lost the generation race therefore derives its callback
+ * from the newer winner rather than from its own stale upsert return value.
+ * The callback may acquire the global-config lock (binding -> config order), but
+ * must never return a Promise or re-enter binding mutations.
+ */
+export function withCurrentPrimaryPlatformBinding<T>(
+  action: (primary: PlatformBinding | null) => NonThenable<T>,
+): T {
+  return withLockedBindingState(state => action(primaryOf(state)));
+}
+
 export function readPlatformBindingRevision(): number {
   return readBindingState().revision;
 }
@@ -353,7 +369,13 @@ export function writePlatformBinding(binding: PlatformBinding): void {
 /** 按规范化 platformUrl 新增或覆盖一个平台；默认不改变已有主平台。 */
 export function upsertPlatformBinding(
   binding: PlatformBinding,
-  opts: { makePrimary?: boolean; expectedRevision?: number; pendingMachineId?: string } = {},
+  opts: {
+    makePrimary?: boolean;
+    expectedRevision?: number;
+    pendingMachineId?: string;
+    /** Null requires the platform to remain absent; identity matches ignore metadata-only writes. */
+    expectedBinding?: { machineId: string; machineToken: string } | null;
+  } = {},
 ): { primary: string; bindings: PlatformBinding[] } {
   const normalized = normalizeBinding(binding);
   if (!normalized) throw new Error('平台绑定字段无效');
@@ -365,6 +387,15 @@ export function upsertPlatformBinding(
     const previousPrimary = primaryOf(state);
     const index = state.bindings.findIndex(item => item.platformUrl === normalized.platformUrl);
     const existing = index >= 0 ? state.bindings[index] : undefined;
+    if (opts.expectedBinding !== undefined) {
+      const matches = opts.expectedBinding === null
+        ? existing === undefined
+        : existing?.machineId === opts.expectedBinding.machineId
+          && existing.machineToken === opts.expectedBinding.machineToken;
+      if (!matches) {
+        throw new Error('平台绑定身份已在凭证绑定期间变化；本次未覆盖其他操作，请重新执行 bind');
+      }
+    }
     const legacyPending = existing && existing.requestMachineId === undefined
       ? capturePendingMachineIdForCleanup(normalized.platformUrl)
       : {};
@@ -425,9 +456,7 @@ export function setPrimaryPlatformBinding(platformUrl: string): PlatformBinding 
     const previousPrimary = primaryOf(state);
     if (previousPrimary?.platformUrl !== nextPrimary.platformUrl) {
       clearPlatformClientDefaultsForRebind();
-      const nextRevision = state.revision + 1;
-      const data = serializeCommit({ revision: nextRevision, primary: nextPrimary.platformUrl, bindings: state.bindings });
-      writeRevision(nextRevision);
+      const data = serializeCommit({ revision: state.revision, primary: nextPrimary.platformUrl, bindings: state.bindings });
       parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     }
     return nextPrimary;
@@ -690,9 +719,7 @@ export function setPlatformTeams(
     const bindings = [...state.bindings];
     bindings[index] = { ...current, teams: normalizedTeams };
     const primary = primaryOf(state)?.platformUrl ?? null;
-    const nextRevision = state.revision + 1;
-    const data = serializeCommit({ revision: nextRevision, primary, bindings });
-    writeRevision(nextRevision);
+    const data = serializeCommit({ revision: state.revision, primary, bindings });
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return normalizedTeams;
   });
@@ -829,25 +856,28 @@ export function removePendingPlatformRemoval(item: PendingPlatformRemovalInput):
 
 interface PendingMachineIdsParseResult {
   entries: Record<string, string>;
+  /** Retired request lineage for each pending generation; cleared with that pending row. */
+  retired: Record<string, string[]>;
   corrupt: boolean;
 }
 
 function parsePendingMachineIds(raw: string | null): PendingMachineIdsParseResult {
-  if (raw === null) return { entries: {}, corrupt: false };
+  if (raw === null) return { entries: {}, retired: {}, corrupt: false };
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
-    return { entries: {}, corrupt: true };
+    return { entries: {}, retired: {}, corrupt: true };
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return { entries: {}, corrupt: true };
+    return { entries: {}, retired: {}, corrupt: true };
   }
   const record = value as Record<string, unknown>;
   if (record.version !== 1 || !record.entries || typeof record.entries !== 'object' || Array.isArray(record.entries)) {
-    return { entries: {}, corrupt: true };
+    return { entries: {}, retired: {}, corrupt: true };
   }
   const entries: Record<string, string> = {};
+  const retired: Record<string, string[]> = {};
   let corrupt = false;
   for (const [rawUrl, rawMachineId] of Object.entries(record.entries as Record<string, unknown>)) {
     if (typeof rawMachineId !== 'string') {
@@ -867,11 +897,46 @@ function parsePendingMachineIds(raw: string | null): PendingMachineIdsParseResul
       corrupt = true;
     }
   }
-  return { entries, corrupt };
+  if (record.retired !== undefined) {
+    if (!record.retired || typeof record.retired !== 'object' || Array.isArray(record.retired)) {
+      corrupt = true;
+    } else {
+      for (const [rawUrl, rawIds] of Object.entries(record.retired as Record<string, unknown>)) {
+        if (!Array.isArray(rawIds)) {
+          corrupt = true;
+          continue;
+        }
+        const ids: string[] = [];
+        for (const rawId of rawIds) {
+          if (typeof rawId !== 'string' || !rawId.trim()) {
+            corrupt = true;
+            continue;
+          }
+          const id = rawId.trim();
+          if (!ids.includes(id)) ids.push(id);
+        }
+        try {
+          const normalized = normalizePersistedPlatformUrl(rawUrl);
+          if (normalized !== rawUrl) corrupt = true;
+          if (ids.length > 0) retired[normalized] = ids;
+        } catch {
+          corrupt = true;
+        }
+      }
+    }
+  }
+  return { entries, retired, corrupt };
 }
 
-function serializePendingMachineIds(entries: Record<string, string>): string {
-  const data = `${JSON.stringify({ version: 1, entries }, null, 2)}\n`;
+function serializePendingMachineIds(
+  entries: Record<string, string>,
+  retired: Record<string, string[]> = {},
+): string {
+  const data = `${JSON.stringify({
+    version: 1,
+    entries,
+    ...(Object.keys(retired).length > 0 ? { retired } : {}),
+  }, null, 2)}\n`;
   if (Buffer.byteLength(data, 'utf8') > PLATFORM_BINDING_MAX_BYTES) {
     throw new Error(`平台待完成绑定状态超过 ${PLATFORM_BINDING_MAX_BYTES} 字节上限，本次未写入`);
   }
@@ -901,19 +966,29 @@ export function ensurePendingPlatformMachineId(
 ): string {
   const normalized = normalizePlatformUrl(platformUrl);
   return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
-    const { entries, corrupt } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
+    const { entries, retired, corrupt } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
     if (Object.prototype.hasOwnProperty.call(entries, normalized)) {
       if (corrupt) {
-        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+        parent.writeLeaf(serializePendingMachineIds(entries, retired), PLATFORM_BINDING_MAX_BYTES);
       }
       return entries[normalized]!;
     }
     const machineId = (generate ? generate() : randomBytes(8).toString('hex')).trim();
     if (!machineId) throw new Error('生成的机器 ID 不能为空');
+    if ((retired[normalized] ?? []).includes(machineId)) {
+      throw new Error('新机器 ID 已在平台停用，未复用旧代际；请重新执行 bind');
+    }
     entries[normalized] = machineId;
-    parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+    parent.writeLeaf(serializePendingMachineIds(entries, retired), PLATFORM_BINDING_MAX_BYTES);
     return machineId;
   }));
+}
+
+/** Read the durable retired lineage attached to a platform's pending generation. */
+export function readRetiredPlatformMachineIds(platformUrl: string): string[] {
+  const normalized = normalizePlatformUrl(platformUrl);
+  const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+  return [...(parsePendingMachineIds(raw).retired[normalized] ?? [])];
 }
 
 /**
@@ -959,6 +1034,10 @@ export function rotatePendingPlatformMachineId(
     expectedMachineId?: string;
     expectedRevision?: number;
     reuseDifferentPending?: boolean;
+    /** Persist the request ID whose terminal machine_retired caused this rotation. */
+    retiredMachineId?: string;
+    /** Only tombstone the current pending ID; do not allocate or adopt a successor. */
+    recordRetiredOnly?: boolean;
   } = {},
 ): { machineId: string; revision: number } {
   const normalized = normalizePlatformUrl(platformUrl);
@@ -968,36 +1047,60 @@ export function rotatePendingPlatformMachineId(
     }
     const committed = state.bindings.find(binding => binding.platformUrl === normalized);
     return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
-      const { entries } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
+      const { entries, retired } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
       const pending = Object.prototype.hasOwnProperty.call(entries, normalized)
         ? entries[normalized]
         : undefined;
-      const adoptPending = opts.reuseDifferentPending === true && pending !== undefined
-        && pending !== opts.expectedMachineId;
+      const retiredIds = retired[normalized] ?? [];
+      // A committed request alias can survive only as a failed post-commit
+      // cleanup. Neither it nor an explicitly retired pending ID is evidence
+      // of a newer viable generation.
+      const pendingIsCommittedRequestAlias = pending !== undefined
+        && committed?.requestMachineId !== undefined
+        && pending === committed.requestMachineId;
+      const pendingIsRetired = pending !== undefined && retiredIds.includes(pending);
+      const recordRetiredOnly = opts.recordRetiredOnly === true;
+      if (recordRetiredOnly && (pending === undefined || pending !== opts.expectedMachineId)) {
+        throw new Error('平台待完成绑定的机器 ID 已变化；本次未记录旧代际，请重新执行 bind');
+      }
+      const adoptPending = !recordRetiredOnly && opts.reuseDifferentPending === true && pending !== undefined
+        && pending !== opts.expectedMachineId
+        && !pendingIsCommittedRequestAlias
+        && !pendingIsRetired;
       let machineId: string;
-      if (adoptPending) {
+      if (recordRetiredOnly) {
+        machineId = pending!;
+      } else if (adoptPending) {
         machineId = pending;
       } else {
         if (opts.expectedMachineId !== undefined && pending !== undefined
-          && pending !== opts.expectedMachineId) {
+          && pending !== opts.expectedMachineId
+          && !pendingIsCommittedRequestAlias
+          && !pendingIsRetired) {
           throw new Error('平台待完成绑定的机器 ID 已变化；本次未覆盖新代际，请使用 --fresh 重试');
         }
         machineId = (generate ? generate() : randomBytes(8).toString('hex')).trim();
         if (!machineId) throw new Error('生成的机器 ID 不能为空');
-        if (machineId === committed?.machineId || machineId === pending) {
+        if (machineId === committed?.machineId || machineId === committed?.requestMachineId
+          || machineId === pending || retiredIds.includes(machineId)) {
           throw new Error('新机器 ID 与旧 ID 相同，未发起轮换；请重新执行 bind');
         }
       }
+      if (opts.retiredMachineId) {
+        const retiredMachineId = opts.retiredMachineId.trim();
+        if (retiredMachineId && !retiredIds.includes(retiredMachineId)) {
+          retired[normalized] = [...retiredIds, retiredMachineId];
+        }
+      }
+      if (!adoptPending) entries[normalized] = machineId;
+      const data = serializePendingMachineIds(entries, retired);
       const nextRevision = state.revision + 1;
       // Write-ahead invalidation comes first. A crash before the pending write
       // can require another bind, but can never let a pre-rotation approval land.
       writeRevision(nextRevision);
-      if (!adoptPending) {
-        // One atomic value replacement retires the old pending generation and
-        // persists its successor before the retry request is sent.
-        entries[normalized] = machineId;
-        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
-      }
+      // Pending identity and its retired lineage share one atomic leaf write,
+      // including when an already-rotated pending generation is adopted.
+      parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
       return { machineId, revision: nextRevision };
     }));
   });
@@ -1031,31 +1134,32 @@ export function clearPendingPlatformMachineId(
     }
     const raw = parent.readLeaf(PLATFORM_BINDING_MAX_BYTES);
     if (raw === null) return false;
-    const { entries, corrupt } = parsePendingMachineIds(raw);
+    const { entries, retired, corrupt } = parsePendingMachineIds(raw);
     const current = Object.prototype.hasOwnProperty.call(entries, normalized) ? entries[normalized]! : undefined;
+    const hasRetired = Object.prototype.hasOwnProperty.call(retired, normalized);
+    const isEmpty = (): boolean => Object.keys(entries).length === 0 && Object.keys(retired).length === 0;
     if (expectedMachineId !== undefined) {
       // Conditional cleanup from a bind completion. A missing or mismatched
       // entry belongs to a newer generation and must be preserved.
       if (current === undefined || current !== expectedMachineId) return false;
-      // Exact match: remove the target. If a sibling entry was corrupt, the
-      // parsed `entries` already dropped it; rewrite the surviving valid rows so
-      // the corrupt sibling is purified instead of freezing the whole file.
       delete entries[normalized];
-      if (Object.keys(entries).length === 0) {
+      delete retired[normalized];
+      if (isEmpty()) {
         parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
       } else {
-        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+        parent.writeLeaf(serializePendingMachineIds(entries, retired), PLATFORM_BINDING_MAX_BYTES);
       }
       return true;
     }
-    const hadEntry = current !== undefined;
+    const hadEntry = current !== undefined || hasRetired;
     delete entries[normalized];
-    if (Object.keys(entries).length === 0) {
+    delete retired[normalized];
+    if (isEmpty()) {
       parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
       return hadEntry;
     }
     if (hadEntry || corrupt) {
-      parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+      parent.writeLeaf(serializePendingMachineIds(entries, retired), PLATFORM_BINDING_MAX_BYTES);
     }
     return hadEntry;
   }));
@@ -1087,13 +1191,14 @@ function inspectPendingForUnbind(normalizedUrl: string | undefined): {
     // is advanced; the subsequent clear re-raises for the caller to surface.
     return { fileExists: true, relevant: true };
   }
-  const { entries, corrupt } = parsePendingMachineIds(raw);
+  const { entries, retired, corrupt } = parsePendingMachineIds(raw);
   if (normalizedUrl === undefined) {
-    return { fileExists: true, relevant: corrupt || Object.keys(entries).length > 0 };
+    return { fileExists: true, relevant: corrupt || Object.keys(entries).length > 0 || Object.keys(retired).length > 0 };
   }
   return {
     fileExists: true,
-    relevant: corrupt || Object.prototype.hasOwnProperty.call(entries, normalizedUrl),
+    relevant: corrupt || Object.prototype.hasOwnProperty.call(entries, normalizedUrl)
+      || Object.prototype.hasOwnProperty.call(retired, normalizedUrl),
   };
 }
 
