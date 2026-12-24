@@ -17,6 +17,7 @@ import {
   upsertPlatformBinding,
   withCurrentPrimaryPlatformBinding,
   type PlatformBinding,
+  type PlatformBindingSnapshot,
 } from './binding.js';
 import { postJson, getJson, type PostJsonOptions, type PostJsonResult } from './platform-http.js';
 import {
@@ -37,6 +38,7 @@ export const BIND_CREDENTIAL_MAX_BYTES = 64 * 1024;
 export interface BindCommandDependencies {
   isAgentContext?: () => boolean;
   postJson?: (url: string, body: unknown, opts?: PostJsonOptions) => Promise<PostJsonResult>;
+  getJson?: typeof getJson;
   openBrowser?: (url: string) => void;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -421,11 +423,20 @@ async function finishSuccessfulBinding(
   binding: PlatformBinding,
   makePrimary: boolean,
   deps: BindCommandDependencies,
-  expectedRevision?: number,
+  snapshot: PlatformBindingSnapshot,
   pendingMachineId?: string,
   expectedBinding?: PlatformBinding | null,
+  aliasBinding?: PlatformBinding,
 ): Promise<void> {
-  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId, expectedBinding });
+  const saved = upsertPlatformBinding(binding, {
+    makePrimary,
+    expectedSnapshot: snapshot,
+    companionAuthorityUrls: aliasBinding
+      ? [aliasBinding.platformUrl, binding.platformUrl]
+      : binding.companionOrigins !== undefined ? [binding.platformUrl] : [],
+    pendingMachineId,
+    expectedBinding,
+  });
   const isPrimary = saved.primary === binding.platformUrl;
   const patch: { remoteAccess?: boolean; oauthRedirectBase?: string; oauthRedirectBaseSource?: 'platform_auto' } = {};
   let configUpdated = true;
@@ -658,7 +669,7 @@ async function bindWithCredential(
     machineToken: body.machineToken,
     name,
     ...(companionOrigins ? { companionOrigins } : {}),
-  }, makePrimary, deps, snapshot.revision, machineId, existing);
+  }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
 }
 
 function isMachineRetiredResponse(response: PostJsonResult): boolean {
@@ -852,7 +863,7 @@ async function bindWithUrlLogin(
           machineToken: body.machineToken,
           name,
           ...(companionOrigins ? { companionOrigins } : {}),
-        }, makePrimary, deps, bindingRevision, machineId, existing);
+        }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
         return;
       }
     }

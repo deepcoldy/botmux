@@ -3,6 +3,7 @@
  * These claims are routing metadata, never credentials. Invalid or incomplete
  * claims produce no companion origin instead of weakening an existing binding.
  */
+import type { PlatformBinding } from './binding.js';
 
 export interface PlatformOriginPair {
   publicBaseUrl: string;
@@ -85,6 +86,22 @@ export function platformOriginPairFromTunnelClaims(value: {
     publicBaseUrl: value.viewerBaseUrl,
     tunnelBaseUrl: value.tunnelBaseUrl,
   });
+}
+
+/**
+ * Two durable rows represent one logical platform only when both authenticated
+ * companion lists point at each other and their machine identity is identical.
+ */
+export function isReciprocalSameMachineAlias(
+  left: Pick<PlatformBinding, 'platformUrl' | 'machineId' | 'companionOrigins'>,
+  right: Pick<PlatformBinding, 'platformUrl' | 'machineId' | 'companionOrigins'>,
+): boolean {
+  return left.platformUrl !== right.platformUrl
+    && left.machineId === right.machineId
+    && left.companionOrigins?.length === 1
+    && left.companionOrigins[0] === right.platformUrl
+    && right.companionOrigins?.length === 1
+    && right.companionOrigins[0] === left.platformUrl;
 }
 
 /**

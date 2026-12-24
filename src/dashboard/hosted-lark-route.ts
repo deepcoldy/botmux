@@ -119,7 +119,8 @@ export async function handleHostedLarkRoute(
     return true;
   }
   const transport = config?.larkTransport;
-  if (transport?.mode !== 'hosted' || transport.platformUrl !== peer.platformUrl) {
+  const peerPlatformUrls = peer.platformUrls ?? (peer.platformUrl ? [peer.platformUrl] : []);
+  if (transport?.mode !== 'hosted' || !peerPlatformUrls.includes(transport.platformUrl)) {
     writeJson(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
     return true;
   }
@@ -128,7 +129,7 @@ export async function handleHostedLarkRoute(
     return true;
   }
 
-  const identity = { machineId: peer.machineId, platformUrl: peer.platformUrl };
+  const identity = { machineId: peer.machineId, platformUrl: transport.platformUrl };
   const identityKeys = hostedLarkIdentityKeysFor(identity);
   if (identityKeys.length === 0) {
     writeJson(res, 403, { error: 'hosted_identity_key_unavailable' });

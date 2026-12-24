@@ -4,9 +4,12 @@ import { readFileSync } from 'node:fs';
 import {
   clearPlatformBinding,
   PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_REVISION_PATH,
   readPlatformBindingByUrl,
   readPlatformBindingRevision,
   setPlatformCompanionOrigins,
+  setPlatformTeams,
+  unbindPlatformAtomic,
   upsertPlatformBinding,
 } from '../src/platform/binding.js';
 import { cmdBind, type BindCommandDependencies } from '../src/platform/bind.js';
@@ -103,6 +106,46 @@ describe('platform origin pair parsing and durable companions', () => {
     expect(readPlatformBindingRevision()).toBe(revision);
     expect(setPlatformCompanionOrigins([WEB], TUNNEL, { machineToken: 'stale-token' })).toEqual([]);
     expect(readPlatformBindingByUrl(TUNNEL)?.machineToken).toBe('next-token');
+  });
+
+  it('keeps the legacy revision tombstone numeric across companion metadata writes', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    setPlatformCompanionOrigins([WEB], TUNNEL, {
+      machineId: MACHINE,
+      machineToken: 'machine-token-canary',
+    });
+    // Older botmux versions parse this persistent file with Number(raw). Keep
+    // the metadata subset in its own file so a downgrade cannot become unbound.
+    expect(Number(readFileSync(PLATFORM_BINDING_REVISION_PATH, 'utf8'))).toBe(readPlatformBindingRevision());
+  });
+
+  it('applies one team-sync write to every verified alias without touching another platform', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'token-tunnel',
+      companionOrigins: [WEB],
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB,
+      machineId: MACHINE,
+      machineToken: 'token-web',
+      companionOrigins: [TUNNEL],
+    });
+    upsertPlatformBinding({ platformUrl: THIRD, machineId: 'machine-other', machineToken: 'token-third' });
+    const revision = readPlatformBindingRevision();
+    setPlatformTeams([{ teamId: 'team-shared', teamName: 'Shared Team' }], TUNNEL, {
+      machineId: MACHINE,
+      machineToken: 'token-tunnel',
+    });
+    expect(readPlatformBindingByUrl(TUNNEL)?.teams).toEqual([{ teamId: 'team-shared', teamName: 'Shared Team' }]);
+    expect(readPlatformBindingByUrl(WEB)?.teams).toEqual([{ teamId: 'team-shared', teamName: 'Shared Team' }]);
+    expect(readPlatformBindingByUrl(THIRD)?.teams).toBeUndefined();
+    expect(readPlatformBindingRevision()).toBe(revision + 1);
   });
 
   it('keeps a single-origin binding free of companion fields and fails closed on invalid metadata', () => {
@@ -276,6 +319,105 @@ describe('botmux bind companion discovery and fallback', () => {
     expect(process.exitCode).toBe(1);
     expect(readPlatformBindingByUrl(TUNNEL)).toBeNull();
     expect(readPlatformBindingByUrl(WEB)?.machineId).toBe('concurrent-machine');
+  });
+
+  it('merges registered companion and team writes that land during a credential bind', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+    });
+    const postJson = vi.fn(async () => {
+      setPlatformCompanionOrigins([WEB], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'old-machine-token',
+      });
+      setPlatformTeams([{ teamId: 'team-live', teamName: 'Live Team' }], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'old-machine-token',
+      });
+      return {
+        status: 200,
+        json: { machineId: MACHINE, machineToken: 'new-machine-token' },
+      };
+    });
+    await cmdBind(['one-time-code', '--platform', TUNNEL], bindDeps({
+      postJson,
+      getJson: vi.fn(async () => ({ status: 200, json: {} })),
+    }));
+    expect(process.exitCode).toBe(0);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      machineId: MACHINE,
+      machineToken: 'new-machine-token',
+      companionOrigins: [WEB],
+      teams: [{ teamId: 'team-live', teamName: 'Live Team' }],
+    });
+  });
+
+  it('rejects an identity ABA even when the final rows differ only by companion metadata', async () => {
+    const original = {
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+    };
+    upsertPlatformBinding(original);
+    const postJson = vi.fn(async () => {
+      unbindPlatformAtomic({ mode: 'url', url: TUNNEL });
+      upsertPlatformBinding(original);
+      setPlatformCompanionOrigins([WEB], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'old-machine-token',
+      });
+      return {
+        status: 200,
+        json: { machineId: MACHINE, machineToken: 'late-bind-token' },
+      };
+    });
+    await cmdBind(['one-time-code', '--platform', TUNNEL], bindDeps({
+      postJson,
+      getJson: vi.fn(async () => ({ status: 200, json: {} })),
+    }));
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      machineToken: 'old-machine-token',
+      companionOrigins: [WEB],
+    });
+  });
+
+  it('still rejects alias-authority companion drift during a fallback credential bind', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'old-machine-token',
+      companionOrigins: [WEB],
+    });
+    const postJson = vi.fn(async () => {
+      setPlatformCompanionOrigins([], TUNNEL, {
+        machineId: MACHINE,
+        machineToken: 'old-machine-token',
+      });
+      return {
+        status: 200,
+        json: {
+          machineId: MACHINE,
+          machineToken: 'new-machine-token',
+          viewerBaseUrl: WEB,
+          tunnelBaseUrl: TUNNEL,
+        },
+      };
+    });
+    const getJson = vi.fn(async (url: string) => {
+      if (url.startsWith(TUNNEL)) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      if (url === `${WEB}/healthz`) return { status: 200, json: { ok: true } };
+      return { status: 200, json: { publicBaseUrl: WEB, tunnelBaseUrl: TUNNEL } };
+    });
+    await cmdBind(['one-time-code', '--platform', TUNNEL], bindDeps({ postJson, getJson }));
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindingByUrl(WEB)).toBeNull();
+    expect(readPlatformBindingByUrl(TUNNEL)).toMatchObject({
+      machineToken: 'old-machine-token',
+      companionOrigins: [],
+    });
   });
 
   it('reuses machine identity and binds through a verified reachable companion when the old origin is unreachable', async () => {

@@ -509,6 +509,7 @@ import {
   readPlatformBindings,
   readPlatformBindingByUrl,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
@@ -11042,9 +11043,11 @@ const platformTunnels = new PlatformTunnelSupervisor({
   pendingStore: {
     load: readPendingPlatformRemovals,
     add: addPendingPlatformRemoval,
+    addAll: addPendingPlatformRemovals,
     remove: removePendingPlatformRemoval,
   },
   onBindingRemoved: revokeRemovedPlatformBinding,
+  isPrimary: binding => readPlatformBinding()?.platformUrl === binding.platformUrl,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,
     machineToken: binding.machineToken,
@@ -11070,6 +11073,8 @@ const platformTunnels = new PlatformTunnelSupervisor({
     let secondaryTeamSyncRev = '';
     const handle = startPlatformTunnelClient({
       binding,
+      representedBindings: hooks.representedBindings,
+      onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,

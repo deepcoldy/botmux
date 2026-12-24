@@ -7,7 +7,9 @@ import {
   clearPlatformBinding,
   readPlatformBindingByUrl,
   upsertPlatformBinding,
+  type PlatformBinding,
 } from '../src/platform/binding.js';
+import { hostedLarkIdentityKeysFor, hostedTurnProofKeysFor } from '../src/platform/hosted-lark-identity.js';
 import { PlatformOriginFailover } from '../src/platform/origin-failover.js';
 import {
   startPlatformTunnelClient,
@@ -17,6 +19,7 @@ import {
 
 const WEB = 'https://web.example.test';
 const TUNNEL = 'https://tunnel.example.test';
+const THIRD = 'https://third.example.test';
 const MACHINE = 'machine-dual-origin';
 
 class FakeSocket extends EventEmitter {
@@ -46,7 +49,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function startTunnel(originFailover: PlatformOriginFailover, log = vi.fn()) {
+function startTunnel(
+  originFailover: PlatformOriginFailover,
+  log = vi.fn(),
+  representedBindings?: readonly PlatformBinding[],
+  onRepresentedBindingsChanged?: () => void,
+) {
   const states: HostedTunnelStateSnapshot[] = [];
   const options: TunnelClientOptions = {
     binding: {
@@ -59,6 +67,8 @@ function startTunnel(originFailover: PlatformOriginFailover, log = vi.fn()) {
     getDashboardToken: () => null,
     getVersion: () => '0.0.0-test',
     applyClientDefaults: false,
+    representedBindings,
+    onRepresentedBindingsChanged,
     onConnectionStateChange: state => states.push(state),
     createWebSocket: url => new FakeSocket(url) as unknown as WebSocket,
     originFailover,
@@ -188,6 +198,44 @@ describe('platform tunnel companion failover', () => {
     expect(probe).not.toHaveBeenCalled();
   });
 
+  it.each([404, 502, 503, 504])('fails over after a gateway HTTP %i control handshake response', async status => {
+    const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe,
+      log: () => {},
+    });
+    startTunnel(selector);
+    FakeSocket.instances[0]!.emit('unexpected-response', {}, { statusCode: status });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selector.activeOrigin()).toBe(WEB);
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
+  it('applies gateway status failover to data handshakes without replaying the failed stream dial', async () => {
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe: async () => ({ ok: true, reason: 'verified' }),
+      log: () => {},
+    });
+    startTunnel(selector);
+    const control = FakeSocket.instances[0]!;
+    control.readyState = 1;
+    control.emit('open');
+    control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+    control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'stream-gateway-down' }));
+    const failedWave = FakeSocket.instances.slice(3, 6);
+    failedWave[0]!.emit('unexpected-response', {}, { statusCode: 503 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selector.activeOrigin()).toBe(WEB);
+    expect(failedWave.every(socket => new URL(socket.url).origin === 'wss://tunnel.example.test')).toBe(true);
+
+    control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'stream-after-gateway-down' }));
+    expect(FakeSocket.instances.slice(-3).map(socket => new URL(socket.url).origin)).toEqual([
+      'wss://web.example.test', 'wss://web.example.test', 'wss://web.example.test',
+    ]);
+  });
+
   it('does not probe after the tunnel has stopped', async () => {
     const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
     const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
@@ -199,6 +247,96 @@ describe('platform tunnel companion failover', () => {
     handle.stop();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(probe).not.toHaveBeenCalled();
+  });
+
+  it.each([404, 502, 503, 504])('ignores a late DATA HTTP %i handshake after stop', async status => {
+    const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe,
+      log: () => {},
+    });
+    const { handle } = startTunnel(selector);
+    const control = FakeSocket.instances[0]!;
+    control.readyState = 1;
+    control.emit('open');
+    control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+    control.emit('message', JSON.stringify({ type: 'open-stream', streamId: 'late-data-after-stop' }));
+    const data = FakeSocket.instances.at(-1)!;
+    handle.stop();
+    data.emit('unexpected-response', {}, { statusCode: status });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe).not.toHaveBeenCalled();
+    expect(selector.activeOrigin()).toBe(TUNNEL);
+  });
+
+  it('registers hosted identity and health for every authenticated alias on one control', () => {
+    const owner: PlatformBinding = {
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'token-owner',
+      companionOrigins: [WEB],
+    };
+    const alias: PlatformBinding = {
+      platformUrl: WEB,
+      machineId: MACHINE,
+      machineToken: 'token-alias',
+      companionOrigins: [TUNNEL],
+    };
+    const identityKey = 'a'.repeat(43);
+    const turnProofKey = 'b'.repeat(43);
+    const { handle, states } = startTunnel(
+      new PlatformOriginFailover(TUNNEL, [WEB], { log: () => {} }),
+      vi.fn(),
+      [owner, alias],
+    );
+    const control = FakeSocket.instances[0]!;
+    control.readyState = 1;
+    control.emit('open');
+    control.emit('message', JSON.stringify({
+      type: 'registered', machineId: MACHINE, hostedLarkIdentityKey: identityKey, hostedTurnProofKey: turnProofKey,
+    }));
+
+    for (const platformUrl of [TUNNEL, WEB]) {
+      expect(hostedLarkIdentityKeysFor({ machineId: MACHINE, platformUrl })).toEqual([identityKey]);
+      expect(hostedTurnProofKeysFor({ machineId: MACHINE, platformUrl })).toEqual([turnProofKey]);
+    }
+    expect(states.filter(state => state.state === 'connected').map(state => state.platformUrl)).toEqual([TUNNEL, WEB]);
+    handle.stop();
+    expect(hostedLarkIdentityKeysFor({ machineId: MACHINE, platformUrl: WEB })).toEqual([]);
+    expect(hostedTurnProofKeysFor({ machineId: MACHINE, platformUrl: WEB })).toEqual([]);
+  });
+
+  it('notifies represented membership changes immediately after an authenticated pair update', async () => {
+    const owner: PlatformBinding = {
+      platformUrl: TUNNEL,
+      machineId: MACHINE,
+      machineToken: 'machine-token-never-log',
+      companionOrigins: [WEB],
+    };
+    const alias: PlatformBinding = {
+      platformUrl: WEB,
+      machineId: MACHINE,
+      machineToken: 'token-alias',
+      companionOrigins: [TUNNEL],
+    };
+    upsertPlatformBinding(owner);
+    const onRepresentedBindingsChanged = vi.fn();
+    startTunnel(
+      new PlatformOriginFailover(TUNNEL, [WEB], { log: () => {} }),
+      vi.fn(),
+      [owner, alias],
+      onRepresentedBindingsChanged,
+    );
+    const control = FakeSocket.instances[0]!;
+    control.readyState = 1;
+    control.emit('open');
+    control.emit('message', JSON.stringify({
+      type: 'registered', machineId: MACHINE, viewerBaseUrl: TUNNEL, tunnelBaseUrl: THIRD,
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readPlatformBindingByUrl(TUNNEL)?.companionOrigins).toEqual([THIRD]);
+    expect(onRepresentedBindingsChanged).toHaveBeenCalledTimes(1);
   });
 
   it('persists and activates a valid registered pair while keeping health snapshots on the binding origin', async () => {

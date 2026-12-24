@@ -6,6 +6,7 @@ import {
   PLATFORM_BINDING_PATH,
   PLATFORM_PENDING_REMOVALS_PATH,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   clearPlatformBinding,
   readPendingPlatformRemovals,
   readPlatformBindings,
@@ -46,6 +47,7 @@ function pendingStore(): PlatformPendingRemovalStore {
   return {
     load: readPendingPlatformRemovals,
     add: item => { addPendingPlatformRemoval(item); },
+    addAll: items => { addPendingPlatformRemovals(items); },
     remove: item => { removePendingPlatformRemoval(item); },
   };
 }
@@ -78,6 +80,13 @@ describe('durable pending remote-unbound removals', () => {
     expect(removePendingPlatformRemoval(replacement)).toBe(true);
     expect(removePendingPlatformRemoval(pendingB)).toBe(true);
     expect(existsSync(PLATFORM_PENDING_REMOVALS_PATH)).toBe(false);
+  });
+
+  it('commits a multi-row pending write atomically when a later row conflicts', () => {
+    const first = { ...ID_A, removalId: 'shared-conflicting-removal' };
+    const conflict = { ...ID_B, removalId: first.removalId };
+    expect(() => addPendingPlatformRemovals([first, conflict])).toThrow(/代际冲突/);
+    expect(readPendingPlatformRemovals()).toEqual([]);
   });
 
   it('migrates identity-only v1 rows without letting their cleanup erase a new generation', () => {
@@ -179,6 +188,180 @@ describe('durable pending remote-unbound removals', () => {
     sup.reconcile();
     expect(starts).toEqual([A]);
     expect(sup.status()[0]?.running).toBe(true);
+  });
+
+  it('revokes both represented aliases when pending state becomes untrusted', () => {
+    const a = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(a);
+    upsertPlatformBinding(b);
+    const starts: string[] = [];
+    const revoked: string[] = [];
+    const stop = vi.fn();
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => removePlatformBinding(url, expected),
+      pendingStore: pendingStore(),
+      onBindingRemoved: binding => { revoked.push(binding.platformUrl); },
+      log: () => {},
+      startTunnel: binding => { starts.push(binding.platformUrl); return { stop }; },
+    });
+    sup.reconcile();
+    expect(starts).toEqual([A]);
+
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, '{broken\n');
+    sup.reconcile();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(revoked.sort()).toEqual([A, B]);
+    expect(sup.status().map(item => item.running)).toEqual([false, false]);
+
+    unlinkSync(PLATFORM_PENDING_REMOVALS_PATH);
+    sup.reconcile();
+    expect(starts).toEqual([A, A]);
+    expect(sup.status().map(item => item.running)).toEqual([true, true]);
+
+    writeSecureHostFileSync(PLATFORM_PENDING_REMOVALS_PATH, '{broken-again\n');
+    sup.reconcile();
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(revoked.sort()).toEqual([A, A, B, B]);
+    expect(sup.status().map(item => item.running)).toEqual([false, false]);
+  });
+
+  it('persists the whole alias group before the first delete and replays a half-deleted group after restart', () => {
+    const a = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(a);
+    upsertPlatformBinding(b);
+    let hooks!: { onUnbound: (binding: PlatformBinding) => void };
+    const starts: string[] = [];
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => {
+        // Both intents must already be durable before A is allowed to disappear.
+        expect(pendingIdentities().map(item => item.platformUrl).sort()).toEqual([A, B]);
+        if (url === A) {
+          removePlatformBinding(url, expected);
+          throw new Error('crash after A delete');
+        }
+        throw new Error('crash before B delete');
+      },
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: (_binding, supplied) => {
+        starts.push(_binding.platformUrl);
+        hooks = supplied;
+        return { stop: vi.fn() };
+      },
+    });
+    sup.reconcile();
+    hooks.onUnbound(a);
+    expect(readPlatformBindings().map(item => item.platformUrl)).toEqual([B]);
+    expect(pendingIdentities().map(item => item.platformUrl).sort()).toEqual([A, B]);
+
+    const restartedStarts: string[] = [];
+    const restarted = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => removePlatformBinding(url, expected),
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: binding => { restartedStarts.push(binding.platformUrl); return { stop: vi.fn() }; },
+    });
+    restarted.reconcile();
+    expect(readPlatformBindings()).toEqual([]);
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(restartedStarts).toEqual([]);
+  });
+
+  it('cancels an old alias-group replay after the source is rebound with a new token', () => {
+    const oldA = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(oldA);
+    upsertPlatformBinding(b);
+    const newA = { ...oldA, machineToken: 'token-new-source' };
+    upsertPlatformBinding(newA);
+    addPendingPlatformRemovals([oldA, b].map((binding, index) => ({
+      ...binding,
+      removalId: `old-group-${index}`,
+      groupId: 'old-group',
+      groupSource: { platformUrl: A, machineId: ID_A.machineId, machineToken: ID_A.machineToken },
+    })));
+    const remove = vi.fn((url: string, expected: { machineId: string; machineToken: string }) =>
+      removePlatformBinding(url, expected));
+    const starts: string[] = [];
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: remove,
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: binding => { starts.push(binding.platformUrl); return { stop: vi.fn() }; },
+    });
+    sup.reconcile();
+    expect(remove).not.toHaveBeenCalled();
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(readPlatformBindings().map(item => item.machineToken).sort()).toEqual([ID_B.machineToken, 'token-new-source'].sort());
+    expect(starts).toEqual([A]);
+  });
+
+  it('stops a live alias group when the source is replaced before its first delete', () => {
+    const oldA = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(oldA);
+    upsertPlatformBinding(b);
+    let hooks!: { onUnbound: (binding: PlatformBinding) => void };
+    const remove = vi.fn((url: string, expected: { machineId: string; machineToken: string; groupSource?: { platformUrl: string; machineId: string; machineToken: string } }) => {
+      if (url === A) upsertPlatformBinding({ ...oldA, machineToken: 'token-live-replacement' });
+      return removePlatformBinding(url, expected);
+    });
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: remove,
+      pendingStore: pendingStore(),
+      onBindingRemoved: () => {},
+      log: () => {},
+      startTunnel: (_binding, supplied) => { hooks = supplied; return { stop: vi.fn() }; },
+    });
+    sup.reconcile();
+    hooks.onUnbound(oldA);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(readPlatformBindings()).toHaveLength(2);
+    expect(readPlatformBindings().find(item => item.platformUrl === A)?.machineToken).toBe('token-live-replacement');
+    expect(readPlatformBindings().find(item => item.platformUrl === B)?.machineToken).toBe(ID_B.machineToken);
+    expect(readPendingPlatformRemovals()).toEqual([]);
+  });
+
+  it('rechecks the source under the binding lock between replayed sibling deletes', () => {
+    const oldA = { ...ID_A, companionOrigins: [B] };
+    const b = { ...ID_B, machineId: ID_A.machineId, companionOrigins: [A] };
+    upsertPlatformBinding(oldA);
+    upsertPlatformBinding(b);
+    addPendingPlatformRemovals([oldA, b].map((binding, index) => ({
+      ...binding,
+      removalId: `mid-replay-group-${index}`,
+      groupId: 'mid-replay-group',
+      groupSource: { platformUrl: A, machineId: ID_A.machineId, machineToken: ID_A.machineToken },
+    })));
+    const revoked: string[] = [];
+    const sup = new PlatformTunnelSupervisor({
+      readBindings: () => readPlatformBindings(),
+      removeBinding: (url, expected) => {
+        const result = removePlatformBinding(url, expected);
+        if (url === A) upsertPlatformBinding({ ...oldA, machineToken: 'token-new-during-replay' });
+        return result;
+      },
+      pendingStore: pendingStore(),
+      onBindingRemoved: binding => { revoked.push(binding.platformUrl); },
+      log: () => {},
+      startTunnel: () => ({ stop: vi.fn() }),
+    });
+    sup.reconcile();
+    expect(readPlatformBindings()).toHaveLength(2);
+    expect(readPlatformBindings().find(item => item.platformUrl === A)?.machineToken).toBe('token-new-during-replay');
+    expect(readPlatformBindings().find(item => item.platformUrl === B)?.machineToken).toBe(ID_B.machineToken);
+    expect(readPendingPlatformRemovals()).toEqual([]);
+    expect(revoked).toEqual([A]);
   });
 
   it('merges two same-HOME supervisors and refreshes cross-process additions without lost cleanup', () => {

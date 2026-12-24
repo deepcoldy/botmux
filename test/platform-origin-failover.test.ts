@@ -208,6 +208,22 @@ describe('hosted Axios adapter origin failover', () => {
     expect(probe).not.toHaveBeenCalled();
   });
 
+  it('keeps hosted proxy HTTP 503 responses on the current origin', async () => {
+    const probe = vi.fn(async () => ({ ok: true, reason: 'verified' }));
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe,
+      log: () => {},
+    });
+    const httpAdapter = vi.fn(async (config: any) => {
+      throw { response: { status: 503, headers: {} }, config };
+    });
+    const adapter = hostedAdapter(selector, httpAdapter);
+    await expect(request(adapter)).rejects.toMatchObject({ response: { status: 503 } });
+    expect(selector.activeOrigin()).toBe(TUNNEL);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
   it('retains fixed-origin behavior for a single-origin binding', async () => {
     const httpAdapter = vi.fn(async (config: any) => ({
       data: { ok: true }, status: 200, statusText: 'OK', headers: {}, config,

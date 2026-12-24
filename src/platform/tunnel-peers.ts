@@ -20,6 +20,7 @@ interface BridgedPeerEntry {
   textFrames: boolean;
   machineId?: string;
   platformUrl?: string;
+  platformUrls?: readonly string[];
 }
 
 const bridgedPorts = new Map<number, BridgedPeerEntry>();
@@ -29,15 +30,18 @@ const bridgedPorts = new Map<number, BridgedPeerEntry>();
  *  reused by a newer bridge, the old close must not unregister the new one. */
 export function registerPlatformTunnelBridge(
   localPort: number | undefined,
-  options?: { textFrames?: boolean; machineId?: string; platformUrl?: string },
+  options?: { textFrames?: boolean; machineId?: string; platformUrl?: string; platformUrls?: readonly string[] },
 ): () => void {
   if (typeof localPort !== 'number' || !Number.isInteger(localPort) || localPort <= 0) return () => {};
   const registration = Symbol('platform-tunnel-bridge');
+  const platformUrls = [...new Set([options?.platformUrl, ...(options?.platformUrls ?? [])]
+    .filter((value): value is string => typeof value === 'string' && value.length > 0))];
   bridgedPorts.set(localPort, {
     registration,
     textFrames: Boolean(options?.textFrames),
     machineId: options?.machineId,
     platformUrl: options?.platformUrl,
+    ...(platformUrls.length > 1 ? { platformUrls } : {}),
   });
   return () => {
     if (bridgedPorts.get(localPort)?.registration === registration) bridgedPorts.delete(localPort);
@@ -57,11 +61,15 @@ export function isPlatformTunnelPeer(
 /** Binding identity carried by this specific platform bridge, when known. */
 export function platformTunnelIdentityForPeer(
   socket: { remoteAddress?: string | null; remotePort?: number | null } | undefined,
-): { machineId: string; platformUrl?: string } | null {
+): { machineId: string; platformUrl?: string; platformUrls?: readonly string[] } | null {
   if (!socket?.remoteAddress || !LOOPBACK.has(socket.remoteAddress)) return null;
   if (typeof socket.remotePort !== 'number') return null;
   const entry = bridgedPorts.get(socket.remotePort);
-  return entry?.machineId ? { machineId: entry.machineId, platformUrl: entry.platformUrl } : null;
+  return entry?.machineId ? {
+    machineId: entry.machineId,
+    platformUrl: entry.platformUrl,
+    ...(entry.platformUrls ? { platformUrls: [...entry.platformUrls] } : {}),
+  } : null;
 }
 
 /** True when `socket` is bridged over a platform tunnel negotiated for JSON text

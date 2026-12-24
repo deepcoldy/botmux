@@ -23,6 +23,20 @@ describe('multi-platform request identity', () => {
     expect(platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32123 })).toBeNull();
   });
 
+  it('carries only the authenticated alias set on a shared control bridge', () => {
+    const forget = registerPlatformTunnelBridge(32124, {
+      machineId: 'shared-machine',
+      platformUrl: A,
+      platformUrls: [A, B],
+    });
+    expect(platformTunnelIdentityForPeer({ remoteAddress: '127.0.0.1', remotePort: 32124 })).toEqual({
+      machineId: 'shared-machine',
+      platformUrl: A,
+      platformUrls: [A, B],
+    });
+    forget();
+  });
+
   it('derives distinct actor sessions when two platforms share a machineId', () => {
     const common = {
       legacyCookie: 'active-token',

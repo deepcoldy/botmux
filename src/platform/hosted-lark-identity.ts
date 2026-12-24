@@ -5,7 +5,12 @@ interface HostedLarkIdentityBinding {
   turnProofKey?: string;
 }
 
-const bindings = new Map<object, HostedLarkIdentityBinding>();
+/** One physical control can represent several authenticated same-machine aliases. */
+const bindings = new Map<object, Map<string, HostedLarkIdentityBinding>>();
+
+function allBindings(): HostedLarkIdentityBinding[] {
+  return [...bindings.values()].flatMap(byOrigin => [...byOrigin.values()]);
+}
 
 /** The authenticated registered ACK is the sole source of delivery verification keys. */
 export function registerHostedLarkIdentityKey(
@@ -14,17 +19,23 @@ export function registerHostedLarkIdentityKey(
   identityKey: unknown,
   turnProofKey?: unknown,
 ): void {
-  bindings.delete(connection);
-  if (typeof identityKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(identityKey)) return;
-  bindings.set(connection, { ...identity, identityKey,
-    ...(typeof turnProofKey === 'string' && /^[A-Za-z0-9_-]{43}$/.test(turnProofKey) ? { turnProofKey } : {}) });
+  const byOrigin = bindings.get(connection) ?? new Map<string, HostedLarkIdentityBinding>();
+  // Rotate only this origin: a malformed/empty ACK must not erase a sibling
+  // alias's still-authenticated key on the same physical control connection.
+  byOrigin.delete(identity.platformUrl);
+  if (typeof identityKey === 'string' && /^[A-Za-z0-9_-]{43}$/.test(identityKey)) {
+    byOrigin.set(identity.platformUrl, { ...identity, identityKey,
+      ...(typeof turnProofKey === 'string' && /^[A-Za-z0-9_-]{43}$/.test(turnProofKey) ? { turnProofKey } : {}) });
+  }
+  if (byOrigin.size === 0) bindings.delete(connection);
+  else bindings.set(connection, byOrigin);
 }
 
 export function hostedTurnProofKeysFor(identity: {
   machineId: string;
   platformUrl: string;
 }): string[] {
-  return [...bindings.values()]
+  return allBindings()
     .filter(binding => binding.machineId === identity.machineId && binding.platformUrl === identity.platformUrl)
     .flatMap(binding => binding.turnProofKey ? [binding.turnProofKey] : []);
 }
@@ -38,7 +49,7 @@ export function hostedLarkIdentityKeysFor(identity: {
   machineId: string;
   platformUrl: string;
 }): string[] {
-  return [...bindings.values()]
+  return allBindings()
     .filter(binding => binding.machineId === identity.machineId && binding.platformUrl === identity.platformUrl)
     .map(binding => binding.identityKey);
 }
