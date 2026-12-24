@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DropdownMenu, LoadingState, OverflowText, RefreshIconButton } from './dashboard-components.js';
 import { confirm } from './confirm-modal.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { toast } from './toast.js';
 import {
   createDocWatch,
@@ -244,6 +244,8 @@ function AddForm(props: {
 
 export function DocWatchesPage() {
   const tr = useT();
+  // tr 是模块级稳定函数，切换语言后引用不变；memo 必须显式依赖 locale 才会重算文案。
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const loadGeneration = useRef(0);
   const [results, setResults] = useState<DocWatchBotResult[] | null>(null);
@@ -256,7 +258,7 @@ export function DocWatchesPage() {
   const [botFilter, setBotFilter] = useState(FILTER_ALL);
   const [onlyAttention, setOnlyAttention] = useState(false);
 
-  const modeOptions = useMemo(() => docWatchModeOptions(tr), [tr]);
+  const modeOptions = useMemo(() => docWatchModeOptions(tr), [tr, locale]);
 
   const reload = useCallback(async (): Promise<void> => {
     const generation = ++loadGeneration.current;
@@ -303,11 +305,11 @@ export function DocWatchesPage() {
   const botFilterOptions = useMemo(() => [
     { value: FILTER_ALL, label: tr('docWatches.allBots') },
     ...(results ?? []).map(b => ({ value: b.larkAppId, label: b.botName || b.larkAppId })),
-  ], [results, tr]);
+  ], [results, tr, locale]);
 
   const filtered = useMemo(
     () => filterDocWatches(flat, { query: searchQuery, botId: botFilter, onlyAttention }, botName, tr),
-    [flat, searchQuery, botFilter, onlyAttention, botName, tr],
+    [flat, searchQuery, botFilter, onlyAttention, botName, tr, locale],
   );
 
   const hasActiveFilter = searchQuery.trim().length > 0 || botFilter !== FILTER_ALL || onlyAttention;

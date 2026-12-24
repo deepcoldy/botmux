@@ -213,6 +213,34 @@ describe('whiteboards helpers & UX', () => {
       await act(async () => { resetBtn.props.onClick(); });
       expect(renderer!.root.findAll(n => n.type === 'a' && Boolean(n.props['data-whiteboard-id']))).toHaveLength(3);
     });
+
+    it('updates memoized scope filter label after a live zh->en locale switch', async () => {
+      ui.setLocale('zh');
+      const markdown = '# Heading';
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url === '/api/whiteboards') {
+          return { ok: true, status: 200, json: async () => ({ enabled: true, whiteboards: sampleRows }) };
+        }
+        if (url === '/api/groups') {
+          return { ok: true, status: 200, json: async () => ({ chats: [] }) };
+        }
+        if (url === '/api/whiteboards/wb-alpha') {
+          return { ok: true, status: 200, json: async () => ({ id: 'wb-alpha', content: markdown }) };
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+      }));
+
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(WhiteboardsPage));
+      });
+      await flushMicrotasks();
+      expect(textOf(renderer!.toJSON())).toContain('全部范围');
+
+      await act(async () => { ui.setLocale('en'); });
+      const afterSwitch = textOf(renderer!.toJSON());
+      expect(afterSwitch).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(afterSwitch).toContain('All scopes');
+    });
   });
 });
 
@@ -391,6 +419,39 @@ describe('doc-watches helpers & UX', () => {
       const resetBtn = renderer!.root.findByProps({ 'data-dw-reset-filters': true });
       await act(async () => { resetBtn.props.onClick(); });
       expect(renderer!.root.findAll(n => n.type === 'div' && Boolean(n.props['data-doc-watch']))).toHaveLength(3);
+    });
+
+    it('updates memoized filter labels after a live zh->en locale switch', async () => {
+      ui.setLocale('zh');
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url === '/api/bots') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              bots: [{ larkAppId: 'cli_review', botName: 'Review Bot' }],
+            }),
+          };
+        }
+        if (url === '/api/doc-watches/cli_review') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, watches: [watches[0]] }) };
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+      }));
+
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(DocWatchesPage));
+      });
+      await flushMicrotasks();
+      expect(textOf(renderer!.toJSON())).toContain('本机器人才回复');
+
+      // useT 返回的 t 是模块级稳定函数；memo 若只依赖 [tr]，切换语言后选项标签会留在中文。
+      await act(async () => { ui.setLocale('en'); });
+      const afterSwitch = textOf(renderer!.toJSON());
+      expect(afterSwitch).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(afterSwitch).toContain('Reply only when @this bot');
+      expect(afterSwitch).toContain('All bots');
     });
   });
 });

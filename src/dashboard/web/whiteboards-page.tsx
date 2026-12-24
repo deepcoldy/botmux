@@ -3,7 +3,7 @@ import { copyText } from './clipboard.js';
 import { DropdownMenu, LoadingState, OverflowText } from './dashboard-components.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { toast } from './toast.js';
 
 export interface WhiteboardRow {
@@ -322,6 +322,8 @@ function DeleteModal(props: {
 
 export function WhiteboardsPage() {
   const tr = useT();
+  // tr 是模块级稳定函数，切换语言后引用不变；memo 必须显式依赖 locale 才会重算文案。
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const selectionSeqRef = useRef(0);
   const [enabled, setEnabled] = useState(false);
@@ -346,7 +348,7 @@ export function WhiteboardsPage() {
       { value: FILTER_ALL, label: tr('whiteboard.allScopes') },
       ...scopes.map(scope => ({ value: scope, label: scope })),
     ];
-  }, [rows, tr]);
+  }, [rows, tr, locale]);
 
   const groupOptions = useMemo(() => {
     const keys = [...new Set(rows.map(whiteboardGroupKey))];
