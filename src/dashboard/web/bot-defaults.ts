@@ -19,6 +19,7 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminde
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 import { disambiguateModelLabels } from '../../utils/model-labels.js';
+import { linboHybridCloudModel } from '../../linbo-protocol.js';
 import {
   allowedQoderPermissionModes,
   type QoderPermissionMode,
@@ -1301,6 +1302,17 @@ export function liveCodexReasoningEfforts(
   const lower = name.toLowerCase();
   const key = Object.keys(byModel).find(slug => slug.trim().toLowerCase() === lower);
   return key === undefined ? undefined : byModel[key];
+}
+
+/** Live Linbo effort lookup that also resolves the cloud leg of custom `hybrid:<local>:<cloud>` specs. */
+export function liveLinboReasoningEfforts(
+  byModel: Readonly<Record<string, readonly string[]>> | undefined,
+  model: string,
+): readonly string[] | undefined {
+  const direct = liveCodexReasoningEfforts(byModel, model);
+  if (direct !== undefined) return direct;
+  const cloud = linboHybridCloudModel(model);
+  return cloud ? liveCodexReasoningEfforts(byModel, cloud) : undefined;
 }
 
 export async function fetchDetectedModels(

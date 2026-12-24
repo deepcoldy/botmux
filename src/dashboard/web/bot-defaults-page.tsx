@@ -130,6 +130,7 @@ import {
   fetchDetectedModels,
   modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
+  liveLinboReasoningEfforts,
   fetchDshProfiles,
   createDshProfile,
   fmtSince,
@@ -6575,6 +6576,7 @@ export function BotAgentSection(props: {
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
         : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
         : selectedCliId === 'doubao' ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : selectedCliId === 'linbo' ? liveLinboReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
         : undefined;
       if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
@@ -6855,12 +6857,14 @@ export function BotAgentSection(props: {
               dataInput="agentReasoningEffort"
               ariaLabel={tr('botDefaults.agentReasoningEffort')}
               value={effectiveReasoningEffort}
-              disabled={agentBusy}
+              disabled={agentBusy || (selectedCliId === 'linbo' && reasoningEffortOptions.length === 0)}
               options={[
                 {
                   value: '',
                   label: tr(
-                    selectedCliId === 'grok'
+                    selectedCliId === 'linbo' && reasoningEffortOptions.length === 0
+                      ? 'agents.effortUnsupported'
+                      : selectedCliId === 'grok'
                       ? 'botDefaults.agentReasoningEffortDefaultGrok'
                       : isTraex
                         ? 'botDefaults.agentReasoningEffortDefaultTraex'

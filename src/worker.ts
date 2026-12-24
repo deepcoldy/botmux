@@ -38587,6 +38587,14 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
+  if (kind === 'runtime' && lastInitConfig?.cliId === 'linbo' && cliAdapter?.runnerFramedInput) {
+    if ((payload.threadId !== undefined
+      && (typeof payload.threadId !== 'string'
+        || (lastInitConfig.cliSessionId && payload.threadId !== lastInitConfig.cliSessionId)))
+      || typeof payload.model !== 'string' || !payload.model.trim() || payload.model.length > 256) return false;
+    publishActiveRuntime({ model: payload.model.trim() });
+    return true;
+  }
   if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'atomcode') {
     if (typeof payload.requestId !== 'string') return false;
     const expectedKind = kind === 'effort_result' ? 'effort' : 'config';

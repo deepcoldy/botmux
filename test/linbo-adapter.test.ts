@@ -2,30 +2,41 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { createLinboAdapter } from '../src/adapters/cli/linbo.js';
+import { dirname, join, resolve } from 'node:path';
+import { config } from '../src/config.js';
+import { createSession, getSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
+import { createLinboAdapter, toLinboModelCapabilities } from '../src/adapters/cli/linbo.js';
 import { CLI_DISPLAY_NAMES } from '../src/adapters/cli/display-names.js';
-import { createCliAdapterSync, resolveCliName } from '../src/adapters/cli/registry.js';
+import { createCliAdapterSync, rawCliExecutable, resolveCliName } from '../src/adapters/cli/registry.js';
 import { backendCliCompatibilityError } from '../src/adapters/backend/capabilities.js';
 import { CLI_ID_CHOICES, resolveCliId } from '../src/setup/bot-config-editor.js';
 import { botAcceptsLaunchModel } from '../src/core/launch-model-capability.js';
 import { cliHasNoRawPassthroughSurface } from '../src/core/passthrough-commands.js';
+import {
+  DEFAULT_MODEL_VALUE_PATTERN,
+  MODEL_SLUG_PATTERN,
+  isSessionModelPickerValue,
+} from '../src/core/model-value-pattern.js';
 import {
   groupModelSettings,
   isGroupModelCliId,
   normalizeGroupDefaultModels,
   parseGroupDefaultModels,
 } from '../src/core/group-default-models.js';
-import { resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
+import { resolveSessionLaunchEffort, resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
+import { __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import {
   LINBO_REASONING_EFFORTS,
   isConfigurableReasoningCliId,
+  linboReasoningEffortsForModel,
   reasoningEffortsForCliModel,
 } from '../src/services/codex-reasoning-effort.js';
+import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
 import { hasAppRunnerOscControlChannel } from '../src/services/turn-terminal-capability.js';
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
+import { catalogModelLabels, liveLinboReasoningEfforts } from '../src/dashboard/web/bot-defaults.js';
 import { GroupDefaultModelsRow } from '../src/dashboard/web/group-default-models.js';
 import { DropdownField, ModelPickerField } from '../src/dashboard/web/field-controls.js';
 import { summarizeBotSettings } from '../src/dashboard/web/group-settings-summary.js';
@@ -34,8 +45,11 @@ import {
   DEFAULT_LINBO_RUNNER_TIMEOUT_MS,
   LinboStreamAccumulator,
   buildLinboTurnArgs,
+  isLinboLocalModel,
   isLinboThinkingLevel,
-  parseLinboModelsJson,
+  linboHybridCloudModel,
+  parseLinboChatModelsCatalog,
+  parseLinboLegacyModelListEntries,
   resolveLinboRunnerTimeoutMs,
 } from '../src/linbo-protocol.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
@@ -88,13 +102,30 @@ describe('linbo-protocol', () => {
     expect(resolveLinboRunnerTimeoutMs('45000')).toBe(45_000);
   });
 
-  it('validates thinking levels and builds turn arguments without mixing --resume and --bare', () => {
+  it('validates thinking levels, omits --thinking for local models, and avoids mixing --resume and --bare', () => {
     expect(isLinboThinkingLevel('high')).toBe(true);
     expect(isLinboThinkingLevel('MINIMAL')).toBe(true);
     expect(isLinboThinkingLevel('ultra')).toBe(false);
 
+    expect(isLinboLocalModel('local')).toBe(true);
+    expect(isLinboLocalModel('local:qwen4_35b_a3b')).toBe(true);
+    expect(isLinboLocalModel('local:qwen4_35b_a3b@office-mac')).toBe(true);
+    expect(isLinboLocalModel('local@office-mac')).toBe(true);
+    expect(isLinboLocalModel('qwen4_35b_a3b@office-mac')).toBe(true);
+    expect(isLinboLocalModel('ap/gpt-6.2-sol')).toBe(false);
+    expect(isLinboLocalModel('provider/model@v2')).toBe(false);
+    expect(isLinboLocalModel('hybrid:ap/deepseek-v4.1-flash-1214')).toBe(false);
+    expect(isLinboLocalModel('hybrid:qwen4@mac:ap/gpt-6.2-sol')).toBe(false);
+    expect(isLinboLocalModel('employee_cloud:foo@bar')).toBe(false);
+    expect(isLinboLocalModel('@office-mac')).toBe(false);
+
+    expect(linboHybridCloudModel('hybrid:ap/deepseek-v4.1-flash-1214')).toBe('ap/deepseek-v4.1-flash-1214');
+    expect(linboHybridCloudModel('hybrid:qwen4_35b_a3b:ap/deepseek-v4.1-flash-1214')).toBe('ap/deepseek-v4.1-flash-1214');
+    expect(linboHybridCloudModel('hybrid:qwen4@mac:ap/gpt-6.2-sol')).toBe('ap/gpt-6.2-sol');
+    expect(linboHybridCloudModel('ap/gpt-6.2-sol')).toBeUndefined();
+
     expect(buildLinboTurnArgs({
-      model: 'local:qwen3.5-4b',
+      model: 'ap/gpt-6.2-sol',
       thinking: 'high',
       resumeChatId: 'chat_123',
       bare: true,
@@ -102,7 +133,7 @@ describe('linbo-protocol', () => {
       extraArgs: ['--verbose'],
     })).toEqual([
       '-p', '-', '--json',
-      '--model', 'local:qwen3.5-4b',
+      '--model', 'ap/gpt-6.2-sol',
       '--thinking', 'high',
       '--resume', 'chat_123',
       '-a', '/tmp/a.png',
@@ -110,37 +141,210 @@ describe('linbo-protocol', () => {
       '--verbose',
     ]);
 
+    // Local models (including paired peer shorthands) do not support --thinking / --effort.
+    expect(buildLinboTurnArgs({
+      model: 'local:qwen4_35b_a3b',
+      thinking: 'high',
+    })).toEqual([
+      '-p', '-', '--json',
+      '--model', 'local:qwen4_35b_a3b',
+    ]);
+    expect(buildLinboTurnArgs({
+      model: 'qwen4_35b_a3b@office-mac',
+      thinking: 'high',
+    })).toEqual([
+      '-p', '-', '--json',
+      '--model', 'qwen4_35b_a3b@office-mac',
+    ]);
+    expect(buildLinboTurnArgs({ model: 'local', thinking: 'medium' })).toEqual([
+      '-p', '-', '--json', '--model', 'local',
+    ]);
+    expect(buildLinboTurnArgs({ model: 'hybrid:ap/deepseek-v4.1-flash-1214', thinking: 'high' })).toEqual([
+      '-p', '-', '--json', '--model', 'hybrid:ap/deepseek-v4.1-flash-1214', '--thinking', 'high',
+    ]);
+    expect(buildLinboTurnArgs({ model: 'hybrid:qwen4@mac:ap/gpt-6.2-sol', thinking: 'high' })).toEqual([
+      '-p', '-', '--json', '--model', 'hybrid:qwen4@mac:ap/gpt-6.2-sol', '--thinking', 'high',
+    ]);
+
     expect(buildLinboTurnArgs({ model: 'auto', bare: true })).toEqual([
       '-p', '-', '--json', '--bare',
     ]);
   });
 
-  it('parses installed chat models from `linbo model list --json`', () => {
-    const sample = JSON.stringify({
+  it('parses unified `linbo chat models --json` with cloud, local, peer, effort levels, and hybrid synthesis', () => {
+    const payload = JSON.stringify({
+      defaultModel: 'local:qwen4_35b_a3b',
+      hybridSupported: true,
+      hybridSyntax: 'hybrid:<cloudModelId>',
       models: [
-        { id: 'qwen3.5-4b', kind: 'local_chat', downloaded: true, installState: 'installed', capabilities: { chat: true } },
-        { id: 'qwen4-35b-a3b', kind: 'local_chat', downloaded: false, installState: 'installed', capabilities: { chat: true } },
+        {
+          id: 'ap/gpt-6.2-sol',
+          name: 'gpt-6.2-sol',
+          kind: 'employee_cloud',
+          available: true,
+          supportsEffort: true,
+          supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+          defaultEffortLevel: 'medium',
+        },
+        {
+          id: 'ap/deepseek-v4.1-flash-1214',
+          name: 'deepseek-v4.1-flash-1214',
+          kind: 'employee_cloud',
+          available: true,
+          supportsEffort: true,
+          supportedEffortLevels: ['off', 'low', 'high', 'max'],
+          defaultEffortLevel: 'high',
+        },
+        {
+          id: 'local:qwen4_35b_a3b',
+          name: 'Qwen4 35B',
+          kind: 'local_sophon',
+          available: true,
+          supportsEffort: false,
+          supportedEffortLevels: [],
+        },
+        {
+          id: 'local:qwen3_8_27b',
+          name: 'Qwen3.8 27B',
+          kind: 'local_sophon',
+          available: false,
+          supportsEffort: false,
+          supportedEffortLevels: [],
+        },
+        {
+          id: 'qwen4_35b_a3b@office-mac',
+          name: 'Qwen4 35B',
+          peerId: 'peer-1',
+          peerName: 'Office Mac',
+          kind: 'local_sophon',
+          available: true,
+          supportsEffort: false,
+          supportedEffortLevels: [],
+        },
+      ],
+    });
+
+    const catalog = parseLinboChatModelsCatalog(payload);
+    expect(catalog?.defaultModel).toBe('local:qwen4_35b_a3b');
+    expect(catalog?.models.map(m => m.id)).toEqual([
+      'ap/gpt-6.2-sol',
+      'ap/deepseek-v4.1-flash-1214',
+      'local:qwen4_35b_a3b',
+      'qwen4_35b_a3b@office-mac',
+      'local',
+      'hybrid:ap/gpt-6.2-sol',
+      'hybrid:ap/deepseek-v4.1-flash-1214',
+    ]);
+
+    const caps = toLinboModelCapabilities(catalog!.models);
+    expect(caps).toEqual([
+      {
+        slug: 'ap/gpt-6.2-sol',
+        displayName: 'gpt-6.2-sol',
+        serviceTiers: [],
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        defaultReasoningEffort: 'medium',
+      },
+      {
+        slug: 'ap/deepseek-v4.1-flash-1214',
+        displayName: 'deepseek-v4.1-flash-1214',
+        serviceTiers: [],
+        reasoningEfforts: ['low', 'high', 'max'],
+        defaultReasoningEffort: 'high',
+      },
+      {
+        slug: 'local:qwen4_35b_a3b',
+        displayName: 'Qwen4 35B',
+        serviceTiers: [],
+        reasoningEfforts: [],
+      },
+      {
+        slug: 'qwen4_35b_a3b@office-mac',
+        displayName: 'Qwen4 35B @ Office Mac',
+        serviceTiers: [],
+        reasoningEfforts: [],
+      },
+      {
+        slug: 'local',
+        displayName: 'Local (Auto)',
+        serviceTiers: [],
+        reasoningEfforts: [],
+      },
+      {
+        slug: 'hybrid:ap/gpt-6.2-sol',
+        displayName: 'Hybrid · gpt-6.2-sol',
+        serviceTiers: [],
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        defaultReasoningEffort: 'medium',
+      },
+      {
+        slug: 'hybrid:ap/deepseek-v4.1-flash-1214',
+        displayName: 'Hybrid · deepseek-v4.1-flash-1214',
+        serviceTiers: [],
+        reasoningEfforts: ['low', 'high', 'max'],
+        defaultReasoningEffort: 'high',
+      },
+    ]);
+
+    // Cloud-only host (no available local models): must not emit `local` or `hybrid:*`.
+    const cloudOnly = JSON.stringify({
+      defaultModel: 'ap/gpt-6.2-sol',
+      hybridSupported: true,
+      models: [
+        { id: 'ap/gpt-6.2-sol', name: 'gpt-6.2-sol', kind: 'employee_cloud', available: true, supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+        { id: 'local:qwen3_0_6b', name: 'Qwen3 0.6B', kind: 'local_sophon', available: false, supportsEffort: false, supportedEffortLevels: [] },
+      ],
+    });
+    expect(parseLinboChatModelsCatalog(cloudOnly)?.models.map(m => m.id)).toEqual(['ap/gpt-6.2-sol']);
+
+    // Zero available models must return [] (never a fake ['local']).
+    expect(parseLinboChatModelsCatalog(JSON.stringify({ defaultModel: null, models: [] }))?.models).toEqual([]);
+    expect(parseLinboChatModelsCatalog(JSON.stringify({
+      models: [{ id: 'local:qwen3_0_6b', kind: 'local_sophon', available: false }],
+    }))?.models).toEqual([]);
+  });
+
+  it('parses legacy `linbo model list --json` and never fabricates `local` when zero chat models are installed', () => {
+    const sample = JSON.stringify({
+      modelsDir: '/tmp/models',
+      models: [
+        { id: 'qwen3.5-4b', displayName: 'Qwen3.5-4B', kind: 'local_chat', downloaded: true, installState: 'installed', capabilities: { chat: true } },
+        { id: 'qwen4-35b-a3b', displayName: 'Qwen4-35B-A3B', kind: 'local_chat', downloaded: false, installState: 'installed', capabilities: { chat: true } },
         { id: 'not-downloaded', kind: 'local_chat', downloaded: false, installState: 'not_installed', capabilities: { chat: true } },
         { id: 'bge-embed', kind: 'embedding', downloaded: true, installState: 'installed', capabilities: { chat: false } },
       ],
     });
-    expect(parseLinboModelsJson(sample)).toEqual([
-      'local',
-      'local:qwen3.5-4b',
-      'local:qwen4-35b-a3b',
+    expect(parseLinboChatModelsCatalog(sample)).toBeNull();
+    expect(parseLinboLegacyModelListEntries(sample).map(e => [e.id, e.name, e.supportedEffortLevels])).toEqual([
+      ['local:qwen3.5-4b', 'Qwen3.5-4B', []],
+      ['local:qwen4-35b-a3b', 'Qwen4-35B-A3B', []],
+      ['local', 'Local (Auto)', []],
     ]);
-    expect(parseLinboModelsJson('not-json')).toEqual([]);
+
+    // Regression: Linux/empty-local host returning 0 installed models must yield [] (not ['local']).
+    const emptyLegacy = JSON.stringify({
+      modelsDir: '/tmp/models',
+      models: [
+        { id: 'qwen3.5-4b', kind: 'local_chat', downloaded: false, installState: 'not_installed', capabilities: { chat: true } },
+        { id: 'bge-embed', kind: 'text_embedding', downloaded: true, installState: 'installed' },
+      ],
+    });
+    expect(parseLinboLegacyModelListEntries(emptyLegacy)).toEqual([]);
+    expect(parseLinboChatModelsCatalog('not-json')).toBeNull();
+    expect(parseLinboLegacyModelListEntries('not-json')).toEqual([]);
   });
 
-  it('folds NDJSON stream events into chatId, tool callbacks, and terminal summaries', () => {
+  it('folds NDJSON stream events into chatId, model, tool callbacks, and terminal summaries', () => {
     const chatIds: string[] = [];
+    const models: string[] = [];
     const tools: string[] = [];
     const acc = new LinboStreamAccumulator({
       onChatId: id => chatIds.push(id),
+      onModel: model => models.push(model),
       onToolStart: tool => tools.push(`start:${tool}`),
       onToolEnd: (tool, isError) => tools.push(`end:${tool}:${isError}`),
     });
-    acc.pushLine(JSON.stringify({ type: 'opened', chatId: 'chat_01', model: 'local:qwen3.5-4b' }));
+    acc.pushLine(JSON.stringify({ type: 'opened', chatId: 'chat_01', model: 'ap/gpt-6.2-sol' }));
     acc.pushLine(JSON.stringify({ type: 'tool_start', tool: 'read_file' }));
     acc.pushLine(JSON.stringify({ type: 'tool_end', tool: 'read_file', isError: false }));
     acc.pushLine(JSON.stringify({ type: 'text_delta', text: 'Hello ' }));
@@ -148,11 +352,12 @@ describe('linbo-protocol', () => {
     acc.pushLine(JSON.stringify({ type: 'turn_done', turnId: 'turn_9', state: 'completed', text: 'Hello Linbo!' }));
 
     expect(chatIds).toEqual(['chat_01']);
+    expect(models).toEqual(['ap/gpt-6.2-sol']);
     expect(tools).toEqual(['start:read_file', 'end:read_file:false']);
     expect(acc.finish()).toEqual({
       chatId: 'chat_01',
       turnId: 'turn_9',
-      model: 'local:qwen3.5-4b',
+      model: 'ap/gpt-6.2-sol',
       finalText: 'Hello Linbo!',
       state: 'completed',
       errorCode: undefined,
@@ -192,7 +397,7 @@ describe('Linbo CLI adapter registration and contracts', () => {
     expect(adapter.runnerFramedInput).toBe(true);
     expect(adapter.reliableTurnTerminal).toBe(true);
     expect(adapter.resumeRequiresCliSessionId).toBe(true);
-    expect(adapter.modelChoices).toEqual(['local']);
+    expect(adapter.modelChoices).toBeUndefined();
 
     expect(botAcceptsLaunchModel({ cliId: 'linbo' })).toBe(true);
     expect(hasAppRunnerOscControlChannel('linbo', adapter)).toBe(true);
@@ -200,21 +405,68 @@ describe('Linbo CLI adapter registration and contracts', () => {
     expect(backendCliCompatibilityError('zmx', 'linbo', adapter)).toMatch(/zmx/i);
     expect(backendCliCompatibilityError('hc', 'linbo', adapter)).toMatch(/hc/i);
     expect(isConfigurableReasoningCliId('linbo')).toBe(true);
-    expect(reasoningEffortsForCliModel('linbo', 'local:qwen3.5-4b')).toEqual(LINBO_REASONING_EFFORTS);
+    expect(reasoningEffortsForCliModel('linbo', 'ap/gpt-6.2-sol')).toEqual(LINBO_REASONING_EFFORTS);
+    expect(reasoningEffortsForCliModel('linbo', 'local:qwen3.5-4b')).toEqual([]);
+    expect(reasoningEffortsForCliModel('linbo', 'local')).toEqual([]);
+    expect(reasoningEffortsForCliModel('linbo', 'local@office-mac')).toEqual([]);
+    expect(reasoningEffortsForCliModel('linbo', 'qwen4_35b_a3b@office-mac')).toEqual([]);
+    expect(reasoningEffortsForCliModel('linbo', 'hybrid:ap/deepseek-v4.1-flash-1214')).toEqual(LINBO_REASONING_EFFORTS);
+
+    const linboCatalog = [
+      { slug: 'ap/deepseek-v4.1-flash-1214', reasoningEfforts: ['low', 'high', 'max'] },
+      { slug: 'ap/doubao-seed-2.1-lite', reasoningEfforts: ['low', 'medium', 'high'] },
+      { slug: 'local:qwen4_35b_a3b', reasoningEfforts: [] },
+    ];
+    expect(linboReasoningEffortsForModel('ap/deepseek-v4.1-flash-1214', linboCatalog)).toEqual(['low', 'high', 'max']);
+    expect(linboReasoningEffortsForModel('ap/doubao-seed-2.1-lite', linboCatalog)).toEqual(['low', 'medium', 'high']);
+    expect(linboReasoningEffortsForModel('local:qwen4_35b_a3b', linboCatalog)).toEqual([]);
+    expect(linboReasoningEffortsForModel('hybrid:qwen4_35b_a3b:ap/deepseek-v4.1-flash-1214', linboCatalog)).toEqual(['low', 'high', 'max']);
+    expect(liveLinboReasoningEfforts({
+      'ap/deepseek-v4.1-flash-1214': ['low', 'high', 'max'],
+      'local:qwen4_35b_a3b': [],
+    }, 'hybrid:qwen4_35b_a3b:ap/deepseek-v4.1-flash-1214')).toEqual(['low', 'high', 'max']);
+    expect(resolveSessionLaunchEffort(
+      { session: { cliId: 'linbo' } },
+      { cliId: 'linbo', model: 'local:qwen4_35b_a3b' },
+      'local:qwen4_35b_a3b',
+      'high',
+    )).toBeUndefined();
+    expect(resolveSessionLaunchEffort(
+      { session: { cliId: 'linbo' } },
+      { cliId: 'linbo', model: 'ap/gpt-6.2-sol' },
+      'ap/gpt-6.2-sol',
+      'high',
+    )).toBe('high');
+
+    // Paired peer IDs with `@` and hybrid specs pass shared model value patterns.
+    for (const valid of [
+      'ap/gpt-6.2-sol',
+      'local:qwen4_35b_a3b',
+      'qwen4_35b_a3b@office-mac',
+      'local@office-mac',
+      'hybrid:ap/deepseek-v4.1-flash-1214',
+      'hybrid:qwen4_35b_a3b:ap/deepseek-v4.1-flash-1214',
+    ]) {
+      expect(MODEL_SLUG_PATTERN.test(valid)).toBe(true);
+      expect(DEFAULT_MODEL_VALUE_PATTERN.test(valid)).toBe(true);
+      expect(isSessionModelPickerValue(valid)).toBe(true);
+    }
+    expect(MODEL_SLUG_PATTERN.test('@leading-at')).toBe(false);
+    expect(MODEL_SLUG_PATTERN.test('has space')).toBe(false);
 
     expect(runnerFinalOutcome('linbo', undefined)).toEqual({ status: 'completed' });
     expect(runnerFinalOutcome('linbo', 'cancelled')).toEqual({ status: 'cancelled', errorCode: 'cancelled' });
     expect(runnerFinalOutcome('linbo', 'model_unavailable')).toEqual({ status: 'failed', errorCode: 'execution_failed' });
   });
 
-  it('builds runner args, resume command, and framed base64 input with localImages', async () => {
+  it('builds runner args, omits --reasoning-effort for local models, and writes framed input with localImages', async () => {
     const adapter = createLinboAdapter('/usr/local/bin/linbo');
-    const args = adapter.buildArgs({
+    const cloudArgs = adapter.buildArgs({
       sessionId: 'sess-linbo-1',
       resume: true,
       resumeSessionId: 'chat_abc',
       workingDir: '/work/repo',
-      model: 'local:qwen4-35b-a3b',
+      model: 'ap/gpt-6.2-sol',
       reasoningEffort: 'xhigh',
       turnTimeoutMs: 120_000,
       botName: 'LinboBot',
@@ -222,19 +474,41 @@ describe('Linbo CLI adapter registration and contracts', () => {
       locale: 'zh',
       noTransport: true,
     });
-    expect(args[0]).toMatch(/linbo-runner\.js$/);
-    expect(args).toContain('--session-id');
-    expect(args).toContain('sess-linbo-1');
-    expect(args).toContain('--linbo-bin');
-    expect(args).toContain('--resume-session-id');
-    expect(args).toContain('chat_abc');
-    expect(args).toContain('--model');
-    expect(args).toContain('local:qwen4-35b-a3b');
-    expect(args).toContain('--reasoning-effort');
-    expect(args).toContain('xhigh');
-    expect(args).toContain('--turn-timeout-ms');
-    expect(args).toContain('120000');
-    expect(args).toContain('--no-transport');
+    expect(cloudArgs[0]).toMatch(/linbo-runner\.js$/);
+    expect(cloudArgs).toContain('--session-id');
+    expect(cloudArgs).toContain('sess-linbo-1');
+    expect(cloudArgs).toContain('--linbo-bin');
+    expect(cloudArgs).toContain('--resume-session-id');
+    expect(cloudArgs).toContain('chat_abc');
+    expect(cloudArgs).toContain('--model');
+    expect(cloudArgs).toContain('ap/gpt-6.2-sol');
+    expect(cloudArgs).toContain('--reasoning-effort');
+    expect(cloudArgs).toContain('xhigh');
+    expect(cloudArgs).toContain('--turn-timeout-ms');
+    expect(cloudArgs).toContain('120000');
+    expect(cloudArgs).toContain('--no-transport');
+
+    const localArgs = adapter.buildArgs({
+      sessionId: 'sess-linbo-local',
+      resume: false,
+      resumeSessionId: null,
+      model: 'local:qwen4_35b_a3b',
+      reasoningEffort: 'high',
+    });
+    expect(localArgs).toContain('--model');
+    expect(localArgs).toContain('local:qwen4_35b_a3b');
+    expect(localArgs).not.toContain('--reasoning-effort');
+
+    const peerLocalArgs = adapter.buildArgs({
+      sessionId: 'sess-linbo-peer',
+      resume: false,
+      resumeSessionId: null,
+      model: 'qwen4_35b_a3b@office-mac',
+      reasoningEffort: 'high',
+    });
+    expect(peerLocalArgs).toContain('--model');
+    expect(peerLocalArgs).toContain('qwen4_35b_a3b@office-mac');
+    expect(peerLocalArgs).not.toContain('--reasoning-effort');
 
     const autoArgs = adapter.buildArgs({
       sessionId: 'sess-linbo-2',
@@ -273,6 +547,239 @@ describe('Linbo CLI adapter registration and contracts', () => {
       replyDispatchAttempt: 2,
       localImages: ['/tmp/photo.png'],
     });
+  });
+  it('probes `linbo chat models --json` first, falls back to `model list --json` on legacy CLIs, and feeds model-catalog', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-probe-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-linbo.mjs');
+    const modePath = join(dir, 'mode.txt');
+    const logPath = join(dir, 'probe-calls.jsonl');
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(argv) + '\\n');
+const mode = readFileSync(${JSON.stringify(modePath)}, 'utf8').trim();
+if (argv[0] === 'chat' && argv[1] === 'models') {
+  if (mode === 'chat_ok') {
+    process.stdout.write(JSON.stringify({
+      defaultModel: 'local:qwen4_35b_a3b',
+      hybridSupported: true,
+      models: [
+        { id: 'ap/deepseek-v4.1-flash-1214', name: 'deepseek-v4.1-flash-1214', kind: 'employee_cloud', available: true, supportsEffort: true, supportedEffortLevels: ['off', 'low', 'high', 'max'], defaultEffortLevel: 'high' },
+        { id: 'local:qwen4_35b_a3b', name: 'Qwen4 35B', kind: 'local_sophon', available: true, supportsEffort: false, supportedEffortLevels: [] },
+        { id: 'local:qwen3_0_6b', name: 'Qwen3 0.6B', kind: 'local_sophon', available: false, supportsEffort: false, supportedEffortLevels: [] },
+      ],
+    }));
+    process.exit(0);
+  }
+  if (mode === 'chat_empty') {
+    process.stdout.write(JSON.stringify({ defaultModel: null, models: [] }));
+    process.exit(0);
+  }
+  process.stderr.write('unknown subcommand: models\\n');
+  process.exit(1);
+}
+if (argv[0] === 'model' && argv[1] === 'list') {
+  if (mode === 'legacy_ok') {
+    process.stdout.write(JSON.stringify({
+      modelsDir: '/tmp/models',
+      models: [
+        { id: 'qwen3_5_4b', displayName: 'Qwen3.5-4B', kind: 'local_chat', downloaded: true, installState: 'installed', capabilities: { chat: true } },
+      ],
+    }));
+    process.exit(0);
+  }
+  if (mode === 'legacy_empty') {
+    process.stdout.write(JSON.stringify({ modelsDir: '/tmp/models', models: [] }));
+    process.exit(0);
+  }
+}
+process.exit(1);
+`, 'utf8');
+    chmodSync(fakeBin, 0o755);
+
+    const adapter = createLinboAdapter(fakeBin);
+
+    // 1. Modern Linbo >= 0.2.10: uses `linbo chat models --json` and surfaces labels + per-model efforts.
+    writeFileSync(modePath, 'chat_ok');
+    const caps = await adapter.detectModelCapabilities!({ env: process.env });
+    expect(caps?.map(c => c.slug)).toEqual([
+      'ap/deepseek-v4.1-flash-1214',
+      'local:qwen4_35b_a3b',
+      'local',
+      'hybrid:ap/deepseek-v4.1-flash-1214',
+    ]);
+    expect(catalogModelLabels(caps!.map(c => c.slug), caps!, 'linbo')).toEqual({
+      'ap/deepseek-v4.1-flash-1214': 'deepseek-v4.1-flash-1214',
+      'local:qwen4_35b_a3b': 'Qwen4 35B',
+      local: 'Local (Auto)',
+      'hybrid:ap/deepseek-v4.1-flash-1214': 'Hybrid · deepseek-v4.1-flash-1214',
+    });
+
+    const response = await buildModelChoicesResponse('linbo', {
+      adapterFactory: () => adapter,
+      runtimeExecutable: fakeBin,
+      runtimeContext: 'linbo-chat-ok',
+      probeEnv: { ...process.env, HOME: dir },
+    });
+    expect(response.source).toBe('live');
+    expect(response.models).toEqual([
+      'ap/deepseek-v4.1-flash-1214',
+      'local:qwen4_35b_a3b',
+      'local',
+      'hybrid:ap/deepseek-v4.1-flash-1214',
+    ]);
+    expect(response.reasoningEffortsByModel).toEqual({
+      'ap/deepseek-v4.1-flash-1214': ['low', 'high', 'max'],
+      'local:qwen4_35b_a3b': [],
+      local: [],
+      'hybrid:ap/deepseek-v4.1-flash-1214': ['low', 'high', 'max'],
+    });
+    expect(response.modelCapabilities?.find(c => c.slug === 'local:qwen4_35b_a3b')?.displayName).toBe('Qwen4 35B');
+
+    // 2. Empty `chat models --json` returns null without falling back to `model list --json`.
+    writeFileSync(modePath, 'chat_empty');
+    const callsBeforeEmpty = readJsonLines(logPath).length;
+    expect(await adapter.detectModelCapabilities!({ env: process.env })).toBeNull();
+    const emptyCalls = readJsonLines(logPath).slice(callsBeforeEmpty);
+    expect(emptyCalls).toEqual([['chat', 'models', '--json']]);
+
+    // 3. Legacy Linbo < 0.2.10: `chat models` fails → falls back to `model list --json`.
+    writeFileSync(modePath, 'legacy_ok');
+    const legacyCaps = await adapter.detectModelCapabilities!({ env: process.env });
+    expect(legacyCaps?.map(c => c.slug)).toEqual(['local:qwen3_5_4b', 'local']);
+    expect(legacyCaps?.every(c => Array.isArray(c.reasoningEfforts) && c.reasoningEfforts.length === 0)).toBe(true);
+
+    // 4. Legacy Linbo with 0 installed local models → returns null (model-catalog falls back to static empty list, NOT ['local']).
+    writeFileSync(modePath, 'legacy_empty');
+    expect(await adapter.detectModelCapabilities!({ env: process.env })).toBeNull();
+    const staticFallback = await buildModelChoicesResponse('linbo', {
+      adapterFactory: () => adapter,
+      runtimeExecutable: fakeBin,
+      runtimeContext: 'linbo-legacy-empty',
+      probeEnv: { ...process.env, HOME: dir },
+    });
+    expect(staticFallback.source).toBe('static');
+    expect(staticFallback.models).toEqual([]);
+
+    // 5. Missing binary fails soft without spawning fallback.
+    const missing = createLinboAdapter(join(dir, 'nonexistent-linbo-bin'));
+    expect(await missing.detectModelCapabilities!({ env: process.env })).toBeNull();
+
+    // 6. Dashboard-style probe honors `probeEnv.LINBO_BIN` even when `runtimeExecutable` is unset and `linbo` is not on PATH.
+    writeFileSync(modePath, 'chat_ok');
+    const seenFactoryOverrides: Array<string | undefined> = [];
+    const envBinResponse = await buildModelChoicesResponse('linbo', {
+      runtimeContext: 'linbo-env-bin-only',
+      probeEnv: { HOME: dir, PATH: dirname(process.execPath), LINBO_BIN: fakeBin },
+      resolveExecutable: async command => {
+        if (command === fakeBin) return fakeBin;
+        throw new Error(`unexpected lookup: ${command}`);
+      },
+      adapterFactory: async (requestedCliId, pathOverride) => {
+        seenFactoryOverrides.push(pathOverride);
+        const command = pathOverride ?? rawCliExecutable(requestedCliId);
+        return createCliAdapterSync(requestedCliId, command);
+      },
+    });
+    expect(seenFactoryOverrides).toEqual([fakeBin]);
+    expect(envBinResponse.source).toBe('live');
+    expect(envBinResponse.models).toContain('ap/deepseek-v4.1-flash-1214');
+
+    // 7. Cache invalidates immediately when `~/.linbo/auth.json` changes.
+    const isolatedHome = join(dir, 'home-cache');
+    mkdirSync(join(isolatedHome, '.linbo'), { recursive: true });
+    writeFileSync(join(isolatedHome, '.linbo', 'auth.json'), '{"loggedIn":false}');
+    writeFileSync(modePath, 'chat_ok');
+    const catalog = createModelCatalog();
+    const callsBeforeCache = readJsonLines(logPath).length;
+    await catalog.detectModelCatalog('linbo', {
+      adapterFactory: () => adapter,
+      runtimeExecutable: fakeBin,
+      probeEnv: { ...process.env, HOME: isolatedHome },
+    });
+    await catalog.detectModelCatalog('linbo', {
+      adapterFactory: () => adapter,
+      runtimeExecutable: fakeBin,
+      probeEnv: { ...process.env, HOME: isolatedHome },
+    });
+    expect(readJsonLines(logPath).length - callsBeforeCache).toBe(1);
+    writeFileSync(join(isolatedHome, '.linbo', 'auth.json'), '{"loggedIn":true,"token":"updated"}');
+    await catalog.detectModelCatalog('linbo', {
+      adapterFactory: () => adapter,
+      runtimeExecutable: fakeBin,
+      probeEnv: { ...process.env, HOME: isolatedHome },
+    });
+    expect(readJsonLines(logPath).length - callsBeforeCache).toBe(2);
+  });
+
+  it('preserves valid Linbo session reasoningEffort on disk when launching a local model, while still purging illegal levels', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-session-'));
+    tempDirs.push(dir);
+    const previousDataDir = config.session.dataDir;
+    const appId = 'app-linbo-preserve';
+    config.session.dataDir = join(dir, 'session-store');
+    initSessionStore(appId, { owner: true });
+    try {
+      const makeDs = (effort: 'high' | 'ultra') => {
+        const session = createSession('oc_linbo_preserve', `om_linbo_${effort}`, 'Linbo preserve', 'group', 'thread');
+        Object.assign(session, {
+          larkAppId: appId,
+          cliId: 'linbo' as const,
+          workingDir: '/tmp',
+          reasoningEffort: effort,
+        });
+        updateSession(session);
+        return { larkAppId: appId, session } as any;
+      };
+
+      // Valid cloud effort is omitted on local launch, NOT erased from session state or SQLite.
+      const ds = makeDs('high');
+      const localLaunch = __testOnly_sessionAgentConfig(ds, {
+        larkAppId: appId,
+        cliId: 'linbo',
+        model: 'local:qwen4_35b_a3b',
+        workingDir: '/tmp',
+      } as any);
+      expect(localLaunch.model).toBe('local:qwen4_35b_a3b');
+      expect(localLaunch.reasoningEffort).toBeUndefined();
+      expect(ds.session.reasoningEffort).toBe('high');
+      expect(getSession(ds.session.sessionId)?.reasoningEffort).toBe('high');
+
+      // Paired peer local shorthand also omits on launch while preserving on disk.
+      const peerLaunch = __testOnly_sessionAgentConfig(ds, {
+        larkAppId: appId,
+        cliId: 'linbo',
+        model: 'qwen4_35b_a3b@office-mac',
+        workingDir: '/tmp',
+      } as any);
+      expect(peerLaunch.reasoningEffort).toBeUndefined();
+      expect(ds.session.reasoningEffort).toBe('high');
+      expect(getSession(ds.session.sessionId)?.reasoningEffort).toBe('high');
+
+      // Switching back to a cloud model restores the preserved effort.
+      const cloudLaunch = __testOnly_sessionAgentConfig(ds, {
+        larkAppId: appId,
+        cliId: 'linbo',
+        model: 'ap/gpt-6.2-sol',
+        workingDir: '/tmp',
+      } as any);
+      expect(cloudLaunch.reasoningEffort).toBe('high');
+
+      // Illegal effort ('ultra') is still purged from memory and SQLite even on a local model.
+      const illegalDs = makeDs('ultra');
+      const purgedLaunch = __testOnly_sessionAgentConfig(illegalDs, {
+        larkAppId: appId,
+        cliId: 'linbo',
+        model: 'local:qwen4_35b_a3b',
+        workingDir: '/tmp',
+      } as any);
+      expect(purgedLaunch.reasoningEffort).toBeUndefined();
+      expect(illegalDs.session.reasoningEffort).toBeUndefined();
+      expect(getSession(illegalDs.session.sessionId)?.reasoningEffort).toBeUndefined();
+    } finally {
+      config.session.dataDir = previousDataDir;
+    }
   });
 });
 
@@ -322,7 +829,7 @@ describe('Linbo per-group default model support', () => {
     expect(pinnedLaunch.model).toBe('hybrid:cloud-pro');
   });
 
-  it('renders Linbo per-group controls and overview summary in Dashboard web UI', async () => {
+  it('renders Linbo per-group controls with labels, per-model efforts, and overview summary in Dashboard web UI', async () => {
     const writes: Array<{ url: string; body: any }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === 'PUT') {
@@ -332,8 +839,19 @@ describe('Linbo per-group default model support', () => {
       }
       return new Response(JSON.stringify(
         url.includes('/models?')
-          ? { models: ['local', 'local:qwen3.5-4b', 'local:qwen4-35b-a3b'], source: 'live' }
-          : { options: [{ id: 'linbo', label: 'Linbo', modelChoices: ['local'] }] },
+          ? {
+              models: ['ap/deepseek-v4.1-flash-1214', 'local:qwen4_35b_a3b'],
+              source: 'live',
+              modelCapabilities: [
+                { slug: 'ap/deepseek-v4.1-flash-1214', displayName: 'deepseek-v4.1-flash-1214', serviceTiers: [] },
+                { slug: 'local:qwen4_35b_a3b', displayName: 'Qwen4 35B', serviceTiers: [] },
+              ],
+              reasoningEffortsByModel: {
+                'ap/deepseek-v4.1-flash-1214': ['low', 'high', 'max'],
+                'local:qwen4_35b_a3b': [],
+              },
+            }
+          : { options: [{ id: 'linbo', label: 'Linbo', modelChoices: [] }] },
       ));
     }));
 
@@ -352,20 +870,32 @@ describe('Linbo per-group default model support', () => {
     const header = renderer.root.findByProps({ className: 'group-default-models-cli' });
     expect(header.children.join('')).toContain('CLI：Linbo');
     expect(globalThis.fetch).toHaveBeenCalledWith('/api/cli-options/models?key=linbo&bot=app-linbo');
-    expect(renderer.root.findByType(ModelPickerField).props.options).toContain('local:qwen4-35b-a3b');
+    const picker = renderer.root.findByType(ModelPickerField);
+    expect(picker.props.options).toEqual(['ap/deepseek-v4.1-flash-1214', 'local:qwen4_35b_a3b']);
+    expect(picker.props.modelLabels).toEqual({
+      'ap/deepseek-v4.1-flash-1214': 'deepseek-v4.1-flash-1214',
+      'local:qwen4_35b_a3b': 'Qwen4 35B',
+    });
     expect(renderer.root.findAllByProps({ dataInput: 'group-app-linbo-service-tier' })).toHaveLength(0);
 
-    const effortField = renderer.root.findByType(DropdownField);
-    expect(effortField.props.options.map((o: { value: string }) => o.value))
-      .toEqual(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+    // Local model disables reasoning effort dropdown cleanly.
+    await act(async () => renderer.root.findByType(ModelPickerField).props.onChange('local:qwen4_35b_a3b'));
+    expect(renderer.root.findByType(DropdownField).props.disabled).toBe(true);
+    expect(renderer.root.findByType(DropdownField).props.options.map((o: { value: string }) => o.value)).toEqual(['']);
 
-    await act(async () => renderer.root.findByType(ModelPickerField).props.onChange('local:qwen4-35b-a3b'));
+    // Cloud model narrows reasoning effort dropdown to its live supported levels.
+    await act(async () => renderer.root.findByType(ModelPickerField).props.onChange('ap/deepseek-v4.1-flash-1214'));
+    const effortField = renderer.root.findByType(DropdownField);
+    expect(effortField.props.disabled).toBe(false);
+    expect(effortField.props.options.map((o: { value: string }) => o.value))
+      .toEqual(['', 'low', 'high', 'max']);
+
     await act(async () => effortField.props.onChange('high'));
     await act(async () => renderer.root.findByType('form').props.onSubmit({ preventDefault() {} }));
 
     expect(writes[0]).toEqual({
       url: '/api/groups/oc_linbo_group/default-models/app-linbo',
-      body: { codex: 'gpt-6-sol', linbo: { model: 'local:qwen4-35b-a3b', reasoningEffort: 'high' } },
+      body: { codex: 'gpt-6-sol', linbo: { model: 'ap/deepseek-v4.1-flash-1214', reasoningEffort: 'high' } },
     });
     await act(async () => renderer.unmount());
 
@@ -377,9 +907,9 @@ describe('Linbo per-group default model support', () => {
       serialInput: false,
       agentCliId: 'linbo',
       agentModel: 'local',
-      defaultModels: { linbo: { model: 'local:qwen4-35b-a3b', reasoningEffort: 'high' } },
+      defaultModels: { linbo: { model: 'ap/deepseek-v4.1-flash-1214', reasoningEffort: 'high' } },
     } as any, (k) => k);
-    expect(cells.model).toEqual({ text: 'local:qwen4-35b-a3b · high', tone: 'on' });
+    expect(cells.model).toEqual({ text: 'ap/deepseek-v4.1-flash-1214 · high', tone: 'on' });
   });
 });
 
@@ -425,7 +955,7 @@ appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv, stdin }) + '\\
 const resumeIdx = argv.indexOf('--resume');
 const chatId = resumeIdx >= 0 ? argv[resumeIdx + 1] : 'chat_linbo_42';
 const turn = resumeIdx >= 0 ? '2' : '1';
-process.stdout.write(JSON.stringify({ type: 'opened', chatId, model: 'local:qwen4-35b-a3b' }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'opened', chatId, model: 'ap/gpt-6.2-sol' }) + '\\n');
 process.stdout.write(JSON.stringify({ type: 'text_delta', text: 'Reply #' + turn + ': ' + stdin.trim() }) + '\\n');
 process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'turn_' + turn, state: 'completed', text: 'Reply #' + turn + ': ' + stdin.trim() }) + '\\n');
 `, 'utf8');
@@ -435,7 +965,7 @@ process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'turn_' + turn,
       '--session-id', 'linbo-e2e-1',
       '--linbo-bin', fakeBin,
       '--cwd', dir,
-      '--model', 'local:qwen4-35b-a3b',
+      '--model', 'ap/gpt-6.2-sol',
       '--reasoning-effort', 'high',
       '--turn-timeout-ms', '15000',
     ], {
@@ -484,14 +1014,14 @@ process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'turn_' + turn,
     expect(invocations).toHaveLength(2);
     expect(invocations[0]!.argv).toEqual([
       '-p', '-', '--json',
-      '--model', 'local:qwen4-35b-a3b',
+      '--model', 'ap/gpt-6.2-sol',
       '--thinking', 'high',
     ]);
     expect(invocations[0]!.stdin).toBe('first prompt');
 
     expect(invocations[1]!.argv).toEqual([
       '-p', '-', '--json',
-      '--model', 'local:qwen4-35b-a3b',
+      '--model', 'ap/gpt-6.2-sol',
       '--thinking', 'high',
       '--resume', 'chat_linbo_42',
       '-a', imgPath,
@@ -500,6 +1030,11 @@ process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'turn_' + turn,
 
     const markers = decodeOscMarkers(stdout);
     expect(markers.find(m => m.kind === 'thread')?.payload).toEqual({ threadId: 'chat_linbo_42' });
+    // Runtime marker is emitted on every turn's `opened.model` so worker restarts/reattaches recover activeModel.
+    expect(markers.filter(m => m.kind === 'runtime').map(m => m.payload)).toEqual([
+      { threadId: 'chat_linbo_42', model: 'ap/gpt-6.2-sol' },
+      { threadId: 'chat_linbo_42', model: 'ap/gpt-6.2-sol' },
+    ]);
     const finals = markers.filter(m => m.kind === 'final').map(m => m.payload as Record<string, unknown>);
     expect(finals).toHaveLength(2);
     expect(finals[0]).toMatchObject({ turnId: 'bt-1', dispatchAttempt: 1, content: 'Reply #1: first prompt' });

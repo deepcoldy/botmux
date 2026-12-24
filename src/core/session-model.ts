@@ -252,9 +252,9 @@ export function resolveSessionLaunchEffort(
     if (model && agyLevels.length === 0) return undefined;
     if (launchFallback && !agyLevels.includes(launchFallback)) launchFallback = undefined;
   }
-  // A saved Claude / Qoder preference survives an incompatible launch model.
+  // A saved Claude / Qoder / Linbo preference survives an incompatible launch model.
   // Cold resume and in-worker restart omit it until the model supports it.
-  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && launchFallback && !cliModelMayKeepReasoningEffort(cliId, model, launchFallback)
+  const compatible = (cliId === 'claude-code' || cliId === 'qodercli' || cliId === 'linbo') && launchFallback && !cliModelMayKeepReasoningEffort(cliId, model, launchFallback)
     ? undefined : launchFallback;
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
