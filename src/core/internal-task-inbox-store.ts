@@ -108,7 +108,9 @@ export class InternalTaskInboxStore {
   claimDue(now:number,limit=32,maxAttempts=8,leaseMs=30_000):InternalInboxClaim[] {
     const callerClockOffset = now - this.clock();
     return this.use(db=>{
-      db.exec('BEGIN IMMEDIATE');
+      // Rollback-journal readers can delay an IMMEDIATE writer's COMMIT and
+      // consume its lease before return. EXCLUSIVE drains them before claimNow.
+      db.exec('BEGIN EXCLUSIVE');
       try {
         // Start the lease only after the claim lock is acquired. Preserve an
         // explicit caller/virtual-clock offset without spending it on lock waits.

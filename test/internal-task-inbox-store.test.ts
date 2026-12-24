@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -118,6 +118,82 @@ describe('durable internal protocol inbox', () => {
       expect(store.receipt(envelope)).toMatchObject({ status: 'processed', attempts: 1 });
     } finally {
       holder.stop();
+    }
+  }, 30_000);
+
+  it('does not let a reader consume the lease while the claim commits', () => {
+    const leaseMs = 1_000;
+    const holdMs = 2_000;
+    const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+    let reader: ReturnType<typeof spawnTsEvalWithRepoImports> | undefined;
+    let readerError = '';
+    let clockCalls = 0;
+    const { dir, store } = fixture(() => {
+      clockCalls++;
+      if (clockCalls !== 2) return Date.now();
+
+      // The second clock read happens after the claim lock and before COMMIT.
+      // Start a real reader there; EXCLUSIVE should reject it, while IMMEDIATE
+      // lets it hold SHARED across COMMIT and delay the first claim's return.
+      const readyPath = join(dir, 'reader-ready');
+      const lockedPath = join(dir, 'reader-locked');
+      const failedPath = join(dir, 'reader-failed');
+      const readerSource = `
+        import { writeFileSync } from 'node:fs';
+        import { openDatabaseSyncOrThrow } from './src/services/sqlite-compat.js';
+        const db = openDatabaseSyncOrThrow(process.env.INBOX_READER_DB);
+        try {
+          db.exec('PRAGMA busy_timeout=0; BEGIN');
+          db.prepare('SELECT count(*) AS n FROM internal_inbox').get();
+          writeFileSync(process.env.INBOX_READER_READY, 'shared');
+          setTimeout(() => {
+            db.exec('ROLLBACK');
+            db.close();
+          }, ${JSON.stringify(holdMs)});
+        } catch (error) {
+          const message = String(error);
+          writeFileSync(message.includes('database is locked')
+            ? process.env.INBOX_READER_LOCKED : process.env.INBOX_READER_FAILED, message);
+          try { db.exec('ROLLBACK'); } catch {}
+          try { db.close(); } catch {}
+        }
+      `;
+      reader = spawnTsEvalWithRepoImports(readerSource, {
+        env: {
+          ...process.env,
+          INBOX_READER_DB: databasePath(dir),
+          INBOX_READER_READY: readyPath,
+          INBOX_READER_LOCKED: lockedPath,
+          INBOX_READER_FAILED: failedPath,
+        },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      reader.stderr?.on('data', chunk => { readerError += String(chunk); });
+      reader.on('error', error => { readerError += String(error); });
+
+      const deadline = Date.now() + 5_000;
+      while (!existsSync(readyPath) && !existsSync(lockedPath)) {
+        if (existsSync(failedPath)) throw new Error(readFileSync(failedPath, 'utf8'));
+        if (Date.now() >= deadline) throw new Error(`reader lock probe did not settle: ${readerError}`);
+        Atomics.wait(sleepCell, 0, 0, 5);
+      }
+      if (existsSync(lockedPath)) {
+        expect(readFileSync(lockedPath, 'utf8')).toContain('database is locked');
+      }
+      return Date.now();
+    });
+    store.accept(envelope, fingerprint, 0);
+
+    try {
+      const first = store.claimDue(Date.now(), 1, 3, leaseMs)[0];
+      expect(clockCalls).toBe(2);
+      expect(first.attempts).toBe(1);
+      const secondStore = new InternalTaskInboxStore(dir, 'target');
+      expect(secondStore.claimDue(Date.now(), 1, 3, leaseMs)).toEqual([]);
+      store.settle(first, 'processed', 0);
+      expect(store.receipt(envelope)).toMatchObject({ status: 'processed', attempts: 1 });
+    } finally {
+      if (reader && reader.exitCode === null && reader.signalCode === null) reader.kill('SIGTERM');
     }
   }, 30_000);
 
