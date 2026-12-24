@@ -457,6 +457,12 @@ export class TurnReplyCardStore {
         // authoritative finalCard/finalText are already durable; re-rendering
         // will reassert finalDelivered after the replacement PATCH lands.
         // Preserve the old body only as checklist/force-republish evidence.
+        if (record.pendingPatch.final === true) {
+          // The deleted final PATCH may already have been accepted by Lark.
+          // Carry the uncertainty like the render-invalidation path so a later
+          // clean 230099 cannot fall back to a second plain-text answer (#6136).
+          record.finalPatchMayHaveCommitted = true;
+        }
         if (record.pendingPatch.content === record.lastCard) record.forceRepublish = true;
         else record.taskProgressSourceCard = record.pendingPatch.content;
         delete record.pendingPatch;
