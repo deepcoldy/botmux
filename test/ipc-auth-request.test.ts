@@ -630,6 +630,18 @@ describe('agent authorization in a group chat', () => {
     expect(retry.delivery).toBe('dm');
     expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
   });
+
+  it('a card Feishu rejected is reported as the bot\'s problem to both the person and the agent', async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('Failed to create card content (code: 230099)'));
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockRejectedValue(new Error('topic group unsupported (code: 18053)'));
+    const body = await (await post()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({
+      error: 'auth_link_private_delivery_failed', message: t('auth_link.request_content_rejected_agent', undefined, 'zh'),
+    });
+    const notices = vi.mocked(larkClient.replyMessage).mock.calls.map(call => String(call[2]));
+    expect(notices.join('')).toContain('230099');
+    expect(notices.join('')).not.toContain(AUTH_URL);
+  });
 });
 
 describe('agent authorization', () => {
@@ -709,6 +721,21 @@ describe('agent authorization', () => {
     expect(reused).toMatchObject({ ok: true, requestId: first.requestId, delivery: 'dm' });
     expect(reused).not.toHaveProperty('authUrl');
     expect(dm).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the agent when Feishu rejected the card sent to the promoted bot owner', async () => {
+    promoteBotOwnerAuth({
+      enabled: true, tools: ['lark-cli'], credentialSource: 'local', allowBotActorOwner: true,
+    });
+    vi.mocked(identities.getIdentity).mockReturnValue({
+      openId: 'ou_boundowner', type: 'user', source: 'contact_api', updatedAt: 0,
+    });
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('Failed to create card content (code: 230099)'));
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockRejectedValue(new Error('topic group unsupported (code: 18053)'));
+    expect(await (await post()).json()).toMatchObject({
+      error: 'auth_link_private_delivery_failed',
+      message: t('auth_link.owner_fallback_content_rejected_agent', undefined, 'zh'),
+    });
   });
 
   it('refuses a delegated grant when target policy is withdrawn', async () => {

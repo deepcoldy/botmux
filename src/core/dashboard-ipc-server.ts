@@ -9344,7 +9344,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       tracked?.dispose();
       sessionAuthRequests.delete(requestId);
       return jsonRes(res, 409, { ok: false, error: 'auth_link_private_delivery_failed',
-        message: withScopeFallbackNotice(t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
+        message: withScopeFallbackNotice(t(delivery === 'content_rejected'
+          ? actingAsOwner ? 'auth_link.owner_fallback_content_rejected_agent' : 'auth_link.request_content_rejected_agent'
+          : actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
           : delivery === 'out_of_range' ? 'auth_link.request_out_of_range_agent' : 'auth_link.request_dm_failed_agent',
           { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc)) });
     }
