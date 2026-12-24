@@ -69,8 +69,11 @@ function formatHttpStatus(tr: DashboardActionErrorTranslator, status: number): s
 }
 
 function mapKnownCode(tr: DashboardActionErrorTranslator, raw: string): string | null {
-  const key = ERROR_CODE_KEYS[raw.toLowerCase()];
-  return key ? tr(key) : null;
+  const code = raw.toLowerCase();
+  // Object.hasOwn keeps inherited members (constructor / __proto__) from being
+  // read out of the plain-object map; those codes must fall through verbatim.
+  if (!Object.hasOwn(ERROR_CODE_KEYS, code)) return null;
+  return tr(ERROR_CODE_KEYS[code]);
 }
 
 function formatErrorString(tr: DashboardActionErrorTranslator, raw: string): string | null {

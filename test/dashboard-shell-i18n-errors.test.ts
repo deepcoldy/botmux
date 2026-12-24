@@ -164,12 +164,26 @@ describe('formatDashboardActionError', () => {
     expect(formatDashboardActionError(en, {}, 200)).toContain('HTTP 200');
   });
 
-  it('gracefully preserves unknown error messages without raw Error prefixes and handles empty values', () => {
+  it('preserves unknown messages without raw Error prefixes and handles empty values', () => {
     expect(formatDashboardActionError(zh, new Error('socket hang up'))).toBe('socket hang up');
     expect(formatDashboardActionError(en, { ok: false, error: 'chat_create_failed' }, 500)).toBe('chat_create_failed');
     expect(formatDashboardActionError(zh, { ok: false, message: '自定义服务端提示' }, 400)).toBe('自定义服务端提示');
     expect(formatDashboardActionError(zh, undefined)).toBe(zh('errors.unknown'));
     expect(formatDashboardActionError(en, '')).toBe(en('errors.unknown'));
+  });
+
+  it('does not resolve inherited prototype members of the code map as error codes', () => {
+    // ERROR_CODE_KEYS is a plain object; constructor/__proto__ are reachable
+    // through prototype lookup and must be treated as unknown raw codes.
+    for (const code of ['constructor', '__proto__']) {
+      expect(formatDashboardActionError(zh, code)).toBe(code);
+      expect(formatDashboardActionError(en, code)).toBe(code);
+      expect(formatDashboardActionError(zh, { ok: false, error: code }, 500)).toBe(code);
+      expect(formatDashboardActionError(en, new Error(code))).toBe(code);
+    }
+    // camelCase inherited names are not own keys after lowercasing either.
+    expect(formatDashboardActionError(zh, 'toString')).toBe('toString');
+    expect(formatDashboardActionError(en, 'hasOwnProperty')).toBe('hasOwnProperty');
   });
 });
 
