@@ -219,6 +219,16 @@ function samePhysicalFile(a: string, b: string): boolean {
   try { return realpathSync(a) === realpathSync(b); } catch { return false; }
 }
 
+/** Errno codes that mean the candidate path is absent or unresolvable, not a hidden copy. */
+export function isAbsentPathError(err: any): boolean {
+  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'ELOOP';
+}
+
+/** Permission / unknown I/O errors mean a real candidate could not be validated. */
+export function isDeniedPathError(err: any): boolean {
+  return err?.code === 'EACCES' || err?.code === 'EPERM';
+}
+
 type ScanResult =
   | { kind: 'valid'; fileKey: string; usage: DshSessionUsage | null; bytes: number }
   | { kind: 'ignored'; bytes: number }
@@ -257,8 +267,11 @@ function scanCandidate(
     let dirReal: string;
     try {
       dirReal = realpathSync(dirname(expected));
-    } catch {
-      return { kind: 'ignored', bytes: 0 }; // session dir absent: no candidate
+    } catch (err) {
+      // Absent / not-a-directory / symlink loop => no usable candidate. A
+      // permission or unknown I/O failure is a real path we could not validate:
+      // it may hide a second copy, so fail closed (bound).
+      return isAbsentPathError(err) ? { kind: 'ignored', bytes: 0 } : { kind: 'bound', bytes: 0 };
     }
     if (dirReal !== dirname(expected) || relative(root, expected).startsWith('..')) {
       return { kind: 'bound', bytes: 0 };
@@ -314,8 +327,8 @@ function scanCandidate(
   } catch (err: any) {
     // A present file we are not allowed to read could be another copy we cannot
     // validate -> fail closed. ENOENT/ELOOP and similar mean no usable candidate.
-    if (err?.code === 'EACCES' || err?.code === 'EPERM') return { kind: 'bound', bytes: 0 };
-    return { kind: 'ignored', bytes: 0 }; // missing file / symlink refusal / incomplete frame
+    if (isDeniedPathError(err)) return { kind: 'bound', bytes: 0 };
+    return { kind: 'ignored', bytes: 0 };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

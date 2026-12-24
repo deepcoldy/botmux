@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
+import { collectDshUsageAtRoot, compressedSizeAllowed, dshProjectKey, decompressedSizeAllowed, foldDshUsage, isAbsentPathError, MAX_COMPRESSED, MAX_DECOMPRESSED, readDshUsage } from '../src/services/dsh-usage.js';
 import { buildReplyCardFooter } from '../src/im/lark/md-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 
@@ -283,6 +283,18 @@ describe('DSH usage reader identity and location', () => {
     });
     expect(scan.truncated).toBe(true);
     expect(scan.usage).toBeNull();
+  });
+
+  it('classifies realpath/open errno: absence is ignorable, permission denial is not', () => {
+    // The inner realpath catch must only treat true absence codes as ignored;
+    // EACCES/EPERM (and unknown I/O) must propagate as bound/fail-closed.
+    expect(isAbsentPathError({ code: 'ENOENT' })).toBe(true);
+    expect(isAbsentPathError({ code: 'ENOTDIR' })).toBe(true);
+    expect(isAbsentPathError({ code: 'ELOOP' })).toBe(true);
+    expect(isAbsentPathError({ code: 'EACCES' })).toBe(false);
+    expect(isAbsentPathError({ code: 'EPERM' })).toBe(false);
+    expect(isAbsentPathError({ code: 'EIO' })).toBe(false);
+    expect(isAbsentPathError(null)).toBe(false);
   });
 
   it('reads a log under a space-containing cwd using the escaped project key', () => {
