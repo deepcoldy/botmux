@@ -128,6 +128,36 @@ export interface TurnCompletionEventPayload {
   skillName?: string; skillVersion?: string; workflowId?: string; taskId?: string; parentTaskId?: string;
 }
 
+function nonEmptyNativeTurnId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/** Correct an already-persisted completion and its feedback envelope in place.
+ *  Existing non-empty IDs win on either side; only missing/blank fields are
+ *  filled. Event/stream/outbox identities stay stable and no outbox row is
+ *  requeued: future claims join the corrected feedback_events payload, while
+ *  an already-claimed snapshot or delivered webhook is not sent a duplicate. */
+export function backfillExistingTurnCompletionNativeTurnId(
+  completionPayload: TurnCompletionEventPayload,
+  feedbackEventPayload: FeedbackEventEnvelope | undefined,
+  effectiveNativeTurnId: unknown,
+): {
+  completionPayload: TurnCompletionEventPayload;
+  feedbackEventPayload: FeedbackEventEnvelope | undefined;
+} {
+  const completionNativeTurnId = nonEmptyNativeTurnId(completionPayload.nativeTurnId);
+  const feedbackNativeTurnId = nonEmptyNativeTurnId(feedbackEventPayload?.data?.nativeTurnId);
+  const nativeTurnId = completionNativeTurnId ?? feedbackNativeTurnId ?? nonEmptyNativeTurnId(effectiveNativeTurnId);
+  if (!nativeTurnId) return { completionPayload, feedbackEventPayload };
+  return {
+    completionPayload: completionNativeTurnId ? completionPayload : { ...completionPayload, nativeTurnId },
+    feedbackEventPayload: !feedbackEventPayload || feedbackNativeTurnId ? feedbackEventPayload : {
+      ...feedbackEventPayload,
+      data: { ...feedbackEventPayload.data, nativeTurnId },
+    },
+  };
+}
+
 interface ResponseRow {
   response_id: string;
   interaction_id: string;
@@ -772,6 +802,17 @@ export class SkillFeedbackStore {
     }
   }
 
+  /** Publish an in-place payload correction to cursor consumers as a new stream
+   *  revision of the SAME event. The event/outbox identity and webhook delivery
+   *  state stay unchanged; only the cursor-visible revision advances. */
+  private reviseFeedbackEventStream(eventId: string): void {
+    if (!this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='feedback_event_stream'").get()) return;
+    const existing = this.db.prepare('SELECT sequence FROM feedback_event_stream WHERE event_id=?').get(eventId);
+    if (!existing) return;
+    this.db.prepare('DELETE FROM feedback_event_stream WHERE event_id=?').run(eventId);
+    this.db.prepare('INSERT INTO feedback_event_stream(event_id) VALUES(?)').run(eventId);
+  }
+
   listFeedbackEvents(): Array<FeedbackEventEnvelope> {
     return (this.db.prepare('SELECT payload_json FROM feedback_events ORDER BY created_at,event_id').all() as Array<{ payload_json: string }>)
       .map(row => JSON.parse(row.payload_json) as FeedbackEventEnvelope);
@@ -892,7 +933,30 @@ export class SkillFeedbackStore {
       WHERE d.delivery_id=?`).get(deliveryId) as any;
     if (!row) return undefined;
     const existing = this.db.prepare('SELECT payload_json FROM turn_completion_events WHERE delivery_id=?').get(deliveryId) as { payload_json: string } | undefined;
-    if (existing) return JSON.parse(existing.payload_json) as TurnCompletionEventPayload;
+    if (existing) {
+      const completionPayload = JSON.parse(existing.payload_json) as TurnCompletionEventPayload;
+      const feedbackRow = this.db.prepare('SELECT payload_json FROM feedback_events WHERE event_id=?').get(completionPayload.eventId) as { payload_json: string } | undefined;
+      const feedbackEventPayload = feedbackRow ? JSON.parse(feedbackRow.payload_json) as FeedbackEventEnvelope : undefined;
+      const corrected = backfillExistingTurnCompletionNativeTurnId(
+        completionPayload, feedbackEventPayload, row.native_turn_id || row.terminal_native_turn_id,
+      );
+      if (corrected.completionPayload !== completionPayload) {
+        this.db.prepare(`UPDATE turn_completion_events SET payload_json=? WHERE delivery_id=?
+          AND NULLIF(trim(COALESCE(json_extract(payload_json,'$.nativeTurnId'),'')),'') IS NULL`).run(
+          JSON.stringify(corrected.completionPayload), deliveryId,
+        );
+      }
+      if (corrected.feedbackEventPayload !== feedbackEventPayload) {
+        this.db.prepare(`UPDATE feedback_events SET payload_json=? WHERE event_id=?
+          AND NULLIF(trim(COALESCE(json_extract(payload_json,'$.data.nativeTurnId'),'')),'') IS NULL`).run(
+          JSON.stringify(corrected.feedbackEventPayload), completionPayload.eventId,
+        );
+      }
+      if (corrected.completionPayload !== completionPayload || corrected.feedbackEventPayload !== feedbackEventPayload) {
+        this.reviseFeedbackEventStream(completionPayload.eventId);
+      }
+      return corrected.completionPayload;
+    }
     const effectiveNativeTurnId = row.native_turn_id || row.terminal_native_turn_id || null;
     const eventId = stableId('evt', deliveryId, row.terminal_status);
     const payload: TurnCompletionEventPayload = {

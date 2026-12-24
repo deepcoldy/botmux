@@ -230,16 +230,48 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION feedback_reconcile(p_instance_id text,delivery_key text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path TO "${schema}",pg_catalog AS $fn$
-DECLARE delivery deliveries; terminal turn_terminals; content responses; payload jsonb; previous text; field text; envelope jsonb; effective_native_turn_id text;
+DECLARE delivery deliveries; terminal turn_terminals; content responses; payload jsonb; previous text; previous_envelope text; field text; envelope jsonb; effective_native_turn_id text; completion_native_turn_id text; envelope_native_turn_id text; late_native_turn_id text; stream_sequence bigint;
 BEGIN
   PERFORM feedback_require_active(p_instance_id);
   SELECT * INTO delivery FROM deliveries WHERE delivery_id=delivery_key;
   SELECT * INTO terminal FROM turn_terminals WHERE bot_app_id=delivery.bot_app_id AND session_id=delivery.session_id AND turn_id=delivery.turn_id AND dispatch_attempt=COALESCE(delivery.dispatch_attempt,0);
   IF NOT FOUND THEN RETURN NULL; END IF;
-  SELECT payload_json INTO previous FROM turn_completion_events WHERE delivery_id=delivery_key;
-  IF FOUND THEN RETURN previous::jsonb; END IF;
-  SELECT * INTO content FROM responses WHERE response_id=delivery.response_id;
   effective_native_turn_id:=COALESCE(NULLIF(btrim(COALESCE(delivery.native_turn_id,'')),''),NULLIF(btrim(COALESCE(terminal.native_turn_id,'')),''));
+  SELECT payload_json INTO previous FROM turn_completion_events WHERE delivery_id=delivery_key;
+  IF FOUND THEN
+    -- Correct the same event IDs in place. Future outbox claims join this
+    -- feedback_events payload; claimed/delivered rows are never requeued.
+    payload:=previous::jsonb;
+    completion_native_turn_id:=NULLIF(btrim(COALESCE(payload->>'nativeTurnId','')),'');
+    SELECT payload_json INTO previous_envelope FROM feedback_events WHERE event_id=payload->>'eventId';
+    envelope:=COALESCE(previous_envelope::jsonb,'{}'::jsonb);
+    envelope_native_turn_id:=NULLIF(btrim(COALESCE(envelope #>> '{data,nativeTurnId}','')),'');
+    late_native_turn_id:=COALESCE(completion_native_turn_id,envelope_native_turn_id,effective_native_turn_id);
+    IF late_native_turn_id IS NOT NULL THEN
+      IF completion_native_turn_id IS NULL THEN
+        payload:=payload||jsonb_build_object('nativeTurnId',late_native_turn_id);
+        UPDATE turn_completion_events SET payload_json=payload::text WHERE delivery_id=delivery_key
+          AND NULLIF(btrim(COALESCE(payload_json::jsonb->>'nativeTurnId','')),'') IS NULL;
+      END IF;
+      IF previous_envelope IS NOT NULL AND envelope_native_turn_id IS NULL THEN
+        envelope:=envelope||jsonb_build_object('data',COALESCE(envelope->'data','{}'::jsonb)||jsonb_build_object('nativeTurnId',late_native_turn_id));
+        UPDATE feedback_events SET payload_json=envelope::text WHERE event_id=payload->>'eventId'
+          AND NULLIF(btrim(COALESCE(payload_json::jsonb #>> '{data,nativeTurnId}','')),'') IS NULL;
+      END IF;
+      -- Let cursor consumers observe the correction as a revision of the same
+      -- event, without creating another webhook outbox delivery.
+      IF completion_native_turn_id IS NULL OR (previous_envelope IS NOT NULL AND envelope_native_turn_id IS NULL) THEN
+        SELECT sequence INTO stream_sequence FROM feedback_event_stream WHERE event_id=payload->>'eventId';
+        IF FOUND THEN
+          UPDATE feedback_event_stream_counter SET value=value+1 WHERE singleton=1 RETURNING value INTO stream_sequence;
+          DELETE FROM feedback_event_stream WHERE event_id=payload->>'eventId';
+          INSERT INTO feedback_event_stream(sequence,event_id) VALUES(stream_sequence,payload->>'eventId');
+        END IF;
+      END IF;
+    END IF;
+    RETURN payload;
+  END IF;
+  SELECT * INTO content FROM responses WHERE response_id=delivery.response_id;
   payload:=jsonb_build_object('type','turn.completed','version',1,'eventId',feedback_stable_id('evt',jsonb_build_array(delivery_key,terminal.status)),'time',terminal.completed_at,'status',terminal.status,'deliveryId',delivery_key,'contentHash',content.content_hash);
   FOREACH field IN ARRAY ARRAY['platform','platform_message_id','platform_app_id','bot_app_id','session_id','turn_id','native_session_id','native_turn_id','chat_id','topic_root_id','cli_id','cli_version','model','reasoning_effort','skill_name','skill_version','workflow_id','task_id','parent_task_id'] LOOP
     IF NULLIF(to_jsonb(delivery)->>field,'') IS NOT NULL THEN payload:=payload||feedback_camel_row(jsonb_build_object(field,to_jsonb(delivery)->field)); END IF;

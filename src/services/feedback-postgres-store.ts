@@ -3,7 +3,7 @@ import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { feedbackPostgresPool, ensurePostgresFeedbackSchema } from './feedback-postgres-schema.js';
 import type { PostgresCredential } from './feedback-doas-token.js';
 import type { FeedbackStore, PostgresTarget } from './feedback-storage-types.js';
-import { resolveTurnTerminalWrite, type ResolveTurnTerminalStatus, type RecordTurnDeliveryInput, type RecordTurnTerminalInput, type TurnCompletionEventPayload } from './skill-feedback-store.js';
+import { resolveTurnTerminalWrite, backfillExistingTurnCompletionNativeTurnId, type ResolveTurnTerminalStatus, type RecordTurnDeliveryInput, type RecordTurnTerminalInput, type TurnCompletionEventPayload } from './skill-feedback-store.js';
 import { normalizeFeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination } from './feedback-outbox.js';
 import { validateFeedbackEventCursor, type FeedbackEventCursor, type SequencedFeedbackEvent } from './feedback-event-stream.js';
@@ -188,12 +188,40 @@ class PostgresFeedbackStore implements FeedbackStore {
       await this.insert(client, 'feedback_outbox', { outbox_id: stableId('out', envelope.eventId, destination.id), event_id: envelope.eventId, destination_id: destination.id, destination_json: json(destination), status: 'pending', attempts: 0, next_attempt_at: Date.parse(envelope.time) || Date.now(), created_at: envelope.time });
     }
   }
+  /** Advance only the cursor revision of an event corrected in place. The write
+   *  order transaction serializes the counter with other event producers. */
+  private async reviseFeedbackEventStream(client: PoolClient, eventId: string): Promise<void> {
+    const existing = (await client.query('SELECT sequence FROM feedback_event_stream WHERE event_id=$1', [eventId])).rows[0];
+    if (!existing) return;
+    const revision = (await client.query('UPDATE feedback_event_stream_counter SET value=value+1 WHERE singleton=1 RETURNING value')).rows[0].value;
+    await client.query('DELETE FROM feedback_event_stream WHERE event_id=$1', [eventId]);
+    await client.query('INSERT INTO feedback_event_stream(sequence,event_id) VALUES($1,$2)', [revision, eventId]);
+  }
   private async reconcile(client: PoolClient, deliveryId: string): Promise<TurnCompletionEventPayload | undefined> {
     const row = (await client.query(`SELECT d.*,r.content_hash,r.content_ref,t.status terminal_status,t.completed_at terminal_completed_at,t.completed_at_estimated,t.duration_ms terminal_duration_ms,t.usage_json terminal_usage_json,t.native_turn_id terminal_native_turn_id
       FROM deliveries d JOIN responses r ON r.response_id=d.response_id JOIN turn_terminals t ON t.bot_app_id=d.bot_app_id AND t.session_id=d.session_id AND t.turn_id=d.turn_id AND t.dispatch_attempt=COALESCE(d.dispatch_attempt,0) WHERE d.delivery_id=$1`, [deliveryId])).rows[0];
     if (!row) return undefined;
     const existing = (await client.query('SELECT payload_json FROM turn_completion_events WHERE delivery_id=$1', [deliveryId])).rows[0];
-    if (existing) return decode(existing.payload_json);
+    if (existing) {
+      const completionPayload = decode(existing.payload_json) as TurnCompletionEventPayload;
+      const feedbackRow = (await client.query('SELECT payload_json FROM feedback_events WHERE event_id=$1', [completionPayload.eventId])).rows[0];
+      const feedbackEventPayload = feedbackRow ? decode(feedbackRow.payload_json) as FeedbackEventEnvelope : undefined;
+      const corrected = backfillExistingTurnCompletionNativeTurnId(
+        completionPayload, feedbackEventPayload, row.native_turn_id || row.terminal_native_turn_id,
+      );
+      if (corrected.completionPayload !== completionPayload) {
+        await client.query(`UPDATE turn_completion_events SET payload_json=$2 WHERE delivery_id=$1
+          AND NULLIF(BTRIM(COALESCE(payload_json::jsonb #>> '{nativeTurnId}','')),'') IS NULL`, [deliveryId, json(corrected.completionPayload)]);
+      }
+      if (corrected.feedbackEventPayload !== feedbackEventPayload) {
+        await client.query(`UPDATE feedback_events SET payload_json=$2 WHERE event_id=$1
+          AND NULLIF(BTRIM(COALESCE(payload_json::jsonb #>> '{data,nativeTurnId}','')),'') IS NULL`, [completionPayload.eventId, json(corrected.feedbackEventPayload)]);
+      }
+      if (corrected.completionPayload !== completionPayload || corrected.feedbackEventPayload !== feedbackEventPayload) {
+        await this.reviseFeedbackEventStream(client, completionPayload.eventId);
+      }
+      return corrected.completionPayload;
+    }
     const effectiveNativeTurnId = row.native_turn_id || row.terminal_native_turn_id || null;
     const payload: Row = { type: 'turn.completed', version: 1, eventId: stableId('evt', deliveryId, row.terminal_status), time: row.terminal_completed_at, status: row.terminal_status, deliveryId, contentHash: row.content_hash };
     for (const column of ['platform', 'platform_message_id', 'platform_app_id', 'bot_app_id', 'session_id', 'turn_id', 'content_ref', 'native_session_id', 'native_turn_id', 'chat_id', 'topic_root_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'workflow_id', 'task_id', 'parent_task_id']) {

@@ -717,6 +717,13 @@ describe('Turn-terminal native_turn_id backfill across SQLite, PostgreSQL, and S
       });
       expect(keepPayload?.nativeTurnId).toBe('nt_original');
       expect(store.findDeliveryById(existing.deliveryId)?.nativeTurnId).toBe('nt_original');
+      store.recordTurnTerminal({
+        botAppId: 'app_a', sessionId: 'sid_keep', turnId: 'turn_keep', dispatchAttempt: 1,
+        status: 'completed', nativeTurnId: 'nt_repeat_must_not_overwrite',
+      });
+      const keepCompletion = store.listTurnCompletionEvents().find(event => event.deliveryId === existing.deliveryId);
+      expect(keepCompletion?.payload.nativeTurnId).toBe('nt_original');
+      expect(store.listFeedbackEvents().find(event => event.eventId === keepCompletion?.eventId)?.data.nativeTurnId).toBe('nt_original');
 
       // 3. Whitespace-only nativeTurnId is normalized to null and ignored.
       const blank = store.recordTurnDelivery({
@@ -767,6 +774,9 @@ describe('Turn-terminal native_turn_id backfill across SQLite, PostgreSQL, and S
         status: 'completed', nativeTurnId: 'nt_repeat_backfill',
       });
       expect(store.findDeliveryById(retryDel.deliveryId)?.nativeTurnId).toBe('nt_repeat_backfill');
+      const repeatCompletion = store.listTurnCompletionEvents().find(event => event.deliveryId === retryDel.deliveryId);
+      expect(repeatCompletion?.payload.nativeTurnId).toBe('nt_repeat_backfill');
+      expect(store.listFeedbackEvents().find(event => event.eventId === repeatCompletion?.eventId)?.data.nativeTurnId).toBe('nt_repeat_backfill');
 
       // 6. resolveStatus returning undefined and turn_terminal_status_conflict must NOT backfill deliveries.native_turn_id.
       const unresolved = store.recordTurnDelivery({
@@ -897,6 +907,137 @@ describe('Turn-terminal native_turn_id backfill across SQLite, PostgreSQL, and S
     expect(calls[0].nativeTurnId).toBeUndefined();
     expect(calls[1].nativeTurnId).toBe('nt_late');
     expect(await drainTurnTerminalQueue(5000)).toBe(0);
+  });
+
+  it('corrects the existing completion and pending outbox after a real in-flight nativeTurnId merge', async () => {
+    __testOnly_reopenTurnTerminalAdmission();
+    const dataDir = tempDir('botmux-queue-inflight-event-');
+    const store = await SkillFeedbackStore.open(dataDir);
+    try {
+      const delivery = store.recordTurnDelivery({
+        botAppId: 'app_inflight_event', sessionId: 'sid_inflight_event', turnId: 'turn_inflight_event',
+        platform: 'lark', platformAppId: 'app_inflight_event', platformMessageId: 'om_inflight_event',
+        content: 'in-flight event correction', cliId: 'pi', cardMode: 'feedback', status: 'delivered',
+        webhookDestinations: [{ id: 'dst-inflight', enabled: true, url: 'https://example.test/hook', eventTypes: ['turn.completed'], secretRef: 'env:TEST', timeoutMs: 1000 }],
+      });
+      let releaseFirstWrite!: () => void;
+      const firstMayFinish = new Promise<void>(resolve => { releaseFirstWrite = resolve; });
+      let markFirstEntered!: () => void;
+      const firstEntered = new Promise<void>(resolve => { markFirstEntered = resolve; });
+      const calls: any[] = [];
+      let firstCompletion: any;
+      let firstFeedbackEvent: any;
+      let firstOutbox: any;
+      let firstStreamSequence = 0;
+      const delayedStore: any = {
+        async tryRecordTurnTerminal(input: any) {
+          calls.push(input);
+          const first = calls.length === 1;
+          if (first) {
+            markFirstEntered();
+            await firstMayFinish;
+          }
+          const result = store.tryRecordTurnTerminal(input);
+          if (first) {
+            firstCompletion = store.listTurnCompletionEvents()[0];
+            firstFeedbackEvent = store.listFeedbackEvents()[0];
+            firstOutbox = store.listFeedbackOutbox()[0];
+            firstStreamSequence = store.readFeedbackEventsAfter({ after: 0, limit: 1 })[0].sequence;
+          }
+          return result;
+        },
+      };
+      const p1 = enqueueTurnTerminal({
+        dataDir, botAppId: 'app_inflight_event', sessionId: 'sid_inflight_event',
+        terminal: { turnId: 'turn_inflight_event', dispatchAttempt: 0, status: 'completed' },
+        store: delayedStore,
+      });
+      await firstEntered;
+      const p2 = enqueueTurnTerminal({
+        dataDir, botAppId: 'app_inflight_event', sessionId: 'sid_inflight_event',
+        terminal: { turnId: 'turn_inflight_event', dispatchAttempt: 0, status: 'completed', nativeTurnId: 'nt_inflight_late' },
+        store: delayedStore,
+      });
+      releaseFirstWrite();
+      await Promise.all([p1, p2]);
+      expect(await drainTurnTerminalQueue(5000)).toBe(0);
+
+      expect(calls).toHaveLength(2);
+      expect(firstCompletion.payload.nativeTurnId).toBeUndefined();
+      expect(firstFeedbackEvent.data.nativeTurnId).toBeUndefined();
+      expect(firstOutbox.event.data.nativeTurnId).toBeUndefined();
+      const corrected = store.listTurnCompletionEvents();
+      expect(corrected).toHaveLength(1);
+      expect(corrected[0]).toMatchObject({ eventId: firstCompletion.eventId, deliveryId: delivery.deliveryId });
+      expect(corrected[0].payload.nativeTurnId).toBe('nt_inflight_late');
+      const feedbackEvents = store.listFeedbackEvents();
+      expect(feedbackEvents).toHaveLength(1);
+      expect(feedbackEvents[0].eventId).toBe(firstFeedbackEvent.eventId);
+      expect(feedbackEvents[0].data.nativeTurnId).toBe('nt_inflight_late');
+      const replay = store.readFeedbackEventsAfter({ after: 0, limit: 10 });
+      expect(replay).toHaveLength(1);
+      expect(replay[0].sequence).toBeGreaterThan(firstStreamSequence);
+      expect(replay[0]).toMatchObject({ event: { eventId: firstFeedbackEvent.eventId, data: { nativeTurnId: 'nt_inflight_late' } } });
+      expect(store.readFeedbackEventsAfter({ after: firstStreamSequence, limit: 10 })).toMatchObject([
+        { sequence: replay[0].sequence, event: { eventId: firstFeedbackEvent.eventId, data: { nativeTurnId: 'nt_inflight_late' } } },
+      ]);
+      const pending = store.listFeedbackOutbox();
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ outboxId: firstOutbox.outboxId, status: 'pending', attempts: 0 });
+      expect(pending[0].event.data.nativeTurnId).toBe('nt_inflight_late');
+      const claimed = store.claimFeedbackOutbox({ now: Date.now() + 1000, limit: 1, claimToken: 'claim-corrected' });
+      expect(claimed).toHaveLength(1);
+      expect(claimed[0].outboxId).toBe(firstOutbox.outboxId);
+      expect(claimed[0].event.data.nativeTurnId).toBe('nt_inflight_late');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('corrects stored events after delivery without requeuing outbox or overwriting a later ID', async () => {
+    const dataDir = tempDir('botmux-delivered-event-correction-');
+    const store = await SkillFeedbackStore.open(dataDir);
+    try {
+      store.recordTurnDelivery({
+        botAppId: 'app_delivered_event', sessionId: 'sid_delivered_event', turnId: 'turn_delivered_event',
+        platform: 'lark', platformAppId: 'app_delivered_event', platformMessageId: 'om_delivered_event',
+        content: 'delivered event correction', cliId: 'pi', cardMode: 'feedback', status: 'delivered',
+        webhookDestinations: [{ id: 'dst-delivered', enabled: true, url: 'https://example.test/hook', eventTypes: ['turn.completed'], secretRef: 'env:TEST', timeoutMs: 1000 }],
+      });
+      store.recordTurnTerminal({ botAppId: 'app_delivered_event', sessionId: 'sid_delivered_event', turnId: 'turn_delivered_event', status: 'completed' });
+      const initialCursor = store.readFeedbackEventsAfter({ after: 0, limit: 1 })[0].sequence;
+      const [claimed] = store.claimFeedbackOutbox({ now: Date.now() + 1000, limit: 1, claimToken: 'claim-before-correction' });
+      expect(claimed.event.data.nativeTurnId).toBeUndefined();
+      expect(store.settleFeedbackOutboxDelivered(claimed.outboxId, 'claim-before-correction', 200, new Date().toISOString())).toBe(true);
+
+      const corrected = store.recordTurnTerminal({
+        botAppId: 'app_delivered_event', sessionId: 'sid_delivered_event', turnId: 'turn_delivered_event',
+        status: 'completed', nativeTurnId: 'nt_after_delivered',
+      });
+      expect(corrected?.nativeTurnId).toBe('nt_after_delivered');
+      const outbox = store.listFeedbackOutbox();
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]).toMatchObject({ outboxId: claimed.outboxId, status: 'delivered', attempts: 1 });
+      expect(outbox[0].event.data.nativeTurnId).toBe('nt_after_delivered');
+      expect(store.claimFeedbackOutbox({ now: Date.now() + 2000, limit: 10, claimToken: 'must-not-redeliver' })).toEqual([]);
+      const revision = store.readFeedbackEventsAfter({ after: initialCursor, limit: 10 });
+      expect(revision).toHaveLength(1);
+      expect(revision[0].sequence).toBeGreaterThan(initialCursor);
+      expect(revision[0]).toMatchObject({ event: { eventId: claimed.event.eventId, data: { nativeTurnId: 'nt_after_delivered' } } });
+      const revisionCursor = revision[0].sequence;
+
+      store.recordTurnTerminal({
+        botAppId: 'app_delivered_event', sessionId: 'sid_delivered_event', turnId: 'turn_delivered_event',
+        status: 'completed', nativeTurnId: 'nt_must_not_replace',
+      });
+      expect(store.listTurnCompletionEvents()).toHaveLength(1);
+      expect(store.listTurnCompletionEvents()[0].payload.nativeTurnId).toBe('nt_after_delivered');
+      expect(store.listFeedbackOutbox()).toHaveLength(1);
+      expect(store.listFeedbackOutbox()[0].event.data.nativeTurnId).toBe('nt_after_delivered');
+      expect(store.readFeedbackEventsAfter({ after: revisionCursor, limit: 10 })).toEqual([]);
+    } finally {
+      store.close();
+    }
   });
 
   it('migrates v9 SQLite idempotently to v10 and preserves turn_terminals.native_turn_id through maintenance snapshot', async () => {
@@ -1043,6 +1184,11 @@ describe('Turn-terminal native_turn_id backfill across SQLite, PostgreSQL, and S
           }
           return { rowCount: 1, rows: [] };
         }
+        if (/^UPDATE\s+turn_completion_events\s+SET\s+payload_json=/i.test(norm)) {
+          const row = tables.turn_completion_events.get(params[0]);
+          if (row) row.payload_json = params[1];
+          return { rowCount: row ? 1 : 0, rows: [] };
+        }
         if (/^UPDATE\s+turn_terminals\s+SET\s+native_turn_id=/i.test(norm)) {
           const key = `${params[0]}|${params[1]}|${params[2]}|${params[3]}`;
           const row = tables.turn_terminals.get(key);
@@ -1184,11 +1330,20 @@ describe('Turn-terminal native_turn_id backfill across SQLite, PostgreSQL, and S
           status: 'completed',
         });
         expect((await pgStore.findDeliveryById(pgRepeat.deliveryId))?.nativeTurnId).toBeUndefined();
-        await pgStore.recordTurnTerminal({
+        const pgRepeatCorrected = await pgStore.recordTurnTerminal({
           botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg_repeat', dispatchAttempt: 1,
           status: 'completed', nativeTurnId: 'nt_pg_repeat_backfill',
         });
+        expect(pgRepeatCorrected?.nativeTurnId).toBe('nt_pg_repeat_backfill');
         expect((await pgStore.findDeliveryById(pgRepeat.deliveryId))?.nativeTurnId).toBe('nt_pg_repeat_backfill');
+        const pgRepeatCompletion = tables.turn_completion_events.get(pgRepeat.deliveryId);
+        expect(JSON.parse(pgRepeatCompletion.payload_json).nativeTurnId).toBe('nt_pg_repeat_backfill');
+        const pgRepeatPreserved = await pgStore.recordTurnTerminal({
+          botAppId: 'app_pg', sessionId: 'sid_pg', turnId: 'turn_pg_repeat', dispatchAttempt: 1,
+          status: 'completed', nativeTurnId: 'nt_pg_repeat_must_not_overwrite',
+        });
+        expect(pgRepeatPreserved?.nativeTurnId).toBe('nt_pg_repeat_backfill');
+        expect(JSON.parse(tables.turn_completion_events.get(pgRepeat.deliveryId).payload_json).nativeTurnId).toBe('nt_pg_repeat_backfill');
 
         // Conflict and unresolved status must NOT backfill deliveries.native_turn_id.
         const pgConf = await pgStore.recordTurnDelivery({
