@@ -758,6 +758,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // carry both through strict workers/panes and scrub stale values on reuse.
   'BOTMUX_LARK_MENTION_POLICY',
   'BOTMUX_LARK_MENTION_APP_ID',
+  // Send hard-gate kill-switch: an operator-set false must reach the `botmux
+  // send` CLI inside tmux/zellij panes (the default backend), not just the
+  // worker. Non-secret boolean; per-pane forwarding also scrubs stale values.
+  'BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION',
   // Trusted runtime wrapper root, refreshed by the worker after env scrubbing.
   'BOTMUX_WRAPPER_BIN',
   // Per-launch Aiden Codex shim configuration. Forward only into the owning
