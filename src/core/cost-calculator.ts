@@ -1703,6 +1703,7 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
     agg.turnOutputTokens = usage.latest.outputTokens;
     // The transcript does not reliably attribute all steps to execution models.
     agg.modelAttributionIncomplete = true;
+    agg.latestContextUsage = usage.context ?? null;
     return { agg, result: finalizeTokenUsage(agg) };
   }
   if (q.cliId === 'zcode') {

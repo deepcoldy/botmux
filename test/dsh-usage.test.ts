@@ -40,6 +40,26 @@ describe('DSH usage', () => {
     expect(readDshUsage('session-other', query.cwd, { DSH_HOME: home })).toBeNull();
     expect(readDshUsage('../session-test', query.cwd, { DSH_HOME: home })).toBeNull();
   });
+  it('renders the latest call input against its matching window, not the cumulative usage', () => {
+    const { home, path } = store(); vi.stubEnv('DSH_HOME', home);
+    const event = (type: string, data: object) => JSON.stringify({ type, data }) + '\n';
+    const sample = (step: number, model = 'flash') => event('assistant/message', {
+      turn: 1, step, message: { source: { model } },
+      usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 4000, cacheWriteTokens: 500 },
+    });
+    const initial = event('request/context', { model: 'flash', contextWindow: 10000 }) + sample(1) + sample(2);
+    writeFileSync(path, zlib.zstdCompressSync(Buffer.from(initial)));
+    const usage = getSessionUsageSnapshot({ cliId: 'dsh', sessionId: 'test', cliSessionId: id, cwd: '/example/project.v1' });
+    expect(usage).toMatchObject({ context: { usedTokens: 5500, windowTokens: 10000, percentUsed: 55 }, tokens: { in: 11000 } });
+    const footer = buildReplyCardFooter({ locale: 'en', usage: { ...usage, model: 'flash', reasoningEffort: 'high' },
+      presentation: { footerPreferences: { replyFooterModel: true, replyFooterUsage: true, replyFooterTemplate: '{model} · {context} · {tokens} · {cacheHit}' } } });
+    expect(footer?.content).toContain('flash');
+    expect(footer?.content?.toLowerCase()).toContain('high');
+    expect(footer?.content).toContain('55%');
+    expect(foldDshUsage(initial + sample(3, 'other'))?.context).toEqual({ usedTokens: 5500 });
+    expect(foldDshUsage(initial + event('model/selection', { model: 'other' }))?.context).toBeUndefined();
+    expect(foldDshUsage(initial + event('compaction/prune', {}))?.context).toBeUndefined();
+  });
   it('ignores a broken frame and does not follow a symlink to another session', () => {
     const { home, path } = store();
     writeFileSync(path, 'not compressed');

@@ -8,17 +8,32 @@ const MAX_DECOMPRESSED = 96 * 1024 * 1024;
 const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
 type Counters = Record<typeof fields[number], number>;
 const zero = (): Counters => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 });
-export type DshSessionUsage = Counters & { turns: number; latest: Counters };
+type Context = { usedTokens: number; windowTokens?: number; percentUsed?: number };
+export type DshSessionUsage = Counters & { turns: number; latest: Counters; context?: Context };
 const cache = new Map<string, { stamp: string; usage: DshSessionUsage | null }>();
 
 /** One usage sample per native turn/step; totalTokens is redundant. */
 export function foldDshUsage(jsonl: string): DshSessionUsage | null {
   const turns = new Map<number, Map<number, Counters>>();
+  let window: { model: string; size: number } | undefined;
+  let context: Context | undefined;
   for (const line of jsonl.split('\n')) {
-    if (!line.includes('"assistant/message"')) continue;
+    if (!line.includes('"assistant/message"') && !line.includes('"request/context"')
+      && !line.includes('"model/selection"') && !line.includes('"compaction/prune"')) continue;
     try {
       const event = JSON.parse(line);
       const d = event?.data;
+      if (event?.type === 'model/selection' || event?.type === 'compaction/prune') {
+        context = undefined;
+        if (event.type === 'model/selection') window = undefined;
+        continue;
+      }
+      if (event?.type === 'request/context') {
+        window = typeof d?.model === 'string' && d.model && Number.isSafeInteger(d?.contextWindow) && d.contextWindow > 0
+          ? { model: d.model, size: d.contextWindow } : undefined;
+        context = undefined;
+        continue;
+      }
       const u = d?.usage;
       if (event?.type !== 'assistant/message' || !u || !Number.isSafeInteger(d.turn) || d.turn < 0
         || !Number.isSafeInteger(d.step) || d.step < 0) continue;
@@ -27,6 +42,17 @@ export function foldDshUsage(jsonl: string): DshSessionUsage | null {
       const steps = turns.get(d.turn) ?? new Map<number, Counters>();
       steps.set(d.step, Object.fromEntries(fields.map((k, i) => [k, buckets[i]])) as Counters);
       turns.set(d.turn, steps);
+      // The most recent native call's input includes cached and uncached prompt
+      // tokens, not output or the sum of earlier calls in a multi-step turn.
+      const usedTokens = buckets[0] + buckets[2] + buckets[3];
+      const model = d.message?.source?.model;
+      if (typeof model === 'string' && model && usedTokens > 0 && Number.isSafeInteger(usedTokens)) {
+        context = window && model === window.model
+          ? { usedTokens, windowTokens: window.size, percentUsed: Math.min(100, Math.round(usedTokens / window.size * 100)) }
+          : { usedTokens };
+      } else {
+        context = undefined;
+      }
     } catch { /* A torn or non-JSON event is not usage evidence. */ }
   }
   if (!turns.size) return null;
@@ -40,7 +66,7 @@ export function foldDshUsage(jsonl: string): DshSessionUsage | null {
     if (turn > latestTurn) { latestTurn = turn; latest = delta; }
   }
   if (!Number.isSafeInteger(Object.values(total).reduce((a, b) => a + b, 0))) return null;
-  return { ...total, turns: turns.size, latest };
+  return { ...total, turns: turns.size, latest, ...(context ? { context } : {}) };
 }
 
 /** Only read the exact native session, never a sibling or the newest transcript. */
