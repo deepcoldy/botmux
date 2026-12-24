@@ -62,11 +62,10 @@ export function buildTopicStartCard(options: {
   pinnedModel?: string;
   rawModelCommand?: boolean;
   locale: Locale;
-}): string {
+}): { json: string; repoChoices: ProjectInfo[] } {
   const { projects, defaultDir, selectedPath, locale: loc } = options;
-  const repoOptions = (items: readonly ProjectInfo[], limit: number) => items
-    .filter(p => Buffer.byteLength(p.path) <= 512)
-    .slice(0, limit)
+  const selectableProjects = projects.filter(p => Buffer.byteLength(p.path) <= 512);
+  const repoOptions = (items: readonly ProjectInfo[]) => items
     .map(p => ({ text: plainText(truncateUtf8Bytes(`${p.name} (${p.branch})`, 100)), value: p.path }));
   const defaultDirectory = defaultDir
     ? { text: plainText(t('card.topic_start.default_dir', { path: truncateUtf8Bytes(defaultDir, 100) }, loc)), value: TOPIC_START_DEFAULT }
@@ -86,14 +85,15 @@ export function buildTopicStartCard(options: {
       ...(worktree ? { worktree: 'true' } : {}),
     },
   });
-  const worktreeProjects = projects.filter(p => p.type === 'repo');
+  const worktreeProjects = selectableProjects.filter(p => p.type === 'repo');
   let repoLimit = defaultDirectory ? 49 : 50;
   let worktreeLimit = 50;
   let modelLimit = allModels.length;
-  const render = (): string => {
-    const repositoryOptions = repoOptions(projects, repoLimit);
+  const render = () => {
+    const repoChoices = selectableProjects.slice(0, repoLimit);
+    const repositoryOptions = repoOptions(repoChoices);
     const directories = defaultDirectory ? [defaultDirectory, ...repositoryOptions] : repositoryOptions;
-    const worktrees = repoOptions(worktreeProjects, worktreeLimit);
+    const worktrees = repoOptions(worktreeProjects.slice(0, worktreeLimit));
     const models = allModels.slice(0, modelLimit);
     const select = (name: string, label: string, values: typeof directories, initial?: string) => ({
       tag: 'select_static', name, width: 'fill', placeholder: plainText(label), options: values,
@@ -130,14 +130,15 @@ export function buildTopicStartCard(options: {
         submit(true),
       ] : []),
     ];
-    return JSON.stringify({
+    const json = JSON.stringify({
       schema: '2.0', config: { update_multi: true, width_mode: 'default' },
       header: cardHeader(t('card.topic_start.title', undefined, loc), 'blue'),
       body: { elements: [{ tag: 'form', name: 'topic_start', elements }] },
     });
+    return { json, repoChoices };
   };
-  let json = render();
-  while (Buffer.byteLength(json) > REPO_SELECT_CARD_MAX_BYTES) {
+  let card = render();
+  while (Buffer.byteLength(card.json) > REPO_SELECT_CARD_MAX_BYTES) {
     // Preserve the manual path and ordinary confirm at every step. Worktree
     // choices go first, then repository options, then model choices as a last
     // resort. Re-measure the complete JSON so escaped path bytes are included.
@@ -145,9 +146,9 @@ export function buildTopicStartCard(options: {
     else if (repoLimit > 1) repoLimit = Math.max(1, Math.floor(repoLimit / 2));
     else if (modelLimit > 0) modelLimit = Math.floor(modelLimit / 2);
     else break;
-    json = render();
+    card = render();
   }
-  return json;
+  return card;
 }
 
 const posting = new WeakSet<DaemonSession>();
@@ -181,14 +182,15 @@ export async function publishTopicStartCard(
       : undefined;
     if (!current()) return;
     const cwd = getSessionWorkingDir(ds);
-    messageId = await reply(anchor, buildTopicStartCard({
+    const card = buildTopicStartCard({
       rootId: anchor, sessionId: ds.session.sessionId, projects: ordered,
       defaultDir: validateWorkingDir(cwd, loc).ok ? cwd : undefined,
       selectedPath: options?.selectedPath,
       models: cfg?.canApply() ? cfg.models : undefined,
       modelLabels: cfg?.modelLabels, pinnedModel: ds.session.modelPin?.model,
       rawModelCommand, locale: loc,
-    }), 'interactive', ds.larkAppId);
+    });
+    messageId = await reply(anchor, card.json, 'interactive', ds.larkAppId);
     if (!messageId) throw new Error('empty card message id');
     if (!current()) {
       withdraw(messageId);
@@ -196,7 +198,7 @@ export async function publishTopicStartCard(
     }
     persistPendingRepoCardMessageId(ds, messageId);
     ds.repoCardMessageId = messageId;
-    ds.topicStartRepoChoices = ordered;
+    ds.topicStartRepoChoices = card.repoChoices;
     if (oldCard && oldCard !== messageId) withdraw(oldCard);
     announcePendingRepoSession(ds);
   } catch (err) {

@@ -5383,7 +5383,6 @@ export async function handleCommand(
         const currentRepoScanChoices = () => {
           if (!ds) return undefined;
           return ds.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation
-            && ds.topicStartRepoChoices
             ? ds.topicStartRepoChoices
             : lastRepoScan.get(ds.chatId);
         };
@@ -5394,6 +5393,10 @@ export async function handleCommand(
           }
           if (resetOnlyLoops || /^wt(?:\s|$)/i.test(repoArg)) {
             await replyHere(t('card.topic_start.waiting', undefined, loc));
+            break;
+          }
+          if (/^\d+$/.test(repoArg) && !currentRepoScanChoices()?.length) {
+            await replyHere(t('cmd.repo.no_prior_scan', undefined, loc));
             break;
           }
           const selectedPath = !repoArg ? undefined

@@ -96,7 +96,7 @@ describe('Antigravity model discovery', () => {
     const card = JSON.parse(buildTopicStartCard({
       rootId: 'om_agy', sessionId: 'agy-session', projects: [], defaultDir: '/tmp', locale: 'en',
       models: data.models, modelLabels: data.modelLabels,
-    }));
+    }).json);
     const picker = card.body.elements[0].elements.find((element: { name?: string }) => element.name === 'topic_start_model');
     expect(picker?.options.slice(1).map((option: { value: string; text: { content: string } }) =>
       [option.value, option.text.content],

@@ -352,7 +352,7 @@ describe('topic startup form', () => {
   }
 
   function submit(ds: DaemonSession, form: Record<string, unknown>, worktree = false) {
-    const json = buildTopicStartCard({
+    const { json } = buildTopicStartCard({
       rootId: ROOT_ID, sessionId: ds.session.sessionId, locale: 'en',
       defaultDir: tmpdir(), projects: PROJECTS, models: ['choose-me'],
     });
@@ -431,7 +431,7 @@ describe('topic startup form', () => {
     const form = JSON.parse(buildTopicStartCard({
       rootId: ROOT_ID, sessionId: ds.session.sessionId, projects: [], defaultDir: tmpdir(),
       models: ['choose-me'], rawModelCommand: true, locale: 'en',
-    }));
+    }).json);
     const elements = form.body.elements[0].elements;
     expect(elements.some((element: any) => element.name === 'topic_start_model')).toBe(false);
     expect(elements).toContainEqual(expect.objectContaining({
@@ -439,14 +439,19 @@ describe('topic startup form', () => {
     }));
   });
 
-  it('keeps an escaped-path startup form within the repository-card byte budget', async () => {
+  it.each([
+    { escapedChar: '\\', repeat: 50, prefix: 'p'.repeat(450), trimsRepositories: false },
+    { escapedChar: '\u0001', repeat: 500, prefix: '', trimsRepositories: true },
+  ])('keeps escaped-path forms and numeric choices within budget (repo truncation: $trimsRepositories)', ({
+    escapedChar, repeat, prefix, trimsRepositories,
+  }) => {
     const projects = Array.from({ length: 50 }, (_, index) => ({
       name: `${'n'.repeat(90)}${index}`,
-      path: `/${'p'.repeat(450)}${'\\'.repeat(50)}${index}`,
+      path: `/${prefix}${escapedChar.repeat(repeat)}${index}`,
       branch: 'main', type: 'repo' as const,
     }));
     const models = Array.from({ length: 50 }, (_, index) => `model-${index}-${'m'.repeat(80)}`);
-    const json = buildTopicStartCard({
+    const { json, repoChoices } = buildTopicStartCard({
       rootId: ROOT_ID, sessionId: 'size-session', projects, defaultDir: tmpdir(),
       models, modelLabels: Object.fromEntries(models.map(model => [model, `Native ${'L'.repeat(90)}`])),
       locale: 'en',
@@ -457,6 +462,10 @@ describe('topic startup form', () => {
     expect(elements.some((element: any) => element.name === 'topic_start_submit')).toBe(true);
     expect(elements.some((element: any) => element.name === 'topic_start_repo'
       || element.name === 'topic_start_model')).toBe(true);
+    const repoPicker = elements.find((element: any) => element.name === 'topic_start_repo');
+    expect(repoPicker.options.slice(1).map((option: { value: string }) => option.value))
+      .toEqual(repoChoices.map(project => project.path));
+    if (trimsRepositories) expect(repoChoices.length).toBeLessThan(projects.length - 1);
   });
 
   it('leaves the topic waiting when the card is stale or the model disappeared', async () => {

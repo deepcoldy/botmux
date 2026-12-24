@@ -489,6 +489,47 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     expect(forks).toHaveLength(1);
   });
 
+  it('does not use a sibling topic scan when the restored picker cannot be published', async () => {
+    const root = 'om_repo_unpublished';
+    const ds = await stageBehindRepoPicker(root);
+    delete ds.topicStartRepoChoices;
+    expect(restorePendingRepoRuntime(ds)).toBe(true);
+    lastRepoScan.set(CHAT, [{ name: 'sibling', path: '/tmp', type: 'repo', branch: 'main' }]);
+    await publishTopicStartCard(ds, activeSessions, async (_anchor, _content, msgType) => {
+      if (msgType === 'interactive') throw new Error('picker unavailable');
+      return 'om_reopen_hint';
+    });
+
+    const repoCmd = newTopicEvent('om_repo_unpublished_cmd', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = root;
+    await handleThreadReply(repoCmd, newTopicCtx('om_repo_unpublished_cmd', { anchor: root }));
+
+    expect(forks).toHaveLength(0);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.topicStartRepoChoices).toBeUndefined();
+  });
+
+  it('uses only visible repository choices for numeric /repo after publishing a card', async () => {
+    const root = 'om_repo_visible_choices';
+    const ds = await stageBehindRepoPicker(root);
+    const visible = { name: 'visible', path: '/tmp', type: 'repo', branch: 'main' } as const;
+    await publishTopicStartCard(ds, activeSessions, async () => 'om_visible_card', {
+      projects: [
+        { ...visible, name: 'filtered', path: `/${'x'.repeat(513)}` },
+        visible,
+      ],
+    });
+    expect(ds.topicStartRepoChoices).toEqual([visible]);
+    const repoCmd = newTopicEvent('om_repo_visible_choices_cmd', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = root;
+    await handleThreadReply(repoCmd, newTopicCtx('om_repo_visible_choices_cmd', { anchor: root }));
+
+    expect(forks).toHaveLength(1);
+    expect(ds.session.workingDir).toBe(visible.path);
+  });
+
   it.each(['reply', 'persist'] as const)('keeps the visible card and its numeric choices when a refresh fails (%s)', async failure => {
     const root = `om_repo_refresh_${failure}`;
     const ds = await stageBehindRepoPicker(root);

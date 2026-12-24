@@ -455,9 +455,9 @@ export interface DaemonSession {
    * (core/session-turn-queue.ts), not a field here. */
   queuedActivationTailReleaseRetryTimer?: ReturnType<typeof setTimeout>;
   repoCardMessageId?: string;    // message_id of the repo selection card — for withdrawal
-  /** Ordered projects on the current confirmation-form card. Numeric `/repo N`
-   * prefers this per-session mapping over the legacy per-chat scan cache. Set
-   * only after the replacement card becomes authoritative; in-memory only. */
+  /** Visible repository choices on the current confirmation card, in order.
+   * Numeric `/repo N` uses these in confirmation mode. Updated only after
+   * the replacement card becomes authoritative; in-memory only. */
   topicStartRepoChoices?: Array<import('../services/project-scanner.js').ProjectInfo>;
   /**
    * Repo-select card message ids already consumed by a successful pending→worker
