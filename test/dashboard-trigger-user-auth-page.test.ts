@@ -215,6 +215,22 @@ describe('authorization management page', () => {
       },
     }, 'revoked')).toBe(true);
 
+    // Platform roster rows have no user-token tool. When neither displayed tool
+    // matches the filter, the coverage guard must yield false instead of reading
+    // .state off an absent user-token entry (which would throw during render).
+    const platformNoMatch = {
+      unionId: 'on_platform_other',
+      association: 'bot' as const,
+      coverage: 'platform-authorizations' as const,
+      tools: {
+        bytedcli: { state: 'authorized' as const, basis: 'platform-record' as const },
+        'lark-cli': { state: 'authorized' as const, basis: 'platform-record' as const },
+      },
+    };
+    expect(() => matchesAuthStatusFilter(platformNoMatch, 'unknown')).not.toThrow();
+    expect(matchesAuthStatusFilter(platformNoMatch, 'unknown')).toBe(false);
+    expect(matchesAuthStatusFilter(platformNoMatch, 'revoked')).toBe(false);
+
     const zh = createDashboardTranslator('zh');
     const en = createDashboardTranslator('en');
     expect(zh('authUsers.filter')).toBe('授权状态');
